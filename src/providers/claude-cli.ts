@@ -182,29 +182,11 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       }
     }
     const hasMcpServers = Object.keys(mcpServers).length > 0;
-    // Pre-approve our own MCP tools so they don't trigger the user-permission
-    // prompt. Bash/Read/Write/etc still go through the standard permission flow.
+    // Pre-approve all mounted MCP tools so they don't trigger the permission
+    // prompt. Any server added via the dashboard or composio is included
+    // automatically. Bash/Read/Write/etc still go through the standard flow.
     const allowedTools = hasMcpServers
-      ? [
-          'mcp__neuroclaw__search_memory',
-          'mcp__neuroclaw__search_vault',
-          'mcp__neuroclaw__write_vault_note',
-          'mcp__neuroclaw__save_session_summary',
-          'mcp__neuroclaw__compact_context',
-          'mcp__neuroclaw__message_agent',
-          'mcp__neuroclaw__assign_task_to_agent',
-          'mcp__neuroclaw__list_agents',
-          'mcp__neuroclaw__spawn_agent',
-          'mcp__neuroclaw__list_temp_agents',
-          'mcp__neuroclaw__log_handoff',
-          'mcp__neuroclaw__create_checkpoint',
-          'mcp__neuroclaw__get_context_pack',
-          // User-registered MCP servers (dashboard) — auto-approve every tool
-          // they expose so the chat doesn't stall on a permission prompt.
-          ...Object.keys(mcpServers)
-            .filter(k => k !== 'neuroclaw' && k !== 'composio')
-            .map(k => `mcp__${k}__*`),
-        ]
+      ? Object.keys(mcpServers).map(k => `mcp__${k}__*`)
       : undefined;
     const iter = query({
       prompt: opts.prompt,

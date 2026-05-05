@@ -313,6 +313,55 @@
     .app { grid-template-columns: 56px 1fr; }
   }
 
+  /* Mobile: sidebar becomes a slide-over overlay */
+  #mobile-menu-btn {
+    display: none;
+    position: fixed;
+    top: 11px;
+    left: 12px;
+    z-index: 300;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    width: 34px;
+    height: 34px;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    color: var(--text);
+    font-size: 17px;
+    line-height: 1;
+  }
+  #sidebar-mob-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,.6);
+    z-index: 200;
+  }
+  @media (max-width: 640px) {
+    #mobile-menu-btn { display: flex; }
+    .app {
+      grid-template-columns: 1fr;
+      grid-template-rows: 56px 1fr 32px;
+    }
+    .app .topbar  { grid-column: 1; padding-left: 52px; }
+    .app .sidebar {
+      position: fixed;
+      top: 0; left: 0; bottom: 0;
+      width: 220px;
+      z-index: 250;
+      transform: translateX(-100%);
+      transition: transform .25s ease;
+      grid-column: unset;
+      grid-row: unset;
+    }
+    .app .sidebar.mob-open { transform: translateX(0); }
+    #sidebar-mob-overlay.open { display: block; }
+    .app .main   { grid-column: 1; }
+    .app .footer { grid-column: 1; }
+  }
+
   /* Chart bars */
   .chart-bar {
     background: linear-gradient(180deg, var(--neon), rgba(0,183,255,0.2));
@@ -434,6 +483,8 @@
 <script src="https://unpkg.com/marked@12.0.2/marked.min.js" crossorigin="anonymous"></script>
 </head>
 <body>
+<button id="mobile-menu-btn" aria-label="Toggle navigation" onclick="document.querySelector('.nc-sidebar').classList.toggle('mob-open');document.getElementById('sidebar-mob-overlay').classList.toggle('open')">☰</button>
+<div id="sidebar-mob-overlay" onclick="document.querySelector('.nc-sidebar').classList.remove('mob-open');this.classList.remove('open')"></div>
 <div id="root"></div>
 
 <script type="text/babel" src="src/icons.jsx"></script>

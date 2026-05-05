@@ -35,7 +35,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
             {g.items.map(it => (
               <a key={it.id}
                  className={(active === it.id ? 'active ' : '') + (it.soon ? 'disabled ' : '')}
-                 onClick={() => !it.soon && setActive(it.id)}
+                 onClick={() => { if (!it.soon) { setActive(it.id); if (window.innerWidth <= 640) { document.querySelector('.nc-sidebar').classList.remove('mob-open'); document.getElementById('sidebar-mob-overlay').classList.remove('open'); } } }}
                  title={it.label}
                  style={{ justifyContent: collapsed ? 'center' : 'flex-start', padding: collapsed ? '10px 0' : '8px 14px' }}>
                 <Icon name={it.icon} size={15} />

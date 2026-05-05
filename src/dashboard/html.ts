@@ -126,9 +126,33 @@ select:focus{border-color:var(--blue)}
 .msg-meta{font-size:11px;color:var(--muted);padding:3px 10px;background:rgba(88,166,255,.07);border-radius:10px;border:1px solid rgba(88,166,255,.14);display:inline-block}
 .msg-meta.route{background:rgba(63,185,80,.07);border-color:rgba(63,185,80,.2)}
 .msg-meta.spawn{background:rgba(188,140,255,.07);border-color:rgba(188,140,255,.2);color:var(--purple)}
+/* ── Hamburger / mobile overlay ──────────────────────────────────────────── */
+#menu-btn{display:none;position:fixed;top:10px;left:10px;z-index:200;background:var(--bg2);border:1px solid var(--border);border-radius:6px;width:36px;height:36px;align-items:center;justify-content:center;cursor:pointer;color:var(--text);font-size:18px;line-height:1}
+#sidebar-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99;display:none}
+#sidebar-overlay.open{display:block}
+/* ── Responsive breakpoints ──────────────────────────────────────────────── */
+@media(max-width:768px){
+  #menu-btn{display:flex}
+  #sidebar{transform:translateX(-100%);transition:transform .25s ease;z-index:100;width:230px}
+  #sidebar.open{transform:translateX(0)}
+  #main{margin-left:0!important;padding:12px;padding-top:54px}
+  #s-chat{height:calc(100vh - 54px)}
+  .page-header{flex-wrap:wrap;gap:8px}
+  .actions{flex-wrap:wrap;gap:6px}
+  .grid4{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
+  .agent-grid{grid-template-columns:1fr}
+  .grid2c{grid-template-columns:1fr!important}
+  td{max-width:150px}
+  .chat-toolbar{flex-wrap:wrap}
+  .msg{max-width:90%}
+  .modal{width:calc(100vw - 24px);max-width:calc(100vw - 24px)}
+  .chat-hint{display:none}
+}
 </style>
 </head>
 <body>
+<button id="menu-btn" onclick="toggleSidebar()" aria-label="Toggle navigation">☰</button>
+<div id="sidebar-overlay" onclick="closeSidebar()"></div>
 <aside id="sidebar">
   <div class="logo"><h1>⚡ NeuroClaw</h1><p>v1 Dashboard</p></div>
   <nav>
@@ -311,11 +335,11 @@ select:focus{border-color:var(--blue)}
   <div id="s-analytics" class="section">
     <div class="page-header"><h2>Analytics</h2><button class="btn btn-primary" onclick="load('analytics')">↻ Refresh</button></div>
     <div class="grid4" id="an-stats"></div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
+    <div class="grid2c" style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
       <div class="card" id="an-messages-chart"></div>
       <div class="card" id="an-top-agents"></div>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
+    <div class="grid2c" style="display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:14px">
       <div class="card" id="an-events"></div>
       <div class="card" id="an-hive"></div>
     </div>
@@ -1877,10 +1901,20 @@ function show(name) {
 function load(name) { if (loaders[name]) loaders[name](); }
 function refresh()  { load(current); }
 
+function toggleSidebar() {
+  document.getElementById('sidebar').classList.toggle('open');
+  document.getElementById('sidebar-overlay').classList.toggle('open');
+}
+function closeSidebar() {
+  document.getElementById('sidebar').classList.remove('open');
+  document.getElementById('sidebar-overlay').classList.remove('open');
+}
+
 document.querySelectorAll('nav a[data-s]').forEach(function(a) {
   a.addEventListener('click', function(e) {
     e.preventDefault();
     show(a.getAttribute('data-s'));
+    if (window.innerWidth <= 768) closeSidebar();
   });
 });
 

@@ -212,6 +212,18 @@ function getOrCreateHistory(
 // Anthropic history — keyed the same way as OpenAI history
 const sessionHistoriesAnthropic = new Map<string, Anthropic.MessageParam[]>();
 
+// Per-session post-turn compaction promise. Next turn awaits this before starting
+// so compaction never races with live history writes.
+const pendingCompaction = new Map<string, Promise<void>>();
+
+function schedulePostTurnCompaction(key: string, fn: () => Promise<void>): void {
+  if (pendingCompaction.has(key)) return; // one compaction at a time per session
+  const p = fn()
+    .catch(err => logger.warn('post-turn compaction failed', { error: (err as Error).message }))
+    .finally(() => { pendingCompaction.delete(key); });
+  pendingCompaction.set(key, p);
+}
+
 function getOrCreateAnthropicHistory(
   sessionId: string,
   agentId?: string,
@@ -278,7 +290,10 @@ async function chatStreamOpenAI(
   });
   const history = getOrCreateHistory(sessionId, systemPrompt, agentId);
   const _agentRecordForCompaction = agentId ? getAgentById(agentId) : undefined;
-  await compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId);
+  const hKey = historyKey(sessionId, agentId);
+  // Wait for any in-progress post-turn compaction before touching history
+  const prevComp = pendingCompaction.get(hKey);
+  if (prevComp) await prevComp;
   // Native multi-modal: when attachments are present, build a content array
   // with text + image_url blocks instead of a plain string. Saved-message
   // log still uses the text body (vision URLs aren't useful in transcripts).
@@ -496,6 +511,12 @@ async function chatStreamOpenAI(
     endRun(activeRunId, { status: 'done', final_output: finalText });
   }
 
+  // Schedule compaction for the next turn after this response is fully delivered.
+  // Running it here (post-turn) means no silent delay before the agent replies.
+  schedulePostTurnCompaction(hKey, () =>
+    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+  );
+
   // Non-blocking flush — don't await in hot path
   lf?.flushAsync().catch(() => {});
 }
@@ -526,7 +547,9 @@ async function chatStreamAnthropic(
   });
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const _agentRecordForCompaction = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId);
+  const hKey = historyKey(sessionId, agentId);
+  const prevComp = pendingCompaction.get(hKey);
+  if (prevComp) await prevComp;
   history.push({ role: 'user', content: userMessage });
   saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
@@ -710,6 +733,10 @@ async function chatStreamAnthropic(
     endRun(activeRunId, { status: 'done', final_output: finalText });
   }
 
+  schedulePostTurnCompaction(hKey, () =>
+    compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+  );
+
   lf?.flushAsync().catch(() => {});
 }
 
@@ -864,7 +891,9 @@ async function chatStreamClaudeCli(
   });
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  const hKey = historyKey(sessionId, agentId);
+  const prevComp = pendingCompaction.get(hKey);
+  if (prevComp) await prevComp;
   saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
@@ -981,6 +1010,10 @@ async function chatStreamClaudeCli(
   if (ownsRun) {
     endRun(activeRunId, { status: 'done', final_output: textAccum });
   }
+
+  schedulePostTurnCompaction(hKey, () =>
+    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
+  );
 }
 
 // ── Codex CLI streaming (ChatGPT subscription auth via local `codex` binary) ─
@@ -1005,7 +1038,9 @@ async function chatStreamCodexCli(
   const { streamCodexCliChat, CodexCliAuthError, CodexCliRateLimitError } = await import('../providers/codex-cli');
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  const hKey = historyKey(sessionId, agentId);
+  const prevComp = pendingCompaction.get(hKey);
+  if (prevComp) await prevComp;
   saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
@@ -1095,6 +1130,10 @@ async function chatStreamCodexCli(
   if (ownsRun) {
     endRun(activeRunId, { status: 'done', final_output: textAccum });
   }
+
+  schedulePostTurnCompaction(hKey, () =>
+    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
+  );
 }
 
 // ── Public chatStream dispatcher ─────────────────────────────────────────────
