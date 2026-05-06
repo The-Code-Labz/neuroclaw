@@ -494,6 +494,7 @@ function runMigrations(database: Database.Database): void {
     'ALTER TABLE agents ADD COLUMN mcp_server_id TEXT REFERENCES mcp_servers(id)',
     'ALTER TABLE agents ADD COLUMN mcp_tool_name TEXT',
     "ALTER TABLE agents ADD COLUMN mcp_input_field TEXT DEFAULT 'query'",
+    'ALTER TABLE agents ADD COLUMN avatar_url TEXT',
 
     // v2.0 (run grouping): give every event in hive_mind a back-pointer to the
     // user-turn it belongs to, so we can replay an entire run in one query.
@@ -740,6 +741,7 @@ export interface AgentRecord {
   tts_provider:        string;            // 'voidai' | 'elevenlabs'
   tts_voice:           string | null;     // provider-specific voice id (e.g. 'alloy' or an ElevenLabs voice_id)
   spawn_exempt:        number;            // 0/1 — skips evaluateSpawn() LLM gate when spawning
+  avatar_url:          string | null;
   created_at:          string;
   updated_at:          string;
 }
@@ -1191,6 +1193,7 @@ export function updateAgentRecord(
     mcp_tool_name?:   string | null;
     mcp_input_field?: string | null;
     spawn_exempt?:    boolean;
+    avatar_url?:      string | null;
   },
 ): void {
   const sets: string[] = ["updated_at = datetime('now')"];
@@ -1227,6 +1230,7 @@ export function updateAgentRecord(
   if (fields.mcp_tool_name   !== undefined) { sets.push('mcp_tool_name = ?');   params.push(fields.mcp_tool_name); }
   if (fields.mcp_input_field !== undefined) { sets.push('mcp_input_field = ?'); params.push(fields.mcp_input_field); }
   if (fields.spawn_exempt    !== undefined) { sets.push('spawn_exempt = ?');    params.push(fields.spawn_exempt ? 1 : 0); }
+  if (fields.avatar_url      !== undefined) { sets.push('avatar_url = ?');      params.push(fields.avatar_url); }
 
   if (sets.length === 1) return;
   params.push(id);
@@ -1330,7 +1334,9 @@ export function getOrCreateSessionByExternalId(externalId: string, agentId: stri
 }
 
 export function getSessionById(id: string): SessionRecord | undefined {
-  return getDb().prepare('SELECT * FROM sessions WHERE id = ?').get(id) as SessionRecord | undefined;
+  const db = getDb();
+  return (db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) ??
+          db.prepare('SELECT * FROM sessions WHERE external_id = ?').get(id)) as SessionRecord | undefined;
 }
 
 export function getSessions(limit = 50): SessionRecord[] {
@@ -1340,9 +1346,10 @@ export function getSessions(limit = 50): SessionRecord[] {
 }
 
 export function getSessionMessages(sessionId: string): MessageRecord[] {
-  // LEFT JOIN agents so the dashboard can render @AgentName on cold-loaded messages
-  // (live SSE streams already include the name; this fills the gap on history reloads).
-  return getDb()
+  const db = getDb();
+  // Resolve external_id (e.g. "s-1042") to the internal UUID before querying messages.
+  const resolved = (db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(sessionId) as { id: string } | undefined)?.id ?? sessionId;
+  return db
     .prepare(`
       SELECT m.*, a.name AS agent_name
       FROM messages m
@@ -1350,7 +1357,7 @@ export function getSessionMessages(sessionId: string): MessageRecord[] {
       WHERE m.session_id = ?
       ORDER BY m.created_at ASC
     `)
-    .all(sessionId) as MessageRecord[];
+    .all(resolved) as MessageRecord[];
 }
 
 export function updateSessionTitle(sessionId: string, title: string): void {
