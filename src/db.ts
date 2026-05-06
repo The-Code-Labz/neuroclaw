@@ -32,8 +32,8 @@ function initSchema(database: Database.Database): void {
       parent_agent_id     TEXT REFERENCES agents(id),
       created_by_agent_id TEXT REFERENCES agents(id),
       expires_at          TEXT,
-      created_at          TEXT DEFAULT (datetime('now')),
-      updated_at          TEXT DEFAULT (datetime('now'))
+      created_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS sessions (
@@ -42,8 +42,8 @@ function initSchema(database: Database.Database): void {
       status        TEXT DEFAULT 'active',
       agent_id      TEXT REFERENCES agents(id),
       message_count INTEGER DEFAULT 0,
-      created_at    TEXT DEFAULT (datetime('now')),
-      updated_at    TEXT DEFAULT (datetime('now'))
+      created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS messages (
@@ -53,7 +53,7 @@ function initSchema(database: Database.Database): void {
       content     TEXT NOT NULL,
       agent_id    TEXT REFERENCES agents(id),
       tokens_used INTEGER DEFAULT 0,
-      created_at  TEXT DEFAULT (datetime('now'))
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS tasks (
@@ -64,8 +64,8 @@ function initSchema(database: Database.Database): void {
       priority    INTEGER DEFAULT 50,
       session_id  TEXT REFERENCES sessions(id),
       agent_id    TEXT REFERENCES agents(id),
-      created_at  TEXT DEFAULT (datetime('now')),
-      updated_at  TEXT DEFAULT (datetime('now'))
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS memories (
@@ -74,7 +74,7 @@ function initSchema(database: Database.Database): void {
       content    TEXT NOT NULL,
       type       TEXT DEFAULT 'general',
       importance INTEGER DEFAULT 5,
-      created_at TEXT DEFAULT (datetime('now'))
+      created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS audit_logs (
@@ -83,7 +83,7 @@ function initSchema(database: Database.Database): void {
       entity_type TEXT,
       entity_id   TEXT,
       details     TEXT,
-      created_at  TEXT DEFAULT (datetime('now'))
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS analytics_events (
@@ -91,7 +91,7 @@ function initSchema(database: Database.Database): void {
       event_type TEXT NOT NULL,
       data       TEXT,
       session_id TEXT,
-      created_at TEXT DEFAULT (datetime('now'))
+      created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS config_items (
@@ -99,7 +99,7 @@ function initSchema(database: Database.Database): void {
       value       TEXT NOT NULL,
       description TEXT,
       is_secret   INTEGER DEFAULT 0,
-      updated_at  TEXT DEFAULT (datetime('now'))
+      updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE TABLE IF NOT EXISTS hive_mind (
@@ -109,7 +109,7 @@ function initSchema(database: Database.Database): void {
       summary    TEXT NOT NULL,
       metadata   TEXT,
       run_id     TEXT REFERENCES runs(id),
-      created_at TEXT DEFAULT (datetime('now'))
+      created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     -- v2.0: Run grouping. One row per outermost user-message turn — ties together
@@ -133,7 +133,7 @@ function initSchema(database: Database.Database): void {
       total_output_tokens INTEGER NOT NULL DEFAULT 0,
       duration_ms         INTEGER,
       error_text          TEXT,
-      started_at          TEXT DEFAULT (datetime('now')),
+      started_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       ended_at            TEXT
     );
 
@@ -148,8 +148,8 @@ function initSchema(database: Database.Database): void {
       status        TEXT DEFAULT 'pending' CHECK(status IN ('pending','delivered','responded','failed')),
       session_id    TEXT,
       task_id       TEXT,
-      created_at    TEXT DEFAULT (datetime('now')),
-      updated_at    TEXT DEFAULT (datetime('now'))
+      created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     -- v1.4: long-term memory index. Mirrors notes that live in NeuroVault MCP.
@@ -166,7 +166,7 @@ function initSchema(database: Database.Database): void {
       session_id    TEXT REFERENCES sessions(id),
       vault_note_id TEXT,
       vault_path    TEXT,
-      created_at    TEXT DEFAULT (datetime('now')),
+      created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       last_accessed TEXT
     );
 
@@ -224,8 +224,8 @@ function initSchema(database: Database.Database): void {
       context_window  INTEGER,
       is_available    INTEGER NOT NULL DEFAULT 1,
       last_seen_at    TEXT,
-      created_at      TEXT DEFAULT (datetime('now')),
-      updated_at      TEXT DEFAULT (datetime('now'))
+      created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE INDEX IF NOT EXISTS idx_model_catalog_provider ON model_catalog(provider);
@@ -242,7 +242,7 @@ function initSchema(database: Database.Database): void {
       output_tokens INTEGER NOT NULL DEFAULT 0,
       agent_id      TEXT,
       session_id    TEXT,
-      created_at    TEXT DEFAULT (datetime('now'))
+      created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     CREATE INDEX IF NOT EXISTS idx_model_spend_session ON model_spend(session_id);
@@ -256,8 +256,8 @@ function initSchema(database: Database.Database): void {
       icon_glyph  TEXT NOT NULL DEFAULT '◈',
       color_token TEXT NOT NULL DEFAULT 'neon',
       sort_order  INTEGER NOT NULL DEFAULT 0,
-      created_at  TEXT DEFAULT (datetime('now')),
-      updated_at  TEXT DEFAULT (datetime('now'))
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
     -- v2.2: remote approval queue. Pending tool-call approvals are created
@@ -275,7 +275,7 @@ function initSchema(database: Database.Database): void {
       tool_input  TEXT NOT NULL,
       status      TEXT NOT NULL DEFAULT 'pending',
       reason      TEXT,
-      created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+      created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       resolved_at TEXT
     );
 
@@ -326,7 +326,7 @@ function runMigrations(database: Database.Database): void {
       memory_id    TEXT NOT NULL REFERENCES memory_index(id) ON DELETE CASCADE,
       name         TEXT NOT NULL,
       entity_type  TEXT,
-      created_at   TEXT DEFAULT (datetime('now'))
+      created_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     )`,
     'CREATE INDEX IF NOT EXISTS idx_memory_entities_memory ON memory_entities(memory_id)',
     'CREATE INDEX IF NOT EXISTS idx_memory_entities_name   ON memory_entities(name COLLATE NOCASE)',
@@ -337,9 +337,9 @@ function runMigrations(database: Database.Database): void {
       verb         TEXT NOT NULL,
       object       TEXT NOT NULL,
       confidence   REAL DEFAULT 0.7,
-      valid_from   TEXT DEFAULT (datetime('now')),
+      valid_from   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       valid_to     TEXT,                       -- nullable; null = still true
-      created_at   TEXT DEFAULT (datetime('now'))
+      created_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     )`,
     'CREATE INDEX IF NOT EXISTS idx_memory_rel_memory  ON memory_relationships(memory_id)',
     'CREATE INDEX IF NOT EXISTS idx_memory_rel_subject ON memory_relationships(subject COLLATE NOCASE)',
@@ -368,7 +368,7 @@ function runMigrations(database: Database.Database): void {
       default_agent_id    TEXT REFERENCES agents(id),
       enabled             INTEGER NOT NULL DEFAULT 1,
       created_by_agent_id TEXT REFERENCES agents(id),
-      created_at          TEXT DEFAULT (datetime('now')),
+      created_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       last_started_at     TEXT,
       status              TEXT NOT NULL DEFAULT 'idle',  -- idle | connecting | ready | error | disabled
       status_detail       TEXT,
@@ -382,7 +382,7 @@ function runMigrations(database: Database.Database): void {
       bot_id      TEXT NOT NULL REFERENCES discord_bots(id) ON DELETE CASCADE,
       channel_id  TEXT NOT NULL,                   -- Discord channel id
       agent_id    TEXT NOT NULL REFERENCES agents(id),
-      created_at  TEXT DEFAULT (datetime('now')),
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       UNIQUE (bot_id, channel_id)
     )`,
     'CREATE INDEX IF NOT EXISTS idx_discord_routes_bot ON discord_channel_routes(bot_id)',
@@ -416,7 +416,7 @@ function runMigrations(database: Database.Database): void {
       user_id       TEXT NOT NULL,
       voice_enabled INTEGER NOT NULL DEFAULT 1,
       reason        TEXT,
-      updated_at    TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       PRIMARY KEY (bot_id, user_id)
     )`,
 
@@ -439,8 +439,8 @@ function runMigrations(database: Database.Database): void {
       github_repo  TEXT,
       pinned       INTEGER NOT NULL DEFAULT 0,
       archived     INTEGER NOT NULL DEFAULT 0,
-      created_at   TEXT DEFAULT (datetime('now')),
-      updated_at   TEXT DEFAULT (datetime('now'))
+      created_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     )`,
     'CREATE INDEX IF NOT EXISTS idx_projects_pinned   ON projects(pinned DESC, created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_projects_archived ON projects(archived)',
@@ -482,8 +482,8 @@ function runMigrations(database: Database.Database): void {
       tools_cached   TEXT,
       tools_count    INTEGER NOT NULL DEFAULT 0,
       last_probed_at TEXT,
-      created_at     TEXT DEFAULT (datetime('now')),
-      updated_at     TEXT DEFAULT (datetime('now'))
+      created_at     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     )`,
     'CREATE INDEX IF NOT EXISTS idx_mcp_servers_enabled ON mcp_servers(enabled)',
 
@@ -911,7 +911,7 @@ export function getDiscordVoicePref(botId: string, userId: string): DiscordVoice
 export function setDiscordVoicePref(botId: string, userId: string, enabled: boolean, reason?: string | null): void {
   getDb().prepare(`
     INSERT INTO discord_voice_prefs (bot_id, user_id, voice_enabled, reason, updated_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
+    VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     ON CONFLICT(bot_id, user_id) DO UPDATE SET
       voice_enabled = excluded.voice_enabled,
       reason        = excluded.reason,
@@ -950,7 +950,7 @@ export function createArea(name: string, opts: { icon_glyph?: string; color_toke
 }
 
 export function updateArea(id: string, fields: Partial<Pick<AreaRecord, 'name' | 'icon_glyph' | 'color_token' | 'sort_order'>>): void {
-  const sets: string[] = ["updated_at = datetime('now')"];
+  const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const args: unknown[] = [];
   if (fields.name        !== undefined) { sets.push('name = ?');        args.push(fields.name); }
   if (fields.icon_glyph  !== undefined) { sets.push('icon_glyph = ?');  args.push(fields.icon_glyph); }
@@ -969,7 +969,7 @@ export function deleteArea(id: string): void {
 }
 
 export function setAgentArea(agentId: string, areaId: string | null): void {
-  getDb().prepare(`UPDATE agents SET area_id = ?, updated_at = datetime('now') WHERE id = ?`).run(areaId, agentId);
+  getDb().prepare(`UPDATE agents SET area_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(areaId, agentId);
   logAudit('agent_area_set', 'agent', agentId, { area_id: areaId });
 }
 
@@ -1078,7 +1078,7 @@ export function updateProject(
     data:         unknown;
   }>,
 ): void {
-  const sets: string[] = ["updated_at = datetime('now')"];
+  const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const args: unknown[] = [];
   if (fields.title       !== undefined) { sets.push('title = ?');       args.push(fields.title.trim()); }
   if (fields.description !== undefined) { sets.push('description = ?'); args.push(fields.description); }
@@ -1203,7 +1203,7 @@ export function updateAgentRecord(
     avatar_url?:      string | null;
   },
 ): void {
-  const sets: string[] = ["updated_at = datetime('now')"];
+  const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const params: unknown[] = [];
 
   if (fields.name          !== undefined) { sets.push('name = ?');          params.push(fields.name); }
@@ -1316,7 +1316,7 @@ export function createSession(agentId: string, title?: string): string {
   const id = randomUUID();
   getDb().prepare(`
     INSERT INTO sessions (id, title, agent_id) VALUES (?, ?, ?)
-  `).run(id, title ?? `Chat ${new Date().toLocaleString()}`, agentId);
+  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId);
   return id;
 }
 
@@ -1336,7 +1336,7 @@ export function getOrCreateSessionByExternalId(externalId: string, agentId: stri
   const id = randomUUID();
   db.prepare(`
     INSERT INTO sessions (id, title, agent_id, external_id) VALUES (?, ?, ?, ?)
-  `).run(id, title ?? `Discord ${new Date().toLocaleString()}`, agentId, externalId);
+  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId);
   return id;
 }
 
@@ -1368,7 +1368,7 @@ export function getSessionMessages(sessionId: string): MessageRecord[] {
 }
 
 export function updateSessionTitle(sessionId: string, title: string): void {
-  getDb().prepare(`UPDATE sessions SET title = ?, updated_at = datetime('now') WHERE id = ?`).run(title, sessionId);
+  getDb().prepare(`UPDATE sessions SET title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(title, sessionId);
 }
 
 export function deleteSession(sessionId: string): void {
@@ -1419,7 +1419,7 @@ export function mergeSessions(
       'SELECT COUNT(*) AS n FROM messages WHERE session_id = ?'
     ).get(keepSessionId) as { n: number };
     db.prepare(
-      `UPDATE sessions SET message_count = ?, updated_at = datetime('now') WHERE id = ?`
+      `UPDATE sessions SET message_count = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`
     ).run(countRow.n, keepSessionId);
 
     // Stamp external_id on the survivor only if it does not already have one.
@@ -1453,7 +1453,7 @@ export function saveMessage(
     INSERT INTO messages (id, session_id, role, content, agent_id) VALUES (?, ?, ?, ?, ?)
   `).run(id, sessionId, role, content, agentId ?? null);
   database.prepare(`
-    UPDATE sessions SET message_count = message_count + 1, updated_at = datetime('now') WHERE id = ?
+    UPDATE sessions SET message_count = message_count + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?
   `).run(sessionId);
 }
 
@@ -1550,7 +1550,7 @@ export interface EndRunPatch {
 
 export function endRun(runId: string, patch: EndRunPatch = {}): void {
   const sets: string[] = [
-    "ended_at = datetime('now')",
+    "ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
     "duration_ms = CAST((julianday('now') - julianday(started_at)) * 86400000 AS INTEGER)",
   ];
   const params: unknown[] = [];
@@ -1674,7 +1674,7 @@ export function updateAgentMessageResponse(
 ): void {
   getDb().prepare(`
     UPDATE agent_messages
-    SET response = ?, status = ?, task_id = ?, updated_at = datetime('now')
+    SET response = ?, status = ?, task_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE id = ?
   `).run(response, status, taskId ?? null, id);
 }
@@ -1807,7 +1807,7 @@ export function updateMcpServer(id: string, fields: Partial<{
   tools_count:    number;
   last_probed_at: string | null;
 }>): void {
-  const sets: string[] = ["updated_at = datetime('now')"];
+  const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const args: unknown[] = [];
   if (fields.name           !== undefined) { sets.push('name = ?');           args.push(sanitizeMcpServerName(fields.name)); }
   if (fields.url            !== undefined) { sets.push('url = ?');            args.push(fields.url.trim()); }
@@ -1888,7 +1888,7 @@ export function resolveApproval(
 ): void {
   getDb().prepare(`
     UPDATE approvals
-       SET status = ?, reason = ?, resolved_at = datetime('now')
+       SET status = ?, reason = ?, resolved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
      WHERE id = ?
   `).run(status, reason ?? null, id);
 }
@@ -1942,7 +1942,7 @@ export function setSpawnConfig(patch: Partial<SpawnConfig>): void {
   const db = getDb();
   const upsert = db.prepare(
     `INSERT INTO config_items (key, value, description) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')`,
   );
   const pairs: [SpawnConfigKey, string][] = [];
   if (patch.enabled       !== undefined) pairs.push(['spawn_enabled',        patch.enabled ? '1' : '0']);
