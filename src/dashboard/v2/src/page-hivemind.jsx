@@ -150,8 +150,11 @@ const TracesPanel = ({ search }) => {
 
             {isOpen && (
               <div style={{ borderTop: '1px dashed rgba(0,183,255,0.1)', padding: '8px 0' }}>
-                {runEvents.length === 0 && (
+                {events[run.id] === undefined && (
                   <div className="mono muted" style={{ padding: '10px 20px', fontSize: 11 }}>// loading events…</div>
+                )}
+                {events[run.id] !== undefined && runEvents.length === 0 && (
+                  <div className="mono muted" style={{ padding: '10px 20px', fontSize: 11 }}>// no hive events for this run</div>
                 )}
                 {runEvents.map((ev, i) => <TraceEventRow key={i} ev={ev}/>)}
               </div>
