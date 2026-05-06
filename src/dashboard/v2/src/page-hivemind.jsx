@@ -103,18 +103,13 @@ const TracesPanel = ({ search }) => {
   }, []);
 
   const toggle = (runId) => {
-    setExpanded(prev => {
-      const next = { ...prev, [runId]: !prev[runId] };
-      if (next[runId] && !events[runId]) {
-        fetch(`/api/runs/${runId}`, { credentials: 'same-origin' })
-          .then(r => r.ok ? r.json() : null)
-          .then(data => {
-            if (data?.events) setEvents(p => ({ ...p, [runId]: data.events }));
-          })
-          .catch(() => {});
-      }
-      return next;
-    });
+    const opening = !expanded[runId];
+    setExpanded(prev => ({ ...prev, [runId]: !prev[runId] }));
+    if (opening && events[runId] === undefined) {
+      window.NC_API.get(`/api/runs/${runId}`)
+        .then(data => setEvents(p => ({ ...p, [runId]: data?.events ?? [] })))
+        .catch(() => setEvents(p => ({ ...p, [runId]: [] })));
+    }
   };
 
   if (runs === null) return <div className="mono muted" style={{ padding: 30 }}>// loading traces…</div>;
@@ -141,7 +136,7 @@ const TracesPanel = ({ search }) => {
             >
               <span className="dot cyan pulse" style={{ flexShrink: 0 }}/>
               <span className="mono" style={{ fontWeight: 700, color: 'var(--neon-2)', fontSize: 12 }}>@{run.agent_name || 'unknown'}</span>
-              <span className="mono muted" style={{ fontSize: 11 }}>{new Date(run.started_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+              <span className="mono muted" style={{ fontSize: 11 }}>{new Date(run.started_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' })}</span>
               {durationMs !== null && <span className="tag cyan" style={{ fontSize: 9 }}>{(durationMs / 1000).toFixed(1)}s</span>}
               <span className="tag" style={{ fontSize: 9 }}>{run.event_count ?? '?'} events</span>
               <span style={{ flex: 1 }}/>
@@ -206,7 +201,7 @@ const TraceEventRow = ({ ev }) => {
     if (meta.text.length > 120) expandable = meta.text;
   }
 
-  const ts = new Date(ev.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const ts = new Date(ev.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
   return (
     <div style={{ padding: '5px 20px', borderBottom: '1px dashed rgba(0,183,255,0.04)' }}>

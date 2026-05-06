@@ -94,7 +94,7 @@ function mapAgent(a) {
     color:      a.temporary ? 'violet' : 'neon',
     desc:       a.description || '',
     caps,
-    expires:    a.expires_at ? `expires ${new Date(a.expires_at).toLocaleTimeString()}` : undefined,
+    expires:    a.expires_at ? `expires ${new Date(a.expires_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })}` : undefined,
     parent:     a.parent_agent_id ?? undefined,
     _raw:       a,
   };
@@ -351,16 +351,27 @@ async function refreshAll() {
     window.NC_DATA.COMMS = r.comms.map(mapComm);
   }
 
-  // ── LOGS (audit log → terminal viewer) ──
-  if (Array.isArray(r.logs)) {
-    window.NC_DATA.LOGS = r.logs.slice(0, 80).map(l => ({
+  // ── LOGS (audit log + hive trace events → terminal viewer) ──
+  {
+    const TRACE_SRCS = { agent_thought: 'agent-thought', tool_call: 'tool-call', tool_result: 'tool-result', agent_response: 'agent-response' };
+    const auditLogs = Array.isArray(r.logs) ? r.logs.slice(0, 80).map(l => ({
       t:   (l.created_at || '').slice(11, 19) || '—',
       lvl: (l.action || '').toUpperCase().includes('DENY') ? 'WARN'
          : (l.action || '').toUpperCase().includes('ERROR') ? 'ERROR'
          : 'INFO',
       src: l.entity_type || 'audit',
       msg: l.action + (l.details ? ' ' + l.details : ''),
-    }));
+    })) : window.NC_DATA.LOGS || [];
+    const traceLogs = Array.isArray(r.hive) ? r.hive
+      .filter(e => TRACE_SRCS[e.action])
+      .slice(0, 40)
+      .map(e => ({
+        t:   (e.created_at || '').slice(11, 19) || '—',
+        lvl: 'DEBUG',
+        src: TRACE_SRCS[e.action],
+        msg: e.summary || '',
+      })) : [];
+    window.NC_DATA.LOGS = [...traceLogs, ...auditLogs].slice(0, 100);
   }
 
   // ── PROVIDERS (synthesized from status + claude + agents) ──
@@ -501,7 +512,7 @@ window.NC_LIVE = {
         await refreshAll();
         const a = window.NC_DATA.AGENTS?.length ?? 0;
         const s = window.NC_DATA.SESSIONS?.length ?? 0;
-        setStatus(`LIVE · ${a} agents · ${s} sess · ${new Date().toTimeString().slice(0,8)}`, '#00f5d4');
+        setStatus(`LIVE · ${a} agents · ${s} sess · ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })}`, '#00f5d4');
       } catch (err) {
         lastError = err;
         console.warn('[NC_LIVE] tick failed:', err);

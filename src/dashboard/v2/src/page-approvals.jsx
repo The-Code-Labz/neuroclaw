@@ -57,7 +57,7 @@ const Approvals = () => {
 
   const fmtTime = (iso) => {
     if (!iso) return '—';
-    return new Date(iso).toLocaleTimeString();
+    return new Date(iso).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true });
   };
 
   const statusColor = (s) =>

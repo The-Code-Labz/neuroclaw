@@ -176,7 +176,7 @@ const MCP = () => {
               </div>
               <div className="muted mono" style={{ fontSize: 10, marginTop: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {s.url}
-                {s.last_probed_at && <span> · probed {new Date(s.last_probed_at).toLocaleTimeString()}</span>}
+                {s.last_probed_at && <span> · probed {new Date(s.last_probed_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })}</span>}
               </div>
               {s.status === 'error' && s.status_detail && (
                 <div className="mono" style={{ fontSize: 10, color: 'var(--danger)', marginTop: 4 }}>// {s.status_detail}</div>

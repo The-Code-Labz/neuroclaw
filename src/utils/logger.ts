@@ -1,7 +1,18 @@
+import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 
 type LogLevel = 'info' | 'warn' | 'error' | 'debug';
+
+export interface ParsedLogLine {
+  t:   string;
+  lvl: string;
+  src: string;
+  msg: string;
+}
+
+export const logEvents = new EventEmitter();
+logEvents.setMaxListeners(50);
 
 const COLORS: Record<LogLevel, string> = {
   info:  '\x1b[36m',  // cyan
@@ -23,12 +34,28 @@ function ensureLogDir() {
   } catch { /* non-fatal */ }
 }
 
-function log(level: LogLevel, message: string, data?: unknown): void {
-  const timestamp = new Date().toISOString();
-  const dataStr   = data !== undefined ? ' ' + JSON.stringify(data) : '';
-  const plain     = `[${timestamp}] [${level.toUpperCase()}] ${message}${dataStr}`;
+function laTimestamp(): string {
+  return new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles', hour12: true });
+}
 
-  // Colorized terminal output
+function extractSrc(msg: string): string {
+  const m = msg.match(/^([a-z][a-z0-9\-/]+):/i);
+  return m ? m[1].slice(0, 18) : 'system';
+}
+
+function parseLine(line: string): ParsedLogLine {
+  // Format: [2026-05-05 18:08:15] [INFO] task-monitor: message {...}
+  const m = line.match(/^\[([^\]]+)\]\s+\[([A-Z]+)\]\s+(.*)$/);
+  if (!m) return { t: '—', lvl: 'INFO', src: 'system', msg: line };
+  const [, t, lvl, rest] = m;
+  return { t: t.trim(), lvl, src: extractSrc(rest), msg: rest };
+}
+
+function log(level: LogLevel, message: string, data?: unknown): void {
+  const t       = laTimestamp();
+  const dataStr = data !== undefined ? ' ' + JSON.stringify(data) : '';
+  const plain   = `[${t}] [${level.toUpperCase()}] ${message}${dataStr}`;
+
   const isError = level === 'error' || level === 'warn';
   const stream  = isError ? process.stderr : process.stdout;
   const isTTY   = stream.isTTY ?? false;
@@ -38,10 +65,29 @@ function log(level: LogLevel, message: string, data?: unknown): void {
     stream.write(plain + '\n');
   }
 
-  // File output (best-effort)
   ensureLogDir();
   if (logDirReady) {
     try { fs.appendFileSync(LOG_FILE, plain + '\n'); } catch { /* non-fatal */ }
+  }
+
+  try {
+    logEvents.emit('line', {
+      t,
+      lvl: level.toUpperCase(),
+      src: extractSrc(message),
+      msg: message + dataStr,
+    } satisfies ParsedLogLine);
+  } catch { /* never crash on emit */ }
+}
+
+export function readRecentLogLines(n: number): ParsedLogLine[] {
+  try {
+    if (!fs.existsSync(LOG_FILE)) return [];
+    const content = fs.readFileSync(LOG_FILE, 'utf8');
+    const lines   = content.split('\n').filter(Boolean);
+    return lines.slice(-n).map(parseLine);
+  } catch {
+    return [];
   }
 }
 

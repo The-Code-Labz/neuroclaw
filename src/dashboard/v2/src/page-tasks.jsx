@@ -187,8 +187,19 @@ const TaskEditModal = ({ open, task, projects, agents, onClose, onSaved }) => {
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 14 }}>
-          <div>
+          <div style={{ display: 'flex', gap: 8 }}>
             {task && <button className="nc-btn ghost" style={{ color: 'var(--danger)' }} onClick={archive} disabled={busy}>Archive</button>}
+            {task && <button className="nc-btn ghost" style={{ color: 'var(--danger)', borderColor: 'rgba(255,59,48,0.4)' }} onClick={async () => {
+              if (!confirm(`Permanently delete "${task.title}"? This cannot be undone.`)) return;
+              setBusy(true);
+              try {
+                const r = await fetch('/api/tasks/' + task.id, { method: 'DELETE', credentials: 'same-origin' });
+                if (!r.ok) throw new Error(`${r.status}`);
+                await window.NC_LIVE.refresh();
+                onClose();
+              } catch (e) { setErr(e.message); }
+              finally { setBusy(false); }
+            }} disabled={busy}>Delete</button>}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
             <button className="nc-btn ghost" onClick={onClose}>Cancel</button>
@@ -301,10 +312,43 @@ const Tasks = () => {
 
   // Project switcher: '' = all projects, otherwise project id
   const [activeProject, setActiveProject] = React.useState('');
-  const [view, setView] = React.useState('board'); // 'board' | 'table'
+  const [view, setView] = React.useState('board'); // 'board' | 'table' | 'archive'
   const [filter, setFilter]   = React.useState('');
   const [taskModal, setTaskModal] = React.useState({ open: false, task: null });
   const [projectModal, setProjectModal] = React.useState({ open: false, project: null });
+
+  // Archive view state — fetched on demand, not part of the main NC_DATA refresh
+  const [archivedTasks, setArchivedTasks] = React.useState([]);
+  const [archiveLoading, setArchiveLoading] = React.useState(false);
+  const [archiveErr, setArchiveErr] = React.useState(null);
+
+  const loadArchive = React.useCallback(async () => {
+    setArchiveLoading(true); setArchiveErr(null);
+    try {
+      const res = await fetch('/api/tasks?include_archived=1', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error(`${res.status}`);
+      const rows = await res.json();
+      setArchivedTasks((Array.isArray(rows) ? rows : []).filter(t => t.archived));
+    } catch (e) { setArchiveErr(e.message); }
+    finally { setArchiveLoading(false); }
+  }, []);
+
+  React.useEffect(() => {
+    if (view === 'archive') loadArchive();
+  }, [view]);
+
+  const unarchive = async (task) => {
+    try {
+      const r = await fetch('/api/tasks/' + task.id, {
+        method: 'PATCH', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      });
+      if (!r.ok) throw new Error(`${r.status}`);
+      await window.NC_LIVE.refresh();
+      loadArchive();
+    } catch (e) { alert('Unarchive failed: ' + e.message); }
+  };
 
   // Pick a default project once projects load (pinned ones float first).
   React.useEffect(() => {
@@ -375,7 +419,7 @@ const Tasks = () => {
   const activeProjectObj = projects.find(p => p.id === activeProject);
 
   return (
-    <div>
+    <div style={{ display: 'flex', flexDirection: 'column', minHeight: 'calc(100vh - 56px - 32px - 44px)' }}>
       <PageHeader
         title="Mission Control"
         subtitle="// projects · tasks · drag to move · click to edit"
@@ -413,11 +457,13 @@ const Tasks = () => {
         <span style={{ flex: 1 }}/>
         <input className="nc-input" placeholder="filter title / feature / assignee" value={filter} onChange={e => setFilter(e.target.value)} style={{ maxWidth: 240 }}/>
         <div style={{ display: 'flex', gap: 0, border: '1px solid var(--line)' }}>
-          <button className={`nc-btn ${view === 'board' ? 'primary' : 'ghost'}`} onClick={() => setView('board')} style={{ borderRadius: 0 }}>Board</button>
-          <button className={`nc-btn ${view === 'table' ? 'primary' : 'ghost'}`} onClick={() => setView('table')} style={{ borderRadius: 0 }}>Table</button>
+          <button className={`nc-btn ${view === 'board'   ? 'primary' : 'ghost'}`} onClick={() => setView('board')}   style={{ borderRadius: 0 }}>Board</button>
+          <button className={`nc-btn ${view === 'table'   ? 'primary' : 'ghost'}`} onClick={() => setView('table')}   style={{ borderRadius: 0 }}>Table</button>
+          <button className={`nc-btn ${view === 'archive' ? 'primary' : 'ghost'}`} onClick={() => setView('archive')} style={{ borderRadius: 0 }}>Archive</button>
         </div>
       </div>
 
+      <div style={{ flex: 1 }}>
       {view === 'board' && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10 }}>
           {STATUS_COLS.map(c => {
@@ -483,8 +529,224 @@ const Tasks = () => {
         </div>
       )}
 
+      {view === 'archive' && (
+        <div className="nc-panel" style={{ padding: 0, overflow: 'auto' }}>
+          <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 10 }}>
+            <span className="label-tiny muted">ARCHIVED TASKS</span>
+            <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={loadArchive} disabled={archiveLoading}>
+              {archiveLoading ? '…' : 'Reload'}
+            </button>
+            {archiveErr && <span className="mono dangerc" style={{ fontSize: 10 }}>// {archiveErr}</span>}
+            <span className="mono muted" style={{ fontSize: 10, marginLeft: 'auto' }}>{archivedTasks.length} archived</span>
+          </div>
+          {archiveLoading ? (
+            <div className="mono muted" style={{ padding: 24, textAlign: 'center', fontSize: 11 }}>// loading…</div>
+          ) : archivedTasks.length === 0 ? (
+            <div className="mono muted" style={{ padding: 24, textAlign: 'center', fontSize: 11 }}>// no archived tasks</div>
+          ) : (
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontFamily: 'var(--mono)', fontSize: 11 }}>
+              <thead>
+                <tr style={{ background: 'rgba(0,183,255,0.06)', textAlign: 'left' }}>
+                  {['Title', 'Project', 'Status', 'Priority', 'Assignee', 'Feature', 'Archived At', ''].map(h => (
+                    <th key={h} style={{ padding: '8px 10px', borderBottom: '1px solid var(--line-soft)', fontSize: 10, color: 'var(--text-soft)' }}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {archivedTasks.map(t => {
+                  const proj = projects.find(p => p.id === t.project_id);
+                  const pTone = PRIORITY_TONE[t.priority_level] || 'muted';
+                  return (
+                    <tr key={t.id} style={{ borderBottom: '1px dashed rgba(0,183,255,0.06)', opacity: 0.75 }}>
+                      <td style={{ padding: '8px 10px', color: 'var(--text)' }}>{t.title}</td>
+                      <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{proj?.title || <span className="muted">—</span>}</td>
+                      <td style={{ padding: '8px 10px' }}><span className="tag" style={{ fontSize: 9 }}>{t.status}</span></td>
+                      <td style={{ padding: '8px 10px' }}><span className={`tag ${pTone}`} style={{ fontSize: 9 }}>{t.priority_level || 'medium'}</span></td>
+                      <td style={{ padding: '8px 10px' }}>{t.assignee || '—'}</td>
+                      <td style={{ padding: '8px 10px' }}>{t.feature ? '#' + t.feature : <span className="muted">—</span>}</td>
+                      <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{(t.archived_at || '').slice(0, 16).replace('T', ' ') || '—'}</td>
+                      <td style={{ padding: '8px 10px' }}>
+                        <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 8px' }} onClick={() => unarchive(t)}>Unarchive</button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
       <TaskEditModal open={taskModal.open} task={taskModal.task} projects={projects} agents={agents} onClose={() => setTaskModal({ open: false, task: null })}/>
       <ProjectModal  open={projectModal.open} project={projectModal.project} onClose={() => setProjectModal({ open: false, project: null })}/>
+      </div>
+
+      <AgentActivityPanel />
+    </div>
+  );
+};
+
+/* ── Agent Activity Panel (Paperclip-style transcript at bottom of Tasks) ── */
+const ACTION_META = {
+  auto_route:          { icon: '⇢', tone: 'cyan',   label: 'routed' },
+  route_fallback:      { icon: '⇢', tone: 'amber',  label: 'fallback route' },
+  manual_delegation:   { icon: '⇢', tone: 'blue',   label: 'delegated' },
+  spawn_request:       { icon: '⊕', tone: 'violet', label: 'spawn request' },
+  spawn_success:       { icon: '⊕', tone: 'violet', label: 'spawned' },
+  spawn_denied:        { icon: '✗', tone: 'amber',  label: 'spawn denied' },
+  agent_spawned:       { icon: '⊕', tone: 'violet', label: 'agent spawned' },
+  agent_expired:       { icon: '○', tone: 'muted',  label: 'agent expired' },
+  task_created:        { icon: '⊞', tone: 'cyan',   label: 'task created' },
+  task_updated:        { icon: '✎', tone: 'blue',   label: 'task updated' },
+  agent_activated:     { icon: '●', tone: 'green',  label: 'activated' },
+  agent_deactivated:   { icon: '○', tone: 'muted',  label: 'deactivated' },
+  mcp_agent_call_ok:   { icon: '✓', tone: 'green',  label: 'mcp ok' },
+  mcp_agent_call_failed: { icon: '✗', tone: 'red',  label: 'mcp failed' },
+  spawn_evaluated:     { icon: '◈', tone: 'violet', label: 'spawn eval' },
+};
+
+const TONE_COLOR = {
+  cyan: 'var(--neon)', blue: 'var(--neon-2)', violet: 'var(--violet)',
+  amber: 'var(--amber)', green: 'var(--green)', red: 'var(--danger)', muted: 'var(--muted)',
+};
+
+const AgentActivityPanel = () => {
+  const [open,    setOpen]    = React.useState(true);
+  const [entries, setEntries] = React.useState([]);
+  const [loading, setLoading] = React.useState(false);
+  const [paused,  setPaused]  = React.useState(false);
+  const [bufLen,  setBufLen]  = React.useState(0);
+
+  const pausedRef  = React.useRef(false);
+  const bufRef     = React.useRef([]);
+  const scrollRef  = React.useRef(null);
+
+  const mapRow = (r) => ({
+    id:      r.id,
+    action:  r.action,
+    agent:   r.agent_name || r.agent_id?.slice(0, 8) || '?',
+    summary: r.summary || '',
+    t:       r.created_at
+               ? new Date(r.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })
+               : '—',
+    meta:    (() => { try { return JSON.parse(r.metadata || '{}'); } catch { return {}; } })(),
+  });
+
+  const fetchHive = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const rows = await window.NC_API.get('/api/hive?limit=100');
+      setEntries((Array.isArray(rows) ? rows : []).map(mapRow).reverse());
+    } catch { /* ignore */ }
+    finally { setLoading(false); }
+  }, []);
+
+  // Initial load
+  React.useEffect(() => { fetchHive(); }, [fetchHive]);
+
+  // Auto-scroll to bottom when live
+  React.useEffect(() => {
+    if (!paused && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [entries.length, paused]);
+
+  // Live SSE stream from /api/hive/stream
+  React.useEffect(() => {
+    let es;
+    try {
+      es = new EventSource('/api/hive/stream');
+      es.onmessage = (e) => {
+        try {
+          const ev = JSON.parse(e.data);
+          if (ev.type !== 'hive_event') return;
+          const entry = mapRow(ev.event);
+          if (pausedRef.current) {
+            bufRef.current.push(entry);
+            setBufLen(bufRef.current.length);
+          } else {
+            setEntries(prev => [...prev.slice(-300), entry]);
+          }
+        } catch { /* ignore */ }
+      };
+      es.onerror = () => {};
+    } catch { /* SSE not supported */ }
+    return () => { try { es?.close(); } catch { /* ignore */ } };
+  }, []);
+
+  const togglePause = (e) => {
+    e.stopPropagation();
+    const next = !paused;
+    pausedRef.current = next;
+    setPaused(next);
+    if (!next && bufRef.current.length > 0) {
+      setEntries(prev => [...prev, ...bufRef.current].slice(-300));
+      bufRef.current = [];
+      setBufLen(0);
+    }
+  };
+
+  return (
+    <div className="nc-panel glow" style={{
+      marginTop: 16, padding: 0,
+      flex: open ? '1' : 'none',
+      height: open ? undefined : 32,
+      minHeight: open ? 160 : 32,
+      overflow: 'hidden',
+      transition: 'flex 0.2s ease, min-height 0.2s ease',
+      display: 'flex', flexDirection: 'column',
+    }}>
+      {/* Header */}
+      <div onClick={() => setOpen(o => !o)} style={{
+        padding: '0 14px', height: 32, flex: 'none',
+        display: 'flex', alignItems: 'center', gap: 10,
+        cursor: 'pointer', userSelect: 'none',
+        borderBottom: open ? '1px solid var(--line-soft)' : 'none',
+      }}>
+        <span className="label-tiny" style={{ color: 'var(--neon)' }}>AGENT ACTIVITY</span>
+        <span className="tag cyan" style={{ fontSize: 9, padding: '1px 5px' }}>{entries.length}</span>
+        {loading && <span className="dot cyan pulse" style={{ width: 6, height: 6 }}/>}
+        {!paused && open && <span className="dot cyan pulse" style={{ width: 5, height: 5 }}/>}
+        <span style={{ flex: 1 }}/>
+        {open && (
+          <button
+            className={`nc-btn ghost${paused ? ' amber' : ''}`}
+            style={{ fontSize: 10, padding: '2px 8px', color: paused ? 'var(--amber)' : undefined }}
+            onClick={togglePause}
+          >
+            {paused ? `▶ Resume (${bufLen} new)` : '⏸ Pause'}
+          </button>
+        )}
+        <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 8px' }}
+                onClick={e => { e.stopPropagation(); fetchHive(); }}>Refresh</button>
+        <span className="mono muted" style={{ fontSize: 10 }}>{open ? '▾' : '▸'}</span>
+      </div>
+
+      {/* Entries */}
+      {open && (
+        <div ref={scrollRef} style={{ flex: 1, overflow: 'auto', padding: '6px 16px', display: 'flex', flexDirection: 'column', gap: 1 }}>
+          {entries.length === 0 && (
+            <div className="mono muted" style={{ fontSize: 10, paddingTop: 8 }}>// no agent activity yet</div>
+          )}
+          {entries.map((e, i) => {
+            const meta  = ACTION_META[e.action] || { icon: '·', tone: 'muted', label: e.action };
+            const color = TONE_COLOR[meta.tone] || 'var(--muted)';
+            return (
+              <div key={e.id || i} style={{ display: 'flex', alignItems: 'baseline', gap: 8, padding: '2px 0', borderBottom: '1px dashed rgba(0,183,255,0.04)' }}>
+                <span style={{ color, fontSize: 10, fontFamily: 'var(--mono)', flexShrink: 0, width: 12, textAlign: 'center' }}>{meta.icon}</span>
+                <span className="mono" style={{ fontSize: 9, color: 'var(--muted)', flexShrink: 0, width: 70 }}>{e.t}</span>
+                <span className="mono" style={{ fontSize: 10, color, flexShrink: 0 }}>{meta.label}</span>
+                <span className="mono" style={{ fontSize: 10, color: 'var(--neon)', flexShrink: 0 }}>{e.agent}</span>
+                {e.summary && (
+                  <span className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    · {e.summary.slice(0, 120)}
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };

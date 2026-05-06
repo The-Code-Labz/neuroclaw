@@ -227,7 +227,7 @@ const Chat = () => {
 
     const userMsg = {
       kind: 'user', who: 'You',
-      t: new Date().toTimeString().slice(0, 8),
+      t: new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }),
       body: text || (attachments.length > 0 ? `[${attachments.length} image${attachments.length === 1 ? '' : 's'}]` : ''),
       attachments,
       slashSkill,
