@@ -24,6 +24,7 @@ import {
   GatewayIntentBits,
   Partials,
   type Message,
+  type VoiceState,
   ChannelType,
 } from 'discord.js';
 import { config } from '../config';
@@ -39,6 +40,7 @@ import {
 } from '../db';
 import { transcribe } from '../audio/transcribe';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
+import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -585,6 +587,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.DirectMessages,
       GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.GuildVoiceStates,
     ],
     partials: [Partials.Channel],
   });
@@ -614,6 +617,18 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     handleMessage(bot, msg).catch(err => logger.error('discord-bot: handler crashed', { botId: row.id, err: (err as Error).message }));
   });
 
+  client.on('voiceStateUpdate', (oldState: VoiceState, newState: VoiceState) => {
+    const ctx: BotVoiceContext = {
+      botId:  bot.row.id,
+      client: bot.client,
+      routes: bot.routes,
+      row:    bot.row,
+    };
+    handleVoiceStateUpdate(ctx, oldState, newState).catch(err =>
+      logger.error('discord-bot: voice handler crashed', { botId: row.id, err: (err as Error).message }),
+    );
+  });
+
   client.on('error', (err) => {
     logger.error('discord-bot: gateway error', { botId: row.id, err: err.message });
     updateDiscordBot(row.id, { status: 'error', status_detail: err.message.slice(0, 240) });
@@ -634,6 +649,7 @@ async function stopBot(botId: string): Promise<void> {
   const bot = running.get(botId);
   if (!bot) return;
   running.delete(botId);
+  destroyBotSessions(botId);
   try { await bot.client.destroy(); } catch { /* ignore */ }
   updateDiscordBot(botId, { status: 'idle', status_detail: null });
   logger.info('discord-bot: stopped', { botId });
