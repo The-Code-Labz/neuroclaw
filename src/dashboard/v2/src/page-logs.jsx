@@ -1,43 +1,148 @@
-/* Logs (live-wired) */
+/* Logs — live tail of logs/neuroclaw.log with pause/resume */
 const Logs = () => {
-  const { LOGS } = window.NC_DATA;
-  const [lvl, setLvl] = React.useState('ALL');
-  const [grep, setGrep] = React.useState('');
-  const all = LOGS || [];
-  const list = all
-    .filter(l => lvl === 'ALL' || l.lvl === lvl)
-    .filter(l => !grep || ((l.msg || '') + ' ' + (l.src || '')).toLowerCase().includes(grep.toLowerCase()));
-  const colorOf = lv => lv === 'ERROR' ? 'var(--danger)' : lv === 'WARN' ? 'var(--amber)' : lv === 'AUDIT' ? 'var(--violet)' : 'var(--neon-2)';
+  const [lines,  setLines]  = React.useState([]);
+  const [paused, setPaused] = React.useState(false);
+  const [lvl,    setLvl]    = React.useState('ALL');
+  const [grep,   setGrep]   = React.useState('');
+  const [bufLen, setBufLen] = React.useState(0);
+
+  const pausedRef = React.useRef(false);
+  const bufRef    = React.useRef([]);
+  const bottomRef = React.useRef(null);
+
+  // Fetch last 100 lines on mount
+  React.useEffect(() => {
+    fetch('/api/logs/tail?limit=100', { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : [])
+      .then(data => { if (Array.isArray(data)) setLines(data); })
+      .catch(() => {});
+  }, []);
+
+  // SSE live stream
+  React.useEffect(() => {
+    let es;
+    try {
+      es = new EventSource('/api/logs/stream');
+      es.onmessage = (e) => {
+        try {
+          const ev = JSON.parse(e.data);
+          if (ev.type !== 'line') return;
+          if (pausedRef.current) {
+            bufRef.current.push(ev.line);
+            setBufLen(bufRef.current.length);
+          } else {
+            setLines(prev => [...prev.slice(-300), ev.line]);
+          }
+        } catch { /* ignore */ }
+      };
+      es.onerror = () => {};
+    } catch { /* SSE not supported */ }
+    return () => { if (es) es.close(); };
+  }, []);
+
+  // Auto-scroll to bottom when live
+  React.useEffect(() => {
+    if (!paused && bottomRef.current) {
+      bottomRef.current.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [lines, paused]);
+
+  const togglePause = () => {
+    const next = !paused;
+    pausedRef.current = next;
+    setPaused(next);
+    if (!next && bufRef.current.length > 0) {
+      setLines(prev => [...prev, ...bufRef.current].slice(-300));
+      bufRef.current = [];
+      setBufLen(0);
+    }
+  };
+
+  const colorOf = (lv, src) => {
+    if (lv === 'DEBUG' && src && (src.startsWith('agent-thought') || src.startsWith('tool-result'))) return 'var(--violet)';
+    return ({
+      ERROR: 'var(--danger)',
+      WARN:  'var(--amber)',
+      DEBUG: 'var(--muted)',
+    }[lv] || 'var(--neon-2)');
+  };
+
+  const filtered = lines
+    .filter(l => {
+      if (lvl === 'ALL') return true;
+      if (lvl === 'TRACE') return l.lvl === 'DEBUG' && (l.src.startsWith('agent-thought') || l.src.startsWith('tool-result'));
+      return l.lvl === lvl;
+    })
+    .filter(l => !grep || (l.msg + ' ' + l.src).toLowerCase().includes(grep.toLowerCase()));
+
   return (
     <div>
-      <PageHeader title="Logs" subtitle="// audit · exec · mcp · provider · memory" right={<>
-        <input className="nc-input" placeholder="grep..." value={grep} onChange={e => setGrep(e.target.value)} style={{ width: 200 }}/>
-        <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>
-      </>}/>
+      <PageHeader
+        title="Logs"
+        subtitle="// live tail · America/Los_Angeles · last 100 lines"
+        right={<>
+          <input
+            className="nc-input"
+            placeholder="grep..."
+            value={grep}
+            onChange={e => setGrep(e.target.value)}
+            style={{ width: 200 }}
+          />
+          <button className="nc-btn primary" onClick={togglePause}>
+            <Icon name={paused ? 'bolt' : 'pause'} size={12}/>
+            {' '}{paused ? `Resume (${bufLen} new)` : 'Pause'}
+          </button>
+        </>}
+      />
 
-      <div style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
-        {['ALL','INFO','WARN','ERROR','AUDIT'].map(l => (
-          <span key={l} onClick={() => setLvl(l)} className={`tag ${lvl === l ? 'blue' : ''}`} style={{ cursor: 'pointer' }}>{l}</span>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 12, alignItems: 'center' }}>
+        {['ALL','INFO','WARN','ERROR','DEBUG','TRACE'].map(l => (
+          <span
+            key={l}
+            onClick={() => setLvl(l)}
+            className={`tag ${lvl === l ? 'blue' : ''}`}
+            style={{ cursor: 'pointer' }}
+          >{l}</span>
         ))}
         <span style={{ flex: 1 }}/>
-        <span className="tag muted">stream · 32k lines/min</span>
+        {paused
+          ? <span className="tag amber">PAUSED · {bufLen} buffered</span>
+          : <span className="tag cyan"><span className="dot cyan pulse" style={{ marginRight: 4 }}/>LIVE</span>
+        }
       </div>
 
       <div className="nc-panel glow" style={{ padding: 0, position: 'relative', overflow: 'hidden' }}>
         <div className="scan-line"/>
         <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between' }}>
-          <div className="mono neonc" style={{ fontSize: 11 }}>$ tail -f /var/log/neuroclaw/*.log</div>
-          <div className="mono muted" style={{ fontSize: 10 }}>{list.length} of {all.length} lines</div>
+          <div className="mono neonc" style={{ fontSize: 11 }}>$ tail -f logs/neuroclaw.log</div>
+          <div className="mono muted" style={{ fontSize: 10 }}>{filtered.length} of {lines.length} lines</div>
         </div>
-        <div style={{ background: 'rgba(0,4,12,0.7)', padding: '10px 14px', maxHeight: 540, overflow: 'auto' }}>
-          {list.map((l, i) => (
-            <div key={i} className="mono" style={{ display: 'grid', gridTemplateColumns: '120px 60px 80px 1fr', gap: 12, padding: '4px 0', fontSize: 11, lineHeight: 1.5, borderBottom: '1px dashed rgba(0,183,255,0.04)' }}>
+
+        <div style={{ background: 'rgba(0,4,12,0.7)', padding: '10px 14px', maxHeight: 560, overflow: 'auto' }}>
+          {filtered.length === 0 && (
+            <div className="mono muted" style={{ padding: '20px 0', fontSize: 11 }}>// no log lines match</div>
+          )}
+          {filtered.map((l, i) => (
+            <div
+              key={i}
+              className="mono"
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '160px 58px 120px 1fr',
+                gap: 10,
+                padding: '3px 0',
+                fontSize: 11,
+                lineHeight: 1.5,
+                borderBottom: '1px dashed rgba(0,183,255,0.04)',
+              }}
+            >
               <span className="muted">{l.t}</span>
-              <span style={{ color: colorOf(l.lvl), fontWeight: 700 }}>{l.lvl}</span>
-              <span className="neonc">[{l.src}]</span>
-              <span style={{ color: 'var(--text-soft)' }}>{l.msg}</span>
+              <span style={{ color: colorOf(l.lvl, l.src), fontWeight: 700 }}>{l.lvl}</span>
+              <span className="neonc" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>[{l.src}]</span>
+              <span style={{ color: 'var(--text-soft)', wordBreak: 'break-word' }}>{l.msg}</span>
             </div>
           ))}
+          <div ref={bottomRef}/>
           <div className="mono neonc" style={{ paddingTop: 6, fontSize: 11 }}>$ <span className="blink">▌</span></div>
         </div>
       </div>
