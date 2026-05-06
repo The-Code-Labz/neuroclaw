@@ -219,6 +219,12 @@ export const config = {
       maxReplyChars:  parseInt(process.env.DISCORD_MAX_REPLY_CHARS ?? '1900', 10),
     };
   },
+  get voice() {
+    return {
+      silenceThresholdMs: parseInt(process.env.VOICE_SILENCE_THRESHOLD_MS ?? '500', 10),
+      maxUtteranceSec:    parseInt(process.env.VOICE_MAX_UTTERANCE_SEC    ?? '30',  10),
+    };
+  },
   get audio() {
     const elevenKey = process.env.ELEVENLABS_API_KEY?.trim();
     return {

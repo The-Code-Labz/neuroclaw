@@ -512,6 +512,11 @@ function runMigrations(database: Database.Database): void {
     // losing conversation history. UNIQUE so a mis-fire never creates duplicates.
     'ALTER TABLE sessions ADD COLUMN external_id TEXT',
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_external ON sessions(external_id)',
+
+    // v2.4: per-bot voice-channel-join toggle. Defaults to 1 (enabled) so
+    // existing bots gain voice channel capability without manual config.
+    // Set to 0 to keep a bot text-only even when voice routes are configured.
+    'ALTER TABLE discord_bots ADD COLUMN voice_channel_enabled INTEGER DEFAULT 1',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -763,7 +768,8 @@ export interface DiscordBotRow {
   bot_user_id:          string | null;
   bot_user_tag:         string | null;
   auto_reply_guilds:    string | null;     // JSON array of Discord guild ids
-  voice_enabled:        number;            // 0/1; gates whether replies attach synthesized audio
+  voice_enabled:         number;            // 0/1; gates whether replies attach synthesized audio
+  voice_channel_enabled: number;            // 0/1; gates whether bot joins voice channels
 }
 
 /** Parse the JSON-encoded auto_reply_guilds column. Returns [] for null/invalid. */
