@@ -1,0 +1,379 @@
+// Voice channel support for NeuroClaw Discord bots.
+//
+// Each routed voice channel gets a VoiceSession — one per bot per guild.
+// Sessions are created when the first non-bot user joins a routed channel
+// and destroyed when the last user leaves. Each user's speech is transcribed
+// independently and forwarded to the assigned agent via the /api/chat SSE
+// endpoint, with the reply played back as TTS audio in the channel.
+
+import {
+  joinVoiceChannel,
+  createAudioPlayer,
+  createAudioResource,
+  AudioPlayerStatus,
+  VoiceConnectionStatus,
+  EndBehaviorType,
+  entersState,
+  VoiceConnection,
+  AudioPlayer,
+} from '@discordjs/voice';
+import { OpusEncoder } from '@discordjs/opus';
+import { VoiceState, ChannelType, Client } from 'discord.js';
+import { Readable } from 'stream';
+import { transcribe } from '../audio/transcribe';
+import { synthesize, resolveAgentVoice } from '../audio/tts';
+import { getAgentById, getOrCreateSessionByExternalId, listDiscordRoutes } from '../db';
+import { config } from '../config';
+import { logger } from '../utils/logger';
+
+// ── Types ──────────────────────────────────────────────────────────────────
+
+export interface BotVoiceContext {
+  botId:  string;
+  client: Client;
+  routes: Map<string, { agentId: string }>;
+  row:    { id: string; name: string; voice_channel_enabled: number };
+}
+
+// ── Module-level session map ───────────────────────────────────────────────
+
+// Key: `${botId}::${guildId}`
+const sessions = new Map<string, VoiceSession>();
+
+// ── Helpers ────────────────────────────────────────────────────────────────
+
+function pcmToWav(pcm: Buffer, sampleRate = 48000, channels = 2, bitDepth = 16): Buffer {
+  const byteRate   = sampleRate * channels * (bitDepth / 8);
+  const blockAlign = channels * (bitDepth / 8);
+  const header     = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);           // PCM format
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitDepth, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+// Minimal SSE chat client — mirrors discord-bot.ts streamChatResponse without
+// creating a circular import. Reads chunk events and returns the full reply.
+async function callChatApi(message: string, agentId: string, sessionId: string): Promise<string> {
+  const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
+  const res = await fetch(url, {
+    method:  'POST',
+    headers: {
+      'Content-Type':      'application/json',
+      'x-dashboard-token': config.dashboard.token,
+    },
+    body: JSON.stringify({ message, agentId, sessionId }),
+  });
+  if (!res.ok || !res.body) throw new Error(`chat API returned ${res.status}`);
+
+  let reply = '';
+  const reader  = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    const lines = buf.split('\n');
+    buf = lines.pop() ?? '';
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue;
+      const raw = line.slice(6);
+      if (raw === '[DONE]') continue;
+      try {
+        const ev = JSON.parse(raw) as { type?: string; content?: string };
+        if (ev.type === 'chunk') reply += ev.content ?? '';
+      } catch { /* ignore malformed SSE line */ }
+    }
+  }
+  return reply;
+}
+
+// ── VoiceSession ───────────────────────────────────────────────────────────
+
+class VoiceSession {
+  readonly botId:     string;
+  readonly guildId:   string;
+  readonly channelId: string;
+  readonly agentId:   string;
+
+  private readonly client:      Client;
+  private readonly connection:  VoiceConnection;
+  private readonly player:      AudioPlayer;
+  private readonly activeUsers: Set<string>               = new Set();
+  private readonly userQueues:  Map<string, Promise<void>> = new Map();
+  private          playQueue:   Promise<void>              = Promise.resolve();
+
+  constructor(
+    ctx: BotVoiceContext,
+    guildId: string,
+    channelId: string,
+    agentId: string,
+    connection: VoiceConnection,
+  ) {
+    this.botId      = ctx.botId;
+    this.guildId    = guildId;
+    this.channelId  = channelId;
+    this.agentId    = agentId;
+    this.client     = ctx.client;
+    this.connection = connection;
+    this.player     = createAudioPlayer();
+    this.connection.subscribe(this.player);
+
+    this.connection.on(VoiceConnectionStatus.Disconnected, () => {
+      this.handleDisconnect().catch(err =>
+        logger.warn('discord-voice: disconnect handler error', { botId: this.botId, err: (err as Error).message }),
+      );
+    });
+
+    this.connection.on(VoiceConnectionStatus.Destroyed, () => {
+      sessions.delete(`${this.botId}::${this.guildId}`);
+    });
+  }
+
+  private async handleDisconnect(): Promise<void> {
+    try {
+      // Try to reconnect within 5 s (covers brief network blips)
+      await Promise.race([
+        entersState(this.connection, VoiceConnectionStatus.Signalling,  5_000),
+        entersState(this.connection, VoiceConnectionStatus.Connecting,  5_000),
+      ]);
+    } catch {
+      // Reconnect failed — give up and clean up
+      this.leave();
+    }
+  }
+
+  subscribeUser(userId: string): void {
+    if (this.activeUsers.has(userId)) return;
+    this.activeUsers.add(userId);
+    this.listenToUser(userId);
+    logger.info('discord-voice: user joined', { botId: this.botId, userId });
+  }
+
+  unsubscribeUser(userId: string): void {
+    this.activeUsers.delete(userId);
+    logger.info('discord-voice: user left', { botId: this.botId, userId, remaining: this.activeUsers.size });
+    if (this.activeUsers.size === 0) this.leave();
+  }
+
+  private listenToUser(userId: string): void {
+    const receiver = this.connection.receiver;
+    const sub = receiver.subscribe(userId, {
+      end: { behavior: EndBehaviorType.AfterSilence, duration: config.voice.silenceThresholdMs },
+    });
+
+    const chunks: Buffer[] = [];
+    const decoder = new OpusEncoder(48000, 2);
+    // 16-bit PCM: sampleRate × channels × bytesPerSample × maxSeconds
+    const maxPcmBytes = config.voice.maxUtteranceSec * 48000 * 2 * 2;
+    let accumulated = 0;
+
+    sub.on('data', (opusPacket: Buffer) => {
+      if (accumulated >= maxPcmBytes) return;
+      try {
+        chunks.push(decoder.decode(opusPacket));
+        accumulated += chunks[chunks.length - 1].length;
+      } catch { /* discard corrupted Opus packet */ }
+    });
+
+    sub.on('end', () => {
+      const pcm = Buffer.concat(chunks);
+      // < 20ms of audio at 48kHz stereo 16-bit = 3840 bytes — noise or silence, skip
+      if (pcm.length < 3840) return;
+
+      const wav = pcmToWav(pcm);
+      this.enqueueUtterance(userId, wav);
+
+      // Re-subscribe for the next utterance while we process this one
+      if (this.activeUsers.has(userId)) this.listenToUser(userId);
+    });
+  }
+
+  private enqueueUtterance(userId: string, wav: Buffer): void {
+    const prev = this.userQueues.get(userId) ?? Promise.resolve();
+    const next = prev
+      .then(() => this.handleUtterance(userId, wav))
+      .catch(err => logger.warn('discord-voice: utterance queue error', {
+        botId: this.botId, userId, err: (err as Error).message,
+      }));
+    this.userQueues.set(userId, next);
+  }
+
+  private async handleUtterance(userId: string, wav: Buffer): Promise<void> {
+    // 1. Transcribe
+    let text: string;
+    try {
+      const result = await transcribe({ audio: wav, mimeType: 'audio/wav', filename: 'voice.wav' });
+      text = result.text.trim();
+    } catch (err) {
+      logger.warn('discord-voice: transcription failed', { botId: this.botId, userId, err: (err as Error).message });
+      return;
+    }
+    if (!text) return;
+    logger.info('discord-voice: utterance transcribed', { botId: this.botId, userId, preview: text.slice(0, 80) });
+
+    // 2. Get or create per-user voice session (isolated from text-channel history)
+    const externalId = `discord-voice::${this.botId}::${userId}`;
+    const sessionId  = getOrCreateSessionByExternalId(externalId, this.agentId, `Voice ${userId}`);
+
+    // 3. Chat
+    let reply: string;
+    try {
+      reply = await callChatApi(text, this.agentId, sessionId);
+    } catch (err) {
+      logger.warn('discord-voice: chat API failed', { botId: this.botId, userId, err: (err as Error).message });
+      return;
+    }
+    if (!reply) return;
+
+    // 4. TTS → play into voice channel (guild-level queue prevents concurrent playback)
+    const ttsResult = await (async () => {
+      const agent = getAgentById(this.agentId);
+      const voice = agent ? resolveAgentVoice(agent) : { provider: 'voidai' as const, voiceId: '' };
+      return synthesize({ text: reply, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus' });
+    })().catch((err: Error) => {
+      logger.warn('discord-voice: TTS failed, falling back to text', { botId: this.botId, userId, err: err.message });
+      return null;
+    });
+
+    if (!ttsResult) { await this.sendTextFallback(reply); return; }
+
+    const prev = this.playQueue;
+    this.playQueue = prev.then(async () => {
+      try {
+        const resource = createAudioResource(Readable.from(ttsResult.buffer));
+        this.player.play(resource);
+        await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
+      } catch (err) {
+        logger.warn('discord-voice: playback failed, falling back to text', { botId: this.botId, userId, err: (err as Error).message });
+        await this.sendTextFallback(reply);
+      }
+    });
+    await this.playQueue;
+  }
+
+  // Post the agent reply as text to the first routed GuildText channel for this bot.
+  private async sendTextFallback(text: string): Promise<void> {
+    try {
+      const routes = listDiscordRoutes(this.botId);
+      for (const r of routes) {
+        const ch = await this.client.channels.fetch(r.channel_id).catch(() => null);
+        if (ch && ch.type === ChannelType.GuildText && 'send' in ch) {
+          await (ch as { send(t: string): Promise<unknown> }).send(text.slice(0, 1900));
+          return;
+        }
+      }
+    } catch (err) {
+      logger.warn('discord-voice: text fallback failed', { botId: this.botId, err: (err as Error).message });
+    }
+  }
+
+  leave(): void {
+    try {
+      if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+        this.connection.destroy();
+      }
+    } catch { /* ignore */ }
+    this.activeUsers.clear();
+    this.userQueues.clear();
+    sessions.delete(`${this.botId}::${this.guildId}`);
+    logger.info('discord-voice: left channel', {
+      botId: this.botId, guildId: this.guildId, channelId: this.channelId,
+    });
+  }
+}
+
+// ── Public API ─────────────────────────────────────────────────────────────
+
+/**
+ * Called by discord-bot.ts on every `voiceStateUpdate` event for a given bot.
+ * Handles user joins, user leaves, and bot-kicked scenarios.
+ */
+export async function handleVoiceStateUpdate(
+  ctx: BotVoiceContext,
+  oldState: VoiceState,
+  newState: VoiceState,
+): Promise<void> {
+  const member = newState.member ?? oldState.member;
+  if (!member) return;
+
+  // Ignore bot accounts (including this bot's own state changes, handled separately)
+  if (member.user.bot) return;
+
+  const guildId    = newState.guild.id;
+  const sessionKey = `${ctx.botId}::${guildId}`;
+
+  const oldChannelId = oldState.channelId;
+  const newChannelId = newState.channelId;
+
+  // ── User left a voice channel ──────────────────────────────────────────
+  if (oldChannelId && oldChannelId !== newChannelId) {
+    const session = sessions.get(sessionKey);
+    if (session && session.channelId === oldChannelId) {
+      session.unsubscribeUser(member.id);
+    }
+  }
+
+  // ── User joined a voice channel ────────────────────────────────────────
+  if (newChannelId && newChannelId !== oldChannelId) {
+    if (!ctx.row.voice_channel_enabled) return;
+
+    const route = ctx.routes.get(newChannelId);
+    if (!route) return; // channel not routed — ignore
+
+    const channel = newState.channel;
+    if (!channel || channel.type !== ChannelType.GuildVoice) return;
+
+    let session = sessions.get(sessionKey);
+
+    if (!session) {
+      // Bot is not in this guild yet — join the channel
+      const connection = joinVoiceChannel({
+        channelId:       channel.id,
+        guildId,
+        adapterCreator:  newState.guild.voiceAdapterCreator,
+        selfDeaf:        false,
+        selfMute:        false,
+      });
+
+      session = new VoiceSession(ctx, guildId, channel.id, route.agentId, connection);
+      sessions.set(sessionKey, session);
+      logger.info('discord-voice: joined channel', {
+        botId: ctx.botId, guildId, channelId: channel.id, agentId: route.agentId,
+      });
+
+      // Subscribe to any non-bot members already in the channel
+      for (const existingMember of channel.members.values()) {
+        if (!existingMember.user.bot) session.subscribeUser(existingMember.id);
+      }
+    } else {
+      // Bot is already in this guild's voice channel — subscribe only if same channel
+      if (session.channelId === newChannelId) {
+        session.subscribeUser(member.id);
+      }
+      // User joined a different channel — bot stays put (one voice session per guild)
+    }
+  }
+}
+
+/**
+ * Destroy all active voice sessions for a given bot. Called when a bot is
+ * stopped so connections are cleaned up before the gateway disconnects.
+ */
+export function destroyBotSessions(botId: string): void {
+  for (const session of [...sessions.values()]) {
+    if (session.botId === botId) session.leave();
+  }
+}
