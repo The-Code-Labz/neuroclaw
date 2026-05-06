@@ -1595,18 +1595,20 @@ export function getRun(id: string): RunRecord | undefined {
   return getDb().prepare('SELECT * FROM runs WHERE id = ?').get(id) as RunRecord | undefined;
 }
 
-export function listRuns(opts: { sessionId?: string; limit?: number } = {}): RunRecord[] {
+export function listRuns(opts: { sessionId?: string; limit?: number } = {}): (RunRecord & { agent_name: string | null })[] {
   const where: string[] = [];
   const args:  unknown[] = [];
-  if (opts.sessionId) { where.push('session_id = ?'); args.push(opts.sessionId); }
+  if (opts.sessionId) { where.push('r.session_id = ?'); args.push(opts.sessionId); }
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
   const sql = `
-    SELECT * FROM runs
+    SELECT r.*, a.name AS agent_name
+      FROM runs r
+ LEFT JOIN agents a ON r.initiating_agent_id = a.id
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    ORDER BY started_at DESC
+    ORDER BY r.started_at DESC
     LIMIT ?
   `;
-  return getDb().prepare(sql).all(...args, limit) as RunRecord[];
+  return getDb().prepare(sql).all(...args, limit) as (RunRecord & { agent_name: string | null })[];
 }
 
 /** Fetch all hive_mind events tied to a run, oldest-first. */
