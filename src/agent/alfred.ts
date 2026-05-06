@@ -623,6 +623,7 @@ async function chatStreamAnthropic(
   while (continueLoop && iteration < MAX_TOOL_ITERATIONS) {
     iteration++;
     continueLoop = false;
+    let hadToolCalls = false;
 
     const genStart  = Date.now();
     const inputText = history.map(m => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content))).join('');
@@ -685,6 +686,12 @@ async function chatStreamAnthropic(
 
     if (stopReason === 'tool_use' && toolBlocks.size > 0) {
       generation?.end({ output: '[tool_use]' });
+      hadToolCalls = true;
+
+      if (textAccum) {
+        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId);
+        logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
+      }
 
       // Assistant message with text + tool_use content blocks
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -704,7 +711,7 @@ async function chatStreamAnthropic(
       const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
       for (const [, tb] of toolBlocks) {
         logger.info('Executing tool call (Anthropic)', { name: tb.name });
-        logHive('tool_call', `Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc.slice(0, 200) }, activeRunId);
+        logHive('tool_call', `Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -716,7 +723,10 @@ async function chatStreamAnthropic(
           logHive('tool_error', `Tool error: ${tb.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tb.name, error: toolErrMsg }, activeRunId);
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
-        logToolSpan(trace, tb.name, tb.inputAcc, result, Date.now() - toolStart);
+        const toolDuration = Date.now() - toolStart;
+        logHive('tool_result', `Result: ${tb.name} (${toolDuration}ms)`, agentId, { tool: tb.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logger.debug(`tool-result: ${tb.name}: ${result.slice(0, 200)}`);
+        logToolSpan(trace, tb.name, tb.inputAcc, result, toolDuration);
         toolResults.push({ type: 'tool_result', tool_use_id: tb.id, content: result });
       }
       history.push({ role: 'user', content: toolResults });
@@ -729,6 +739,9 @@ async function chatStreamAnthropic(
       saveMessage(sessionId, 'assistant', textAccum, agentId);
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
       logger.debug('Anthropic agent responded', { agentId, chars: textAccum.length });
+      if (hadToolCalls) {
+        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+      }
       logSpend({
         provider:      'anthropic',
         model_id:      model,
