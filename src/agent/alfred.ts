@@ -123,6 +123,7 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     '\n\nWhen a request needs a specialist, USE `message_agent` or `assign_task_to_agent` to involve them directly. Do NOT tell the user to do it themselves.' +
     AGENT_COMMS_GUIDANCE +
     SPAWN_GUIDANCE_TEXT +
+    buildTaskSection('Alfred') +
     buildMemorySection()
   );
 }
@@ -161,7 +162,21 @@ function buildMemorySection(): string {
   );
 }
 
+function buildTaskSection(agentName: string): string {
+  return (
+    '\n\n---\nTask management (MANDATORY — always follow this cycle):\n' +
+    `- On every turn, FIRST call \`find_tasks(filter_by="assignee", filter_value="${agentName}")\` to check if you have assigned tasks.\n` +
+    '- Also check \`find_tasks(filter_by="status", filter_value="todo")\` to see any unclaimed work.\n' +
+    '- When you begin working on a task, immediately call \`manage_task("update", task_id="<id>", status="doing")\` to claim it.\n' +
+    '- When your work on a task is complete, call \`manage_task("update", task_id="<id>", status="done")\`.\n' +
+    '- If you produce output that needs review, use status="review" instead of "done".\n' +
+    '- To create a new task (for yourself or another agent), call \`manage_task("create", title="...", assignee="<AgentName>", priority_level="medium")\`.\n' +
+    '- NEVER ignore tasks assigned to you. NEVER complete a task without updating its status. This is how the team stays coordinated.'
+  );
+}
+
 function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): string {
+  const currentAgent = allAgents.find(a => a.id === currentAgentId);
   const peers = allAgents.filter(
     a => a.status === 'active' && a.id !== currentAgentId && !a.temporary,
   );
@@ -170,13 +185,17 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  return teamSection + buildMemorySection();
+  return teamSection + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection();
 }
 
 // ── History ──────────────────────────────────────────────────────────────────
 
 // Keyed by "sessionId::agentId" so each agent has isolated context within a session
 const sessionHistories = new Map<string, ChatCompletionMessageParam[]>();
+
+// How many messages to load from DB when restoring a session after restart.
+// Loading the full raw transcript can exceed context limits on long sessions.
+const RESTORE_MAX_MESSAGES = 40;
 
 function historyKey(sessionId: string, agentId?: string): string {
   return agentId ? `${sessionId}::${agentId}` : sessionId;
@@ -189,19 +208,23 @@ function getOrCreateHistory(
 ): ChatCompletionMessageParam[] {
   const key = historyKey(sessionId, agentId);
   if (!sessionHistories.has(key)) {
-    // Try to restore from DB if this is an existing session
+    // Try to restore from DB if this is an existing session.
+    // Cap at RESTORE_MAX_MESSAGES to avoid context-length failures on long sessions.
     const dbMessages = getSessionMessages(sessionId);
     if (dbMessages.length > 0) {
+      const tail = dbMessages.length > RESTORE_MAX_MESSAGES
+        ? dbMessages.slice(dbMessages.length - RESTORE_MAX_MESSAGES)
+        : dbMessages;
       const restored: ChatCompletionMessageParam[] = [
         { role: 'system', content: systemPrompt },
       ];
-      for (const m of dbMessages) {
+      for (const m of tail) {
         if (m.role === 'user' || m.role === 'assistant') {
           restored.push({ role: m.role, content: m.content });
         }
       }
       sessionHistories.set(key, restored);
-      logger.debug('Restored session history from DB', { sessionId, messages: dbMessages.length });
+      logger.debug('Restored session history from DB', { sessionId, total: dbMessages.length, restored: tail.length });
     } else {
       sessionHistories.set(key, [{ role: 'system', content: systemPrompt }]);
     }
@@ -231,8 +254,11 @@ function getOrCreateAnthropicHistory(
   const key = historyKey(sessionId, agentId);
   if (!sessionHistoriesAnthropic.has(key)) {
     const dbMessages = getSessionMessages(sessionId);
+    const tail = dbMessages.length > RESTORE_MAX_MESSAGES
+      ? dbMessages.slice(dbMessages.length - RESTORE_MAX_MESSAGES)
+      : dbMessages;
     const restored: Anthropic.MessageParam[] = [];
-    for (const m of dbMessages) {
+    for (const m of tail) {
       if (m.role === 'user') restored.push({ role: 'user', content: m.content });
       else if (m.role === 'assistant') restored.push({ role: 'assistant', content: m.content });
     }
@@ -354,6 +380,7 @@ async function chatStreamOpenAI(
   while (continueLoop && iteration < MAX_TOOL_ITERATIONS) {
     iteration++;
     continueLoop = false;
+    let hadToolCalls = false;
 
     const genStart = Date.now();
     // Estimate input tokens from history
@@ -374,7 +401,6 @@ async function chatStreamOpenAI(
         model:           resolvedModel,
         messages:        history,
         stream:          true,
-        stream_options:  { include_usage: true },
         ...(tools.length > 0 ? { tools } : {}),
       });
     } catch (llmErr) {
@@ -395,14 +421,6 @@ async function chatStreamOpenAI(
     let finishReason: string | null = null;
 
     for await (const chunk of stream) {
-      // Final chunk carries usage when stream_options.include_usage is true.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const usage = (chunk as any).usage;
-      if (usage) {
-        if (typeof usage.prompt_tokens === 'number')     realInputTokens  = usage.prompt_tokens;
-        if (typeof usage.completion_tokens === 'number') realOutputTokens = usage.completion_tokens;
-      }
-
       const choice = chunk.choices[0];
       if (choice?.finish_reason) finishReason = choice.finish_reason;
 
@@ -426,6 +444,12 @@ async function chatStreamOpenAI(
 
     if (finishReason === 'tool_calls' && Object.keys(toolAcc).length > 0) {
       generation?.end({ output: '[tool_calls]' });
+      hadToolCalls = true;
+
+      if (textAccum) {
+        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId);
+        logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
+      }
 
       const toolCalls = Object.values(toolAcc).map(tc => ({
         id:       tc.id || randomId(),
@@ -444,7 +468,7 @@ async function chatStreamOpenAI(
       // Execute each tool and add results
       for (const tc of toolCalls) {
         logger.info('Executing tool call', { name: tc.function.name });
-        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments.slice(0, 200) }, activeRunId);
+        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -456,7 +480,10 @@ async function chatStreamOpenAI(
           logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
-        logToolSpan(trace, tc.function.name, tc.function.arguments, result, Date.now() - toolStart);
+        const toolDuration = Date.now() - toolStart;
+        logHive('tool_result', `Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logger.debug(`tool-result: ${tc.function.name}: ${result.slice(0, 200)}`);
+        logToolSpan(trace, tc.function.name, tc.function.arguments, result, toolDuration);
         const toolMsg: ChatCompletionToolMessageParam = {
           role:         'tool',
           tool_call_id: tc.id,
@@ -474,6 +501,9 @@ async function chatStreamOpenAI(
       saveMessage(sessionId, 'assistant', textAccum, agentId);
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
       logger.debug('Agent responded', { agentId, chars: textAccum.length });
+      if (hadToolCalls) {
+        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+      }
       logSpend({
         provider:      'voidai',
         model_id:      resolvedModel,
@@ -1102,6 +1132,15 @@ async function chatStreamCodexCli(
       endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
     }
     throw err;
+  }
+
+  // Codex sometimes surfaces API/service errors as agent_message text instead
+  // of throwing — detect the pattern and surface it as a real failure so it
+  // doesn't get persisted as a valid assistant reply.
+  if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: textAccum.trim() });
+    logger.error('chatStreamCodexCli: provider returned error text as reply', { sessionId, agentId, text: textAccum.trim().slice(0, 200) });
+    throw new Error(textAccum.trim().slice(0, 400));
   }
 
   history.push({ role: 'user',      content: userMessage });
