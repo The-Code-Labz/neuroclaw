@@ -1,5 +1,9 @@
+import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
 import { getDb } from '../db';
+
+export const hiveEvents = new EventEmitter();
+hiveEvents.setMaxListeners(50);
 
 export type HiveAction =
   | 'manual_delegation'
@@ -59,7 +63,10 @@ export type HiveAction =
   | 'llm_auth_error'
   | 'llm_rate_limit'
   | 'llm_server_error'
-  | 'task_monitor_alert';
+  | 'task_monitor_alert'
+  | 'agent_thought'
+  | 'tool_result'
+  | 'agent_response';
 
 export interface HiveEvent {
   id:         string;
@@ -79,17 +86,34 @@ export function logHive(
   runId?: string,
 ): void {
   try {
-    getDb().prepare(`
+    const id  = randomUUID();
+    const db  = getDb();
+    db.prepare(`
       INSERT INTO hive_mind (id, agent_id, action, summary, metadata, run_id)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(
-      randomUUID(),
+      id,
       agentId ?? null,
       action,
       summary,
       metadata !== undefined ? JSON.stringify(metadata) : null,
       runId ?? null,
     );
+    // Emit for live SSE stream (best-effort — never crashes main flow)
+    try {
+      const agentName = agentId
+        ? (db.prepare('SELECT name FROM agents WHERE id = ?').get(agentId) as { name: string } | undefined)?.name ?? null
+        : null;
+      hiveEvents.emit('event', {
+        id,
+        agent_id:   agentId ?? null,
+        agent_name: agentName,
+        action,
+        summary,
+        metadata:   metadata !== undefined ? JSON.stringify(metadata) : null,
+        created_at: new Date().toISOString(),
+      });
+    } catch { /* ignore */ }
   } catch {
     // Never let hive logging crash the main flow
   }
