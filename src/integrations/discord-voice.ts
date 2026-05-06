@@ -66,14 +66,22 @@ function pcmToWav(pcm: Buffer, sampleRate = 48000, channels = 2, bitDepth = 16):
 // creating a circular import. Reads chunk events and returns the full reply.
 async function callChatApi(message: string, agentId: string, sessionId: string): Promise<string> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
-  const res = await fetch(url, {
-    method:  'POST',
-    headers: {
-      'Content-Type':      'application/json',
-      'x-dashboard-token': config.dashboard.token,
-    },
-    body: JSON.stringify({ message, agentId, sessionId }),
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60_000);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method:  'POST',
+      headers: {
+        'Content-Type':      'application/json',
+        'x-dashboard-token': config.dashboard.token,
+      },
+      body:   JSON.stringify({ message, agentId, sessionId }),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok || !res.body) throw new Error(`chat API returned ${res.status}`);
 
   let reply = '';
@@ -180,8 +188,15 @@ class VoiceSession {
     const maxPcmBytes = config.voice.maxUtteranceSec * 48000 * 2 * 2;
     let accumulated = 0;
 
+    let cappedLogged = false;
     sub.on('data', (opusPacket: Buffer) => {
-      if (accumulated >= maxPcmBytes) return;
+      if (accumulated >= maxPcmBytes) {
+        if (!cappedLogged) {
+          logger.warn('discord-voice: utterance hit max length cap, truncating', { botId: this.botId, userId, maxSec: config.voice.maxUtteranceSec });
+          cappedLogged = true;
+        }
+        return;
+      }
       try {
         chunks.push(decoder.decode(opusPacket));
         accumulated += chunks[chunks.length - 1].length;
@@ -225,7 +240,7 @@ class VoiceSession {
     logger.info('discord-voice: utterance transcribed', { botId: this.botId, userId, preview: text.slice(0, 80) });
 
     // 2. Get or create per-user voice session (isolated from text-channel history)
-    const externalId = `discord-voice::${this.botId}::${userId}`;
+    const externalId = `discord-voice::${this.botId}::${this.guildId}::${userId}`;
     const sessionId  = getOrCreateSessionByExternalId(externalId, this.agentId, `Voice ${userId}`);
 
     // 3. Chat

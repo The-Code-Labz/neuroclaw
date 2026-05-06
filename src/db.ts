@@ -830,7 +830,8 @@ export function updateDiscordBot(id: string, fields: Partial<{
   bot_user_tag:       string | null;
   last_started_at:    string | null;
   auto_reply_guilds:  string[] | null;     // null clears, empty array also clears
-  voice_enabled:      boolean;
+  voice_enabled:         boolean;
+  voice_channel_enabled: boolean;
 }>): void {
   const sets: string[] = [];
   const args: unknown[] = [];

@@ -16,12 +16,13 @@ import { EventEmitter } from 'events';
 import { config } from '../config';
 import { getAnalyticsSummary } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
+import { logEvents, readRecentLogLines, type ParsedLogLine } from '../utils/logger';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import { getTasks, createTask, updateTask, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
 import { spawnAgent } from '../system/spawner';
-import { getHiveEvents, getHiveErrors } from '../system/hive-mind';
+import { getHiveEvents, getHiveErrors, hiveEvents, type HiveEvent } from '../system/hive-mind';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
@@ -297,7 +298,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const agent = getAgentById(id);
     if (!agent) return c.json({ error: 'Agent not found' }, 404);
 
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
@@ -329,8 +330,29 @@ export function registerApiRoutes(app: Hono<any>): void {
       mcp_tool_name:   body.mcp_tool_name,
       mcp_input_field: body.mcp_input_field,
       spawn_exempt:    body.spawn_exempt,
+      avatar_url:      body.avatar_url !== undefined ? body.avatar_url : undefined,
     });
     return c.json(getAgentById(id));
+  });
+
+  app.post('/api/agents/:id/avatar', async (c) => {
+    const id = c.req.param('id');
+    const agent = getAgentById(id);
+    if (!agent) return c.json({ error: 'Agent not found' }, 404);
+    let form: FormData;
+    try { form = await c.req.formData(); } catch { return c.json({ error: 'Invalid form data' }, 400); }
+    const file = form.get('image') as File | null;
+    if (!file || !file.type.startsWith('image/')) return c.json({ error: 'No valid image provided' }, 400);
+    const buf = await file.arrayBuffer();
+    if (buf.byteLength > 5 * 1024 * 1024) return c.json({ error: 'Image too large (max 5 MB)' }, 400);
+    const ext = (file.name.split('.').pop() ?? 'jpg').replace(/[^a-z0-9]/gi, '').slice(0, 5) || 'jpg';
+    const filename = `${id}-${Date.now()}.${ext}`;
+    const dir = path.resolve(process.cwd(), 'uploads', 'avatars');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, filename), Buffer.from(buf));
+    const avatarUrl = `/uploads/avatars/${filename}`;
+    updateAgentRecord(id, { avatar_url: avatarUrl });
+    return c.json({ ok: true, avatar_url: avatarUrl });
   });
 
   app.delete('/api/agents/:id', (c) => {
@@ -402,7 +424,8 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Tasks ─────────────────────────────────────────────────────────────────
   app.get('/api/tasks', (c) => {
     const status = c.req.query('status') as TaskStatus | undefined;
-    return c.json(getTasks(status));
+    const includeArchived = c.req.query('include_archived') === '1' || c.req.query('include_archived') === 'true';
+    return c.json(getTasks(status, { include_archived: includeArchived }));
   });
 
   app.post('/api/tasks', async (c) => {
@@ -458,6 +481,14 @@ export function registerApiRoutes(app: Hono<any>): void {
       archived:       body.archived,
     });
     return c.json(getDb().prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+  });
+
+  app.delete('/api/tasks/:id', (c) => {
+    const id = c.req.param('id');
+    const task = getDb().prepare('SELECT id FROM tasks WHERE id = ?').get(id);
+    if (!task) return c.json({ error: 'not found' }, 404);
+    getDb().prepare('DELETE FROM tasks WHERE id = ?').run(id);
+    return c.json({ ok: true });
   });
 
   // ── Projects (Archon port — v1.9) ────────────────────────────────────────
@@ -1266,7 +1297,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const id = c.req.param('id');
     if (!getDiscordBot(id)) return c.json({ ok: false, error: 'bot not found' }, 404);
 
-    let body: { name?: string; token?: string; default_agent?: string; application_id?: string; enabled?: boolean; auto_reply_guilds?: string[] | null; voice_enabled?: boolean };
+    let body: { name?: string; token?: string; default_agent?: string; application_id?: string; enabled?: boolean; auto_reply_guilds?: string[] | null; voice_enabled?: boolean; voice_channel_enabled?: boolean };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ ok: false, error: 'invalid JSON' }, 400); }
 
     const fields: Parameters<typeof updateDiscordBot>[1] = {};
@@ -1275,7 +1306,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (body.application_id !== undefined)     fields.application_id = body.application_id?.trim() || null;
     if (body.enabled !== undefined)            fields.enabled = body.enabled;
     if (body.auto_reply_guilds !== undefined)  fields.auto_reply_guilds = body.auto_reply_guilds;
-    if (body.voice_enabled !== undefined)      fields.voice_enabled = body.voice_enabled;
+    if (body.voice_enabled !== undefined)         fields.voice_enabled = body.voice_enabled;
+    if (body.voice_channel_enabled !== undefined) fields.voice_channel_enabled = !!body.voice_channel_enabled;
     if (body.default_agent !== undefined) {
       const a = body.default_agent ? (getAgentById(body.default_agent) ?? getAgentByName(body.default_agent)) : null;
       fields.default_agent_id = a?.id ?? null;
@@ -1519,7 +1551,67 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
     app.get('/api/analytics', (c) => { try { return c.json(getAnalyticsSummary()); } catch(e) { console.error('Analytics:',e); return c.json({error:String(e)},500); } });
   app.get('/api/logs',      (c) => c.json(getRecentLogs()));
+
+  // ── Live log tail ─────────────────────────────────────────────────────────
+  app.get('/api/logs/tail', (c) => {
+    const limit = Math.min(parseInt(c.req.query('limit') ?? '100', 10) || 100, 500);
+    return c.json(readRecentLogLines(limit));
+  });
+
+  app.get('/api/logs/stream', (c) => {
+    return streamSSE(c, async (stream) => {
+      await stream.writeSSE({ data: JSON.stringify({ type: 'connected' }) });
+
+      const onLine = async (line: ParsedLogLine) => {
+        try {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'line', line }) });
+        } catch { /* stream closed */ }
+      };
+
+      logEvents.on('line', onLine);
+
+      const pingId = setInterval(async () => {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
+        catch { clearInterval(pingId); }
+      }, 20000);
+
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          logEvents.off('line', onLine);
+          clearInterval(pingId);
+          resolve();
+        });
+      });
+    });
+  });
   app.get('/api/hive',          (c) => c.json(getHiveEvents(parseInt(c.req.query('limit') ?? '100', 10))));
+
+  app.get('/api/hive/stream', (c) => {
+    return streamSSE(c, async (stream) => {
+      await stream.writeSSE({ data: JSON.stringify({ type: 'connected' }) });
+
+      const onEvent = async (ev: HiveEvent) => {
+        try {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'hive_event', event: ev }) });
+        } catch { /* stream closed */ }
+      };
+
+      hiveEvents.on('event', onEvent);
+
+      const pingId = setInterval(async () => {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
+        catch { clearInterval(pingId); }
+      }, 20000);
+
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          hiveEvents.off('event', onEvent);
+          clearInterval(pingId);
+          resolve();
+        });
+      });
+    });
+  });
   app.get('/api/errors',        (c) => c.json(getHiveErrors(parseInt(c.req.query('limit') ?? '50', 10))));
   app.get('/api/agent-messages', (c) => c.json(getAgentMessages(parseInt(c.req.query('limit') ?? '100', 10))));
 
