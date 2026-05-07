@@ -49,6 +49,7 @@ import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
+import { sessionQueueManager } from '../system/session-queue-manager';
 
 // ── Approval events (module-level, shared across connections) ────────────────
 export const approvalEvents = new EventEmitter();
@@ -132,6 +133,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       sessions:   (db.prepare('SELECT COUNT(*) as n FROM sessions').get() as { n: number }).n,
       messages:   (db.prepare('SELECT COUNT(*) as n FROM messages').get() as { n: number }).n,
       tempAgents: (db.prepare("SELECT COUNT(*) as n FROM agents WHERE temporary = 1 AND status = 'active'").get() as { n: number }).n,
+      parallelSessions: sessionQueueManager.activeCount(),
       anthropic,
     });
   });
@@ -1848,73 +1850,75 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
       await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
 
-      if (resolved.routeEvent) {
-        await stream.writeSSE({ data: JSON.stringify({ type: 'route', ...resolved.routeEvent }) });
-      }
-
-      const onMeta = async (e: MetaEvent) => {
-        try {
-          if (e.type === 'spawn') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'spawn', agentName: e.event.agentName, agentId: e.event.agentId }) });
-          } else if (e.type === 'spawn_started') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_started', agentName: e.agentName, taskId: e.taskId }) });
-          } else if (e.type === 'spawn_chunk') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_chunk', agentName: e.agentName, content: e.content }) });
-          } else if (e.type === 'spawn_done') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_done', agentName: e.agentName, result: e.result }) });
-          } else if (e.type === 'plan') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'plan', steps: e.steps }) });
-          } else if (e.type === 'step_start') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'step_start', stepIndex: e.stepIndex, task: e.task, agentName: e.agentName }) });
-          } else if (e.type === 'step_chunk') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'step_chunk', stepIndex: e.stepIndex, agentName: e.agentName, content: e.content }) });
-          } else if (e.type === 'step_done') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'step_done', stepIndex: e.stepIndex, agentName: e.agentName }) });
-          } else if (e.type === 'merge_start') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'merge_start' }) });
-          } else if (e.type === 'spawn_eval') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_eval', task: e.task, shouldSpawn: e.shouldSpawn, benefit: e.benefit, reason: e.reason }) });
-          } else if (e.type === 'agent_message') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'agent_message', fromName: e.fromName, toName: e.toName, preview: e.preview }) });
-          } else if (e.type === 'agent_task_assigned') {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing }) });
-          }
-        } catch { /* stream closed */ }
-      };
-
-      try {
-        // Use multi-agent orchestration when Alfred is handling the message
-        if (agent.name === 'Alfred') {
-          await orchestrateMultiAgent(message, sessionId, async (chunk) => {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
-          }, agent.id, onMeta, 'dashboard');
-        } else {
-          // Non-Alfred chat — open a run with origin='dashboard' so this turn is
-          // distinguishable from CLI / discord traffic in the runs view. The
-          // chatStream variants will inherit it instead of auto-creating one.
-          const dashboardRunId = startRun({
-            origin:            'dashboard',
-            sessionId,
-            initiatingAgentId: agent.id,
-            userMessage:       message,
-          });
-          let finalText = '';
-          try {
-            await chatStream(message, sessionId, async (chunk) => {
-              finalText += chunk;
-              await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
-            }, systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, dashboardRunId);
-            endRun(dashboardRunId, { status: 'done', final_output: finalText });
-          } catch (err) {
-            endRun(dashboardRunId, { status: 'error', error_text: (err as Error).message });
-            throw err;
-          }
+      await sessionQueueManager.enqueue(sessionId, async () => {
+        if (resolved.routeEvent) {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'route', ...resolved.routeEvent }) });
         }
-        await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
-      }
+
+        const onMeta = async (e: MetaEvent) => {
+          try {
+            if (e.type === 'spawn') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn', agentName: e.event.agentName, agentId: e.event.agentId }) });
+            } else if (e.type === 'spawn_started') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_started', agentName: e.agentName, taskId: e.taskId }) });
+            } else if (e.type === 'spawn_chunk') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_chunk', agentName: e.agentName, content: e.content }) });
+            } else if (e.type === 'spawn_done') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_done', agentName: e.agentName, result: e.result }) });
+            } else if (e.type === 'plan') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'plan', steps: e.steps }) });
+            } else if (e.type === 'step_start') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'step_start', stepIndex: e.stepIndex, task: e.task, agentName: e.agentName }) });
+            } else if (e.type === 'step_chunk') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'step_chunk', stepIndex: e.stepIndex, agentName: e.agentName, content: e.content }) });
+            } else if (e.type === 'step_done') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'step_done', stepIndex: e.stepIndex, agentName: e.agentName }) });
+            } else if (e.type === 'merge_start') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'merge_start' }) });
+            } else if (e.type === 'spawn_eval') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_eval', task: e.task, shouldSpawn: e.shouldSpawn, benefit: e.benefit, reason: e.reason }) });
+            } else if (e.type === 'agent_message') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_message', fromName: e.fromName, toName: e.toName, preview: e.preview }) });
+            } else if (e.type === 'agent_task_assigned') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing }) });
+            }
+          } catch { /* stream closed */ }
+        };
+
+        try {
+          // Use multi-agent orchestration when Alfred is handling the message
+          if (agent.name === 'Alfred') {
+            await orchestrateMultiAgent(message, sessionId, async (chunk) => {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
+            }, agent.id, onMeta, 'dashboard');
+          } else {
+            // Non-Alfred chat — open a run with origin='dashboard' so this turn is
+            // distinguishable from CLI / discord traffic in the runs view. The
+            // chatStream variants will inherit it instead of auto-creating one.
+            const dashboardRunId = startRun({
+              origin:            'dashboard',
+              sessionId,
+              initiatingAgentId: agent.id,
+              userMessage:       message,
+            });
+            let finalText = '';
+            try {
+              await chatStream(message, sessionId, async (chunk) => {
+                finalText += chunk;
+                await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
+              }, systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, dashboardRunId);
+              endRun(dashboardRunId, { status: 'done', final_output: finalText });
+            } catch (err) {
+              endRun(dashboardRunId, { status: 'error', error_text: (err as Error).message });
+              throw err;
+            }
+          }
+          await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
+        }
+      }); // end sessionQueueManager.enqueue
     });
   });
 
