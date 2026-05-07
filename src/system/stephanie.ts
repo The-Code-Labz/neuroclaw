@@ -122,7 +122,7 @@ export function runStephanieAnalysis(): void {
     const alfred = agents.find(a => a.role === 'orchestrator');
     if (alfred && totalMsgs > 10) {
       const alfredPct = Math.round(((msgsByAgent[alfred.id] ?? 0) / totalMsgs) * 100);
-      if (alfredPct >= thresholds.alfredDominancePct && !hasAlert('recommend_spawn', null)) {
+      if (alfredPct >= thresholds.alfredDominancePct && !hasAlert('recommend_spawn', alfred.id)) {
         createAnalystAlert({
           type: 'recommend_spawn',
           agent_id: alfred.id,
