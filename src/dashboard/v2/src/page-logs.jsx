@@ -70,7 +70,8 @@ const Logs = () => {
   const filtered = lines
     .filter(l => {
       if (lvl === 'ALL') return true;
-      if (lvl === 'TRACE') return l.lvl === 'DEBUG' && (l.src.startsWith('agent-thought') || l.src.startsWith('tool-result'));
+      if (lvl === 'TRACE') return l.lvl === 'DEBUG';
+      if (lvl === 'ARCHIVIST') return (l.src ?? '').toLowerCase().includes('archivist') || (l.msg ?? '').toLowerCase().includes('archivist');
       return l.lvl === lvl;
     })
     .filter(l => !grep || (l.msg + ' ' + l.src).toLowerCase().includes(grep.toLowerCase()));
@@ -96,7 +97,7 @@ const Logs = () => {
       />
 
       <div style={{ display: 'flex', gap: 6, marginBottom: 12, alignItems: 'center' }}>
-        {['ALL','INFO','WARN','ERROR','DEBUG','TRACE'].map(l => (
+        {['ALL','INFO','WARN','ERROR','DEBUG','TRACE','ARCHIVIST'].map(l => (
           <span
             key={l}
             onClick={() => setLvl(l)}
