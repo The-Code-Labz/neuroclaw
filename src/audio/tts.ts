@@ -12,6 +12,7 @@
 
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { fetchRetry } from './retry';
 
 export type TtsProvider = 'voidai' | 'elevenlabs';
 
@@ -56,19 +57,21 @@ async function synthesizeVoidAI(
   req:    TtsRequest,
   format: NonNullable<TtsRequest['format']>,
 ): Promise<TtsResult> {
-  const cfg = config.voidai;
+  const cfg   = config.voidai;
   if (!cfg.apiKey) throw new Error('tts: VOIDAI_API_KEY is not set');
   const voice = req.voiceId || config.audio.voidai.ttsVoice;
   const model = req.model   || config.audio.voidai.ttsModel;
 
-  const res = await fetch(`${cfg.baseURL}/audio/speech`, {
-    method: 'POST',
+  const res = await fetchRetry(`${cfg.baseURL}/audio/speech`, {
+    method:  'POST',
     headers: {
       'Authorization': `Bearer ${cfg.apiKey}`,
       'Content-Type':  'application/json',
     },
-    body: JSON.stringify({ model, voice, input: text, response_format: format }),
+    body:      JSON.stringify({ model, voice, input: text, response_format: format }),
+    timeoutMs: 30_000,
   });
+
   if (!res.ok) {
     const detail = await safeReadError(res);
     throw new Error(`tts (voidai): HTTP ${res.status} ${detail}`);
@@ -87,23 +90,24 @@ async function synthesizeElevenLabs(
   const voice = req.voiceId || el.defaultVoiceId;
   if (!voice) throw new Error('tts: no ElevenLabs voice id (set agent tts_voice or ELEVENLABS_DEFAULT_VOICE_ID)');
   const model = req.model || el.model;
-  // ElevenLabs output_format takes mp3_44100_128 / pcm_16000 / etc; we only
-  // expose the common cases. mp3_44100_128 is the universal default.
   const outputFormat =
-    format === 'wav'  ? 'pcm_16000'
+    format === 'wav'   ? 'pcm_16000'
     : format === 'opus' ? 'opus_48000_64'
     : 'mp3_44100_128';
 
   const url = `${el.baseURL}/text-to-speech/${encodeURIComponent(voice)}?output_format=${outputFormat}`;
-  const res = await fetch(url, {
-    method: 'POST',
+
+  const res = await fetchRetry(url, {
+    method:  'POST',
     headers: {
       'xi-api-key':   el.apiKey,
       'Content-Type': 'application/json',
       'Accept':       FORMAT_MIME[format],
     },
-    body: JSON.stringify({ text, model_id: model }),
+    body:      JSON.stringify({ text, model_id: model }),
+    timeoutMs: 30_000,
   });
+
   if (!res.ok) {
     const detail = await safeReadError(res);
     throw new Error(`tts (elevenlabs): HTTP ${res.status} ${detail}`);
