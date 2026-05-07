@@ -1226,6 +1226,36 @@ export function registerApiRoutes(app: Hono<any>): void {
     });
   });
 
+  app.get('/api/dream/history', (c) => {
+    const db = getDb();
+    const completes = db.prepare(`
+      SELECT id, metadata, created_at FROM hive_mind
+      WHERE action = 'dream_cycle_complete'
+      ORDER BY created_at DESC
+      LIMIT 100
+    `).all() as { id: string; metadata: string | null; created_at: string }[];
+
+    const total = completes.length;
+    const entries = completes.map((row, i) => {
+      let meta: Record<string, unknown> = {};
+      try { meta = JSON.parse(row.metadata ?? '{}'); } catch { /* ignore bad JSON */ }
+      return {
+        id:          row.id,
+        number:      total - i,
+        startedAt:   (meta.startedAt  as string)  ?? row.created_at,
+        completedAt: (meta.completedAt as string)  ?? row.created_at,
+        durationMs:  (meta.durationMs  as number)  ?? 0,
+        status:      (meta.ok as boolean) === false ? 'failed' : 'complete',
+        scope:       (meta.scope       as Record<string, number>) ?? {},
+        output:      (meta.output      as Record<string, number>) ?? {},
+        vaultPaths:  (meta.vaultPaths  as { procedures: string[]; insights: string[]; log: string | null; plan: string | null }) ?? { procedures: [], insights: [], log: null, plan: null },
+        errors:      (meta.errors      as string[]) ?? [],
+      };
+    });
+
+    return c.json({ history: entries });
+  });
+
   // ── Sentinel ─────────────────────────────────────────────────────────────
   app.get('/api/sentinel/status', (c) => {
     return c.json(getSentinelStatus());
