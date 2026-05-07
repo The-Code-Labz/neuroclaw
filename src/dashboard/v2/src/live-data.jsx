@@ -348,6 +348,7 @@ async function refreshAll() {
     ['mcpServers', '/api/mcp/servers'],
     ['projects',   '/api/projects'],
     ['skills',     '/api/skills?full=1'],
+    ['analystAlerts', '/api/analyst/alerts?limit=20'],
   ];
   // Use Promise.allSettled so a single hanging or rejected endpoint doesn't
   // stall the whole tick. (Promise.all + per-promise .catch should also be
@@ -523,6 +524,11 @@ async function refreshAll() {
       estCostUsd:   lh.est_cost_usd,
       callCount:    lh.call_count,
     };
+  }
+
+  // ── ANALYST ALERTS (Stephanie) ──
+  if (Array.isArray(r.analystAlerts)) {
+    window.NC_DATA.ANALYST_ALERTS = r.analystAlerts;
   }
 
   window.NC_LAST_REFRESH = Date.now();
