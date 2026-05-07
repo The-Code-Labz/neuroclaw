@@ -2,7 +2,7 @@ import 'dotenv/config';
 import * as readline from 'readline';
 import { chat } from './agent/alfred';
 import { createSession, getAlfredAgent, logAudit } from './db';
-import { messageQueue } from './queue';
+import { sessionQueueManager } from './system/session-queue-manager';
 import { logger } from './utils/logger';
 import { config } from './config';
 
@@ -39,7 +39,7 @@ async function main(): Promise<void> {
       const message = input.trim();
       if (!message) { prompt(); return; }
 
-      messageQueue.add(() => chat(message, sessionId))
+      sessionQueueManager.enqueue(sessionId, () => chat(message, sessionId))
         .then(() => prompt())
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
