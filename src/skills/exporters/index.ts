@@ -1,6 +1,7 @@
 import { logger } from '../../utils/logger';
 import { clearSkillCache, listSkills, type SkillRecord } from '../skill-loader';
 import { exportCodexSkills, isCodexSkillExportAvailable } from './codex';
+import { exportGeminiSkills, isGeminiSkillExportAvailable } from './gemini';
 
 export interface SkillExporter {
   name: string;
@@ -20,6 +21,11 @@ const exporters: SkillExporter[] = [
     name: 'codex',
     isAvailable: isCodexSkillExportAvailable,
     export: exportCodexSkills,
+  },
+  {
+    name: 'gemini',
+    isAvailable: isGeminiSkillExportAvailable,
+    export: exportGeminiSkills,
   },
 ];
 
