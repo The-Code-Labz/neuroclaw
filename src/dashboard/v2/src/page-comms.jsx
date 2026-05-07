@@ -7,16 +7,15 @@
 const relTime = (raw) => {
   if (!raw) return '—';
   try {
-    // Support both full ISO strings and bare time strings like "22:14:05"
-    const src = raw.includes('T') ? raw : new Date().toISOString().slice(0, 11) + raw;
-    const diff = Math.floor((Date.now() - new Date(src).getTime()) / 1000);
-    if (diff < 0)  return raw;          // future or bad parse — fallback
+    const iso = raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z';
+    const diff = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+    if (isNaN(diff) || diff < 0) return '—';
     if (diff < 60) return `${diff}s ago`;
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
     if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
     return `${Math.floor(diff / 86400)}d ago`;
   } catch {
-    return raw;
+    return '—';
   }
 };
 

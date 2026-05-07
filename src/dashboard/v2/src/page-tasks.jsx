@@ -516,7 +516,7 @@ const Tasks = () => {
                     <td style={{ padding: '8px 10px' }}>{agent ? '@' + agent.name : t.assignee}</td>
                     <td style={{ padding: '8px 10px' }}>{t.feature ? '#' + t.feature : <span className="muted">—</span>}</td>
                     <td style={{ padding: '8px 10px' }}>{(t.sources || []).length + (t.code_examples || []).length || <span className="muted">—</span>}</td>
-                    <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{t._raw?.updated_at ? new Date(t._raw.updated_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—'}</td>
+                    <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{(() => { const r = t._raw?.updated_at; if (!r) return '—'; const iso = r.includes('T') ? r : r.replace(' ', 'T') + 'Z'; const d = new Date(iso); return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }); })()}</td>
                     <td style={{ padding: '8px 10px' }}><span className="muted">edit ›</span></td>
                   </tr>
                 );
@@ -564,7 +564,7 @@ const Tasks = () => {
                       <td style={{ padding: '8px 10px' }}><span className={`tag ${pTone}`} style={{ fontSize: 9 }}>{t.priority_level || 'medium'}</span></td>
                       <td style={{ padding: '8px 10px' }}>{t.assignee || '—'}</td>
                       <td style={{ padding: '8px 10px' }}>{t.feature ? '#' + t.feature : <span className="muted">—</span>}</td>
-                      <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{t.archived_at ? new Date(t.archived_at).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'}</td>
+                      <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{(() => { const r = t.archived_at; if (!r) return '—'; const iso = r.includes('T') ? r : r.replace(' ', 'T') + 'Z'; const d = new Date(iso); return isNaN(d.getTime()) ? '—' : d.toLocaleString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); })()}</td>
                       <td style={{ padding: '8px 10px' }}>
                         <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 8px' }} onClick={() => unarchive(t)}>Unarchive</button>
                       </td>
@@ -626,9 +626,7 @@ const AgentActivityPanel = () => {
     action:  r.action,
     agent:   r.agent_name || r.agent_id?.slice(0, 8) || '?',
     summary: r.summary || '',
-    t:       r.created_at
-               ? new Date(r.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })
-               : '—',
+    t:       (() => { if (!r.created_at) return '—'; const iso = r.created_at.includes('T') ? r.created_at : r.created_at.replace(' ', 'T') + 'Z'; const d = new Date(iso); return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }); })(),
     meta:    (() => { try { return JSON.parse(r.metadata || '{}'); } catch { return {}; } })(),
   });
 

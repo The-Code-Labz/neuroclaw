@@ -72,9 +72,8 @@ const TracesPanel = ({ search }) => {
   const [events, setEvents] = React.useState({});
 
   const loadRuns = () => {
-    fetch('/api/runs?limit=30', { credentials: 'same-origin' })
-      .then(r => r.ok ? r.json() : [])
-      .then(data => { setRuns(Array.isArray(data) ? data : []); })
+    window.NC_API.get('/api/runs?limit=30')
+      .then(data => setRuns(Array.isArray(data) ? data : []))
       .catch(() => setRuns([]));
   };
 
@@ -124,9 +123,8 @@ const TracesPanel = ({ search }) => {
       {filteredRuns.map(run => {
         const isOpen = !!expanded[run.id];
         const runEvents = events[run.id] || [];
-        const durationMs = run.ended_at
-          ? new Date(run.ended_at).getTime() - new Date(run.started_at).getTime()
-          : null;
+        const parseTS = s => { if (!s) return NaN; const iso = s.includes('T') ? s : s.replace(' ', 'T') + 'Z'; return new Date(iso).getTime(); };
+        const durationMs = run.ended_at ? parseTS(run.ended_at) - parseTS(run.started_at) : null;
 
         return (
           <div key={run.id} className="nc-panel" style={{ padding: 0, overflow: 'hidden' }}>
@@ -136,7 +134,7 @@ const TracesPanel = ({ search }) => {
             >
               <span className="dot cyan pulse" style={{ flexShrink: 0 }}/>
               <span className="mono" style={{ fontWeight: 700, color: 'var(--neon-2)', fontSize: 12 }}>@{run.agent_name || 'unknown'}</span>
-              <span className="mono muted" style={{ fontSize: 11 }}>{new Date(run.started_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' })}</span>
+              <span className="mono muted" style={{ fontSize: 11 }}>{(() => { const iso = (run.started_at || '').includes('T') ? run.started_at : (run.started_at || '').replace(' ', 'T') + 'Z'; const d = new Date(iso); return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' }); })()}</span>
               {durationMs !== null && <span className="tag cyan" style={{ fontSize: 9 }}>{(durationMs / 1000).toFixed(1)}s</span>}
               <span className="tag" style={{ fontSize: 9 }}>{run.event_count ?? '?'} events</span>
               <span style={{ flex: 1 }}/>
@@ -201,7 +199,9 @@ const TraceEventRow = ({ ev }) => {
     if (meta.text.length > 120) expandable = meta.text;
   }
 
-  const ts = new Date(ev.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  const _tsIso = (ev.created_at || '').includes('T') ? ev.created_at : (ev.created_at || '').replace(' ', 'T') + 'Z';
+  const _tsDate = new Date(_tsIso);
+  const ts = isNaN(_tsDate.getTime()) ? '—' : _tsDate.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' });
 
   return (
     <div style={{ padding: '5px 20px', borderBottom: '1px dashed rgba(0,183,255,0.04)' }}>

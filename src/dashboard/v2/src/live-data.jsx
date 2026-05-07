@@ -11,6 +11,21 @@
 
 const NC_REFRESH_MS = 15000;
 
+// ── Timestamp helpers ──────────────────────────────────────────────────────
+// Old SQLite rows have "YYYY-MM-DD HH:MM:SS" (no T, no Z). new Date() treats
+// that as local time — or returns Invalid Date in strict engines. Normalize
+// both old and new formats to unambiguous UTC before converting to Pacific.
+function parseTS(raw) {
+  if (!raw) return null;
+  const iso = raw.includes('T') ? raw : raw.replace(' ', 'T') + 'Z';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? null : d;
+}
+function toLA(raw) {
+  const d = parseTS(raw);
+  return d ? d.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—';
+}
+
 // ── Fetch helpers ──────────────────────────────────────────────────────────
 
 // Per-fetch hard timeout. One hung connection (e.g. dropped TCP, dead vault
@@ -94,7 +109,7 @@ function mapAgent(a) {
     color:      a.temporary ? 'violet' : 'neon',
     desc:       a.description || '',
     caps,
-    expires:    a.expires_at ? `expires ${new Date(a.expires_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })}` : undefined,
+    expires:    a.expires_at ? `expires ${toLA(a.expires_at)}` : undefined,
     parent:     a.parent_agent_id ?? undefined,
     _raw:       a,
   };
@@ -239,7 +254,7 @@ function mapHiveEvent(e) {
              : action.includes('error')  ? 'red'
              : 'blue';
   return {
-    t:       e.created_at ? new Date(e.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
+    t:       toLA(e.created_at),
     agent:   e.agent_name || (e.agent_id ? e.agent_id.slice(0, 8) : '—'),
     action,
     summary: e.summary || '',
@@ -256,7 +271,7 @@ function mapComm(m) {
     resp:   m.response || '—',
     task:   m.task_id || '—',
     status: m.status,
-    t:      m.created_at ? new Date(m.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
+    t:      toLA(m.created_at),
     _raw:   m,
   };
 }
@@ -355,7 +370,7 @@ async function refreshAll() {
   {
     const TRACE_SRCS = { agent_thought: 'agent-thought', tool_call: 'tool-call', tool_result: 'tool-result', agent_response: 'agent-response' };
     const auditLogs = Array.isArray(r.logs) ? r.logs.slice(0, 80).map(l => ({
-      t:   l.created_at ? new Date(l.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
+      t:   toLA(l.created_at),
       lvl: (l.action || '').toUpperCase().includes('DENY') ? 'WARN'
          : (l.action || '').toUpperCase().includes('ERROR') ? 'ERROR'
          : 'INFO',
@@ -366,7 +381,7 @@ async function refreshAll() {
       .filter(e => TRACE_SRCS[e.action])
       .slice(0, 40)
       .map(e => ({
-        t:   e.created_at ? new Date(e.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
+        t:   toLA(e.created_at),
         lvl: 'DEBUG',
         src: TRACE_SRCS[e.action],
         msg: e.summary || '',
