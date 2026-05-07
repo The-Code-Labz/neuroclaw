@@ -4,19 +4,20 @@ const PAGES = {
   overview: { label: 'Overview', cmp: () => <Overview/> },
   chat: { label: 'Chat', cmp: () => <Chat/> },
   agents: { label: 'Agents', cmp: () => <Agents/> },
-  para: { label: 'PARA Map', cmp: () => <Para/> },
+  neurolab: { label: 'NeuroLab', cmp: () => <Para/> },
   tasks: { label: 'Mission Control', cmp: () => <Tasks/> },
   sessions: { label: 'Sessions', cmp: () => <Sessions/> },
   memory: { label: 'Memory', cmp: () => <Memory/> },
   vault: { label: 'NeuroVault', cmp: () => <Vault/> },
   dream: { label: 'Dream Cycle', cmp: () => <Dream/> },
+  sentinel: { label: 'Sentinel', cmp: () => <Sentinel/> },
   hivemind: { label: 'Hive Mind', cmp: () => <HiveMind/> },
   comms: { label: 'Comms', cmp: () => <Comms/> },
   channels: { label: 'Channels', cmp: () => <Channels/> },
   mcp: { label: 'MCP Tools', cmp: () => <MCP/> },
   skills: { label: 'Skills', cmp: () => <Skills/> },
   providers: { label: 'Providers', cmp: () => <Providers/> },
-  analytics: { label: 'Analytics', cmp: () => <Analytics/> },
+  analytics: { label: 'Analytics', cmp: () => typeof Analytics !== 'undefined' ? <Analytics/> : <div className="mono muted" style={{padding:32}}>Analytics module failed to load — refresh the page.</div> },
   logs: { label: 'Logs', cmp: () => <Logs/> },
   settings: { label: 'Settings', cmp: () => <Settings/> },
   docs: { label: 'Docs', cmp: () => <Docs/> },
@@ -68,7 +69,15 @@ const CommandPalette = ({ open, onClose, setActive }) => {
 };
 
 const App = () => {
-  const [active, setActive] = React.useState(TWEAK_DEFAULTS.page || 'overview');
+  const initialPage = (() => {
+    const hash = location.hash.replace('#', '');
+    return (hash && PAGES[hash]) ? hash : (TWEAK_DEFAULTS.page || 'overview');
+  })();
+  const [active, setActiveState] = React.useState(initialPage);
+  const setActive = React.useCallback((page) => {
+    setActiveState(page);
+    history.pushState(null, '', '/dashboard-v2#' + page);
+  }, []);
   const [collapsed, setCollapsed] = React.useState(false);
   const [cmd, setCmd] = React.useState(false);
   const [tweaks, setTweak] = window.useTweaks(TWEAK_DEFAULTS);
@@ -81,6 +90,16 @@ const App = () => {
     return () => window.removeEventListener('nc-data-tick', onTick);
   }, []);
 
+  // Back/forward button support.
+  React.useEffect(() => {
+    const onPop = () => {
+      const hash = location.hash.replace('#', '');
+      if (hash && PAGES[hash]) setActiveState(hash);
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
   // Cross-page nav (e.g. Sessions "open" button jumps to Chat).
   React.useEffect(() => {
     const onGoto = (e) => {
@@ -89,7 +108,7 @@ const App = () => {
     };
     window.addEventListener('nc-goto', onGoto);
     return () => window.removeEventListener('nc-goto', onGoto);
-  }, []);
+  }, [setActive]);
 
   React.useEffect(() => {
     const onKey = e => {

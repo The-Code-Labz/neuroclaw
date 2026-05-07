@@ -4,7 +4,7 @@ const NAV = [
     { id: 'overview', label: 'Overview', icon: 'overview' },
     { id: 'chat',     label: 'Chat',     icon: 'chat' },
     { id: 'agents',   label: 'Agents',   icon: 'agents' },
-    { id: 'para',     label: 'PARA Map', icon: 'para' },
+    { id: 'neurolab', label: 'NeuroLab', icon: 'para' },
     { id: 'tasks',    label: 'Tasks',    icon: 'tasks' },
     { id: 'sessions', label: 'Sessions', icon: 'sessions' },
   ]},
@@ -14,6 +14,7 @@ const NAV = [
     { id: 'dream',    label: 'Dream Cycle',icon: 'dream' },
   ]},
   { group: 'SYSTEM', items: [
+    { id: 'sentinel', label: 'Sentinel', icon: 'shield' },
     { id: 'hivemind', label: 'Hive Mind',  icon: 'hive' },
     { id: 'comms',    label: 'Comms',      icon: 'comms' },
     { id: 'channels', label: 'Channels',   icon: 'discord' },
@@ -185,4 +186,20 @@ const DREAM = {
   pipeline: ['Raw Chats','Wash','Extract','Categorize','Store','Insight','Tomorrow Plan'],
 };
 
-window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, PROJECTS: [], SKILLS: [] };
+const CORE = {
+  state: 'booting',
+  score: 0,
+  checkedAt: null,
+  uptimeSec: 0,
+  checks: {
+    router:     { state: 'warn', label: 'Router', detail: 'waiting for live data' },
+    providers:  { state: 'warn', label: 'Providers', detail: 'waiting for live data' },
+    agents:     { state: 'warn', label: 'Agents', detail: 'waiting for live data' },
+    memory:     { state: 'warn', label: 'Memory', detail: 'waiting for live data' },
+    mcp:        { state: 'warn', label: 'Tools', detail: 'waiting for live data' },
+    background: { state: 'warn', label: 'Daemons', detail: 'waiting for live data' },
+  },
+  actions: {},
+};
+
+window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, CORE, PROJECTS: [], SKILLS: [] };
