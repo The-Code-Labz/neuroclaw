@@ -487,3 +487,5 @@ const NeuroRoom = () => {
     </div>
   );
 };
+
+window.NeuroRoom = NeuroRoom;
