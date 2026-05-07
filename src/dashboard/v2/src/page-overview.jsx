@@ -63,7 +63,7 @@ const Overview = () => {
         const promoted = ms.filter(m => m.promoted).length;
         const onlineMcp = mcp.filter(m => m.status === 'online' || m.status === 'ready').length;
         return (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 16 }}>
+          <div className="stat-grid" style={{ marginBottom: 16 }}>
             <StatCard label="ACTIVE AGENTS"   value={a.length} sub={`${idle} idle · ${busy} busy`} tone="cyan" icon="agents"/>
             <StatCard label="TEMP AGENTS"     value={temp} sub={temp ? 'spawned, running' : 'none'} tone="violet" icon="bolt"/>
             <StatCard label="ACTIVE SESSIONS" value={ss.length} sub="all sessions" tone="cyan" icon="sessions"/>
@@ -77,12 +77,12 @@ const Overview = () => {
       })()}
 
       {/* Core orb + activity + health */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1.5fr 1.1fr', gap: 12, marginBottom: 16 }}>
+      <div className="overview-3col" style={{ marginBottom: 16 }}>
         {/* CORE orb */}
         <div className="nc-panel glow" style={{ padding: 18, display: 'flex', flexDirection: 'column', alignItems: 'center', overflow: 'hidden', position: 'relative' }}>
           <div className="scan-line" />
           <div className="label-tiny" style={{ alignSelf: 'flex-start', color: 'var(--neon)' }}>NEUROCLAW · CORE</div>
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '12px 0', position: 'relative' }}>
+          <div className="orb-container" style={{ flex: 1, position: 'relative' }}>
             <div className="orb" />
             <div style={{ position: 'absolute', textAlign: 'center', fontFamily: 'var(--mono)' }}>
               <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>CORE STATE</div>
@@ -163,7 +163,7 @@ const Overview = () => {
       </div>
 
       {/* Backends + Hive feed + Agents */}
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12 }}>
+      <div className="overview-3col">
         {/* Backend status */}
         <div className="nc-panel glow" style={{ padding: 16 }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>PROVIDER BACKENDS</div>
@@ -219,6 +219,44 @@ const Overview = () => {
           ))}
         </div>
       </div>
+
+      {/* Stephanie — Team Intel */}
+      {(() => {
+        const analystAlerts = (window.NC_DATA.ANALYST_ALERTS || []).filter(a => !a.dismissed_at);
+        const sevColor = (s) => s === 'critical' ? 'red' : s === 'warn' ? 'amber' : 'cyan';
+        const worstTone = analystAlerts.some(a => a.severity === 'critical') ? 'red'
+          : analystAlerts.some(a => a.severity === 'warn') ? 'amber' : 'green';
+        return (
+          <div className="nc-panel glow" style={{ padding: 0, overflow: 'hidden', marginTop: 16 }}>
+            <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span className={`dot ${analystAlerts.length > 0 ? worstTone : 'green'} pulse`} />
+                <div className="label-tiny neonc">TEAM INTEL · STEPHANIE</div>
+              </div>
+              <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 8px' }}
+                onClick={() => { window.location.hash = 'sentinel'; }}>Sentinel →</button>
+            </div>
+            {analystAlerts.length === 0 ? (
+              <div className="mono muted" style={{ padding: '12px 16px', fontSize: 11 }}>// all clear</div>
+            ) : (
+              analystAlerts.slice(0, 3).map((a, i, arr) => (
+                <div key={a.id} style={{ padding: '10px 14px', borderBottom: i < arr.length - 1 ? '1px dashed rgba(0,183,255,0.06)' : 'none', display: 'flex', gap: 10, alignItems: 'flex-start' }}>
+                  <span className={`dot ${sevColor(a.severity)} pulse`} style={{ marginTop: 4, flexShrink: 0 }} />
+                  <div>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 3 }}>
+                      <span className={`tag ${sevColor(a.severity)}`} style={{ fontSize: 9 }}>{a.type}</span>
+                      <span className="mono muted" style={{ fontSize: 10 }}>
+                        {a.created_at ? new Date(a.created_at).toLocaleTimeString() : '—'}
+                      </span>
+                    </div>
+                    <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.4 }}>{a.message}</div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 };
