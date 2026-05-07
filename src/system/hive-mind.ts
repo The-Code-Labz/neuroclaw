@@ -88,13 +88,14 @@ export function logHive(
   agentId?: string,
   metadata?: unknown,
   runId?: string,
+  sessionId?: string,
 ): void {
   try {
     const id  = randomUUID();
     const db  = getDb();
     db.prepare(`
-      INSERT INTO hive_mind (id, agent_id, action, summary, metadata, run_id)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO hive_mind (id, agent_id, action, summary, metadata, run_id, session_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       agentId ?? null,
@@ -102,6 +103,7 @@ export function logHive(
       summary,
       metadata !== undefined ? JSON.stringify(metadata) : null,
       runId ?? null,
+      sessionId ?? null,
     );
     // Emit for live SSE stream (best-effort — never crashes main flow)
     try {
@@ -146,4 +148,45 @@ export function getHiveErrors(limit = 50): HiveEvent[] {
     ORDER BY hm.created_at DESC
     LIMIT ?
   `).all(limit) as HiveEvent[];
+}
+
+export function getCrossSessionContext(agentId: string, currentSessionId: string, limit = 10): string {
+  if (!agentId || !currentSessionId) return '';
+  try {
+    const rows = getDb().prepare(`
+      SELECT hm.summary, hm.created_at, s.title AS session_title
+      FROM hive_mind hm
+      LEFT JOIN sessions s ON hm.session_id = s.id
+      WHERE hm.agent_id = ?
+        AND hm.session_id IS NOT NULL
+        AND hm.session_id != ?
+        AND hm.created_at > datetime('now', '-2 hours')
+      ORDER BY hm.created_at DESC
+      LIMIT ?
+    `).all(agentId, currentSessionId, limit) as Array<{
+      summary: string;
+      created_at: string;
+      session_title: string | null;
+    }>;
+
+    if (rows.length === 0) return '';
+
+    const lines = rows.map(row => {
+      const label = row.session_title ?? '(unnamed session)';
+      return `- [${label} | ${formatHiveAge(row.created_at)}] ${row.summary}`;
+    });
+
+    return `\n\n## Your other active sessions\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
+function formatHiveAge(isoOrSqlite: string): string {
+  const ts = isoOrSqlite.endsWith('Z') ? isoOrSqlite : isoOrSqlite.replace(' ', 'T') + 'Z';
+  const diffMs = Date.now() - new Date(ts).getTime();
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  return `${Math.floor(mins / 60)} hr ago`;
 }
