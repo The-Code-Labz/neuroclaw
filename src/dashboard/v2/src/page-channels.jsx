@@ -1,5 +1,109 @@
 /* Channels — Discord bot management */
 
+const BotLogPanel = ({ botId, botName }) => {
+  const [lines,   setLines]   = React.useState([]);
+  const [paused,  setPaused]  = React.useState(false);
+  const [bufLen,  setBufLen]  = React.useState(0);
+  const [loading, setLoading] = React.useState(true);
+
+  const pausedRef = React.useRef(false);
+  const bufRef    = React.useRef([]);
+  const bottomRef = React.useRef(null);
+
+  const matchesBot = (line) =>
+    (line.src === 'discord-bot' || line.src === 'discord-voice') &&
+    line.msg.includes(botId);
+
+  React.useEffect(() => {
+    fetch('/api/logs/tail?limit=500', { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : [])
+      .then(data => {
+        if (Array.isArray(data)) setLines(data.filter(matchesBot).slice(-50));
+        setLoading(false);
+      })
+      .catch(() => setLoading(false));
+  }, [botId]);
+
+  React.useEffect(() => {
+    let es;
+    try {
+      es = new EventSource('/api/logs/stream');
+      es.onmessage = (e) => {
+        try {
+          const ev = JSON.parse(e.data);
+          if (ev.type !== 'line' || !matchesBot(ev.line)) return;
+          if (pausedRef.current) {
+            bufRef.current.push(ev.line);
+            setBufLen(bufRef.current.length);
+          } else {
+            setLines(prev => [...prev.slice(-299), ev.line]);
+          }
+        } catch { /* ignore */ }
+      };
+      es.onerror = () => {};
+    } catch { /* SSE not supported */ }
+    return () => { if (es) es.close(); };
+  }, [botId]);
+
+  React.useEffect(() => {
+    if (!paused && bottomRef.current)
+      bottomRef.current.scrollIntoView({ behavior: 'smooth' });
+  }, [lines, paused]);
+
+  const togglePause = () => {
+    const next = !paused;
+    pausedRef.current = next;
+    setPaused(next);
+    if (!next && bufRef.current.length > 0) {
+      setLines(prev => [...prev, ...bufRef.current].slice(-300));
+      bufRef.current = [];
+      setBufLen(0);
+    }
+  };
+
+  const clear = () => { setLines([]); bufRef.current = []; setBufLen(0); };
+
+  const levelColor = (lvl) => ({ ERROR: 'var(--danger)', WARN: 'var(--amber)', DEBUG: 'var(--muted)' }[lvl] || 'var(--neon-2)');
+
+  const cleanMsg = (msg) =>
+    msg.replace(/ \{[\s\S]*\}$/, '').replace(/^discord-(?:bot|voice):\s*/, '');
+
+  return (
+    <div style={{ marginTop: 10, borderTop: '1px solid var(--border)', paddingTop: 10 }}>
+      <div className="nc-panel glow" style={{ padding: 0, overflow: 'hidden' }}>
+        <div style={{ padding: '6px 12px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div className="mono neonc" style={{ fontSize: 10 }}>$ tail · {botName}</div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            {paused
+              ? <span className="tag amber" style={{ fontSize: 9 }}>PAUSED · {bufLen} buffered</span>
+              : <span className="tag cyan" style={{ fontSize: 9 }}><span className="dot cyan pulse" style={{ marginRight: 4 }}/>LIVE</span>
+            }
+            <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 8px' }} onClick={togglePause}>
+              {paused ? 'Resume' : 'Pause'}
+            </button>
+            <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 8px' }} onClick={clear}>Clear</button>
+          </div>
+        </div>
+        <div style={{ background: 'rgba(0,4,12,0.7)', padding: '8px 12px', maxHeight: 200, overflowY: 'auto' }}>
+          {loading && <div className="mono muted" style={{ fontSize: 10 }}>// loading...</div>}
+          {!loading && lines.length === 0 && (
+            <div className="mono muted" style={{ fontSize: 10 }}>// no recent events for this bot</div>
+          )}
+          {lines.map((l, i) => (
+            <div key={i} className="mono" style={{ display: 'grid', gridTemplateColumns: '160px 52px 1fr', gap: 8, padding: '2px 0', fontSize: 10, lineHeight: 1.5 }}>
+              <span className="muted">{l.t}</span>
+              <span style={{ color: levelColor(l.lvl), fontWeight: 700 }}>{l.lvl}</span>
+              <span style={{ color: 'var(--text-soft)', wordBreak: 'break-word' }}>{cleanMsg(l.msg)}</span>
+            </div>
+          ))}
+          <div ref={bottomRef}/>
+          <div className="mono neonc" style={{ paddingTop: 4, fontSize: 10 }}>$ <span className="blink">▌</span></div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const Channels = () => {
   const [bots, setBots]       = React.useState([]);
   const [agents, setAgents]   = React.useState([]);
