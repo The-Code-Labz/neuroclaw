@@ -72,3 +72,17 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+/sysdash/
+/skills/
+/references/
+/dashboard/
+/paperclip/
+/uploads/
+docs/superpowers/**
+/.superpowers/
+docs/specs/**
+/CLAUDE.md
+/AGENTS.md
+GEMINI.md
+.codex/
+.codex/**
