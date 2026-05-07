@@ -12,6 +12,8 @@ import {
   createApproval, getApproval, resolveApproval, listApprovals,
   getSpawnConfig, setSpawnConfig,
   listMcpServers,
+  listAnalystAlerts, dismissAnalystAlert,
+  type AnalystAlert,
   type SessionRecord, type MessageRecord,
 } from '../db';
 import { EventEmitter } from 'events';
@@ -51,6 +53,7 @@ import path from 'path';
 import { runDreamCycle } from '../memory/dream-cycle';
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
+import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
@@ -1327,6 +1330,21 @@ export function registerApiRoutes(app: Hono<any>): void {
         keyStat:     { label: 'available models', value: catalogCount?.n ?? 0 },
         avatar:      cfgVal('bg_agent_avatar_model_catalog'),
       },
+      {
+        key:         'stephanie',
+        name:        'Stephanie',
+        description: 'Monitors agent load distribution and recommends team restructuring',
+        enabled:     true,
+        lastRunAt:   cfgVal('stephanie_last_run'),
+        nextRunAt:   cfgVal('stephanie_next_run'),
+        intervalSec: 1800,
+        keyStat:     (() => {
+          const st = getStephanieStatus();
+          const warn = (st.alertCounts.warn ?? 0) + (st.alertCounts.critical ?? 0);
+          return { label: 'open alerts', value: warn };
+        })(),
+        avatar:      cfgVal('bg_agent_avatar_stephanie'),
+      },
     ];
 
     return c.json(agents);
@@ -1334,7 +1352,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.patch('/api/bg-agents/:key/avatar', async (c) => {
     const key = c.req.param('key');
-    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog'];
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie'];
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
@@ -1356,6 +1374,35 @@ export function registerApiRoutes(app: Hono<any>): void {
     ).run(`bg_agent_avatar_${key}`, avatar, `bg agent avatar: ${key}`);
 
     return c.json({ ok: true, key });
+  });
+
+  // ── Analyst / Stephanie ───────────────────────────────────────────────────
+
+  app.get('/api/analyst/alerts', (c) => {
+    const unreadOnly = c.req.query('unread') === 'true';
+    const limit = Math.min(parseInt(c.req.query('limit') ?? '50', 10) || 50, 200);
+    return c.json(listAnalystAlerts({ unreadOnly, limit }));
+  });
+
+  app.post('/api/analyst/alerts/:id/dismiss', async (c) => {
+    const id = c.req.param('id');
+    const result = dismissAnalystAlert(id);
+    if (result === 'not_found') return c.json({ error: 'alert not found' }, 404);
+    if (result === 'already_dismissed') return c.json({ error: 'alert already dismissed' }, 409);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/analyst/run', (c) => {
+    try {
+      runStephanieAnalysis();
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  app.get('/api/analyst/status', (c) => {
+    return c.json(getStephanieStatus());
   });
 
   // ── Skills catalog (manual selection, no auto-routing) ─────────────────
