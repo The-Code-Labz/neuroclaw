@@ -76,6 +76,13 @@ function createState(taskId: string, agentId: string | null): SentinelTaskState 
 }
 
 function updateState(taskId: string, patch: Partial<Omit<SentinelTaskState, 'id' | 'task_id' | 'created_at'>>): void {
+  const ALLOWED_COLS = new Set([
+    'escalation_level', 'reminders_sent', 'last_check_in_at',
+    'original_agent_id', 'reassigned_to_agent_id', 'agent_response', 'blocked_reason',
+  ]);
+  for (const k of Object.keys(patch)) {
+    if (!ALLOWED_COLS.has(k)) throw new Error(`sentinel: disallowed column in updateState: ${k}`);
+  }
   const fields = Object.entries(patch)
     .map(([k]) => `${k} = ?`)
     .join(', ');
@@ -96,11 +103,12 @@ interface StaleTask {
 }
 
 function findStaleTasks(): StaleTask[] {
+  const threshold = new Date(Date.now() - STALE_MINUTES * 60_000).toISOString();
   return getDb().prepare(`
     SELECT id, title, description, agent_id, updated_at FROM tasks
     WHERE status = 'doing'
-      AND updated_at < datetime('now', '-${STALE_MINUTES} minutes')
-  `).all() as StaleTask[];
+      AND updated_at < ?
+  `).all(threshold) as StaleTask[];
 }
 
 // ── Escalation steps ──────────────────────────────────────────────────────────
@@ -139,12 +147,21 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     reply = '[no response — LLM error]';
   }
 
+  const freshState = getState(task.id);
+  if (!freshState || freshState.escalation_level !== state.escalation_level) {
+    logger.warn('sentinel: state changed during LLM call, skipping update', { taskId: task.id });
+    return;
+  }
+
   updateState(task.id, {
     escalation_level:  1,
     reminders_sent:    state.reminders_sent + 1,
     last_check_in_at:  new Date().toISOString(),
     agent_response:    reply.slice(0, 2000),
   });
+
+  lifetimeAlerts++;
+  cfgSet(CFG_ALERTS, String(lifetimeAlerts));
 
   logHive(
     'sentinel_check_in',
@@ -226,12 +243,21 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
     await chatStream(onboardMsg, onboardSessionId, (chunk) => { onboardReply += chunk; }, newAgent.system_prompt ?? '', newAgentId);
   } catch { /* best-effort */ }
 
+  const freshState = getState(task.id);
+  if (!freshState || freshState.escalation_level !== state.escalation_level) {
+    logger.warn('sentinel: state changed during LLM call, skipping update', { taskId: task.id });
+    return;
+  }
+
   updateState(task.id, {
     escalation_level:       2,
     reassigned_to_agent_id: newAgentId,
     agent_response:         onboardReply.slice(0, 2000),
     last_check_in_at:       new Date().toISOString(),
   });
+
+  lifetimeReassigns++;
+  cfgSet(CFG_REASSIGNS, String(lifetimeReassigns));
 
   logHive(
     'sentinel_reassign',
@@ -248,7 +274,16 @@ async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<v
   const alfred = getAlfredAgent();
   const reason = `Task stalled through check-in and reassignment. Agent response: "${(state.agent_response ?? 'none').slice(0, 300)}"`;
 
+  const freshState = getState(task.id);
+  if (!freshState || freshState.escalation_level !== state.escalation_level) {
+    logger.warn('sentinel: state changed during LLM call, skipping update', { taskId: task.id });
+    return;
+  }
+
   updateState(task.id, { escalation_level: 3, blocked_reason: reason });
+
+  lifetimeBlocked++;
+  cfgSet(CFG_BLOCKED, String(lifetimeBlocked));
 
   logHive(
     'sentinel_blocked',
@@ -277,39 +312,42 @@ async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<v
 
 // ── Core scan ─────────────────────────────────────────────────────────────────
 
-async function processStaleTask(task: StaleTask): Promise<void> {
+async function processStaleTask(task: StaleTask): Promise<boolean> {
   let state = getState(task.id);
   if (!state) {
     state = createState(task.id, task.agent_id);
   }
 
   if (state.escalation_level >= 3) {
-    return;
+    return false;
   }
 
   if (state.escalation_level === 0) {
     const agentId = task.agent_id ?? state.original_agent_id;
     if (!agentId) {
       logger.debug('sentinel: stale task has no agent, skipping', { taskId: task.id });
-      return;
+      return false;
     }
     const agent = getAgentById(agentId);
     if (!agent || agent.status !== 'active') {
       logger.debug('sentinel: stale task agent inactive, skipping', { taskId: task.id, agentId });
-      return;
+      return false;
     }
     await checkInWithAgent(task, agent, state);
-    return;
+    return true;
   }
 
   if (state.escalation_level === 1) {
     await requestReassignment(task, state);
-    return;
+    return true;
   }
 
   if (state.escalation_level === 2) {
     await markBlocked(task, state);
+    return true;
   }
+
+  return false;
 }
 
 let scanRunning = false;
@@ -347,8 +385,7 @@ export async function runSentinelScan(): Promise<{ checked: number; actedOn: num
 
     for (const task of staleTasks) {
       try {
-        await processStaleTask(task);
-        actedOn++;
+        if (await processStaleTask(task)) actedOn++;
       } catch (err) {
         logger.warn('sentinel: error processing stale task', { taskId: task.id, error: (err as Error).message });
       }
