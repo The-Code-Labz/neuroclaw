@@ -199,6 +199,7 @@
 
   .blink { animation: blink 1s steps(2) infinite; }
   @keyframes blink { 50% { opacity: 0; } }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 
   .scan-line {
     position: absolute; left: 0; right: 0; height: 1px;
@@ -1300,6 +1301,7 @@
 <script type="text/babel" src="src/page-automation.jsx"></script>
 <script type="text/babel" src="src/page-tasks.jsx"></script>
 <script type="text/babel" src="src/page-sessions.jsx"></script>
+<script type="text/babel" src="src/page-terminal.jsx"></script>
 <script type="text/babel" src="src/page-memory.jsx"></script>
 <script type="text/babel" src="src/page-vault.jsx"></script>
 <script type="text/babel" src="src/page-dream.jsx"></script>

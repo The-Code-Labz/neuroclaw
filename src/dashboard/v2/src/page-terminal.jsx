@@ -1,0 +1,314 @@
+/* Terminal page — WebSocket-backed agent REPL with tabbed sessions */
+
+const makeTabId = () => Math.random().toString(36).slice(2, 8);
+
+const TerminalMessage = ({ msg, agentName }) => {
+  if (msg.role === 'user') {
+    return (
+      <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginTop: 10 }}>
+        <span style={{ color: 'var(--neon-2)', flexShrink: 0 }}>you</span>
+        <span className="muted" style={{ fontSize: 10 }}>{msg.time} ›</span>
+        <span style={{ color: 'var(--text)' }}>{msg.content}</span>
+      </div>
+    );
+  }
+  return (
+    <div style={{ marginTop: 4, marginBottom: 6 }}>
+      <div>
+        <span style={{ color: 'var(--violet)' }}>{agentName.toLowerCase()}</span>
+        <span className="muted" style={{ fontSize: 10, marginLeft: 6 }}>{msg.time}</span>
+        {msg.routeTo && (
+          <span className="muted" style={{ fontSize: 10 }}> → {msg.routeTo.toLowerCase()}</span>
+        )}
+      </div>
+      {(msg.toolCalls || []).map((label, i) => (
+        <div key={i} style={{ paddingLeft: 12, color: 'var(--muted)', fontSize: 11, lineHeight: 1.7 }}>
+          <span style={{ opacity: 0.5, marginRight: 4 }}>⟳</span>{label}
+        </div>
+      ))}
+      {!msg.content && !msg.done && (msg.toolCalls || []).length === 0 && (
+        <div style={{ paddingLeft: 12, color: 'var(--muted)', fontSize: 11 }}>
+          <span style={{ marginRight: 4 }}>⟳</span>thinking...
+        </div>
+      )}
+      {msg.content && (
+        <div style={{ paddingLeft: 12, color: msg.error ? 'var(--danger)' : 'var(--text-soft)', lineHeight: 1.6, marginTop: 3, whiteSpace: 'pre-wrap' }}>
+          {msg.error ? `✕ ${msg.error}` : msg.content}
+          {!msg.done && !msg.error && <span className="blink neonc" style={{ marginLeft: 4 }}>▌</span>}
+        </div>
+      )}
+    </div>
+  );
+};
+
+const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => {
+  const [messages,   setMessages]   = React.useState([]);
+  const [draft,      setDraft]      = React.useState('');
+  const [history,    setHistory]    = React.useState([]);
+  const [historyIdx, setHistoryIdx] = React.useState(-1);
+  const [wsState,    setWsState]    = React.useState('connecting');
+  const [sessionId,  setSessionId]  = React.useState(null);
+  const wsRef     = React.useRef(null);
+  const scrollRef = React.useRef(null);
+
+  const setWs = (state) => {
+    setWsState(state);
+    onWsStateChange(state);
+  };
+
+  React.useEffect(() => {
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url   = `${proto}://${location.host}/api/terminal?agent=${agentId}`;
+    let destroyed = false;
+    let retryDelay = 1000;
+    let ws;
+
+    const connect = () => {
+      ws = new WebSocket(url);
+      wsRef.current = ws;
+
+      ws.onopen = () => { setWs('open'); retryDelay = 1000; };
+
+      ws.onmessage = (e) => {
+        let msg;
+        try { msg = JSON.parse(e.data); } catch { return; }
+
+        if (msg.type === 'session') { setSessionId(msg.sessionId); return; }
+        if (msg.type === 'pong' || msg.type === 'agent') return;
+
+        if (msg.type === 'route') {
+          setMessages(prev => {
+            const last = prev[prev.length - 1];
+            if (!last || last.role !== 'agent' || last.done) return prev;
+            return [...prev.slice(0, -1), { ...last, routeTo: msg.to }];
+          });
+          return;
+        }
+        if (msg.type === 'tool') {
+          setMessages(prev => {
+            const last = prev[prev.length - 1];
+            if (!last || last.role !== 'agent' || last.done) return prev;
+            return [...prev.slice(0, -1), { ...last, toolCalls: [...(last.toolCalls || []), msg.label] }];
+          });
+          return;
+        }
+        if (msg.type === 'chunk') {
+          setMessages(prev => {
+            const last = prev[prev.length - 1];
+            if (!last || last.role !== 'agent' || last.done) return prev;
+            return [...prev.slice(0, -1), { ...last, content: (last.content || '') + msg.content }];
+          });
+          return;
+        }
+        if (msg.type === 'done') {
+          setMessages(prev => {
+            const last = prev[prev.length - 1];
+            if (!last || last.role !== 'agent') return prev;
+            return [...prev.slice(0, -1), { ...last, done: true }];
+          });
+          return;
+        }
+        if (msg.type === 'error') {
+          setMessages(prev => {
+            const last = prev[prev.length - 1];
+            if (!last || last.role !== 'agent') return prev;
+            return [...prev.slice(0, -1), { ...last, error: msg.message, done: true }];
+          });
+        }
+      };
+
+      ws.onclose = () => {
+        if (destroyed) return;
+        setWs('reconnecting');
+        setTimeout(() => {
+          if (!destroyed) { retryDelay = Math.min(retryDelay * 2, 8000); connect(); }
+        }, retryDelay);
+      };
+
+      ws.onerror = () => setWs('error');
+    };
+
+    connect();
+    return () => { destroyed = true; ws?.close(); wsRef.current = null; };
+  }, [agentId]);
+
+  React.useEffect(() => {
+    if (active && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [messages, active]);
+
+  const sendMessage = () => {
+    const content = draft.trim();
+    if (!content || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({ type: 'message', content }));
+    const time = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+    setMessages(prev => [
+      ...prev,
+      { id: makeTabId(), role: 'user',  content, time },
+      { id: makeTabId(), role: 'agent', content: '', toolCalls: [], routeTo: null, done: false, error: null, time },
+    ]);
+    setHistory(h => [content, ...h].slice(0, 100));
+    setHistoryIdx(-1);
+    setDraft('');
+  };
+
+  const onKeyDown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMessage(); }
+    else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = Math.min(historyIdx + 1, history.length - 1);
+      setHistoryIdx(next);
+      if (history[next] !== undefined) setDraft(history[next]);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = Math.max(historyIdx - 1, -1);
+      setHistoryIdx(next);
+      setDraft(next === -1 ? '' : (history[next] ?? ''));
+    }
+  };
+
+  const waiting = messages.length > 0 && messages[messages.length - 1].role === 'agent' && !messages[messages.length - 1].done;
+  const dotColor = wsState === 'open' ? 'var(--neon-2)' : (wsState === 'connecting' || wsState === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
+  const placeholder = waiting ? 'waiting...' : wsState !== 'open' ? `${wsState}...` : `message ${agentName.toLowerCase()}...`;
+
+  return (
+    <div style={{ display: active ? 'flex' : 'none', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+      <div style={{ padding: '6px 16px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+        <span style={{ width: 6, height: 6, borderRadius: '50%', background: dotColor, flexShrink: 0, display: 'inline-block' }} />
+        <span className="mono muted" style={{ fontSize: 10 }}>
+          {sessionId ? `session ${sessionId.slice(0, 8)}` : 'connecting...'}
+        </span>
+      </div>
+      <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: '12px 16px', fontFamily: 'var(--mono)', fontSize: 12, display: 'flex', flexDirection: 'column' }}>
+        <div className="muted" style={{ fontSize: 10, marginBottom: 10, letterSpacing: '0.08em' }}>
+          // NEUROCLAW TERMINAL · {agentName.toLowerCase()}
+        </div>
+        {messages.map(msg => <TerminalMessage key={msg.id} msg={msg} agentName={agentName} />)}
+        {messages.length === 0 && wsState === 'open' && (
+          <div className="muted" style={{ fontSize: 11 }}>
+            Connected to {agentName}. Type a message below, or try <span style={{ color: 'var(--neon)' }}>@AgentName</span> to delegate.
+          </div>
+        )}
+      </div>
+      <div style={{ borderTop: '1px solid var(--line)', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: 10, background: 'rgba(0,8,20,0.6)', flexShrink: 0 }}>
+        <span style={{ color: 'var(--neon)', fontSize: 14 }}>›</span>
+        <input
+          value={draft}
+          onChange={e => setDraft(e.target.value)}
+          onKeyDown={onKeyDown}
+          disabled={waiting || wsState !== 'open'}
+          placeholder={placeholder}
+          style={{ flex: 1, background: 'transparent', border: 0, outline: 0, color: 'var(--text)', fontFamily: 'var(--mono)', fontSize: 12 }}
+          autoFocus={active}
+        />
+        <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>↑↓ history · ↵ send</span>
+      </div>
+    </div>
+  );
+};
+
+const AgentPickerModal = ({ onPick, onClose }) => {
+  const agents = (window.NC_DATA.AGENTS || []).filter(a => a.status === 'active' || a.status === 'live');
+  return (
+    <div className="modal-back" onClick={onClose}>
+      <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: 400 }}>
+        <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line-soft)' }}>
+          <div className="label-tiny neonc">NEW TERMINAL TAB · SELECT AGENT</div>
+        </div>
+        <div style={{ maxHeight: 320, overflowY: 'auto' }}>
+          {agents.length === 0 && (
+            <div className="mono muted" style={{ padding: '18px 16px', fontSize: 11 }}>// no active agents</div>
+          )}
+          {agents.map(a => (
+            <div key={a.id}
+              onClick={() => { onPick(a); onClose(); }}
+              className="mono"
+              style={{ padding: '10px 16px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px dashed rgba(0,183,255,0.06)', fontSize: 12 }}
+              onMouseOver={e => e.currentTarget.style.background = 'rgba(0,183,255,0.08)'}
+              onMouseOut={e => e.currentTarget.style.background = 'transparent'}>
+              <span className="dot cyan pulse" />
+              <span style={{ flex: 1 }}>{a.name}</span>
+              <span className="muted" style={{ fontSize: 10 }}>{a.role || 'agent'}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const Terminal = () => {
+  const [tabs, setTabs] = React.useState(() => {
+    const agents = window.NC_DATA.AGENTS || [];
+    const alfred = agents.find(a => a.name === 'Alfred' && (a.status === 'active' || a.status === 'live'))
+      ?? agents.find(a => a.status === 'active' || a.status === 'live');
+    return alfred ? [{ id: makeTabId(), agentId: alfred.id, agentName: alfred.name }] : [];
+  });
+  const [activeTabId, setActiveTabId] = React.useState(() => tabs[0]?.id ?? null);
+  const [pickerOpen,  setPickerOpen]  = React.useState(false);
+  const [wsStates,    setWsStates]    = React.useState({});
+
+  const addTab = (agent) => {
+    const tab = { id: makeTabId(), agentId: agent.id, agentName: agent.name };
+    setTabs(prev => [...prev, tab]);
+    setActiveTabId(tab.id);
+  };
+
+  const closeTab = (tabId, e) => {
+    e.stopPropagation();
+    setTabs(prev => {
+      const next = prev.filter(t => t.id !== tabId);
+      if (activeTabId === tabId && next.length > 0) setActiveTabId(next[next.length - 1].id);
+      return next;
+    });
+    setWsStates(prev => { const s = { ...prev }; delete s[tabId]; return s; });
+  };
+
+  const dotColor = (tabId) => {
+    const s = wsStates[tabId] ?? 'connecting';
+    return s === 'open' ? 'var(--neon-2)' : (s === 'connecting' || s === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
+  };
+
+  return (
+    <>
+      <PageHeader title="Terminal" subtitle="WebSocket agent REPL — one tab per agent session" />
+      <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 140px)', background: '#020617', borderRadius: 4, border: '1px solid var(--line)', overflow: 'hidden' }}>
+        <div style={{ background: '#060f1e', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'stretch', flexShrink: 0, overflowX: 'auto' }}>
+          {tabs.map(tab => (
+            <div key={tab.id} onClick={() => setActiveTabId(tab.id)}
+              style={{ padding: '8px 14px', borderBottom: `2px solid ${activeTabId === tab.id ? 'var(--neon)' : 'transparent'}`, color: activeTabId === tab.id ? 'var(--text)' : 'var(--muted)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', whiteSpace: 'nowrap', userSelect: 'none' }}>
+              <span style={{ width: 6, height: 6, borderRadius: '50%', background: dotColor(tab.id), display: 'inline-block', flexShrink: 0 }} />
+              {tab.agentName.toLowerCase()}
+              {tabs.length > 1 && (
+                <span onClick={e => closeTab(tab.id, e)} style={{ marginLeft: 4, opacity: 0.4, cursor: 'pointer', fontSize: 10, lineHeight: 1 }}>×</span>
+              )}
+            </div>
+          ))}
+          <div onClick={() => setPickerOpen(true)}
+            style={{ padding: '8px 12px', color: 'var(--neon)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
+            + new
+          </div>
+          <div style={{ marginLeft: 'auto', padding: '0 12px', display: 'flex', alignItems: 'center' }}>
+            <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>⌘K cmd</span>
+          </div>
+        </div>
+        {tabs.length === 0 ? (
+          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+            <div className="mono muted" style={{ fontSize: 12, textAlign: 'center' }}>
+              <div>// no tabs open</div>
+              <button className="nc-btn" style={{ marginTop: 12 }} onClick={() => setPickerOpen(true)}>+ new tab</button>
+            </div>
+          </div>
+        ) : (
+          tabs.map(tab => (
+            <TerminalTab key={tab.id} tabId={tab.id} agentId={tab.agentId} agentName={tab.agentName}
+              active={activeTabId === tab.id}
+              onWsStateChange={(state) => setWsStates(prev => ({ ...prev, [tab.id]: state }))} />
+          ))
+        )}
+      </div>
+      {pickerOpen && <AgentPickerModal onPick={addTab} onClose={() => setPickerOpen(false)} />}
+    </>
+  );
+};

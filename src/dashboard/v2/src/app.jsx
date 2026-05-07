@@ -33,6 +33,7 @@ const PAGES = {
   neurolab: { label: 'NeuroLab', cmp: () => <NeuroLab/> },
   tasks: { label: 'Mission Control', cmp: () => <Tasks/> },
   sessions: { label: 'Sessions', cmp: () => <Sessions/> },
+  terminal: { label: 'Terminal', cmp: () => <Terminal/> },
   memory: { label: 'Memory', cmp: () => <Memory/> },
   vault: { label: 'NeuroVault', cmp: () => <Vault/> },
   dream: { label: 'Dream Cycle', cmp: () => <Dream/> },

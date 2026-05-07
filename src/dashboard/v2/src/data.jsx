@@ -7,6 +7,7 @@ const NAV = [
     { id: 'neurolab', label: 'NeuroLab', icon: 'para' },
     { id: 'tasks',    label: 'Tasks',    icon: 'tasks' },
     { id: 'sessions', label: 'Sessions', icon: 'sessions' },
+    { id: 'terminal', label: 'Terminal', icon: 'terminal' },
   ]},
   { group: 'MEMORY', items: [
     { id: 'memory',   label: 'Memory',     icon: 'memory' },
