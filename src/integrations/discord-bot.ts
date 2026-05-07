@@ -41,7 +41,6 @@ import {
 import { transcribe } from '../audio/transcribe';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
-import { sessionQueueManager } from '../system/session-queue-manager';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -561,9 +560,10 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   let result: ChatStreamResult;
   try {
-    result = await sessionQueueManager.enqueue(sessionId, () =>
-      streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx)
-    );
+    // /api/chat already serializes turns per session. Wrapping this HTTP call
+    // in the same queue deadlocks: this handler holds the queue slot while the
+    // API route waits for that slot before it can stream a response.
+    result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx);
   } catch (err) {
     logger.error('discord-bot: chat call failed', { botId: bot.row.id, err: (err as Error).message });
     if (msg.channel.isSendable()) {

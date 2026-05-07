@@ -17,7 +17,6 @@ import {
   VoiceConnection,
   AudioPlayer,
 } from '@discordjs/voice';
-import { OpusEncoder } from '@discordjs/opus';
 import { VoiceState, ChannelType, Client } from 'discord.js';
 import { Readable } from 'stream';
 import { transcribe } from '../audio/transcribe';
@@ -39,6 +38,35 @@ export interface BotVoiceContext {
 
 // Key: `${botId}::${guildId}`
 const sessions = new Map<string, VoiceSession>();
+
+type OpusEncoderInstance = { decode(packet: Buffer): Buffer };
+type OpusEncoderCtor = new (sampleRate: number, channels: number) => OpusEncoderInstance;
+
+let opusEncoderCtor: OpusEncoderCtor | null | undefined;
+
+function getOpusEncoderCtor(): OpusEncoderCtor | null {
+  if (opusEncoderCtor !== undefined) return opusEncoderCtor;
+  try {
+    const mod = require('@discordjs/opus') as { OpusEncoder?: OpusEncoderCtor };
+    opusEncoderCtor = mod.OpusEncoder ?? null;
+  } catch (err) {
+    opusEncoderCtor = null;
+    logger.warn('discord-voice: @discordjs/opus unavailable, voice transcription disabled', { err: (err as Error).message });
+  }
+  return opusEncoderCtor;
+}
+
+// ── Upstream audio serial queue ────────────────────────────────────────────
+// VoidAI rate-limits concurrent audio requests. All transcription and TTS
+// calls share this queue so only one is in-flight at a time, across all bots.
+
+let _audioQueue: Promise<void> = Promise.resolve();
+
+function queueAudio<T>(fn: () => Promise<T>): Promise<T> {
+  const result = _audioQueue.then(fn);
+  _audioQueue = result.then(() => undefined, () => undefined);
+  return result;
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -68,9 +96,8 @@ async function callChatApi(message: string, agentId: string, sessionId: string):
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 60_000);
-  let res: Response;
   try {
-    res = await fetch(url, {
+    const res = await fetch(url, {
       method:  'POST',
       headers: {
         'Content-Type':      'application/json',
@@ -79,33 +106,49 @@ async function callChatApi(message: string, agentId: string, sessionId: string):
       body:   JSON.stringify({ message, agentId, sessionId }),
       signal: controller.signal,
     });
+    if (!res.ok || !res.body) throw new Error(`chat API returned ${res.status}`);
+
+    let reply = '';
+    const reader  = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let finished = false;
+    let streamError: string | null = null;
+
+    outer: while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf('\n\n')) !== -1) {
+        const event = buf.slice(0, nl);
+        buf = buf.slice(nl + 2);
+        const dataLine = event.split('\n').find(l => l.startsWith('data: '));
+        if (!dataLine) continue;
+        const raw = dataLine.slice(6);
+        if (raw === '[DONE]') continue;
+        try {
+          const ev = JSON.parse(raw) as { type?: string; content?: string; message?: string; error?: string };
+          if (ev.type === 'chunk') reply += ev.content ?? '';
+          else if (ev.type === 'done') {
+            finished = true;
+            break outer;
+          } else if (ev.type === 'error') {
+            streamError = ev.message ?? ev.error ?? 'chat stream error';
+          }
+        } catch { /* wait for the next SSE frame */ }
+      }
+    }
+
+    try { await reader.cancel(); } catch { /* best-effort */ }
+
+    if (reply.trim()) return reply.trim();
+    if (streamError) throw new Error(streamError);
+    if (!finished) throw new Error('chat stream closed without a response');
+    return '';
   } finally {
     clearTimeout(timer);
   }
-  if (!res.ok || !res.body) throw new Error(`chat API returned ${res.status}`);
-
-  let reply = '';
-  const reader  = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      const raw = line.slice(6);
-      if (raw === '[DONE]') continue;
-      try {
-        const ev = JSON.parse(raw) as { type?: string; content?: string };
-        if (ev.type === 'chunk') reply += ev.content ?? '';
-      } catch { /* ignore malformed SSE line */ }
-    }
-  }
-  return reply;
 }
 
 // ── VoiceSession ───────────────────────────────────────────────────────────
@@ -116,12 +159,13 @@ class VoiceSession {
   readonly channelId: string;
   readonly agentId:   string;
 
-  private readonly client:      Client;
-  private readonly connection:  VoiceConnection;
-  private readonly player:      AudioPlayer;
-  private readonly activeUsers: Set<string>               = new Set();
-  private readonly userQueues:  Map<string, Promise<void>> = new Map();
-  private          playQueue:   Promise<void>              = Promise.resolve();
+  private readonly client:           Client;
+  private readonly connection:       VoiceConnection;
+  private readonly player:           AudioPlayer;
+  private readonly activeUsers:      Set<string>                          = new Set();
+  private readonly userQueues:       Map<string, Promise<void>>           = new Map();
+  private readonly speakingListeners: Map<string, (uid: string) => void>  = new Map();
+  private          playQueue:        Promise<void>                        = Promise.resolve();
 
   constructor(
     ctx: BotVoiceContext,
@@ -166,54 +210,69 @@ class VoiceSession {
   subscribeUser(userId: string): void {
     if (this.activeUsers.has(userId)) return;
     this.activeUsers.add(userId);
-    this.listenToUser(userId);
+
+    // Hook receiver.speaking so we create a fresh subscription each time the
+    // user starts talking. Because EventEmitter.emit() is synchronous, the
+    // subscription is in the receiver's map before the first packet is pushed.
+    const onStart = (uid: string) => {
+      if (uid !== userId || !this.activeUsers.has(userId)) return;
+
+      const receiver = this.connection.receiver;
+      const sub = receiver.subscribe(userId, {
+        end: { behavior: EndBehaviorType.AfterSilence, duration: config.voice.silenceThresholdMs },
+      });
+
+      // Guard: speaking.start can fire for a quick pause while the previous
+      // subscription is still alive — skip if we already have handlers.
+      if (sub.listenerCount('data') > 0) return;
+
+      const OpusEncoder = getOpusEncoderCtor();
+      if (!OpusEncoder) return;
+
+      const chunks: Buffer[] = [];
+      const decoder = new OpusEncoder(48000, 2);
+      const maxPcmBytes = config.voice.maxUtteranceSec * 48000 * 2 * 2;
+      let accumulated = 0;
+      let cappedLogged = false;
+
+      sub.on('data', (opusPacket: Buffer) => {
+        if (accumulated >= maxPcmBytes) {
+          if (!cappedLogged) {
+            logger.warn('discord-voice: utterance capped', { botId: this.botId, userId, maxSec: config.voice.maxUtteranceSec });
+            cappedLogged = true;
+          }
+          return;
+        }
+        try {
+          chunks.push(decoder.decode(opusPacket));
+          accumulated += chunks[chunks.length - 1].length;
+        } catch { /* discard corrupted Opus packet */ }
+      });
+
+      sub.once('end', () => {
+        const pcm = Buffer.concat(chunks);
+        if (pcm.length < 3840) {
+          logger.debug('discord-voice: skipping short utterance', { botId: this.botId, userId, bytes: pcm.length });
+          return;
+        }
+        this.enqueueUtterance(userId, pcmToWav(pcm));
+      });
+    };
+
+    this.connection.receiver.speaking.on('start', onStart);
+    this.speakingListeners.set(userId, onStart);
     logger.info('discord-voice: user joined', { botId: this.botId, userId });
   }
 
   unsubscribeUser(userId: string): void {
     this.activeUsers.delete(userId);
+    const listener = this.speakingListeners.get(userId);
+    if (listener) {
+      this.connection.receiver.speaking.off('start', listener);
+      this.speakingListeners.delete(userId);
+    }
     logger.info('discord-voice: user left', { botId: this.botId, userId, remaining: this.activeUsers.size });
     if (this.activeUsers.size === 0) this.leave();
-  }
-
-  private listenToUser(userId: string): void {
-    const receiver = this.connection.receiver;
-    const sub = receiver.subscribe(userId, {
-      end: { behavior: EndBehaviorType.AfterSilence, duration: config.voice.silenceThresholdMs },
-    });
-
-    const chunks: Buffer[] = [];
-    const decoder = new OpusEncoder(48000, 2);
-    // 16-bit PCM: sampleRate × channels × bytesPerSample × maxSeconds
-    const maxPcmBytes = config.voice.maxUtteranceSec * 48000 * 2 * 2;
-    let accumulated = 0;
-
-    let cappedLogged = false;
-    sub.on('data', (opusPacket: Buffer) => {
-      if (accumulated >= maxPcmBytes) {
-        if (!cappedLogged) {
-          logger.warn('discord-voice: utterance hit max length cap, truncating', { botId: this.botId, userId, maxSec: config.voice.maxUtteranceSec });
-          cappedLogged = true;
-        }
-        return;
-      }
-      try {
-        chunks.push(decoder.decode(opusPacket));
-        accumulated += chunks[chunks.length - 1].length;
-      } catch { /* discard corrupted Opus packet */ }
-    });
-
-    sub.on('end', () => {
-      const pcm = Buffer.concat(chunks);
-      // < 20ms of audio at 48kHz stereo 16-bit = 3840 bytes — noise or silence, skip
-      if (pcm.length < 3840) return;
-
-      const wav = pcmToWav(pcm);
-      this.enqueueUtterance(userId, wav);
-
-      // Re-subscribe for the next utterance while we process this one
-      if (this.activeUsers.has(userId)) this.listenToUser(userId);
-    });
   }
 
   private enqueueUtterance(userId: string, wav: Buffer): void {
@@ -227,10 +286,11 @@ class VoiceSession {
   }
 
   private async handleUtterance(userId: string, wav: Buffer): Promise<void> {
-    // 1. Transcribe
+    // 1. Transcribe — serialised through the global audio queue so we never
+    //    fire concurrent requests at VoidAI's upstream STT endpoint.
     let text: string;
     try {
-      const result = await transcribe({ audio: wav, mimeType: 'audio/wav', filename: 'voice.wav' });
+      const result = await queueAudio(() => transcribe({ audio: wav, mimeType: 'audio/wav', filename: 'voice.wav' }));
       text = result.text.trim();
     } catch (err) {
       logger.warn('discord-voice: transcription failed', { botId: this.botId, userId, err: (err as Error).message });
@@ -253,12 +313,12 @@ class VoiceSession {
     }
     if (!reply) return;
 
-    // 4. TTS → play into voice channel (guild-level queue prevents concurrent playback)
-    const ttsResult = await (async () => {
+    // 4. TTS — also serialised through the global audio queue.
+    const ttsResult = await queueAudio(async () => {
       const agent = getAgentById(this.agentId);
       const voice = agent ? resolveAgentVoice(agent) : { provider: 'voidai' as const, voiceId: '' };
       return synthesize({ text: reply, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus' });
-    })().catch((err: Error) => {
+    }).catch((err: Error) => {
       logger.warn('discord-voice: TTS failed, falling back to text', { botId: this.botId, userId, err: err.message });
       return null;
     });
