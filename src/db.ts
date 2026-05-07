@@ -577,9 +577,9 @@ function runMigrations(database: Database.Database): void {
     // v3.1: analyst alerts (Stephanie) — persistent health/insight records.
     `CREATE TABLE IF NOT EXISTS analyst_alerts (
       id           TEXT PRIMARY KEY,
-      type         TEXT NOT NULL,
+      type         TEXT NOT NULL CHECK (type IN ('overload','idle','role_drift','recommend_spawn')),
       agent_id     TEXT,
-      severity     TEXT NOT NULL DEFAULT 'info',
+      severity     TEXT NOT NULL DEFAULT 'info' CHECK (severity IN ('info','warn','critical')),
       message      TEXT NOT NULL,
       metadata     TEXT,
       created_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
@@ -2197,18 +2197,20 @@ export function createAnalystAlert(
 export function listAnalystAlerts(opts: { unreadOnly?: boolean; limit?: number } = {}): AnalystAlert[] {
   const db = getDb();
   const { unreadOnly = false, limit = 50 } = opts;
+  const safeLimit = Math.max(1, Math.min(limit, 500));
   const where = unreadOnly ? 'WHERE dismissed_at IS NULL' : '';
   return db.prepare(
     `SELECT * FROM analyst_alerts ${where} ORDER BY created_at DESC LIMIT ?`,
-  ).all(limit) as AnalystAlert[];
+  ).all(safeLimit) as AnalystAlert[];
 }
 
-export function dismissAnalystAlert(id: string): boolean {
+export function dismissAnalystAlert(id: string): 'ok' | 'already_dismissed' | 'not_found' {
   const db = getDb();
-  const result = db.prepare(
-    `UPDATE analyst_alerts
-     SET dismissed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-     WHERE id = ? AND dismissed_at IS NULL`,
+  const row = db.prepare('SELECT dismissed_at FROM analyst_alerts WHERE id = ?').get(id) as { dismissed_at: string | null } | undefined;
+  if (!row) return 'not_found';
+  if (row.dismissed_at) return 'already_dismissed';
+  db.prepare(
+    `UPDATE analyst_alerts SET dismissed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
   ).run(id);
-  return result.changes > 0;
+  return 'ok';
 }
