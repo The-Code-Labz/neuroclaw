@@ -3227,6 +3227,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     });
   });
 
+  // Note: Auth middleware is applied globally via app.use('/api/*', ...)
+  // so this route is already protected — no need to add it again
   app.post('/api/chat/stop', async (c) => {
     const body = await c.req.json<{ sessionId?: string }>();
     const { sessionId } = body;

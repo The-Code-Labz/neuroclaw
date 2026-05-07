@@ -232,7 +232,7 @@ const Chat = () => {
   // Send a message — POST to /api/chat, parse SSE manually with fetch+ReadableStream.
   const send = async () => {
     const text = draft.trim();
-    if ((!text && pendingImages.length === 0) || streaming) return;
+
     if (text === '/stop') {
       if (activeSession) {
         fetch('/api/chat/stop', {
@@ -246,6 +246,8 @@ const Chat = () => {
       setDraft('');
       return;
     }
+
+    if ((!text && pendingImages.length === 0) || streaming) return;
     const attachments = pendingImages.map(p => ({ url: p.dataUrl, name: p.name }));
     setDraft('');
     setPendingImages([]);
@@ -471,10 +473,14 @@ const Chat = () => {
               );
             }
             const isTemp = (m.agent || '').includes('-');
+            const agentRecord = (window.NC_DATA.AGENTS || []).find(a => a.name === m.agent);
+            const agentAvatarUrl = agentRecord?._raw?.avatar_url || null;
             return (
               <div key={i} style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
-                <div style={{ width: 32, height: 32, flex: 'none', borderRadius: 6, background: isTemp ? 'radial-gradient(circle, rgba(139,92,246,0.55), rgba(139,92,246,0.1))' : 'radial-gradient(circle, rgba(0,183,255,0.55), rgba(0,183,255,0.05))', border: `1px solid ${isTemp ? 'rgba(139,92,246,0.6)' : 'var(--line-hard)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 12, fontWeight: 700 }}>
-                  {(m.agent || '?')[0].toUpperCase()}
+                <div style={{ width: 32, height: 32, flex: 'none', borderRadius: 6, background: isTemp ? 'radial-gradient(circle, rgba(139,92,246,0.55), rgba(139,92,246,0.1))' : 'radial-gradient(circle, rgba(0,183,255,0.55), rgba(0,183,255,0.05))', border: `1px solid ${isTemp ? 'rgba(139,92,246,0.6)' : 'var(--line-hard)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 12, fontWeight: 700, overflow: 'hidden' }}>
+                  {agentAvatarUrl
+                    ? <img src={agentAvatarUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    : (m.agent || '?')[0].toUpperCase()}
                 </div>
                 <div style={{ maxWidth: '78%', padding: '10px 14px', background: 'linear-gradient(180deg, rgba(7,17,31,0.9), rgba(2,6,23,0.6))', border: '1px solid var(--line)', borderRadius: '8px 8px 8px 2px' }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
