@@ -326,6 +326,12 @@ function loadLifetimeCounters(): void {
 export async function runSentinelScan(): Promise<{ checked: number; actedOn: number }> {
   if (scanRunning) return { checked: 0, actedOn: 0 };
 
+  // Env var takes precedence over DB config for cold-start disable
+  if (process.env.SENTINEL_ENABLED === '0') {
+    logger.debug('sentinel: disabled via SENTINEL_ENABLED=0');
+    return { checked: 0, actedOn: 0 };
+  }
+
   const enabled = cfgGet(CFG_ENABLED);
   if (enabled === '0') return { checked: 0, actedOn: 0 };
 
@@ -359,30 +365,46 @@ export async function runSentinelScan(): Promise<{ checked: number; actedOn: num
 // ── Status ─────────────────────────────────────────────────────────────────────
 
 export interface SentinelStatus {
-  enabled:      boolean;
-  lastRunAt:    string | null;
-  alertsSent:   number;
-  reassigns:    number;
-  blocked:      number;
-  nextRunAt:    string | null;
-  intervalSec:  number;
-  staleMinutes: number;
-  model:        string;
+  enabled:           boolean;
+  lastRun:           string | null;
+  checkInsTotal:     number;
+  reassignmentsTotal: number;
+  blockedTotal:      number;
+  nextRun:           string | null;
+  intervalSec:       number;
+  staleMinutes:      number;
+  model:             string;
+  activeEscalations: number;
 }
 
 export function getSentinelStatus(): SentinelStatus {
   const enabled   = cfgGet(CFG_ENABLED) !== '0';
-  const lastRunAt = cfgGet(CFG_LAST_RUN) ?? null;
+  const lastRun   = cfgGet(CFG_LAST_RUN) ?? null;
   const alerts    = parseInt(cfgGet(CFG_ALERTS)    ?? '0', 10) || 0;
   const reassigns = parseInt(cfgGet(CFG_REASSIGNS) ?? '0', 10) || 0;
   const blocked   = parseInt(cfgGet(CFG_BLOCKED)   ?? '0', 10) || 0;
 
-  let nextRunAt: string | null = null;
-  if (timer !== null && lastRunAt) {
-    nextRunAt = new Date(new Date(lastRunAt).getTime() + INTERVAL_MS).toISOString();
+  let nextRun: string | null = null;
+  if (timer !== null && lastRun) {
+    nextRun = new Date(new Date(lastRun).getTime() + INTERVAL_MS).toISOString();
   }
 
-  return { enabled, lastRunAt, alertsSent: alerts, reassigns, blocked, nextRunAt, intervalSec: INTERVAL_MS / 1000, staleMinutes: STALE_MINUTES, model: SENTINEL_MODEL };
+  const activeEscalations = (
+    getDb().prepare('SELECT COUNT(*) as cnt FROM sentinel_task_state WHERE escalation_level < 3').get() as { cnt: number }
+  ).cnt;
+
+  return {
+    enabled,
+    lastRun,
+    checkInsTotal:      alerts,
+    reassignmentsTotal: reassigns,
+    blockedTotal:       blocked,
+    nextRun,
+    intervalSec:        INTERVAL_MS / 1000,
+    staleMinutes:       STALE_MINUTES,
+    model:              SENTINEL_MODEL,
+    activeEscalations,
+  };
 }
 
 export function getActiveSentinelEscalations(): Array<{
