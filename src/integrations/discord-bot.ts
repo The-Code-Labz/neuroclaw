@@ -41,6 +41,7 @@ import {
 import { transcribe } from '../audio/transcribe';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
+import { sessionQueueManager } from '../system/session-queue-manager';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -208,9 +209,30 @@ interface RunningBot {
   routes:          Map<string, ChannelRoute>; // channel_id → { agentId, requireMention }
   autoReplyGuilds: Set<string>;                // guild ids where mention is NOT required (subject to per-channel override)
   startedAt:       number;
+  unhealthySince:  number | null;              // timestamp when bot last entered an error/disconnect state; null when healthy
 }
 
 const running = new Map<string, RunningBot>();
+
+// ── Per-bot inbound message dedup ──────────────────────────────────────────
+// Prevents double-processing when the same messageCreate event fires more than
+// once (e.g. two dashboard processes attached to the same gateway connection).
+// Discord message IDs are unique snowflakes; we cap the set at 2000 to bound
+// memory on busy servers.
+const seenMessageIds = new Map<string, Set<string>>(); // botId → Set<messageId>
+const SEEN_MSG_CAP = 2000;
+
+function isDuplicateMessage(botId: string, messageId: string): boolean {
+  let seen = seenMessageIds.get(botId);
+  if (!seen) { seen = new Set(); seenMessageIds.set(botId, seen); }
+  if (seen.has(messageId)) return true;
+  seen.add(messageId);
+  if (seen.size > SEEN_MSG_CAP) {
+    const oldest = seen.values().next().value;
+    if (oldest !== undefined) seen.delete(oldest);
+  }
+  return false;
+}
 
 // ── Per-(bot, channel, user) sticky session key ─────────────────────────────
 // Build a stable external_id string for a (bot, channel, user) conversation.
@@ -276,6 +298,10 @@ export interface DiscordTurnContext {
   voice_reply_enabled?: boolean;
 }
 
+// 2-minute hard cap on a single Discord turn. Prevents message handlers from
+// hanging indefinitely when the chat API is slow or the LLM backend is stuck.
+const STREAM_TIMEOUT_MS = 120_000;
+
 async function streamChatResponse(
   message: string,
   agentId: string,
@@ -284,84 +310,96 @@ async function streamChatResponse(
   discordContext?: DiscordTurnContext,
 ): Promise<ChatStreamResult> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
-  const res = await fetch(url, {
-    method:  'POST',
-    headers: {
-      'Content-Type':       'application/json',
-      'x-dashboard-token':  config.dashboard.token,
-    },
-    body: JSON.stringify({
-      message,
-      agentId,
-      sessionId,
-      ...(attachments && attachments.length > 0 ? { attachments } : {}),
-      // Pass the Discord IDs through so the agent knows which platform it's
-      // on and which bot/channel/message to act on. The chat handler injects
-      // a system note so the agent can call discord_react/etc with real IDs
-      // instead of guessing or asking the user.
-      ...(discordContext ? { discord: discordContext } : {}),
-    }),
-  });
-  if (!res.ok || !res.body) throw new Error(`/api/chat HTTP ${res.status}`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), STREAM_TIMEOUT_MS);
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  let assembled = '';
-  let capturedSessionId: string | null = null;
-  let finished = false;          // got a `done` event — stop reading and return what we have
-  let streamError: string | null = null;
+  try {
+    const res = await fetch(url, {
+      method:  'POST',
+      headers: {
+        'Content-Type':       'application/json',
+        'x-dashboard-token':  config.dashboard.token,
+      },
+      body: JSON.stringify({
+        message,
+        agentId,
+        sessionId,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        // Pass the Discord IDs through so the agent knows which platform it's
+        // on and which bot/channel/message to act on. The chat handler injects
+        // a system note so the agent can call discord_react/etc with real IDs
+        // instead of guessing or asking the user.
+        ...(discordContext ? { discord: discordContext } : {}),
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok || !res.body) throw new Error(`/api/chat HTTP ${res.status}`);
 
-  outer: while (true) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buf.indexOf('\n\n')) !== -1) {
-      const event = buf.slice(0, nl);
-      buf = buf.slice(nl + 2);
-      const dataLine = event.split('\n').find(l => l.startsWith('data: '));
-      if (!dataLine) continue;
-      let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string };
-      try {
-        evt = JSON.parse(dataLine.slice(6));
-      } catch {
-        // Partial JSON across chunks — try to recombine on the next read.
-        continue;
-      }
-      if (evt.type === 'session' && typeof evt.sessionId === 'string') {
-        capturedSessionId = evt.sessionId;
-      } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
-        assembled += evt.content;
-      } else if (evt.type === 'done') {
-        // Server signals turn complete. We have everything we need; stop reading
-        // so any post-turn pipeline events (memory extractor, langfuse flush, etc.)
-        // can't retroactively turn a successful response into a failure.
-        finished = true;
-        break outer;
-      } else if (evt.type === 'error') {
-        // Capture (don't throw yet) so a post-response error doesn't wipe out
-        // chunks the user already received.
-        streamError = evt.message ?? evt.error ?? 'chat stream error';
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let assembled = '';
+    let capturedSessionId: string | null = null;
+    let finished = false;          // got a `done` event — stop reading and return what we have
+    let streamError: string | null = null;
+
+    outer: while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf('\n\n')) !== -1) {
+        const event = buf.slice(0, nl);
+        buf = buf.slice(nl + 2);
+        const dataLine = event.split('\n').find(l => l.startsWith('data: '));
+        if (!dataLine) continue;
+        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string };
+        try {
+          evt = JSON.parse(dataLine.slice(6));
+        } catch {
+          // Partial JSON across chunks — try to recombine on the next read.
+          continue;
+        }
+        if (evt.type === 'session' && typeof evt.sessionId === 'string') {
+          capturedSessionId = evt.sessionId;
+        } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
+          assembled += evt.content;
+        } else if (evt.type === 'done') {
+          // Server signals turn complete. We have everything we need; stop reading
+          // so any post-turn pipeline events (memory extractor, langfuse flush, etc.)
+          // can't retroactively turn a successful response into a failure.
+          finished = true;
+          break outer;
+        } else if (evt.type === 'error') {
+          // Capture (don't throw yet) so a post-response error doesn't wipe out
+          // chunks the user already received.
+          streamError = evt.message ?? evt.error ?? 'chat stream error';
+        }
       }
     }
+
+    // Cancel the underlying network read so the server stops streaming.
+    try { await reader.cancel(); } catch { /* best-effort */ }
+
+    if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId };
+    // Empty assembled + we saw an error → that's the actual failure to surface.
+    if (streamError) throw new Error(streamError);
+    // Empty assembled + no error + no `done` → the server hung up early.
+    if (!finished) throw new Error('chat stream closed without a response');
+    return { reply: '', sessionId: capturedSessionId };
+  } finally {
+    clearTimeout(timeoutId);
   }
-
-  // Cancel the underlying network read so the server stops streaming.
-  try { await reader.cancel(); } catch { /* best-effort */ }
-
-  if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId };
-  // Empty assembled + we saw an error → that's the actual failure to surface.
-  if (streamError) throw new Error(streamError);
-  // Empty assembled + no error + no `done` → the server hung up early.
-  if (!finished) throw new Error('chat stream closed without a response');
-  return { reply: '', sessionId: capturedSessionId };
 }
 
 // ── Per-bot message handler ────────────────────────────────────────────────
 
 async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   if (msg.author.bot) return;
+  if (isDuplicateMessage(bot.row.id, msg.id)) {
+    logger.warn('discord-bot: duplicate messageCreate skipped', { botId: bot.row.id, messageId: msg.id });
+    return;
+  }
 
   const isDm = msg.channel.type === ChannelType.DM;
   const mentioned = bot.client.user ? msg.mentions.has(bot.client.user.id) : false;
@@ -523,7 +561,9 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   let result: ChatStreamResult;
   try {
-    result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx);
+    result = await sessionQueueManager.enqueue(sessionId, () =>
+      streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx)
+    );
   } catch (err) {
     logger.error('discord-bot: chat call failed', { botId: bot.row.id, err: (err as Error).message });
     if (msg.channel.isSendable()) {
@@ -598,13 +638,19 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     routes:          loadRoutesForBot(row.id),
     autoReplyGuilds: new Set(parseAutoReplyGuilds(row.auto_reply_guilds)),
     startedAt:       Date.now(),
+    unhealthySince:  null,
   };
   running.set(row.id, bot);
   updateDiscordBot(row.id, { status: 'connecting', last_started_at: new Date().toISOString() });
 
-  client.once('ready', () => {
+  // Use `on` (not `once`) so the status is updated back to `ready` on every
+  // reconnect — discord.js re-fires `ready` after each successful reconnection,
+  // and missing those events leaves the dashboard stuck showing `error` even
+  // when the bot has recovered.
+  client.on('ready', () => {
     const u = client.user;
     logger.info('discord-bot: ready', { botId: row.id, name: row.name, tag: u?.tag, guilds: client.guilds.cache.size });
+    bot.unhealthySince = null;
     updateDiscordBot(row.id, {
       status:        'ready',
       status_detail: null,
@@ -631,7 +677,26 @@ async function startBot(row: DiscordBotRow): Promise<void> {
 
   client.on('error', (err) => {
     logger.error('discord-bot: gateway error', { botId: row.id, err: err.message });
+    bot.unhealthySince = bot.unhealthySince ?? Date.now();
     updateDiscordBot(row.id, { status: 'error', status_detail: err.message.slice(0, 240) });
+  });
+
+  // WebSocket-level errors from individual shards — logged separately from
+  // the client-level `error` event so they show up in the dashboard logs.
+  client.on('shardError', (err, shardId) => {
+    logger.warn('discord-bot: shard WebSocket error', { botId: row.id, shardId, err: err.message });
+    bot.unhealthySince = bot.unhealthySince ?? Date.now();
+  });
+
+  // Shard disconnected — could be a transient network blip. discord.js will
+  // attempt to reconnect automatically; we update the status so the dashboard
+  // doesn't show `ready` while the connection is actually down.
+  client.on('shardDisconnect', (closeEvent, shardId) => {
+    logger.warn('discord-bot: shard disconnected', { botId: row.id, shardId, code: closeEvent.code, reason: closeEvent.reason });
+    bot.unhealthySince = bot.unhealthySince ?? Date.now();
+    if (!client.isReady()) {
+      updateDiscordBot(row.id, { status: 'connecting', status_detail: `reconnecting (close code ${closeEvent.code})` });
+    }
   });
 
   try {
@@ -678,6 +743,18 @@ async function reload(): Promise<void> {
     // Restart if the token changed (re-login required)
     if (live.row.token !== row.token) {
       logger.info('discord-bot: token changed, restarting', { botId: row.id });
+      await stopBot(row.id);
+      await startBot(row);
+      continue;
+    }
+    // Restart bots that have been unhealthy for more than 2 reload cycles.
+    // discord.js retries reconnection on its own for most transient errors, but
+    // fatal close codes (e.g. 4014 Disallowed Intents) leave the client in a
+    // permanent error state. We give it 2× the reload interval before forcing
+    // a full stop+start so transient reconnects aren't interrupted.
+    const unhealthyMs = RELOAD_INTERVAL_SEC * 2 * 1000;
+    if (live.unhealthySince !== null && !live.client.isReady() && Date.now() - live.unhealthySince > unhealthyMs) {
+      logger.warn('discord-bot: bot has been unhealthy, forcing restart', { botId: row.id, unhealthySec: Math.round((Date.now() - live.unhealthySince) / 1000) });
       await stopBot(row.id);
       await startBot(row);
       continue;
