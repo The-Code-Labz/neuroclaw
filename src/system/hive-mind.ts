@@ -77,7 +77,9 @@ export type HiveAction =
   | 'cron_run_started'
   | 'cron_run_complete'
   | 'cron_run_error'
-  | 'cron_inbound_trigger';
+  | 'cron_inbound_trigger'
+  | 'analyst_run_ok'
+  | 'analyst_error';
 
 export interface HiveEvent {
   id:         string;

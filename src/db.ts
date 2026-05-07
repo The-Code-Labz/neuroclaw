@@ -573,6 +573,20 @@ function runMigrations(database: Database.Database): void {
       ended_at                 TEXT
     )`,
     'CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id)',
+
+    // v3.1: analyst alerts (Stephanie) — persistent health/insight records.
+    `CREATE TABLE IF NOT EXISTS analyst_alerts (
+      id           TEXT PRIMARY KEY,
+      type         TEXT NOT NULL,
+      agent_id     TEXT,
+      severity     TEXT NOT NULL DEFAULT 'info',
+      message      TEXT NOT NULL,
+      metadata     TEXT,
+      created_at   TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      dismissed_at TEXT
+    )`,
+    'CREATE INDEX IF NOT EXISTS idx_analyst_alerts_created   ON analyst_alerts(created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_analyst_alerts_dismissed ON analyst_alerts(dismissed_at)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2153,4 +2167,48 @@ export function updateCronJobTimestamps(id: string, lastRunAt: string, nextRunAt
   getDb().prepare(
     "UPDATE cron_jobs SET last_run_at = ?, next_run_at = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?",
   ).run(lastRunAt, nextRunAt, id);
+}
+
+// ── Analyst alerts (Stephanie) ────────────────────────────────────────────────
+
+export interface AnalystAlert {
+  id: string;
+  type: 'overload' | 'idle' | 'role_drift' | 'recommend_spawn';
+  agent_id: string | null;
+  severity: 'info' | 'warn' | 'critical';
+  message: string;
+  metadata: string | null;
+  created_at: string;
+  dismissed_at: string | null;
+}
+
+export function createAnalystAlert(
+  fields: Omit<AnalystAlert, 'id' | 'created_at' | 'dismissed_at'>,
+): AnalystAlert {
+  const db = getDb();
+  const id = randomUUID();
+  db.prepare(`
+    INSERT INTO analyst_alerts (id, type, agent_id, severity, message, metadata)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(id, fields.type, fields.agent_id ?? null, fields.severity, fields.message, fields.metadata ?? null);
+  return db.prepare('SELECT * FROM analyst_alerts WHERE id = ?').get(id) as AnalystAlert;
+}
+
+export function listAnalystAlerts(opts: { unreadOnly?: boolean; limit?: number } = {}): AnalystAlert[] {
+  const db = getDb();
+  const { unreadOnly = false, limit = 50 } = opts;
+  const where = unreadOnly ? 'WHERE dismissed_at IS NULL' : '';
+  return db.prepare(
+    `SELECT * FROM analyst_alerts ${where} ORDER BY created_at DESC LIMIT ?`,
+  ).all(limit) as AnalystAlert[];
+}
+
+export function dismissAnalystAlert(id: string): boolean {
+  const db = getDb();
+  const result = db.prepare(
+    `UPDATE analyst_alerts
+     SET dismissed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+     WHERE id = ? AND dismissed_at IS NULL`,
+  ).run(id);
+  return result.changes > 0;
 }
