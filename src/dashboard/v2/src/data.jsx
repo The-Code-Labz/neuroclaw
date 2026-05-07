@@ -14,8 +14,9 @@ const NAV = [
     { id: 'dream',    label: 'Dream Cycle',icon: 'dream' },
   ]},
   { group: 'SYSTEM', items: [
-    { id: 'sentinel', label: 'Sentinel', icon: 'shield' },
-    { id: 'hivemind', label: 'Hive Mind',  icon: 'hive' },
+    { id: 'sentinel',   label: 'Sentinel',   icon: 'shield' },
+    { id: 'automation', label: 'Automation', icon: 'cron'   },
+    { id: 'hivemind',   label: 'Hive Mind',  icon: 'hive'   },
     { id: 'comms',    label: 'Comms',      icon: 'comms' },
     { id: 'channels', label: 'Channels',   icon: 'discord' },
     { id: 'mcp',      label: 'MCP Tools',  icon: 'mcp' },
