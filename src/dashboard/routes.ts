@@ -45,7 +45,7 @@ import fs from 'fs';
 import path from 'path';
 import { runDreamCycle } from '../memory/dream-cycle';
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
-import { getSentinelStatus } from '../system/sentinel';
+import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
@@ -746,9 +746,128 @@ export function registerApiRoutes(app: Hono<any>): void {
     });
   });
 
-  // ── Sentinel status ──────────────────────────────────────────────────────
-  app.get('/api/task-monitor/status', (c) => {
+  // ── Sentinel ─────────────────────────────────────────────────────────────
+  app.get('/api/sentinel/status', (c) => {
     return c.json(getSentinelStatus());
+  });
+
+  app.get('/api/sentinel/active', (c) => {
+    return c.json(getActiveSentinelEscalations());
+  });
+
+  app.post('/api/sentinel/run', async (c) => {
+    const result = await runSentinelScan();
+    return c.json({ ok: true, ...result });
+  });
+
+  // ── Background agents roster ──────────────────────────────────────────────
+  app.get('/api/bg-agents', (c) => {
+    const db = getDb();
+
+    function cfgVal(key: string): string | null {
+      return (db.prepare('SELECT value FROM config_items WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
+    }
+
+    const sentinelStatus = getSentinelStatus();
+    const catalogCount   = db.prepare('SELECT COUNT(*) AS n FROM model_catalog WHERE is_available = 1').get() as { n: number } | undefined;
+    const expiredCount   = db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE action = 'agent_expired'").get() as { n: number };
+    const lastDream      = cfgVal('dream_last_run');
+    const lastCatalog    = cfgVal('catalog_last_refresh');
+    const lastEnvReload  = cfgVal('config_watcher_last_reload');
+
+    const agents = [
+      {
+        key:         'sentinel',
+        name:        'Sentinel',
+        description: 'Monitors stalled tasks and escalates intelligently',
+        enabled:     sentinelStatus.enabled,
+        lastRunAt:   sentinelStatus.lastRun,
+        nextRunAt:   sentinelStatus.nextRun,
+        intervalSec: sentinelStatus.intervalSec,
+        keyStat:     { label: 'check-ins sent', value: sentinelStatus.checkInsTotal },
+        avatar:      cfgVal('bg_agent_avatar_sentinel'),
+      },
+      {
+        key:         'heartbeat',
+        name:        'Heartbeat',
+        description: 'Periodic 1-token LLM ping to keep agent connections warm',
+        enabled:     true,
+        lastRunAt:   cfgVal('heartbeat_last_run'),
+        nextRunAt:   null,
+        intervalSec: parseInt(process.env.HEARTBEAT_INTERVAL_SEC ?? '60', 10),
+        keyStat:     {
+          label: 'agents monitored',
+          value: (db.prepare("SELECT COUNT(*) AS n FROM agents WHERE status = 'active' AND temporary = 0").get() as { n: number } | undefined)?.n ?? 0,
+        },
+        avatar:      cfgVal('bg_agent_avatar_heartbeat'),
+      },
+      {
+        key:         'dream',
+        name:        'Dream Cycle',
+        description: 'Nightly memory consolidation — episodic → semantic, prune noise, day plan',
+        enabled:     process.env.DREAM_ENABLED !== 'false',
+        lastRunAt:   lastDream,
+        nextRunAt:   null,
+        intervalSec: null,
+        keyStat:     { label: 'last run', value: lastDream ? new Date(lastDream).toLocaleDateString() : 'never' },
+        avatar:      cfgVal('bg_agent_avatar_dream'),
+      },
+      {
+        key:         'config_watcher',
+        name:        'Config Watcher',
+        description: 'Polls .env every 2s for changes and hot-reloads API keys',
+        enabled:     true,
+        lastRunAt:   lastEnvReload,
+        nextRunAt:   null,
+        intervalSec: 2,
+        keyStat:     { label: 'last reload', value: lastEnvReload ? new Date(lastEnvReload).toLocaleTimeString() : 'never' },
+        avatar:      cfgVal('bg_agent_avatar_config_watcher'),
+      },
+      {
+        key:         'cleanup',
+        name:        'Cleanup Scheduler',
+        description: 'Expires temporary agents past their TTL, runs every 5 minutes',
+        enabled:     true,
+        lastRunAt:   cfgVal('cleanup_last_run'),
+        nextRunAt:   null,
+        intervalSec: 300,
+        keyStat:     { label: 'agents expired (lifetime)', value: expiredCount.n },
+        avatar:      cfgVal('bg_agent_avatar_cleanup'),
+      },
+      {
+        key:         'model_catalog',
+        name:        'Model Catalog',
+        description: 'Refreshes available models from provider APIs hourly',
+        enabled:     true,
+        lastRunAt:   lastCatalog,
+        nextRunAt:   null,
+        intervalSec: 3600,
+        keyStat:     { label: 'available models', value: catalogCount?.n ?? 0 },
+        avatar:      cfgVal('bg_agent_avatar_model_catalog'),
+      },
+    ];
+
+    return c.json(agents);
+  });
+
+  app.patch('/api/bg-agents/:key/avatar', async (c) => {
+    const key = c.req.param('key');
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog'];
+    if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
+
+    let body: { avatar?: string };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'invalid JSON' }, 400); }
+    const avatar = (body.avatar ?? '').trim();
+    if (!avatar) return c.json({ error: 'avatar is required' }, 400);
+    if (avatar.length > 500_000) return c.json({ error: 'avatar too large (max 500KB)' }, 400);
+
+    getDb().prepare(
+      `INSERT INTO config_items (key, value, description)
+       VALUES (?, ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+    ).run(`bg_agent_avatar_${key}`, avatar, `bg agent avatar: ${key}`);
+
+    return c.json({ ok: true, key });
   });
 
   // ── Skills catalog (manual selection, no auto-routing) ─────────────────
