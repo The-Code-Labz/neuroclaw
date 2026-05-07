@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
+import { execSync } from 'child_process';
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import type { HttpBindings } from '@hono/node-server';
@@ -23,12 +24,90 @@ import { startSentinel } from '../system/sentinel';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startStephanieScheduler } from '../system/stephanie';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
+import { attachTerminalWs } from './terminal-ws';
 
-// TODO [Discord bot]: Replace or augment this server with a Discord.js client
-// TODO [MCP bridge]: Mount an MCP server alongside Hono for IDE tool integration
-// TODO [LiveKit]: Initialise a LiveKit room server connection here
+// ── Dashboard process singleton guard ────────────────────────────────────────
+// Kills any existing dashboard processes before starting to prevent duplicates.
+const PIDFILE = '/tmp/neuroclaw-dashboard.pid';
 
-const app = new Hono<{ Bindings: HttpBindings }>();
+function killExistingDashboard(): void {
+  try {
+    // Method 1: Kill by PID file
+    if (fs.existsSync(PIDFILE)) {
+      const oldPid = parseInt(fs.readFileSync(PIDFILE, 'utf-8').trim(), 10);
+      if (oldPid && !isNaN(oldPid) && oldPid !== process.pid) {
+        try {
+          process.kill(oldPid, 'SIGTERM');
+          logger.info(`Killed previous dashboard process (PID ${oldPid})`);
+        } catch {
+          // Process may already be dead
+        }
+      }
+    }
+    
+    // Method 2: Force-kill anything on our port (fallback)
+    try {
+      execSync(`fuser -k ${config.dashboard.port}/tcp 2>/dev/null || true`, { stdio: 'ignore' });
+    } catch {
+      // fuser not available or no process on port
+    }
+    
+    // Method 3: Kill by command pattern (catches orphans)
+    try {
+      execSync(`pkill -f "dashboard/server" 2>/dev/null || true`, { stdio: 'ignore' });
+    } catch {
+      // No matching processes
+    }
+  } catch (err) {
+    logger.warn('Error during dashboard cleanup', { err: (err as Error).message });
+  }
+}
+
+function writePidFile(): void {
+  try {
+    fs.writeFileSync(PIDFILE, String(process.pid));
+  } catch (err) {
+    logger.warn('Failed to write PID file', { err: (err as Error).message });
+  }
+}
+
+function cleanupPidFile(): void {
+  try {
+    if (fs.existsSync(PIDFILE)) {
+      const storedPid = parseInt(fs.readFileSync(PIDFILE, 'utf-8').trim(), 10);
+      if (storedPid === process.pid) {
+        fs.unlinkSync(PIDFILE);
+      }
+    }
+  } catch {
+    // Ignore cleanup errors on exit
+  }
+}
+
+// Kill existing instances before we start
+killExistingDashboard();
+
+// Brief delay to let OS release the port
+const startupDelay = process.env.DASHBOARD_NO_DELAY ? 0 : 500;
+setTimeout(() => {
+  writePidFile();
+  startServer();
+}, startupDelay);
+
+// Cleanup PID file on exit
+process.on('exit', cleanupPidFile);
+process.on('SIGINT', () => { cleanupPidFile(); process.exit(0); });
+process.on('SIGTERM', () => { cleanupPidFile(); process.exit(0); });
+
+function startServer(): void {
+  // TODO [Discord bot]: Replace or augment this server with a Discord.js client
+  // TODO [MCP bridge]: Mount an MCP server alongside Hono for IDE tool integration
+  // TODO [LiveKit]: Initialise a LiveKit room server connection here
+
+  const app = new Hono<{ Bindings: HttpBindings }>();
+
+  // Singleton guard for MCP probe interval
+  let mcpProbeTimer: NodeJS.Timeout | null = null;
 
 // Public PWA assets — no auth required
 app.get('/manifest.json', (c) => {
@@ -189,8 +268,9 @@ app.all('/mcp', handleMcpRequest);
 // Redirect root → dashboard
 app.get('/', (c) => c.redirect(`/dashboard?token=${config.dashboard.token}`));
 
-serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
+const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
   logger.info(`Dashboard → http://localhost:${info.port}/dashboard?token=${config.dashboard.token}`);
+  attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`MCP HTTP  → http://localhost:${info.port}/mcp`);
   startConfigWatcher();
   startCleanupScheduler();
@@ -217,7 +297,10 @@ serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, 
   // periodically refresh so the dashboard sees up-to-date status. Probe
   // failures are logged but never propagate.
   probeMcpServers(true).catch((err: unknown) => logger.warn('mcp registry initial probe failed', { err: (err as Error).message }));
-  setInterval(() => {
-    probeMcpServers(false).catch((err: unknown) => logger.warn('mcp registry probe tick failed', { err: (err as Error).message }));
-  }, 60_000);
-});
+    if (!mcpProbeTimer) {
+      mcpProbeTimer = setInterval(() => {
+        probeMcpServers(false).catch((err: unknown) => logger.warn('mcp registry probe tick failed', { err: (err as Error).message }));
+      }, 60_000);
+    }
+  });
+} // end startServer
