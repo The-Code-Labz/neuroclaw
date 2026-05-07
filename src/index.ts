@@ -5,6 +5,7 @@ import { createSession, getAlfredAgent, logAudit } from './db';
 import { sessionQueueManager } from './system/session-queue-manager';
 import { logger } from './utils/logger';
 import { config } from './config';
+import { syncSkillExports } from './skills/exporters';
 
 // TODO [Discord bot]: Replace readline with Discord.js client — import { Client, GatewayIntentBits } from 'discord.js'
 // TODO [HTTP API]: Expose chat() over Express/Fastify routes for external clients
@@ -26,6 +27,8 @@ async function main(): Promise<void> {
   const sessionId = createSession(alfred.id, `CLI Session ${new Date().toLocaleString()}`);
   logAudit('session_started', 'session', sessionId);
   logger.info(`Session started: ${sessionId}`);
+  syncSkillExports({ refresh: true })
+    .catch((err: unknown) => logger.warn('skill export sync failed on CLI startup', { err: (err as Error).message }));
 
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
