@@ -3630,16 +3630,20 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
   });
 
   app.get('/api/room/status', async (c) => {
-    const sessionId    = getRoomSessionId();
-    const participants = config.livekit.enabled ? await getRoomParticipants() : [];
-    const msgs         = getSessionMessages(sessionId);
-    return c.json({
-      sessionId,
-      messageCount:   msgs.length,
-      livekitEnabled: config.livekit.enabled,
-      livekitUrl:     config.livekit.enabled ? config.livekit.url : null,
-      participants,
-    });
+    try {
+      const sessionId    = getRoomSessionId();
+      const participants = config.livekit.enabled ? await getRoomParticipants() : [];
+      const msgs         = getSessionMessages(sessionId);
+      return c.json({
+        sessionId,
+        messageCount:   msgs.length,
+        livekitEnabled: config.livekit.enabled,
+        livekitUrl:     config.livekit.enabled ? config.livekit.url : null,
+        participants,
+      });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 500);
+    }
   });
 
   app.post('/api/room/chat', async (c) => {
@@ -3649,22 +3653,30 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     const message        = typeof body.message === 'string' ? body.message.trim() : '';
     if (!message) return c.json({ error: 'message required' }, 400);
 
+    if (body.targetAgentIds && !body.targetAgentIds.every((id: unknown) => typeof id === 'string')) {
+      return c.json({ error: 'targetAgentIds must be an array of strings' }, 400);
+    }
     const targetAgentIds = Array.isArray(body.targetAgentIds) && body.targetAgentIds.length > 0
       ? body.targetAgentIds
       : ['all'];
-    const roomSessionId  = typeof body.roomSessionId === 'string' && body.roomSessionId
-      ? body.roomSessionId
+    const roomSessionId  = typeof body.roomSessionId === 'string' && body.roomSessionId.trim()
+      ? body.roomSessionId.trim()
       : getRoomSessionId();
 
     return streamSSE(c, async (stream) => {
-      await sendToRoom({
-        message,
-        targetAgentIds,
-        roomSessionId,
-        onEvent: async (evt) => {
-          await stream.writeSSE({ data: JSON.stringify(evt) });
-        },
-      });
+      try {
+        await sendToRoom({
+          message,
+          targetAgentIds,
+          roomSessionId,
+          onEvent: async (evt) => {
+            await stream.writeSSE({ data: JSON.stringify(evt) });
+          },
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* stream closed */ }
+      }
       await stream.writeSSE({ data: '[DONE]' });
     });
   });
