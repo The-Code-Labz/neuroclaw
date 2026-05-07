@@ -316,14 +316,14 @@ const Dream = () => {
     if (!running && lastEntry) return 'done';
     if (!running) return 'idle';
     const keys = ['gather','analyze','vault','transform','prune','plan'];
-    return stepStates[keys[idx % keys.length]] ?? 'idle';
+    return stepStates[keys[Math.min(idx, keys.length - 1)]] ?? 'idle';
   };
 
   const tabStyle = (id) => ({
     padding: '9px 16px', fontFamily: 'var(--mono)', fontSize: 10, letterSpacing: '.1em',
     color: activeTab === id ? 'var(--neon)' : 'var(--muted)',
     borderBottom: activeTab === id ? '2px solid var(--neon)' : '2px solid transparent',
-    background: 'transparent', border: 'none', borderBottom: activeTab === id ? '2px solid var(--neon)' : '2px solid transparent',
+    background: 'transparent', border: 'none',
     cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6,
   });
 
@@ -335,7 +335,7 @@ const Dream = () => {
         right={<>
           {running
             ? <span className="tag green"><span className="dot green pulse"/>running</span>
-            : <span className="tag green"><span className="dot green pulse"/>enabled</span>
+            : <span className="tag green"><span className="dot" style={{ width: 6, height: 6, background: 'var(--green)' }}/>enabled</span>
           }
           <span className="tag blue">next · {DREAM?.next ?? '—'}</span>
           <button className="nc-btn primary" onClick={handleRunNow} disabled={running}>
