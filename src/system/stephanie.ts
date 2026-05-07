@@ -8,6 +8,8 @@ const CFG_LAST_RUN   = 'stephanie_last_run';
 const CFG_NEXT_RUN   = 'stephanie_next_run';
 const CFG_THRESHOLDS = 'stephanie_thresholds';
 
+let _timer: ReturnType<typeof setInterval> | null = null;
+
 interface StephanieThresholds {
   overloadPct: number;
   idleDays: number;
@@ -123,6 +125,8 @@ export function runStephanieAnalysis(): void {
     if (alfred && totalMsgs > 10) {
       const alfredPct = Math.round(((msgsByAgent[alfred.id] ?? 0) / totalMsgs) * 100);
       if (alfredPct >= thresholds.alfredDominancePct && !hasAlert('recommend_spawn', alfred.id)) {
+        // Store alfred.id so the dashboard can display which agent the alert concerns
+        // and so de-dup correctly matches this specific alert on re-runs.
         createAnalystAlert({
           type: 'recommend_spawn',
           agent_id: alfred.id,
@@ -165,6 +169,10 @@ export function getStephanieStatus(): {
 
 export function startStephanieScheduler(): void {
   runStephanieAnalysis();
-  setInterval(() => runStephanieAnalysis(), INTERVAL_MS);
+  _timer = setInterval(() => runStephanieAnalysis(), INTERVAL_MS);
   logger.info('Stephanie scheduler started (30m interval)');
+}
+
+export function stopStephanieScheduler(): void {
+  if (_timer) { clearInterval(_timer); _timer = null; }
 }
