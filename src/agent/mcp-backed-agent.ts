@@ -18,6 +18,7 @@ export async function chatStreamMcp(
   agentRecord: AgentRecord,
   onMeta?: (e: MetaEvent) => void | Promise<void>,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -61,6 +62,10 @@ export async function chatStreamMcp(
 
   await onMeta?.({ type: 'mcp_call_start', server: server.name, tool: agentRecord.mcp_tool_name });
 
+  if (signal?.aborted) {
+    if (ownsRun) endRun(activeRunId, { status: 'done', final_output: '' });
+    return;
+  }
   let textOut = '';
   try {
     const result = await callTool(

@@ -1689,6 +1689,7 @@ export async function chatStream(
   attachments?: ChatImageAttachment[],
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   // Pre-warm fire-and-forget: if this agent's last heartbeat is stale (or
@@ -1702,23 +1703,23 @@ export async function chatStream(
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on anthropic path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
   }
   if (agentRecord?.provider === 'codex') {
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
   }
   if (agentRecord?.provider === 'gemini') {
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on gemini path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamGeminiCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamGeminiCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
   }
   if (agentRecord?.provider === 'openrouter') {
     // OpenRouter is OpenAI-compatible, supports native vision attachments
-    return chatStreamOpenRouter(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId);
+    return chatStreamOpenRouter(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
   }
   if (agentRecord?.provider === 'mcp') {
     if (attachments && attachments.length > 0) {
@@ -1726,9 +1727,9 @@ export async function chatStream(
     }
     // extraSystemContext is intentionally ignored — MCP-backed agents have no
     // local system prompt; their behavior is fully owned by the remote process.
-    return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId);
+    return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId, signal);
   }
-  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId);
+  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
 }
 
 // ── Multi-agent orchestration ─────────────────────────────────────────────────
@@ -1745,6 +1746,7 @@ export async function orchestrateMultiAgent(
   alfredId: string,
   onMeta?: (e: MetaEvent) => void | Promise<void>,
   origin: string = 'orchestrate',
+  signal?: AbortSignal,
 ): Promise<string> {
   const alfred = getAgentById(alfredId);
   if (!alfred) throw new Error('Alfred not found');
@@ -1792,6 +1794,7 @@ export async function orchestrateMultiAgent(
         undefined,
         undefined,
         runId,
+        signal,
       );
       endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });
       return sessionId;
@@ -1824,6 +1827,7 @@ export async function orchestrateMultiAgent(
     const stepResults: Array<{ task: string; agent: string; result: string }> = [];
 
     for (let i = 0; i < decomp.steps.length; i++) {
+      if (signal?.aborted) break;
       const step      = decomp.steps[i];
       const stepAgent = getAgentByName(step.agent) ?? alfred;
 
@@ -1865,6 +1869,7 @@ export async function orchestrateMultiAgent(
         undefined,
         undefined,
         runId,
+        signal,
       );
 
       stepResults.push({ task: step.task, agent: stepAgent.name, result: stepResult });
