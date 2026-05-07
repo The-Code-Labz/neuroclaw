@@ -58,7 +58,10 @@ const KNOWN_PRICES: PriceEntry[] = [
   { pattern: /^o1-mini/i,        input:  3.00, output: 12.00 },
   { pattern: /^o1/i,             input: 15.00, output: 60.00 },
   // Google
-  { pattern: /gemini-2.*flash/i, input: 0.075, output: 0.30 },
+  { pattern: /gemini-3.*pro/i,    input: 1.25, output:  5.00 },
+  { pattern: /gemini-3.*flash/i,  input: 0.075, output: 0.30 },
+  { pattern: /gemini-2\.5-pro/i,  input: 1.25, output:  5.00 },
+  { pattern: /gemini-2.*flash/i,  input: 0.075, output: 0.30 },
   { pattern: /gemini-1\.5-flash/i, input: 0.075, output: 0.30 },
   { pattern: /gemini-1\.5-pro/i, input: 1.25, output:  5.00 },
   { pattern: /gemini.*ultra/i,  input:  7.00, output: 21.00 },
@@ -195,9 +198,12 @@ async function refreshGemini(): Promise<{ added: number; updated: number; missin
   // local list endpoint. Seed common CLI-capable models so tier routing and
   // dashboard pickers can work without calling Google APIs.
   const ids = [
-    'gemini-3-pro',
+    'gemini-3.1-pro-preview',
+    'gemini-3-flash-preview',
+    'gemini-3.1-flash-lite-preview',
     'gemini-2.5-pro',
     'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
     'gemini-2.0-flash',
     'gemini-1.5-pro',
     'gemini-1.5-flash',
