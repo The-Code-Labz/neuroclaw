@@ -171,7 +171,29 @@ const LiveTab = ({ running, events, lastEntry }) => {
 
 // ── JournalTab ────────────────────────────────────────────────────────────────
 
+function buildDailyLog(s, o) {
+  return [
+    `Sessions analyzed: ${s.sessionsAnalyzed ?? 0}`,
+    `Messages scanned: ${s.messagesScanned ?? 0}`,
+    `Memories scanned: ${s.memoriesScanned ?? 0}`,
+    `Tasks scanned: ${s.tasksScanned ?? 0}`,
+    `Comms scanned: ${s.commsScanned ?? 0}`,
+    '',
+    `Decisions extracted: ${o.decisionsExtracted ?? 0}`,
+    `Patterns detected: ${o.patternsDetected ?? 0}`,
+    `Procedures created: ${o.proceduresCreated ?? 0}`,
+    `Insights created: ${o.insightsCreated ?? 0}`,
+    `Memories promoted (episodic→semantic/procedural): ${o.memoriesPromoted ?? 0}`,
+    `Memories merged (semantic dedupe): ${o.memoriesMerged ?? 0}`,
+    `Memories pruned: ${o.memoriesPruned ?? 0}`,
+    `Plans created: ${o.plansCreated ?? 0}`,
+  ].join('\n');
+}
+
 const JournalEntry = ({ entry }) => {
+  const [logOpen,  setLogOpen]  = React.useState(false);
+  const [planOpen, setPlanOpen] = React.useState(false);
+
   if (!entry) return (
     <div className="mono muted" style={{ fontSize: 11, padding: '32px 0', textAlign: 'center' }}>
       // select a run from the list
@@ -221,6 +243,22 @@ const JournalEntry = ({ entry }) => {
           </div>
         ))}
       </div>
+      {/* Daily Log — inline readable content */}
+      <div style={{ marginBottom: 12 }}>
+        <button
+          onClick={() => setLogOpen(v => !v)}
+          style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', cursor: 'pointer', padding: '4px 0', width: '100%' }}
+        >
+          <div className="label-tiny" style={{ color: 'var(--muted)' }}>DAILY LOG</div>
+          <span className="mono" style={{ fontSize: 8, color: 'var(--muted)', marginLeft: 'auto' }}>{logOpen ? '▲ hide' : '▼ read'}</span>
+        </button>
+        {logOpen && (
+          <pre style={{ margin: '6px 0 0', padding: '10px 12px', background: 'rgba(0,0,0,0.3)', borderRadius: 2, border: '1px solid var(--line)', fontFamily: 'var(--mono)', fontSize: 9, color: 'var(--text)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.7 }}>
+            {buildDailyLog(s, o)}
+          </pre>
+        )}
+      </div>
+
       {((vp.procedures?.length ?? 0) + (vp.insights?.length ?? 0) > 0) && (
         <div style={{ marginBottom: 12 }}>
           <div className="label-tiny" style={{ marginBottom: 6 }}>VAULT WRITES</div>
@@ -229,10 +267,25 @@ const JournalEntry = ({ entry }) => {
           ))}
         </div>
       )}
+
       {vp.plan && (
         <div style={{ border: '1px solid rgba(139,92,246,0.25)', borderRadius: 2, padding: '8px 10px', background: 'rgba(139,92,246,0.04)' }}>
-          <div className="label-tiny" style={{ color: 'var(--violet)', marginBottom: 4 }}>NEXT-DAY PLAN</div>
-          <div className="mono" style={{ fontSize: 9, color: 'var(--text)' }}>{vp.plan.split('/').pop()}</div>
+          <button
+            onClick={() => setPlanOpen(v => !v)}
+            style={{ display: 'flex', alignItems: 'center', gap: 6, background: 'none', border: 'none', cursor: 'pointer', padding: 0, width: '100%' }}
+          >
+            <div className="label-tiny" style={{ color: 'var(--violet)' }}>NEXT-DAY PLAN</div>
+            <span className="mono" style={{ fontSize: 8, color: 'var(--muted)', marginLeft: 'auto' }}>{planOpen ? '▲ hide' : '▼ read'}</span>
+          </button>
+          <div className="mono" style={{ fontSize: 9, color: 'var(--text)', marginTop: 4 }}>{vp.plan.split('/').pop()}</div>
+          {planOpen && entry.planNote?.summary && (
+            <pre style={{ margin: '8px 0 0', padding: '10px 12px', background: 'rgba(0,0,0,0.3)', borderRadius: 2, border: '1px solid rgba(139,92,246,0.2)', fontFamily: 'var(--mono)', fontSize: 9, color: 'var(--text)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', lineHeight: 1.7 }}>
+              {entry.planNote.summary}
+            </pre>
+          )}
+          {planOpen && !entry.planNote?.summary && (
+            <div className="mono muted" style={{ fontSize: 9, marginTop: 8 }}>// plan content stored in vault only</div>
+          )}
         </div>
       )}
       {entry.errors?.length > 0 && (

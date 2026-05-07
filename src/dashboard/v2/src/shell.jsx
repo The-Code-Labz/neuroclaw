@@ -44,6 +44,17 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
   const tone = coreTone(state);
   const version = STATUS?.version || '1.0.0';
   const uptime = formatUptime(CORE?.uptimeSec ?? STATUS?.uptime);
+  
+  // Force collapsed view on smaller screens (CSS forces narrow sidebar anyway)
+  const [forceCollapsed, setForceCollapsed] = React.useState(window.innerWidth < 1024);
+  React.useEffect(() => {
+    const handleResize = () => setForceCollapsed(window.innerWidth < 1024);
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+  
+  const isCollapsed = collapsed || forceCollapsed;
+  
   return (
     <aside className="sidebar nc-sidebar" style={{
       background: 'linear-gradient(180deg, rgba(7,17,31,0.95), rgba(2,6,23,0.95))',
@@ -52,11 +63,11 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
       position: 'relative',
     }}>
       {/* Logo */}
-      <div style={{ padding: collapsed ? '14px 8px' : '16px 16px 12px', display: 'flex', alignItems: 'center', gap: 10, borderBottom: '1px solid var(--line-soft)' }}>
+      <div style={{ padding: isCollapsed ? '14px 8px' : '16px 16px 12px', display: 'flex', alignItems: 'center', justifyContent: isCollapsed ? 'center' : 'flex-start', gap: 10, borderBottom: '1px solid var(--line-soft)' }}>
         <div style={{ filter: 'drop-shadow(0 0 6px rgba(0,183,255,0.7))' }}>
-          <Icon name="logo" size={collapsed ? 28 : 26} />
+          <Icon name="logo" size={isCollapsed ? 28 : 26} />
         </div>
-        {!collapsed && (
+        {!isCollapsed && (
           <div style={{ lineHeight: 1.05 }}>
             <div style={{ fontFamily: 'var(--display)', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>NEUROCLAW</div>
             <div className="label-tiny" style={{ color: 'var(--neon-2)', letterSpacing: '0.24em', fontSize: 9 }}>AI · COMMAND · OS</div>
@@ -68,7 +79,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
       <div style={{ padding: '10px 0' }}>
         {NAV.map((g, gi) => (
           <div key={gi} style={{ marginBottom: 6 }}>
-            {!collapsed && (
+            {!isCollapsed && (
               <div className="label-tiny" style={{ padding: '8px 16px 4px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <span>{g.group}</span>
                 <span className="dot muted" style={{ width: 5, height: 5 }} />
@@ -91,10 +102,10 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
                    }
                  }}
                  title={it.label}
-                 style={{ justifyContent: collapsed ? 'center' : 'flex-start', padding: collapsed ? '10px 0' : '8px 14px' }}>
+                 style={{ justifyContent: isCollapsed ? 'center' : 'flex-start', padding: isCollapsed ? '10px 0' : '8px 14px' }}>
                 <Icon name={it.icon} size={15} />
-                {!collapsed && <span style={{ flex: 1 }}>{it.label}</span>}
-                {!collapsed && it.soon && <span className="tag muted" style={{ fontSize: 8, padding: '1px 5px' }}>SOON</span>}
+                {!isCollapsed && <span style={{ flex: 1 }}>{it.label}</span>}
+                {!isCollapsed && it.soon && <span className="tag muted" style={{ fontSize: 8, padding: '1px 5px' }}>SOON</span>}
               </a>
             ))}
           </div>
@@ -102,8 +113,8 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
       </div>
 
       {/* Footer collapse + health */}
-      <div style={{ position: 'sticky', bottom: 0, padding: 12, borderTop: '1px solid var(--line-soft)', background: 'rgba(2,6,23,0.9)' }}>
-        {!collapsed ? (
+      <div style={{ position: 'sticky', bottom: 0, padding: isCollapsed ? 8 : 12, borderTop: '1px solid var(--line-soft)', background: 'rgba(2,6,23,0.9)' }}>
+        {!isCollapsed ? (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -118,9 +129,12 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
             <span className={`dot ${tone} ${tone !== 'muted' ? 'pulse' : ''}`} />
-            <button className="nc-btn ghost" style={{ padding: 6 }} onClick={() => setCollapsed(false)} title="Expand">
-              <Icon name="menu" size={14} />
-            </button>
+            {/* Only show expand button if screen is large enough */}
+            {!forceCollapsed && (
+              <button className="nc-btn ghost" style={{ padding: 6 }} onClick={() => setCollapsed(false)} title="Expand">
+                <Icon name="menu" size={14} />
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -369,14 +383,14 @@ const Section = ({ title, right, children, padded = true }) => (
 );
 
 const StatCard = ({ label, value, sub, tone = 'cyan', icon }) => (
-  <div className="nc-panel glow tilt" style={{ padding: 14, position: 'relative', overflow: 'hidden' }}>
+  <div className="nc-panel glow tilt stat-card" style={{ padding: 14, position: 'relative', overflow: 'hidden' }}>
     <div className="stripe-bg" style={{ position: 'absolute', inset: 0, opacity: 0.3, pointerEvents: 'none' }} />
     <div style={{ position: 'relative' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div className="label-tiny">{label}</div>
         {icon && <Icon name={icon} size={14} className={tone === 'cyan' ? 'neonc' : tone === 'violet' ? 'violetc' : 'amberc'} />}
       </div>
-      <div style={{ fontFamily: 'var(--mono)', fontSize: 28, fontWeight: 600, marginTop: 6, color: 'var(--text)', textShadow: '0 0 12px rgba(0,183,255,0.35)' }}>
+      <div className="stat-value" style={{ fontFamily: 'var(--mono)', fontSize: 28, fontWeight: 600, marginTop: 6, color: 'var(--text)', textShadow: '0 0 12px rgba(0,183,255,0.35)' }}>
         {value}
       </div>
       <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>{sub}</div>

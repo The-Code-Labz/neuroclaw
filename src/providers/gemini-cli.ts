@@ -117,7 +117,13 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
   if (!cmd) { yield `[gemini binary not found at '${config.gemini.cliCommand}']`; return; }
 
   if (config.mcp.enabled) {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = {
+      // Required: NeuroClaw's MCP endpoint is auth-gated. Without this the
+      // Gemini CLI subprocess gets 401 on every MCP request and its MCP client
+      // connection resets (the socket is destroyed by the error handler), which
+      // can cause Gemini CLI to exit non-zero and the chat to fail entirely.
+      'x-dashboard-token': config.dashboard.token,
+    };
     if (opts.agentId)   headers['x-neuroclaw-agent-id'] = opts.agentId;
     if (opts.sessionId) headers['x-neuroclaw-session-id'] = opts.sessionId;
     if (opts.runId)     headers['x-neuroclaw-run-id'] = opts.runId;
@@ -152,6 +158,7 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
     '--output-format',
     'stream-json',
     '--skip-trust',
+    '--yolo',   // headless: auto-approve tool calls — prevents approval prompts hanging the subprocess
   ];
   if (opts.model) args.push('--model', opts.model);
 

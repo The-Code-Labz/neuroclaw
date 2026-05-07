@@ -47,6 +47,14 @@ export const messageAgentShape = {
 };
 export const messageAgentSchema = z.object(messageAgentShape);
 
+export const notifyUserShape = {
+  message: z.string().describe('The notification message to send to the user. Be clear and specific about what you need.'),
+  kind:    z.enum(['info', 'question', 'alert', 'update']).optional()
+           .describe('Type of notification: info (general), question (needs user response/decision), alert (urgent/blocking issue), update (progress on long task).'),
+  context: z.string().optional().describe('Optional additional context, background info, or metadata to help the user understand the situation.'),
+};
+export const notifyUserSchema = z.object(notifyUserShape);
+
 export const assignTaskShape = {
   to:          z.string().describe('Agent name to assign the task to.'),
   title:       z.string(),

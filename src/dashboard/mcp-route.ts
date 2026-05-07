@@ -94,7 +94,9 @@ export async function handleMcpRequest(c: C): Promise<Response> {
     }
   }
 
-  // Mark the response as already-handled — Hono should not write to it again.
-  // Returning a no-op Response works because the Node adapter checks res.writableEnded.
-  return new Response(null, { status: 200 });
+  // x-hono-already-sent tells @hono/node-server to skip writing this Response to
+  // the underlying ServerResponse — the transport already wrote and ended it.
+  // Without this header the adapter calls outgoing.writeHead() on an already-sent
+  // response, which throws ERR_HTTP_HEADERS_SENT and then destroys the socket.
+  return new Response(null, { status: 200, headers: { 'x-hono-already-sent': 'true' } });
 }

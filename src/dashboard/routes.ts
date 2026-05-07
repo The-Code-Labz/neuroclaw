@@ -2,10 +2,12 @@ import { randomUUID } from 'crypto';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
-  getDb, createSession, getAllAgents, getAgentById,
+  getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
   getSessions, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions,
-  getAgentMessages,
+  getAgentMessages, createAgentMessage, updateAgentMessageResponse,
+  createCommsNote, getCommsNotes, deleteCommsNote, updateCommsNote,
+  getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
   listAreas, createArea, updateArea, deleteArea, setAgentArea,
   listProjects, getProject, createProject, updateProject, archiveProject, deleteProjectHard,
   startRun, endRun, getRun, listRuns, getRunHiveEvents,
@@ -13,6 +15,7 @@ import {
   getSpawnConfig, setSpawnConfig,
   listMcpServers,
   listAnalystAlerts, dismissAnalystAlert,
+  saveMessage,
   type SessionRecord, type MessageRecord,
 } from '../db';
 import { EventEmitter } from 'events';
@@ -39,6 +42,7 @@ import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour } from
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import {
   vaultGetTree, vaultReadNote, vaultListFiles, vaultListCollections,
+  vaultUpsertNote, vaultSearch, vaultDeleteFile,
 } from '../memory/vault-client';
 import {
   listSkills, clearSkillCache, getSkill,
@@ -74,42 +78,90 @@ export const approvalEvents = new EventEmitter();
 approvalEvents.setMaxListeners(100);
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function collectTreeItems(node: any): { path: string; parent: string; name: string }[] {
-  const out: { path: string; parent: string; name: string }[] = [];
+function collectTreeItems(node: any): { path: string; parent: string; name: string; isDir: boolean }[] {
+  const out: { path: string; parent: string; name: string; isDir: boolean }[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const isDirEntry = (it: any): boolean => {
+    if (!it) return false;
+    if (it.is_dir === true || it.is_directory === true || it.directory === true) return true;
+    if (typeof it.type === 'string' && /folder|dir/i.test(it.type)) return true;
+    if (typeof it.kind === 'string' && /folder|dir/i.test(it.kind)) return true;
+    if (Array.isArray(it.children)) return true;
+    if (typeof it.full_path === 'string' && it.full_path.endsWith('/')) return true;
+    // No file extension AND no explicit file flag → treat as folder by convention.
+    if (typeof it.full_path === 'string' && !/\.[a-zA-Z0-9]{1,6}$/.test(it.full_path) && it.is_file !== true) return true;
+    return false;
+  };
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const visit = (n: any): void => {
     if (!n) return;
     if (Array.isArray(n)) { n.forEach(visit); return; }
     if (typeof n !== 'object') return;
     if (Array.isArray(n.items)) for (const it of n.items) {
-      if (it?.full_path) out.push({ path: it.full_path, parent: it.parent_path ?? '', name: it.filename ?? it.full_path });
+      if (it?.full_path) {
+        const path = String(it.full_path).replace(/\/$/, '');
+        out.push({
+          path,
+          parent: it.parent_path ?? '',
+          name:   it.filename ?? path.split('/').pop() ?? path,
+          isDir:  isDirEntry(it),
+        });
+      }
     }
+    // Tree-shaped responses: { items: [{ ... children: [...] }] } or { tree: [...] }
+    if (Array.isArray(n.children)) visit({ items: n.children });
     if (n.data) visit(n.data);
+    if (n.tree) visit(n.tree);
   };
   visit(node);
   return out;
 }
 
 interface TreeNode { name: string; children?: TreeNode[]; path?: string }
-function buildTree(items: { path: string; parent: string; name: string }[]): TreeNode[] {
+function buildTree(items: { path: string; parent: string; name: string; isDir: boolean }[]): TreeNode[] {
   const root: TreeNode[] = [];
   const dirIdx: Record<string, TreeNode> = {};
-  // First pass: create folder nodes from parent paths so we always have a folder, even when empty.
-  for (const it of items) {
-    const segs = it.path.replace(/^\//, '').split('/');
+  const ensureDir = (segs: string[]): TreeNode[] => {
     let bucket = root;
     let acc = '';
-    for (let i = 0; i < segs.length - 1; i++) {
-      acc += '/' + segs[i];
+    for (const seg of segs) {
+      acc += '/' + seg;
       if (!dirIdx[acc]) {
-        const folder: TreeNode = { name: segs[i] + '/', children: [] };
+        const folder: TreeNode = { name: seg + '/', children: [] };
         dirIdx[acc] = folder;
         bucket.push(folder);
       }
       bucket = dirIdx[acc].children!;
     }
-    bucket.push({ name: segs[segs.length - 1], path: it.path });
+    return bucket;
+  };
+  // Sort: folders first so they're created before files reference them, then alphabetical.
+  const sorted = [...items].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return a.path.localeCompare(b.path);
+  });
+  for (const it of sorted) {
+    const cleanPath = it.path.replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!cleanPath) continue;
+    const segs = cleanPath.split('/');
+    if (it.isDir) {
+      ensureDir(segs);
+      continue;
+    }
+    const bucket = segs.length > 1 ? ensureDir(segs.slice(0, -1)) : root;
+    bucket.push({ name: segs[segs.length - 1], path: cleanPath });
   }
+  // Within each folder, sort: subfolders first then files, both alphabetical.
+  const sortNode = (nodes: TreeNode[]): void => {
+    nodes.sort((a, b) => {
+      const aDir = !!a.children;
+      const bDir = !!b.children;
+      if (aDir !== bDir) return aDir ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const n of nodes) if (n.children) sortNode(n.children);
+  };
+  sortNode(root);
   return root;
 }
 
@@ -1243,9 +1295,15 @@ export function registerApiRoutes(app: Hono<any>): void {
       SELECT COUNT(*) as n FROM hive_mind WHERE action = 'dream_cycle_complete'
     `).get() as { n: number }).n;
 
+    const lookupNote = (path: string | null) => {
+      if (!path) return null;
+      return (db.prepare('SELECT title, summary FROM memory_index WHERE vault_path = ? LIMIT 1').get(path) as { title: string; summary: string } | undefined) ?? null;
+    };
+
     const entries = completes.map((row, i) => {
       let meta: Record<string, unknown> = {};
       try { meta = JSON.parse(row.metadata ?? '{}'); } catch { /* ignore bad JSON */ }
+      const vaultPaths = (meta.vaultPaths as { procedures: string[]; insights: string[]; log: string | null; plan: string | null }) ?? { procedures: [], insights: [], log: null, plan: null };
       return {
         id:          row.id,
         number:      totalCount - i,
@@ -1259,8 +1317,9 @@ export function registerApiRoutes(app: Hono<any>): void {
             : 'complete',
         scope:       (meta.scope       as Record<string, number>) ?? {},
         output:      (meta.output      as Record<string, number>) ?? {},
-        vaultPaths:  (meta.vaultPaths  as { procedures: string[]; insights: string[]; log: string | null; plan: string | null }) ?? { procedures: [], insights: [], log: null, plan: null },
+        vaultPaths,
         errors:      (meta.errors      as string[]) ?? [],
+        planNote:    lookupNote(vaultPaths.plan),
       };
     });
 
@@ -2237,6 +2296,81 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // Search vault contents (used by the vault page search box).
+  app.get('/api/vault/search', async (c) => {
+    const q = (c.req.query('q') || '').trim();
+    if (!q) return c.json({ ok: true, results: [] });
+    const limit = Math.min(parseInt(c.req.query('limit') ?? '40', 10) || 40, 200);
+    try {
+      const results = await vaultSearch({ query: q, limit, vault: c.req.query('vault') });
+      return c.json({ ok: true, results });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  // Create or upsert a vault note. Body: { path, content, title?, type?, vault? }.
+  // We use vaultUpsertNote so the route is idempotent (safe re-saves from the editor).
+  app.post('/api/vault/note', async (c) => {
+    let body: { path?: string; content?: string; title?: string; type?: string; vault?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ ok: false, error: 'invalid JSON body' }, 400);
+    }
+    const path = (body.path || '').trim();
+    const content = typeof body.content === 'string' ? body.content : '';
+    if (!path) return c.json({ ok: false, error: 'path is required' }, 400);
+    try {
+      const ref = await vaultUpsertNote({
+        path,
+        content,
+        title: body.title || path.split('/').pop() || 'note',
+        type:  body.type  || 'note',
+        vault: body.vault,
+      });
+      return c.json({ ok: true, path: ref.note_id, vault_id: ref.vault_id });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  // Update an existing note (replace content). Body: { path, content, vault? }.
+  app.put('/api/vault/note', async (c) => {
+    let body: { path?: string; content?: string; vault?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ ok: false, error: 'invalid JSON body' }, 400);
+    }
+    const path = (body.path || '').trim();
+    if (!path) return c.json({ ok: false, error: 'path is required' }, 400);
+    if (typeof body.content !== 'string') return c.json({ ok: false, error: 'content is required' }, 400);
+    try {
+      const ref = await vaultUpsertNote({
+        path,
+        content: body.content,
+        title: path.split('/').pop() || 'note',
+        type:  'note',
+        vault: body.vault,
+      });
+      return c.json({ ok: true, path: ref.note_id });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.delete('/api/vault/note', async (c) => {
+    const path = c.req.query('path');
+    if (!path) return c.json({ ok: false, error: 'path is required' }, 400);
+    try {
+      await vaultDeleteFile({ path, vault: c.req.query('vault') });
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
   app.get('/api/models/spend', (c) => {
     return c.json({
       lastHour:    spendLastHourWithCost(),
@@ -2317,6 +2451,343 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
   app.get('/api/errors',        (c) => c.json(getHiveErrors(parseInt(c.req.query('limit') ?? '50', 10))));
   app.get('/api/agent-messages', (c) => c.json(getAgentMessages(parseInt(c.req.query('limit') ?? '100', 10))));
+
+  // ── User-as-participant: inject a user message into the agent comms log.
+  // The recipient agent runs a real turn (via alfred.chatStream) so they
+  // actually receive and respond to the user. Mirrors the `message_agent`
+  // tool path in src/tools/registry.ts but with from_name='User'.
+  app.post('/api/agent-messages', async (c) => {
+    let body: { to?: string; message?: string; sessionId?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'invalid JSON body' }, 400);
+    }
+    const to       = (body.to ?? '').trim();
+    const message  = (body.message ?? '').trim();
+    if (!to)      return c.json({ error: 'missing "to" (recipient agent name)' }, 400);
+    if (!message) return c.json({ error: 'missing "message"' }, 400);
+
+    // ── Broadcast path: to='*' | 'all' | '@all' fans out to every active agent.
+    // Each recipient gets its own agent_messages row (so the existing comms log
+    // and SSE pipeline keep working unchanged). Recipients run sequentially and
+    // see prior replies as extraSystemContext, so they can build on each other
+    // ("all agents can see and reply to it").
+    const isBroadcast = to === '*' || to.toLowerCase() === 'all' || to.toLowerCase() === '@all';
+    if (isBroadcast) {
+      const recipients = getAllAgents().filter((a) => a.status === 'active');
+      if (recipients.length === 0) {
+        return c.json({ error: 'no active agents to broadcast to' }, 400);
+      }
+
+      // Group all rows under one broadcast id so the UI/log can correlate them.
+      const broadcastId = randomUUID();
+
+      const records = recipients.map((recipient) => {
+        const rec = createAgentMessage(
+          null,
+          'User',
+          recipient.id,
+          recipient.name,
+          message,
+          body.sessionId,
+        );
+        logHive(
+          'user_message_sent',
+          `User → @all → ${recipient.name}: "${message.slice(0, 60)}"`,
+          recipient.id,
+          {
+            toAgentId: recipient.id,
+            preview: message.slice(0, 80),
+            messageId: rec.id,
+            broadcast: true,
+            broadcastId,
+            broadcastSize: recipients.length,
+          },
+        );
+        return { recipient, record: rec };
+      });
+
+      // Detached: run each recipient in turn, building up a transcript so later
+      // agents can see and respond to earlier replies. HTTP response returns
+      // immediately; UI tracks per-row status via SSE.
+      (async () => {
+        const { chatStream } = await import('../agent/alfred');
+        const transcript: string[] = [];
+        for (const { recipient, record } of records) {
+          try {
+            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`);
+            // Build extra context from prior replies in this broadcast so the
+            // current agent can see and react to what others already said.
+            const priorContext = transcript.length
+              ? [
+                  '## Broadcast context',
+                  `The user sent the following message to ALL active agents (you are one of ${recipients.length}).`,
+                  'Replies that have already come in from other agents are listed below.',
+                  'Read them, avoid repeating points already made, and feel free to agree, disagree,',
+                  'add new angles, or build on what others said. Address the user, not the other agents.',
+                  '',
+                  ...transcript,
+                ].join('\n')
+              : [
+                  '## Broadcast context',
+                  `The user sent this message to ALL active agents (you are one of ${recipients.length}).`,
+                  'You are first to respond — keep it focused; other agents will follow.',
+                ].join('\n');
+
+            let response = '';
+            await chatStream(
+              message,
+              sessId,
+              (chunk) => { response += chunk; },
+              recipient.system_prompt ?? '',
+              recipient.id,
+              undefined,
+              undefined,
+              priorContext,
+              undefined,
+            );
+            saveMessage(sessId, 'assistant', response, recipient.id);
+            updateAgentMessageResponse(record.id, response, 'responded');
+
+            // Create a notification so the response appears in the Notifications tab.
+            createAgentUserMessage({
+              fromAgentId: recipient.id,
+              fromName: recipient.name,
+              kind: 'info',
+              body: response,
+              metadata: {
+                broadcast: true,
+                broadcastId,
+                originalMessage: message.slice(0, 200),
+                agentMessageId: record.id,
+              },
+              sessionId: sessId,
+            });
+            logHive(
+              'agent_notified_user',
+              `${recipient.name} replied to broadcast: "${response.slice(0, 60)}"`,
+              recipient.id,
+              { messageId: record.id, sessionId: sessId, broadcast: true, broadcastId },
+            );
+
+            logHive(
+              'agent_response',
+              `${recipient.name} → User (@all): "${response.slice(0, 60)}"`,
+              recipient.id,
+              { messageId: record.id, sessionId: sessId, broadcast: true, broadcastId },
+            );
+            transcript.push(`### @${recipient.name} replied:`, response, '');
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            updateAgentMessageResponse(record.id, errMsg, 'failed');
+            logHive(
+              'llm_error',
+              `User→@all→${recipient.name} failed: ${errMsg}`,
+              recipient.id,
+              { messageId: record.id, broadcast: true, broadcastId },
+            );
+            // Continue with the rest of the broadcast even if one agent fails.
+          }
+        }
+      })();
+
+      return c.json({
+        ok: true,
+        broadcast: true,
+        broadcastId,
+        recipients: records.map(({ recipient, record }) => ({
+          agent: recipient.name,
+          messageId: record.id,
+        })),
+      });
+    }
+
+    const recipient = getAgentByName(to);
+    if (!recipient) return c.json({ error: `agent "${to}" not found` }, 404);
+    if (recipient.status !== 'active') return c.json({ error: `agent "${to}" is not active` }, 400);
+
+    // Persist the row immediately so the dashboard sees it as "pending" while
+    // the agent thinks. from_agent_id is null (user is not an agent); from_name
+    // is the human-readable label.
+    const msgRecord = createAgentMessage(
+      null,
+      'User',
+      recipient.id,
+      recipient.name,
+      message,
+      body.sessionId,
+    );
+
+    logHive(
+      'user_message_sent',
+      `User → ${recipient.name}: "${message.slice(0, 60)}"`,
+      recipient.id,
+      { toAgentId: recipient.id, preview: message.slice(0, 80), messageId: msgRecord.id },
+    );
+
+    // Run the recipient asynchronously — don't block the HTTP response on a
+    // multi-second LLM turn. The frontend will see status flip from
+    // "pending" → "responded"/"failed" via the SSE stream.
+    (async () => {
+      try {
+        const { chatStream } = await import('../agent/alfred');
+        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`);
+        let response = '';
+        await chatStream(
+          message,
+          sessId,
+          (chunk) => { response += chunk; },
+          recipient.system_prompt ?? '',
+          recipient.id,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        );
+        saveMessage(sessId, 'assistant', response, recipient.id);
+        updateAgentMessageResponse(msgRecord.id, response, 'responded');
+
+        // Create a notification so the response appears in the Notifications tab.
+        createAgentUserMessage({
+          fromAgentId: recipient.id,
+          fromName: recipient.name,
+          kind: 'info',
+          body: response,
+          metadata: {
+            originalMessage: message.slice(0, 200),
+            agentMessageId: msgRecord.id,
+          },
+          sessionId: sessId,
+        });
+        logHive(
+          'agent_notified_user',
+          `${recipient.name} replied: "${response.slice(0, 60)}"`,
+          recipient.id,
+          { messageId: msgRecord.id, sessionId: sessId },
+        );
+
+        logHive(
+          'agent_response',
+          `${recipient.name} → User: "${response.slice(0, 60)}"`,
+          recipient.id,
+          { messageId: msgRecord.id, sessionId: sessId },
+        );
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        updateAgentMessageResponse(msgRecord.id, errMsg, 'failed');
+        logHive('llm_error', `User→${recipient.name} failed: ${errMsg}`, recipient.id, { messageId: msgRecord.id });
+      }
+    })();
+
+    return c.json({ ok: true, message: msgRecord });
+  });
+
+  // ── Comms notes (user-authored annotations) ───────────────────────────────
+  // GET    /api/comms/notes        list (newest first, pinned first)
+  // POST   /api/comms/notes        create  { body, visibility?, agentId?, refMessageId?, pinned? }
+  // PATCH  /api/comms/notes/:id    update  { body?, visibility?, pinned? }
+  // DELETE /api/comms/notes/:id    delete
+  app.get('/api/comms/notes', (c) => {
+    const limit = parseInt(c.req.query('limit') ?? '100', 10);
+    return c.json(getCommsNotes(limit));
+  });
+
+  app.post('/api/comms/notes', async (c) => {
+    let body: {
+      body?: string;
+      visibility?: 'private' | 'shared';
+      agentId?: string | null;
+      sessionId?: string | null;
+      refMessageId?: string | null;
+      pinned?: boolean;
+      author?: string;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'invalid JSON body' }, 400);
+    }
+    const text = (body.body ?? '').trim();
+    if (!text) return c.json({ error: 'missing "body"' }, 400);
+    const visibility = body.visibility === 'shared' ? 'shared' : 'private';
+
+    // If agentId given, validate it exists.
+    if (body.agentId) {
+      const a = getAgentById(body.agentId);
+      if (!a) return c.json({ error: `agent "${body.agentId}" not found` }, 404);
+    }
+
+    const note = createCommsNote({
+      body:         text,
+      author:       body.author ?? 'User',
+      visibility,
+      agentId:      body.agentId ?? null,
+      sessionId:    body.sessionId ?? null,
+      refMessageId: body.refMessageId ?? null,
+      pinned:       !!body.pinned,
+    });
+
+    logHive(
+      'user_note_added',
+      `Note (${visibility}): "${text.slice(0, 60)}"`,
+      body.agentId ?? undefined,
+      { noteId: note.id, visibility, refMessageId: body.refMessageId ?? null },
+    );
+
+    return c.json({ ok: true, note });
+  });
+
+  app.patch('/api/comms/notes/:id', async (c) => {
+    const id = c.req.param('id');
+    let patch: { body?: string; visibility?: 'private' | 'shared'; pinned?: boolean };
+    try {
+      patch = await c.req.json();
+    } catch {
+      return c.json({ error: 'invalid JSON body' }, 400);
+    }
+    const updated = updateCommsNote(id, patch);
+    if (!updated) return c.json({ error: 'note not found' }, 404);
+    return c.json({ ok: true, note: updated });
+  });
+
+  app.delete('/api/comms/notes/:id', (c) => {
+    const id = c.req.param('id');
+    const ok = deleteCommsNote(id);
+    if (!ok) return c.json({ error: 'note not found' }, 404);
+    logHive('user_note_deleted', `Deleted note ${id.slice(0, 8)}`, undefined, { noteId: id });
+    return c.json({ ok: true });
+  });
+
+  // ── Agent → User notifications ────────────────────────────────────────────
+  // GET    /api/notifications                 list (newest first, can filter unread/undismissed)
+  // POST   /api/notifications/:id/read        mark as read
+  // POST   /api/notifications/:id/dismiss     mark as dismissed (hides from default view)
+  app.get('/api/notifications', (c) => {
+    const limit          = parseInt(c.req.query('limit') ?? '100', 10);
+    const unreadOnly     = c.req.query('unread') === 'true';
+    const undismissedOnly = c.req.query('undismissed') !== 'false'; // default true
+    const notifications = getAgentUserMessages({ limit, unreadOnly, undismissedOnly });
+    const unreadCount = getUnreadAgentUserMessageCount();
+    return c.json({ notifications, unreadCount });
+  });
+
+  app.post('/api/notifications/:id/read', (c) => {
+    const id = c.req.param('id');
+    const existing = getAgentUserMessageById(id);
+    if (!existing) return c.json({ error: 'notification not found' }, 404);
+    const updated = markAgentUserMessageRead(id);
+    return c.json({ ok: true, notification: updated });
+  });
+
+  app.post('/api/notifications/:id/dismiss', (c) => {
+    const id = c.req.param('id');
+    const existing = getAgentUserMessageById(id);
+    if (!existing) return c.json({ error: 'notification not found' }, 404);
+    const updated = markAgentUserMessageDismissed(id);
+    logHive('user_dismissed_notification', `User dismissed notification ${id.slice(0, 8)}`, existing.from_agent_id, { notificationId: id });
+    return c.json({ ok: true, notification: updated });
+  });
 
   // ── Runs (v2.0 run grouping) ──────────────────────────────────────────────
   app.get('/api/runs', (c) => {

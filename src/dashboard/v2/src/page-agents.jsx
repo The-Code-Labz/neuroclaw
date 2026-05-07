@@ -250,7 +250,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
 
   return (
     <div className="modal-back" onClick={onClose}>
-      <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: 640, maxHeight: '85vh', overflow: 'auto', padding: 22 }}>
+      <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: '90%', maxWidth: 640, maxHeight: '85vh', overflow: 'auto', padding: 22 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div className="label-tiny neonc">{agent ? 'EDIT AGENT — ' + agent.name : 'NEW AGENT'}</div>
           <button className="nc-btn ghost" onClick={onClose}>✕</button>
@@ -311,12 +311,12 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+        <div className="grid-responsive-sm">
           <div className="field"><label>Name</label><input className="nc-input" value={name} onChange={e => setName(e.target.value)}/></div>
           <div className="field"><label>Role</label><select className="nc-select" value={role} onChange={e => setRole(e.target.value)}><option>specialist</option><option>orchestrator</option><option>agent</option><option>assistant</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
+        <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
           <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
@@ -571,16 +571,16 @@ const Agents = () => {
         <button className="nc-btn primary" onClick={() => setEditor({ open: true, agent: null })}><Icon name="plus" size={12}/> New Agent</button>
       </>}/>
 
-      <div style={{ display: 'flex', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+      <div className="flex-wrap-mobile" style={{ marginBottom: 14 }}>
         <span className="tag blue">ALL · {AGENTS.length}</span>
-        <span className="tag">PERMANENT · {AGENTS.filter(a => !a.temp).length}</span>
+        <span className="tag hide-mobile">PERMANENT · {AGENTS.filter(a => !a.temp).length}</span>
         <span className="tag violet">TEMP · {AGENTS.filter(a => a.temp).length}</span>
         <span className="tag green">LIVE · {AGENTS.filter(a => a.status === 'live').length}</span>
         <span style={{ flex: 1 }}/>
-        <input className="nc-input" placeholder="filter agents..." value={filter} onChange={e => setFilter(e.target.value)} style={{ maxWidth: 240 }}/>
+        <input className="nc-input full-mobile" placeholder="filter agents..." value={filter} onChange={e => setFilter(e.target.value)} style={{ maxWidth: 240 }}/>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 12, marginBottom: 16 }}>
+      <div className="card-grid" style={{ marginBottom: 16 }}>
         {filtered.map(a => (
           <AgentCard key={a._raw?.id || a.id} a={a}
             onEdit={() => setEditor({ open: true, agent: a })}

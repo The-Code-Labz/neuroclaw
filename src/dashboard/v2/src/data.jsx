@@ -10,7 +10,7 @@ const NAV = [
   ]},
   { group: 'MEMORY', items: [
     { id: 'memory',   label: 'Memory',     icon: 'memory' },
-    { id: 'vault',    label: 'NeuroVault', icon: 'vault' },
+    { id: 'vault',    label: 'The Vault', icon: 'vault' },
     { id: 'dream',    label: 'Dream Cycle',icon: 'dream' },
   ]},
   { group: 'SYSTEM', items: [
@@ -45,14 +45,11 @@ const AGENTS = [
   { id: 'scribe-08', name: 'Scribe-08', role: 'Temp Writer', provider: 'Claude CLI', model: 'haiku-4', status: 'idle', exec: false, temp: true, scope: 'session', spawnDepth: 1, tasks: 0, color: 'violet', desc: 'Spawned by Alfred for transcript cleanup.', caps: ['vault_write'], expires: '4m', parent: 'alfred' },
 ];
 
-const SESSIONS = [
-  { id: 's-1042', title: 'gateway-routing-postmortem', agents: ['alfred','coder','researcher'], msgs: 142, last: '2m ago', active: true },
-  { id: 's-1041', title: 'vault-cleanup-2026-04-30', agents: ['archivist'], msgs: 38, last: '1h ago' },
-  { id: 's-1040', title: 'morning-brief', agents: ['alfred','researcher'], msgs: 12, last: '6h ago' },
-  { id: 's-1039', title: 'mcp-latency-investigation', agents: ['alfred','coder'], msgs: 64, last: '9h ago' },
-  { id: 's-1038', title: 'dream-cycle-rem', agents: ['archivist','planner'], msgs: 22, last: '11h ago' },
-  { id: 's-1037', title: 'discord:#vaultmind', agents: ['alfred'], msgs: 91, last: '14h ago' },
-];
+// Sessions are sourced from the live API (/api/sessions). The previous mock
+// seed (s-1037..s-1042) caused a cold-load 404 because page-chat.jsx would
+// auto-select SESSIONS[0].id and fetch /api/sessions/s-1042/messages before
+// live-data.jsx replaced this array with real DB-backed UUIDs.
+const SESSIONS = [];
 
 const TASKS = [
   { id: 'T-204', title: 'Trace 429 spike on Claude CLI', agent: 'coder', priority: 'P0', status: 'doing', auto: true, bg: true, eta: '2m', steps: ['fetch logs','grep 429','plot timeline','file ticket'], stepIdx: 1 },
@@ -226,4 +223,4 @@ const CORE = {
   actions: {},
 };
 
-window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, STATUS, LIVE_META, CORE, PROJECTS: [], SKILLS: [], ANALYST_ALERTS: [] };
+window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, COMMS_NOTES: [], NOTIFICATIONS: [], MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, STATUS, LIVE_META, CORE, PROJECTS: [], SKILLS: [], ANALYST_ALERTS: [] };

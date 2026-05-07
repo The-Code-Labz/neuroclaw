@@ -8,7 +8,7 @@
 import { getMcpServer, parseMcpHeaders, saveMessage, startRun, endRun, type AgentRecord } from '../db';
 import { callTool } from '../mcp/mcp-client';
 import { logger } from '../utils/logger';
-import { logHive, getCrossSessionContext } from '../system/hive-mind';
+import { logHive, getCrossSessionContext, getSharedCommsNotesContext } from '../system/hive-mind';
 import type { MetaEvent } from './alfred';
 
 export async function chatStreamMcp(
@@ -52,7 +52,9 @@ export async function chatStreamMcp(
   const inputField = agentRecord.mcp_input_field || 'query';
   const headers = parseMcpHeaders(server.headers);
   const crossCtx = getCrossSessionContext(agentRecord.id, sessionId);
-  const toolInput = crossCtx ? `${crossCtx}\n\n${userMessage}` : userMessage;
+  const notesCtx = getSharedCommsNotesContext(agentRecord.id);
+  const ctxBlock = (crossCtx || '') + (notesCtx || '');
+  const toolInput = ctxBlock ? `${ctxBlock}\n\n${userMessage}` : userMessage;
   const args: Record<string, unknown> = { [inputField]: toolInput };
 
   saveMessage(sessionId, 'user', userMessage, agentRecord.id);

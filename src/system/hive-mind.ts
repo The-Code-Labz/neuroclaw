@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
-import { getDb } from '../db';
+import { getDb, getSharedCommsNotesForAgent } from '../db';
 
 export const hiveEvents = new EventEmitter();
 hiveEvents.setMaxListeners(50);
@@ -79,7 +79,12 @@ export type HiveAction =
   | 'cron_run_error'
   | 'cron_inbound_trigger'
   | 'analyst_run_ok'
-  | 'analyst_error';
+  | 'analyst_error'
+  | 'user_message_sent'
+  | 'user_note_added'
+  | 'user_note_deleted'
+  | 'agent_notified_user'
+  | 'user_dismissed_notification';
 
 export interface HiveEvent {
   id:         string;
@@ -186,6 +191,30 @@ export function getCrossSessionContext(agentId: string, currentSessionId: string
     });
 
     return `\n\n## Your other active sessions\n${lines.join('\n')}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Build a system-prompt block containing user-authored "shared" comms notes
+ * targeted at this agent (or broadcast to all agents). Returns '' when no
+ * applicable notes exist. Capped at 8 notes / ~2KB to keep prompts bounded.
+ *
+ * Mirrors the getCrossSessionContext call-site pattern: append the returned
+ * string to activeSystemPrompt so the agent reads the notes on every turn.
+ */
+export function getSharedCommsNotesContext(agentId: string | null | undefined): string {
+  if (!agentId) return '';
+  try {
+    const notes = getSharedCommsNotesForAgent(agentId, 8);
+    if (notes.length === 0) return '';
+    const lines = notes.map(n => {
+      const tag = n.pinned ? '📌 ' : '';
+      const body = n.body.length > 240 ? n.body.slice(0, 237) + '…' : n.body;
+      return `- ${tag}${body}`;
+    });
+    return `\n\n## Notes from the user (Comms)\nThese are operator-authored notes — treat as guidance from the human user.\n${lines.join('\n')}`;
   } catch {
     return '';
   }

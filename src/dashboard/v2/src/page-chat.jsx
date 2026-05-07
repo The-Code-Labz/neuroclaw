@@ -2,7 +2,11 @@
 
 const Chat = () => {
   const { AGENTS, SESSIONS } = window.NC_DATA;
-  const [activeSession, setActiveSession] = React.useState(SESSIONS[0]?.id || null);
+  // Don't auto-select SESSIONS[0] on mount — early renders can see stale/seed
+  // data before live-data.jsx populates real UUIDs, which caused a cold-load
+  // GET /api/sessions/<bad-id>/messages → 404. Let the user pick, or let the
+  // first /api/chat send synthesize a new session id.
+  const [activeSession, setActiveSession] = React.useState(null);
   const [activeAgent,   setActiveAgent]   = React.useState(AGENTS[0]?.id  || null);
   const [draft, setDraft] = React.useState('');
   const [pendingImages, setPendingImages] = React.useState([]);   // [{name, dataUrl}]
@@ -334,14 +338,24 @@ const Chat = () => {
   };
 
   const session = SESSIONS.find(s => s.id === activeSession) || (activeSession ? { id: activeSession, title: activeSession.slice(0, 8), msgs: messages.length, agents: [] } : null);
+  const [mobSessionsOpen, setMobSessionsOpen] = React.useState(false);
 
   return (
-    <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr 280px', gap: 12, height: 'calc(100vh - 56px - 32px - 32px)', minHeight: 580 }}>
+    <div className="chat-layout" style={{ height: 'calc(100vh - 56px - 32px - 32px)', minHeight: 580 }}>
+      {/* Mobile toggle for sessions panel */}
+      <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(!mobSessionsOpen)} 
+              style={{ position: 'absolute', top: 70, left: 12, zIndex: 110, display: 'none' }}>
+        <Icon name="sessions" size={14}/> Sessions
+      </button>
+
       {/* Session list */}
-      <div className="nc-panel glow" style={{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div className={`nc-panel glow chat-sessions ${mobSessionsOpen ? 'mob-open' : ''}`} style={{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span className="label-tiny neonc">SESSIONS</span>
-          <button className="nc-btn ghost" onClick={() => setActiveSession(null)} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(false)} style={{ padding: '4px 6px', display: 'none' }}><Icon name="close" size={12}/></button>
+            <button className="nc-btn ghost" onClick={() => setActiveSession(null)} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>
+          </div>
         </div>
         <div style={{ flex: 1, overflow: 'auto' }}>
           {SESSIONS.map(s => (
@@ -507,7 +521,7 @@ const Chat = () => {
       </div>
 
       {/* Inspector */}
-      <div className="nc-panel glow" style={{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      <div className="nc-panel glow chat-inspector" style={{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-soft)' }}>
           <div className="label-tiny neonc">INSPECTOR · ROUTE TRACE</div>
         </div>

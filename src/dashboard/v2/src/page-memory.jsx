@@ -42,9 +42,9 @@ const Memory = () => {
         <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>
       </>}/>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '180px 1fr 320px', gap: 12 }}>
-        {/* Type filters */}
-        <div className="nc-panel glow" style={{ padding: 12 }}>
+      <div className="stack" style={{ gap: 12 }}>
+        {/* Type filters - collapsible on mobile */}
+        <div className="nc-panel glow hide-mobile" style={{ padding: 12, minWidth: 180, flex: '0 0 180px' }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>TYPES</div>
           {types.map(t => (
             <div key={t} onClick={() => setFilter(t)} style={{ padding: '7px 10px', borderRadius: 2, cursor: 'pointer', background: filter === t ? 'rgba(0,183,255,0.12)' : 'transparent', border: filter === t ? '1px solid var(--line-hard)' : '1px solid transparent', marginBottom: 3, fontFamily: 'var(--mono)', fontSize: 11, color: filter === t ? '#fff' : 'var(--text-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -60,7 +60,7 @@ const Memory = () => {
         </div>
 
         {/* Cards */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 10, alignContent: 'start' }}>
+        <div style={{ flex: 1, display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 10, alignContent: 'start' }}>
           {list.map(m => {
             const dim = m.decay;
             return (
@@ -92,8 +92,8 @@ const Memory = () => {
           })}
         </div>
 
-        {/* Inspector */}
-        <div className="nc-panel glow" style={{ padding: 14, alignSelf: 'start', position: 'sticky', top: 0 }}>
+        {/* Inspector - hidden on mobile, visible on tablet+ */}
+        <div className="nc-panel glow hide-tablet" style={{ padding: 14, alignSelf: 'start', position: 'sticky', top: 0, minWidth: 280, maxWidth: 320 }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>MEMORY INSPECTOR</div>
           <div className="mono" style={{ fontSize: 12, color: '#fff', marginBottom: 4, display: 'flex', gap: 6 }}>
             {active.promoted && <Icon name="star" size={12} className="amberc"/>}

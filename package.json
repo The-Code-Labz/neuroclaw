@@ -17,7 +17,9 @@
     "bot:discord": "tsx src/integrations/discord-bot.ts",
     "bot:discord:watch": "tsx watch src/integrations/discord-bot.ts",
     "pydantic:install": "cd pydantic-agents && python -m venv .venv && .venv/bin/pip install -r requirements.txt",
-    "pydantic:run": "cd pydantic-agents && ./run-all.sh"
+    "pydantic:run": "cd pydantic-agents && ./run-all.sh",
+    "docs": "typedoc",
+    "docs:check": "tsx scripts/docs-freshness.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
@@ -47,6 +49,8 @@
     "@types/node": "^20.14.0",
     "@types/node-cron": "^3.0.11",
     "tsx": "^4.16.2",
+    "typedoc": "^0.28.19",
+    "typedoc-plugin-markdown": "^4.11.0",
     "typescript": "^5.5.0"
   }
 }

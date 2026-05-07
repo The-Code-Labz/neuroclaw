@@ -25,6 +25,7 @@ import {
   getAllAgents, getAgentByName, getAgentById, getDb,
   createSession, saveMessage,
   createAgentMessage, updateAgentMessageResponse,
+  createAgentUserMessage,
   listDiscordBots, listDiscordRoutes,
   createDiscordBot, updateDiscordBot, deleteDiscordBot,
   upsertDiscordRoute, getDiscordBot,
@@ -220,6 +221,43 @@ export const registry: ToolDef[] = [
         if (msgRecord) updateAgentMessageResponse(msgRecord.id, errMsg, 'failed');
         return { ok: false, error: `Agent "${args.to}" failed to respond: ${errMsg}` };
       }
+    },
+  },
+  {
+    name:        'notify_user',
+    description: `Send a notification message directly to the human user (Oracle). Use this tool when you need to:
+- Request approval before proceeding with a sensitive or irreversible action
+- Ask the user a question that requires their input or decision
+- Alert them to important issues, errors, or blockers that need attention
+- Provide status updates on long-running tasks
+- Reach the user when Discord or other channels are unavailable
+
+This is the fallback channel to contact the user — use it proactively when you're blocked, need clarification, or require explicit approval. The user will see the notification in their dashboard's Comms → Notifications tab.`,
+    schema:      S.notifyUserSchema,
+    shape:       S.notifyUserShape,
+    handler: async (args, ctx) => {
+      const sender = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const senderName = sender?.name ?? ctx.agentId ?? 'agent';
+      const kind = args.kind ?? 'info';
+
+      const metadata = args.context ? { context: args.context } : null;
+      const msgRecord = createAgentUserMessage({
+        fromAgentId: sender?.id ?? ctx.agentId ?? 'unknown',
+        fromName: senderName,
+        kind,
+        body: args.message,
+        metadata,
+        sessionId: ctx.sessionId ?? null,
+      });
+
+      await ctx.onMeta?.({ type: 'agent_notified_user', fromName: senderName, kind, preview: args.message.slice(0, 80) });
+      logHive('agent_notified_user', `${senderName} → User (${kind}): "${args.message.slice(0, 60)}"`, sender?.id, {
+        notificationId: msgRecord.id,
+        kind,
+        preview: args.message.slice(0, 80),
+      });
+
+      return { ok: true, notification_id: msgRecord.id, kind, delivered: true };
     },
   },
   {

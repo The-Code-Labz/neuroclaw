@@ -34,7 +34,7 @@ import {
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
-import { logHive, getCrossSessionContext } from '../system/hive-mind';
+import { logHive, getCrossSessionContext, getSharedCommsNotesContext } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults } from '../system/decomposer';
@@ -73,6 +73,7 @@ export type MetaEvent =
   | { type: 'spawn_eval';        task: string; shouldSpawn: boolean; benefit: number; reason: string }
   | { type: 'agent_message';     fromName: string; toName: string; preview: string }
   | { type: 'agent_task_assigned'; fromName: string; toName: string; title: string; taskId: string; executing: boolean }
+  | { type: 'agent_notified_user'; fromName: string; kind: string; preview: string }
   | { type: 'error';           error: string }
   | { type: 'mcp_call_start'; server: string; tool: string }
   | { type: 'mcp_call_done';  server: string; tool: string; length: number };
@@ -81,11 +82,16 @@ export type MetaEvent =
 
 const AGENT_COMMS_GUIDANCE =
   '\n\n## Agent Communication Tools — USE THEM, DO NOT DESCRIBE THEM\n\n' +
-  'You have two tools for working with other agents. CALL THEM immediately — never tell the user "you can do X" or "here is how to do X". Just do it.\n\n' +
+  'You have tools for working with other agents and the user. CALL THEM immediately — never tell the user "you can do X" or "here is how to do X". Just do it.\n\n' +
   '`message_agent` — send a message to an agent and receive their response right now.\n' +
   '  → Use when: user asks you to "ask", "check with", "get a response from", "have X say", or "send a message to" an agent.\n\n' +
   '`assign_task_to_agent` — create a task for an agent (set execute_now=true to run it immediately).\n' +
   '  → Use when: user asks you to "assign", "delegate", "give a task to", or "have X do" something.\n\n' +
+  '`notify_user` — send a notification directly to the human user (Oracle).\n' +
+  '  → Use when: you need approval before doing something sensitive, have a question that requires user input,\n' +
+  '    encounter a blocker that needs user attention, or need to reach the user when Discord is unavailable.\n' +
+  '  → Set kind="question" for decisions, kind="alert" for urgent/blocking issues, kind="update" for progress reports.\n' +
+  '  → This is your FALLBACK CHANNEL to contact the user — use it proactively when blocked or need clarification.\n\n' +
   'RULE: If the user says "send a hello", "assign that task", "have Coder do X", "ask Researcher about Y" — ' +
   'CALL THE TOOL IMMEDIATELY. Do not narrate. Do not say "here is the instruction". Just execute.\n\n' +
   '## CRITICAL — DO NOT DO THE WORK YOURSELF\n\n' +
@@ -367,8 +373,10 @@ async function chatStreamOpenAI(
   // other parallel sessions so it can answer status questions across channels.
   if (agentId) {
     const crossSessionBlock = getCrossSessionContext(agentId, sessionId);
-    if (crossSessionBlock && history[0] && typeof history[0].content === 'string') {
-      history[0] = { role: 'system', content: history[0].content + crossSessionBlock };
+    const sharedNotesBlock  = getSharedCommsNotesContext(agentId);
+    const extra = (crossSessionBlock || '') + (sharedNotesBlock || '');
+    if (extra && history[0] && typeof history[0].content === 'string') {
+      history[0] = { role: 'system', content: history[0].content + extra };
     }
   }
 
@@ -622,6 +630,7 @@ async function chatStreamAnthropic(
   if (memoryBlock) activeSystemPrompt += memoryBlock;
 
   if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
+  if (agentId) activeSystemPrompt += getSharedCommsNotesContext(agentId);
 
   const model = resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6';
   const lf     = getLangfuse();
@@ -969,6 +978,7 @@ async function chatStreamClaudeCli(
   if (memoryBlock) activeSystemPrompt += memoryBlock;
 
   if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
+  if (agentId) activeSystemPrompt += getSharedCommsNotesContext(agentId);
 
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
@@ -1114,6 +1124,7 @@ async function chatStreamCodexCli(
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
   if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
+  if (agentId) activeSystemPrompt += getSharedCommsNotesContext(agentId);
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 
@@ -1247,6 +1258,7 @@ async function chatStreamGeminiCli(
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
   if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
+  if (agentId) activeSystemPrompt += getSharedCommsNotesContext(agentId);
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 
   const priorHistoryText = flattenAnthropicHistoryAsText(history);

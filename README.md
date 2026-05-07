@@ -82,6 +82,51 @@ npm run dashboard:once
 
 ---
 
+## Running as a System Service (systemd)
+
+The dashboard can be installed as a systemd service so it starts automatically on boot and restarts on crash.
+
+### Install
+
+```bash
+# Service file is already at /etc/systemd/system/neuroclaw-dashboard.service
+# Enable and start it:
+systemctl daemon-reload
+systemctl enable neuroclaw-dashboard
+systemctl start neuroclaw-dashboard
+```
+
+### Common commands
+
+```bash
+# Check status
+systemctl status neuroclaw-dashboard
+
+# View live logs
+journalctl -u neuroclaw-dashboard -f
+
+# View last 50 lines of logs
+journalctl -u neuroclaw-dashboard -n 50 --no-pager
+
+# Restart the service
+systemctl restart neuroclaw-dashboard
+
+# Stop the service
+systemctl stop neuroclaw-dashboard
+
+# Disable auto-start on boot
+systemctl disable neuroclaw-dashboard
+```
+
+### Notes
+
+- The service runs as root from `/home/neuroclaw-v1` and loads `.env` automatically.
+- Port 3141 is cleared before each start (`ExecStartPre`) to avoid conflicts with any stale processes.
+- `Restart=always` with a 3-second delay means the dashboard survives crashes and comes back automatically.
+- To update environment variables, edit `.env` then run `systemctl restart neuroclaw-dashboard`.
+
+---
+
 ## Environment Variables
 
 | Variable | Required | Default | Description |

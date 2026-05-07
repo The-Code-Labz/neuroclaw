@@ -114,7 +114,7 @@ const TaskEditModal = ({ open, task, projects, agents, onClose, onSaved }) => {
 
   return (
     <div className="modal-back" onClick={onClose}>
-      <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: 720, maxHeight: '88vh', overflow: 'auto', padding: 22 }}>
+      <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: '90%', maxWidth: 720, maxHeight: '88vh', overflow: 'auto', padding: 22 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
           <div className="label-tiny neonc">{task ? 'EDIT TASK' : 'NEW TASK'}</div>
           <button className="nc-btn ghost" onClick={onClose}>✕</button>
@@ -127,7 +127,7 @@ const TaskEditModal = ({ open, task, projects, agents, onClose, onSaved }) => {
           <textarea className="nc-input" rows={3} value={description} onChange={e => setDescription(e.target.value)}/>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10, marginTop: 10 }}>
+        <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
           <div className="field">
             <label>Status</label>
             <select className="nc-select" value={status} onChange={e => setStatus(e.target.value)}>
@@ -154,7 +154,7 @@ const TaskEditModal = ({ open, task, projects, agents, onClose, onSaved }) => {
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
+        <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
           <div className="field">
             <label>Project</label>
             <select className="nc-select" value={projectId} onChange={e => setProjectId(e.target.value)}>
@@ -465,7 +465,7 @@ const Tasks = () => {
 
       <div style={{ flex: 1 }}>
       {view === 'board' && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10 }}>
+        <div className="kanban-grid">
           {STATUS_COLS.map(c => {
             const items = visibleTasks
               .filter(t => t.status === c.id)
@@ -495,7 +495,7 @@ const Tasks = () => {
       )}
 
       {view === 'table' && (
-        <div className="nc-panel" style={{ padding: 0, overflow: 'auto' }}>
+        <div className="nc-panel table-responsive" style={{ padding: 0 }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontFamily: 'var(--mono)', fontSize: 11 }}>
             <thead>
               <tr style={{ background: 'rgba(0,183,255,0.06)', textAlign: 'left' }}>
@@ -530,7 +530,7 @@ const Tasks = () => {
       )}
 
       {view === 'archive' && (
-        <div className="nc-panel" style={{ padding: 0, overflow: 'auto' }}>
+        <div className="nc-panel table-responsive" style={{ padding: 0 }}>
           <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 10 }}>
             <span className="label-tiny muted">ARCHIVED TASKS</span>
             <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={loadArchive} disabled={archiveLoading}>

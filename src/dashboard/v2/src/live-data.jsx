@@ -76,6 +76,15 @@ window.NC_API = {
     }
     return r.json();
   },
+  async del(path) {
+    const r = await fetchWithTimeout(path, { method: 'DELETE' });
+    if (!r.ok) {
+      let errMsg = `${r.status} ${r.statusText}: ${path}`;
+      try { const d = await r.json(); if (d?.error) errMsg = d.error; } catch { /* not JSON */ }
+      throw new Error(errMsg);
+    }
+    return r.json();
+  },
 };
 
 // ── Shape mappers ──────────────────────────────────────────────────────────
@@ -332,6 +341,7 @@ async function refreshAll() {
     ['memory',     '/api/memory/index?limit=200'],
     ['hive',       '/api/hive?limit=120'],
     ['comms',      '/api/agent-messages?limit=80'],
+    ['commsNotes', '/api/comms/notes?limit=80'],
     ['logs',       '/api/logs'],
     ['status',     '/api/status'],
     ['core',       '/api/core/status'],
@@ -349,7 +359,9 @@ async function refreshAll() {
     ['projects',   '/api/projects'],
     ['skills',       '/api/skills?full=1'],
     ['analystAlerts','/api/analyst/alerts?limit=20'],
+    ['notifications','/api/notifications?limit=80'],
     ['dreamHistory', '/api/dream/history'],
+    ['dreamStatus',  '/api/dream/status'],
   ];
   // Use Promise.allSettled so a single hanging or rejected endpoint doesn't
   // stall the whole tick. (Promise.all + per-promise .catch should also be
@@ -437,10 +449,32 @@ async function refreshAll() {
       } : window.NC_DATA.DREAM?.last,
     };
   }
+  if (r.dreamStatus) {
+    const rt = r.dreamStatus.runTime ?? '03:00';
+    const [hh, mm] = rt.split(':').map(Number);
+    const now = new Date();
+    const next = new Date(now);
+    next.setHours(hh, mm, 0, 0);
+    if (next <= now) next.setDate(next.getDate() + 1);
+    const diffMs = next - now;
+    const diffH  = Math.floor(diffMs / 3600000);
+    const diffM  = Math.floor((diffMs % 3600000) / 60000);
+    const label  = diffH > 0 ? `${rt} — in ${diffH}h ${diffM}m` : `${rt} — in ${diffM}m`;
+    window.NC_DATA.DREAM = { ...window.NC_DATA.DREAM, next: label };
+  }
 
   // ── COMMS ──
   if (Array.isArray(r.comms)) {
     window.NC_DATA.COMMS = r.comms.map(mapComm);
+  }
+  if (Array.isArray(r.commsNotes)) {
+    window.NC_DATA.COMMS_NOTES = r.commsNotes;
+  }
+
+  // ── NOTIFICATIONS (agent → user messages) ──
+  if (r.notifications && Array.isArray(r.notifications.notifications)) {
+    window.NC_DATA.NOTIFICATIONS = r.notifications.notifications;
+    window.NC_DATA.NOTIFICATIONS_UNREAD = r.notifications.unreadCount ?? 0;
   }
 
   // ── LOGS (audit log + hive trace events → terminal viewer) ──

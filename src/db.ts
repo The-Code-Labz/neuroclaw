@@ -154,6 +154,52 @@ function initSchema(database: Database.Database): void {
       updated_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
+    -- v2.x: comms_notes — user-authored notes shown in the Comms page.
+    --   visibility = 'private' → never shown to agents (UI annotations only).
+    --   visibility = 'shared'  → injected into agent system prompts (all agents
+    --                            unless agent_id is set, then only that agent).
+    -- ref_message_id optionally pins the note to a specific agent_messages row
+    -- so the UI can render it inline next to that exchange.
+    CREATE TABLE IF NOT EXISTS comms_notes (
+      id              TEXT PRIMARY KEY,
+      author          TEXT NOT NULL DEFAULT 'User',
+      body            TEXT NOT NULL,
+      visibility      TEXT NOT NULL DEFAULT 'private'
+                      CHECK(visibility IN ('private','shared')),
+      agent_id        TEXT REFERENCES agents(id),
+      session_id      TEXT,
+      ref_message_id  TEXT REFERENCES agent_messages(id) ON DELETE SET NULL,
+      pinned          INTEGER NOT NULL DEFAULT 0,
+      created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_comms_notes_recent     ON comms_notes(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_comms_notes_visibility ON comms_notes(visibility);
+    CREATE INDEX IF NOT EXISTS idx_comms_notes_agent      ON comms_notes(agent_id);
+    CREATE INDEX IF NOT EXISTS idx_comms_notes_ref        ON comms_notes(ref_message_id);
+
+    -- v2.x: agent_user_messages — messages from agents to the human user.
+    --   kind = 'info' | 'question' | 'alert' | 'update' controls display styling.
+    --   read_at and dismissed_at track user interaction state.
+    CREATE TABLE IF NOT EXISTS agent_user_messages (
+      id            TEXT PRIMARY KEY,
+      from_agent_id TEXT REFERENCES agents(id),
+      from_name     TEXT NOT NULL,
+      kind          TEXT NOT NULL DEFAULT 'info'
+                    CHECK(kind IN ('info','question','alert','update')),
+      body          TEXT NOT NULL,
+      metadata      TEXT,
+      session_id    TEXT,
+      created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      read_at       TEXT,
+      dismissed_at  TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_agent_user_messages_recent   ON agent_user_messages(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_user_messages_unread   ON agent_user_messages(read_at) WHERE read_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_agent_user_messages_agent    ON agent_user_messages(from_agent_id);
+
     -- v1.4: long-term memory index. Mirrors notes that live in NeuroVault MCP.
     -- One row per memory; vault_note_id/vault_path point at the canonical copy.
     CREATE TABLE IF NOT EXISTS memory_index (
@@ -1764,7 +1810,7 @@ export interface AgentMessageRecord {
 }
 
 export function createAgentMessage(
-  fromAgentId: string,
+  fromAgentId: string | null,
   fromName: string,
   toAgentId: string,
   toName: string,
@@ -1777,7 +1823,7 @@ export function createAgentMessage(
     INSERT INTO agent_messages
       (id, from_agent_id, from_name, to_agent_id, to_name, content, session_id)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-  `).run(id, fromAgentId, fromName, toAgentId, toName, content, sessionId ?? null);
+  `).run(id, fromAgentId ?? null, fromName, toAgentId, toName, content, sessionId ?? null);
   return db.prepare('SELECT * FROM agent_messages WHERE id = ?').get(id) as AgentMessageRecord;
 }
 
@@ -1808,6 +1854,182 @@ export function getAgentMessagesByAgent(agentId: string, limit = 50): AgentMessa
       ORDER BY created_at DESC LIMIT ?
     `)
     .all(agentId, agentId, limit) as AgentMessageRecord[];
+}
+
+// ── Comms notes (user-authored annotations) ──────────────────────────────
+
+export interface CommsNoteRecord {
+  id:             string;
+  author:         string;
+  body:           string;
+  visibility:     'private' | 'shared';
+  agent_id:       string | null;
+  session_id:     string | null;
+  ref_message_id: string | null;
+  pinned:         number;
+  created_at:     string;
+  updated_at:     string;
+}
+
+export function createCommsNote(input: {
+  body: string;
+  author?: string;
+  visibility?: 'private' | 'shared';
+  agentId?: string | null;
+  sessionId?: string | null;
+  refMessageId?: string | null;
+  pinned?: boolean;
+}): CommsNoteRecord {
+  const id = randomUUID();
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO comms_notes
+      (id, author, body, visibility, agent_id, session_id, ref_message_id, pinned)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    input.author ?? 'User',
+    input.body,
+    input.visibility ?? 'private',
+    input.agentId ?? null,
+    input.sessionId ?? null,
+    input.refMessageId ?? null,
+    input.pinned ? 1 : 0,
+  );
+  return db.prepare('SELECT * FROM comms_notes WHERE id = ?').get(id) as CommsNoteRecord;
+}
+
+export function getCommsNotes(limit = 100): CommsNoteRecord[] {
+  return getDb()
+    .prepare('SELECT * FROM comms_notes ORDER BY pinned DESC, created_at DESC LIMIT ?')
+    .all(limit) as CommsNoteRecord[];
+}
+
+export function deleteCommsNote(id: string): boolean {
+  const result = getDb().prepare('DELETE FROM comms_notes WHERE id = ?').run(id);
+  return result.changes > 0;
+}
+
+export function updateCommsNote(
+  id: string,
+  patch: { body?: string; visibility?: 'private' | 'shared'; pinned?: boolean },
+): CommsNoteRecord | null {
+  const db = getDb();
+  const fields: string[] = [];
+  const values: unknown[] = [];
+  if (patch.body !== undefined)       { fields.push('body = ?');       values.push(patch.body); }
+  if (patch.visibility !== undefined) { fields.push('visibility = ?'); values.push(patch.visibility); }
+  if (patch.pinned !== undefined)     { fields.push('pinned = ?');     values.push(patch.pinned ? 1 : 0); }
+  if (fields.length === 0) {
+    return db.prepare('SELECT * FROM comms_notes WHERE id = ?').get(id) as CommsNoteRecord | null;
+  }
+  fields.push("updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')");
+  values.push(id);
+  db.prepare(`UPDATE comms_notes SET ${fields.join(', ')} WHERE id = ?`).run(...values);
+  return db.prepare('SELECT * FROM comms_notes WHERE id = ?').get(id) as CommsNoteRecord | null;
+}
+
+/**
+ * Returns 'shared' notes targeted at a given agent (or untargeted, i.e. broadcast
+ * to all agents). Used by the agent runtime to inject user-authored guidance into
+ * the system prompt. Capped to keep prompts bounded.
+ */
+export function getSharedCommsNotesForAgent(agentId: string | null, limit = 8): CommsNoteRecord[] {
+  return getDb().prepare(`
+    SELECT * FROM comms_notes
+    WHERE (visibility = 'shared' OR pinned = 1)
+      AND (agent_id IS NULL OR agent_id = ?)
+    ORDER BY pinned DESC, created_at DESC
+    LIMIT ?
+  `).all(agentId ?? null, limit) as CommsNoteRecord[];
+}
+
+// ── Agent → User messages (notifications) ────────────────────────────────
+
+export type AgentUserMessageKind = 'info' | 'question' | 'alert' | 'update';
+
+export interface AgentUserMessageRecord {
+  id:            string;
+  from_agent_id: string;
+  from_name:     string;
+  kind:          AgentUserMessageKind;
+  body:          string;
+  metadata:      string | null;
+  session_id:    string | null;
+  created_at:    string;
+  read_at:       string | null;
+  dismissed_at:  string | null;
+}
+
+export function createAgentUserMessage(input: {
+  fromAgentId: string;
+  fromName: string;
+  kind?: AgentUserMessageKind;
+  body: string;
+  metadata?: Record<string, unknown> | null;
+  sessionId?: string | null;
+}): AgentUserMessageRecord {
+  const id = randomUUID();
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO agent_user_messages
+      (id, from_agent_id, from_name, kind, body, metadata, session_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    input.fromAgentId,
+    input.fromName,
+    input.kind ?? 'info',
+    input.body,
+    input.metadata ? JSON.stringify(input.metadata) : null,
+    input.sessionId ?? null,
+  );
+  return db.prepare('SELECT * FROM agent_user_messages WHERE id = ?').get(id) as AgentUserMessageRecord;
+}
+
+export function getAgentUserMessages(opts: {
+  limit?: number;
+  unreadOnly?: boolean;
+  undismissedOnly?: boolean;
+} = {}): AgentUserMessageRecord[] {
+  const { limit = 100, unreadOnly = false, undismissedOnly = true } = opts;
+  const where: string[] = [];
+  if (unreadOnly)       where.push('read_at IS NULL');
+  if (undismissedOnly)  where.push('dismissed_at IS NULL');
+  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  return getDb()
+    .prepare(`SELECT * FROM agent_user_messages ${whereClause} ORDER BY created_at DESC LIMIT ?`)
+    .all(limit) as AgentUserMessageRecord[];
+}
+
+export function getAgentUserMessageById(id: string): AgentUserMessageRecord | null {
+  return getDb().prepare('SELECT * FROM agent_user_messages WHERE id = ?').get(id) as AgentUserMessageRecord | null;
+}
+
+export function markAgentUserMessageRead(id: string): AgentUserMessageRecord | null {
+  getDb().prepare(`
+    UPDATE agent_user_messages
+    SET read_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE id = ? AND read_at IS NULL
+  `).run(id);
+  return getDb().prepare('SELECT * FROM agent_user_messages WHERE id = ?').get(id) as AgentUserMessageRecord | null;
+}
+
+export function markAgentUserMessageDismissed(id: string): AgentUserMessageRecord | null {
+  getDb().prepare(`
+    UPDATE agent_user_messages
+    SET dismissed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE id = ? AND dismissed_at IS NULL
+  `).run(id);
+  return getDb().prepare('SELECT * FROM agent_user_messages WHERE id = ?').get(id) as AgentUserMessageRecord | null;
+}
+
+export function getUnreadAgentUserMessageCount(): number {
+  const row = getDb().prepare(`
+    SELECT COUNT(*) as count FROM agent_user_messages
+    WHERE read_at IS NULL AND dismissed_at IS NULL
+  `).get() as { count: number };
+  return row?.count ?? 0;
 }
 
 // ── MCP server registry (v1.9) ───────────────────────────────────────────

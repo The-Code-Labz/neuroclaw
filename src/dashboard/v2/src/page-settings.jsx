@@ -160,10 +160,286 @@ const SpawnTab = () => {
   );
 };
 
+/* ── Env Editor Tab (live .env management) ─────────────────────────────── */
+const EnvEditorTab = () => {
+  const [envVars, setEnvVars] = React.useState([]);
+  const [schema, setSchema] = React.useState({});
+  const [draft, setDraft] = React.useState({});
+  const [loading, setLoading] = React.useState(true);
+  const [saving, setSaving] = React.useState(false);
+  const [saved, setSaved] = React.useState(false);
+  const [err, setErr] = React.useState(null);
+  const [filter, setFilter] = React.useState('');
+  const [showSecrets, setShowSecrets] = React.useState({});
+  const [editingKey, setEditingKey] = React.useState(null);
+
+  // Load env vars and schema
+  React.useEffect(() => {
+    const load = async () => {
+      setLoading(true);
+      setErr(null);
+      try {
+        const [envRes, schemaRes] = await Promise.all([
+          window.NC_API.get('/api/env'),
+          window.NC_API.get('/api/env/schema'),
+        ]);
+        if (envRes && envRes.error) throw new Error(envRes.error);
+        // API returns array directly, not wrapped in { variables: [] }
+        const variables = Array.isArray(envRes) ? envRes : (envRes.variables || []);
+        const schemaArr = Array.isArray(schemaRes) ? schemaRes : (schemaRes.schema || []);
+        // Convert schema array to lookup map keyed by variable name
+        const schemaMap = {};
+        if (Array.isArray(schemaArr)) {
+          schemaArr.forEach(s => { schemaMap[s.key] = s; });
+        } else {
+          Object.assign(schemaMap, schemaArr);
+        }
+        setEnvVars(variables);
+        setSchema(schemaMap);
+        // Initialize draft with current values
+        const draftObj = {};
+        variables.forEach(v => { draftObj[v.key] = v.value; });
+        setDraft(draftObj);
+      } catch (e) {
+        setErr(e.message);
+      } finally {
+        setLoading(false);
+      }
+    };
+    load();
+  }, []);
+
+  // Check if any value has changed
+  const dirtyKeys = React.useMemo(() => {
+    const dirty = [];
+    envVars.forEach(v => {
+      if (draft[v.key] !== undefined && draft[v.key] !== v.value) {
+        dirty.push(v.key);
+      }
+    });
+    return dirty;
+  }, [envVars, draft]);
+
+  const isDirty = dirtyKeys.length > 0;
+
+  // Save changes
+  const save = async () => {
+    setSaving(true);
+    setErr(null);
+    try {
+      const updates = {};
+      dirtyKeys.forEach(key => { updates[key] = draft[key]; });
+      const res = await window.NC_API.patch('/api/env', { updates });
+      if (res && res.error) throw new Error(res.error + (res.details ? ': ' + JSON.stringify(res.details) : ''));
+      if (!res || !res.success) throw new Error('Save failed — no success response');
+      // Update local state with saved values
+      setEnvVars(prev => prev.map(v => dirtyKeys.includes(v.key) ? { ...v, value: draft[v.key] } : v));
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Reload from server
+  const reload = async () => {
+    setLoading(true);
+    setErr(null);
+    try {
+      const envRes = await window.NC_API.get('/api/env');
+      if (envRes && envRes.error) throw new Error(envRes.error);
+      const variables = Array.isArray(envRes) ? envRes : (envRes.variables || []);
+      setEnvVars(variables);
+      const draftObj = {};
+      variables.forEach(v => { draftObj[v.key] = v.value; });
+      setDraft(draftObj);
+      setEditingKey(null);
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Filter variables
+  const filtered = React.useMemo(() => {
+    if (!filter) return envVars;
+    const lc = filter.toLowerCase();
+    return envVars.filter(v => 
+      v.key.toLowerCase().includes(lc) || 
+      (schema[v.key]?.description || '').toLowerCase().includes(lc)
+    );
+  }, [envVars, filter, schema]);
+
+  // Group by category (from schema or env response) with prefix fallback
+  const grouped = React.useMemo(() => {
+    const groups = {};
+    filtered.forEach(v => {
+      const cat = v.category || schema[v.key]?.category || (v.key.includes('_') ? v.key.split('_')[0] : 'OTHER');
+      if (!groups[cat]) groups[cat] = [];
+      groups[cat].push(v);
+    });
+    return Object.entries(groups).sort(([a], [b]) => a.localeCompare(b));
+  }, [filtered, schema]);
+
+  const toggleSecret = (key) => {
+    setShowSecrets(prev => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const updateDraft = (key, value) => {
+    setDraft(prev => ({ ...prev, [key]: value }));
+  };
+
+  const resetKey = (key) => {
+    const original = envVars.find(v => v.key === key);
+    if (original) {
+      setDraft(prev => ({ ...prev, [key]: original.value }));
+    }
+    setEditingKey(null);
+  };
+
+  if (loading) {
+    return <div className="mono muted" style={{ fontSize: 11, padding: 20 }}>// loading environment variables…</div>;
+  }
+
+  return (
+    <>
+      {err && (
+        <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10, padding: '8px 12px', background: 'rgba(251,59,95,0.1)', border: '1px solid rgba(251,59,95,0.3)', borderRadius: 4 }}>
+          // error: {err}
+        </div>
+      )}
+
+      {/* Header controls */}
+      <div style={{ display: 'flex', gap: 10, marginBottom: 16, alignItems: 'center' }}>
+        <input
+          className="nc-input"
+          placeholder="Filter variables…"
+          value={filter}
+          onChange={e => setFilter(e.target.value)}
+          style={{ flex: 1, maxWidth: 300 }}
+        />
+        <button className="nc-btn" onClick={reload} disabled={loading}>
+          <Icon name="refresh" size={12}/> Reload
+        </button>
+        <button className="nc-btn primary" onClick={save} disabled={!isDirty || saving}>
+          {saving ? '…' : saved ? '✓ Saved' : `Save${isDirty ? ` (${dirtyKeys.length})` : ''}`}
+        </button>
+      </div>
+
+      {isDirty && (
+        <div className="mono" style={{ fontSize: 10, color: 'var(--amber)', marginBottom: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
+          <Icon name="alert" size={12}/> {dirtyKeys.length} unsaved change{dirtyKeys.length > 1 ? 's' : ''}: {dirtyKeys.join(', ')}
+        </div>
+      )}
+
+      {/* Grouped variables */}
+      {grouped.map(([prefix, vars]) => (
+        <div key={prefix} style={{ marginBottom: 20 }}>
+          <div className="label-tiny neonc" style={{ marginBottom: 8, borderBottom: '1px solid var(--line-soft)', paddingBottom: 4 }}>
+            {prefix}
+          </div>
+          {vars.map(v => {
+            const desc = schema[v.key]?.description;
+            const isSecret = v.isSecret;
+            const isEditing = editingKey === v.key;
+            const isModified = dirtyKeys.includes(v.key);
+            const currentValue = draft[v.key] ?? v.value;
+            const showValue = !isSecret || showSecrets[v.key];
+
+            return (
+              <div key={v.key} style={{ 
+                display: 'grid', 
+                gridTemplateColumns: '200px 1fr auto', 
+                gap: 12, 
+                padding: '10px 0', 
+                borderBottom: '1px dashed rgba(0,183,255,0.06)',
+                alignItems: 'center',
+                background: isModified ? 'rgba(250,204,21,0.03)' : 'transparent'
+              }}>
+                {/* Key + description */}
+                <div>
+                  <div className="mono" style={{ fontSize: 11, color: isModified ? 'var(--amber)' : '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
+                    {v.key}
+                    {isModified && <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--amber)' }}/>}
+                  </div>
+                  {desc && <div className="mono muted" style={{ fontSize: 9, marginTop: 2 }}>{desc}</div>}
+                </div>
+
+                {/* Value editor */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  {isEditing ? (
+                    <input
+                      className="nc-input"
+                      value={currentValue}
+                      onChange={e => updateDraft(v.key, e.target.value)}
+                      onBlur={() => setEditingKey(null)}
+                      onKeyDown={e => { if (e.key === 'Escape') resetKey(v.key); if (e.key === 'Enter') setEditingKey(null); }}
+                      autoFocus
+                      style={{ flex: 1, fontSize: 11 }}
+                      type={isSecret && !showValue ? 'password' : 'text'}
+                    />
+                  ) : (
+                    <code 
+                      className="mono" 
+                      onClick={() => setEditingKey(v.key)}
+                      style={{ 
+                        background: 'rgba(2,6,23,0.7)', 
+                        border: `1px solid ${isModified ? 'var(--amber)' : 'var(--line)'}`, 
+                        padding: '6px 10px', 
+                        fontSize: 11, 
+                        color: 'var(--text-soft)', 
+                        borderRadius: 2, 
+                        flex: 1,
+                        cursor: 'pointer',
+                        transition: 'border-color 0.15s',
+                        wordBreak: 'break-all'
+                      }}
+                    >
+                      {isSecret && !showValue ? '••••••••' : (currentValue || <span style={{ color: 'var(--muted)', fontStyle: 'italic' }}>empty</span>)}
+                    </code>
+                  )}
+                </div>
+
+                {/* Actions */}
+                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                  {isSecret && (
+                    <button className="nc-btn ghost" style={{ padding: 6 }} onClick={() => toggleSecret(v.key)} title={showValue ? 'Hide' : 'Show'}>
+                      <Icon name={showValue ? 'eye-off' : 'eye'} size={12}/>
+                    </button>
+                  )}
+                  {isModified && (
+                    <button className="nc-btn ghost" style={{ padding: 6, color: 'var(--muted)' }} onClick={() => resetKey(v.key)} title="Reset">
+                      <Icon name="x" size={12}/>
+                    </button>
+                  )}
+                  {isSecret && <span className="tag amber" style={{ fontSize: 8 }}>SECRET</span>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ))}
+
+      {filtered.length === 0 && (
+        <div className="mono muted" style={{ fontSize: 11, padding: 20, textAlign: 'center' }}>
+          // no variables match "{filter}"
+        </div>
+      )}
+
+      {/* Footer info */}
+      <div className="mono muted" style={{ fontSize: 10, marginTop: 20, padding: '12px 0', borderTop: '1px solid var(--line-soft)' }}>
+        // {envVars.length} variables loaded from .env · click value to edit · changes require save to persist
+      </div>
+    </>
+  );
+};
+
 const Settings = () => {
   const tabs = ['Routing','Spawn','Memory','Dream Cycle','Providers','MCP','Exec & Safety','Dashboard','Live .env'];
   const [tab, setTab] = React.useState('Routing');
-  const liveConfig = (window.NC_DATA && window.NC_DATA.CONFIG) || [];
   return (
     <div>
       <PageHeader title="Settings" subtitle="// configuration · safety · secrets" right={<>
@@ -233,20 +509,7 @@ const Settings = () => {
             </div>
           </SettingRow>
         </>}
-        {tab === 'Live .env' && <>
-          <div className="mono muted" style={{ fontSize: 11, marginBottom: 10 }}>// pulled from /api/config — secrets redacted server-side</div>
-          {liveConfig.length === 0 && <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>}
-          {liveConfig.map((c, i) => (
-            <SettingRow key={i} label={c.key} hint={c.description || undefined}>
-              {c.is_secret
-                ? <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <code className="mono" style={{ background: 'rgba(2,6,23,0.7)', border: '1px solid var(--line)', padding: '6px 10px', fontSize: 11, color: 'var(--text-soft)', borderRadius: 2, flex: 1 }}>{c.value}</code>
-                    <span className="tag amber" style={{ fontSize: 9 }}>REDACTED</span>
-                  </div>
-                : <code className="mono" style={{ background: 'rgba(2,6,23,0.7)', border: '1px solid var(--line)', padding: '6px 10px', fontSize: 11, color: 'var(--text-soft)', borderRadius: 2, display: 'block' }}>{String(c.value)}</code>}
-            </SettingRow>
-          ))}
-        </>}
+        {tab === 'Live .env' && <EnvEditorTab/>}
       </div>
     </div>
   );
