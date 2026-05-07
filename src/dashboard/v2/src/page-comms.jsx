@@ -70,7 +70,7 @@ const CommRow = ({ c, i }) => (
   >
     {/* Timestamp */}
     <span className="muted" style={{ fontSize: 10, lineHeight: '20px', whiteSpace: 'nowrap' }} title={c.t}>
-      {relTime(c.t)}
+      {relTime(c._raw?.created_at)}
     </span>
 
     {/* Direction badge + route */}

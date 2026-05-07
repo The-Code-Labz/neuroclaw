@@ -162,7 +162,7 @@ const Chat = () => {
             model: r.model || '',
             provider: '',
             mem:   0,
-            t:     (r.created_at || '').slice(11, 19),
+            t:     r.created_at ? new Date(r.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '',
             body:  r.content || '',
             tone:  'cyan',
             text:  r.role === 'system' ? (r.content || '') : '',

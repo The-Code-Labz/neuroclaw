@@ -516,7 +516,7 @@ const Tasks = () => {
                     <td style={{ padding: '8px 10px' }}>{agent ? '@' + agent.name : t.assignee}</td>
                     <td style={{ padding: '8px 10px' }}>{t.feature ? '#' + t.feature : <span className="muted">—</span>}</td>
                     <td style={{ padding: '8px 10px' }}>{(t.sources || []).length + (t.code_examples || []).length || <span className="muted">—</span>}</td>
-                    <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{(t._raw?.updated_at || '').slice(11, 19) || '—'}</td>
+                    <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{t._raw?.updated_at ? new Date(t._raw.updated_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—'}</td>
                     <td style={{ padding: '8px 10px' }}><span className="muted">edit ›</span></td>
                   </tr>
                 );
@@ -564,7 +564,7 @@ const Tasks = () => {
                       <td style={{ padding: '8px 10px' }}><span className={`tag ${pTone}`} style={{ fontSize: 9 }}>{t.priority_level || 'medium'}</span></td>
                       <td style={{ padding: '8px 10px' }}>{t.assignee || '—'}</td>
                       <td style={{ padding: '8px 10px' }}>{t.feature ? '#' + t.feature : <span className="muted">—</span>}</td>
-                      <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{(t.archived_at || '').slice(0, 16).replace('T', ' ') || '—'}</td>
+                      <td style={{ padding: '8px 10px', color: 'var(--text-soft)' }}>{t.archived_at ? new Date(t.archived_at).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'}</td>
                       <td style={{ padding: '8px 10px' }}>
                         <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 8px' }} onClick={() => unarchive(t)}>Unarchive</button>
                       </td>

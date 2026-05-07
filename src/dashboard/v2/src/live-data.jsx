@@ -239,7 +239,7 @@ function mapHiveEvent(e) {
              : action.includes('error')  ? 'red'
              : 'blue';
   return {
-    t:       (e.created_at || '').slice(11, 19) || '—',
+    t:       e.created_at ? new Date(e.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
     agent:   e.agent_name || (e.agent_id ? e.agent_id.slice(0, 8) : '—'),
     action,
     summary: e.summary || '',
@@ -256,7 +256,7 @@ function mapComm(m) {
     resp:   m.response || '—',
     task:   m.task_id || '—',
     status: m.status,
-    t:      (m.created_at || '').slice(11, 19) || '—',
+    t:      m.created_at ? new Date(m.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
     _raw:   m,
   };
 }
@@ -355,7 +355,7 @@ async function refreshAll() {
   {
     const TRACE_SRCS = { agent_thought: 'agent-thought', tool_call: 'tool-call', tool_result: 'tool-result', agent_response: 'agent-response' };
     const auditLogs = Array.isArray(r.logs) ? r.logs.slice(0, 80).map(l => ({
-      t:   (l.created_at || '').slice(11, 19) || '—',
+      t:   l.created_at ? new Date(l.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
       lvl: (l.action || '').toUpperCase().includes('DENY') ? 'WARN'
          : (l.action || '').toUpperCase().includes('ERROR') ? 'ERROR'
          : 'INFO',
@@ -366,7 +366,7 @@ async function refreshAll() {
       .filter(e => TRACE_SRCS[e.action])
       .slice(0, 40)
       .map(e => ({
-        t:   (e.created_at || '').slice(11, 19) || '—',
+        t:   e.created_at ? new Date(e.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '—',
         lvl: 'DEBUG',
         src: TRACE_SRCS[e.action],
         msg: e.summary || '',

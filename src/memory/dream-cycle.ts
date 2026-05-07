@@ -331,7 +331,7 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
     const raw = resp.choices[0]?.message?.content ?? '';
     const p = JSON.parse(raw) as Partial<PlanOut>;
     return {
-      title:         String(p.title   ?? `Plan — ${new Date().toISOString().slice(0, 10)}`).slice(0, 120),
+      title:         String(p.title   ?? `Plan — ${new Date().toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles' })}`).slice(0, 120),
       summary:       String(p.summary ?? '').slice(0, 600),
       priorities:    Array.isArray(p.priorities)    ? p.priorities.slice(0, 12).map(String) : [],
       tasks:         Array.isArray(p.tasks)         ? p.tasks.slice(0, 12).filter(t => t && typeof t === 'object').map(t => ({ title: String(t.title ?? '').slice(0, 200), rationale: String(t.rationale ?? '').slice(0, 400) })).filter(t => t.title) : [],
@@ -537,7 +537,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     try {
       const logBody = formatDailyLog(result.scope, result.output);
       const w = await writeVaultNoteTool({
-        title:      `Dream cycle — ${new Date().toISOString().slice(0, 16).replace('T', ' ')}`,
+        title:      `Dream cycle — ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })}`,
         type:       'session_summary',
         summary:    `Consolidated ${result.scope.sessionsAnalyzed} session(s); created ${result.output.proceduresCreated} procedures, ${result.output.insightsCreated} insights, ${result.output.plansCreated} plans.`,
         content:    logBody,

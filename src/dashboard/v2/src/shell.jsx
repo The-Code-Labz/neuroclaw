@@ -34,8 +34,13 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
             )}
             {g.items.map(it => (
               <a key={it.id}
+                 href={'/dashboard-v2#' + it.id}
                  className={(active === it.id ? 'active ' : '') + (it.soon ? 'disabled ' : '')}
-                 onClick={() => { if (!it.soon) { setActive(it.id); if (window.innerWidth <= 640) { document.querySelector('.nc-sidebar').classList.remove('mob-open'); document.getElementById('sidebar-mob-overlay').classList.remove('open'); } } }}
+                 onClick={(e) => {
+                   if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
+                   e.preventDefault();
+                   if (!it.soon) { setActive(it.id); if (window.innerWidth <= 640) { document.querySelector('.nc-sidebar').classList.remove('mob-open'); document.getElementById('sidebar-mob-overlay').classList.remove('open'); } }
+                 }}
                  title={it.label}
                  style={{ justifyContent: collapsed ? 'center' : 'flex-start', padding: collapsed ? '10px 0' : '8px 14px' }}>
                 <Icon name={it.icon} size={15} />
@@ -152,7 +157,7 @@ const FooterTerminal = () => {
       <span>cpu 11%</span>
       <span>mem 184mb</span>
       <span style={{ color: 'var(--neon-2)' }}>● secure tunnel</span>
-      <span style={{ color: 'var(--green)' }}>● 03:14:09 UTC</span>
+      <span style={{ color: 'var(--green)' }}>● {new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })} PT</span>
     </footer>
   );
 };
