@@ -1,0 +1,299 @@
+// Gemini CLI provider (Google account auth via the local `gemini` binary).
+//
+// Uses Gemini CLI headless mode with stream-json output. This mirrors the
+// Codex CLI subprocess path: build per-turn MCP config, spawn the binary,
+// parse JSONL events, and yield assistant text chunks.
+
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
+import path from 'path';
+import fs from 'fs';
+import { config } from '../config';
+import { logger } from '../utils/logger';
+import { getAgentById } from '../db';
+import { getComposioMcp, parseAgentToolkits } from '../composio/client';
+import { ensureGeminiMcpRegistered, syncComposioInGeminiConfig } from '../system/gemini-config-writer';
+
+export class GeminiCliAuthError extends Error {
+  constructor(message = 'gemini login required (run `gemini` to authenticate)') {
+    super(message);
+    this.name = 'GeminiCliAuthError';
+  }
+}
+
+export class GeminiCliRateLimitError extends Error {
+  constructor(message = 'gemini rate limit') {
+    super(message);
+    this.name = 'GeminiCliRateLimitError';
+  }
+}
+
+export interface GeminiCliUsage {
+  input_tokens?:  number;
+  output_tokens?: number;
+}
+
+export interface GeminiCliOptions {
+  prompt:        string;
+  systemPrompt?: string;
+  cwd?:          string;
+  model?:        string;
+  agentId?:      string | null;
+  sessionId?:    string | null;
+  runId?:        string | null;
+  onUsage?:      (u: GeminiCliUsage) => void;
+}
+
+let inflight = 0;
+const queue: Array<() => void> = [];
+
+async function acquire(): Promise<void> {
+  const limit = Math.max(1, config.gemini.concurrencyLimit);
+  if (inflight < limit) { inflight++; return; }
+  await new Promise<void>(resolve => queue.push(resolve));
+  inflight++;
+}
+
+function release(): void {
+  inflight--;
+  const next = queue.shift();
+  if (next) next();
+}
+
+export function getGeminiCliQueueLength(): number {
+  return queue.length;
+}
+
+function resolveCliBinary(): string | undefined {
+  const cmd = config.gemini.cliCommand;
+  if (path.isAbsolute(cmd) && fs.existsSync(cmd)) return cmd;
+  const which = spawnSync('which', [cmd], { encoding: 'utf-8' });
+  const found = which.stdout?.trim();
+  if (found) return found;
+  const home = process.env.HOME ?? '';
+  const candidates = [
+    home && path.join(home, '.local/bin', cmd),
+    `/usr/local/bin/${cmd}`,
+    `/opt/homebrew/bin/${cmd}`,
+  ].filter(Boolean) as string[];
+  for (const p of candidates) if (fs.existsSync(p)) return p;
+  return undefined;
+}
+
+export interface GeminiProbeResult {
+  ok:         boolean;
+  binaryPath: string | null;
+  version:    string | null;
+  error?:     string;
+}
+
+export async function probeGeminiCli(): Promise<GeminiProbeResult> {
+  return new Promise(resolve => {
+    const cmd = resolveCliBinary();
+    if (!cmd) return resolve({ ok: false, binaryPath: null, version: null, error: 'gemini binary not found' });
+    const child = spawn(cmd, ['--version']);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', d => { stdout += d.toString(); });
+    child.stderr.on('data', d => { stderr += d.toString(); });
+    child.on('error', err => resolve({ ok: false, binaryPath: cmd, version: null, error: err.message }));
+    child.on('close', code => {
+      if (code !== 0) return resolve({ ok: false, binaryPath: cmd, version: null, error: stderr.trim() || `exit ${code}` });
+      resolve({ ok: true, binaryPath: cmd, version: stdout.trim() });
+    });
+  });
+}
+
+export async function* streamGeminiCliChat(opts: GeminiCliOptions): AsyncGenerator<string, void, void> {
+  await acquire();
+  try {
+    yield* runQuery(opts);
+  } finally {
+    release();
+  }
+}
+
+async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, void> {
+  const cmd = resolveCliBinary();
+  if (!cmd) { yield `[gemini binary not found at '${config.gemini.cliCommand}']`; return; }
+
+  if (config.mcp.enabled) {
+    const headers: Record<string, string> = {};
+    if (opts.agentId)   headers['x-neuroclaw-agent-id'] = opts.agentId;
+    if (opts.sessionId) headers['x-neuroclaw-session-id'] = opts.sessionId;
+    if (opts.runId)     headers['x-neuroclaw-run-id'] = opts.runId;
+    try {
+      await ensureGeminiMcpRegistered({
+        url: `http://127.0.0.1:${config.dashboard.port}/mcp`,
+        headers,
+      });
+    } catch (err) {
+      logger.warn('Gemini MCP registration failed before spawn', { agentId: opts.agentId, err: (err as Error).message });
+    }
+  }
+
+  if (config.composio.enabled && opts.agentId) {
+    const agent = getAgentById(opts.agentId);
+    if (agent?.composio_enabled && agent.composio_user_id) {
+      try {
+        const endpoint = await getComposioMcp(agent.composio_user_id, parseAgentToolkits(agent.composio_toolkits));
+        syncComposioInGeminiConfig({ url: endpoint.url, headers: endpoint.headers });
+      } catch (err) {
+        logger.warn('Composio session mint failed (gemini-cli path)', { agentId: opts.agentId, err: (err as Error).message });
+        syncComposioInGeminiConfig(null);
+      }
+    } else {
+      syncComposioInGeminiConfig(null);
+    }
+  }
+
+  const args = [
+    '--prompt',
+    '',
+    '--output-format',
+    'stream-json',
+    '--skip-trust',
+  ];
+  if (opts.model) args.push('--model', opts.model);
+
+  const fullPrompt = opts.systemPrompt
+    ? `[SYSTEM]\n${opts.systemPrompt}\n[/SYSTEM]\n\n${opts.prompt}`
+    : opts.prompt;
+
+  const child: ChildProcess = spawn(cmd, args, { cwd: opts.cwd ?? process.cwd(), env: process.env });
+  const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, config.gemini.timeoutMs);
+
+  child.stdin?.write(fullPrompt);
+  child.stdin?.end();
+
+  let buf = '';
+  let stderrAccum = '';
+  let textEmitted = false;
+  let finalResponse = '';
+  let stdoutErrorEvent: unknown = null;
+  let lastEvent: string | null = null;
+
+  child.stderr?.on('data', d => { stderrAccum += d.toString('utf8'); });
+
+  try {
+    for await (const chunkBuf of child.stdout!) {
+      buf += chunkBuf.toString('utf8');
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let evt: any;
+        try { evt = JSON.parse(line); } catch {
+          stderrAccum += '[stdout-nonjson] ' + line + '\n';
+          continue;
+        }
+        if (evt?.type) lastEvent = evt.type;
+
+        // Only yield assistant message content, not user messages or tool events
+        if (evt.type === 'message' && evt.role === 'assistant') {
+          const chunk = extractText(evt);
+          if (chunk) {
+            textEmitted = true;
+            yield chunk;
+          }
+        } else if (evt.type === 'result') {
+          const chunk = extractText(evt);
+          if (chunk) finalResponse = chunk;
+          const usage = extractUsage(evt);
+          if (usage && opts.onUsage) opts.onUsage(usage);
+        } else if (evt.type === 'error') {
+          stdoutErrorEvent = evt;
+        }
+      }
+    }
+
+    if (buf.trim()) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const evt: any = JSON.parse(buf.trim());
+        if (evt.type === 'message' && evt.role === 'assistant') {
+          const chunk = extractText(evt);
+          if (chunk) {
+            textEmitted = true;
+            yield chunk;
+          }
+        } else if (evt.type === 'result') {
+          const chunk = extractText(evt);
+          if (chunk) finalResponse = chunk;
+        }
+        const usage = extractUsage(evt);
+        if (usage && opts.onUsage) opts.onUsage(usage);
+      } catch {
+        stderrAccum += '[stdout-nonjson] ' + buf.trim() + '\n';
+      }
+    }
+
+    await new Promise<void>(resolve => child.on('close', () => resolve()));
+    if (child.exitCode !== 0 && child.exitCode !== null) {
+      const combined = [stderrAccum.trim(), extractMessage(stdoutErrorEvent), lastEvent ? `(last event: ${lastEvent})` : '']
+        .filter(Boolean)
+        .join(' | ');
+      const summary = combined || '(no stderr or error event)';
+      logger.error('gemini headless exited non-zero', { exitCode: child.exitCode, stderr: stderrAccum.slice(0, 1000), stdoutErrorEvent, lastEvent, model: opts.model });
+      if (/auth|login|credentials|oauth|api key/i.test(combined)) throw new GeminiCliAuthError(summary.slice(0, 400));
+      if (/rate.?limit|429|quota/i.test(combined))                throw new GeminiCliRateLimitError(summary.slice(0, 400));
+      throw new Error(`gemini failed (${child.exitCode}): ${summary.slice(0, 800)}`);
+    }
+
+    if (!textEmitted && finalResponse) yield finalResponse;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extractText(evt: any): string {
+  if (!evt) return '';
+  if (typeof evt.response === 'string') return evt.response;
+  if (typeof evt.text === 'string') return evt.text;
+  if (typeof evt.delta === 'string') return evt.delta;
+  if (typeof evt.chunk === 'string') return evt.chunk;
+  if (typeof evt.content === 'string') return evt.content;
+  if (typeof evt.message?.content === 'string') return evt.message.content;
+  if (Array.isArray(evt.message?.content)) {
+    return evt.message.content
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .map((part: any) => typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')
+      .join('');
+  }
+  return '';
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extractUsage(evt: any): GeminiCliUsage | null {
+  const stats = evt?.stats ?? evt?.usage ?? evt?.result?.stats;
+  if (!stats || typeof stats !== 'object') return null;
+  return {
+    input_tokens:  firstNumber(stats.input_tokens, stats.inputTokens, stats.prompt_tokens, stats.promptTokenCount),
+    output_tokens: firstNumber(stats.output_tokens, stats.outputTokens, stats.completion_tokens, stats.candidatesTokenCount),
+  };
+}
+
+function firstNumber(...values: unknown[]): number | undefined {
+  for (const v of values) if (typeof v === 'number') return v;
+  return undefined;
+}
+
+function extractMessage(evt: unknown): string {
+  if (!evt) return '';
+  if (typeof evt === 'string') return evt;
+  if (typeof evt !== 'object') return String(evt);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const e = evt as any;
+  return extractMessage(e.message ?? e.error ?? e.reason ?? e.details ?? JSON.stringify(e).slice(0, 400));
+}
+
+export function logGeminiCliInfo(): void {
+  logger.info('Gemini backend: gemini-cli', {
+    cliCommand:       config.gemini.cliCommand,
+    model:            config.gemini.model,
+    timeoutMs:        config.gemini.timeoutMs,
+    concurrencyLimit: config.gemini.concurrencyLimit,
+  });
+}

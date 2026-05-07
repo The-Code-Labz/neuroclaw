@@ -98,6 +98,13 @@ export const config = {
       budgetHour:    parseInt(process.env.BUDGET_HOUR_TOKENS    ?? '1000000', 10),
     };
   },
+  get review() {
+    return {
+      loopEnabled:   (process.env.REVIEW_LOOP_ENABLED ?? 'false').toLowerCase() === 'true',
+      councilUrl:    process.env.REVIEWER_COUNCIL_URL?.trim() || 'http://127.0.0.1:7102/mcp',
+      maxIterations: parseInt(process.env.REVIEW_LOOP_MAX_ITERATIONS ?? '3', 10),
+    };
+  },
   get compaction() {
     return {
       enabled:              (process.env.COMPACT_ENABLED ?? 'true').toLowerCase() !== 'false',
@@ -161,6 +168,14 @@ export const config = {
       // safest default is read-only — agents that genuinely need to write files
       // should use Claude CLI exec or our own bash_run path.
       sandboxMode:      (process.env.CODEX_SANDBOX_MODE ?? 'read-only').trim(),
+    };
+  },
+  get gemini() {
+    return {
+      cliCommand:       process.env.GEMINI_CLI_COMMAND?.trim() || 'gemini',
+      model:            process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-pro',
+      timeoutMs:        parseInt(process.env.GEMINI_TIMEOUT_MS ?? '900000', 10),
+      concurrencyLimit: parseInt(process.env.GEMINI_CONCURRENCY_LIMIT ?? '1', 10),
     };
   },
   get claude() {
