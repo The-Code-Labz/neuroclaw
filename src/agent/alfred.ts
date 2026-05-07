@@ -34,7 +34,7 @@ import {
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
-import { logHive } from '../system/hive-mind';
+import { logHive, getCrossSessionContext } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults } from '../system/decomposer';
@@ -363,6 +363,15 @@ async function chatStreamOpenAI(
     history[0] = { role: 'system', content: history[0].content + memoryBlock };
   }
 
+  // Cross-session Hive Mind awareness — shows this agent what it's doing in
+  // other parallel sessions so it can answer status questions across channels.
+  if (agentId) {
+    const crossSessionBlock = getCrossSessionContext(agentId, sessionId);
+    if (crossSessionBlock && history[0] && typeof history[0].content === 'string') {
+      history[0] = { role: 'system', content: history[0].content + crossSessionBlock };
+    }
+  }
+
   // Per-turn extra context (Discord ids, future channel-specific hints, etc.).
   // Appended LAST so it always wins — agents see this verbatim regardless of
   // their stored system_prompt or any of the dynamic blocks above.
@@ -611,6 +620,8 @@ async function chatStreamAnthropic(
   // Pre-inject relevant long-term memories.
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
+
+  if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
 
   const model = resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6';
   const lf     = getLangfuse();
@@ -957,6 +968,8 @@ async function chatStreamClaudeCli(
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
 
+  if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
+
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 
@@ -1017,6 +1030,7 @@ async function chatStreamClaudeCli(
         continue;
       }
       generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
+      logHive('llm_error', `Claude CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
       if (err instanceof ClaudeCliAuthError) {
         logger.error('Claude CLI auth failed — run `claude` to refresh credentials');
       }
@@ -1042,6 +1056,7 @@ async function chatStreamClaudeCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
+  logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
   ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
@@ -1098,6 +1113,7 @@ async function chatStreamCodexCli(
   if (skillsBlock) activeSystemPrompt += skillsBlock;
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
+  if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 
@@ -1136,6 +1152,7 @@ async function chatStreamCodexCli(
     }
   } catch (err) {
     generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
+    logHive('llm_error', `Codex CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
     if (err instanceof CodexCliAuthError) {
       logger.error('Codex CLI auth failed — run `codex login` to refresh credentials');
     } else if (err instanceof CodexCliRateLimitError) {
@@ -1171,6 +1188,7 @@ async function chatStreamCodexCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
+  logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
   ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
