@@ -758,8 +758,12 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   app.post('/api/sentinel/run', async (c) => {
-    const result = await runSentinelScan();
-    return c.json({ ok: true, ...result });
+    try {
+      const result = await runSentinelScan();
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
   });
 
   // ── Background agents roster ──────────────────────────────────────────────
@@ -796,7 +800,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         enabled:     true,
         lastRunAt:   cfgVal('heartbeat_last_run'),
         nextRunAt:   null,
-        intervalSec: parseInt(process.env.HEARTBEAT_INTERVAL_SEC ?? '60', 10),
+        intervalSec: parseInt(process.env.HEARTBEAT_INTERVAL_SEC ?? '60', 10) || 60,
         keyStat:     {
           label: 'agents monitored',
           value: (db.prepare("SELECT COUNT(*) AS n FROM agents WHERE status = 'active' AND temporary = 0").get() as { n: number } | undefined)?.n ?? 0,
@@ -858,10 +862,16 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
-    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'invalid JSON' }, 400); }
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
     const avatar = (body.avatar ?? '').trim();
     if (!avatar) return c.json({ error: 'avatar is required' }, 400);
     if (avatar.length > 500_000) return c.json({ error: 'avatar too large (max 500KB)' }, 400);
+    const isValidAvatar =
+      avatar.startsWith('data:image/') ||
+      avatar.startsWith('https://') ||
+      avatar.startsWith('http://') ||
+      avatar.startsWith('/');
+    if (!isValidAvatar) return c.json({ error: 'avatar must be a URL or data:image/ URI' }, 400);
 
     getDb().prepare(
       `INSERT INTO config_items (key, value, description)

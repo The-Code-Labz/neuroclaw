@@ -361,8 +361,8 @@ function loadLifetimeCounters(): void {
   lifetimeBlocked   = parseInt(cfgGet(CFG_BLOCKED)   ?? '0', 10) || 0;
 }
 
-export async function runSentinelScan(): Promise<{ checked: number; actedOn: number }> {
-  if (scanRunning) return { checked: 0, actedOn: 0 };
+export async function runSentinelScan(): Promise<{ checked: number; actedOn: number; skipped?: boolean }> {
+  if (scanRunning) return { checked: 0, actedOn: 0, skipped: true };
 
   // Env var takes precedence over DB config for cold-start disable
   if (process.env.SENTINEL_ENABLED === '0') {
@@ -415,7 +415,7 @@ export interface SentinelStatus {
 }
 
 export function getSentinelStatus(): SentinelStatus {
-  const enabled   = cfgGet(CFG_ENABLED) !== '0';
+  const enabled   = process.env.SENTINEL_ENABLED !== '0' && cfgGet(CFG_ENABLED) !== '0';
   const lastRun   = cfgGet(CFG_LAST_RUN) ?? null;
   const alerts    = parseInt(cfgGet(CFG_ALERTS)    ?? '0', 10) || 0;
   const reassigns = parseInt(cfgGet(CFG_REASSIGNS) ?? '0', 10) || 0;
