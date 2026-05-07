@@ -7,7 +7,15 @@ const Chat = () => {
   // GET /api/sessions/<bad-id>/messages → 404. Let the user pick, or let the
   // first /api/chat send synthesize a new session id.
   const [activeSession, setActiveSession] = React.useState(null);
-  const [activeAgent,   setActiveAgent]   = React.useState(AGENTS[0]?.id  || null);
+  // Default to Alfred; fall back to first agent if Alfred isn't found.
+  const [activeAgent, setActiveAgent] = React.useState(() => {
+    const agents = window.NC_DATA.AGENTS || [];
+    return (agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
+  });
+  // When a new session is created mid-stream (session SSE event), we must NOT
+  // let the useEffect re-fetch messages — that would overwrite the live streaming
+  // bubbles. Store the new session ID here; the effect checks and skips once.
+  const skipSessionReloadRef = React.useRef(null);
   const [draft, setDraft] = React.useState('');
   const [pendingImages, setPendingImages] = React.useState([]);   // [{name, dataUrl}]
   const fileInputRef = React.useRef(null);
@@ -18,6 +26,7 @@ const Chat = () => {
   const [spawned, setSpawned] = React.useState([]);
   const [error, setError] = React.useState(null);
   const liveRef = React.useRef(null);
+  const abortRef = React.useRef(null);
   const scrollRef = React.useRef(null);
   // Audio: mic-to-transcript and speaker playback. The MediaRecorder ref keeps
   // a handle to the in-flight recorder so the same button can stop it; chunks
@@ -148,6 +157,12 @@ const Chat = () => {
   // Load session messages whenever the active session changes.
   React.useEffect(() => {
     if (!activeSession) { setMessages([]); return; }
+    // Skip the DB reload when this session was just created by send() — the
+    // streaming bubbles are already in state and we must not overwrite them.
+    if (skipSessionReloadRef.current === activeSession) {
+      skipSessionReloadRef.current = null;
+      return;
+    }
     let cancelled = false;
     setError(null);
     window.NC_API.get('/api/sessions/' + activeSession + '/messages')
@@ -174,6 +189,9 @@ const Chat = () => {
         });
         setMessages(mapped);
         setRoute(null); setTools([]); setSpawned([]);
+        // Default the agent picker to whoever last responded in this session.
+        const lastAssistantRow = [...(rows || [])].reverse().find(r => r.role === 'assistant');
+        if (lastAssistantRow?.agent_id) setActiveAgent(lastAssistantRow.agent_id);
       })
       .catch(err => { if (!cancelled) setError(err.message); });
     return () => { cancelled = true; };
@@ -215,6 +233,19 @@ const Chat = () => {
   const send = async () => {
     const text = draft.trim();
     if ((!text && pendingImages.length === 0) || streaming) return;
+    if (text === '/stop') {
+      if (activeSession) {
+        fetch('/api/chat/stop', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId: activeSession }),
+        }).catch(() => {});
+        abortRef.current?.abort();
+      }
+      setDraft('');
+      return;
+    }
     const attachments = pendingImages.map(p => ({ url: p.dataUrl, name: p.name }));
     setDraft('');
     setPendingImages([]);
@@ -263,10 +294,13 @@ const Chat = () => {
     };
 
     try {
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
       const r = await fetch('/api/chat', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           message: sentText,
           sessionId: activeSession,
@@ -292,7 +326,12 @@ const Chat = () => {
           let evt;
           try { evt = JSON.parse(line.slice(6)); } catch { continue; }
           if (evt.type === 'session') {
-            if (!activeSession) setActiveSession(evt.sessionId);
+            if (!activeSession) {
+              // Tell the useEffect to skip the DB reload — streaming bubbles
+              // are already in state and must not be overwritten mid-stream.
+              skipSessionReloadRef.current = evt.sessionId;
+              setActiveSession(evt.sessionId);
+            }
           } else if (evt.type === 'agent') {
             assistantAgent = evt.name;
             updateLive();
@@ -331,8 +370,10 @@ const Chat = () => {
         }
       }
     } catch (err) {
-      setError(err.message);
+      if (err.name !== 'AbortError') setError(err.message);
+      setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false } : msg));
     } finally {
+      abortRef.current = null;
       setStreaming(false);
     }
   };
@@ -354,7 +395,12 @@ const Chat = () => {
           <span className="label-tiny neonc">SESSIONS</span>
           <div style={{ display: 'flex', gap: 6 }}>
             <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(false)} style={{ padding: '4px 6px', display: 'none' }}><Icon name="close" size={12}/></button>
-            <button className="nc-btn ghost" onClick={() => setActiveSession(null)} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>
+            <button className="nc-btn ghost" onClick={() => {
+              const agents = window.NC_DATA.AGENTS || [];
+              const alfredId = (agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
+              setActiveAgent(alfredId);
+              setActiveSession(null);
+            }} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>
           </div>
         </div>
         <div style={{ flex: 1, overflow: 'auto' }}>
@@ -515,6 +561,21 @@ const Chat = () => {
               {recording ? '● REC' : transcribing ? '…' : '🎤'}
             </button>
             {streaming && <span className="blink neonc">▌</span>}
+            {streaming && (
+              <button className="nc-btn ghost" onClick={() => {
+                abortRef.current?.abort();
+                if (activeSession) {
+                  fetch('/api/chat/stop', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ sessionId: activeSession }),
+                  }).catch(() => {});
+                }
+              }} style={{ marginLeft: 6, color: 'var(--danger)', borderColor: 'var(--danger)' }}>
+                ■ STOP
+              </button>
+            )}
             <button className="nc-btn primary" onClick={send} disabled={streaming} style={{ marginLeft: 6, opacity: streaming ? 0.5 : 1 }}><Icon name="send" size={12}/> {streaming ? 'STREAMING' : 'SEND'}</button>
           </div>
         </div>
