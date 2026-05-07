@@ -62,6 +62,7 @@ const AvatarEditor = ({ agentKey, onSaved }) => {
       } finally { setSaving(false); }
     };
     reader.readAsDataURL(file);
+    e.target.value = '';
   };
 
   if (!open) return <button className="nc-btn ghost" style={{ fontSize: 10, padding: '3px 8px' }} onClick={() => setOpen(true)}>Edit Avatar</button>;
@@ -88,8 +89,9 @@ const AvatarEditor = ({ agentKey, onSaved }) => {
   );
 };
 
-const BgAgentCard = ({ agent: initialAgent }) => {
-  const [agent, setAgent] = React.useState(initialAgent);
+const BgAgentCard = ({ agent }) => {
+  const [avatar, setAvatar] = React.useState(agent.avatar);
+  const displayAgent = { ...agent, avatar };
 
   const statusColor = agent.enabled ? 'green' : 'muted';
   const statusLabel = agent.enabled ? 'ACTIVE' : 'DISABLED';
@@ -97,7 +99,7 @@ const BgAgentCard = ({ agent: initialAgent }) => {
   return (
     <div className="nc-panel glow" style={{ padding: 14 }}>
       <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
-        <AvatarDisplay agent={agent} size={52} />
+        <AvatarDisplay agent={displayAgent} size={52} />
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2 }}>
             <span style={{ fontFamily: 'var(--display)', fontWeight: 600, fontSize: 14 }}>{agent.name}</span>
@@ -124,7 +126,7 @@ const BgAgentCard = ({ agent: initialAgent }) => {
               </div>
             )}
           </div>
-          <AvatarEditor agentKey={agent.key} onSaved={url => setAgent(a => ({ ...a, avatar: url }))} />
+          <AvatarEditor agentKey={agent.key} onSaved={url => setAvatar(url)} />
         </div>
       </div>
     </div>
@@ -139,6 +141,7 @@ const Sentinel = () => {
   const [error, setError]           = React.useState(null);
 
   const load = async () => {
+    setError(null);
     try {
       const [s, e, bg] = await Promise.all([
         window.NC_API.get('/api/sentinel/status'),
@@ -157,6 +160,7 @@ const Sentinel = () => {
 
   const runNow = async () => {
     setRunning(true);
+    setError(null);
     try {
       await window.NC_API.post('/api/sentinel/run', {});
       await load();
@@ -202,11 +206,11 @@ const Sentinel = () => {
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">interval: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.intervalSec}s</span>
+            <span style={{ color: 'var(--neon-2)' }}>{status.intervalSec != null ? `${status.intervalSec}s` : '—'}</span>
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">stale threshold: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.staleMinutes}m</span>
+            <span style={{ color: 'var(--neon-2)' }}>{status.staleMinutes != null ? `${status.staleMinutes}m` : '—'}</span>
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">model: </span>
@@ -231,7 +235,7 @@ const Sentinel = () => {
             </thead>
             <tbody>
               {escalations.map((e, i) => (
-                <tr key={i} style={{ borderBottom: '1px dashed rgba(0,183,255,0.06)' }}>
+                <tr key={e.taskId} style={{ borderBottom: '1px dashed rgba(0,183,255,0.06)' }}>
                   <td className="mono" style={{ padding: '6px 8px', color: 'var(--text)' }}>{e.taskTitle}</td>
                   <td style={{ padding: '6px 8px' }}>
                     <span className={`tag ${ESCALATION_TONES[e.escalationLevel] ?? 'muted'}`} style={{ fontSize: 9 }}>
