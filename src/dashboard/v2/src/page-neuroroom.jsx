@@ -22,6 +22,8 @@ const NeuroRoom = () => {
   const audioRef        = React.useRef(null);
   const vadTimerRef     = React.useRef(null);
   const analyserRef     = React.useRef(null);
+  const isRecordingRef  = React.useRef(false);
+  const audioUrlRef     = React.useRef(null);
 
   // ── Init ──────────────────────────────────────────────────────────────────
   React.useEffect(() => {
@@ -29,6 +31,14 @@ const NeuroRoom = () => {
     return () => {
       roomRef.current?.disconnect?.();
       if (vadTimerRef.current) clearInterval(vadTimerRef.current);
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        recorderRef.current.onstop = null;
+        recorderRef.current.stop();
+        recorderRef.current.stream?.getTracks().forEach(t => t.stop());
+      }
+      analyserRef.current?.context?.close();
+      if (audioRef.current) { audioRef.current.pause(); audioRef.current = null; }
+      if (audioUrlRef.current) { URL.revokeObjectURL(audioUrlRef.current); audioUrlRef.current = null; }
     };
   }, []);
 
@@ -51,19 +61,19 @@ const NeuroRoom = () => {
   React.useEffect(() => {
     if (voiceMode !== 'ptt') return;
     const down = (e) => {
-      if (e.code !== 'Space' || e.target !== document.body || isRecording) return;
+      if (e.code !== 'Space' || e.target !== document.body || isRecordingRef.current) return;
       e.preventDefault();
       startRecording();
     };
     const up = (e) => {
-      if (e.code !== 'Space' || !isRecording) return;
+      if (e.code !== 'Space' || !isRecordingRef.current) return;
       e.preventDefault();
       stopRecording();
     };
     document.addEventListener('keydown', down);
     document.addEventListener('keyup', up);
     return () => { document.removeEventListener('keydown', down); document.removeEventListener('keyup', up); };
-  }, [voiceMode, isRecording]);
+  }, [voiceMode]);
 
   // ── Fetch room status ─────────────────────────────────────────────────────
   const fetchStatus = async () => {
@@ -81,7 +91,8 @@ const NeuroRoom = () => {
   const connectLiveKit = async (livekitUrl) => {
     if (typeof LivekitClient === 'undefined') return;
     try {
-      const tr = await fetch('/api/room/token?identity=dashboard-user', { credentials: 'same-origin' });
+      const sessionId = Math.random().toString(36).slice(2, 8);
+      const tr = await fetch(`/api/room/token?identity=dashboard-user-${sessionId}`, { credentials: 'same-origin' });
       if (!tr.ok) return;
       const { token, url } = await tr.json();
       const { Room, RoomEvent, ConnectionState } = LivekitClient;
@@ -106,6 +117,7 @@ const NeuroRoom = () => {
       rec.ondataavailable = (e) => { if (e.data.size > 0) recordChunksRef.current.push(e.data); };
       rec.start();
       setIsRecording(true);
+      isRecordingRef.current = true;
       setError(null);
 
       // VAD: watch mic level; auto-stop after 800 ms of silence
@@ -156,12 +168,14 @@ const NeuroRoom = () => {
     };
     rec.stop();
     setIsRecording(false);
+    isRecordingRef.current = false;
   };
 
   // ── Send message ─────────────────────────────────────────────────────────
   const sendMessage = async (text, isVoice = false) => {
     const msg = text.trim();
-    if (!msg || streaming) return;
+    if (!msg) return;
+    if (streaming) { setError('busy — please wait for the current response'); return; }
 
     const userMsgId = `u-${Date.now()}`;
     setMessages(prev => [...prev, {
@@ -250,10 +264,11 @@ const NeuroRoom = () => {
       if (!r.ok) { setAgentSpeaking(null); return; }
       const blob = await r.blob();
       const url  = URL.createObjectURL(blob);
+      audioUrlRef.current = url;
       const audio = new Audio(url);
       audioRef.current = audio;
-      audio.onended = () => { URL.revokeObjectURL(url); setAgentSpeaking(null); };
-      audio.onerror = () => { URL.revokeObjectURL(url); setAgentSpeaking(null); };
+      audio.onended = () => { URL.revokeObjectURL(url); audioUrlRef.current = null; setAgentSpeaking(null); };
+      audio.onerror = () => { URL.revokeObjectURL(url); audioUrlRef.current = null; setAgentSpeaking(null); };
       await audio.play();
     } catch { setAgentSpeaking(null); }
   };
