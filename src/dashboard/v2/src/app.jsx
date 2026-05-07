@@ -31,6 +31,7 @@ const PAGES = {
   chat: { label: 'Chat', cmp: () => <Chat/> },
   agents: { label: 'Agents', cmp: () => <Agents/> },
   neurolab: { label: 'NeuroLab', cmp: () => <NeuroLab/> },
+  neuroroom: { label: 'Neuro Room', cmp: () => <NeuroRoom /> },
   tasks: { label: 'Mission Control', cmp: () => <Tasks/> },
   sessions: { label: 'Sessions', cmp: () => <Sessions/> },
   terminal: { label: 'Terminal', cmp: () => <Terminal/> },

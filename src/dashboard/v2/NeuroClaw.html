@@ -1283,6 +1283,8 @@
 <script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
 <script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
 <script src="https://unpkg.com/marked@12.0.2/marked.min.js" crossorigin="anonymous"></script>
+<!-- LiveKit browser SDK (UMD — exposes global LivekitClient) -->
+<script src="https://unpkg.com/livekit-client@2/dist/livekit-client.umd.min.js" crossorigin="anonymous"></script>
 </head>
 <body>
 <button id="mobile-menu-btn" aria-label="Toggle navigation" onclick="document.querySelector('.nc-sidebar').classList.toggle('mob-open');document.getElementById('sidebar-mob-overlay').classList.toggle('open')">☰</button>
@@ -1316,6 +1318,7 @@
 <script type="text/babel" src="src/page-settings.jsx"></script>
 <script type="text/babel" src="src/page-docs.jsx"></script>
 <script type="text/babel" src="src/page-approvals.jsx"></script>
+<script type="text/babel" src="src/page-neuroroom.jsx"></script>
 <script type="text/babel" src="tweaks-panel.jsx"></script>
 <script type="text/babel" src="src/app.jsx"></script>
 <script>if('serviceWorker'in navigator){navigator.serviceWorker.register('/sw.js').catch(function(){});}</script>

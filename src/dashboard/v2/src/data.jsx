@@ -8,6 +8,7 @@ const NAV = [
     { id: 'tasks',    label: 'Tasks',    icon: 'tasks' },
     { id: 'sessions', label: 'Sessions', icon: 'sessions' },
     { id: 'terminal', label: 'Terminal', icon: 'terminal' },
+    { id: 'neuroroom', label: 'Neuro Room', icon: 'voice' },
   ]},
   { group: 'MEMORY', items: [
     { id: 'memory',   label: 'Memory',     icon: 'memory' },
@@ -30,9 +31,6 @@ const NAV = [
     { id: 'approvals',label: 'Approvals',  icon: 'shield' },
     { id: 'settings', label: 'Settings',   icon: 'settings' },
     { id: 'docs',     label: 'Docs',       icon: 'docs' },
-  ]},
-  { group: 'FUTURE', items: [
-    { id: 'voice',    label: 'LiveKit',    icon: 'voice',   soon: true },
   ]},
 ];
 
