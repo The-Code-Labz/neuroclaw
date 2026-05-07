@@ -67,7 +67,7 @@ const BotLogPanel = ({ botId, botName }) => {
 
   const cleanMsg = (msg) => {
     const j = msg.lastIndexOf(' {');
-    const stripped = j >= 0 ? msg.slice(0, j) : msg;
+    const stripped = (j >= 0 && msg.endsWith('}')) ? msg.slice(0, j) : msg;
     return stripped.replace(/^discord-(?:bot|voice):\s*/, '');
   };
 
