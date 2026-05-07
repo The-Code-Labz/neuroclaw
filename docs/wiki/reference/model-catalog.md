@@ -9,15 +9,16 @@ The model catalog is a live SQLite-backed database of every model available acro
 
 ## Providers
 
-NeuroClaw tracks models across three providers:
+NeuroClaw tracks models across these providers:
 
 | Provider | Source |
 |---|---|
 | `voidai` | Fetched live from the VoidAI `/v1/models` endpoint (OpenAI-compatible) |
 | `anthropic` | Seeded from a hardcoded list of current Claude models |
 | `codex` | Seeded from the Codex CLI allowlist (`gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.2`) |
+| `gemini` | Seeded from common Gemini CLI model ids (`gemini-3-pro`, `gemini-2.5-pro`, `gemini-2.5-flash`, etc.) |
 
-VoidAI is the only provider for which the catalog can discover new models at runtime. Anthropic and Codex do not expose public list endpoints, so those entries are kept current by re-seeding on each refresh cycle.
+VoidAI is the only provider for which the catalog can discover new models at runtime. Anthropic, Codex, and Gemini entries are kept current by re-seeding on each refresh cycle.
 
 ## Tier classification
 
@@ -186,7 +187,7 @@ All routes require the `?token=` query parameter or `x-dashboard-token` header.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/models` | List catalog entries. Optional `?provider=`, `?tier=`, `?includeUnavailable=1` |
-| POST | `/api/models/refresh` | Trigger immediate catalog refresh. Optional `?provider=voidai\|anthropic\|codex` |
+| POST | `/api/models/refresh` | Trigger immediate catalog refresh. Optional `?provider=voidai\|anthropic\|codex\|gemini` |
 | POST | `/api/models/:provider/:modelId/tier` | Pin or clear a tier override |
 | POST | `/api/models/:provider/:modelId/price` | Pin or clear a price override |
 | GET | `/api/models/spend` | Spend summary for the past hour (totals, by tier, by model) |

@@ -18,7 +18,7 @@ When a message arrives with one or more image attachments, the chat route calls 
 <original user message>
 ```
 
-The agent receives ordinary text — it does not need to support image inputs natively. The approach works with every provider NeuroClaw supports, including VoidAI, Anthropic, and Codex.
+The agent receives ordinary text — it does not need to support image inputs natively. The approach works with every provider NeuroClaw supports, including VoidAI, Anthropic, Codex, and Gemini.
 
 ## The `vision_mode` agent setting
 
@@ -28,7 +28,7 @@ Each agent has a `vision_mode` field that controls how images are handled for th
 |---|---|
 | `auto` | Let the platform decide. If the agent's model is known to accept images natively (see capability detection below), images are passed directly to the model. Otherwise preprocessing runs. This is the default. |
 | `preprocess` | Always convert images to text descriptions before sending to the agent, regardless of model capability. Safe choice for any provider or model. |
-| `native` | Pass the raw image through to the model directly. Only works reliably on OpenAI / VoidAI paths with a vision-capable model. Anthropic and Codex agents that resolve to `native` have attachments silently dropped with a logged warning — configure those agents as `preprocess` instead. |
+| `native` | Pass the raw image through to the model directly. Only works reliably on OpenAI / VoidAI paths with a vision-capable model. Anthropic, Codex, and Gemini agents that resolve to `native` have attachments silently dropped with a logged warning — configure those agents as `preprocess` instead. |
 
 You can set `vision_mode` when creating or updating an agent via the dashboard or the API:
 
@@ -45,7 +45,7 @@ The `resolveVisionMode()` function in `vision-service.ts` consults a capability 
 - **Gemini**: `gemini-1.5`, `gemini-2.*`, `gemini-2.5.*`, `gemini-3.*` are capable.
 - **Claude (via OpenAI-compatible endpoint)**: `claude-3`, `claude-3.5`, `claude-3.7`, and `claude-4` variants are capable.
 - **Anthropic provider (direct API)**: Same Claude-3+ families. The project default still routes Anthropic agents through preprocess — override with `vision_mode='native'` only if you have extended the Anthropic path.
-- **Codex**: Always treated as not capable. `auto` resolves to `preprocess`.
+- **Codex/Gemini CLI**: Always treated as not capable in headless mode. `auto` resolves to `preprocess`.
 - **Unknown provider / model**: Conservatively treated as not capable.
 
 ## How it works

@@ -14,7 +14,7 @@ Each heartbeat cycle pings every agent that is `active` and not `temporary`. The
 - **VoidAI / OpenAI-compatible agents** — pinged via the OpenAI client.
 - **Anthropic API agents** (`CLAUDE_BACKEND=anthropic-api`) — pinged via the Anthropic SDK.
 - **Claude CLI agents** (`CLAUDE_BACKEND=claude-cli`) — **skipped by default.** Each ping would consume subscription quota on every interval. Set `HEARTBEAT_SKIP_CLAUDE_CLI=false` to override.
-- **Codex CLI agents** — also skipped by default for the same subscription-quota reason.
+- **Codex/Gemini CLI agents** — also skipped by default for the same subscription-quota reason.
 
 Rather than using each agent's configured model (which can be slow or expensive on heavyweight models), the heartbeat selects the cheapest available model for the agent's provider from the local `model_catalog` table. For VoidAI the preference order is `gpt-4o-mini → gpt-4-turbo → gemini-2.5-flash → …`; for Anthropic it prefers `claude-haiku-4-5-20251001`. The `HEARTBEAT_MODEL` override sets a single model for all agents regardless of provider.
 

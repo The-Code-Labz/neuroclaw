@@ -1,11 +1,11 @@
 ---
-title: CLI providers (Claude & Codex)
+title: CLI providers (Claude, Codex & Gemini)
 order: 60
 ---
 
-# CLI providers (Claude & Codex)
+# CLI providers (Claude, Codex & Gemini)
 
-NeuroClaw supports two local CLI backends — **Claude CLI** and **Codex CLI** — in addition to its default API-key backends. Both work through subscription authentication: the logged-in user's ChatGPT or Claude subscription is what pays for inference, not an API key. This is useful when you have a subscription but no API key, or when you want to keep key management entirely local.
+NeuroClaw supports local CLI backends — **Claude CLI**, **Codex CLI**, and **Gemini CLI** — in addition to its default API-key backends. These paths use the logged-in CLI account where the upstream CLI supports it, keeping key management local to the machine.
 
 ## Claude CLI provider
 
@@ -77,6 +77,12 @@ NeuroClaw reads stdout line by line, JSON-parses each event, and yields `item.co
 
 Codex has no `--system` flag. When a system prompt is provided, the provider prepends it to the user prompt wrapped in `[SYSTEM]...[/SYSTEM]` markers before writing to stdin. The full prompt is passed via stdin (not as a CLI argument) to avoid hitting shell command-line length limits.
 
+### Tools and skills
+
+When `MCP_ENABLED=true`, NeuroClaw writes a `neuroclaw` Streamable-HTTP MCP server into `~/.codex/config.toml` before each Codex turn. That server exposes the same unified tool registry used by the OpenAI-compatible and Claude SDK paths: memory, hive-mind messaging, task assignment, spawning, skills, user-registered MCP tools, and MCP-backed agents.
+
+The merged skill catalog is also mirrored to `.codex/skills/` by `npm run skills:sync` and by dashboard startup. Skills can originate from `.claude/skills/`, `~/.claude/skills/`, `.agents/skills/`, installed Claude plugins, or marketplace bundles.
+
 ### Sandbox modes
 
 Codex runs inside a sandboxed execution harness. `CODEX_SANDBOX_MODE` controls what the binary's shell tools can do:
@@ -103,18 +109,38 @@ Same pattern as the Claude CLI provider. Default `CODEX_CONCURRENCY_LIMIT=1` ser
 
 ---
 
+## Gemini CLI provider
+
+### Activating
+
+Create or edit an agent with provider `gemini`. Calls are handled by `streamGeminiCliChat()` in `src/providers/gemini-cli.ts`.
+
+### How it works
+
+NeuroClaw spawns the local `gemini` binary in headless mode with `--output-format stream-json`. The prompt is sent through stdin, and stdout is parsed as JSONL events. Assistant message chunks are streamed into the normal chat path; final usage stats are captured when the CLI emits them.
+
+### Tool access
+
+When `MCP_ENABLED=true`, NeuroClaw writes a trusted `neuroclaw` Streamable HTTP MCP server entry to `~/.gemini/settings.json`, pointing at the dashboard `/mcp` endpoint. Per-agent Composio sessions are written into the same settings file before the Gemini process starts, matching the Codex config-sync pattern.
+
+### Concurrency gate
+
+Default `GEMINI_CONCURRENCY_LIMIT=1` serializes Gemini CLI calls. This avoids racing per-turn MCP header writes and stays conservative with account-level quotas.
+
+---
+
 ## When to use CLI providers
 
 Use a CLI provider when:
 
-- You have a Claude or ChatGPT subscription and no API key (or you prefer to keep key management out of the server environment).
+- You have a Claude, ChatGPT, or Google account CLI login and no API key (or you prefer to keep key management out of the server environment).
 - You want to offload inference costs to a flat-rate subscription.
 - You are running NeuroClaw locally for personal use and latency is acceptable.
 
 Trade-offs to be aware of:
 
 - **Latency**: Codex spawns a subprocess per call, which adds startup overhead. Claude CLI avoids this by using the SDK directly but still goes through the subscription's OAuth path.
-- **Concurrency**: Both providers default to `concurrencyLimit=1`. Multi-agent or parallel task scenarios will queue up rather than run in parallel. Increase the limit only if your subscription's rate window supports it.
+- **Concurrency**: CLI providers default to `concurrencyLimit=1`. Multi-agent or parallel task scenarios will queue up rather than run in parallel. Increase the limit only if your account's rate window supports it.
 - **No heartbeat pings**: `HEARTBEAT_SKIP_CLAUDE_CLI=true` by default, so the system skips liveness checks for Claude CLI agents to avoid burning subscription quota.
 
 ---
@@ -123,6 +149,7 @@ Trade-offs to be aware of:
 
 - **Claude Code CLI**: See the official install guide at [claude.ai/code](https://claude.ai/code). After install, verify with `claude --version`.
 - **OpenAI Codex CLI**: See the [Codex CLI repository](https://github.com/openai/codex) for install instructions. After install, authenticate with `codex login`, then verify with `codex --version`.
+- **Google Gemini CLI**: Install `@google/gemini-cli` or use the official Gemini CLI repository. After install, authenticate by running `gemini`, then verify with `gemini --version`.
 
 ---
 
@@ -142,3 +169,7 @@ Trade-offs to be aware of:
 | `CODEX_TIMEOUT_MS` | `900000` | Milliseconds before the subprocess is killed (15 minutes) |
 | `CODEX_CONCURRENCY_LIMIT` | `1` | Max simultaneous Codex CLI calls |
 | `CODEX_SANDBOX_MODE` | `read-only` | `read-only`, `workspace-write`, or `danger-full-access` |
+| `GEMINI_CLI_COMMAND` | `gemini` | Binary name or absolute path |
+| `GEMINI_MODEL` | `gemini-2.5-pro` | Default Gemini model for new Gemini agents |
+| `GEMINI_TIMEOUT_MS` | `900000` | Milliseconds before the subprocess is killed (15 minutes) |
+| `GEMINI_CONCURRENCY_LIMIT` | `1` | Max simultaneous Gemini CLI calls |
