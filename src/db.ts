@@ -541,6 +541,38 @@ function runMigrations(database: Database.Database): void {
     // getCrossSessionContext() can query an agent's parallel session activity.
     'ALTER TABLE hive_mind ADD COLUMN session_id TEXT',
     'CREATE INDEX IF NOT EXISTS idx_hive_session ON hive_mind(session_id)',
+
+    // v3.0: automation layer — cron jobs + inbound webhooks + run history.
+    `CREATE TABLE IF NOT EXISTS cron_jobs (
+      id                      TEXT PRIMARY KEY,
+      name                    TEXT NOT NULL,
+      description             TEXT,
+      schedule                TEXT,
+      enabled                 INTEGER NOT NULL DEFAULT 1,
+      job_type                TEXT NOT NULL,
+      config                  TEXT NOT NULL DEFAULT '{}',
+      inbound_slug            TEXT,
+      on_complete_webhook_url TEXT,
+      created_by              TEXT NOT NULL DEFAULT 'user',
+      last_run_at             TEXT,
+      next_run_at             TEXT,
+      created_at              TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at              TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    )`,
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_jobs_slug ON cron_jobs(inbound_slug) WHERE inbound_slug IS NOT NULL',
+    `CREATE TABLE IF NOT EXISTS cron_runs (
+      id                       TEXT PRIMARY KEY,
+      job_id                   TEXT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+      status                   TEXT NOT NULL DEFAULT 'running',
+      triggered_by             TEXT NOT NULL DEFAULT 'schedule',
+      output                   TEXT,
+      error_text               TEXT,
+      duration_ms              INTEGER,
+      outbound_webhook_status  INTEGER,
+      started_at               TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      ended_at                 TEXT
+    )`,
+    'CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -1212,7 +1244,11 @@ export function createAgentRecord(
   const id = randomUUID();
   const db = getDb();
   const provider = opts.provider ?? 'openai';
-  const defaultModel = provider === 'anthropic' ? 'claude-sonnet-4-6' : config.voidai.model;
+  const defaultModel = provider === 'anthropic'
+    ? 'claude-sonnet-4-6'
+    : provider === 'gemini'
+      ? config.gemini.model
+      : config.voidai.model;
   db.prepare(`
     INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider, exec_enabled, model_tier, skills, mcp_server_id, mcp_tool_name, mcp_input_field)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -2022,4 +2058,99 @@ export function setSpawnConfig(patch: Partial<SpawnConfig>): void {
     for (const [k, v] of pairs) upsert.run(k, v, `spawn config: ${k}`);
   });
   tx();
+}
+
+// ── Cron jobs ──────────────────────────────────────────────────────────────
+
+export interface CronJob {
+  id: string; name: string; description: string | null; schedule: string | null;
+  enabled: number; job_type: string; config: string; inbound_slug: string | null;
+  on_complete_webhook_url: string | null; created_by: string;
+  last_run_at: string | null; next_run_at: string | null;
+  created_at: string; updated_at: string;
+}
+
+export interface CronRun {
+  id: string; job_id: string; status: string; triggered_by: string;
+  output: string | null; error_text: string | null; duration_ms: number | null;
+  outbound_webhook_status: number | null; started_at: string; ended_at: string | null;
+}
+
+export function listCronJobs(type?: string, enabled?: boolean): CronJob[] {
+  const db = getDb();
+  let sql = 'SELECT * FROM cron_jobs WHERE 1=1';
+  const params: (string | number)[] = [];
+  if (type !== undefined)    { sql += ' AND job_type = ?'; params.push(type); }
+  if (enabled !== undefined) { sql += ' AND enabled = ?';  params.push(enabled ? 1 : 0); }
+  sql += ' ORDER BY created_at DESC';
+  return db.prepare(sql).all(...params) as CronJob[];
+}
+
+export function getCronJob(id: string): CronJob | undefined {
+  return getDb().prepare('SELECT * FROM cron_jobs WHERE id = ?').get(id) as CronJob | undefined;
+}
+
+export function getCronJobBySlug(slug: string): CronJob | undefined {
+  return getDb().prepare('SELECT * FROM cron_jobs WHERE inbound_slug = ?').get(slug) as CronJob | undefined;
+}
+
+export function createCronJob(fields: Omit<CronJob, 'id' | 'created_at' | 'updated_at'>): CronJob {
+  const db = getDb();
+  const id = randomUUID();
+  db.prepare(`INSERT INTO cron_jobs
+    (id, name, description, schedule, enabled, job_type, config, inbound_slug,
+     on_complete_webhook_url, created_by, last_run_at, next_run_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    id, fields.name, fields.description ?? null, fields.schedule ?? null,
+    fields.enabled, fields.job_type, fields.config,
+    fields.inbound_slug ?? null, fields.on_complete_webhook_url ?? null,
+    fields.created_by, fields.last_run_at ?? null, fields.next_run_at ?? null,
+  );
+  return getCronJob(id)!;
+}
+
+export function updateCronJob(id: string, fields: Partial<Omit<CronJob, 'id' | 'created_at'>>): CronJob | undefined {
+  const db = getDb();
+  const keys = Object.keys(fields) as Array<keyof typeof fields>;
+  if (keys.length === 0) return getCronJob(id);
+  const sets = [...keys.map(k => `${k} = ?`), "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"].join(', ');
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db.prepare(`UPDATE cron_jobs SET ${sets} WHERE id = ?`).run(...keys.map(k => (fields as any)[k] ?? null), id);
+  return getCronJob(id);
+}
+
+export function deleteCronJob(id: string): void {
+  getDb().prepare('DELETE FROM cron_jobs WHERE id = ?').run(id);
+}
+
+export function listCronRuns(jobId: string, limit = 50): CronRun[] {
+  return getDb().prepare(
+    'SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?',
+  ).all(jobId, limit) as CronRun[];
+}
+
+export function createCronRun(jobId: string, triggeredBy: string): CronRun {
+  const db = getDb();
+  const id = randomUUID();
+  db.prepare(
+    `INSERT INTO cron_runs (id, job_id, status, triggered_by) VALUES (?, ?, 'running', ?)`,
+  ).run(id, jobId, triggeredBy);
+  return db.prepare('SELECT * FROM cron_runs WHERE id = ?').get(id) as CronRun;
+}
+
+export function finishCronRun(
+  id: string, status: 'success' | 'error',
+  output: string | null, errorText: string | null,
+  durationMs: number, outboundStatus?: number,
+): void {
+  getDb().prepare(
+    `UPDATE cron_runs SET status = ?, output = ?, error_text = ?, duration_ms = ?,
+     outbound_webhook_status = ?, ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(status, output, errorText, durationMs, outboundStatus ?? null, id);
+}
+
+export function updateCronJobTimestamps(id: string, lastRunAt: string, nextRunAt: string | null): void {
+  getDb().prepare(
+    "UPDATE cron_jobs SET last_run_at = ?, next_run_at = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?",
+  ).run(lastRunAt, nextRunAt, id);
 }
