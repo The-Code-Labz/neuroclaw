@@ -185,6 +185,9 @@ const DREAM = {
   next: '03:00 — in 4h 46m',
   last: { processed: 38, extracted: 12, promoted: 4, insights: 2, plan: true },
   pipeline: ['Raw Chats','Wash','Extract','Categorize','Store','Insight','Tomorrow Plan'],
+  running: false,
+  events: [],
+  history: [],
 };
 
 const STATUS = {

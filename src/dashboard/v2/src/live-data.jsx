@@ -347,8 +347,9 @@ async function refreshAll() {
     ['heartbeat',  '/api/heartbeat/status'],
     ['mcpServers', '/api/mcp/servers'],
     ['projects',   '/api/projects'],
-    ['skills',     '/api/skills?full=1'],
-    ['analystAlerts', '/api/analyst/alerts?limit=20'],
+    ['skills',       '/api/skills?full=1'],
+    ['analystAlerts','/api/analyst/alerts?limit=20'],
+    ['dreamHistory', '/api/dream/history'],
   ];
   // Use Promise.allSettled so a single hanging or rejected endpoint doesn't
   // stall the whole tick. (Promise.all + per-promise .catch should also be
@@ -409,6 +410,32 @@ async function refreshAll() {
   // ── HIVE EVENTS ──
   if (Array.isArray(r.hive)) {
     window.NC_DATA.HIVE_EVENTS = r.hive.map(mapHiveEvent);
+  }
+
+  // ── DREAM (live run state from hive + history from dreamHistory) ──
+  if (Array.isArray(r.hive)) {
+    const dreamEvts  = r.hive.filter(e => e.action && e.action.startsWith('dream_'));
+    const lastStart  = dreamEvts.find(e => e.action === 'dream_cycle_start');
+    const lastDone   = dreamEvts.find(e => e.action === 'dream_cycle_complete' || e.action === 'dream_cycle_failed');
+    const isRunning  = !!lastStart && (
+      !lastDone ||
+      new Date(lastStart.created_at).getTime() > new Date(lastDone.created_at).getTime()
+    );
+    window.NC_DATA.DREAM = { ...window.NC_DATA.DREAM, running: isRunning, events: dreamEvts };
+  }
+  if (r.dreamHistory && Array.isArray(r.dreamHistory.history)) {
+    const h = r.dreamHistory.history;
+    window.NC_DATA.DREAM = {
+      ...window.NC_DATA.DREAM,
+      history: h,
+      last: h.length > 0 ? {
+        processed: h[0].scope?.sessionsAnalyzed  ?? window.NC_DATA.DREAM?.last?.processed ?? 0,
+        extracted: (h[0].output?.proceduresCreated ?? 0) + (h[0].output?.insightsCreated ?? 0),
+        promoted:  h[0].output?.memoriesPromoted   ?? window.NC_DATA.DREAM?.last?.promoted ?? 0,
+        insights:  h[0].output?.insightsCreated    ?? window.NC_DATA.DREAM?.last?.insights ?? 0,
+        plan:      (h[0].output?.plansCreated ?? 0) > 0,
+      } : window.NC_DATA.DREAM?.last,
+    };
   }
 
   // ── COMMS ──
