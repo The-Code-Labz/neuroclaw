@@ -7,6 +7,7 @@ import type {
 import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 import { getClient } from './openai-client';
+import { getOpenRouterClient } from './openrouter-client';
 import { getAnthropicClient } from './anthropic-client';
 import {
   streamClaudeCliChat,
@@ -42,6 +43,7 @@ import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
 import { buildComposioOpenAiTools, dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
+import { isAbortError } from '../system/stream-control';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -142,11 +144,15 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
  * Returns the agent's pinned model as a final fallback.
  */
 function resolveAgentModel(agent: AgentRecord | undefined, taskText: string, providerHint?: string): string {
-  const fallback = agent?.model ?? config.voidai.model;
+  const provider = providerHint ?? agent?.provider ?? 'voidai';
+  const defaultModel = provider === 'openrouter' ? config.openrouter.model
+                     : provider === 'anthropic'  ? 'claude-sonnet-4-6'
+                     : provider === 'gemini'     ? config.gemini.model
+                     : config.voidai.model;
+  const fallback = agent?.model || defaultModel;
   if (!agent) return fallback;
   const tier = agent.model_tier ?? 'pinned';
   if (tier === 'pinned') return fallback;
-  const provider = providerHint ?? agent.provider ?? 'voidai';
   const result = pickModel({
     text:        taskText,
     provider,
@@ -312,6 +318,7 @@ async function chatStreamOpenAI(
   attachments?: ChatImageAttachment[],
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -419,6 +426,7 @@ async function chatStreamOpenAI(
         messages:        history,
         stream:          true,
         ...(tools.length > 0 ? { tools } : {}),
+        ...(signal ? { signal } : {}),
       });
     } catch (llmErr) {
       const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
@@ -437,26 +445,34 @@ async function chatStreamOpenAI(
     const toolAcc: Record<number, { id: string; name: string; args: string }> = {};
     let finishReason: string | null = null;
 
-    for await (const chunk of stream) {
-      const choice = chunk.choices[0];
-      if (choice?.finish_reason) finishReason = choice.finish_reason;
+    try {
+      for await (const chunk of stream) {
+        const choice = chunk.choices[0];
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
 
-      const textDelta = choice?.delta?.content ?? '';
-      if (textDelta) {
-        await onChunk(textDelta);
-        textAccum += textDelta;
-      }
+        const textDelta = choice?.delta?.content ?? '';
+        if (textDelta) {
+          await onChunk(textDelta);
+          textAccum += textDelta;
+        }
 
-      const toolDeltas = choice?.delta?.tool_calls;
-      if (toolDeltas) {
-        for (const td of toolDeltas) {
-          const idx = td.index ?? 0;
-          if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
-          if (td.id)                toolAcc[idx].id   = td.id;
-          if (td.function?.name)    toolAcc[idx].name  += td.function.name;
-          if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+        const toolDeltas = choice?.delta?.tool_calls;
+        if (toolDeltas) {
+          for (const td of toolDeltas) {
+            const idx = td.index ?? 0;
+            if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
+            if (td.id)                toolAcc[idx].id   = td.id;
+            if (td.function?.name)    toolAcc[idx].name  += td.function.name;
+            if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+          }
         }
       }
+    } catch (streamErr) {
+      if (isAbortError(streamErr)) {
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum });
+        return;
+      }
+      throw streamErr;
     }
 
     if (finishReason === 'tool_calls' && Object.keys(toolAcc).length > 0) {
@@ -579,10 +595,11 @@ async function chatStreamAnthropic(
   onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (config.claude.backend === 'claude-cli') {
     // Subscription auth path. No silent fallback to anthropic-api on failure.
-    return chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
   }
 
   const ownsRun = !runId;
@@ -655,13 +672,16 @@ async function chatStreamAnthropic(
       metadata:  { inputTokens: estimateTokens(inputText), iteration },
     });
 
-    const stream = getAnthropicClient().messages.stream({
-      model,
-      max_tokens: 8096,
-      system: activeSystemPrompt,
-      messages: history,
-      ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
-    });
+    const stream = getAnthropicClient().messages.stream(
+      {
+        model,
+        max_tokens: 8096,
+        system: activeSystemPrompt,
+        messages: history,
+        ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
+      },
+      signal ? { signal } : undefined,
+    );
 
     let textAccum = '';
     const toolBlocks = new Map<number, { id: string; name: string; inputAcc: string }>();
@@ -695,6 +715,10 @@ async function chatStreamAnthropic(
         }
       }
     } catch (llmErr) {
+      if (isAbortError(llmErr)) {
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum });
+        return;
+      }
       const llmErrMsg = llmErr instanceof Error ? llmErr.message : String(llmErr);
       const summary = `Anthropic error (${model}): ${llmErrMsg.slice(0, 180)}`;
       logger.error(summary, { model, agentId });
@@ -944,6 +968,7 @@ async function chatStreamClaudeCli(
   _onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1005,6 +1030,7 @@ async function chatStreamClaudeCli(
   let realOutputTokens: number | null = null;
 
   while (true) {
+    if (signal?.aborted) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
     try {
       textAccum = '';
       for await (const chunk of streamClaudeCliChat({
@@ -1019,11 +1045,14 @@ async function chatStreamClaudeCli(
           if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
         },
       })) {
+        if (signal?.aborted) break;
         await onChunk(chunk);
         textAccum += chunk;
       }
+      if (signal?.aborted) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
       break;
     } catch (err) {
+      if (isAbortError(err)) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
       if (err instanceof ClaudeCliRateLimitError && attempt < maxRetries) {
         const delay = baseMs * Math.pow(2, attempt);
         attempt++;
@@ -1095,6 +1124,7 @@ async function chatStreamCodexCli(
   _onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1159,10 +1189,13 @@ async function chatStreamCodexCli(
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
       },
     })) {
+      if (signal?.aborted) break;
       await onChunk(chunk);
       textAccum += chunk;
     }
+    if (signal?.aborted) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
   } catch (err) {
+    if (isAbortError(err)) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
     generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
     logHive('llm_error', `Codex CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
     if (err instanceof CodexCliAuthError) {
@@ -1229,6 +1262,7 @@ async function chatStreamGeminiCli(
   _onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1292,10 +1326,13 @@ async function chatStreamGeminiCli(
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
       },
     })) {
+      if (signal?.aborted) break;
       await onChunk(chunk);
       textAccum += chunk;
     }
+    if (signal?.aborted) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
   } catch (err) {
+    if (isAbortError(err)) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
     generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
     logHive('llm_error', `Gemini CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
     if (err instanceof GeminiCliAuthError) {
@@ -1340,6 +1377,284 @@ async function chatStreamGeminiCli(
   schedulePostTurnCompaction(hKey, () =>
     compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
   );
+}
+
+// ── OpenRouter streaming (OpenAI-compatible multi-model routing proxy) ───────
+
+async function chatStreamOpenRouter(
+  userMessage: string,
+  sessionId: string,
+  onChunk: (chunk: string) => void | Promise<void>,
+  systemPrompt: string,
+  agentId?: string,
+  onMeta?: (e: MetaEvent) => void | Promise<void>,
+  attachments?: ChatImageAttachment[],
+  extraSystemContext?: string,
+  runId?: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const ownsRun = !runId;
+  const activeRunId = runId ?? startRun({
+    origin:            'chat',
+    sessionId,
+    initiatingAgentId: agentId,
+    userMessage,
+  });
+  const history = getOrCreateHistory(sessionId, systemPrompt, agentId);
+  const _agentRecordForCompaction = agentId ? getAgentById(agentId) : undefined;
+  const hKey = historyKey(sessionId, agentId);
+  // Wait for any in-progress post-turn compaction before touching history
+  const prevComp = pendingCompaction.get(hKey);
+  if (prevComp) await prevComp;
+  // Native multi-modal: when attachments are present, build a content array
+  if (attachments && attachments.length > 0) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const content: any[] = [];
+    if (userMessage) content.push({ type: 'text', text: userMessage });
+    for (const a of attachments) content.push({ type: 'image_url', image_url: { url: a.url } });
+    history.push({ role: 'user', content });
+  } else {
+    history.push({ role: 'user', content: userMessage });
+  }
+  saveMessage(sessionId, 'user', userMessage);
+  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+
+  const agentRecord = agentId ? getAgentById(agentId) : undefined;
+  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
+  const baseTools     = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
+  const composioTools = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
+  const tools = [...baseTools, ...composioTools];
+
+  // Refresh team awareness
+  const allAgents = getAllAgents();
+  if (agentRecord?.name === 'Alfred') {
+    history[0] = { role: 'system', content: buildOrchestratorPrompt(allAgents) };
+  } else if (agentRecord) {
+    const base = agentRecord.system_prompt ?? systemPrompt;
+    history[0] = { role: 'system', content: base + buildTeamSection(agentRecord.id, allAgents) };
+  }
+
+  // Append agent's declared skills
+  const skillsBlock = buildSkillsBlock(resolveEffectiveSkillNames(parseAgentSkills(agentRecord?.skills)));
+  if (skillsBlock && history[0] && typeof history[0].content === 'string') {
+    history[0] = { role: 'system', content: history[0].content + skillsBlock };
+  }
+
+  // Pre-inject relevant long-term memories
+  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
+  if (memoryBlock && history[0] && typeof history[0].content === 'string') {
+    history[0] = { role: 'system', content: history[0].content + memoryBlock };
+  }
+
+  // Cross-session Hive Mind awareness
+  if (agentId) {
+    const crossSessionBlock = getCrossSessionContext(agentId, sessionId);
+    const sharedNotesBlock  = getSharedCommsNotesContext(agentId);
+    const extra = (crossSessionBlock || '') + (sharedNotesBlock || '');
+    if (extra && history[0] && typeof history[0].content === 'string') {
+      history[0] = { role: 'system', content: history[0].content + extra };
+    }
+  }
+
+  // Per-turn extra context
+  if (extraSystemContext && history[0] && typeof history[0].content === 'string') {
+    history[0] = { role: 'system', content: history[0].content + extraSystemContext };
+  }
+
+  const MAX_TOOL_ITERATIONS = 5;
+  let iteration = 0;
+  let continueLoop = true;
+
+  const lf = getLangfuse();
+  const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
+
+  while (continueLoop && iteration < MAX_TOOL_ITERATIONS) {
+    iteration++;
+    continueLoop = false;
+    let hadToolCalls = false;
+
+    const genStart = Date.now();
+    const inputTokens = history.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
+    const resolvedModel = resolveAgentModel(agentRecord, userMessage, 'openrouter');
+    const generation = trace?.generation({
+      name:      `completion-${iteration}`,
+      model:     resolvedModel,
+      input:     history,
+      startTime: new Date(genStart),
+      metadata:  { inputTokens, iteration },
+    });
+    
+    // Detect if this is a reasoning model that needs the reasoning parameter enabled
+    // OpenRouter reasoning models include: gpt-oss-*, deepseek-r1, o1, o3, etc.
+    const isReasoningModel = /(-oss-|deepseek.*r1|\/o1|\/o3|\/o4|thinking)/i.test(resolvedModel);
+    
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let stream: any;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const requestBody: any = {
+        model:           resolvedModel,
+        messages:        history,
+        stream:          true,
+        ...(tools.length > 0 ? { tools } : {}),
+      };
+      
+      // Add reasoning support for compatible models
+      if (isReasoningModel) {
+        requestBody.reasoning = { enabled: true };
+      }
+      
+      stream = await getOpenRouterClient().chat.completions.create({
+        ...requestBody,
+        ...(signal ? { signal } : {}),
+      });
+    } catch (llmErr) {
+      const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
+      const summary = `OpenRouter error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
+      logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
+      logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
+      generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
+      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
+      throw llmErr;
+    }
+    let realInputTokens:  number | null = null;
+    let realOutputTokens: number | null = null;
+
+    let textAccum = '';
+    const toolAcc: Record<number, { id: string; name: string; args: string }> = {};
+    let finishReason: string | null = null;
+
+    try {
+      for await (const chunk of stream) {
+        const choice = chunk.choices[0];
+        if (choice?.finish_reason) finishReason = choice.finish_reason;
+
+        const textDelta = choice?.delta?.content ?? '';
+        if (textDelta) {
+          await onChunk(textDelta);
+          textAccum += textDelta;
+        }
+
+        const toolDeltas = choice?.delta?.tool_calls;
+        if (toolDeltas) {
+          for (const td of toolDeltas) {
+            const idx = td.index ?? 0;
+            if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
+            if (td.id)                toolAcc[idx].id   = td.id;
+            if (td.function?.name)    toolAcc[idx].name  += td.function.name;
+            if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+          }
+        }
+      }
+    } catch (streamErr) {
+      if (isAbortError(streamErr)) {
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum });
+        return;
+      }
+      throw streamErr;
+    }
+
+    if (finishReason === 'tool_calls' && Object.keys(toolAcc).length > 0) {
+      generation?.end({ output: '[tool_calls]' });
+      hadToolCalls = true;
+
+      if (textAccum) {
+        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId);
+        logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
+      }
+
+      const toolCalls = Object.values(toolAcc).map(tc => ({
+        id:       tc.id || randomId(),
+        type:     'function' as const,
+        function: { name: tc.name, arguments: tc.args },
+      }));
+
+      const assistantMsg: ChatCompletionAssistantMessageParam = {
+        role:       'assistant',
+        content:    null,
+        tool_calls: toolCalls,
+      };
+      history.push(assistantMsg);
+
+      for (const tc of toolCalls) {
+        logger.info('Executing tool call (OpenRouter)', { name: tc.function.name });
+        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
+        const toolStart = Date.now();
+        let result: string;
+        try {
+          result = (await isComposioTool(tc.function.name, toolCtx))
+            ? await dispatchComposioTool(tc.function.name, tc.function.arguments, toolCtx)
+            : await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx);
+        } catch (toolErr) {
+          const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+          logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
+          result = JSON.stringify({ ok: false, error: toolErrMsg });
+        }
+        const toolDuration = Date.now() - toolStart;
+        logHive('tool_result', `Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logger.debug(`tool-result: ${tc.function.name}: ${result.slice(0, 200)}`);
+        logToolSpan(trace, tc.function.name, tc.function.arguments, result, toolDuration);
+        const toolMsg: ChatCompletionToolMessageParam = {
+          role:         'tool',
+          tool_call_id: tc.id,
+          content:      result,
+        };
+        history.push(toolMsg);
+      }
+
+      continueLoop = true;
+
+    } else if (textAccum) {
+      const outputTokens = estimateTokens(textAccum);
+      generation?.end({ output: textAccum, metadata: { outputTokens } });
+      history.push({ role: 'assistant', content: textAccum });
+      saveMessage(sessionId, 'assistant', textAccum, agentId);
+      logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
+      logger.debug('OpenRouter agent responded', { agentId, chars: textAccum.length });
+      if (hadToolCalls) {
+        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+      }
+      logSpend({
+        provider:      'openrouter',
+        model_id:      resolvedModel,
+        input_tokens:  realInputTokens  ?? inputTokens,
+        output_tokens: realOutputTokens ?? outputTokens,
+        agent_id:      agentId ?? null,
+        session_id:    sessionId,
+      });
+      bumpRunTokens(activeRunId, realInputTokens ?? inputTokens, realOutputTokens ?? outputTokens);
+      ingestExchangeAsync({
+        source:         'chat',
+        agent_id:       agentId,
+        agent_name:     agentRecord?.name,
+        session_id:     sessionId,
+        user_text:      userMessage,
+        assistant_text: textAccum,
+      });
+    } else {
+      generation?.end({});
+    }
+  }
+
+  if (trace) {
+    const lastAssistant = history.filter(m => m.role === 'assistant').pop();
+    trace.update({
+      output: typeof lastAssistant?.content === 'string' ? lastAssistant.content : undefined,
+      metadata: { iterations: iteration },
+    });
+  }
+
+  if (ownsRun) {
+    const lastAssistant = history.filter(m => m.role === 'assistant').pop();
+    const finalText = typeof lastAssistant?.content === 'string' ? lastAssistant.content : null;
+    endRun(activeRunId, { status: 'done', final_output: finalText });
+  }
+
+  schedulePostTurnCompaction(hKey, () =>
+    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+  );
+
+  lf?.flushAsync().catch(() => {});
 }
 
 // ── Public chatStream dispatcher ─────────────────────────────────────────────
@@ -1400,6 +1715,10 @@ export async function chatStream(
       logger.warn('chatStream: native attachments dropped on gemini path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
     return chatStreamGeminiCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+  }
+  if (agentRecord?.provider === 'openrouter') {
+    // OpenRouter is OpenAI-compatible, supports native vision attachments
+    return chatStreamOpenRouter(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId);
   }
   if (agentRecord?.provider === 'mcp') {
     if (attachments && attachments.length > 0) {
