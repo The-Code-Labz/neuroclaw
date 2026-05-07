@@ -3,8 +3,16 @@ export function getDashboardHTML(): string {
 <html lang="en">
 <head>
 <meta charset="UTF-8"/>
-<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0,viewport-fit=cover"/>
 <title>NeuroClaw v1</title>
+<meta name="theme-color" content="#58a6ff"/>
+<meta name="mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-capable" content="yes"/>
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
+<meta name="apple-mobile-web-app-title" content="NeuroClaw"/>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg"/>
+<link rel="manifest" href="/manifest.json"/>
+<link rel="apple-touch-icon" href="/icon.svg"/>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -111,6 +119,14 @@ select:focus{border-color:var(--blue)}
 .field input:focus,.field textarea:focus,.field select:focus{border-color:var(--blue)}
 .field textarea{resize:vertical;min-height:80px}
 .modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:20px;padding-top:14px;border-top:1px solid var(--border)}
+/* ── Agent avatar ─────────────────────────────────────────────────────────── */
+.ag-av{width:42px;height:42px;border-radius:50%;flex-shrink:0;object-fit:cover;border:2px solid var(--border);background:var(--bg3);display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;color:var(--blue);text-transform:uppercase;overflow:hidden}
+.ag-av img{width:100%;height:100%;object-fit:cover}
+#af-av-wrap{position:relative;width:72px;height:72px;border-radius:50%;overflow:hidden;cursor:pointer;flex-shrink:0;border:2px solid var(--border);background:var(--bg3);display:flex;align-items:center;justify-content:center}
+#af-av-img{width:100%;height:100%;object-fit:cover;display:none}
+#af-av-ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:700;color:var(--blue);text-transform:uppercase}
+.av-ov{position:absolute;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;opacity:0;transition:.15s;font-size:11px;color:#fff;text-align:center;line-height:1.3}
+#af-av-wrap:hover .av-ov{opacity:1}
 /* ── Agent cards ──────────────────────────────────────────────────────────── */
 .agent-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
 .agent-card{background:var(--bg2);border:1px solid var(--border);border-radius:8px;padding:18px;display:flex;flex-direction:column;gap:10px}
@@ -126,49 +142,97 @@ select:focus{border-color:var(--blue)}
 .msg-meta{font-size:11px;color:var(--muted);padding:3px 10px;background:rgba(88,166,255,.07);border-radius:10px;border:1px solid rgba(88,166,255,.14);display:inline-block}
 .msg-meta.route{background:rgba(63,185,80,.07);border-color:rgba(63,185,80,.2)}
 .msg-meta.spawn{background:rgba(188,140,255,.07);border-color:rgba(188,140,255,.2);color:var(--purple)}
-/* ── Hamburger / mobile overlay ──────────────────────────────────────────── */
-#menu-btn{display:none;position:fixed;top:10px;left:10px;z-index:200;background:var(--bg2);border:1px solid var(--border);border-radius:6px;width:36px;height:36px;align-items:center;justify-content:center;cursor:pointer;color:var(--text);font-size:18px;line-height:1}
-#sidebar-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99;display:none}
+/* ── Mobile topbar (hidden on desktop) ─────────────────────────────────── */
+#mob-bar{display:none;position:fixed;top:0;left:0;right:0;height:52px;background:var(--bg2);border-bottom:1px solid var(--border);z-index:160;align-items:center;padding:0 12px;gap:10px;padding-top:env(safe-area-inset-top)}
+#mob-ham{background:none;border:1px solid var(--border);border-radius:6px;color:var(--text);font-size:20px;cursor:pointer;width:38px;height:38px;display:flex;align-items:center;justify-content:center;-webkit-tap-highlight-color:transparent;flex-shrink:0}
+#mob-bar-title{flex:1;font-size:15px;font-weight:700;color:var(--blue);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#mob-brand{font-size:11px;color:var(--muted);white-space:nowrap}
+/* ── Bottom nav (hidden on desktop) ──────────────────────────────────────── */
+#mob-nav{display:none;position:fixed;bottom:0;left:0;right:0;z-index:160;background:var(--bg2);border-top:1px solid var(--border);padding-bottom:env(safe-area-inset-bottom)}
+#mob-nav-inner{display:flex;height:56px}
+#mob-nav button{flex:1;height:100%;background:none;border:none;color:var(--muted);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;cursor:pointer;font-size:10px;font-family:inherit;-webkit-tap-highlight-color:transparent;transition:.1s}
+#mob-nav button:active{background:var(--bg3)}
+#mob-nav button.mob-active{color:var(--blue)}
+#mob-nav button .mi{font-size:19px;line-height:1}
+/* ── Sidebar overlay backdrop ─────────────────────────────────────────────── */
+#sidebar-overlay{position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:155;display:none}
 #sidebar-overlay.open{display:block}
-/* ── Responsive breakpoints ──────────────────────────────────────────────── */
+/* ── Responsive ───────────────────────────────────────────────────────────── */
 @media(max-width:768px){
-  #menu-btn{display:flex}
-  #sidebar{transform:translateX(-100%);transition:transform .25s ease;z-index:100;width:230px}
-  #sidebar.open{transform:translateX(0)}
-  #main{margin-left:0!important;padding:12px;padding-top:54px}
-  #s-chat{height:calc(100vh - 54px)}
-  .page-header{flex-wrap:wrap;gap:8px}
+  body{overflow-x:hidden}
+  #mob-bar{display:flex}
+  #mob-nav{display:block}
+  /* Sidebar: hidden off-screen, slides in as overlay */
+  #sidebar{transform:translateX(-100%);transition:transform .28s cubic-bezier(.4,0,.2,1);z-index:200;width:260px;min-height:100%;box-shadow:none}
+  #sidebar.open{transform:translateX(0);box-shadow:8px 0 32px rgba(0,0,0,.7)}
+  /* Main: full width, spaced for topbar + bottom nav */
+  #main{margin-left:0!important;padding:12px;padding-top:calc(52px + env(safe-area-inset-top) + 12px);padding-bottom:calc(56px + env(safe-area-inset-bottom) + 12px)}
+  /* Chat height */
+  #s-chat{height:calc(100dvh - 52px - env(safe-area-inset-top) - 56px - env(safe-area-inset-bottom))}
+  /* Page header wraps */
+  .page-header{flex-wrap:wrap;gap:10px;margin-bottom:14px}
+  .page-header h2{font-size:17px}
   .actions{flex-wrap:wrap;gap:6px}
-  .grid4{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}
+  /* Stats grid: 2 columns */
+  .grid4{grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:14px}
+  .card-value{font-size:20px}
+  .card{padding:12px}
+  /* Agent grid */
   .agent-grid{grid-template-columns:1fr}
+  /* Analytics 2-col → 1-col */
   .grid2c{grid-template-columns:1fr!important}
-  td{max-width:150px}
-  .chat-toolbar{flex-wrap:wrap}
-  .msg{max-width:90%}
-  .modal{width:calc(100vw - 24px);max-width:calc(100vw - 24px)}
+  /* Tables scroll horizontally */
+  .tbl-wrap{-webkit-overflow-scrolling:touch}
+  table{min-width:480px}
+  td{max-width:200px}
+  /* Modals: bottom sheet */
+  .modal-overlay{align-items:flex-end;padding:0}
+  .modal{width:100%;max-width:100%;border-radius:16px 16px 0 0;max-height:85dvh;padding:20px 16px}
+  /* Chat */
+  .msg{max-width:88%}
+  .chat-toolbar{flex-wrap:wrap;gap:8px}
   .chat-hint{display:none}
+  /* Touch targets */
+  .btn{min-height:38px}
+  /* Prevent iOS input zoom */
+  select,input[type=text],input[type=number],textarea{font-size:16px!important}
+  /* Toast above bottom nav */
+  #toast{bottom:calc(68px + env(safe-area-inset-bottom))}
 }
 </style>
 </head>
 <body>
-<button id="menu-btn" onclick="toggleSidebar()" aria-label="Toggle navigation">☰</button>
+<div id="mob-bar">
+  <button id="mob-ham" onclick="toggleSidebar()" aria-label="Open menu">☰</button>
+  <span id="mob-bar-title">Overview</span>
+  <span id="mob-brand">⚡ NeuroClaw</span>
+</div>
 <div id="sidebar-overlay" onclick="closeSidebar()"></div>
+<nav id="mob-nav">
+  <div id="mob-nav-inner">
+    <button data-mobnav="overview" onclick="show('overview')"><span class="mi">📊</span>Overview</button>
+    <button data-mobnav="chat"     onclick="show('chat')"><span class="mi">💬</span>Chat</button>
+    <button data-mobnav="agents"   onclick="show('agents')"><span class="mi">🤖</span>Agents</button>
+    <button data-mobnav="tasks"    onclick="show('tasks')"><span class="mi">📋</span>Tasks</button>
+    <button data-mobnav="more"     onclick="toggleSidebar()"><span class="mi">⋯</span>More</button>
+  </div>
+</nav>
 <aside id="sidebar">
   <div class="logo"><h1>⚡ NeuroClaw</h1><p>v1 Dashboard</p></div>
   <nav>
-    <a data-s="overview"  class="active">📊 Overview</a>
-    <a data-s="chat">💬 Chat</a>
-    <a data-s="agents">🤖 Agents</a>
-    <a data-s="tasks">📋 Tasks<span id="tasks-badge" style="display:none;margin-left:6px;background:var(--red);color:#fff;border-radius:9px;font-size:10px;padding:1px 6px;vertical-align:middle">0</span></a>
-    <a data-s="sessions">🗂 Sessions</a>
-    <a data-s="memory">🧠 Memory</a>
-    <a data-s="config">⚙️ Config</a>
-    <a data-s="analytics">📈 Analytics</a>
-    <a data-s="activity">⚡ Activity</a>
-    <a data-s="hive">🌐 Hive Mind</a>
-    <a data-s="comms">💌 Comms</a>
-    <a data-s="logs">📜 Logs</a>
-    <a data-s="approvals">🔑 Approvals<span id="approvals-badge" style="display:none;margin-left:6px;background:var(--red);color:#fff;border-radius:9px;font-size:10px;padding:1px 6px;vertical-align:middle">0</span></a>
+    <a data-s="overview"  href="/dashboard#overview"  class="active">📊 Overview</a>
+    <a data-s="chat"      href="/dashboard#chat">💬 Chat</a>
+    <a data-s="agents"    href="/dashboard#agents">🤖 Agents</a>
+    <a data-s="tasks"     href="/dashboard#tasks">📋 Tasks<span id="tasks-badge" style="display:none;margin-left:6px;background:var(--red);color:#fff;border-radius:9px;font-size:10px;padding:1px 6px;vertical-align:middle">0</span></a>
+    <a data-s="sessions"  href="/dashboard#sessions">🗂 Sessions</a>
+    <a data-s="memory"    href="/dashboard#memory">🧠 Memory</a>
+    <a data-s="config"    href="/dashboard#config">⚙️ Config</a>
+    <a data-s="analytics" href="/dashboard#analytics">📈 Analytics</a>
+    <a data-s="activity"  href="/dashboard#activity">⚡ Activity</a>
+    <a data-s="hive"      href="/dashboard#hive">🌐 Hive Mind</a>
+    <a data-s="comms"     href="/dashboard#comms">💌 Comms</a>
+    <a data-s="logs"      href="/dashboard#logs">📜 Logs</a>
+    <a data-s="approvals" href="/dashboard#approvals">🔑 Approvals<span id="approvals-badge" style="display:none;margin-left:6px;background:var(--red);color:#fff;border-radius:9px;font-size:10px;padding:1px 6px;vertical-align:middle">0</span></a>
   </nav>
 </aside>
 
@@ -429,6 +493,19 @@ select:focus{border-color:var(--blue)}
       <h3 id="agent-modal-title">New Agent</h3>
       <button class="btn btn-sm" onclick="closeModal('agent')">✕</button>
     </div>
+    <div class="field" style="display:flex;align-items:flex-start;gap:16px">
+      <div id="af-av-wrap" onclick="document.getElementById('af-av-file').click()" title="Click to upload photo">
+        <img id="af-av-img" alt=""/>
+        <div id="af-av-ph">?</div>
+        <div class="av-ov">📷<br>Upload</div>
+      </div>
+      <div style="flex:1">
+        <div style="font-size:11px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em;margin-bottom:5px">Avatar</div>
+        <input type="file" id="af-av-file" accept="image/*" style="display:none" onchange="handleAvatarFile(this)"/>
+        <input type="text" id="af-av-url" placeholder="Or paste image URL" oninput="handleAvatarUrl(this.value)" style="width:100%;background:var(--bg3);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px;outline:none"/>
+        <button type="button" class="btn btn-sm btn-danger" style="margin-top:6px" onclick="clearAgentAvatar()">✕ Clear</button>
+      </div>
+    </div>
     <div class="field"><label>Name *</label><input type="text" id="af-name" placeholder="e.g. Researcher" autocomplete="off"/></div>
     <div class="field"><label>Description</label><input type="text" id="af-desc" placeholder="One-line summary of this agent's specialty"/></div>
     <div class="field">
@@ -446,6 +523,7 @@ select:focus{border-color:var(--blue)}
         <option value="openai" selected>OpenAI / VoidAI</option>
         <option value="anthropic">Claude (Anthropic)</option>
         <option value="codex">Codex / ChatGPT CLI</option>
+        <option value="gemini">Gemini CLI</option>
       </select>
     </div>
     <div class="field" id="af-model-openai-wrap">
@@ -473,6 +551,15 @@ select:focus{border-color:var(--blue)}
         <option value="claude-opus-4-7">claude-opus-4-7 (most capable)</option>
         <option value="claude-sonnet-4-6" selected>claude-sonnet-4-6 (balanced)</option>
         <option value="claude-haiku-4-5-20251001">claude-haiku-4-5-20251001 (fast)</option>
+      </select>
+    </div>
+    <div class="field" id="af-model-gemini-wrap" style="display:none">
+      <label>Gemini Model</label>
+      <select id="af-model-gemini">
+        <option value="gemini-3-pro">gemini-3-pro (most capable)</option>
+        <option value="gemini-2.5-pro" selected>gemini-2.5-pro (balanced)</option>
+        <option value="gemini-2.5-flash">gemini-2.5-flash (fast)</option>
+        <option value="gemini-2.0-flash">gemini-2.0-flash</option>
       </select>
     </div>
     <div class="field"><label>Capabilities (comma-separated)</label><input type="text" id="af-caps" placeholder="research, summarize, fact-check"/></div>
@@ -554,7 +641,7 @@ function ago(s) {
   if (ms < 60000) return 'just now';
   if (ms < 3600000) return Math.floor(ms/60000) + 'm ago';
   if (ms < 86400000) return Math.floor(ms/3600000) + 'h ago';
-  return d.toLocaleDateString();
+  return d.toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles' });
 }
 
 function errHtml(msg) { return '<span style="color:var(--red)">' + msg + '</span>'; }
@@ -661,17 +748,27 @@ function updateAgentModelField() {
   var provider = document.getElementById('af-provider').value;
   var openAiWrap = document.getElementById('af-model-openai-wrap');
   var claudeWrap = document.getElementById('af-model-claude-wrap');
+  var geminiWrap = document.getElementById('af-model-gemini-wrap');
   if (provider === 'anthropic') {
     openAiWrap.style.display = 'none';
     claudeWrap.style.display = '';
+    geminiWrap.style.display = 'none';
+  } else if (provider === 'gemini') {
+    openAiWrap.style.display = 'none';
+    claudeWrap.style.display = 'none';
+    geminiWrap.style.display = '';
   } else {
     openAiWrap.style.display = '';
     claudeWrap.style.display = 'none';
+    geminiWrap.style.display = 'none';
   }
 }
 
 function openNewAgent() {
   editingAgentId = null;
+  pendingAvatarUrl = null;
+  setAvatarPreview(null, '?');
+  document.getElementById('af-av-url').value = '';
   document.getElementById('agent-modal-title').textContent = 'New Agent';
   document.getElementById('af-name').value     = '';
   document.getElementById('af-desc').value     = '';
@@ -679,6 +776,7 @@ function openNewAgent() {
   document.getElementById('af-provider').value = 'openai';
   document.getElementById('af-model').value    = '';
   document.getElementById('af-model-claude').value = 'claude-sonnet-4-6';
+  document.getElementById('af-model-gemini').value = 'gemini-2.5-pro';
   document.getElementById('af-caps').value     = '';
   document.getElementById('af-prompt').value   = '';
   document.getElementById('af-exec').checked   = false;
@@ -707,9 +805,15 @@ function openEditAgent(id) {
   if (provider === 'anthropic') {
     document.getElementById('af-model-claude').value = a.model || 'claude-sonnet-4-6';
     document.getElementById('af-model').value = '';
+    document.getElementById('af-model-gemini').value = 'gemini-2.5-pro';
+  } else if (provider === 'gemini') {
+    document.getElementById('af-model-gemini').value = a.model || 'gemini-2.5-pro';
+    document.getElementById('af-model').value = '';
+    document.getElementById('af-model-claude').value = 'claude-sonnet-4-6';
   } else {
     document.getElementById('af-model').value = a.model || '';
     document.getElementById('af-model-claude').value = 'claude-sonnet-4-6';
+    document.getElementById('af-model-gemini').value = 'gemini-2.5-pro';
     loadModelCatalog().then(function(){
       var sel = document.getElementById('af-model-select');
       if (sel) sel.value = a.model || '';
@@ -724,6 +828,9 @@ function openEditAgent(id) {
   document.getElementById('af-exec').checked = !!a.exec_enabled;
   document.getElementById('af-tier').value = a.model_tier || 'pinned';
   onAfTierChange();
+  pendingAvatarUrl = a.avatar_url || null;
+  setAvatarPreview(a.avatar_url || null, a.name.charAt(0));
+  document.getElementById('af-av-url').value = a.avatar_url || '';
   document.getElementById('agent-modal').style.display = 'flex';
 }
 
@@ -736,7 +843,9 @@ function submitAgent() {
   var provider = document.getElementById('af-provider').value;
   var modelVal = provider === 'anthropic'
     ? document.getElementById('af-model-claude').value
-    : document.getElementById('af-model').value.trim();
+    : provider === 'gemini'
+      ? document.getElementById('af-model-gemini').value
+      : document.getElementById('af-model').value.trim();
 
   var body = {
     name:          name,
@@ -747,7 +856,8 @@ function submitAgent() {
     capabilities:  caps,
     system_prompt: document.getElementById('af-prompt').value.trim(),
     exec_enabled:  document.getElementById('af-exec').checked,
-    model_tier:    document.getElementById('af-tier').value
+    model_tier:    document.getElementById('af-tier').value,
+    avatar_url:    pendingAvatarUrl !== undefined ? pendingAvatarUrl : undefined
   };
 
   var url = editingAgentId ? '/api/agents/' + editingAgentId : '/api/agents';
@@ -807,11 +917,13 @@ function loadOverview() {
   Promise.all([
     api('/api/status'),
     api('/api/claude/status').catch(function(){return null;}),
+    api('/api/gemini/status').catch(function(){return null;}),
     api('/api/models/spend').catch(function(){return null;}),
   ]).then(function(results) {
     var s = results[0];
     var cs = results[1];
-    var spend = results[2];
+    var gs = results[2];
+    var spend = results[3];
     var an = s.anthropic || {};
     var anLabel = an.source === 'cli_oauth'
       ? (an.expired ? '⚠ CLI (expired)' : '✓ Claude CLI (' + (an.subscriptionType || 'oauth') + ')')
@@ -831,6 +943,10 @@ function loadOverview() {
         backendSub   = 'Direct Anthropic API · per-token billing';
       }
     }
+    var geminiLabel = gs
+      ? (gs.cliBinaryFound ? '✓ gemini-cli (' + (gs.cliVersion||'') + ')' : '✗ gemini-cli (binary missing)')
+      : '—';
+    var geminiColor = gs && gs.cliBinaryFound ? 'var(--green)' : 'var(--red)';
 
     var spendUsd = (spend && spend.lastHour && typeof spend.lastHour.est_cost_usd === 'number')
       ? '$' + spend.lastHour.est_cost_usd.toFixed(4)
@@ -842,6 +958,7 @@ function loadOverview() {
       {l:'Status',         v:'<span class="dot"></span>Online',                                                 sub:'System running'},
       {l:'Model',          v:s.model||'—',                                                                      sub:'VoidAI model'},
       {l:'Claude Backend', v:'<span style="color:'+backendColor+'">'+esc(backendLabel)+'</span>',               sub:backendSub},
+      {l:'Gemini CLI',     v:'<span style="color:'+geminiColor+'">'+esc(geminiLabel)+'</span>',                 sub:gs ? ('queue ' + (gs.queueLength||0) + ' · ' + (gs.model||'gemini')) : 'CLI backend'},
       {l:'Claude Auth',    v:'<span style="color:'+anColor+'">'+esc(anLabel)+'</span>',                         sub:'Anthropic / Claude CLI'},
       {l:'Spend (1h)',     v:spendUsd,                                                                          sub:spendTokens.toLocaleString()+' tokens · '+spendCalls+' calls'},
       {l:'Agents',         v:s.agents,                                                                          sub:'Active agents'},
@@ -894,11 +1011,15 @@ function loadAgents() {
         ? '<div class="muted" style="font-size:11px">spawned by ' + esc(agentCache[a.parent_agent_id].name) + '</div>'
         : '';
 
+      var avHtml = a.avatar_url
+        ? '<div class="ag-av"><img src="'+esc(a.avatar_url)+'" alt="" onerror="this.parentNode.textContent=\''+esc(a.name.charAt(0))+'\'"/></div>'
+        : '<div class="ag-av">'+esc(a.name.charAt(0))+'</div>';
       return '<div class="agent-card' + (isActive ? '' : ' inactive') + (isTemp ? ' temporary' : '') + '">'
         +'<div class="agent-header">'
+        +'<div style="display:flex;align-items:flex-start;gap:12px">'+avHtml
         +'<div><div class="agent-name">'+esc(a.name)+(isTemp ? ' <span style="font-size:11px;color:var(--yellow)">[temp]</span>' : '')+'</div>'
         +'<div class="agent-meta">'+esc(a.description||'')+'</div>'
-        +capsHtml+expiryHtml+parentHtml+'</div>'
+        +capsHtml+expiryHtml+parentHtml+'</div></div>'
         +'<div style="display:flex;flex-direction:column;align-items:flex-end;gap:4px">'
         +badge(a.status)
         +badge(a.role)
@@ -1679,7 +1800,7 @@ function loadApprovals() {
         var inputStr = a.tool_input || '{}';
         var truncated = inputStr.length > 80 ? inputStr.slice(0, 80) + '…' : inputStr;
         return '<tr>' +
-          '<td class="muted mono">' + esc(new Date(a.created_at).toLocaleTimeString()) + '</td>' +
+          '<td class="muted mono">' + esc(new Date(a.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles' })) + '</td>' +
           '<td>' + esc(a.agent_name || a.agent_id || '—') + '</td>' +
           '<td class="mono">' + esc(a.tool_name) + '</td>' +
           '<td title="' + esc(inputStr) + '" class="mono" style="cursor:help">' + esc(truncated) + '</td>' +
@@ -1706,7 +1827,7 @@ function loadApprovals() {
         var truncated = inputStr.length > 80 ? inputStr.slice(0, 80) + '…' : inputStr;
         var cls = a.status === 'approved' ? 'bg' : 'br';
         return '<tr>' +
-          '<td class="muted mono">' + esc(new Date(a.created_at).toLocaleTimeString()) + '</td>' +
+          '<td class="muted mono">' + esc(new Date(a.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles' })) + '</td>' +
           '<td>' + esc(a.agent_name || a.agent_id || '—') + '</td>' +
           '<td class="mono">' + esc(a.tool_name) + '</td>' +
           '<td title="' + esc(inputStr) + '" class="mono" style="cursor:help">' + esc(truncated) + '</td>' +
@@ -1886,6 +2007,41 @@ function clearTaskBadge() {
   if (b) { b.style.display = 'none'; b.textContent = '0'; }
 }
 
+/* ── Agent avatar helpers ─────────────────────────────────────────────────── */
+var pendingAvatarUrl = null;
+function setAvatarPreview(url, initials) {
+  var img = document.getElementById('af-av-img');
+  var ph  = document.getElementById('af-av-ph');
+  if (url) { img.src = url; img.style.display = 'block'; ph.style.display = 'none'; }
+  else      { img.src = ''; img.style.display = 'none';  ph.style.display = 'flex'; ph.textContent = initials || '?'; }
+}
+function handleAvatarFile(input) {
+  var file = input.files[0]; if (!file) return;
+  var reader = new FileReader();
+  reader.onload = function(e) { setAvatarPreview(e.target.result, ''); };
+  reader.readAsDataURL(file);
+  if (editingAgentId) {
+    var fd = new FormData(); fd.append('image', file);
+    fetch('/api/agents/'+editingAgentId+'/avatar?token='+encodeURIComponent(token), {method:'POST',body:fd})
+      .then(function(r){return r.json();}).then(function(d){
+        if (d.avatar_url) { pendingAvatarUrl = d.avatar_url; document.getElementById('af-av-url').value = d.avatar_url; }
+      }).catch(function(e){showToast('Upload failed: '+e.message,4000);});
+  } else {
+    pendingAvatarUrl = reader.result || null;
+    reader.onload = function(e) { pendingAvatarUrl = e.target.result; setAvatarPreview(e.target.result, ''); };
+  }
+}
+function handleAvatarUrl(url) {
+  pendingAvatarUrl = url || null;
+  setAvatarPreview(url || null, document.getElementById('af-av-ph').textContent);
+}
+function clearAgentAvatar() {
+  pendingAvatarUrl = ''; document.getElementById('af-av-url').value = '';
+  setAvatarPreview(null, document.getElementById('af-av-ph').textContent || '?');
+}
+
+var pageTitles = {overview:'Overview',chat:'Chat',agents:'Agents',tasks:'Tasks',sessions:'Sessions',memory:'Memory',config:'Config',analytics:'Analytics',activity:'Activity',hive:'Hive Mind',comms:'Comms',logs:'Logs',approvals:'Approvals'};
+
 function show(name) {
   document.querySelectorAll('.section').forEach(function(el) { el.classList.remove('active'); });
   document.querySelectorAll('nav a').forEach(function(el) { el.classList.remove('active'); });
@@ -1895,8 +2051,19 @@ function show(name) {
   if (link) link.classList.add('active');
   current = name;
   if (name === 'tasks') clearTaskBadge();
+  // Mobile: update topbar title + bottom nav active state
+  var t = document.getElementById('mob-bar-title');
+  if (t) t.textContent = pageTitles[name] || name;
+  document.querySelectorAll('#mob-nav button[data-mobnav]').forEach(function(b) {
+    b.classList.toggle('mob-active', b.getAttribute('data-mobnav') === name);
+  });
+  history.pushState(null, '', '/dashboard#' + name);
   load(name);
 }
+window.addEventListener('popstate', function() {
+  var s = location.hash.replace('#','') || 'overview';
+  if (loaders[s]) show(s);
+});
 
 function load(name) { if (loaders[name]) loaders[name](); }
 function refresh()  { load(current); }
@@ -1912,6 +2079,7 @@ function closeSidebar() {
 
 document.querySelectorAll('nav a[data-s]').forEach(function(a) {
   a.addEventListener('click', function(e) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
     e.preventDefault();
     show(a.getAttribute('data-s'));
     if (window.innerWidth <= 768) closeSidebar();
@@ -1928,11 +2096,19 @@ setInterval(function() {
 }, 1000);
 
 /* ── Init ───────────────────────────────────────────────────────────────────── */
-loadOverview();
+var _initSection = location.hash.replace('#','') || 'overview';
+if (!loaders[_initSection]) _initSection = 'overview';
+show(_initSection);
 connectConfigWatch();
 connectTaskWatch();
 connectApprovalsStream();
 startActivityPoll();
+// Mark initial section active in bottom nav
+document.querySelector('#mob-nav button[data-mobnav="overview"]')?.classList.add('mob-active');
+// PWA service worker
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(function(){});
+}
 </script>
 </body>
 </html>`;
