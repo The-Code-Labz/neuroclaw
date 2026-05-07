@@ -511,6 +511,7 @@ const NeuroLab = () => {
                   b.pos = roomDoor(homeRoom);
                   b.visitingRoom = dest.id;
                   b.away = true;
+                  if (addBeamRef.current) addBeamRef.current(b.homeRoomId, dest.id, homeRoom.color);
                   changed = true;
                 }
               }
@@ -571,7 +572,7 @@ const NeuroLab = () => {
 
     const id = setInterval(tick, 150);
     return () => clearInterval(id);
-  }, [rooms, agentRooms]);
+  }, [rooms, agentRooms, AGENTS.length]);
 
   // Hive event polling
   React.useEffect(() => {
@@ -611,6 +612,7 @@ const NeuroLab = () => {
       }
 
       recentCount.current += newEvents.length;
+      clearTimeout(recentTimer);
       clearTimeout(recentTimer);
       recentTimer = setTimeout(() => { recentCount.current = 0; }, 30000);
       if (recentCount.current >= 3) {
