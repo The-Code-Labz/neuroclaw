@@ -2,6 +2,7 @@ import { getClient } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { combineImportance, clamp01, type ImportanceComponents } from './memory-scorer';
+import { logHive } from '../system/hive-mind';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -196,5 +197,22 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     entities,
     relationships,
   };
+
+  try {
+    logHive(
+      'archivist_extracted',
+      `Archivist extracted "${memory.title}" (${memory.type}, importance ${memory.importance.toFixed(2)})`,
+      input.agent_id ?? undefined,
+      {
+        type:       memory.type,
+        importance: memory.importance,
+        confidence: memory.confidence,
+        tags:       memory.tags,
+        session_id: input.session_id ?? null,
+        agent_name: input.agent_name ?? null,
+      },
+    );
+  } catch { /* never let hive logging crash extraction */ }
+
   return memory;
 }
