@@ -31,13 +31,32 @@ export async function handleMcpRequest(c: C): Promise<Response> {
     return c.text('Unauthorized — provide DASHBOARD_TOKEN as Bearer auth, x-dashboard-token, or ?token=', 401);
   }
 
-  // Codex sends the calling-agent's id in a custom header so handlers can do
-  // per-agent gating (exec, spawn-depth, etc). Falls back to anonymous if
-  // absent — most tools are still callable.
-  const callerAgent = c.req.header('x-neuroclaw-agent-id') ?? null;
+  // Codex sends the calling turn in custom headers so handlers can do
+  // per-agent gating, preserve session attribution, and roll nested tool
+  // activity into the same hive/run timeline. Query params are accepted for
+  // simple MCP clients that cannot set custom headers.
+  const callerAgent =
+    c.req.header('x-neuroclaw-agent-id') ??
+    c.req.query('agentId') ??
+    c.req.query('agent_id') ??
+    null;
+  const callerSession =
+    c.req.header('x-neuroclaw-session-id') ??
+    c.req.query('sessionId') ??
+    c.req.query('session_id') ??
+    null;
+  const callerRun =
+    c.req.header('x-neuroclaw-run-id') ??
+    c.req.query('runId') ??
+    c.req.query('run_id') ??
+    null;
 
   const server = createNeuroclawHttpMcpServer({
-    resolveContext: (): ToolContext => ({ agentId: callerAgent }),
+    resolveContext: (): ToolContext => ({
+      agentId:   callerAgent,
+      sessionId: callerSession,
+      runId:     callerRun,
+    }),
   });
 
   // Stateless transport — each request gets its own short-lived transport.

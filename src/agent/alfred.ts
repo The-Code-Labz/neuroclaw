@@ -1122,7 +1122,7 @@ async function chatStreamCodexCli(
     ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
     : activeSystemPrompt;
 
-  const model = agentRecord?.model || 'gpt-5.5';
+  const model = resolveAgentModel(agentRecord, userMessage, 'codex') || 'gpt-5.5';
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
   const generation = trace?.generation({
     name: 'codex-cli-completion',
@@ -1142,6 +1142,7 @@ async function chatStreamCodexCli(
       model,
       agentId,
       sessionId,
+      runId: activeRunId,
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
@@ -1181,6 +1182,129 @@ async function chatStreamCodexCli(
   trace?.update({ output: textAccum });
   logSpend({
     provider:      'codex',
+    model_id:      model,
+    input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
+    output_tokens: realOutputTokens ?? estimateTokens(textAccum),
+    agent_id:      agentId ?? null,
+    session_id:    sessionId,
+  });
+  bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
+  logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+  ingestExchangeAsync({
+    source:         'chat',
+    agent_id:       agentId,
+    agent_name:     agentRecord?.name,
+    session_id:     sessionId,
+    user_text:      userMessage,
+    assistant_text: textAccum,
+  });
+  if (ownsRun) {
+    endRun(activeRunId, { status: 'done', final_output: textAccum });
+  }
+
+  schedulePostTurnCompaction(hKey, () =>
+    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
+  );
+}
+
+// ── Gemini CLI streaming (Google account auth via local `gemini` binary) ────
+
+async function chatStreamGeminiCli(
+  userMessage: string,
+  sessionId: string,
+  onChunk: (chunk: string) => void | Promise<void>,
+  systemPrompt: string,
+  agentId?: string,
+  _onMeta?: (e: MetaEvent) => void | Promise<void>,
+  extraSystemContext?: string,
+  runId?: string,
+): Promise<void> {
+  const ownsRun = !runId;
+  const activeRunId = runId ?? startRun({
+    origin:            'chat',
+    sessionId,
+    initiatingAgentId: agentId,
+    userMessage,
+  });
+  const { streamGeminiCliChat, GeminiCliAuthError, GeminiCliRateLimitError } = await import('../providers/gemini-cli');
+  const history = getOrCreateAnthropicHistory(sessionId, agentId);
+  const agentRecord = agentId ? getAgentById(agentId) : undefined;
+  const hKey = historyKey(sessionId, agentId);
+  const prevComp = pendingCompaction.get(hKey);
+  if (prevComp) await prevComp;
+  saveMessage(sessionId, 'user', userMessage);
+  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+
+  const allAgents = getAllAgents();
+  let activeSystemPrompt = systemPrompt;
+  if (agentRecord?.name === 'Alfred') {
+    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+  } else if (agentRecord) {
+    activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
+  }
+  const skillsBlock = buildSkillsBlock(resolveEffectiveSkillNames(parseAgentSkills(agentRecord?.skills)));
+  if (skillsBlock) activeSystemPrompt += skillsBlock;
+  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
+  if (memoryBlock) activeSystemPrompt += memoryBlock;
+  if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
+  if (extraSystemContext) activeSystemPrompt += extraSystemContext;
+
+  const priorHistoryText = flattenAnthropicHistoryAsText(history);
+  const finalSystemPrompt = priorHistoryText
+    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
+    : activeSystemPrompt;
+
+  const model = resolveAgentModel(agentRecord, userMessage, 'gemini') || config.gemini.model;
+  const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
+  const generation = trace?.generation({
+    name: 'gemini-cli-completion',
+    model,
+    input: { systemPrompt: finalSystemPrompt, prompt: userMessage },
+    startTime: new Date(),
+  });
+
+  let textAccum = '';
+  let realInputTokens: number | null = null;
+  let realOutputTokens: number | null = null;
+
+  try {
+    for await (const chunk of streamGeminiCliChat({
+      prompt:       userMessage,
+      systemPrompt: finalSystemPrompt,
+      model,
+      agentId,
+      sessionId,
+      runId: activeRunId,
+      onUsage: (u) => {
+        if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
+        if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
+      },
+    })) {
+      await onChunk(chunk);
+      textAccum += chunk;
+    }
+  } catch (err) {
+    generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
+    logHive('llm_error', `Gemini CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
+    if (err instanceof GeminiCliAuthError) {
+      logger.error('Gemini CLI auth failed — run `gemini` to refresh credentials');
+    } else if (err instanceof GeminiCliRateLimitError) {
+      logger.warn('Gemini CLI rate-limited');
+    }
+    if (ownsRun) {
+      endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
+    }
+    throw err;
+  }
+
+  history.push({ role: 'user',      content: userMessage });
+  history.push({ role: 'assistant', content: textAccum });
+  saveMessage(sessionId, 'assistant', textAccum, agentId);
+  logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
+  generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
+  trace?.update({ output: textAccum });
+  logSpend({
+    provider:      'gemini',
     model_id:      model,
     input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
     output_tokens: realOutputTokens ?? estimateTokens(textAccum),
@@ -1258,6 +1382,12 @@ export async function chatStream(
       logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
     return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+  }
+  if (agentRecord?.provider === 'gemini') {
+    if (attachments && attachments.length > 0) {
+      logger.warn('chatStream: native attachments dropped on gemini path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+    }
+    return chatStreamGeminiCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
   }
   if (agentRecord?.provider === 'mcp') {
     if (attachments && attachments.length > 0) {

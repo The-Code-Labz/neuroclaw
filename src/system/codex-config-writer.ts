@@ -23,6 +23,8 @@ export interface CodexMcpRegistration {
   url:        string;
   /** Env var Codex should read for the bearer token. Defaults to DASHBOARD_TOKEN. */
   tokenEnv?:  string;
+  /** Optional static headers written into Codex's MCP config for this runtime. */
+  headers?:   Record<string, string>;
 }
 
 export interface CodexComposioRegistration {
@@ -65,18 +67,24 @@ function stripBlock(toml: string, name: string): string {
 
 function buildBlock(reg: CodexMcpRegistration): string {
   const tokenEnv = reg.tokenEnv ?? 'DASHBOARD_TOKEN';
+  const headerEntries = Object.entries(reg.headers ?? {})
+    .filter(([, v]) => v.length > 0)
+    .map(([k, v]) => `${tomlString(k)} = ${tomlString(v)}`)
+    .join(', ');
   // `default_tools_approval_mode = "approve"` auto-approves every tool on
   // this server so non-interactive `codex exec` flows work end-to-end.
   // The user already trusts NeuroClaw (it's running locally on their box) —
   // forcing approval per call would break the codex provider in alfred.ts.
-  return [
+  const lines = [
     '',
     `[mcp_servers.${SERVER_NAME}]`,
-    `url = "${reg.url}"`,
-    `bearer_token_env_var = "${tokenEnv}"`,
+    `url = ${tomlString(reg.url)}`,
+    `bearer_token_env_var = ${tomlString(tokenEnv)}`,
+    ...(headerEntries ? [`http_headers = { ${headerEntries} }`] : []),
     `default_tools_approval_mode = "approve"`,
     '',
-  ].join('\n');
+  ];
+  return lines.join('\n');
 }
 
 export async function ensureCodexMcpRegistered(reg: CodexMcpRegistration): Promise<{ written: boolean; path: string }> {

@@ -20,7 +20,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { getAgentById } from '../db';
 import { getComposioMcp, parseAgentToolkits } from '../composio/client';
-import { syncComposioInCodexConfig } from '../system/codex-config-writer';
+import { ensureCodexMcpRegistered, syncComposioInCodexConfig } from '../system/codex-config-writer';
 
 export class CodexCliAuthError    extends Error { constructor(m='codex login required (run `codex login`)') { super(m); this.name='CodexCliAuthError'; } }
 export class CodexCliRateLimitError extends Error { constructor(m='codex rate limit')                       { super(m); this.name='CodexCliRateLimitError'; } }
@@ -39,6 +39,7 @@ export interface CodexCliOptions {
   model?:        string;
   agentId?:      string | null;
   sessionId?:    string | null;
+  runId?:        string | null;
   /** Override sandbox for this call (default from config.codex.sandboxMode). */
   sandbox?:      'read-only' | 'workspace-write' | 'danger-full-access';
   onUsage?:      (u: CodexCliUsage) => void;
@@ -141,6 +142,24 @@ export async function* streamCodexCliChat(opts: CodexCliOptions): AsyncGenerator
 async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, void> {
   const cmd = resolveCliBinary();
   if (!cmd) { yield `[codex binary not found at '${config.codex.cliCommand}']`; return; }
+
+  // NeuroClaw MCP: Codex reads MCP server metadata from ~/.codex/config.toml.
+  // Write the block immediately before process spawn so this one-shot Codex
+  // turn carries the correct agent/session/run context into tool calls.
+  if (config.mcp.enabled) {
+    const headers: Record<string, string> = {};
+    if (opts.agentId)   headers['x-neuroclaw-agent-id'] = opts.agentId;
+    if (opts.sessionId) headers['x-neuroclaw-session-id'] = opts.sessionId;
+    if (opts.runId)     headers['x-neuroclaw-run-id'] = opts.runId;
+    try {
+      await ensureCodexMcpRegistered({
+        url: `http://127.0.0.1:${config.dashboard.port}/mcp`,
+        headers,
+      });
+    } catch (err) {
+      logger.warn('Codex MCP registration failed before spawn', { agentId: opts.agentId, err: (err as Error).message });
+    }
+  }
 
   // Composio: if this agent has it enabled, mint (or reuse) a session and
   // sync the [mcp_servers.composio] block to ~/.codex/config.toml. Codex
