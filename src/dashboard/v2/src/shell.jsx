@@ -204,9 +204,9 @@ const NotificationBell = () => {
         <div style={{
           position: 'absolute', right: 0, top: 'calc(100% + 4px)',
           width: 360, maxHeight: 420, overflow: 'auto',
-          background: 'var(--bg)', border: '1px solid var(--line)',
+          background: '#07111f', border: '1px solid var(--line)',
           borderRadius: 4, zIndex: 9000,
-          boxShadow: '0 8px 32px rgba(0,0,0,0.6)',
+          boxShadow: '0 8px 32px rgba(0,0,0,0.9)',
         }}>
           <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div className="label-tiny neonc">STEPHANIE · TEAM INTEL</div>
