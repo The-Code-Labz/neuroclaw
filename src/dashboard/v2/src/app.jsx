@@ -1,10 +1,36 @@
 /* App entry */
 
+// Mobile bottom navigation for PWA experience
+const MobileBottomNav = ({ active, setActive }) => {
+  const quickNavItems = [
+    { id: 'overview', label: 'Home', icon: 'overview' },
+    { id: 'chat', label: 'Chat', icon: 'chat' },
+    { id: 'agents', label: 'Agents', icon: 'agents' },
+    { id: 'tasks', label: 'Tasks', icon: 'tasks' },
+    { id: 'memory', label: 'Memory', icon: 'memory' },
+  ];
+  return (
+    <nav className="mobile-bottom-nav">
+      <div className="mobile-bottom-nav-inner">
+        {quickNavItems.map(item => (
+          <a key={item.id} 
+             href={`/dashboard#${item.id}`}
+             className={active === item.id ? 'active' : ''}
+             onClick={e => { e.preventDefault(); setActive(item.id); }}>
+            <Icon name={item.icon} size={20} />
+            <span>{item.label}</span>
+          </a>
+        ))}
+      </div>
+    </nav>
+  );
+};
+
 const PAGES = {
   overview: { label: 'Overview', cmp: () => <Overview/> },
   chat: { label: 'Chat', cmp: () => <Chat/> },
   agents: { label: 'Agents', cmp: () => <Agents/> },
-  neurolab: { label: 'NeuroLab', cmp: () => <Para/> },
+  neurolab: { label: 'NeuroLab', cmp: () => <NeuroLab/> },
   tasks: { label: 'Mission Control', cmp: () => <Tasks/> },
   sessions: { label: 'Sessions', cmp: () => <Sessions/> },
   memory: { label: 'Memory', cmp: () => <Memory/> },
@@ -77,9 +103,31 @@ const App = () => {
   const [active, setActiveState] = React.useState(initialPage);
   const setActive = React.useCallback((page) => {
     setActiveState(page);
-    history.pushState(null, '', '/dashboard-v2#' + page);
+    history.pushState(null, '', '/dashboard#' + page);
   }, []);
-  const [collapsed, setCollapsed] = React.useState(false);
+  
+  // Auto-collapse sidebar based on screen width
+  // < 640px: hidden (mobile menu takes over)
+  // 640-1024px: collapsed (icons only)
+  // > 1024px: expanded
+  const getInitialCollapsed = () => window.innerWidth < 1024;
+  const [collapsed, setCollapsed] = React.useState(getInitialCollapsed);
+  
+  // Listen for resize and auto-collapse/expand
+  React.useEffect(() => {
+    const handleResize = () => {
+      const width = window.innerWidth;
+      if (width < 1024) {
+        setCollapsed(true);
+      }
+      // Don't auto-expand - let user control that
+    };
+    window.addEventListener('resize', handleResize);
+    // Run once on mount
+    handleResize();
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+  
   const [cmd, setCmd] = React.useState(false);
   const [tweaks, setTweak] = window.useTweaks(TWEAK_DEFAULTS);
   // Re-render whenever live-data refreshes window.NC_DATA.
@@ -146,6 +194,9 @@ const App = () => {
       </div>
 
       <CommandPalette open={cmd} onClose={() => setCmd(false)} setActive={setActive}/>
+      
+      {/* Mobile bottom nav for PWA */}
+      <MobileBottomNav active={active} setActive={setActive} />
 
       <window.TweaksPanel title="NEUROCLAW · TWEAKS">
         <window.TweakSection title="Theme">
