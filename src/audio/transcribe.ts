@@ -1,36 +1,81 @@
-// Speech-to-text via VoidAI's OpenAI-compatible /audio/transcriptions endpoint
-// (Whisper). Single provider for now — ElevenLabs has a separate STT product
-// but we don't need a second backend until users ask for it.
+// Speech-to-text. Two providers behind one transcribe() entry point:
 //
-// The endpoint takes multipart/form-data. Node 20+'s native FormData + Blob
-// handle this without a `form-data` dep.
+// Deepgram (preferred): POST /v1/listen with raw audio bytes. Accepts ogg/opus/
+// webm/wav natively so no transcode step is needed. Enabled when DEEPGRAM_API_KEY
+// is set.
+//
+// VoidAI Whisper (fallback): OpenAI-compatible /audio/transcriptions endpoint.
+// Requires multipart/form-data. Ogg inputs are remuxed to WebM first via
+// transcodeForWhisper() because VoidAI's Whisper clone rejects .ogg.
 
 import { config } from '../config';
 import { transcodeForWhisper } from './transcode';
+import { fetchRetry } from './retry';
 
 export interface TranscribeRequest {
   audio:     Buffer;
   mimeType:  string;        // e.g. 'audio/webm', 'audio/mpeg', 'audio/ogg'
   filename?: string;        // hint to whisper; defaults from mime
-  model?:    string;        // override whisper model
+  model?:    string;        // override model
   language?: string;        // ISO-639-1 hint, optional
-  prompt?:   string;        // priming context for transcription, optional
+  prompt?:   string;        // priming context for transcription, optional (VoidAI only)
 }
 
 export interface TranscribeResult {
-  text:  string;
-  model: string;
+  text:     string;
+  model:    string;
+  provider: 'deepgram' | 'voidai';
 }
 
 export async function transcribe(req: TranscribeRequest): Promise<TranscribeResult> {
-  const cfg = config.voidai;
-  if (!cfg.apiKey) throw new Error('transcribe: VOIDAI_API_KEY is not set');
   if (!req.audio || req.audio.length === 0) throw new Error('transcribe: empty audio buffer');
 
   const maxBytes = config.audio.maxFileMb * 1024 * 1024;
   if (req.audio.length > maxBytes) {
     throw new Error(`transcribe: audio exceeds AUDIO_MAX_MB (${config.audio.maxFileMb} MB)`);
   }
+
+  if (config.audio.deepgram.enabled) return transcribeDeepgram(req);
+  return transcribeVoidAI(req);
+}
+
+// ── Deepgram ───────────────────────────────────────────────────────────────
+
+async function transcribeDeepgram(req: TranscribeRequest): Promise<TranscribeResult> {
+  const cfg = config.audio.deepgram;
+  const model = req.model || cfg.model;
+
+  const params = new URLSearchParams({ model, smart_format: 'true' });
+  if (req.language) params.set('language', req.language);
+
+  const res = await fetchRetry(`${cfg.baseURL}/listen?${params}`, {
+    method:  'POST',
+    headers: {
+      'Authorization': `Token ${cfg.apiKey}`,
+      'Content-Type':  req.mimeType,
+    },
+    body:      new Uint8Array(req.audio),
+    timeoutMs: 30_000,
+  });
+
+  if (!res.ok) {
+    const detail = await safeReadError(res);
+    throw new Error(`transcribe (deepgram): HTTP ${res.status} ${detail}`);
+  }
+
+  type DeepgramResponse = {
+    results?: { channels?: { alternatives?: { transcript: string }[] }[] };
+  };
+  const body = await res.json().catch(() => null) as DeepgramResponse | null;
+  const text = (body?.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim();
+  return { text, model, provider: 'deepgram' };
+}
+
+// ── VoidAI Whisper ─────────────────────────────────────────────────────────
+
+async function transcribeVoidAI(req: TranscribeRequest): Promise<TranscribeResult> {
+  const cfg = config.voidai;
+  if (!cfg.apiKey) throw new Error('transcribe: VOIDAI_API_KEY is not set');
 
   const model = req.model || config.audio.voidai.transcribeModel;
 
@@ -48,22 +93,23 @@ export async function transcribe(req: TranscribeRequest): Promise<TranscribeResu
   form.append('model', model);
   if (req.language) form.append('language', req.language);
   if (req.prompt)   form.append('prompt',   req.prompt);
-  // response_format=json keeps the body small; we only need the transcript.
   form.append('response_format', 'json');
 
-  const res = await fetch(`${cfg.baseURL}/audio/transcriptions`, {
+  const res = await fetchRetry(`${cfg.baseURL}/audio/transcriptions`, {
     method:  'POST',
     headers: { 'Authorization': `Bearer ${cfg.apiKey}` },
     body:    form,
+    timeoutMs: 30_000,
   });
+
   if (!res.ok) {
     const detail = await safeReadError(res);
-    throw new Error(`transcribe: HTTP ${res.status} ${detail}`);
+    throw new Error(`transcribe (voidai): HTTP ${res.status} ${detail}`);
   }
 
   const body = await res.json().catch(() => null) as { text?: string } | null;
   const text = (body?.text ?? '').trim();
-  return { text, model };
+  return { text, model, provider: 'voidai' };
 }
 
 async function safeReadError(res: Response): Promise<string> {
