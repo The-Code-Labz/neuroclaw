@@ -74,6 +74,8 @@ import {
   getEnvVariables, getEnvByCategory, getEnvSchema,
   updateEnvVariables, deleteEnvVariable, getRawEnvValue,
 } from '../system/env-manager';
+import { generateRoomToken, getRoomParticipants, LIVEKIT_ROOM_NAME } from '../integrations/livekit-room';
+import { getRoomSessionId, sendToRoom } from '../system/room-session';
 
 // ── Approval events (module-level, shared across connections) ────────────────
 export const approvalEvents = new EventEmitter();
@@ -3612,5 +3614,58 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
     }
+  });
+
+  // ── Neuro Room ─────────────────────────────────────────────────────────────
+
+  app.get('/api/room/token', async (c) => {
+    if (!config.livekit.enabled) return c.json({ error: 'LiveKit not configured' }, 503);
+    const identity = c.req.query('identity') ?? `user-${randomUUID()}`;
+    try {
+      const token = await generateRoomToken(identity);
+      return c.json({ token, url: config.livekit.url, roomName: LIVEKIT_ROOM_NAME });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/room/status', async (c) => {
+    const sessionId    = getRoomSessionId();
+    const participants = config.livekit.enabled ? await getRoomParticipants() : [];
+    const msgs         = getSessionMessages(sessionId);
+    return c.json({
+      sessionId,
+      messageCount:   msgs.length,
+      livekitEnabled: config.livekit.enabled,
+      livekitUrl:     config.livekit.enabled ? config.livekit.url : null,
+      participants,
+    });
+  });
+
+  app.post('/api/room/chat', async (c) => {
+    let body: { message?: string; targetAgentIds?: string[]; roomSessionId?: string };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON body' }, 400); }
+
+    const message        = typeof body.message === 'string' ? body.message.trim() : '';
+    if (!message) return c.json({ error: 'message required' }, 400);
+
+    const targetAgentIds = Array.isArray(body.targetAgentIds) && body.targetAgentIds.length > 0
+      ? body.targetAgentIds
+      : ['all'];
+    const roomSessionId  = typeof body.roomSessionId === 'string' && body.roomSessionId
+      ? body.roomSessionId
+      : getRoomSessionId();
+
+    return streamSSE(c, async (stream) => {
+      await sendToRoom({
+        message,
+        targetAgentIds,
+        roomSessionId,
+        onEvent: async (evt) => {
+          await stream.writeSSE({ data: JSON.stringify(evt) });
+        },
+      });
+      await stream.writeSSE({ data: '[DONE]' });
+    });
   });
 }
