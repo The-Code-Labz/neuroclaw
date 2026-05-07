@@ -10,6 +10,7 @@ const BG_AVATARS = {
   config_watcher:`<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="20" cy="20" r="12" stroke="currentColor" stroke-width="2"/><circle cx="20" cy="20" r="4" stroke="currentColor" stroke-width="2"/><line x1="20" y1="4" x2="20" y2="10" stroke="currentColor" stroke-width="2"/><line x1="20" y1="30" x2="20" y2="36" stroke="currentColor" stroke-width="2"/><line x1="4" y1="20" x2="10" y2="20" stroke="currentColor" stroke-width="2"/><line x1="30" y1="20" x2="36" y2="20" stroke="currentColor" stroke-width="2"/></svg>`,
   cleanup:       `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14 6h12l2 6H12l2-6z" stroke="currentColor" stroke-width="2"/><rect x="10" y="12" width="20" height="22" rx="2" stroke="currentColor" stroke-width="2"/><line x1="16" y1="18" x2="16" y2="28" stroke="currentColor" stroke-width="2"/><line x1="20" y1="18" x2="20" y2="28" stroke="currentColor" stroke-width="2"/><line x1="24" y1="18" x2="24" y2="28" stroke="currentColor" stroke-width="2"/></svg>`,
   model_catalog: `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="6" y="6" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/><rect x="22" y="6" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/><rect x="6" y="22" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/><rect x="22" y="22" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/></svg>`,
+  stephanie:     `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="20" cy="14" r="6" stroke="currentColor" stroke-width="2"/><path d="M20 8v6l4 2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><ellipse cx="20" cy="28" rx="10" ry="5" stroke="currentColor" stroke-width="2"/><line x1="10" y1="28" x2="10" y2="34" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="30" y1="28" x2="30" y2="34" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
 };
 
 const AvatarDisplay = ({ agent, size = 56 }) => {
@@ -128,6 +129,78 @@ const BgAgentCard = ({ agent }) => {
           </div>
           <AvatarEditor agentKey={agent.key} onSaved={url => setAvatar(url)} />
         </div>
+      </div>
+    </div>
+  );
+};
+
+const StephanieAlerts = () => {
+  const [alerts, setAlerts]       = React.useState([]);
+  const [loading, setLoading]     = React.useState(true);
+  const [dismissing, setDismissing] = React.useState(null);
+
+  const load = async () => {
+    try {
+      const data = await window.NC_API.get('/api/analyst/alerts?limit=50');
+      setAlerts(Array.isArray(data) ? data : []);
+    } catch { /* silent */ }
+    setLoading(false);
+  };
+
+  React.useEffect(() => { load(); const i = setInterval(load, 15000); return () => clearInterval(i); }, []);
+
+  const dismiss = async (id) => {
+    setDismissing(id);
+    try {
+      await window.NC_API.post(`/api/analyst/alerts/${id}/dismiss`);
+      setAlerts(a => a.map(x => x.id === id ? { ...x, dismissed_at: new Date().toISOString() } : x));
+    } catch { /* silent */ }
+    setDismissing(null);
+  };
+
+  const sevColor = (s) => s === 'critical' ? 'red' : s === 'warn' ? 'amber' : 'cyan';
+  const unread = alerts.filter(a => !a.dismissed_at);
+  const dismissed = alerts.filter(a => a.dismissed_at);
+
+  return (
+    <div style={{ marginTop: 24 }}>
+      <div className="label-tiny" style={{ color: 'var(--neon)', marginBottom: 10 }}>
+        STEPHANIE · TEAM INTEL
+        {unread.length > 0 && <span className="tag amber" style={{ fontSize: 9, marginLeft: 8 }}>{unread.length} OPEN</span>}
+      </div>
+      <div className="nc-panel glow" style={{ padding: 0, overflow: 'hidden' }}>
+        {loading ? (
+          <div className="mono muted" style={{ padding: '14px 16px', fontSize: 11 }}>loading...</div>
+        ) : unread.length === 0 ? (
+          <div className="mono muted" style={{ padding: '14px 16px', fontSize: 11 }}>// all clear — no open alerts</div>
+        ) : (
+          unread.map((a, i) => (
+            <div key={a.id} style={{ padding: '12px 14px', borderBottom: i < unread.length - 1 ? '1px dashed rgba(0,183,255,0.06)' : 'none' }}>
+              <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 }}>
+                <span className={`dot ${sevColor(a.severity)} pulse`} />
+                <span className={`tag ${sevColor(a.severity)}`} style={{ fontSize: 9 }}>{a.type}</span>
+                {a.agent_id && <span className="mono muted" style={{ fontSize: 10 }}>{a.agent_id.slice(0, 8)}</span>}
+                <span className="mono muted" style={{ fontSize: 10, marginLeft: 'auto' }}>
+                  {a.created_at ? new Date(a.created_at).toLocaleString() : '—'}
+                </span>
+              </div>
+              <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.5, marginBottom: 8 }}>{a.message}</div>
+              <button
+                className="nc-btn ghost"
+                style={{ fontSize: 9, padding: '2px 8px' }}
+                disabled={dismissing === a.id}
+                onClick={() => dismiss(a.id)}
+              >
+                {dismissing === a.id ? 'dismissing...' : 'dismiss'}
+              </button>
+            </div>
+          ))
+        )}
+        {dismissed.length > 0 && (
+          <div className="mono muted" style={{ padding: '8px 14px', fontSize: 10, borderTop: '1px solid var(--line-soft)' }}>
+            {dismissed.length} dismissed alert{dismissed.length !== 1 ? 's' : ''} hidden
+          </div>
+        )}
       </div>
     </div>
   );
@@ -260,6 +333,7 @@ const Sentinel = () => {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 10 }}>
         {bgAgents.map(a => <BgAgentCard key={a.key} agent={a} />)}
       </div>
+      <StephanieAlerts />
     </div>
   );
 };
