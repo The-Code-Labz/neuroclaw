@@ -61,8 +61,8 @@ const AvatarEditor = ({ agentKey, onSaved }) => {
         alert('Failed to save avatar: ' + err.message);
       } finally { setSaving(false); }
     };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    reader.readAsDataURL(file);
   };
 
   if (!open) return <button className="nc-btn ghost" style={{ fontSize: 10, padding: '3px 8px' }} onClick={() => setOpen(true)}>Edit Avatar</button>;
