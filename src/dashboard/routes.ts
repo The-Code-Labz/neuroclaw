@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
@@ -10,6 +11,7 @@ import {
   startRun, endRun, getRun, listRuns, getRunHiveEvents,
   createApproval, getApproval, resolveApproval, listApprovals,
   getSpawnConfig, setSpawnConfig,
+  listMcpServers,
   type SessionRecord, type MessageRecord,
 } from '../db';
 import { EventEmitter } from 'events';
@@ -22,13 +24,15 @@ import { getTasks, createTask, updateTask, type TaskStatus } from '../system/tas
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
 import { spawnAgent } from '../system/spawner';
-import { getHiveEvents, getHiveErrors, hiveEvents, type HiveEvent } from '../system/hive-mind';
+import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
+import { getGeminiCliQueueLength, probeGeminiCli } from '../providers/gemini-cli';
+import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
 import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
-  type ModelTier, type ModelProvider,
+  MODEL_PROVIDERS, type ModelTier, type ModelProvider,
 } from '../system/model-catalog';
 import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour } from '../system/model-spend';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
@@ -41,6 +45,7 @@ import {
   writeSkillScript, deleteSkillScript,
   sanitizeSkillName,
 } from '../skills/skill-loader';
+import { syncSkillExports } from '../skills/exporters';
 import fs from 'fs';
 import path from 'path';
 import { runDreamCycle } from '../memory/dream-cycle';
@@ -50,6 +55,13 @@ import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
 import { sessionQueueManager } from '../system/session-queue-manager';
+import {
+  listCronJobs, getCronJob, getCronJobBySlug,
+  createCronJob, updateCronJob, deleteCronJob, listCronRuns,
+  type CronJob,
+} from '../db';
+import cron from 'node-cron';
+import { syncJob, executeJobNow, cronEvents } from '../system/cron-scheduler';
 
 // ── Approval events (module-level, shared across connections) ────────────────
 export const approvalEvents = new EventEmitter();
@@ -110,8 +122,375 @@ function extractContentText(payload: any): string | null {
   return null;
 }
 
+type CoreCheckState = 'ok' | 'warn' | 'fail' | 'off';
+
+interface CoreCheck {
+  state: CoreCheckState;
+  label: string;
+  detail: string;
+  value?: number;
+  total?: number;
+}
+
+function countSafe(db: ReturnType<typeof getDb>, sql: string): number {
+  try {
+    return (db.prepare(sql).get() as { n: number } | undefined)?.n ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+function cfgVal(db: ReturnType<typeof getDb>, key: string): string | null {
+  return (db.prepare('SELECT value FROM config_items WHERE key = ?').get(key) as { value: string } | undefined)?.value ?? null;
+}
+
+function normalizeProviderKey(provider: string | null | undefined): string {
+  const p = (provider ?? '').trim().toLowerCase();
+  if (!p || p === 'openai') return 'voidai';
+  return p;
+}
+
+function providerName(provider: string): string {
+  if (provider === 'voidai') return 'VoidAI';
+  if (provider === 'anthropic') return config.claude.backend === 'claude-cli' ? 'Claude CLI' : 'Anthropic API';
+  if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
+  if (provider === 'gemini') return 'Gemini CLI';
+  if (provider === 'mcp') return 'MCP-backed';
+  return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
+}
+
+function providerBackend(provider: string): string {
+  if (provider === 'voidai') return 'openai-compatible';
+  if (provider === 'anthropic') return config.claude.backend;
+  if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
+  if (provider === 'gemini') return 'gemini-cli';
+  if (provider === 'mcp') return 'mcp';
+  return 'custom';
+}
+
+interface ProviderSummary {
+  id: string;
+  name: string;
+  backend: string;
+  model: string;
+  status: 'online' | 'warn' | 'offline' | 'idle';
+  queue: number;
+  errors: number;
+  rate: string;
+  models: number;
+  high: number;
+  mid: number;
+  low: number;
+  agents: number;
+  configured: boolean;
+  refreshable: boolean;
+  detail?: string;
+}
+
+async function buildProviderSummaries(): Promise<ProviderSummary[]> {
+  const db = getDb();
+  const catalogRows = listCatalog({ includeUnavailable: true });
+  const providerIds = new Set<string>(MODEL_PROVIDERS);
+  const agentRows = db.prepare(`
+    SELECT provider, COUNT(*) as n
+    FROM agents
+    WHERE status = 'active'
+    GROUP BY provider
+  `).all() as Array<{ provider: string | null; n: number }>;
+
+  for (const row of catalogRows) providerIds.add(normalizeProviderKey(row.provider));
+  for (const row of agentRows) providerIds.add(normalizeProviderKey(row.provider));
+
+  const agentCounts = new Map<string, number>();
+  for (const row of agentRows) {
+    const key = normalizeProviderKey(row.provider);
+    agentCounts.set(key, (agentCounts.get(key) ?? 0) + row.n);
+  }
+
+  const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
+  const codexProbe = await probeCodexCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
+  const geminiProbe = await probeGeminiCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
+  const recentClaude429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
+
+  return Array.from(providerIds).sort((a, b) => {
+    const order = new Map<string, number>(MODEL_PROVIDERS.map((p, i) => [p, i]));
+    return (order.get(a) ?? 99) - (order.get(b) ?? 99) || a.localeCompare(b);
+  }).map(provider => {
+    const rows = catalogRows.filter(r => normalizeProviderKey(r.provider) === provider && r.is_available);
+    const counts = rows.reduce((acc, row) => {
+      acc[row.tier] = (acc[row.tier] ?? 0) + 1;
+      return acc;
+    }, { high: 0, mid: 0, low: 0 } as Record<ModelTier, number>);
+
+    let configured = rows.length > 0;
+    let status: ProviderSummary['status'] = rows.length > 0 ? 'online' : 'idle';
+    let queue = 0;
+    let errors = 0;
+    let model = rows[0]?.model_id ?? '—';
+    let detail: string | undefined;
+
+    if (provider === 'voidai') {
+      configured = !!config.voidai.apiKey.trim();
+      model = config.voidai.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = configured ? config.voidai.baseURL : 'VOIDAI_API_KEY not set';
+    } else if (provider === 'anthropic') {
+      configured = config.claude.backend === 'claude-cli' ? !!claudeProbe.ok : config.anthropic.enabled;
+      queue = getClaudeCliQueueLength();
+      errors = recentClaude429;
+      model = config.claude.backend === 'claude-cli' ? (claudeProbe.version ?? model) : model;
+      status = configured && errors === 0 ? 'online' : configured ? 'warn' : 'offline';
+      detail = config.claude.backend === 'claude-cli'
+        ? (claudeProbe.error ?? config.claude.cliCommand)
+        : (config.anthropic.enabled ? 'ANTHROPIC_API_KEY set' : 'ANTHROPIC_API_KEY not set');
+    } else if (provider === 'codex') {
+      configured = config.codex.backend === 'cli' ? !!codexProbe.ok : false;
+      queue = getCodexCliQueueLength();
+      model = config.codex.backend === 'cli' ? (codexProbe.version ?? model) : model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = config.codex.backend === 'cli'
+        ? (codexProbe.error ?? config.codex.cliCommand)
+        : 'CODEX_BACKEND=api is not wired yet';
+    } else if (provider === 'gemini') {
+      configured = !!geminiProbe.ok;
+      queue = getGeminiCliQueueLength();
+      model = geminiProbe.version ?? config.gemini.model ?? model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = geminiProbe.error ?? config.gemini.cliCommand;
+    } else if (provider === 'mcp') {
+      configured = (agentCounts.get(provider) ?? 0) > 0;
+      status = configured ? 'online' : 'idle';
+      detail = configured ? 'active MCP-backed agents' : 'no active MCP-backed agents';
+    }
+
+    return {
+      id: provider,
+      name: providerName(provider),
+      backend: providerBackend(provider),
+      model,
+      status,
+      queue,
+      errors,
+      rate: '—',
+      models: rows.length,
+      high: counts.high ?? 0,
+      mid: counts.mid ?? 0,
+      low: counts.low ?? 0,
+      agents: agentCounts.get(provider) ?? 0,
+      configured,
+      refreshable: MODEL_PROVIDERS.includes(provider as ModelProvider),
+      detail,
+    };
+  });
+}
+
+function checkScore(state: CoreCheckState): number {
+  if (state === 'ok') return 1;
+  if (state === 'warn') return 0.62;
+  if (state === 'off') return 0.35;
+  return 0;
+}
+
+function coreStateFor(score: number, checks: Record<string, CoreCheck>): 'awake' | 'degraded' | 'booting' | 'offline' {
+  if (checks.router.state === 'fail' || checks.providers.state === 'fail') return 'offline';
+  if (Object.values(checks).some(check => check.state === 'fail')) return score >= 0.55 ? 'degraded' : 'booting';
+  if (score >= 0.82) return 'awake';
+  if (score >= 0.55) return 'degraded';
+  if (score > 0.15) return 'booting';
+  return 'offline';
+}
+
+async function buildCoreStatus() {
+  const db = getDb();
+  const uptimeSec = Math.round(process.uptime());
+  const activeAgents = countSafe(db, "SELECT COUNT(*) as n FROM agents WHERE status = 'active'");
+  const permanentAgents = countSafe(db, "SELECT COUNT(*) as n FROM agents WHERE status = 'active' AND temporary = 0");
+  const activeSessions = countSafe(db, 'SELECT COUNT(*) as n FROM sessions');
+  const pendingTasks = countSafe(db, "SELECT COUNT(*) as n FROM tasks WHERE status IN ('todo','doing','review')");
+  const memories = countSafe(db, 'SELECT COUNT(*) as n FROM memory_index');
+  const memoryLastHour = countSafe(db, "SELECT COUNT(*) as n FROM memory_index WHERE created_at > datetime('now','-1 hour')");
+  const promotedMemories = countSafe(db, "SELECT COUNT(*) as n FROM memory_index WHERE vault_path IS NOT NULL AND vault_path <> ''");
+  const recent429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
+  const queueLength = getClaudeCliQueueLength();
+
+  const heartbeatRows = db.prepare(`
+    SELECT heartbeat_status, heartbeat_latency_ms, last_heartbeat_at, temporary
+    FROM agents
+    WHERE status = 'active'
+  `).all() as Array<{ heartbeat_status: string | null; heartbeat_latency_ms: number | null; last_heartbeat_at: string | null; temporary: number }>;
+  const heartbeatOk = heartbeatRows.filter(r => r.heartbeat_status === 'ok').length;
+  const heartbeatFail = heartbeatRows.filter(r => r.heartbeat_status === 'fail').length;
+  const heartbeatSkipped = heartbeatRows.filter(r => r.heartbeat_status === 'skipped').length;
+  const heartbeatUnknown = heartbeatRows.filter(r => !r.heartbeat_status).length;
+  const heartbeatLatencies = heartbeatRows
+    .map(r => typeof r.heartbeat_latency_ms === 'number' ? r.heartbeat_latency_ms : null)
+    .filter((n): n is number => n !== null);
+  const avgHeartbeatMs = heartbeatLatencies.length
+    ? Math.round(heartbeatLatencies.reduce((a, b) => a + b, 0) / heartbeatLatencies.length)
+    : null;
+
+  const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, binaryPath: null, version: null, error: (err as Error).message }));
+  const geminiProbe = await probeGeminiCli().catch(err => ({ ok: false, binaryPath: null, version: null, error: (err as Error).message }));
+  const anthropic = getAnthropicAuthStatus();
+  const claudeReady = config.claude.backend === 'claude-cli'
+    ? claudeProbe.ok
+    : !!process.env.ANTHROPIC_API_KEY?.trim();
+  const voidaiReady = !!config.voidai.apiKey.trim();
+  const geminiReady = geminiProbe.ok;
+
+  const mcpRows = listMcpServers(true);
+  const enabledMcp = mcpRows.filter(r => !!r.enabled);
+  const readyMcp = enabledMcp.filter(r => r.status === 'ready').length;
+  const errorMcp = enabledMcp.filter(r => r.status === 'error').length;
+  const totalTools = enabledMcp.reduce((sum, r) => sum + (r.status === 'ready' ? (r.tools_count || 0) : 0), 0);
+
+  const sentinel = getSentinelStatus();
+  const catalogModels = countSafe(db, 'SELECT COUNT(*) as n FROM model_catalog WHERE is_available = 1');
+  const bgTotal = 6;
+  const bgReady = [
+    sentinel.enabled,
+    config.heartbeat.enabled,
+    config.dream.enabled,
+    true, // config watcher is started with the dashboard process
+    true, // cleanup scheduler is started with the dashboard process
+    catalogModels > 0,
+  ].filter(Boolean).length;
+
+  const router: CoreCheck = activeAgents > 0
+    ? { state: 'ok', label: 'Router', detail: `${activeAgents} active agents · ${sessionQueueManager.activeCount()} active queues`, value: activeAgents }
+    : { state: 'fail', label: 'Router', detail: 'no active agents registered', value: 0 };
+
+  const providerState: CoreCheckState = claudeReady && recent429 === 0
+    ? 'ok'
+    : claudeReady || voidaiReady || geminiReady
+      ? 'warn'
+      : 'fail';
+  const providers: CoreCheck = {
+    state: providerState,
+    label: 'Providers',
+    detail: `${config.claude.backend}${claudeReady ? ' ready' : ' unavailable'} · gemini ${geminiReady ? 'ready' : 'unavailable'} · q${queueLength + getGeminiCliQueueLength()} · ${recent429} throttles`,
+    value: [claudeReady, voidaiReady, geminiReady].filter(Boolean).length,
+    total: 3,
+  };
+
+  const agentState: CoreCheckState = activeAgents === 0
+    ? 'fail'
+    : heartbeatFail > 0
+      ? 'warn'
+      : heartbeatOk > 0 || heartbeatSkipped > 0
+        ? 'ok'
+        : 'warn';
+  const agents: CoreCheck = {
+    state: agentState,
+    label: 'Agents',
+    detail: `${heartbeatOk} ok · ${heartbeatFail} fail · ${heartbeatSkipped} skipped · ${heartbeatUnknown} unknown`,
+    value: heartbeatOk + heartbeatSkipped,
+    total: activeAgents,
+  };
+
+  const memory: CoreCheck = memories > 0
+    ? { state: memoryLastHour > 0 || promotedMemories > 0 ? 'ok' : 'warn', label: 'Memory', detail: `${memories} indexed · ${promotedMemories} vaulted · ${memoryLastHour}/h`, value: memories }
+    : { state: 'off', label: 'Memory', detail: 'memory index is empty', value: 0 };
+
+  const mcp: CoreCheck = enabledMcp.length === 0
+    ? { state: 'off', label: 'Tools', detail: 'no MCP servers enabled', value: 0, total: 0 }
+    : readyMcp === 0
+      ? { state: 'fail', label: 'Tools', detail: `${readyMcp}/${enabledMcp.length} servers ready · ${totalTools} tools`, value: readyMcp, total: enabledMcp.length }
+      : readyMcp < enabledMcp.length || errorMcp > 0
+        ? { state: 'warn', label: 'Tools', detail: `${readyMcp}/${enabledMcp.length} servers ready · ${totalTools} tools`, value: readyMcp, total: enabledMcp.length }
+        : { state: 'ok', label: 'Tools', detail: `${readyMcp}/${enabledMcp.length} servers ready · ${totalTools} tools`, value: readyMcp, total: enabledMcp.length };
+
+  const background: CoreCheck = {
+    state: bgReady === bgTotal ? 'ok' : bgReady >= 4 ? 'warn' : 'fail',
+    label: 'Daemons',
+    detail: `${bgReady}/${bgTotal} schedulers enabled · sentinel ${sentinel.enabled ? 'on' : 'off'}`,
+    value: bgReady,
+    total: bgTotal,
+  };
+
+  const checks = { router, providers, agents, memory, mcp, background };
+  const weights: Record<keyof typeof checks, number> = {
+    router: 0.2,
+    providers: 0.2,
+    agents: 0.2,
+    memory: 0.15,
+    mcp: 0.15,
+    background: 0.1,
+  };
+  const score = Object.entries(checks).reduce((sum, [key, check]) => (
+    sum + checkScore(check.state) * weights[key as keyof typeof checks]
+  ), 0);
+
+  return {
+    state: coreStateFor(score, checks),
+    score: Number(score.toFixed(3)),
+    checkedAt: new Date().toISOString(),
+    uptimeSec,
+    checks,
+    actions: {
+      activeAgents,
+      permanentAgents,
+      tempAgents: activeAgents - permanentAgents,
+      activeSessions,
+      pendingTasks,
+      queuePressure: queueLength,
+      heartbeatOk,
+      heartbeatFailures: heartbeatFail,
+      heartbeatSkipped,
+      heartbeatUnknown,
+      avgHeartbeatMs,
+      mcpReady: readyMcp,
+      mcpTotal: enabledMcp.length,
+      mcpTools: totalTools,
+      recent429s: recent429,
+      memories,
+      memoryLastHour,
+      promotedMemories,
+      backgroundReady: bgReady,
+      backgroundTotal: bgTotal,
+      dreamLastRun: cfgVal(db, 'dream_last_run'),
+      catalogModels,
+      claude: {
+        backend: config.claude.backend,
+        ready: claudeReady,
+        version: claudeProbe.version,
+        error: claudeProbe.error,
+        anthropic,
+      },
+      gemini: {
+        ready: geminiReady,
+        version: geminiProbe.version,
+        error: geminiProbe.error,
+        queueLength: getGeminiCliQueueLength(),
+      },
+    },
+  };
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function registerApiRoutes(app: Hono<any>): void {
+  // ── Inbound webhooks (public — no token) ─────────────────────────────────
+  app.post('/webhooks/:slug', async (c) => {
+    const slug = c.req.param('slug');
+    const job  = getCronJobBySlug(slug);
+    if (!job)         return c.json({ error: 'not found' }, 404);
+    if (!job.enabled) return c.json({ error: 'job disabled' }, 403);
+
+    const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+
+    if (job.job_type === 'agent_message') {
+      try {
+        const cfg = JSON.parse(job.config) as { agentId?: string; message?: string; sessionId?: string };
+        cfg.message = (cfg.message ?? '') + '\n\nWebhook payload: ' + JSON.stringify(body);
+        updateCronJob(job.id, { config: JSON.stringify(cfg) });
+      } catch { /* ignore malformed config */ }
+    }
+
+    const runId = await executeJobNow(job.id, 'inbound_webhook');
+    logHive('cron_inbound_trigger', `Inbound webhook fired job "${job.name}"`, undefined, { jobId: job.id, runId, slug });
+    return c.json({ runId });
+  });
+
   // ── Auth middleware ──────────────────────────────────────────────────────
   app.use('/api/*', async (c, next) => {
     const cookie = c.req.header('cookie') ?? '';
@@ -125,8 +504,12 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/status', (c) => {
     const db = getDb();
     const anthropic = getAnthropicAuthStatus();
+    const memory = process.memoryUsage();
+    const cpu = process.cpuUsage();
     return c.json({
       status:     'online',
+      version:    process.env.npm_package_version || '1.0.0',
+      checkedAt:  new Date().toISOString(),
       model:      config.voidai.model,
       uptime:     process.uptime(),
       agents:     (db.prepare("SELECT COUNT(*) as n FROM agents WHERE status = 'active'").get() as { n: number }).n,
@@ -134,8 +517,53 @@ export function registerApiRoutes(app: Hono<any>): void {
       messages:   (db.prepare('SELECT COUNT(*) as n FROM messages').get() as { n: number }).n,
       tempAgents: (db.prepare("SELECT COUNT(*) as n FROM agents WHERE temporary = 1 AND status = 'active'").get() as { n: number }).n,
       parallelSessions: sessionQueueManager.activeCount(),
+      process: {
+        pid: process.pid,
+        memory: {
+          rssMb:      Math.round(memory.rss / 1024 / 1024),
+          heapUsedMb: Math.round(memory.heapUsed / 1024 / 1024),
+          heapTotalMb: Math.round(memory.heapTotal / 1024 / 1024),
+          externalMb: Math.round(memory.external / 1024 / 1024),
+        },
+        cpuMicros: {
+          user:   cpu.user,
+          system: cpu.system,
+        },
+      },
       anthropic,
     });
+  });
+
+  app.get('/api/core/status', async (c) => {
+    try {
+      return c.json(await buildCoreStatus());
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/core/wake', async (c) => {
+    const results = await Promise.allSettled([
+      runHeartbeats(),
+      runSentinelScan(),
+      (async () => {
+        const { probeAll } = await import('../mcp/mcp-registry');
+        await probeAll(true);
+        return { ok: true };
+      })(),
+      refreshCatalog('anthropic'),
+      refreshCatalog('codex'),
+      refreshCatalog('gemini'),
+      config.voidai.apiKey.trim() ? refreshCatalog('voidai') : Promise.resolve({ added: 0, updated: 0, missing: 0 }),
+    ]);
+    const labels = ['heartbeat', 'sentinel', 'mcp', 'catalogAnthropic', 'catalogCodex', 'catalogGemini', 'catalogVoidai'];
+    const actions = Object.fromEntries(results.map((r, i) => [
+      labels[i],
+      r.status === 'fulfilled'
+        ? { ok: true, result: r.value }
+        : { ok: false, error: (r.reason as Error)?.message ?? String(r.reason) },
+    ]));
+    return c.json({ ok: results.every(r => r.status === 'fulfilled'), actions, core: await buildCoreStatus() });
   });
 
   // ── Claude backend status ────────────────────────────────────────────────
@@ -161,6 +589,50 @@ export function registerApiRoutes(app: Hono<any>): void {
       auth:              getAnthropicAuthStatus(),
       throttled1h:       recent429,
     });
+  });
+
+  app.get('/api/gemini/status', async (c) => {
+    const probe = await probeGeminiCli();
+    return c.json({
+      cliCommand:       config.gemini.cliCommand,
+      cliBinaryFound:   probe.ok,
+      cliVersion:       probe.version,
+      cliError:         probe.error,
+      model:            config.gemini.model,
+      timeoutMs:        config.gemini.timeoutMs,
+      concurrencyLimit: config.gemini.concurrencyLimit,
+      queueLength:      getGeminiCliQueueLength(),
+    });
+  });
+
+  // ── Provider summaries ──────────────────────────────────────────────────
+  app.get('/api/providers', async (c) => {
+    try {
+      return c.json(await buildProviderSummaries());
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/providers/refresh', async (c) => {
+    const requested = c.req.query('provider');
+    const providers = requested
+      ? [requested]
+      : [...MODEL_PROVIDERS];
+
+    const invalid = providers.filter(p => !MODEL_PROVIDERS.includes(p as ModelProvider));
+    if (invalid.length > 0) {
+      return c.json({ error: `Unsupported provider: ${invalid.join(', ')}` }, 400);
+    }
+
+    const results = await Promise.allSettled(providers.map(provider => refreshCatalog(provider as ModelProvider)));
+    const refreshed = Object.fromEntries(results.map((result, index) => [
+      providers[index],
+      result.status === 'fulfilled'
+        ? { ok: true, ...result.value }
+        : { ok: false, error: (result.reason as Error)?.message ?? String(result.reason) },
+    ]));
+    return c.json({ ok: results.every(r => r.status === 'fulfilled'), refreshed, providers: await buildProviderSummaries() });
   });
 
   // ── Sessions / Messages ──────────────────────────────────────────────────
@@ -277,7 +749,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
 
     const provider    = body.provider ?? 'openai';
-    const defaultModel = provider === 'anthropic' ? 'claude-sonnet-4-6' : config.voidai.model;
+    const defaultModel = provider === 'anthropic'
+      ? 'claude-sonnet-4-6'
+      : provider === 'gemini'
+        ? config.gemini.model
+        : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),
@@ -942,6 +1418,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         scripts:     scripts.length > 0 ? scripts : undefined,
         always_on:   body.always_on === true,
       });
+      await syncSkillExports();
       return c.json(summary, 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
@@ -960,6 +1437,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         tools:       Array.isArray(body.tools)    ? body.tools    : undefined,
         always_on:   typeof body.always_on === 'boolean' ? body.always_on : undefined,
       });
+      await syncSkillExports();
       return c.json(summary);
     } catch (err) {
       const msg = (err as Error).message;
@@ -977,6 +1455,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (!getSkill(name)) return c.json({ error: `skill "${name}" not found` }, 404);
     try {
       const summary = updateSkill(name, { always_on: body.enabled });
+      await syncSkillExports();
       return c.json(summary);
     } catch (err) {
       const msg = (err as Error).message;
@@ -985,9 +1464,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
-  app.delete('/api/skills/:name', (c) => {
+  app.delete('/api/skills/:name', async (c) => {
     try {
       deleteSkill(c.req.param('name'));
+      await syncSkillExports();
       return c.json({ ok: true });
     } catch (err) {
       const msg = (err as Error).message;
@@ -1085,6 +1565,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         scripts:     scripts.length > 0 ? scripts : undefined,
         always_on:   alwaysOn,
       });
+      await syncSkillExports();
       return c.json(summary, 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
@@ -1215,6 +1696,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       // Always bust the cache so the next /api/skills tick sees any new files.
       clearSkillCache();
     }
+    await syncSkillExports();
 
     const duration_ms = Date.now() - startedAt;
     const command = [bin, ...argv].join(' ');
@@ -1270,6 +1752,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         tools:       ['run_skill_script'],
         scripts:     [{ filename: body.filename, content: body.content }],
       });
+      await syncSkillExports();
       return c.json(summary, 201);
     } catch (err) {
       return c.json({ error: (err as Error).message }, 400);
@@ -1300,6 +1783,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
     try {
       const result = writeSkillScript(name, body.filename, body.content);
+      await syncSkillExports();
       return c.json({ ok: true, ...result });
     } catch (err) {
       const msg = (err as Error).message;
@@ -1308,9 +1792,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
-  app.delete('/api/skills/:name/scripts/:filename', (c) => {
+  app.delete('/api/skills/:name/scripts/:filename', async (c) => {
     try {
       deleteSkillScript(c.req.param('name'), c.req.param('filename'));
+      await syncSkillExports();
       return c.json({ ok: true });
     } catch (err) {
       const msg = (err as Error).message;
@@ -2189,6 +2674,123 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       });
     } catch (err) {
       return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
+  // ── Automation (Cron Jobs + Webhooks) ─────────────────────────────────────
+  // NOTE: /api/crons/stream must be registered BEFORE /api/crons/:id so Hono
+  // does not treat "stream" as an ID parameter.
+  app.get('/api/crons/stream', (c) => {
+    return streamSSE(c, async (stream) => {
+      await stream.writeSSE({ data: JSON.stringify({ type: 'connected' }) });
+
+      const onStarted = async (d: unknown) => {
+        try { await stream.writeSSE({ event: 'run_started', data: JSON.stringify(d) }); } catch { /* closed */ }
+      };
+      const onChunk = async (d: unknown) => {
+        try { await stream.writeSSE({ event: 'run_chunk', data: JSON.stringify(d) }); } catch { /* closed */ }
+      };
+      const onDone = async (d: unknown) => {
+        try { await stream.writeSSE({ event: 'run_done', data: JSON.stringify(d) }); } catch { /* closed */ }
+      };
+      const onError = async (d: unknown) => {
+        try { await stream.writeSSE({ event: 'run_error', data: JSON.stringify(d) }); } catch { /* closed */ }
+      };
+
+      cronEvents.on('run_started', onStarted);
+      cronEvents.on('run_chunk',   onChunk);
+      cronEvents.on('run_done',    onDone);
+      cronEvents.on('run_error',   onError);
+
+      const pingId = setInterval(async () => {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
+        catch { clearInterval(pingId); }
+      }, 20000);
+
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          cronEvents.off('run_started', onStarted);
+          cronEvents.off('run_chunk',   onChunk);
+          cronEvents.off('run_done',    onDone);
+          cronEvents.off('run_error',   onError);
+          clearInterval(pingId);
+          resolve();
+        });
+      });
+    });
+  });
+
+  app.get('/api/crons', (c) => {
+    const typeQ    = c.req.query('type')    ?? undefined;
+    const enabledQ = c.req.query('enabled') ?? undefined;
+    const enabled  = enabledQ === undefined ? undefined : enabledQ !== 'false' && enabledQ !== '0';
+    return c.json(listCronJobs(typeQ, enabled));
+  });
+
+  app.post('/api/crons', async (c) => {
+    let body: Partial<CronJob> & { enable_inbound?: boolean | string };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    if (!body.name)     return c.json({ error: 'name required' }, 400);
+    if (!body.job_type) return c.json({ error: 'job_type required' }, 400);
+    if (body.schedule && !cron.validate(body.schedule)) return c.json({ error: 'invalid cron expression' }, 400);
+    const inbound_slug = (body.enable_inbound === true || body.enable_inbound === 'true') ? randomUUID() : null;
+    const job = createCronJob({
+      name:                    body.name,
+      description:             body.description ?? null,
+      schedule:                body.schedule    ?? null,
+      enabled:                 body.enabled !== undefined && body.enabled !== null ? (body.enabled as unknown as number) : 1,
+      job_type:                body.job_type,
+      config:                  typeof body.config === 'string' ? body.config : JSON.stringify(body.config ?? {}),
+      inbound_slug,
+      on_complete_webhook_url: body.on_complete_webhook_url ?? null,
+      created_by:              body.created_by ?? 'user',
+      last_run_at:             null,
+      next_run_at:             null,
+    });
+    syncJob(job.id);
+    logHive('cron_job_created', `Cron job "${job.name}" created`, undefined, { jobId: job.id, type: job.job_type });
+    return c.json(job, 201);
+  });
+
+  app.patch('/api/crons/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!getCronJob(id)) return c.json({ error: 'not found' }, 404);
+    let body: Partial<CronJob>;
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    if (body.schedule && !cron.validate(body.schedule)) return c.json({ error: 'invalid cron expression' }, 400);
+    const updated = updateCronJob(id, body);
+    syncJob(id);
+    logHive('cron_job_updated', `Cron job "${updated?.name}" updated`, undefined, { jobId: id });
+    return c.json(updated);
+  });
+
+  app.delete('/api/crons/:id', (c) => {
+    const id  = c.req.param('id');
+    const job = getCronJob(id);
+    if (!job) return c.json({ error: 'not found' }, 404);
+    deleteCronJob(id);
+    syncJob(id);
+    logHive('cron_job_deleted', `Cron job "${job.name}" deleted`, undefined, { jobId: id });
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/crons/:id/runs', (c) => {
+    const id    = c.req.param('id');
+    const limit = Math.min(parseInt(c.req.query('limit') ?? '50', 10) || 50, 200);
+    if (!getCronJob(id)) return c.json({ error: 'not found' }, 404);
+    return c.json(listCronRuns(id, limit));
+  });
+
+  app.post('/api/crons/:id/trigger', async (c) => {
+    const id  = c.req.param('id');
+    const job = getCronJob(id);
+    if (!job) return c.json({ error: 'not found' }, 404);
+    try {
+      const runId = await executeJobNow(id, 'manual');
+      logHive('cron_inbound_trigger', `Cron job "${job.name}" manually triggered`, undefined, { jobId: id, runId });
+      return c.json({ ok: true, runId });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
     }
   });
 }

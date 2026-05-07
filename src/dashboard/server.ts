@@ -11,6 +11,8 @@ import { getDashboardHTML } from './html';
 import { registerApiRoutes } from './routes';
 import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
+import { ensureGeminiMcpRegistered } from '../system/gemini-config-writer';
+import { syncSkillExports } from '../skills/exporters';
 import { startDiscordBotManager } from '../integrations/discord-bot';
 import { startConfigWatcher } from '../system/config-watcher';
 import { startCleanupScheduler } from '../system/cleanup';
@@ -19,6 +21,7 @@ import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
+import { startCronScheduler } from '../system/cron-scheduler';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 
 // TODO [Discord bot]: Replace or augment this server with a Discord.js client
@@ -194,7 +197,7 @@ app.get('/uploads/*', (c) => {
 
 registerApiRoutes(app);
 
-// Streamable-HTTP MCP endpoint for external runtimes (Codex CLI, etc).
+// Streamable-HTTP MCP endpoint for external runtimes (Codex/Gemini CLI, etc).
 // Both POST (RPC requests) and GET (SSE response stream) are handled by the
 // same transport on the same path.
 app.all('/mcp', handleMcpRequest);
@@ -212,10 +215,15 @@ serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, 
   startDreamScheduler();
   startHeartbeatScheduler();
   startSentinel();
+  startCronScheduler();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
   // sessions can discover NeuroClaw tools.
   ensureCodexMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
     .catch((err: unknown) => logger.warn('codex MCP registration failed', { err: (err as Error).message }));
+  ensureGeminiMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
+    .catch((err: unknown) => logger.warn('gemini MCP registration failed', { err: (err as Error).message }));
+  syncSkillExports({ refresh: true })
+    .catch((err: unknown) => logger.warn('skill export sync failed', { err: (err as Error).message }));
   // Multi-bot Discord manager — reads `discord_bots` table, spawns one
   // gateway client per enabled row, polls every 30s for adds/removes.
   startDiscordBotManager()
