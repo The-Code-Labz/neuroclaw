@@ -1,6 +1,6 @@
 // Manual Skills loader.
 //
-// Walks .claude/skills/*/SKILL.md, parses YAML frontmatter, exposes:
+// Walks supported skill roots, parses YAML frontmatter, exposes:
 //   listSkills()              → catalog of available skills
 //   getSkill(name)            → one skill record
 //   buildSkillsBlock(names)   → markdown block to append to a system prompt
@@ -9,9 +9,11 @@
 // list of skills via agents.skills (JSON array of names). Their bodies are
 // appended to the system prompt at the start of every chat turn.
 //
-// Two roots are searched, in order:
+// Skill roots are searched, in order:
 //   1. <project>/.claude/skills/    — project-local skills (checked into the repo)
 //   2. ~/.claude/skills/            — user-global skills (Claude CLI default)
+//   3. <project>/.agents/skills/    — installed skills from cross-agent packs
+//   4. Claude plugin / marketplace skill bundles
 // Project-local wins on name collision.
 
 import fs from 'fs';
@@ -26,7 +28,7 @@ export interface SkillRecord {
   tools:       string[];        // allowed tool names; not enforced yet — informational
   scripts:     string[];        // executable scripts in <skill>/scripts/ exposed via run_skill_script
   body:        string;          // markdown body (everything after the second `---`)
-  source:      'project' | 'user' | 'plugin' | 'marketplace';
+  source:      SkillSource;
   path:        string;          // absolute path to SKILL.md
   dir:         string;          // absolute path to skill folder
   always_on:   boolean;         // when true, injected into every agent's prompt regardless of agents.skills
@@ -34,8 +36,11 @@ export interface SkillRecord {
   plugin?:     string;
 }
 
+export type SkillSource = 'project' | 'user' | 'installed' | 'plugin' | 'marketplace';
+
 const PROJECT_ROOT  = path.resolve(process.cwd(), '.claude/skills');
 const USER_ROOT     = path.join(os.homedir(), '.claude', 'skills');
+const INSTALLED_ROOT = path.resolve(process.cwd(), '.agents/skills');
 const PLUGINS_INDEX = path.join(os.homedir(), '.claude', 'plugins', 'installed_plugins.json');
 
 // Skill names: lowercase letters, digits, dash. Must be one segment, ≤ 64 chars.
@@ -112,7 +117,7 @@ function parseFrontmatter(raw: string): { fields: Record<string, unknown>; body:
   return { fields, body };
 }
 
-function readSkillFile(absPath: string, source: 'project' | 'user' | 'plugin' | 'marketplace', plugin?: string): SkillRecord | null {
+function readSkillFile(absPath: string, source: SkillSource, plugin?: string): SkillRecord | null {
   try {
     const raw = fs.readFileSync(absPath, 'utf-8');
     const { fields, body } = parseFrontmatter(raw);
@@ -159,7 +164,7 @@ function readSkillFile(absPath: string, source: 'project' | 'user' | 'plugin' | 
   }
 }
 
-function walkSkills(root: string, source: 'project' | 'user', acc: Map<string, SkillRecord>): void {
+function walkSkills(root: string, source: 'project' | 'user' | 'installed', acc: Map<string, SkillRecord>): void {
   if (!fs.existsSync(root)) return;
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(root, { withFileTypes: true }); }
@@ -255,11 +260,12 @@ function walkMarketplaceSkills(acc: Map<string, SkillRecord>): void {
 function refreshCache(): Map<string, SkillRecord> {
   const map = new Map<string, SkillRecord>();
   // Order matters — first writer wins on name collision. Priority:
-  //   project > user > installed-plugin > marketplace
+  //   project > user > installed > installed-plugin > marketplace
   // So a user can shadow any plugin skill by dropping a SKILL.md with the
   // same name into .claude/skills/ or ~/.claude/skills/.
   walkSkills(PROJECT_ROOT, 'project', map);
   walkSkills(USER_ROOT,    'user',    map);
+  walkSkills(INSTALLED_ROOT, 'installed', map);
   walkInstalledPlugins(map);
   walkMarketplaceSkills(map);
   cache = map;
@@ -386,7 +392,7 @@ export interface SkillSummary {
   description: string;
   path:        string;
   scripts:     string[];
-  source:      'project' | 'user' | 'plugin' | 'marketplace';
+  source:      SkillSource;
   always_on:   boolean;
   /** "<plugin>@<marketplace>" identifier for plugin/marketplace-sourced skills. Undefined otherwise. */
   plugin?:     string;

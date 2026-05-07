@@ -10,6 +10,7 @@
 //   - Anthropic-API agents   → ping via Anthropic SDK. Cheap.
 //   - Claude-CLI agents      → SKIPPED by default (would burn subscription
 //                              quota every interval). Set HEARTBEAT_SKIP_CLAUDE_CLI=false to override.
+//   - Codex/Gemini CLI agents → skipped by default for subscription quota.
 
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -164,6 +165,9 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   // Codex CLI agents also use subscription auth — skip heartbeats by default.
   if (agent.provider === 'codex' && config.codex.backend === 'cli') {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'codex-cli backend (subscription quota)');
+  }
+  if (agent.provider === 'gemini') {
+    return record(agent, 'skipped', Date.now() - t0, undefined, 'gemini-cli backend (subscription quota)');
   }
 
   const model = pickModelFor(agent);

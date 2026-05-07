@@ -8,7 +8,8 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export type ModelProvider = 'voidai' | 'anthropic' | 'codex';
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini'] as const;
+export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
   id:                  string;
@@ -134,6 +135,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'voidai')    return refreshVoidAi();
   if (provider === 'anthropic') return refreshAnthropic();
   if (provider === 'codex')     return refreshCodex();
+  if (provider === 'gemini')    return refreshGemini();
   return { added: 0, updated: 0, missing: 0 };
 }
 
@@ -186,6 +188,21 @@ async function refreshCodex(): Promise<{ added: number; updated: number; missing
     'gpt-5.2',
   ];
   return upsertSeen('codex', ids);
+}
+
+async function refreshGemini(): Promise<{ added: number; updated: number; missing: number }> {
+  // Gemini CLI exposes model selection through CLI flags rather than a stable
+  // local list endpoint. Seed common CLI-capable models so tier routing and
+  // dashboard pickers can work without calling Google APIs.
+  const ids = [
+    'gemini-3-pro',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-1.5-pro',
+    'gemini-1.5-flash',
+  ];
+  return upsertSeen('gemini', ids);
 }
 
 function upsertSeen(provider: string, modelIds: string[]): { added: number; updated: number; missing: number } {
@@ -310,10 +327,12 @@ export function stopCatalogRefresh(): void {
 }
 
 async function runAll(): Promise<void> {
-  if (config.voidai.apiKey) {
-    try { await refreshCatalog('voidai'); } catch (err) { logger.warn('catalog refresh failed', { provider: 'voidai', err: (err as Error).message }); }
+  for (const provider of MODEL_PROVIDERS) {
+    if (provider === 'voidai' && !config.voidai.apiKey) continue;
+    try {
+      await refreshCatalog(provider);
+    } catch (err) {
+      logger.warn('catalog refresh failed', { provider, err: (err as Error).message });
+    }
   }
-  // Anthropic + Codex are seeded lists — refresh just keeps timestamps current.
-  try { await refreshCatalog('anthropic'); } catch (err) { logger.warn('catalog refresh failed', { provider: 'anthropic', err: (err as Error).message }); }
-  try { await refreshCatalog('codex');     } catch (err) { logger.warn('catalog refresh failed', { provider: 'codex',     err: (err as Error).message }); }
 }

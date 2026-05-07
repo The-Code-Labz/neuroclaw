@@ -40,6 +40,7 @@ import {
   listSkills, getSkill, createSkill, updateSkill, deleteSkill,
   writeSkillScript, deleteSkillScript, getSkillScriptPath,
 } from '../skills/skill-loader';
+import { syncSkillExports } from '../skills/exporters';
 import { runSkillScript } from '../system/skill-runner';
 import { createTask, updateTask, getTasks, archiveTask, type AppTask, type PriorityLevel, type TaskStatus } from '../system/task-manager';
 import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
@@ -931,7 +932,7 @@ export const registry: ToolDef[] = [
   // so an attacker-controlled arg string can't inject more commands.
   {
     name:        'list_skills',
-    description: 'List every skill registered on disk (project-local + user-global). Returns name, description, source, and the scripts each skill exposes. Pass include_body=true to also get the markdown body of each skill.',
+    description: 'List every skill registered on disk (project-local, user-global, installed skill packs, plugins, and marketplaces). Returns name, description, source, and the scripts each skill exposes. Pass include_body=true to also get the markdown body of each skill.',
     schema:      S.listSkillsSchema,
     shape:       S.listSkillsShape,
     handler: async (args) => {
@@ -950,7 +951,7 @@ export const registry: ToolDef[] = [
   },
   {
     name:        'run_skill_script',
-    description: 'Execute a script bundled with a skill (under .claude/skills/<skill>/scripts/<file>). Interpreter is chosen by extension: .py → python3, .sh → bash, .js/.mjs/.cjs → node, .ts → tsx, otherwise the file itself (must be +x with a shebang). Stdin and timeout are capped. Sensitive env vars (API keys, tokens) are scrubbed before spawn. Use list_skills to discover what\'s available; use manage_skill_script to author new scripts.',
+    description: 'Execute a script bundled with a skill (under that skill\'s scripts/<file> folder). Interpreter is chosen by extension: .py → python3, .sh → bash, .js/.mjs/.cjs → node, .ts → tsx, otherwise the file itself (must be +x with a shebang). Stdin and timeout are capped. Sensitive env vars (API keys, tokens) are scrubbed before spawn. Use list_skills to discover what\'s available; use manage_skill_script to author new project-local scripts.',
     schema:      S.runSkillScriptSchema,
     shape:       S.runSkillScriptShape,
     handler: async (args, ctx) => {
@@ -994,6 +995,7 @@ export const registry: ToolDef[] = [
           });
           logHive('skill_created', `Skill "${summary.name}" created with ${summary.scripts.length} script(s)`, ctx.agentId ?? undefined,
             { skill: summary.name, scripts: summary.scripts });
+          await syncSkillExports();
           return { ok: true, skill: summary, message: `Skill "${summary.name}" created. Every agent now has it in their tool catalog (via list_skills + run_skill_script).` };
         }
         if (args.action === 'update') {
@@ -1004,11 +1006,13 @@ export const registry: ToolDef[] = [
             tools:       args.tools,
           });
           logHive('skill_updated', `Skill "${summary.name}" updated`, ctx.agentId ?? undefined, { skill: summary.name });
+          await syncSkillExports();
           return { ok: true, skill: summary };
         }
         if (args.action === 'delete') {
           deleteSkill(args.name);
           logHive('skill_deleted', `Skill "${args.name}" deleted`, ctx.agentId ?? undefined, { skill: args.name });
+          await syncSkillExports();
           return { ok: true, deleted: args.name };
         }
         return { ok: false, error: `unknown action "${args.action}"` };
@@ -1029,12 +1033,14 @@ export const registry: ToolDef[] = [
           const result = writeSkillScript(args.skill_name, args.filename, args.content);
           logHive('skill_script_written', `Script ${args.filename} written to skill "${args.skill_name}" (${result.bytes} bytes)`,
             ctx.agentId ?? undefined, { skill: args.skill_name, filename: args.filename, bytes: result.bytes });
+          await syncSkillExports();
           return { ok: true, path: result.path, bytes: result.bytes };
         }
         if (args.action === 'delete') {
           deleteSkillScript(args.skill_name, args.filename);
           logHive('skill_script_deleted', `Script ${args.filename} deleted from skill "${args.skill_name}"`,
             ctx.agentId ?? undefined, { skill: args.skill_name, filename: args.filename });
+          await syncSkillExports();
           return { ok: true, deleted: args.filename };
         }
         return { ok: false, error: `unknown action "${args.action}"` };
@@ -1215,6 +1221,86 @@ export const registry: ToolDef[] = [
       } catch (err) {
         return { ok: false, error: (err as Error).message };
       }
+    },
+  },
+
+  // ── Automation: cron + webhooks ──────────────────────────────────────────
+  {
+    name:        'schedule_job',
+    description: 'Create a scheduled automation job. Supports: agent_message (run an agent on a cron), outbound_webhook (POST to a URL), shell_command (run a shell command), n8n_workflow (trigger an n8n workflow). Logs to Hive Mind.',
+    schema:      S.scheduleJobSchema,
+    shape:       S.scheduleJobShape,
+    handler: async (args, ctx) => {
+      const { createCronJob } = await import('../db');
+      const { syncJob }       = await import('../system/cron-scheduler');
+      const { randomUUID }    = await import('crypto');
+      const inbound_slug      = args.enable_inbound ? randomUUID() : null;
+      const job = createCronJob({
+        name: args.name, description: args.description ?? null,
+        schedule: args.schedule ?? null, enabled: 1, job_type: args.job_type,
+        config: args.config, inbound_slug,
+        on_complete_webhook_url: args.on_complete_webhook_url ?? null,
+        created_by: ctx.agentId ?? 'agent',
+        last_run_at: null, next_run_at: null,
+      });
+      syncJob(job.id);
+      logHive('cron_job_created', `Agent scheduled job "${args.name}" (${args.job_type})`, ctx.agentId ?? undefined, { jobId: job.id });
+      return { ok: true, jobId: job.id, inbound_slug: job.inbound_slug };
+    },
+  },
+  {
+    name:        'list_jobs',
+    description: 'List all scheduled automation jobs, optionally filtered by type or enabled status.',
+    schema:      S.listJobsSchema,
+    shape:       S.listJobsShape,
+    handler: async (args) => {
+      const { listCronJobs } = await import('../db');
+      return listCronJobs(args.type, args.enabled);
+    },
+  },
+  {
+    name:        'update_job',
+    description: 'Update fields on an existing scheduled job. Changes take effect immediately (scheduler is resynced).',
+    schema:      S.updateJobSchema,
+    shape:       S.updateJobShape,
+    handler: async (args, ctx) => {
+      const { updateCronJob } = await import('../db');
+      const { syncJob }       = await import('../system/cron-scheduler');
+      const { job_id, ...fields } = args;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const patch: Record<string, any> = { ...fields };
+      if (typeof fields.enabled === 'boolean') patch.enabled = fields.enabled ? 1 : 0;
+      const updated = updateCronJob(job_id, patch);
+      if (!updated) return { ok: false, error: 'job not found' };
+      syncJob(job_id);
+      logHive('cron_job_updated', `Agent updated job "${updated.name}"`, ctx.agentId ?? undefined, { jobId: job_id });
+      return { ok: true, job: updated };
+    },
+  },
+  {
+    name:        'delete_job',
+    description: 'Delete a scheduled automation job. The job is immediately unregistered from the scheduler.',
+    schema:      S.deleteJobSchema,
+    shape:       S.deleteJobShape,
+    handler: async (args, ctx) => {
+      const { getCronJob, deleteCronJob } = await import('../db');
+      const { syncJob }                   = await import('../system/cron-scheduler');
+      const job = getCronJob(args.job_id);
+      if (!job) return { ok: false, error: 'job not found' };
+      deleteCronJob(args.job_id);
+      syncJob(args.job_id);
+      logHive('cron_job_deleted', `Agent deleted job "${job.name}"`, ctx.agentId, { jobId: args.job_id });
+      return { ok: true };
+    },
+  },
+  {
+    name:        'get_job_runs',
+    description: 'Retrieve run history for a specific automation job, including output, status, and duration.',
+    schema:      S.getJobRunsSchema,
+    shape:       S.getJobRunsShape,
+    handler: async (args) => {
+      const { listCronRuns } = await import('../db');
+      return listCronRuns(args.job_id, args.limit ?? 20);
     },
   },
 ];

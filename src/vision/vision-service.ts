@@ -108,10 +108,11 @@ export function modelSupportsVision(provider: string | null | undefined, model: 
     return /^claude-(3|3\.5|3\.7|4|sonnet-4|opus-4|haiku-4)/.test(m);
   }
 
-  // Codex via subscription has flaky multi-modal support — keep it on
+  // CLI providers have flaky multi-modal support in headless mode — keep them on
   // preprocess by default. Returning false here makes 'auto' resolve to
   // preprocess; users can override per-agent with vision_mode='native'.
   if (p === 'codex') return false;
+  if (p === 'gemini') return false;
 
   return false;
 }
