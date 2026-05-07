@@ -13,7 +13,6 @@ import {
   getSpawnConfig, setSpawnConfig,
   listMcpServers,
   listAnalystAlerts, dismissAnalystAlert,
-  type AnalystAlert,
   type SessionRecord, type MessageRecord,
 } from '../db';
 import { EventEmitter } from 'events';
@@ -1392,9 +1391,9 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({ ok: true });
   });
 
-  app.post('/api/analyst/run', (c) => {
+  app.post('/api/analyst/run', async (c) => {
     try {
-      runStephanieAnalysis();
+      await runStephanieAnalysis();
       return c.json({ ok: true });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
