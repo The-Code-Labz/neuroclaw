@@ -1,6 +1,6 @@
 type QueueTask<T> = () => Promise<T>;
 
-class AsyncQueue {
+export class AsyncQueue {
   private readonly pending: Array<() => void> = [];
   private running = false;
 

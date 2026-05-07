@@ -536,6 +536,11 @@ function runMigrations(database: Database.Database): void {
     // existing bots gain voice channel capability without manual config.
     // Set to 0 to keep a bot text-only even when voice routes are configured.
     'ALTER TABLE discord_bots ADD COLUMN voice_channel_enabled INTEGER DEFAULT 1',
+
+    // v2.5: attribute hive_mind events to their originating session so
+    // getCrossSessionContext() can query an agent's parallel session activity.
+    'ALTER TABLE hive_mind ADD COLUMN session_id TEXT',
+    'CREATE INDEX IF NOT EXISTS idx_hive_session ON hive_mind(session_id)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
