@@ -242,6 +242,12 @@ export const config = {
         defaultVoiceId: process.env.ELEVENLABS_DEFAULT_VOICE_ID?.trim() || '',
         model:          process.env.ELEVENLABS_MODEL?.trim()            || 'eleven_turbo_v2_5',
       },
+      deepgram: {
+        enabled: !!(process.env.DEEPGRAM_API_KEY?.trim()),
+        apiKey:  process.env.DEEPGRAM_API_KEY?.trim() ?? '',
+        baseURL: process.env.DEEPGRAM_BASE_URL?.trim() || 'https://api.deepgram.com/v1',
+        model:   process.env.DEEPGRAM_MODEL?.trim()   || 'nova-3',
+      },
       // Hard cap on uploaded audio (transcription) and on text length (TTS) to avoid runaway spend.
       maxFileMb:    parseInt(process.env.AUDIO_MAX_MB        ?? '25',   10),
       maxTtsChars:  parseInt(process.env.AUDIO_MAX_TTS_CHARS ?? '4000', 10),
