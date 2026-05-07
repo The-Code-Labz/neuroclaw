@@ -65,8 +65,11 @@ const BotLogPanel = ({ botId, botName }) => {
 
   const levelColor = (lvl) => ({ ERROR: 'var(--danger)', WARN: 'var(--amber)', DEBUG: 'var(--muted)' }[lvl] || 'var(--neon-2)');
 
-  const cleanMsg = (msg) =>
-    msg.replace(/ \{[\s\S]*\}$/, '').replace(/^discord-(?:bot|voice):\s*/, '');
+  const cleanMsg = (msg) => {
+    const j = msg.lastIndexOf(' {');
+    const stripped = j >= 0 ? msg.slice(0, j) : msg;
+    return stripped.replace(/^discord-(?:bot|voice):\s*/, '');
+  };
 
   return (
     <div style={{ marginTop: 10, borderTop: '1px solid var(--border)', paddingTop: 10 }}>
@@ -112,6 +115,7 @@ const Channels = () => {
   const [adding, setAdding]   = React.useState(false);
   const [newBot, setNewBot]   = React.useState({ name: '', token: '', default_agent: '', application_id: '' });
   const [expanded, setExpanded] = React.useState({});       // bot_id → bool
+  const [logsOpen, setLogsOpen] = React.useState({});       // bot_id → bool
   const [newRoute, setNewRoute] = React.useState({});       // bot_id → { channel_id, agent }
   const [guildLists, setGuildLists] = React.useState({});   // bot_id → guilds[] from /api/discord/bots/:id/guilds
   const [guildErr, setGuildErr]     = React.useState({});   // bot_id → error string
@@ -324,6 +328,9 @@ const Channels = () => {
               <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => setExpanded(p => ({ ...p, [bot.id]: !p[bot.id] }))}>
                 {expanded[bot.id] ? 'Hide routes' : 'Routes'}
               </button>
+              <button className="nc-btn ghost" style={{ fontSize: 10, color: logsOpen[bot.id] ? 'var(--neon-2)' : undefined }} onClick={() => setLogsOpen(p => ({ ...p, [bot.id]: !p[bot.id] }))}>
+                {logsOpen[bot.id] ? 'Logs ▲' : 'Logs ▼'}
+              </button>
               <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => toggleEnabled(bot)}>
                 {bot.enabled ? 'Disable' : 'Enable'}
               </button>
@@ -340,6 +347,10 @@ const Channels = () => {
               <button className="nc-btn ghost" style={{ fontSize: 10, color: 'var(--danger)' }} onClick={() => deleteBot(bot)}>×</button>
             </div>
           </div>
+
+          {logsOpen[bot.id] && (
+            <BotLogPanel botId={bot.id} botName={bot.name} />
+          )}
 
           {expanded[bot.id] && (
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
