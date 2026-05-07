@@ -45,7 +45,7 @@ import fs from 'fs';
 import path from 'path';
 import { runDreamCycle } from '../memory/dream-cycle';
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
-import { getTaskMonitorStatus } from '../system/task-monitor';
+import { getSentinelStatus } from '../system/sentinel';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
@@ -746,9 +746,9 @@ export function registerApiRoutes(app: Hono<any>): void {
     });
   });
 
-  // ── Task Monitor status ──────────────────────────────────────────────────
+  // ── Sentinel status ──────────────────────────────────────────────────────
   app.get('/api/task-monitor/status', (c) => {
-    return c.json(getTaskMonitorStatus());
+    return c.json(getSentinelStatus());
   });
 
   // ── Skills catalog (manual selection, no auto-routing) ─────────────────

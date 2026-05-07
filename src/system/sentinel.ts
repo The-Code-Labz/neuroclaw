@@ -1,0 +1,444 @@
+// Sentinel — background task manager agent.
+//
+// Escalation ladder per stale task:
+//   Level 0 → 1: check_in_with_agent  (sends ephemeral LLM message, records reply)
+//   Level 1 → 2: request_reassignment (asks Alfred to pick best agent via LLM)
+//   Level 2 → 3: mark_blocked         (logs sentinel_blocked, notifies Alfred)
+//
+// All conversations are ephemeral (separate sessions, not visible in main chat).
+// State is persisted in sentinel_task_state so escalation survives restarts.
+
+import { randomUUID } from 'crypto';
+import {
+  getDb, createSession, getAllAgents, getAgentById,
+  getAlfredAgent, getSentinelAgent,
+  type AgentRecord,
+} from '../db';
+import { chatStream } from '../agent/alfred';
+import { logHive } from './hive-mind';
+import { logger } from '../utils/logger';
+
+// ── Config ────────────────────────────────────────────────────────────────────
+
+const INTERVAL_MS    = parseInt(process.env.SENTINEL_INTERVAL_SEC  ?? '60',  10) * 1000;
+const STALE_MINUTES  = parseInt(process.env.SENTINEL_STALE_MINUTES ?? '3',   10);
+const SENTINEL_MODEL = process.env.SENTINEL_MODEL?.trim()
+  || process.env.HEARTBEAT_MODEL?.trim()
+  || 'gpt-4o-mini';
+
+const CFG_ENABLED   = 'sentinel_enabled';
+const CFG_LAST_RUN  = 'sentinel_last_run';
+const CFG_ALERTS    = 'sentinel_alerts_sent';
+const CFG_REASSIGNS = 'sentinel_reassigns';
+const CFG_BLOCKED   = 'sentinel_blocked_count';
+
+// ── DB helpers ────────────────────────────────────────────────────────────────
+
+function cfgGet(key: string): string | undefined {
+  return (getDb().prepare('SELECT value FROM config_items WHERE key = ?').get(key) as { value: string } | undefined)?.value;
+}
+
+function cfgSet(key: string, value: string, description?: string): void {
+  getDb().prepare(
+    `INSERT INTO config_items (key, value, description)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
+  ).run(key, value, description ?? key);
+}
+
+// ── Sentinel task state helpers ───────────────────────────────────────────────
+
+interface SentinelTaskState {
+  id:                     string;
+  task_id:                string;
+  escalation_level:       number;
+  reminders_sent:         number;
+  last_check_in_at:       string | null;
+  original_agent_id:      string | null;
+  reassigned_to_agent_id: string | null;
+  agent_response:         string | null;
+  blocked_reason:         string | null;
+}
+
+function getState(taskId: string): SentinelTaskState | undefined {
+  return getDb().prepare('SELECT * FROM sentinel_task_state WHERE task_id = ?').get(taskId) as SentinelTaskState | undefined;
+}
+
+function createState(taskId: string, agentId: string | null): SentinelTaskState {
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  getDb().prepare(`
+    INSERT INTO sentinel_task_state
+      (id, task_id, escalation_level, reminders_sent, original_agent_id, created_at, updated_at)
+    VALUES (?, ?, 0, 0, ?, ?, ?)
+  `).run(id, taskId, agentId ?? null, now, now);
+  return getState(taskId)!;
+}
+
+function updateState(taskId: string, patch: Partial<Omit<SentinelTaskState, 'id' | 'task_id' | 'created_at'>>): void {
+  const fields = Object.entries(patch)
+    .map(([k]) => `${k} = ?`)
+    .join(', ');
+  const values = Object.values(patch);
+  getDb().prepare(
+    `UPDATE sentinel_task_state SET ${fields}, updated_at = datetime('now') WHERE task_id = ?`,
+  ).run(...values, taskId);
+}
+
+// ── Stale task finder ─────────────────────────────────────────────────────────
+
+interface StaleTask {
+  id:          string;
+  title:       string;
+  description: string | null;
+  agent_id:    string | null;
+  updated_at:  string;
+}
+
+function findStaleTasks(): StaleTask[] {
+  return getDb().prepare(`
+    SELECT id, title, description, agent_id, updated_at FROM tasks
+    WHERE status = 'doing'
+      AND updated_at < datetime('now', '-${STALE_MINUTES} minutes')
+  `).all() as StaleTask[];
+}
+
+// ── Escalation steps ──────────────────────────────────────────────────────────
+
+async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: SentinelTaskState): Promise<void> {
+  const sentinelAgent = getSentinelAgent();
+  const sessionId = createSession(agent.id, `[sentinel] check-in: ${task.title.slice(0, 50)}`);
+
+  const minutesStale = Math.round((Date.now() - new Date(task.updated_at).getTime()) / 60_000);
+  const priorContext = state.agent_response
+    ? `\n\nYour previous response: "${state.agent_response.slice(0, 300)}"\n`
+    : '';
+
+  const msg =
+    `[Sentinel Check-In]\n\n` +
+    `Task: ${task.title}\n` +
+    (task.description ? `Description: ${task.description}\n` : '') +
+    `Status: doing for ${minutesStale} minute(s) without progress` +
+    priorContext +
+    `\nPlease provide a brief status update:\n` +
+    `1. What have you accomplished so far?\n` +
+    `2. What are you currently working on?\n` +
+    `3. Is anything blocking you?`;
+
+  let reply = '';
+  try {
+    await chatStream(
+      msg,
+      sessionId,
+      (chunk) => { reply += chunk; },
+      agent.system_prompt ?? `You are ${agent.name}. Respond concisely.`,
+      agent.id,
+    );
+  } catch (err) {
+    logger.warn('sentinel: check-in LLM call failed', { taskId: task.id, agentId: agent.id, error: (err as Error).message });
+    reply = '[no response — LLM error]';
+  }
+
+  updateState(task.id, {
+    escalation_level:  1,
+    reminders_sent:    state.reminders_sent + 1,
+    last_check_in_at:  new Date().toISOString(),
+    agent_response:    reply.slice(0, 2000),
+  });
+
+  logHive(
+    'sentinel_check_in',
+    `Sentinel checked in with ${agent.name} about stalled task "${task.title}"`,
+    sentinelAgent?.id,
+    { taskId: task.id, agentId: agent.id, minutesStale, replyLen: reply.length },
+  );
+
+  logger.info('sentinel: check-in complete', { taskId: task.id, agentName: agent.name, replyLen: reply.length });
+}
+
+async function requestReassignment(task: StaleTask, state: SentinelTaskState): Promise<void> {
+  const sentinelAgent = getSentinelAgent();
+  const alfred = getAlfredAgent();
+
+  const candidates = getAllAgents().filter(a =>
+    a.status === 'active' &&
+    a.role !== 'orchestrator' &&
+    a.id !== state.original_agent_id,
+  );
+
+  if (candidates.length === 0) {
+    logger.warn('sentinel: no candidate agents for reassignment', { taskId: task.id });
+    return;
+  }
+
+  let newAgentId: string = candidates[0].id;
+
+  if (alfred) {
+    const sessionId = createSession(alfred.id, `[sentinel] reassign: ${task.title.slice(0, 50)}`);
+    const candidateList = candidates
+      .map(a => `- ${a.name} (${a.role}): ${a.description ?? 'no description'}`)
+      .join('\n');
+
+    const msg =
+      `[Sentinel → Alfred] Task reassignment needed.\n\n` +
+      `Task: ${task.title}\n` +
+      (task.description ? `Description: ${task.description}\n` : '') +
+      `Prior agent response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
+      `The assigned agent has been stalled and unresponsive. ` +
+      `Please pick the best agent from this list to take over:\n\n` +
+      candidateList +
+      `\n\nRespond with ONLY the agent's exact name, nothing else.`;
+
+    let reply = '';
+    try {
+      await chatStream(
+        msg,
+        sessionId,
+        (chunk) => { reply += chunk; },
+        alfred.system_prompt ?? '',
+        alfred.id,
+      );
+      const picked = candidates.find(a => reply.trim().toLowerCase().includes(a.name.toLowerCase()));
+      if (picked) newAgentId = picked.id;
+    } catch (err) {
+      logger.warn('sentinel: Alfred reassignment call failed, using fallback', { error: (err as Error).message });
+    }
+  }
+
+  const newAgent = getAgentById(newAgentId);
+  if (!newAgent) return;
+
+  // Reassign the task
+  getDb().prepare(`UPDATE tasks SET agent_id = ?, updated_at = datetime('now') WHERE id = ?`).run(newAgentId, task.id);
+
+  // Onboard the new agent with full context
+  const onboardSessionId = createSession(newAgentId, `[sentinel] reassigned: ${task.title.slice(0, 50)}`);
+  const onboardMsg =
+    `[Sentinel — Task Assigned to You]\n\n` +
+    `Task: ${task.title}\n` +
+    (task.description ? `Description: ${task.description}\n` : '') +
+    `\nThe previous agent was stalled. Their last response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
+    `Please pick up where they left off and make progress on this task. ` +
+    `Reply with your plan for completing it.`;
+
+  let onboardReply = '';
+  try {
+    await chatStream(onboardMsg, onboardSessionId, (chunk) => { onboardReply += chunk; }, newAgent.system_prompt ?? '', newAgentId);
+  } catch { /* best-effort */ }
+
+  updateState(task.id, {
+    escalation_level:       2,
+    reassigned_to_agent_id: newAgentId,
+    agent_response:         onboardReply.slice(0, 2000),
+    last_check_in_at:       new Date().toISOString(),
+  });
+
+  logHive(
+    'sentinel_reassign',
+    `Sentinel reassigned "${task.title}" from previous agent to ${newAgent.name}`,
+    sentinelAgent?.id,
+    { taskId: task.id, newAgentId, newAgentName: newAgent.name, onboardReplyLen: onboardReply.length },
+  );
+
+  logger.info('sentinel: task reassigned', { taskId: task.id, newAgentName: newAgent.name });
+}
+
+async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<void> {
+  const sentinelAgent = getSentinelAgent();
+  const alfred = getAlfredAgent();
+  const reason = `Task stalled through check-in and reassignment. Agent response: "${(state.agent_response ?? 'none').slice(0, 300)}"`;
+
+  updateState(task.id, { escalation_level: 3, blocked_reason: reason });
+
+  logHive(
+    'sentinel_blocked',
+    `Task "${task.title}" is fully blocked — Sentinel escalating to Alfred for user notification`,
+    sentinelAgent?.id,
+    { taskId: task.id, reason },
+  );
+
+  // Notify Alfred so he can alert the user via Discord
+  if (alfred) {
+    const sessionId = createSession(alfred.id, `[sentinel] blocked: ${task.title.slice(0, 50)}`);
+    const msg =
+      `[Sentinel → Alfred] BLOCKED TASK ALERT\n\n` +
+      `Task: "${task.title}" is fully blocked.\n` +
+      (task.description ? `Description: ${task.description}\n` : '') +
+      `\nThis task has been stalled, checked in on, and reassigned — and is still not progressing.\n` +
+      `Last agent response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
+      `Please alert the user via Discord as soon as possible with the task title and the fact it is blocked.`;
+    try {
+      await chatStream(msg, sessionId, () => {}, alfred.system_prompt ?? '', alfred.id);
+    } catch { /* best-effort */ }
+  }
+
+  logger.warn('sentinel: task marked blocked', { taskId: task.id, taskTitle: task.title });
+}
+
+// ── Core scan ─────────────────────────────────────────────────────────────────
+
+async function processStaleTask(task: StaleTask): Promise<void> {
+  let state = getState(task.id);
+  if (!state) {
+    state = createState(task.id, task.agent_id);
+  }
+
+  if (state.escalation_level >= 3) {
+    return;
+  }
+
+  if (state.escalation_level === 0) {
+    const agentId = task.agent_id ?? state.original_agent_id;
+    if (!agentId) {
+      logger.debug('sentinel: stale task has no agent, skipping', { taskId: task.id });
+      return;
+    }
+    const agent = getAgentById(agentId);
+    if (!agent || agent.status !== 'active') {
+      logger.debug('sentinel: stale task agent inactive, skipping', { taskId: task.id, agentId });
+      return;
+    }
+    await checkInWithAgent(task, agent, state);
+    return;
+  }
+
+  if (state.escalation_level === 1) {
+    await requestReassignment(task, state);
+    return;
+  }
+
+  if (state.escalation_level === 2) {
+    await markBlocked(task, state);
+  }
+}
+
+let scanRunning = false;
+let lifetimeAlerts    = 0;
+let lifetimeReassigns = 0;
+let lifetimeBlocked   = 0;
+
+function loadLifetimeCounters(): void {
+  lifetimeAlerts    = parseInt(cfgGet(CFG_ALERTS)    ?? '0', 10) || 0;
+  lifetimeReassigns = parseInt(cfgGet(CFG_REASSIGNS) ?? '0', 10) || 0;
+  lifetimeBlocked   = parseInt(cfgGet(CFG_BLOCKED)   ?? '0', 10) || 0;
+}
+
+export async function runSentinelScan(): Promise<{ checked: number; actedOn: number }> {
+  if (scanRunning) return { checked: 0, actedOn: 0 };
+
+  const enabled = cfgGet(CFG_ENABLED);
+  if (enabled === '0') return { checked: 0, actedOn: 0 };
+
+  scanRunning = true;
+  cfgSet(CFG_LAST_RUN, new Date().toISOString(), 'sentinel: timestamp of last scan');
+
+  let checked = 0;
+  let actedOn = 0;
+
+  try {
+    const staleTasks = findStaleTasks();
+    checked = staleTasks.length;
+
+    for (const task of staleTasks) {
+      try {
+        await processStaleTask(task);
+        actedOn++;
+      } catch (err) {
+        logger.warn('sentinel: error processing stale task', { taskId: task.id, error: (err as Error).message });
+      }
+    }
+  } catch (err) {
+    logger.error('sentinel: scan failed', { error: (err as Error).message });
+  } finally {
+    scanRunning = false;
+  }
+
+  return { checked, actedOn };
+}
+
+// ── Status ─────────────────────────────────────────────────────────────────────
+
+export interface SentinelStatus {
+  enabled:      boolean;
+  lastRunAt:    string | null;
+  alertsSent:   number;
+  reassigns:    number;
+  blocked:      number;
+  nextRunAt:    string | null;
+  intervalSec:  number;
+  staleMinutes: number;
+  model:        string;
+}
+
+export function getSentinelStatus(): SentinelStatus {
+  const enabled   = cfgGet(CFG_ENABLED) !== '0';
+  const lastRunAt = cfgGet(CFG_LAST_RUN) ?? null;
+  const alerts    = parseInt(cfgGet(CFG_ALERTS)    ?? '0', 10) || 0;
+  const reassigns = parseInt(cfgGet(CFG_REASSIGNS) ?? '0', 10) || 0;
+  const blocked   = parseInt(cfgGet(CFG_BLOCKED)   ?? '0', 10) || 0;
+
+  let nextRunAt: string | null = null;
+  if (timer !== null && lastRunAt) {
+    nextRunAt = new Date(new Date(lastRunAt).getTime() + INTERVAL_MS).toISOString();
+  }
+
+  return { enabled, lastRunAt, alertsSent: alerts, reassigns, blocked, nextRunAt, intervalSec: INTERVAL_MS / 1000, staleMinutes: STALE_MINUTES, model: SENTINEL_MODEL };
+}
+
+export function getActiveSentinelEscalations(): Array<{
+  taskId: string; taskTitle: string; escalationLevel: number;
+  assignedAgentName: string | null; lastCheckInAt: string | null; agentResponse: string | null;
+}> {
+  const rows = getDb().prepare(`
+    SELECT s.*, t.title AS task_title, a.name AS agent_name
+    FROM sentinel_task_state s
+    LEFT JOIN tasks t ON s.task_id = t.id
+    LEFT JOIN agents a ON COALESCE(s.reassigned_to_agent_id, s.original_agent_id) = a.id
+    WHERE s.escalation_level < 3
+    ORDER BY s.updated_at DESC
+    LIMIT 50
+  `).all() as Array<{
+    task_id: string; task_title: string; escalation_level: number;
+    agent_name: string | null; last_check_in_at: string | null; agent_response: string | null;
+  }>;
+
+  return rows.map(r => ({
+    taskId:            r.task_id,
+    taskTitle:         r.task_title ?? r.task_id,
+    escalationLevel:   r.escalation_level,
+    assignedAgentName: r.agent_name,
+    lastCheckInAt:     r.last_check_in_at,
+    agentResponse:     r.agent_response,
+  }));
+}
+
+// ── Scheduler ─────────────────────────────────────────────────────────────────
+
+let timer: NodeJS.Timeout | null = null;
+
+export function startSentinel(): void {
+  const db = getDb();
+
+  db.prepare(`INSERT OR IGNORE INTO config_items (key, value, description) VALUES (?, ?, ?)`)
+    .run(CFG_ENABLED, '1', 'sentinel: 1=enabled, 0=disabled');
+
+  loadLifetimeCounters();
+
+  setTimeout(() => {
+    runSentinelScan().catch(err =>
+      logger.warn('sentinel: initial scan failed', { error: (err as Error).message }),
+    );
+  }, 15_000);
+
+  timer = setInterval(() => {
+    runSentinelScan().catch(err =>
+      logger.warn('sentinel: scheduled scan failed', { error: (err as Error).message }),
+    );
+  }, INTERVAL_MS);
+
+  logger.info('sentinel: scheduler started', { intervalSec: INTERVAL_MS / 1000, staleMinutes: STALE_MINUTES, model: SENTINEL_MODEL });
+}
+
+export function stopSentinel(): void {
+  if (timer) { clearInterval(timer); timer = null; }
+}
