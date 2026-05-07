@@ -22,15 +22,17 @@ import { EventEmitter } from 'events';
 import { config } from '../config';
 import { getAnalyticsSummary } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
-import { logEvents, readRecentLogLines, type ParsedLogLine } from '../utils/logger';
+import { logEvents, readRecentLogLines, readFilteredLogLines, type ParsedLogLine } from '../utils/logger';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import { getTasks, createTask, updateTask, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
+import { registerStream, clearStream, stopStream } from '../system/stream-control';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
+import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
 import { getGeminiCliQueueLength, probeGeminiCli } from '../providers/gemini-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
@@ -76,6 +78,38 @@ import {
 // ── Approval events (module-level, shared across connections) ────────────────
 export const approvalEvents = new EventEmitter();
 approvalEvents.setMaxListeners(100);
+
+// ── Webhook deduplication ────────────────────────────────────────────────────
+// Prevents rapid-fire webhooks from triggering duplicate job executions.
+// Uses a slug+hash key with a short TTL window.
+const recentWebhooks = new Map<string, number>(); // key → timestamp
+const WEBHOOK_DEDUP_WINDOW_MS = 2000; // 2 second window
+const WEBHOOK_DEDUP_CAP = 500; // max entries before cleanup
+
+function isWebhookDuplicate(slug: string, bodyHash: string): boolean {
+  const key = `${slug}:${bodyHash}`;
+  const now = Date.now();
+  const lastSeen = recentWebhooks.get(key);
+  
+  // Cleanup old entries if map gets too large
+  if (recentWebhooks.size > WEBHOOK_DEDUP_CAP) {
+    for (const [k, ts] of recentWebhooks) {
+      if (now - ts > WEBHOOK_DEDUP_WINDOW_MS) recentWebhooks.delete(k);
+    }
+  }
+  
+  if (lastSeen && now - lastSeen < WEBHOOK_DEDUP_WINDOW_MS) {
+    return true; // Duplicate within window
+  }
+  
+  recentWebhooks.set(key, now);
+  return false;
+}
+
+function hashBody(body: unknown): string {
+  // Simple hash for dedup purposes
+  return JSON.stringify(body).slice(0, 200);
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function collectTreeItems(node: any): { path: string; parent: string; name: string; isDir: boolean }[] {
@@ -213,6 +247,7 @@ function providerName(provider: string): string {
   if (provider === 'anthropic') return config.claude.backend === 'claude-cli' ? 'Claude CLI' : 'Anthropic API';
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
   if (provider === 'gemini') return 'Gemini CLI';
+  if (provider === 'openrouter') return 'OpenRouter';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
 }
@@ -222,6 +257,7 @@ function providerBackend(provider: string): string {
   if (provider === 'anthropic') return config.claude.backend;
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
   if (provider === 'gemini') return 'gemini-cli';
+  if (provider === 'openrouter') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
 }
@@ -315,6 +351,11 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = geminiProbe.version ?? config.gemini.model ?? model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = geminiProbe.error ?? config.gemini.cliCommand;
+    } else if (provider === 'openrouter') {
+      configured = config.openrouter.enabled;
+      model = config.openrouter.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = configured ? config.openrouter.baseURL : 'OPENROUTER_API_KEY not set';
     } else if (provider === 'mcp') {
       configured = (agentCounts.get(provider) ?? 0) > 0;
       status = configured ? 'online' : 'idle';
@@ -535,6 +576,12 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (!job.enabled) return c.json({ error: 'job disabled' }, 403);
 
     const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    
+    // Dedup rapid-fire webhooks with identical payloads
+    const bodyHash = hashBody(body);
+    if (isWebhookDuplicate(slug, bodyHash)) {
+      return c.json({ error: 'duplicate webhook (ignored)', deduped: true }, 200);
+    }
 
     if (job.job_type === 'agent_message') {
       try {
@@ -811,7 +858,9 @@ export function registerApiRoutes(app: Hono<any>): void {
       ? 'claude-sonnet-4-6'
       : provider === 'gemini'
         ? config.gemini.model
-        : config.voidai.model;
+        : provider === 'openrouter'
+          ? config.openrouter.model
+          : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),
@@ -1221,6 +1270,98 @@ export function registerApiRoutes(app: Hono<any>): void {
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
     setPriceOverride(provider, modelId, body.input ?? null, body.output ?? null);
     return c.json({ ok: true });
+  });
+
+  // ── OpenRouter live models (fetches directly from OpenRouter API) ──────────
+  app.get('/api/openrouter/models', async (c) => {
+    if (!config.openrouter.enabled) {
+      return c.json({ 
+        ok: false, 
+        error: 'OpenRouter not configured (OPENROUTER_API_KEY not set)', 
+        models: [],
+        debug: {
+          hasKey: !!config.openrouter.apiKey,
+          keyLength: config.openrouter.apiKey?.length || 0,
+          baseURL: config.openrouter.baseURL,
+        }
+      });
+    }
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const result: any = await getOpenRouterClient().models.list();
+      const data = Array.isArray(result?.data) ? result.data : [];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const models = data.map((m: any) => ({
+        id: m.id,
+        name: m.name || m.id,
+        context_length: m.context_length,
+        pricing: m.pricing,
+        description: m.description,
+        architecture: m.architecture,
+        top_provider: m.top_provider,
+        // Derive tier from pricing
+        tier: (m.pricing?.prompt === '0' || m.pricing?.prompt === 0) ? 'free'
+            : parseFloat(m.pricing?.prompt || '0') > 0.005 ? 'high'
+            : parseFloat(m.pricing?.prompt || '0') > 0.001 ? 'mid'
+            : 'low',
+      }));
+      return c.json({ ok: true, models, count: models.length });
+    } catch (err) {
+      const errMsg = (err as Error).message;
+      return c.json({ 
+        ok: false, 
+        error: errMsg, 
+        models: [],
+        debug: {
+          hasKey: !!config.openrouter.apiKey,
+          keyLength: config.openrouter.apiKey?.length || 0,
+          keyPrefix: config.openrouter.apiKey?.substring(0, 8) || '',
+          baseURL: config.openrouter.baseURL,
+        }
+      }, errMsg.includes('401') ? 401 : 500);
+    }
+  });
+
+  // Search/filter OpenRouter models
+  app.get('/api/openrouter/models/search', async (c) => {
+    if (!config.openrouter.enabled) {
+      return c.json({ ok: false, error: 'OpenRouter not configured', models: [] });
+    }
+    const query = (c.req.query('q') || '').toLowerCase();
+    const tier = c.req.query('tier'); // free, low, mid, high
+    const limit = parseInt(c.req.query('limit') || '100', 10);
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const result: any = await getOpenRouterClient().models.list();
+      const data = Array.isArray(result?.data) ? result.data : [];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let models = data.map((m: any) => ({
+        id: m.id,
+        name: m.name || m.id,
+        context_length: m.context_length,
+        pricing: m.pricing,
+        description: m.description,
+        tier: (m.pricing?.prompt === '0' || m.pricing?.prompt === 0) ? 'free'
+            : parseFloat(m.pricing?.prompt || '0') > 0.005 ? 'high'
+            : parseFloat(m.pricing?.prompt || '0') > 0.001 ? 'mid'
+            : 'low',
+      }));
+      // Filter by query
+      if (query) {
+        models = models.filter((m: { id: string; name: string; description?: string }) =>
+          m.id.toLowerCase().includes(query) ||
+          m.name.toLowerCase().includes(query) ||
+          (m.description || '').toLowerCase().includes(query)
+        );
+      }
+      // Filter by tier
+      if (tier) {
+        models = models.filter((m: { tier: string }) => m.tier === tier);
+      }
+      return c.json({ ok: true, models: models.slice(0, limit), count: models.length });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message, models: [] }, 500);
+    }
   });
 
   // ── Heartbeat (manual run + status) ─────────────────────────────────────
@@ -2391,7 +2532,13 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   // ── Live log tail ─────────────────────────────────────────────────────────
   app.get('/api/logs/tail', (c) => {
-    const limit = Math.min(parseInt(c.req.query('limit') ?? '100', 10) || 100, 500);
+    const limit    = Math.min(parseInt(c.req.query('limit') ?? '100', 10) || 100, 500);
+    const srcParam = c.req.query('src');
+    const contains = c.req.query('contains') || undefined;
+    if (srcParam || contains) {
+      const srcValues = srcParam ? srcParam.split(',').map(s => s.trim()).filter(Boolean) : [];
+      return c.json(readFilteredLogLines(limit, srcValues, contains));
+    }
     return c.json(readRecentLogLines(limit));
   });
 
@@ -2976,15 +3123,33 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     }
 
     return streamSSE(c, async (stream) => {
-      await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
-      await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
+      // clientGone is set when the HTTP client disconnects (Discord bot timeout,
+      // browser tab closed, network drop). Once true, we throw from the chunk
+      // callback so the LLM streaming loop aborts and the session queue unblocks
+      // for the next message — without this the server-side task ran to completion
+      // even though nobody was listening.
+      let clientGone = false;
+      const markGone = () => { clientGone = true; };
+
+      // Detect disconnect via the request's native AbortSignal (fires immediately
+      // when the HTTP client drops the connection).
+      c.req.raw.signal.addEventListener('abort', markGone, { once: true });
+
+      try {
+        await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
+        await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
+      } catch { clientGone = true; return; }
 
       await sessionQueueManager.enqueue(sessionId, async () => {
+        if (clientGone) return; // client disconnected while waiting in queue
         if (resolved.routeEvent) {
-          await stream.writeSSE({ data: JSON.stringify({ type: 'route', ...resolved.routeEvent }) });
+          try {
+            await stream.writeSSE({ data: JSON.stringify({ type: 'route', ...resolved.routeEvent }) });
+          } catch { markGone(); }
         }
 
         const onMeta = async (e: MetaEvent) => {
+          if (clientGone) return;
           try {
             if (e.type === 'spawn') {
               await stream.writeSSE({ data: JSON.stringify({ type: 'spawn', agentName: e.event.agentName, agentId: e.event.agentId }) });
@@ -3011,36 +3176,47 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
             } else if (e.type === 'agent_task_assigned') {
               await stream.writeSSE({ data: JSON.stringify({ type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing }) });
             }
-          } catch { /* stream closed */ }
+          } catch { markGone(); /* stream closed */ }
+        };
+
+        // Chunk writer that throws when the client is gone so the LLM streaming
+        // loop aborts immediately rather than running to completion unobserved.
+        const writeChunk = async (chunk: string) => {
+          if (clientGone) throw new Error('client disconnected');
+          try {
+            await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
+          } catch {
+            markGone();
+            throw new Error('client disconnected');
+          }
         };
 
         try {
-          // Use multi-agent orchestration when Alfred is handling the message
-          if (agent.name === 'Alfred') {
-            await orchestrateMultiAgent(message, sessionId, async (chunk) => {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
-            }, agent.id, onMeta, 'dashboard');
-          } else {
-            // Non-Alfred chat — open a run with origin='dashboard' so this turn is
-            // distinguishable from CLI / discord traffic in the runs view. The
-            // chatStream variants will inherit it instead of auto-creating one.
-            const dashboardRunId = startRun({
-              origin:            'dashboard',
-              sessionId,
-              initiatingAgentId: agent.id,
-              userMessage:       message,
-            });
-            let finalText = '';
-            try {
-              await chatStream(message, sessionId, async (chunk) => {
-                finalText += chunk;
-                await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
-              }, systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, dashboardRunId);
-              endRun(dashboardRunId, { status: 'done', final_output: finalText });
-            } catch (err) {
-              endRun(dashboardRunId, { status: 'error', error_text: (err as Error).message });
-              throw err;
+          const signal = registerStream(sessionId);
+          try {
+            if (agent.name === 'Alfred') {
+              await orchestrateMultiAgent(message, sessionId, writeChunk, agent.id, onMeta, 'dashboard', signal);
+            } else {
+              const dashboardRunId = startRun({
+                origin:            'dashboard',
+                sessionId,
+                initiatingAgentId: agent.id,
+                userMessage:       message,
+              });
+              let finalText = '';
+              try {
+                await chatStream(message, sessionId, async (chunk) => {
+                  finalText += chunk;
+                  await writeChunk(chunk);
+                }, systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, dashboardRunId, signal);
+                endRun(dashboardRunId, { status: 'done', final_output: finalText });
+              } catch (err) {
+                endRun(dashboardRunId, { status: 'error', error_text: (err as Error).message });
+                throw err;
+              }
             }
+          } finally {
+            clearStream(sessionId);
           }
           await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
         } catch (err) {
@@ -3049,6 +3225,14 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         }
       }); // end sessionQueueManager.enqueue
     });
+  });
+
+  app.post('/api/chat/stop', async (c) => {
+    const body = await c.req.json<{ sessionId?: string }>();
+    const { sessionId } = body;
+    if (!sessionId) return c.json({ ok: false, error: 'sessionId required' }, 400);
+    const stopped = stopStream(sessionId);
+    return c.json({ ok: stopped });
   });
 
   // ── Background task updates (SSE) ────────────────────────────────────────────
