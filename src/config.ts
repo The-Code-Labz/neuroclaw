@@ -178,6 +178,14 @@ export const config = {
       concurrencyLimit: parseInt(process.env.GEMINI_CONCURRENCY_LIMIT ?? '1', 10),
     };
   },
+  get openrouter() {
+    return {
+      apiKey:  process.env.OPENROUTER_API_KEY?.trim() ?? '',
+      baseURL: process.env.OPENROUTER_BASE_URL?.trim() || 'https://openrouter.ai/api/v1',
+      model:   process.env.OPENROUTER_MODEL?.trim() || 'anthropic/claude-sonnet-4',
+      enabled: !!(process.env.OPENROUTER_API_KEY?.trim()),
+    };
+  },
   get claude() {
     const raw = (process.env.CLAUDE_BACKEND ?? 'claude-cli').trim().toLowerCase();
     const backend: 'claude-cli' | 'anthropic-api' =
@@ -286,6 +294,18 @@ export const config = {
       apiKey:     apiKey || undefined,
       baseUrl:    process.env.COMPOSIO_BASE_URL?.trim() || undefined,
       sessionTtlSec: parseInt(process.env.COMPOSIO_SESSION_TTL_SEC ?? '900', 10),
+    };
+  },
+  get livekit() {
+    return {
+      apiKey:    process.env.LIVEKIT_API_KEY?.trim()    ?? '',
+      apiSecret: process.env.LIVEKIT_API_SECRET?.trim() ?? '',
+      url:       process.env.LIVEKIT_URL?.trim()        ?? '',
+      enabled:   !!(
+        process.env.LIVEKIT_API_KEY?.trim() &&
+        process.env.LIVEKIT_API_SECRET?.trim() &&
+        process.env.LIVEKIT_URL?.trim()
+      ),
     };
   },
 };
