@@ -64,6 +64,10 @@ export type HiveAction =
   | 'llm_rate_limit'
   | 'llm_server_error'
   | 'task_monitor_alert'
+  | 'sentinel_check_in'
+  | 'sentinel_reassign'
+  | 'sentinel_blocked'
+  | 'archivist_extracted'
   | 'agent_thought'
   | 'tool_result'
   | 'agent_response';

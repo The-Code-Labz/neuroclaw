@@ -12,6 +12,8 @@ export function getDb(): Database.Database {
     initSchema(db);
     runMigrations(db);
     seedDefaultData(db);
+    // Mark any runs that were left in 'running' state from a previous process as interrupted.
+    db.prepare("UPDATE runs SET status='error', error_text='interrupted: server restarted', ended_at=datetime('now') WHERE status='running'").run();
   }
   return db;
 }
@@ -281,6 +283,23 @@ function initSchema(database: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_approvals_status     ON approvals(status);
     CREATE INDEX IF NOT EXISTS idx_approvals_created_at ON approvals(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS sentinel_task_state (
+      id                     TEXT PRIMARY KEY,
+      task_id                TEXT NOT NULL UNIQUE,
+      escalation_level       INTEGER NOT NULL DEFAULT 0,
+      reminders_sent         INTEGER NOT NULL DEFAULT 0,
+      last_check_in_at       TEXT,
+      original_agent_id      TEXT,
+      reassigned_to_agent_id TEXT,
+      agent_response         TEXT,
+      blocked_reason         TEXT,
+      created_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_sentinel_task_state_task ON sentinel_task_state(task_id);
+    CREATE INDEX IF NOT EXISTS idx_sentinel_task_state_level ON sentinel_task_state(escalation_level);
   `);
   logger.info('Database schema initialized');
 }
@@ -636,6 +655,20 @@ const SUB_AGENTS = [
   },
 ];
 
+const SENTINEL_PROMPT =
+  'You are Sentinel, NeuroClaw\'s background task manager.\n\n' +
+  'Your role:\n' +
+  '- Monitor tasks assigned to agents and ensure they make progress\n' +
+  '- When a task is stalled, check in with the assigned agent to understand blockers\n' +
+  '- Provide status updates concisely — you are an internal system agent\n' +
+  '- If an agent is genuinely blocked, report clearly what is blocking them\n' +
+  '- You operate silently in the background; your responses are logged to Hive Mind only\n\n' +
+  'When checking in about a stalled task, ask specifically:\n' +
+  '1. What progress has been made?\n' +
+  '2. What are you currently working on?\n' +
+  '3. Is anything blocking you?\n\n' +
+  'Be direct and professional. One short paragraph is enough.';
+
 function buildAlfredPrompt(): string {
   const agentLines = SUB_AGENTS.map(a => `- @${a.name} — ${a.description}`).join('\n');
   return (
@@ -709,6 +742,29 @@ function seedDefaultData(database: Database.Database): void {
         .run(agent.systemPrompt, agent.description, row.id);
     }
   }
+
+  // Sentinel — background task manager agent
+  const sentinelExists = database.prepare('SELECT id FROM agents WHERE name = ?').get('Sentinel');
+  if (!sentinelExists) {
+    database.prepare(`
+      INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      randomUUID(),
+      'Sentinel',
+      'Background task manager — monitors stalled tasks and escalates intelligently',
+      SENTINEL_PROMPT,
+      config.voidai.model,
+      'orchestrator',
+      JSON.stringify(['monitor', 'check_in', 'reassign', 'escalate']),
+    );
+    logger.info('Seeded Sentinel agent');
+  }
+  database.prepare('UPDATE agents SET system_prompt = ?, description = ? WHERE name = ?').run(
+    SENTINEL_PROMPT,
+    'Background task manager — monitors stalled tasks and escalates intelligently',
+    'Sentinel',
+  );
 }
 
 // ── Agent CRUD ───────────────────────────────────────────────────────────────
@@ -1248,7 +1304,7 @@ export function updateAgentRecord(
 export function deactivateAgent(id: string): { ok: boolean; reason?: string } {
   const agent = getAgentById(id);
   if (!agent) return { ok: false, reason: 'not found' };
-  if (agent.name === 'Alfred') return { ok: false, reason: 'Alfred cannot be deactivated' };
+  if (agent.name === 'Alfred' || agent.name === 'Sentinel') return { ok: false, reason: `${agent.name} cannot be deactivated` };
   updateAgentRecord(id, { status: 'inactive' });
   return { ok: true };
 }
@@ -1265,7 +1321,7 @@ export function activateAgent(id: string): void {
 export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cleared?: { tasks: number; messages: number; agentMessagesFrom: number; agentMessagesTo: number } } {
   const agent = getAgentById(id);
   if (!agent) return { ok: false, reason: 'not found' };
-  if (agent.name === 'Alfred') return { ok: false, reason: 'Alfred is protected from hard delete' };
+  if (agent.name === 'Alfred' || agent.name === 'Sentinel') return { ok: false, reason: `${agent.name} is protected from hard delete` };
 
   const db = getDb();
   // NULL out FK references so we keep historical context but drop the agent.
@@ -1459,6 +1515,10 @@ export function saveMessage(
 
 export function getAlfredAgent(): AgentRecord | undefined {
   return getAgentByName('Alfred');
+}
+
+export function getSentinelAgent(): AgentRecord | undefined {
+  return getAgentByName('Sentinel');
 }
 
 // ── Logging helpers ───────────────────────────────────────────────────────────
