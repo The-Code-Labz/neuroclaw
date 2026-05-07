@@ -38,7 +38,7 @@ const ROLE_ROOM_MAP = [
 ];
 
 function seedAgentRoom(agent) {
-  const haystack = [agent.role, agent.name, ...(agent.caps || [])].join(' ').toLowerCase();
+  const haystack = [agent.role, agent.name, ...(agent.caps ?? agent.capabilities ?? [])].join(' ').toLowerCase();
   for (const { keywords, roomId } of ROLE_ROOM_MAP) {
     if (keywords.some(k => haystack.includes(k))) return roomId;
   }
@@ -63,7 +63,7 @@ function walkPath(fromRoom, toRoom) {
     { x: a.x, y: CORR_MID },
     { x: b.x, y: CORR_MID },
     b,
-    { x: toRoom.x + toRoom.w / 2, y: toRoom.y + toRoom.h / 2 + 20 },
+    { x: toRoom.x + toRoom.w / 2, y: toRoom.y + toRoom.h / 2 + 20 }, // TODO: replace with per-desk anchor in Task 4
   ];
 }
 
