@@ -76,12 +76,19 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
             )}
             {g.items.map(it => (
               <a key={it.id}
-                 href={'/dashboard-v2#' + it.id}
+                 href={'/dashboard#' + it.id}
                  className={(active === it.id ? 'active ' : '') + (it.soon ? 'disabled ' : '')}
                  onClick={(e) => {
                    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
                    e.preventDefault();
-                   if (!it.soon) { setActive(it.id); if (window.innerWidth <= 640) { document.querySelector('.nc-sidebar').classList.remove('mob-open'); document.getElementById('sidebar-mob-overlay').classList.remove('open'); } }
+                   if (!it.soon) { 
+                     setActive(it.id); 
+                     // Close mobile sidebar when navigating
+                     if (window.innerWidth <= 640) { 
+                       document.querySelector('.nc-sidebar')?.classList.remove('mob-open'); 
+                       document.getElementById('sidebar-mob-overlay')?.classList.remove('open'); 
+                     } 
+                   }
                  }}
                  title={it.label}
                  style={{ justifyContent: collapsed ? 'center' : 'flex-start', padding: collapsed ? '10px 0' : '8px 14px' }}>
@@ -129,6 +136,111 @@ const StatusChip = ({ tone = 'cyan', label, value }) => (
   </div>
 );
 
+const NotificationBell = () => {
+  const [alerts, setAlerts]         = React.useState([]);
+  const [open, setOpen]             = React.useState(false);
+  const [dismissing, setDismissing] = React.useState(null);
+
+  const load = () => {
+    window.NC_API.get('/api/analyst/alerts?unread=true&limit=20')
+      .then(d => setAlerts(Array.isArray(d) ? d : []))
+      .catch(() => {});
+  };
+
+  React.useEffect(() => {
+    load();
+    window.addEventListener('nc-data-tick', load);
+    return () => window.removeEventListener('nc-data-tick', load);
+  }, []);
+
+  // Close on outside click
+  React.useEffect(() => {
+    if (!open) return;
+    const close = () => setOpen(false);
+    setTimeout(() => document.addEventListener('click', close), 0);
+    return () => document.removeEventListener('click', close);
+  }, [open]);
+
+  const dismiss = async (id, e) => {
+    e.stopPropagation();
+    setDismissing(id);
+    try {
+      await window.NC_API.post(`/api/analyst/alerts/${id}/dismiss`);
+      setAlerts(a => a.filter(x => x.id !== id));
+    } catch { /* silent */ }
+    setDismissing(null);
+  };
+
+  const count = alerts.length;
+  const badgeTone = alerts.some(a => a.severity === 'critical') ? 'var(--danger)'
+    : alerts.some(a => a.severity === 'warn') ? 'var(--amber)' : 'var(--neon)';
+  const sevColor = (s) => s === 'critical' ? 'red' : s === 'warn' ? 'amber' : 'cyan';
+
+  return (
+    <div style={{ position: 'relative' }} onClick={e => e.stopPropagation()}>
+      <button
+        className="nc-btn ghost"
+        style={{ position: 'relative', padding: '4px 8px', lineHeight: 1 }}
+        onClick={() => setOpen(o => !o)}
+        title="Stephanie — team intel"
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+          <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+        </svg>
+        {count > 0 && (
+          <span style={{
+            position: 'absolute', top: 0, right: 0,
+            background: badgeTone, color: '#000',
+            borderRadius: '50%', width: 14, height: 14,
+            fontSize: 8, fontWeight: 700, lineHeight: '14px', textAlign: 'center',
+            fontFamily: 'var(--mono)',
+            transform: 'translate(4px, -4px)',
+          }}>{count > 9 ? '9+' : count}</span>
+        )}
+      </button>
+
+      {open && (
+        <div style={{
+          position: 'absolute', right: 0, top: 'calc(100% + 4px)',
+          width: 360, maxHeight: 420, overflow: 'auto',
+          background: 'var(--bg)', border: '1px solid var(--line)',
+          borderRadius: 4, zIndex: 9000,
+          boxShadow: '0 8px 32px rgba(0,0,0,0.6)',
+        }}>
+          <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="label-tiny neonc">STEPHANIE · TEAM INTEL</div>
+            <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 6px' }}
+              onClick={() => { window.location.hash = 'sentinel'; setOpen(false); }}>View all →</button>
+          </div>
+          {count === 0 ? (
+            <div className="mono muted" style={{ padding: '18px 14px', fontSize: 11, textAlign: 'center' }}>// all clear</div>
+          ) : (
+            alerts.slice(0, 5).map((a, i) => (
+              <div key={a.id} style={{ padding: '10px 14px', borderBottom: i < Math.min(alerts.length, 5) - 1 ? '1px dashed rgba(0,183,255,0.06)' : 'none' }}>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4 }}>
+                  <span className={`dot ${sevColor(a.severity)} pulse`} />
+                  <span className={`tag ${sevColor(a.severity)}`} style={{ fontSize: 9 }}>{a.type}</span>
+                  <span className="mono muted" style={{ fontSize: 10, marginLeft: 'auto' }}>
+                    {a.created_at ? new Date(a.created_at).toLocaleTimeString() : '—'}
+                  </span>
+                </div>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.4, marginBottom: 6 }}>{a.message}</div>
+                <button
+                  className="nc-btn ghost"
+                  style={{ fontSize: 9, padding: '2px 8px' }}
+                  disabled={dismissing === a.id}
+                  onClick={(e) => dismiss(a.id, e)}
+                >{dismissing === a.id ? 'dismissing...' : 'dismiss'}</button>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const TopBar = ({ activeLabel, onCmd }) => {
   const data = window.NC_DATA || {};
   const core = data.CORE || {};
@@ -154,27 +266,29 @@ const TopBar = ({ activeLabel, onCmd }) => {
       display: 'flex', alignItems: 'center', gap: 14, padding: '0 16px',
     }}>
       {/* Crumbs */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--mono)', fontSize: 11 }}>
-        <span className="muted">NEUROCLAW</span>
-        <span className="muted">/</span>
-        <span style={{ color: 'var(--neon)' }}>{activeLabel}</span>
-        <span className="blink neonc" style={{ marginLeft: 2 }}>_</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--mono)', fontSize: 11, minWidth: 0, flex: '0 1 auto' }}>
+        <span className="muted hide-mobile">NEUROCLAW</span>
+        <span className="muted hide-mobile">/</span>
+        <span style={{ color: 'var(--neon)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeLabel}</span>
+        <span className="blink neonc hide-mobile" style={{ marginLeft: 2 }}>_</span>
       </div>
 
       <div style={{ flex: 1 }} />
 
-      {/* Status chips */}
-      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-        {chips.map(chip => <StatusChip key={chip.label} {...chip} />)}
+      {/* Status chips - hidden on mobile */}
+      <div className="topbar-chips hide-mobile" style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'nowrap', overflow: 'hidden' }}>
+        {chips.slice(0, 4).map(chip => <StatusChip key={chip.label} {...chip} />)}
       </div>
 
-      {/* Search / Cmd */}
-      <button onClick={onCmd} className="nc-btn" style={{ minWidth: 220, justifyContent: 'space-between' }}>
+      <NotificationBell />
+
+      {/* Search / Cmd - compact on mobile */}
+      <button onClick={onCmd} className="nc-btn topbar-search" style={{ minWidth: 'auto', justifyContent: 'center' }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <Icon name="search" size={13} />
-          <span style={{ color: 'var(--muted)' }}>Search · Command...</span>
+          <span className="hide-mobile" style={{ color: 'var(--muted)' }}>Search · Command...</span>
         </span>
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }} className="mono">
+        <span className="hide-tablet mono" style={{ display: 'inline-flex', alignItems: 'center', gap: 4, marginLeft: 8 }}>
           <kbd style={{ background: 'rgba(0,183,255,0.1)', border: '1px solid var(--line)', padding: '0 5px', borderRadius: 2, fontSize: 10 }}>⌘</kbd>
           <kbd style={{ background: 'rgba(0,183,255,0.1)', border: '1px solid var(--line)', padding: '0 5px', borderRadius: 2, fontSize: 10 }}>K</kbd>
         </span>
@@ -214,13 +328,14 @@ const FooterTerminal = () => {
       display: 'flex', alignItems: 'center', gap: 14, padding: '0 14px',
       fontSize: 10, color: 'var(--muted)',
       letterSpacing: '0.06em',
+      overflow: 'hidden',
     }}>
       <div style={{ flex: 1 }} />
-      <span>fps {fps ?? '—'}</span>
-      <span>cpu {cpu == null ? '—' : `${cpu}%`}</span>
-      <span>heap {mem.heapUsedMb || '—'}mb</span>
-      <span>rss {mem.rssMb || '—'}mb</span>
-      <span>calls/h {spend.call_count ?? '—'}</span>
+      <span className="hide-mobile">fps {fps ?? '—'}</span>
+      <span className="hide-mobile">cpu {cpu == null ? '—' : `${cpu}%`}</span>
+      <span className="hide-tablet">heap {mem.heapUsedMb || '—'}mb</span>
+      <span className="hide-tablet">rss {mem.rssMb || '—'}mb</span>
+      <span className="hide-tablet">calls/h {spend.call_count ?? '—'}</span>
       <span style={{ color: 'var(--neon-2)' }}>● refresh {refreshAge()}</span>
       <span style={{ color: 'var(--green)' }}>● {new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })} PT</span>
     </footer>
@@ -228,16 +343,16 @@ const FooterTerminal = () => {
 };
 
 const PageHeader = ({ title, subtitle, right }) => (
-  <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 16, marginBottom: 18 }}>
-    <div>
-      <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>// section</div>
-      <h1 style={{ margin: '4px 0 6px', fontFamily: 'var(--display)', fontWeight: 600, fontSize: 28, letterSpacing: '-0.01em' }}>
+  <div className="page-header">
+    <div style={{ minWidth: 0 }}>
+      <div className="label-tiny hide-mobile" style={{ color: 'var(--neon-2)' }}>// section</div>
+      <h1 style={{ margin: '4px 0 6px', fontFamily: 'var(--display)', fontWeight: 600, fontSize: 'clamp(20px, 5vw, 28px)', letterSpacing: '-0.01em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
         {title}
-        <span className="blink neonc" style={{ marginLeft: 8, fontSize: 22 }}>_</span>
+        <span className="blink neonc hide-mobile" style={{ marginLeft: 8, fontSize: 22 }}>_</span>
       </h1>
-      {subtitle && <div className="muted mono" style={{ fontSize: 12 }}>{subtitle}</div>}
+      {subtitle && <div className="muted mono hide-mobile" style={{ fontSize: 12 }}>{subtitle}</div>}
     </div>
-    <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>{right}</div>
+    <div className="page-header-actions">{right}</div>
   </div>
 );
 
