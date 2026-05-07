@@ -2,44 +2,85 @@
 const Providers = () => {
   const { PROVIDERS, AGENTS } = window.NC_DATA;
   const [models, setModels] = React.useState([]);
+  const [providers, setProviders] = React.useState(PROVIDERS || []);
+  const [selectedProvider, setSelectedProvider] = React.useState('all');
   const [refreshing, setRefreshing] = React.useState(false);
   const [stats, setStats] = React.useState({ high: 0, mid: 0, low: 0 });
 
+  const normalizeProvider = (provider) => {
+    const p = String(provider || '').toLowerCase();
+    return !p || p === 'openai' ? 'voidai' : p;
+  };
+
+  const countStats = (rows) => {
+    const counts = { high: 0, mid: 0, low: 0 };
+    (rows || []).forEach(x => counts[x.tier] = (counts[x.tier] || 0) + 1);
+    return counts;
+  };
+
+  const loadProviderData = React.useCallback(async () => {
+    const [providerRows, modelRows] = await Promise.all([
+      window.NC_API.get('/api/providers').catch(() => null),
+      window.NC_API.get('/api/models').catch(() => []),
+    ]);
+    if (Array.isArray(providerRows)) setProviders(providerRows);
+    const rows = modelRows || [];
+    setModels(rows);
+    setStats(countStats(rows));
+  }, []);
+
   React.useEffect(() => {
     let cancelled = false;
-    window.NC_API.get('/api/models?provider=voidai').then(rows => {
+    loadProviderData().then(() => {
       if (cancelled) return;
-      const m = rows || [];
-      setModels(m);
-      const counts = { high: 0, mid: 0, low: 0 };
-      m.forEach(x => counts[x.tier] = (counts[x.tier] || 0) + 1);
-      setStats(counts);
     }).catch(() => {});
     return () => { cancelled = true; };
+  }, [loadProviderData]);
+
+  React.useEffect(() => {
+    const onTick = () => {
+      if (Array.isArray(window.NC_DATA.PROVIDERS)) setProviders(window.NC_DATA.PROVIDERS);
+    };
+    window.addEventListener('nc-data-tick', onTick);
+    return () => window.removeEventListener('nc-data-tick', onTick);
   }, []);
 
   const refreshCatalog = async () => {
     setRefreshing(true);
     try {
-      await window.NC_API.post('/api/models/refresh?provider=voidai');
-      const rows = await window.NC_API.get('/api/models?provider=voidai');
-      setModels(rows || []);
-      const counts = { high: 0, mid: 0, low: 0 };
-      (rows || []).forEach(x => counts[x.tier] = (counts[x.tier] || 0) + 1);
-      setStats(counts);
+      const qs = selectedProvider === 'all' ? '' : `?provider=${encodeURIComponent(selectedProvider)}`;
+      const result = await window.NC_API.post('/api/providers/refresh' + qs);
+      if (Array.isArray(result?.providers)) setProviders(result.providers);
+      await loadProviderData();
     } catch (e) { alert('Refresh failed: ' + e.message); }
     finally { setRefreshing(false); }
   };
 
+  const displayProviders = providers.length ? providers : PROVIDERS;
+  const refreshableProviders = displayProviders.filter(p => p.refreshable);
+  const selectedIsRefreshable = selectedProvider === 'all' || refreshableProviders.some(p => p.id === selectedProvider);
+  const filteredModels = selectedProvider === 'all'
+    ? models
+    : models.filter(m => normalizeProvider(m.provider) === selectedProvider);
+  const filteredStats = selectedProvider === 'all' ? stats : countStats(filteredModels);
+  const providerOptions = Array.from(new Set([
+    ...refreshableProviders.map(p => p.id),
+    ...models.map(m => normalizeProvider(m.provider)),
+  ])).map(id => displayProviders.find(p => p.id === id) || { id, name: id });
+
   return (
     <div>
       <PageHeader title="Providers" subtitle="// model backends · routing · health" right={<>
-        <button className="nc-btn" onClick={refreshCatalog} disabled={refreshing}><Icon name="refresh" size={12}/> {refreshing ? 'Probing…' : 'Probe VoidAI'}</button>
+        <select className="nc-select" value={selectedProvider} onChange={e => setSelectedProvider(e.target.value)} style={{ width: 170 }}>
+          <option value="all">All providers</option>
+          {providerOptions.map(p => <option key={p.id} value={p.id}>{p.name || p.id}</option>)}
+        </select>
+        <button className="nc-btn" onClick={refreshCatalog} disabled={refreshing || !selectedIsRefreshable}><Icon name="refresh" size={12}/> {refreshing ? 'Probing...' : selectedProvider === 'all' ? 'Probe All' : 'Probe Provider'}</button>
         <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh All</button>
       </>}/>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12, marginBottom: 16 }}>
-        {PROVIDERS.map(p => (
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, marginBottom: 16 }}>
+        {displayProviders.map(p => (
           <div key={p.id} className="nc-panel glow tilt" style={{ padding: 14, opacity: p.soon ? 0.55 : 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -50,24 +91,28 @@ const Providers = () => {
             </div>
             <div className="mono muted" style={{ fontSize: 10, marginBottom: 10 }}>backend · {p.backend}</div>
             <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginBottom: 8 }}>{p.model}</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
+              <div><div className="label-tiny">MODELS</div><div className="mono neonc" style={{ fontSize: 14 }}>{p.models ?? '—'}</div></div>
+              <div><div className="label-tiny">AGENTS</div><div className="mono" style={{ fontSize: 14 }}>{p.agents ?? '—'}</div></div>
               <div><div className="label-tiny">QUEUE</div><div className="mono neonc" style={{ fontSize: 14 }}>{p.queue}</div></div>
               <div><div className="label-tiny">ERRORS</div><div className="mono" style={{ fontSize: 14, color: p.errors > 0 ? 'var(--amber)' : 'var(--text)' }}>{p.errors}</div></div>
-              <div><div className="label-tiny">RATE</div><div className="mono" style={{ fontSize: 14 }}>{p.rate}</div></div>
             </div>
+            {p.detail && <div className="mono muted" style={{ fontSize: 9, marginTop: 10, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{p.detail}</div>}
           </div>
         ))}
       </div>
 
-      <Section title={`LIVE VOIDAI MODEL CATALOG · ${models.length} models · ${stats.high} HIGH · ${stats.mid} MID · ${stats.low} LOW`} padded={false}>
+      <Section title={`LIVE MODEL CATALOG · ${filteredModels.length} models · ${filteredStats.high} HIGH · ${filteredStats.mid} MID · ${filteredStats.low} LOW`} padded={false}>
         <div style={{ maxHeight: 320, overflow: 'auto' }}>
-          <div className="mono" style={{ display: 'grid', gridTemplateColumns: '60px 1fr 80px 110px 110px', gap: 10, padding: '10px 16px', borderBottom: '1px solid var(--line-soft)', fontSize: 10, color: 'var(--muted)', letterSpacing: '0.14em' }}>
-            <span>TIER</span><span>MODEL</span><span>STATE</span><span>$ IN/1K</span><span>$ OUT/1K</span>
+          <div className="mono" style={{ display: 'grid', gridTemplateColumns: '110px 60px 1fr 80px 110px 110px', gap: 10, padding: '10px 16px', borderBottom: '1px solid var(--line-soft)', fontSize: 10, color: 'var(--muted)', letterSpacing: '0.14em' }}>
+            <span>PROVIDER</span><span>TIER</span><span>MODEL</span><span>STATE</span><span>$ IN/1K</span><span>$ OUT/1K</span>
           </div>
-          {models.map(m => {
+          {filteredModels.map(m => {
             const tone = m.tier === 'high' ? 'amberc' : m.tier === 'mid' ? 'neon2' : 'neonc';
+            const provider = displayProviders.find(p => p.id === normalizeProvider(m.provider));
             return (
-              <div key={m.id} className="mono" style={{ display: 'grid', gridTemplateColumns: '60px 1fr 80px 110px 110px', gap: 10, padding: '8px 16px', borderBottom: '1px dashed rgba(0,183,255,0.05)', fontSize: 11, alignItems: 'center' }}>
+              <div key={m.id} className="mono" style={{ display: 'grid', gridTemplateColumns: '110px 60px 1fr 80px 110px 110px', gap: 10, padding: '8px 16px', borderBottom: '1px dashed rgba(0,183,255,0.05)', fontSize: 11, alignItems: 'center' }}>
+                <span className="muted" style={{ fontSize: 10 }}>{provider?.name || m.provider || 'VoidAI'}</span>
                 <span className={tone}>{m.tier.toUpperCase()}</span>
                 <span style={{ color: 'var(--text)' }}>{m.model_id}</span>
                 <span className={m.is_available ? 'greenc' : 'dangerc'} style={{ fontSize: 10 }}>{m.is_available ? 'available' : 'missing'}</span>
@@ -76,13 +121,13 @@ const Providers = () => {
               </div>
             );
           })}
-          {models.length === 0 && <div className="mono muted" style={{ padding: 24, textAlign: 'center' }}>// loading catalog…</div>}
+          {filteredModels.length === 0 && <div className="mono muted" style={{ padding: 24, textAlign: 'center' }}>// no catalog rows for this provider</div>}
         </div>
       </Section>
 
       <Section title="AGENT × PROVIDER MATRIX" padded={false}>
         <div className="mono" style={{ display: 'grid', gridTemplateColumns: '120px 1fr 1fr 1fr 1fr 80px', gap: 10, padding: '10px 16px', borderBottom: '1px solid var(--line-soft)', fontSize: 10, color: 'var(--muted)', letterSpacing: '0.14em' }}>
-          <span>AGENT</span><span>PROVIDER</span><span>MODEL</span><span>TOOLS</span><span>FALLBACK</span><span>STATUS</span>
+          <span>AGENT</span><span>PROVIDER</span><span>MODEL</span><span>TOOLS</span><span>RAW</span><span>STATUS</span>
         </div>
         {AGENTS.filter(a => !a.temp).map(a => (
           <div key={a.id} className="mono" style={{ display: 'grid', gridTemplateColumns: '120px 1fr 1fr 1fr 1fr 80px', gap: 10, padding: '12px 16px', borderBottom: '1px dashed rgba(0,183,255,0.06)', fontSize: 11, alignItems: 'center' }}>
@@ -90,7 +135,7 @@ const Providers = () => {
             <span className="neonc">{a.provider}</span>
             <span style={{ color: 'var(--text-soft)' }}>{a.model}</span>
             <span style={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>{a.caps.slice(0,3).map(c => <span key={c} className="tag" style={{ fontSize: 8, padding: '0 4px' }}>{c}</span>)}</span>
-            <span className="muted">claude-cli</span>
+            <span className="muted">{a._raw?.provider || 'openai'}</span>
             <span><span className={`dot ${a.status === 'live' ? 'green' : a.status === 'busy' ? 'amber' : 'muted'} pulse`}/></span>
           </div>
         ))}

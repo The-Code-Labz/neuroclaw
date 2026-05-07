@@ -186,6 +186,26 @@ const DREAM = {
   pipeline: ['Raw Chats','Wash','Extract','Categorize','Store','Insight','Tomorrow Plan'],
 };
 
+const STATUS = {
+  status: 'loading',
+  version: '1.0.0',
+  checkedAt: null,
+  model: '—',
+  uptime: 0,
+  agents: 0,
+  sessions: 0,
+  messages: 0,
+  tempAgents: 0,
+  parallelSessions: 0,
+  process: { memory: { rssMb: 0, heapUsedMb: 0, heapTotalMb: 0 }, cpuMicros: { user: 0, system: 0 }, cpuLoadPct: null },
+};
+
+const LIVE_META = {
+  refreshedAt: null,
+  loaded: [],
+  failed: [],
+};
+
 const CORE = {
   state: 'booting',
   score: 0,
@@ -202,4 +222,4 @@ const CORE = {
   actions: {},
 };
 
-window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, CORE, PROJECTS: [], SKILLS: [] };
+window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, STATUS, LIVE_META, CORE, PROJECTS: [], SKILLS: [] };

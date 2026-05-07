@@ -50,12 +50,12 @@ window.NC_API = {
     const ct = r.headers.get('content-type') || '';
     return ct.includes('application/json') ? r.json() : r.text();
   },
-  async post(path, body) {
+  async post(path, body, timeoutMs = FETCH_TIMEOUT_MS) {
     const r = await fetchWithTimeout(path, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    }, timeoutMs);
     if (!r.ok) {
       let errMsg = `${r.status} ${r.statusText}: ${path}`;
       try { const d = await r.json(); if (d?.error) errMsg = d.error; } catch { /* not JSON */ }
@@ -92,7 +92,13 @@ function mapAgent(a) {
   try { caps = JSON.parse(a.capabilities || '[]'); } catch { caps = []; }
   const provider = a.provider === 'anthropic'
     ? (a.model_tier && a.model_tier !== 'pinned' ? 'Claude (auto)' : 'Anthropic')
-    : 'VoidAI';
+    : a.provider === 'codex'
+      ? 'Codex CLI'
+      : a.provider === 'gemini'
+        ? 'Gemini CLI'
+      : a.provider === 'mcp'
+        ? 'MCP-backed'
+        : 'VoidAI';
   return {
     id:         a.id,
     name:       a.name,
@@ -292,7 +298,31 @@ function mapProvidersFromStatus(status, claude, agents, sessionsCount, queue) {
 // ── Refresh ────────────────────────────────────────────────────────────────
 
 let lastError = null;
+let lastCpuSample = null;
 window.NC_LAST_REFRESH = null;
+
+function mapStatus(status) {
+  const cpu = status?.process?.cpuMicros;
+  let cpuLoadPct = window.NC_DATA.STATUS?.process?.cpuLoadPct ?? null;
+  if (cpu && typeof cpu.user === 'number' && typeof cpu.system === 'number') {
+    const sample = { at: Date.now(), totalMicros: cpu.user + cpu.system };
+    if (lastCpuSample && sample.at > lastCpuSample.at && sample.totalMicros >= lastCpuSample.totalMicros) {
+      const elapsedMs = sample.at - lastCpuSample.at;
+      const usedMs = (sample.totalMicros - lastCpuSample.totalMicros) / 1000;
+      cpuLoadPct = Math.max(0, Math.min(999, Math.round((usedMs / elapsedMs) * 100)));
+    }
+    lastCpuSample = sample;
+  }
+  return {
+    ...window.NC_DATA.STATUS,
+    ...status,
+    process: {
+      ...(window.NC_DATA.STATUS?.process || {}),
+      ...(status?.process || {}),
+      cpuLoadPct,
+    },
+  };
+}
 
 async function refreshAll() {
   const calls = [
@@ -304,8 +334,10 @@ async function refreshAll() {
     ['comms',      '/api/agent-messages?limit=80'],
     ['logs',       '/api/logs'],
     ['status',     '/api/status'],
+    ['core',       '/api/core/status'],
     ['claude',     '/api/claude/status'],
-    ['models',     '/api/models?provider=voidai'],
+    ['providers',  '/api/providers'],
+    ['models',     '/api/models'],
     ['spend',      '/api/models/spend'],
     ['memHive',    '/api/memory/hive?limit=40'],
     ['memStats',   '/api/memory/index/stats'],
@@ -329,6 +361,23 @@ async function refreshAll() {
   const loaded = Object.entries(r).filter(([, v]) => v != null).map(([k]) => k);
   const failed = Object.entries(r).filter(([, v]) => v == null).map(([k]) => k);
   if (failed.length) console.warn('[NC_LIVE] tick:', loaded.length, 'loaded,', failed.length, 'failed →', failed.join(','));
+
+  window.NC_DATA.LIVE_META = {
+    refreshedAt: Date.now(),
+    loaded,
+    failed,
+  };
+
+  // ── STATUS SNAPSHOT (global header/footer source of truth) ──
+  if (r.status) {
+    window.NC_DATA.STATUS = mapStatus(r.status);
+  }
+  if (r.claude) {
+    window.NC_DATA.CLAUDE = r.claude;
+  }
+  if (r.spend) {
+    window.NC_DATA.SPEND = r.spend;
+  }
 
   // ── AGENTS (with task counts merged) ──
   if (Array.isArray(r.agents)) {
@@ -389,9 +438,16 @@ async function refreshAll() {
     window.NC_DATA.LOGS = [...traceLogs, ...auditLogs].slice(0, 100);
   }
 
-  // ── PROVIDERS (synthesized from status + claude + agents) ──
-  if (r.status && r.claude && Array.isArray(r.agents)) {
+  // ── PROVIDERS ──
+  if (Array.isArray(r.providers)) {
+    window.NC_DATA.PROVIDERS = r.providers;
+  } else if (r.status && r.claude && Array.isArray(r.agents)) {
     window.NC_DATA.PROVIDERS = mapProvidersFromStatus(r.status, r.claude, window.NC_DATA.AGENTS);
+  }
+
+  // ── CORE HEALTH (backend-computed router/provider/agent/memory/MCP rollup) ──
+  if (r.core && r.core.checks) {
+    window.NC_DATA.CORE = r.core;
   }
 
   // ── MCP_SERVERS (live, from /api/mcp/servers) ──
@@ -527,7 +583,7 @@ window.NC_LIVE = {
         await refreshAll();
         const a = window.NC_DATA.AGENTS?.length ?? 0;
         const s = window.NC_DATA.SESSIONS?.length ?? 0;
-        setStatus(`LIVE · ${a} agents · ${s} sess · ${new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })}`, '#00f5d4');
+        setStatus(`LIVE · ${a} agents · ${s} sess`, '#00f5d4');
       } catch (err) {
         lastError = err;
         console.warn('[NC_LIVE] tick failed:', err);

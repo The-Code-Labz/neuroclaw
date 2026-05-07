@@ -1,7 +1,49 @@
 /* Shell: Sidebar, TopBar, Footer terminal */
 
+const coreTone = (state) => {
+  if (state === 'awake' || state === 'ok' || state === 'online') return 'green';
+  if (state === 'degraded' || state === 'warn') return 'amber';
+  if (state === 'offline' || state === 'fail') return 'red';
+  return 'muted';
+};
+
+const coreLabel = (state) => ({
+  awake: 'AWAKE',
+  degraded: 'DEGRADED',
+  booting: 'BOOTING',
+  offline: 'OFFLINE',
+  online: 'ONLINE',
+})[state] || String(state || 'LOADING').toUpperCase();
+
+const formatUptime = (seconds) => {
+  const s = Math.max(0, Math.floor(Number(seconds) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+};
+
+const compactModel = (model) => {
+  const m = String(model || '—');
+  if (m.length <= 18) return m;
+  return m.replace(/^claude-/, '').replace(/^gpt-/, 'gpt-').slice(0, 18);
+};
+
+const refreshAge = () => {
+  const at = window.NC_DATA?.LIVE_META?.refreshedAt || window.NC_LAST_REFRESH;
+  if (!at) return 'loading';
+  const secs = Math.max(0, Math.round((Date.now() - at) / 1000));
+  return secs < 60 ? `${secs}s ago` : `${Math.round(secs / 60)}m ago`;
+};
+
 const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
-  const { NAV } = window.NC_DATA;
+  const { NAV, CORE, STATUS } = window.NC_DATA;
+  const state = CORE?.state || STATUS?.status || 'loading';
+  const tone = coreTone(state);
+  const version = STATUS?.version || '1.0.0';
+  const uptime = formatUptime(CORE?.uptimeSec ?? STATUS?.uptime);
   return (
     <aside className="sidebar nc-sidebar" style={{
       background: 'linear-gradient(180deg, rgba(7,17,31,0.95), rgba(2,6,23,0.95))',
@@ -58,9 +100,9 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span className="dot green pulse" /> CORE · v1.0.0
+                <span className={`dot ${tone} ${tone !== 'muted' ? 'pulse' : ''}`} /> CORE · v{version}
               </div>
-              <div style={{ marginTop: 3, color: 'var(--neon-2)' }}>uptime 2d · 14:22</div>
+              <div style={{ marginTop: 3, color: 'var(--neon-2)' }}>uptime {uptime} · {coreLabel(state).toLowerCase()}</div>
             </div>
             <button className="nc-btn ghost" onClick={() => setCollapsed(true)} title="Collapse">
               <Icon name="menu" size={14} />
@@ -68,7 +110,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
-            <span className="dot green pulse" />
+            <span className={`dot ${tone} ${tone !== 'muted' ? 'pulse' : ''}`} />
             <button className="nc-btn ghost" style={{ padding: 6 }} onClick={() => setCollapsed(false)} title="Expand">
               <Icon name="menu" size={14} />
             </button>
@@ -88,6 +130,23 @@ const StatusChip = ({ tone = 'cyan', label, value }) => (
 );
 
 const TopBar = ({ activeLabel, onCmd }) => {
+  const data = window.NC_DATA || {};
+  const core = data.CORE || {};
+  const actions = core.actions || {};
+  const status = data.STATUS || {};
+  const analytics = data.ANALYTICS || {};
+  const mcpReady = actions.mcpReady ?? (data.MCP_SERVERS || []).filter(s => s.enabled !== false && (s.status === 'ready' || s.status === 'online')).length;
+  const mcpTotal = actions.mcpTotal ?? (data.MCP_SERVERS || []).filter(s => s.enabled !== false).length;
+  const vaultValue = actions.promotedMemories != null ? `${actions.promotedMemories}/${actions.memories || 0}` : `${(data.VAULT_TREE || []).length} roots`;
+  const chips = [
+    { tone: coreTone(core.state || status.status), label: 'SYS', value: coreLabel(core.state || status.status) },
+    { tone: 'cyan', label: 'MODEL', value: compactModel(status.model || data.PROVIDERS?.[0]?.model) },
+    { tone: actions.memories ? 'cyan' : 'muted', label: 'VAULT', value: vaultValue },
+    { tone: mcpTotal > 0 && mcpReady === mcpTotal ? 'green' : mcpReady > 0 ? 'amber' : 'muted', label: 'MCP', value: `${mcpReady}/${mcpTotal}` },
+    { tone: (actions.recent429s || analytics.c429 || 0) > 0 ? 'amber' : 'green', label: '429s', value: actions.recent429s ?? analytics.c429 ?? 0 },
+    { tone: (actions.tempAgents ?? status.tempAgents ?? 0) > 0 ? 'violet' : 'muted', label: 'TEMP', value: actions.tempAgents ?? status.tempAgents ?? 0 },
+    { tone: (actions.queuePressure || 0) > 0 ? 'amber' : 'cyan', label: 'QUEUE', value: actions.queuePressure ?? data.CLAUDE?.queueLength ?? 0 },
+  ];
   return (
     <header className="topbar" style={{
       borderBottom: '1px solid var(--line)',
@@ -106,13 +165,7 @@ const TopBar = ({ activeLabel, onCmd }) => {
 
       {/* Status chips */}
       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-        <StatusChip tone="green" label="SYS" value="ONLINE" />
-        <StatusChip tone="cyan" label="MODEL" value="opus-4.1" />
-        <StatusChip tone="cyan" label="VAULT" value="sync" />
-        <StatusChip tone="cyan" label="MCP" value="3/3" />
-        <StatusChip tone="amber" label="429s" value="12" />
-        <StatusChip tone="violet" label="TEMP" value="2" />
-        <StatusChip tone="cyan" label="QUEUE" value="5" />
+        {chips.map(chip => <StatusChip key={chip.label} {...chip} />)}
       </div>
 
       {/* Search / Cmd */}
@@ -131,17 +184,29 @@ const TopBar = ({ activeLabel, onCmd }) => {
 };
 
 const FooterTerminal = () => {
-  const [tick, setTick] = React.useState(0);
-  React.useEffect(() => { const i = setInterval(() => setTick(t => t+1), 1500); return () => clearInterval(i); }, []);
-  const lines = [
-    'route(alfred → coder, conf=0.84)',
-    'mcp.vault_search ok 84ms',
-    'spawn debugger-42 ttl=900',
-    'memory.write +3 (insight, procedural, preference)',
-    'router.fallback voidai → claude-cli',
-    'dream.cycle ready @03:00',
-  ];
-  const line = lines[tick % lines.length];
+  const [fps, setFps] = React.useState(null);
+  React.useEffect(() => {
+    let raf = 0;
+    let frames = 0;
+    let last = performance.now();
+    const loop = (now) => {
+      frames += 1;
+      if (now - last >= 1000) {
+        setFps(Math.round((frames * 1000) / (now - last)));
+        frames = 0;
+        last = now;
+      }
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, []);
+  const data = window.NC_DATA || {};
+  const status = data.STATUS || {};
+  const proc = status.process || {};
+  const mem = proc.memory || {};
+  const spend = data.SPEND?.lastHour || {};
+  const cpu = proc.cpuLoadPct;
   return (
     <footer className="footer mono" style={{
       borderTop: '1px solid var(--line)',
@@ -150,13 +215,13 @@ const FooterTerminal = () => {
       fontSize: 10, color: 'var(--muted)',
       letterSpacing: '0.06em',
     }}>
-      <span style={{ color: 'var(--neon)' }}>● tx</span>
-      <span style={{ color: 'var(--text-soft)' }}>{line}<span className="blink">_</span></span>
-      <span style={{ flex: 1 }} />
-      <span>fps 60</span>
-      <span>cpu 11%</span>
-      <span>mem 184mb</span>
-      <span style={{ color: 'var(--neon-2)' }}>● secure tunnel</span>
+      <div style={{ flex: 1 }} />
+      <span>fps {fps ?? '—'}</span>
+      <span>cpu {cpu == null ? '—' : `${cpu}%`}</span>
+      <span>heap {mem.heapUsedMb || '—'}mb</span>
+      <span>rss {mem.rssMb || '—'}mb</span>
+      <span>calls/h {spend.call_count ?? '—'}</span>
+      <span style={{ color: 'var(--neon-2)' }}>● refresh {refreshAge()}</span>
       <span style={{ color: 'var(--green)' }}>● {new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })} PT</span>
     </footer>
   );

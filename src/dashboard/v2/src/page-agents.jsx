@@ -8,8 +8,10 @@ const AgentCard = ({ a, onEdit, onDelete, onActivate, onHardDelete }) => {
       {a.temp && <div className="stripe-bg" style={{ position: 'absolute', inset: 0, opacity: 0.2 }}/>}
       <div style={{ position: 'relative' }}>
         <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 10 }}>
-          <div style={{ width: 46, height: 46, flex: 'none', borderRadius: 10, background: `radial-gradient(circle at 35% 30%, rgba(255,255,255,0.4), transparent 30%), radial-gradient(circle, ${accent}, rgba(0,0,0,0))`, border: `1px solid ${accent}`, boxShadow: `0 0 14px ${accent}66`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 18, color: '#fff', textShadow: `0 0 6px ${accent}` }}>
-            {a.name[0]}
+          <div style={{ width: 46, height: 46, flex: 'none', borderRadius: 10, background: `radial-gradient(circle at 35% 30%, rgba(255,255,255,0.4), transparent 30%), radial-gradient(circle, ${accent}, rgba(0,0,0,0))`, border: `1px solid ${accent}`, boxShadow: `0 0 14px ${accent}66`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 18, color: '#fff', textShadow: `0 0 6px ${accent}`, overflow: 'hidden' }}>
+            {a._raw?.avatar_url
+              ? <img src={a._raw.avatar_url} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 10 }} />
+              : a.name[0]}
           </div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -83,6 +85,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [voidaiModels,    setVoidaiModels]    = React.useState([]);
   const [anthropicModels, setAnthropicModels] = React.useState([]);
   const [codexModels,     setCodexModels]     = React.useState([]);
+  const [geminiModels,    setGeminiModels]    = React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -104,6 +107,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [mcpServerId,  setMcpServerId]  = React.useState('');
   const [mcpToolName,  setMcpToolName]  = React.useState('');
   const [mcpInputField,setMcpInputField]= React.useState('');
+  const [pendingAvatarUrl, setPendingAvatarUrl] = React.useState(null);
+  const avatarFileRef = React.useRef(null);
   const [busy,    setBusy]    = React.useState(false);
   const [err,     setErr]     = React.useState(null);
 
@@ -111,15 +116,17 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c] = await Promise.all([
+      const [v, a, c, g] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
+        window.NC_API.get('/api/models?provider=gemini').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
       setCodexModels(Array.isArray(c) ? c : []);
-      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0)) {
+      setGeminiModels(Array.isArray(g) ? g : []);
+      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0)) {
         setModelsErr('all catalogs empty — try Refresh');
       }
     } catch (e) {
@@ -155,6 +162,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setMcpServerId(agent._raw?.mcp_server_id || '');
       setMcpToolName(agent._raw?.mcp_tool_name || '');
       setMcpInputField(agent._raw?.mcp_input_field || '');
+      setPendingAvatarUrl(agent._raw?.avatar_url || null);
     } else {
       setName(''); setDesc(''); setRole('specialist'); setProvider('openai');
       setModel(''); setTier('pinned'); setExec(false); setPrompt(''); setCaps('');
@@ -163,6 +171,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setComposioEnabled(false); setComposioUserId(''); setPickedToolkits(null);
       setTtsEnabled(false); setTtsProvider('voidai'); setTtsVoice('');
       setMcpServerId(''); setMcpToolName(''); setMcpInputField('');
+      setPendingAvatarUrl(null);
     }
     setErr(null);
     fetchAllCatalogs();
@@ -192,9 +201,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   // The catalog the dropdown should currently render — switches with `provider` state.
   const activeCatalog       = provider === 'anthropic' ? anthropicModels
                             : provider === 'codex'     ? codexModels
+                            : provider === 'gemini'    ? geminiModels
                             :                            voidaiModels;
   const activeProviderLabel = provider === 'anthropic' ? 'Anthropic'
                             : provider === 'codex'     ? 'Codex'
+                            : provider === 'gemini'    ? 'Gemini'
                             :                            'VoidAI';
 
   if (!open) return null;
@@ -218,6 +229,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       tts_enabled:  ttsEnabled,
       tts_provider: ttsProvider,
       tts_voice:    ttsVoice.trim() || null,
+      avatar_url:   pendingAvatarUrl !== undefined ? pendingAvatarUrl : undefined,
       ...(provider === 'mcp' ? {
         mcp_server_id:   mcpServerId || null,
         mcp_tool_name:   mcpToolName || null,
@@ -227,18 +239,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     if (!body.name) { setErr('name required'); return; }
     setBusy(true); setErr(null);
     try {
-      if (agent) await window.NC_API.post('/api/agents/' + agent._raw.id, body).then(() => true).catch(async () => {
-        // PATCH not available via NC_API.post; use raw fetch
-        const r = await fetch('/api/agents/' + agent._raw.id, {
-          method: 'PATCH', credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
-        });
-        if (!r.ok) {
-          let errMsg = String(r.status);
-          try { const d = await r.json(); if (d?.error) errMsg = d.error; } catch { /* not JSON */ }
-          throw new Error(errMsg);
-        }
-      });
+      if (agent) await window.NC_API.patch('/api/agents/' + agent._raw.id, body);
       else await window.NC_API.post('/api/agents', body);
       await window.NC_LIVE.refresh();
       onSaved && onSaved();
@@ -255,13 +256,68 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
           <button className="nc-btn ghost" onClick={onClose}>✕</button>
         </div>
         {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+
+        {/* Avatar section */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 14 }}>
+          <div
+            onClick={() => avatarFileRef.current && avatarFileRef.current.click()}
+            style={{ width: 72, height: 72, flex: 'none', borderRadius: '50%', background: 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.3), transparent 30%), radial-gradient(circle, var(--neon), rgba(0,0,0,0))', border: '2px solid var(--neon)', boxShadow: '0 0 14px var(--neon)66', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 26, color: '#fff', textShadow: '0 0 6px var(--neon)' }}
+            title="Click to upload avatar"
+          >
+            {pendingAvatarUrl
+              ? <img src={pendingAvatarUrl} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: '50%' }} />
+              : (name[0] || '?')}
+          </div>
+          <input
+            ref={avatarFileRef}
+            type="file"
+            accept="image/*"
+            style={{ display: 'none' }}
+            onChange={async (e) => {
+              const file = e.target.files && e.target.files[0];
+              if (!file) return;
+              if (agent && agent._raw?.id) {
+                // Upload immediately for existing agents
+                try {
+                  const fd = new FormData();
+                  fd.append('image', file);
+                  const r = await fetch('/api/agents/' + agent._raw.id + '/avatar', { method: 'POST', credentials: 'same-origin', body: fd });
+                  const data = await r.json();
+                  if (data.ok && data.avatar_url) setPendingAvatarUrl(data.avatar_url);
+                  else setErr(data.error || 'Avatar upload failed');
+                } catch (ex) { setErr(ex.message); }
+              } else {
+                // New agent: show local preview; actual upload will need to happen post-create
+                const reader = new FileReader();
+                reader.onload = (ev) => setPendingAvatarUrl(ev.target.result);
+                reader.readAsDataURL(file);
+              }
+              e.target.value = '';
+            }}
+          />
+          <div style={{ flex: 1 }}>
+            <div className="field" style={{ marginBottom: 6 }}>
+              <label style={{ fontSize: 10 }}>Or paste image URL</label>
+              <input
+                className="nc-input"
+                value={pendingAvatarUrl && !pendingAvatarUrl.startsWith('data:') ? pendingAvatarUrl : ''}
+                onChange={e => setPendingAvatarUrl(e.target.value || null)}
+                placeholder="https://..."
+              />
+            </div>
+            {pendingAvatarUrl && (
+              <button className="nc-btn ghost" style={{ fontSize: 10, padding: '3px 8px' }} onClick={() => setPendingAvatarUrl(null)}>Clear avatar</button>
+            )}
+          </div>
+        </div>
+
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
           <div className="field"><label>Name</label><input className="nc-input" value={name} onChange={e => setName(e.target.value)}/></div>
           <div className="field"><label>Role</label><select className="nc-select" value={role} onChange={e => setRole(e.target.value)}><option>specialist</option><option>orchestrator</option><option>agent</option><option>assistant</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

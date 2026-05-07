@@ -62,6 +62,17 @@ const Channels = () => {
     refresh();
   };
 
+  const toggleVoiceChannel = async (bot) => {
+    await fetch(`/api/discord/bots/${bot.id}`, {
+      method: 'PATCH', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ voice_channel_enabled: !bot.voice_channel_enabled }),
+    });
+    refresh();
+  };
+
+  const [newVoiceRoute, setNewVoiceRoute] = React.useState({});  // bot_id → { channel_id, agent }
+
   const deleteBot = async (bot) => {
     if (!confirm(`Delete Discord bot "${bot.name}"? This removes the bot config and all its channel routes. The bot disconnects within 30s.`)) return;
     await fetch(`/api/discord/bots/${bot.id}`, { method: 'DELETE', credentials: 'same-origin' });
@@ -78,6 +89,20 @@ const Channels = () => {
     });
     if (r.ok) {
       setNewRoute(prev => ({ ...prev, [botId]: { channel_id: '', agent: '' } }));
+      refresh();
+    }
+  };
+
+  const addVoiceRoute = async (botId) => {
+    const draft = newVoiceRoute[botId] || {};
+    if (!draft.channel_id?.trim() || !draft.agent?.trim()) return;
+    const r = await fetch(`/api/discord/bots/${botId}/routes`, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(draft),
+    });
+    if (r.ok) {
+      setNewVoiceRoute(prev => ({ ...prev, [botId]: { channel_id: '', agent: '' } }));
       refresh();
     }
   };
@@ -203,6 +228,11 @@ const Channels = () => {
                       onClick={() => toggleVoice(bot)}>
                 🔊 {bot.voice_enabled ? 'Voice on' : 'Voice off'}
               </button>
+              <button className="nc-btn ghost" style={{ fontSize: 10, color: bot.voice_channel_enabled ? 'var(--neon-2)' : undefined }}
+                      title="Voice channels: when on, this bot listens and responds in routed voice channels."
+                      onClick={() => toggleVoiceChannel(bot)}>
+                🎙️ {bot.voice_channel_enabled ? 'VC on' : 'VC off'}
+              </button>
               <button className="nc-btn ghost" style={{ fontSize: 10, color: 'var(--danger)' }} onClick={() => deleteBot(bot)}>×</button>
             </div>
           </div>
@@ -248,13 +278,32 @@ const Channels = () => {
                   <button className="nc-btn ghost" style={{ fontSize: 10, color: 'var(--danger)' }} onClick={() => deleteRoute(r.id)}>×</button>
                 </div>
               ))}
-              <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>
-                <input className="nc-input" style={{ flex: 1, fontSize: 11 }} placeholder="channel id (right-click channel → Copy ID)" value={newRoute[bot.id]?.channel_id || ''} onChange={e => setNewRoute(p => ({ ...p, [bot.id]: { ...(p[bot.id] || {}), channel_id: e.target.value } }))}/>
-                <select className="nc-select" style={{ fontSize: 11 }} value={newRoute[bot.id]?.agent || ''} onChange={e => setNewRoute(p => ({ ...p, [bot.id]: { ...(p[bot.id] || {}), agent: e.target.value } }))}>
+              <div className="mono muted" style={{ fontSize: 10, marginBottom: 6 }}>// enable Developer Mode in Discord, then right-click any text channel → Copy Channel ID</div>
+              <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                <input className="nc-input" style={{ flex: 1, fontSize: 11, width: 'auto' }} placeholder="text channel id" value={newRoute[bot.id]?.channel_id || ''} onChange={e => setNewRoute(p => ({ ...p, [bot.id]: { ...(p[bot.id] || {}), channel_id: e.target.value } }))}/>
+                <select className="nc-select" style={{ fontSize: 11, width: 'auto', minWidth: 130 }} value={newRoute[bot.id]?.agent || ''} onChange={e => setNewRoute(p => ({ ...p, [bot.id]: { ...(p[bot.id] || {}), agent: e.target.value } }))}>
                   <option value="">(agent)</option>
                   {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
                 </select>
                 <button className="nc-btn primary" style={{ fontSize: 11 }} onClick={() => addRoute(bot.id)}>+ Add</button>
+              </div>
+
+              <div style={{ marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                  <div className="label-tiny">VOICE CHANNEL ROUTES</div>
+                  <span className={`tag ${bot.voice_channel_enabled ? 'cyan' : ''}`} style={{ fontSize: 9 }}>
+                    {bot.voice_channel_enabled ? 'active' : 'disabled — toggle 🎙️ VC on above'}
+                  </span>
+                </div>
+                <div className="mono muted" style={{ fontSize: 10, marginBottom: 6 }}>// right-click a voice channel in Discord → Copy Channel ID · bot must be in the server</div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input className="nc-input" style={{ flex: 1, fontSize: 11, width: 'auto' }} placeholder="voice channel id" value={newVoiceRoute[bot.id]?.channel_id || ''} onChange={e => setNewVoiceRoute(p => ({ ...p, [bot.id]: { ...(p[bot.id] || {}), channel_id: e.target.value } }))}/>
+                  <select className="nc-select" style={{ fontSize: 11, width: 'auto', minWidth: 130 }} value={newVoiceRoute[bot.id]?.agent || ''} onChange={e => setNewVoiceRoute(p => ({ ...p, [bot.id]: { ...(p[bot.id] || {}), agent: e.target.value } }))}>
+                    <option value="">(agent)</option>
+                    {agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                  <button className="nc-btn primary" style={{ fontSize: 11 }} onClick={() => addVoiceRoute(bot.id)}>+ Add</button>
+                </div>
               </div>
             </div>
           )}

@@ -1,17 +1,49 @@
 /* Overview page */
 
 const Overview = () => {
-  const { AGENTS, HIVE_EVENTS, ANALYTICS, DREAM } = window.NC_DATA;
+  const { AGENTS, HIVE_EVENTS, ANALYTICS, DREAM, CORE } = window.NC_DATA;
+  const [waking, setWaking] = React.useState(false);
+  const [wakeMsg, setWakeMsg] = React.useState('');
   const sparkline = ANALYTICS.msgs;
   const max = Math.max(...sparkline);
+  const core = CORE || {};
+  const coreChecks = core.checks || {};
+  const coreActions = core.actions || {};
+  const stateTone = (state) => ({
+    awake: 'var(--neon-2)',
+    degraded: 'var(--amber)',
+    booting: 'var(--neon)',
+    offline: 'var(--danger)',
+  }[state] || 'var(--text-soft)');
+  const checkTone = (state) => ({
+    ok: 'var(--neon-2)',
+    warn: 'var(--amber)',
+    fail: 'var(--danger)',
+    off: 'var(--muted)',
+  }[state] || 'var(--text-soft)');
+  const checkLevel = (state) => ({ ok: 1, warn: 0.62, off: 0.35, fail: 0 }[state] ?? 0);
+  const wakeCore = async () => {
+    setWaking(true);
+    setWakeMsg('waking core services...');
+    try {
+      const result = await window.NC_API.post('/api/core/wake', undefined, 60000);
+      if (result?.core) window.NC_DATA.CORE = result.core;
+      setWakeMsg(result?.ok ? 'wake complete' : 'wake completed with warnings');
+      await window.NC_LIVE.refresh();
+    } catch (err) {
+      setWakeMsg(err.message || String(err));
+    } finally {
+      setWaking(false);
+    }
+  };
   return (
     <div>
       <PageHeader
         title="Overview"
         subtitle="// system status · entry points · health"
         right={<>
-          <button className="nc-btn"><Icon name="refresh" size={12}/> Refresh</button>
-          <button className="nc-btn primary"><Icon name="bolt" size={12}/> Wake all</button>
+          <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>
+          <button className="nc-btn primary" onClick={wakeCore} disabled={waking}><Icon name="bolt" size={12}/> {waking ? 'Waking...' : 'Wake all'}</button>
         </>}
       />
 
@@ -29,7 +61,7 @@ const Overview = () => {
         const temp = a.filter(x => x.temp).length;
         const todo = ts.filter(t => t.status === 'todo' || t.status === 'doing').length;
         const promoted = ms.filter(m => m.promoted).length;
-        const onlineMcp = mcp.filter(m => m.status === 'online').length;
+        const onlineMcp = mcp.filter(m => m.status === 'online' || m.status === 'ready').length;
         return (
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 16 }}>
             <StatCard label="ACTIVE AGENTS"   value={a.length} sub={`${idle} idle · ${busy} busy`} tone="cyan" icon="agents"/>
@@ -54,32 +86,25 @@ const Overview = () => {
             <div className="orb" />
             <div style={{ position: 'absolute', textAlign: 'center', fontFamily: 'var(--mono)' }}>
               <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>CORE STATE</div>
-              <div style={{ fontSize: 22, fontWeight: 700, color: '#fff', textShadow: '0 0 10px var(--neon)' }}>AWAKE</div>
-              {(() => {
-                const _agents  = window.NC_DATA.AGENTS    || [];
-                const _mems    = window.NC_DATA.MEMORIES  || [];
-                const _mcps    = window.NC_DATA.MCP_SERVERS || [];
-                const _onMcp   = _mcps.filter(s => s.status === 'online' || s.status === 'ready').length;
-                const syncVal  = ((_onMcp > 0 ? 1 : 0) + (_agents.length > 0 ? 1 : 0) + (_mems.length > 0 ? 1 : 0)) / 3;
-                return <div style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 2 }}>// {syncVal.toFixed(3)} sync</div>;
-              })()}
+              <div style={{ fontSize: 22, fontWeight: 700, color: stateTone(core.state), textShadow: `0 0 10px ${stateTone(core.state)}` }}>{String(core.state || 'booting').toUpperCase()}</div>
+              <div style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 2 }}>// {Number(core.score || 0).toFixed(3)} health</div>
+              <div style={{ fontSize: 9, color: 'var(--muted)', marginTop: 3 }}>{core.checkedAt ? new Date(core.checkedAt).toLocaleTimeString('en-US', { hour12: true }) : 'waiting for probe'}</div>
             </div>
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8, width: '100%', marginTop: 6 }}>
-            {(() => {
-              const _providers = window.NC_DATA.PROVIDERS   || [];
-              const _mems      = window.NC_DATA.MEMORIES    || [];
-              const _mcps      = window.NC_DATA.MCP_SERVERS || [];
-              const routingStatus = _providers.find(p => p.id === 'voidai')?.status === 'online' ? 'OK' : 'OFF';
-              const memoryStatus  = (_mems.length || 0) > 0 ? 'SYNC' : 'EMPTY';
-              const vaultStatus   = _mcps.some(s => s.status === 'ready' || s.status === 'online') ? 'LIVE' : 'OFF';
-              return [['routing', routingStatus], ['memory', memoryStatus], ['vault', vaultStatus]];
-            })().map(([k, v], i) => (
+            {[
+              ['router', coreChecks.router],
+              ['memory', coreChecks.memory],
+              ['tools',  coreChecks.mcp],
+            ].map(([k, check], i) => (
               <div key={i} className="mono" style={{ textAlign: 'center', fontSize: 10, padding: '6px 4px', border: '1px solid var(--line-soft)', borderRadius: 2 }}>
                 <div className="muted" style={{ letterSpacing: '0.14em' }}>{k.toUpperCase()}</div>
-                <div className="neonc">{v}</div>
+                <div style={{ color: checkTone(check?.state) }}>{String(check?.state || 'wait').toUpperCase()}</div>
               </div>
             ))}
+          </div>
+          <div className="mono" style={{ width: '100%', fontSize: 10, color: wakeMsg && wakeMsg.includes('failed') ? 'var(--danger)' : 'var(--text-soft)', marginTop: 8, minHeight: 14, textAlign: 'center' }}>
+            {wakeMsg || coreChecks.providers?.detail || 'core probe pending'}
           </div>
         </div>
 
@@ -104,35 +129,28 @@ const Overview = () => {
         <div className="nc-panel glow" style={{ padding: 16 }}>
           <div className="label-tiny neonc" style={{ marginBottom: 12 }}>SYSTEM HEALTH</div>
           {(() => {
-            const _an      = window.NC_DATA.ANALYTICS   || {};
-            const _mems    = window.NC_DATA.MEMORIES    || [];
-            const _agents  = window.NC_DATA.AGENTS      || [];
-            const _mcps    = window.NC_DATA.MCP_SERVERS || [];
-            const _prov    = window.NC_DATA.PROVIDERS   || [];
-            const _totalMcp  = _mcps.length;
-            const _onMcp     = _mcps.filter(m => m.status === 'online' || m.status === 'ready').length;
-            const routerLatency   = Math.min((_an.c429 || 0) / 10, 1);
-            const queuePressure   = Math.min((_prov.find(p => p.id === 'cli')?.queue || 0) / 20, 1);
-            const memoryIndex     = Math.min((_mems.length || 0) / 500, 1);
-            const agentLoad       = Math.min((_agents.length || 0) / 20, 1);
-            const mcpLatency      = _totalMcp > 0 ? (_onMcp / _totalMcp) : 0;
             const bars = [
-              ['MEMORY INDEX',   memoryIndex,   'var(--neon)',   `${_mems.length} entries`],
-              ['AGENT LOAD',     agentLoad,     'var(--neon-2)', `${_agents.length} active`],
-              ['ROUTER LATENCY', routerLatency, routerLatency > 0 ? 'var(--amber)' : 'var(--neon)', `${_an.c429 || 0} 429s`],
-              ['MCP LATENCY',    mcpLatency,    mcpLatency < 0.5 ? 'var(--amber)' : 'var(--neon)', `${_onMcp}/${_totalMcp} up`],
-              ['QUEUE PRESSURE', queuePressure, queuePressure > 0.5 ? 'var(--amber)' : 'var(--neon-2)', `q${_prov.find(p => p.id === 'cli')?.queue || 0}`],
+              ['ROUTER',     coreChecks.router,     coreActions.activeAgents != null ? `${coreActions.activeAgents} agents` : 'pending'],
+              ['PROVIDERS',  coreChecks.providers,  coreActions.recent429s != null ? `${coreActions.recent429s} 429s · q${coreActions.queuePressure || 0}` : 'pending'],
+              ['AGENTS',     coreChecks.agents,     coreActions.heartbeatFailures != null ? `${coreActions.heartbeatFailures} fail · ${coreActions.heartbeatOk || 0} ok` : 'pending'],
+              ['MEMORY',     coreChecks.memory,     coreActions.memories != null ? `${coreActions.memories} entries` : 'pending'],
+              ['MCP TOOLS',  coreChecks.mcp,        coreActions.mcpTotal != null ? `${coreActions.mcpReady || 0}/${coreActions.mcpTotal} up` : 'pending'],
+              ['DAEMONS',    coreChecks.background, coreActions.backgroundTotal != null ? `${coreActions.backgroundReady || 0}/${coreActions.backgroundTotal} ready` : 'pending'],
             ];
-            return bars.map(([k, v, c, sub], i) => (
+            return bars.map(([k, check, sub], i) => {
+              const v = checkLevel(check?.state);
+              const c = checkTone(check?.state);
+              return (
               <div key={i} style={{ marginBottom: 12 }}>
                 <div className="mono" style={{ fontSize: 10, display: 'flex', justifyContent: 'space-between', color: 'var(--text-soft)', marginBottom: 4 }}>
                   <span>{k}</span><span style={{ color: 'var(--muted)', fontSize: 9 }}>{sub}</span>
                 </div>
                 <div className="bar-track">
-                  <div className="bar-fill" style={{ width: `${v*100}%`, background: `linear-gradient(90deg, ${c}, var(--neon-2))` }} />
+                  <div className="bar-fill" title={check?.detail || ''} style={{ width: `${v*100}%`, background: `linear-gradient(90deg, ${c}, var(--neon-2))` }} />
                 </div>
               </div>
-            ));
+              );
+            });
           })()}
           <div style={{ borderTop: '1px solid var(--line-soft)', marginTop: 8, paddingTop: 10 }}>
             <div className="label-tiny" style={{ marginBottom: 6 }}>DREAM CYCLE</div>

@@ -287,7 +287,7 @@ const Para = () => {
   return (
     <div>
       <PageHeader
-        title="Areas of Life"
+        title="NeuroLab"
         subtitle="// each area is its own room · add, rename, customize, assign agents"
         right={<>
           <span className="tag blue pixel" style={{ fontSize: 11, letterSpacing: '0.2em' }}>{areas.length} AREAS</span>
@@ -403,6 +403,49 @@ const Para = () => {
           <Section title="AGENT INSPECTOR">
             <Detail />
           </Section>
+        </div>
+      </div>
+
+      {/* Background agents cluster */}
+      <div style={{
+        marginTop: 24,
+        padding: 14,
+        border: '1px dashed var(--line-soft)',
+        borderRadius: 8,
+        background: 'rgba(0,183,255,0.02)',
+      }}>
+        <div className="label-tiny" style={{ color: 'var(--neon-2)', marginBottom: 10 }}>
+          ⬡ BACKGROUND SYSTEMS
+        </div>
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap' }}>
+          {[
+            { key: 'sentinel',       name: 'Sentinel',       icon: '🛡' },
+            { key: 'heartbeat',      name: 'Heartbeat',      icon: '♥' },
+            { key: 'dream',          name: 'Dream Cycle',    icon: '◑' },
+            { key: 'config_watcher', name: 'Config Watcher', icon: '◉' },
+            { key: 'cleanup',        name: 'Cleanup',        icon: '⊗' },
+            { key: 'model_catalog',  name: 'Model Catalog',  icon: '⊞' },
+          ].map(a => (
+            <div
+              key={a.key}
+              className="nc-panel"
+              title={`Open ${a.name} in Sentinel page`}
+              onClick={() => window.dispatchEvent(new CustomEvent('nc-goto', { detail: { page: 'sentinel' } }))}
+              style={{
+                padding: '8px 12px',
+                cursor: 'pointer',
+                border: '1px dashed var(--line)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                fontSize: 11,
+              }}
+            >
+              <span style={{ fontSize: 16 }}>{a.icon}</span>
+              <span className="mono" style={{ color: 'var(--neon-2)' }}>{a.name}</span>
+              <span className="dot green pulse" style={{ width: 5, height: 5 }} />
+            </div>
+          ))}
         </div>
       </div>
     </div>
