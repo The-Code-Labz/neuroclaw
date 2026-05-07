@@ -41,6 +41,7 @@ import {
 import { transcribe } from '../audio/transcribe';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
+import { dispatchSlash } from '../system/slash-registry';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -297,9 +298,10 @@ export interface DiscordTurnContext {
   voice_reply_enabled?: boolean;
 }
 
-// 2-minute hard cap on a single Discord turn. Prevents message handlers from
-// hanging indefinitely when the chat API is slow or the LLM backend is stuck.
-const STREAM_TIMEOUT_MS = 120_000;
+// Hard cap on a single Discord turn. Defaults to 5 minutes — enough headroom
+// for multi-agent orchestration on large messages. Override with
+// DISCORD_STREAM_TIMEOUT_MS in env (value in milliseconds).
+const STREAM_TIMEOUT_MS = parseInt(process.env.DISCORD_STREAM_TIMEOUT_MS ?? '300000', 10);
 
 async function streamChatResponse(
   message: string,
@@ -490,6 +492,8 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     return;
   }
 
+  logger.info('discord-bot: message received', { botId: bot.row.id, channelId: msg.channelId, userId: msg.author.id, isDm, textLen: text.length });
+
   if (msg.channel.isSendable() && 'sendTyping' in msg.channel) {
     msg.channel.sendTyping().catch(() => { /* best-effort */ });
   }
@@ -558,6 +562,18 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     voice_reply_enabled: voiceReplyEnabled,
   };
 
+  const slashHandled = await dispatchSlash(text, {
+    sessionId,
+    surface: 'discord',
+    agentId,
+    reply: async (replyText) => {
+      if (msg.channel.isSendable()) await msg.reply(replyText);
+    },
+  });
+  if (slashHandled) return;
+
+  logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
+
   let result: ChatStreamResult;
   try {
     // /api/chat already serializes turns per session. Wrapping this HTTP call
@@ -565,21 +581,40 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     // API route waits for that slot before it can stream a response.
     result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx);
   } catch (err) {
-    logger.error('discord-bot: chat call failed', { botId: bot.row.id, err: (err as Error).message });
+    const errMsg = (err as Error).message;
+    const isTimeout = (err as Error).name === 'AbortError' || errMsg === 'This operation was aborted';
+    logger.error('discord-bot: chat call failed', {
+      botId: bot.row.id,
+      err:   errMsg,
+      kind:  isTimeout ? `timeout after ${STREAM_TIMEOUT_MS / 1000}s` : 'stream error',
+    });
     if (msg.channel.isSendable()) {
-      await msg.reply(`*(chat error: ${(err as Error).message.slice(0, 200)})*`);
+      const label = isTimeout
+        ? `*(response timed out after ${STREAM_TIMEOUT_MS / 1000}s — the request is still processing on the server; try again in a moment)*`
+        : `*(chat error: ${errMsg.slice(0, 200)})*`;
+      await msg.reply(label);
     }
     return;
   }
+
+  logger.info('discord-bot: agent replied', { botId: bot.row.id, agentId, replyLen: result.reply.length });
 
   if (!result.reply) {
     if (msg.channel.isSendable()) await msg.reply('*(no response)*');
     return;
   }
   const chunks = chunkForDiscord(result.reply, config.discordBot.maxReplyChars);
-  if (!msg.channel.isSendable()) return;
+  if (!msg.channel.isSendable()) {
+    logger.warn('discord-bot: channel not sendable, reply dropped', { botId: bot.row.id, channelId: msg.channelId, replyLen: result.reply.length });
+    return;
+  }
 
-  for (const c of chunks) await msg.reply(c);
+  try {
+    for (const c of chunks) await msg.reply(c);
+    logger.info('discord-bot: reply sent', { botId: bot.row.id, channelId: msg.channelId, chunks: chunks.length });
+  } catch (err) {
+    logger.error('discord-bot: reply send failed', { botId: bot.row.id, channelId: msg.channelId, err: (err as Error).message });
+  }
 
   // Voice reply: same gate as voiceReplyEnabled above, re-evaluated post-turn
   // so a tool call mid-stream (discord_set_user_voice) takes effect on this
@@ -714,6 +749,7 @@ async function stopBot(botId: string): Promise<void> {
   const bot = running.get(botId);
   if (!bot) return;
   running.delete(botId);
+  seenMessageIds.delete(botId); // free dedup set so stopped bots don't leak memory
   destroyBotSessions(botId);
   try { await bot.client.destroy(); } catch { /* ignore */ }
   updateDiscordBot(botId, { status: 'idle', status_detail: null });
@@ -858,12 +894,46 @@ function migrateEnvBotIfNeeded(): void {
 
 export async function startDiscordBotManager(): Promise<void> {
   installShutdownHandlers();
+
+  // Validate config at startup so misconfigurations surface immediately in
+  // logs rather than silently causing "no agent route" errors at message time.
+
+  // 1. DISCORD_CHANNEL_ROUTES JSON (env-based legacy routing)
+  const rawRoutes = process.env.DISCORD_CHANNEL_ROUTES?.trim();
+  if (rawRoutes) {
+    try { JSON.parse(rawRoutes); } catch {
+      logger.warn('discord-bot: DISCORD_CHANNEL_ROUTES is not valid JSON — channel routing will be ignored', { raw: rawRoutes.slice(0, 80) });
+    }
+  }
+
+  // 2. Per-bot default_agent_id — this is what actually routes messages when
+  //    there is no per-channel route. Warn if any bot's default agent is missing
+  //    or inactive so the issue shows up on restart, not on the first message.
+  for (const bot of listDiscordBots(true)) {
+    if (!bot.enabled) continue;
+    if (bot.default_agent_id) {
+      const agent = getAgentById(bot.default_agent_id);
+      if (!agent) {
+        logger.warn('discord-bot: default agent not found — bot will reply "no agent route" to unrouted messages', { bot: bot.name, agentId: bot.default_agent_id });
+      } else if (agent.status !== 'active') {
+        logger.warn('discord-bot: default agent is inactive — bot will reply "no agent route" to unrouted messages', { bot: bot.name, agent: agent.name, status: agent.status });
+      }
+    } else {
+      // No bot-level default — falls through to env DISCORD_DEFAULT_AGENT.
+      const fallbackName = config.discordBot.defaultAgent;
+      const fallback = resolveAgentId(fallbackName);
+      if (!fallback) {
+        logger.warn('discord-bot: bot has no default agent and DISCORD_DEFAULT_AGENT is not set — unrouted messages will fail', { bot: bot.name, envFallback: fallbackName });
+      }
+    }
+  }
+
   migrateEnvBotIfNeeded();
   await reload();
   setInterval(() => {
     reload().catch(err => logger.error('discord-bot: reload failed', { err: (err as Error).message }));
   }, RELOAD_INTERVAL_SEC * 1000);
-  logger.info('discord-bot manager: started', { reloadSec: RELOAD_INTERVAL_SEC });
+  logger.info('discord-bot manager: started', { reloadSec: RELOAD_INTERVAL_SEC, streamTimeoutMs: STREAM_TIMEOUT_MS });
 }
 
 /** Force an immediate reload — called by API endpoints when a bot is added/edited/removed. */

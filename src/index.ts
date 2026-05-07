@@ -6,6 +6,7 @@ import { sessionQueueManager } from './system/session-queue-manager';
 import { logger } from './utils/logger';
 import { config } from './config';
 import { syncSkillExports } from './skills/exporters';
+import { dispatchSlash } from './system/slash-registry';
 
 // TODO [Discord bot]: Replace readline with Discord.js client — import { Client, GatewayIntentBits } from 'discord.js'
 // TODO [HTTP API]: Expose chat() over Express/Fastify routes for external clients
@@ -42,20 +43,26 @@ async function main(): Promise<void> {
       const message = input.trim();
       if (!message) { prompt(); return; }
 
-      sessionQueueManager.enqueue(sessionId, () => chat(message, sessionId))
-        .then(() => prompt())
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (/api.?key/i.test(msg)) {
-            logger.error('Invalid API key — check VOIDAI_API_KEY in .env');
-          } else if (msg.includes('500')) {
-            // VoidAI returns HTTP 500 for invalid keys or IP bans
-            logger.error('VoidAI returned HTTP 500. Verify your API key or check for IP bans.');
-          } else {
-            logger.error('Chat error', err);
-          }
-          prompt();
-        });
+      dispatchSlash(message, {
+        sessionId,
+        surface: 'cli',
+        reply: (text) => console.log(text),
+      }).then((slashHandled) => {
+        if (slashHandled) { prompt(); return; }
+        sessionQueueManager.enqueue(sessionId, () => chat(message, sessionId))
+          .then(() => prompt())
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (/api.?key/i.test(msg)) {
+              logger.error('Invalid API key — check VOIDAI_API_KEY in .env');
+            } else if (msg.includes('500')) {
+              logger.error('VoidAI returned HTTP 500. Verify your API key or check for IP bans.');
+            } else {
+              logger.error('Chat error', err);
+            }
+            prompt();
+          });
+      }).catch(() => prompt());
     });
   };
 
