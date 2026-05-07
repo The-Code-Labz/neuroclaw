@@ -344,3 +344,44 @@ export const browserRunJsShape = {
   return_value: z.boolean().optional().describe('When true (default), the value returned by the script is JSON-decoded and surfaced as `result`. When false, only ok/status are returned.'),
 };
 export const browserRunJsSchema = z.object(browserRunJsShape);
+
+// ── Cron / Automation tools ────────────────────────────────────────────────
+
+export const scheduleJobShape = {
+  name:                    z.string().describe('Human-readable job name'),
+  schedule:                z.string().optional().describe('Cron expression e.g. "0 9 * * *". Omit for inbound-webhook-only jobs.'),
+  job_type:                z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow']).describe('Type of job to run'),
+  config:                  z.string().describe('JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}'),
+  description:             z.string().optional().describe('Optional human-readable description'),
+  on_complete_webhook_url: z.string().optional().describe('URL to POST to after each successful run'),
+  enable_inbound:          z.boolean().optional().describe('Generate an inbound webhook slug so external services can trigger this job'),
+};
+export const scheduleJobSchema = z.object(scheduleJobShape);
+
+export const listJobsShape = {
+  type:    z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow']).optional().describe('Filter by job type'),
+  enabled: z.boolean().optional().describe('Filter by enabled status'),
+};
+export const listJobsSchema = z.object(listJobsShape);
+
+export const updateJobShape = {
+  job_id:                  z.string().describe('ID of the job to update'),
+  name:                    z.string().optional(),
+  schedule:                z.string().optional().describe('New cron expression'),
+  enabled:                 z.boolean().optional(),
+  config:                  z.string().optional().describe('Updated JSON config string'),
+  on_complete_webhook_url: z.string().optional(),
+  description:             z.string().optional(),
+};
+export const updateJobSchema = z.object(updateJobShape);
+
+export const deleteJobShape = {
+  job_id: z.string().describe('ID of the job to delete'),
+};
+export const deleteJobSchema = z.object(deleteJobShape);
+
+export const getJobRunsShape = {
+  job_id: z.string().describe('Job ID to fetch run history for'),
+  limit:  z.number().int().min(1).max(200).optional().describe('Number of runs to return (default 20)'),
+};
+export const getJobRunsSchema = z.object(getJobRunsShape);

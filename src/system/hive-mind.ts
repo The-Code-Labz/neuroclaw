@@ -70,7 +70,14 @@ export type HiveAction =
   | 'archivist_extracted'
   | 'agent_thought'
   | 'tool_result'
-  | 'agent_response';
+  | 'agent_response'
+  | 'cron_job_created'
+  | 'cron_job_updated'
+  | 'cron_job_deleted'
+  | 'cron_run_started'
+  | 'cron_run_complete'
+  | 'cron_run_error'
+  | 'cron_inbound_trigger';
 
 export interface HiveEvent {
   id:         string;

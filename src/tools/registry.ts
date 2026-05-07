@@ -1289,7 +1289,7 @@ export const registry: ToolDef[] = [
       if (!job) return { ok: false, error: 'job not found' };
       deleteCronJob(args.job_id);
       syncJob(args.job_id);
-      logHive('cron_job_deleted', `Agent deleted job "${job.name}"`, ctx.agentId, { jobId: args.job_id });
+      logHive('cron_job_deleted', `Agent deleted job "${job.name}"`, ctx.agentId ?? undefined, { jobId: args.job_id });
       return { ok: true };
     },
   },
