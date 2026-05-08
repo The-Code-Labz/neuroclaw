@@ -198,11 +198,15 @@ const Channels = () => {
         method: 'POST',
         credentials: 'same-origin',
       });
-      if (!res.ok) console.error('restart failed', await res.text());
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        console.error('restart failed', body);
+      }
     } catch (e) {
       console.error('restart failed', e);
     } finally {
       setRestarting(p => ({ ...p, [bot.id]: false }));
+      refresh();
     }
   };
 
@@ -385,7 +389,8 @@ const Channels = () => {
               <button
                 className="nc-btn ghost"
                 style={{ fontSize: 10, color: restarting[bot.id] ? 'var(--amber)' : undefined }}
-                disabled={!!restarting[bot.id]}
+                disabled={!!restarting[bot.id] || !bot.enabled}
+                title={!bot.enabled ? 'Enable the bot before restarting' : undefined}
                 onClick={() => restartBot(bot)}
               >
                 {restarting[bot.id] ? '↺ …' : '↺ Restart'}
