@@ -348,29 +348,17 @@ This is the fallback channel to contact the user — use it proactively when you
         createBackgroundTask(taskId, spawned.id, spawned.name, spawnSessionId);
         await ctx.onMeta?.({ type: 'spawn_started', agentName: spawned.name, taskId });
 
-        (async () => {
-          let subResponse = '';
-          try {
-            const { chatStream } = await import('../agent/alfred');
-            await chatStream(
-              args.taskDescription!,
-              spawnSessionId,
-              (c) => { subResponse += c; },
-              spawned.system_prompt ?? '',
-              spawned.id,
-              undefined,
-              undefined,
-              undefined,
-              ctx.runId ?? undefined,
-            );
-            completeBackgroundTask(taskId, subResponse, true);
-            logger.info('Background sub-agent completed', { taskId, agentName: spawned.name, chars: subResponse.length });
-          } catch (err) {
-            const errMsg = err instanceof Error ? err.message : String(err);
-            failBackgroundTask(taskId, errMsg);
-            logger.error('Background sub-agent failed', { taskId, agentName: spawned.name, error: errMsg });
-          }
-        })();
+        const { enqueueJob } = await import('../db');
+        enqueueJob('background_agent', {
+          taskId,
+          agentId:         spawned.id,
+          agentName:       spawned.name,
+          sessionId:       spawnSessionId,
+          taskDescription: args.taskDescription!,
+          systemPrompt:    spawned.system_prompt ?? '',
+          runId:           ctx.runId ?? undefined,
+        });
+        logger.info('Background sub-agent enqueued', { taskId, agentName: spawned.name });
 
         return {
           spawned: spawned.name,
@@ -1088,16 +1076,18 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
 
-  // ── browser (browserless) ───────────────────────────────────────────────
+  // ── Browserless (hosted Chromium) ──────────────────────────────────────
   // Hosted Chromium over plain HTTP — no local Chrome, no Rust daemon. Enabled
   // by setting BROWSERLESS_URL + BROWSERLESS_TOKEN. Each handler gates on
   // config.browser.enabled, surfaces errors as {ok:false, error}, and logs to
   // hive_mind under the 'browser_action' action for observability.
+  // IMPORTANT: these are NOT web search tools. Use for screenshots, rendered
+  // HTML, PDFs, and DOM scraping — not for finding information via a search engine.
   {
-    name:        'browser_fetch',
-    description: 'Fetch a fully-rendered web page through a hosted Chromium (browserless /content). Returns the post-JS HTML — works for SPAs that don\'t serve content in the initial response. Set include_main_text=true to also get article text + title via @mozilla/readability. Set include_screenshot=true to also receive a base64 JPEG of the full page. wait_for accepts either a CSS selector to wait on or a millisecond delay.',
-    schema:      S.browserFetchSchema,
-    shape:       S.browserFetchShape,
+    name:        'browserless_fetch',
+    description: 'Render a web page through a hosted Chromium (Browserless) and return the post-JS HTML. Use this — NOT web_search — when you need the actual rendered page content, article text, or a screenshot of a specific URL. Works for SPAs. Set include_main_text=true for article extraction via @mozilla/readability. Set include_screenshot=true for a base64 JPEG of the full page.',
+    schema:      S.browserlessFetchSchema,
+    shape:       S.browserlessFetchShape,
     gate:        gateBrowser,
     handler: async (args, ctx) => {
       try {
@@ -1172,10 +1162,10 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
   {
-    name:        'browser_screenshot',
-    description: 'Capture a screenshot of a fully-rendered web page via browserless /screenshot. Returns {base64, bytes, mime} — feed the base64 directly to a vision model or save it. Defaults to a full-page PNG; pass full_page=false for just the viewport, format="jpeg" for smaller payloads, or viewport={width,height} to override the default 1920x1080.',
-    schema:      S.browserScreenshotSchema,
-    shape:       S.browserScreenshotShape,
+    name:        'browserless_screenshot',
+    description: 'Capture a screenshot of any URL using hosted Chromium (Browserless). Returns {base64, bytes, mime} — feed base64 to a vision model or save it. Use this to visually inspect a page, verify UI state, or archive a web page as an image. Defaults to full-page PNG; pass full_page=false for viewport only, format="jpeg" for smaller files.',
+    schema:      S.browserlessScreenshotSchema,
+    shape:       S.browserlessScreenshotShape,
     gate:        gateBrowser,
     handler: async (args, ctx) => {
       try {
@@ -1199,10 +1189,10 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
   {
-    name:        'browser_pdf',
-    description: 'Render a web page to PDF via browserless /pdf. Returns {base64, bytes, mime:"application/pdf"}. Defaults to A4 portrait with backgrounds printed. Useful for archiving an article, generating an invoice from a hosted form, etc.',
-    schema:      S.browserPdfSchema,
-    shape:       S.browserPdfShape,
+    name:        'browserless_pdf',
+    description: 'Render any URL to a PDF using hosted Chromium (Browserless). Returns {base64, bytes, mime:"application/pdf"}. Use for archiving articles, generating printable reports from web pages, or saving dashboards as PDFs. Defaults to A4 portrait with backgrounds.',
+    schema:      S.browserlessPdfSchema,
+    shape:       S.browserlessPdfShape,
     gate:        gateBrowser,
     handler: async (args, ctx) => {
       try {
@@ -1226,10 +1216,10 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
   {
-    name:        'browser_run_js',
-    description: 'Run an arbitrary async script in the Puppeteer Node context against a loaded page (browserless /function). The page is navigated to `url` with networkidle2, then the body of `script` runs with `page` and `context` in scope. Use `await page.$eval(selector, el => el.innerText)`-style calls to extract DOM data and `return ...;` to return JSON-serializable values. Powerful for site-specific scraping that doesn\'t fit browser_fetch + readability.',
-    schema:      S.browserRunJsSchema,
-    shape:       S.browserRunJsShape,
+    name:        'browserless_run_js',
+    description: 'Run an arbitrary async Puppeteer script against a loaded page via Browserless. The page is navigated to `url` with networkidle2, then `script` runs with `page` and `context` in scope. Use `await page.$eval(selector, el => el.innerText)` to extract DOM data, `return ...` to return JSON. Use when browserless_fetch + readability is not enough for complex site-specific scraping.',
+    schema:      S.browserlessRunJsSchema,
+    shape:       S.browserlessRunJsShape,
     gate:        gateBrowser,
     handler: async (args, ctx) => {
       try {
