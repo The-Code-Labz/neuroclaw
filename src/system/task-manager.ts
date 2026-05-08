@@ -4,7 +4,7 @@ import { classifyRoute } from './router';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 
-export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done';
+export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed';
 export type PriorityLevel = 'low' | 'medium' | 'high' | 'critical';
 
 export interface AppTask {
@@ -28,6 +28,8 @@ export interface AppTask {
   archived:       number;             // 0/1
   archived_at:    string | null;
   archived_by:    string | null;
+  failure_count:  number;
+  last_error:     string | null;
   created_at:     string;
   updated_at:     string;
 }
@@ -145,6 +147,8 @@ export function updateTask(
     code_examples?:   unknown;
     archived?:        boolean;
     archived_by?:     string | null;
+    failure_count?:   number;
+    last_error?:      string | null;
   },
 ): void {
   const sets: string[] = ["updated_at = datetime('now')"];
@@ -168,6 +172,8 @@ export function updateTask(
     sets.push('archived_at = ?'); params.push(fields.archived ? new Date().toISOString() : null);
   }
   if (fields.archived_by    !== undefined) { sets.push('archived_by = ?');    params.push(fields.archived_by); }
+  if (fields.failure_count  !== undefined) { sets.push('failure_count = ?');  params.push(fields.failure_count); }
+  if (fields.last_error     !== undefined) { sets.push('last_error = ?');     params.push(fields.last_error); }
 
   if (sets.length === 1) return;
   params.push(id);
