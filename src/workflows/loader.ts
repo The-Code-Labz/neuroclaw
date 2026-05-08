@@ -173,7 +173,7 @@ function validateDagStructure(nodes: WorkflowNode[]): void {
  */
 function validateOutputReferences(nodes: WorkflowNode[]): void {
   const nodeIds = new Set(nodes.map(n => n.id));
-  const outputRefPattern = /\$([a-zA-Z0-9_-]+)\.output/g;
+  const outputRefPattern = /\$([a-zA-Z0-9_-]+)\.(?:output|result)(?:\.[a-zA-Z0-9_]+)*/g;
 
   for (const node of nodes) {
     const textsToCheck: string[] = [];

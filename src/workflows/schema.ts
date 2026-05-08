@@ -292,7 +292,7 @@ export interface WorkflowRun {
   input: string;
   error: string | null;
   /** Node outputs keyed by node ID */
-  outputs: Record<string, string>;
+  outputs: Record<string, { output: string; result?: unknown }>;
   /** IDs of completed nodes (for resume) */
   completed_nodes: string[];
   /** ID of node currently waiting for approval */
