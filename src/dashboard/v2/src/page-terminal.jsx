@@ -423,42 +423,64 @@ const Terminal = () => {
 
   return (
     <>
-      <PageHeader title="Terminal" subtitle="WebSocket agent REPL — one tab per agent session" />
+      <PageHeader title="Terminal" subtitle="WebSocket agent REPL · nrclw CLI tools" />
+
+      {/* Outer container: full height, flex column */}
       <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 140px)', background: '#020617', borderRadius: 4, border: '1px solid var(--line)', overflow: 'hidden' }}>
-        <div style={{ background: '#060f1e', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'stretch', flexShrink: 0, overflowX: 'auto' }}>
-          {tabs.map(tab => (
-            <div key={tab.id} onClick={() => setActiveTabId(tab.id)}
-              style={{ padding: '8px 14px', borderBottom: `2px solid ${activeTabId === tab.id ? 'var(--neon)' : 'transparent'}`, color: activeTabId === tab.id ? 'var(--text)' : 'var(--muted)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', whiteSpace: 'nowrap', userSelect: 'none' }}>
-              <span style={{ width: 6, height: 6, borderRadius: '50%', background: dotColor(tab.id), display: 'inline-block', flexShrink: 0 }} />
-              {tab.agentName.toLowerCase()}
-              {tabs.length > 1 && (
-                <span onClick={e => closeTab(tab.id, e)} style={{ marginLeft: 4, opacity: 0.4, cursor: 'pointer', fontSize: 10, lineHeight: 1 }}>×</span>
-              )}
+
+        {/* TOP HALF — REPL */}
+        <div style={{ display: 'flex', flexDirection: 'column', flex: '0 0 50%', minHeight: 0, borderBottom: '1px solid var(--line)' }}>
+          {/* Tab bar */}
+          <div style={{ background: '#060f1e', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'stretch', flexShrink: 0, overflowX: 'auto' }}>
+            {tabs.map(tab => (
+              <div key={tab.id} onClick={() => setActiveTabId(tab.id)}
+                style={{ padding: '8px 14px', borderBottom: `2px solid ${activeTabId === tab.id ? 'var(--neon)' : 'transparent'}`, color: activeTabId === tab.id ? 'var(--text)' : 'var(--muted)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', whiteSpace: 'nowrap', userSelect: 'none' }}>
+                <span style={{ width: 6, height: 6, borderRadius: '50%', background: dotColor(tab.id), display: 'inline-block', flexShrink: 0 }} />
+                {tab.agentName.toLowerCase()}
+                {tabs.length > 1 && (
+                  <span onClick={e => closeTab(tab.id, e)} style={{ marginLeft: 4, opacity: 0.4, cursor: 'pointer', fontSize: 10, lineHeight: 1 }}>×</span>
+                )}
+              </div>
+            ))}
+            <div onClick={() => setPickerOpen(true)}
+              style={{ padding: '8px 12px', color: 'var(--neon)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
+              + new
             </div>
-          ))}
-          <div onClick={() => setPickerOpen(true)}
-            style={{ padding: '8px 12px', color: 'var(--neon)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
-            + new
+            <div style={{ marginLeft: 'auto', padding: '0 12px', display: 'flex', alignItems: 'center' }}>
+              <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>⌘K cmd</span>
+            </div>
           </div>
-          <div style={{ marginLeft: 'auto', padding: '0 12px', display: 'flex', alignItems: 'center' }}>
-            <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>⌘K cmd</span>
-          </div>
+
+          {/* Tab content */}
+          {tabs.length === 0 ? (
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <div className="mono muted" style={{ fontSize: 12, textAlign: 'center' }}>
+                <div>// no tabs open</div>
+                <button className="nc-btn" style={{ marginTop: 12 }} onClick={() => setPickerOpen(true)}>+ new tab</button>
+              </div>
+            </div>
+          ) : (
+            tabs.map(tab => (
+              <TerminalTab key={tab.id} tabId={tab.id} agentId={tab.agentId} agentName={tab.agentName}
+                active={activeTabId === tab.id}
+                onWsStateChange={(state) => setWsStates(prev => ({ ...prev, [tab.id]: state }))} />
+            ))
+          )}
         </div>
-        {tabs.length === 0 ? (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <div className="mono muted" style={{ fontSize: 12, textAlign: 'center' }}>
-              <div>// no tabs open</div>
-              <button className="nc-btn" style={{ marginTop: 12 }} onClick={() => setPickerOpen(true)}>+ new tab</button>
-            </div>
-          </div>
-        ) : (
-          tabs.map(tab => (
-            <TerminalTab key={tab.id} tabId={tab.id} agentId={tab.agentId} agentName={tab.agentName}
-              active={activeTabId === tab.id}
-              onWsStateChange={(state) => setWsStates(prev => ({ ...prev, [tab.id]: state }))} />
-          ))
-        )}
+
+        {/* DIVIDER */}
+        <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '0 16px', height: 28, background: '#060f1e', borderBottom: '1px solid var(--line-soft)' }}>
+          <span style={{ fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--neon-2)', letterSpacing: '0.06em' }}>› nrclw --list-tools</span>
+          <div style={{ flex: 1, height: 1, background: 'var(--line-soft)' }} />
+          <span className="mono muted" style={{ fontSize: 10 }}>{CLI_TOOLS.length} tools</span>
+        </div>
+
+        {/* BOTTOM HALF — CLI Tools Overview */}
+        <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
+          <CliToolsOverview />
+        </div>
       </div>
+
       {pickerOpen && <AgentPickerModal onPick={addTab} onClose={() => setPickerOpen(false)} />}
     </>
   );
