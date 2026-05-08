@@ -27,6 +27,8 @@ export interface McpHttpOptions {
   /** Resolves the calling agent context (agentId, sessionId, runId) from request
    *  metadata. This is a closure set up by mcp-route.ts that captures headers. */
   resolveContext?: () => ToolContext;
+  /** 'external' shows only tools tagged externalSurface:true. Default: 'internal' (all tools). */
+  clientType?: 'external' | 'internal';
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -55,8 +57,13 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
   // Build the tools list per request so that user-managed MCP servers added
   // via the dashboard show up in the next `tools/list` call without restart.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const buildToolsList = (): Array<{ name: string; description: string; inputSchema: any }> =>
-    [...getAllTools(), ...getMcpBackedAgentTools()].map(t => {
+  const buildToolsList = (): Array<{ name: string; description: string; inputSchema: any }> => {
+    const allTools = [...getAllTools(), ...getMcpBackedAgentTools()];
+    const tools = opts.clientType === 'external'
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      ? allTools.filter(t => (t as any).externalSurface === true)
+      : allTools;
+    return tools.map(t => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const raw: unknown = (t as any).rawInputSchema;
       const inputSchema = raw && typeof raw === 'object'
@@ -65,6 +72,7 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
         : stripMeta(zodToJsonSchema(t.schema as any));
       return { name: t.name, description: t.description, inputSchema };
     });
+  };
 
   setHandler(ListToolsRequestSchema, async () => ({ tools: buildToolsList() }));
 
