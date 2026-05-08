@@ -370,6 +370,9 @@ async function refreshAll() {
     ['topTools',     '/api/analytics/tools'],
     ['heatmap',      '/api/analytics/heatmap'],
     ['recentErrors', '/api/analytics/errors?limit=50'],
+    ['healthSummary',  '/api/health/summary'],
+    ['downtimeEvents', '/api/health/downtime?days=7'],
+    ['uptimeTimeline', '/api/health/timeline?days=7'],
   ];
   // Use Promise.allSettled so a single hanging or rejected endpoint doesn't
   // stall the whole tick. (Promise.all + per-promise .catch should also be
@@ -640,6 +643,15 @@ async function refreshAll() {
   // ── RECENT ERRORS ──
   if (Array.isArray(r.recentErrors)) {
     window.NC_DATA.RECENT_ERRORS = r.recentErrors;
+  }
+
+  // ── HEALTH ──
+  if (r.healthSummary || r.downtimeEvents || r.uptimeTimeline) {
+    window.NC_DATA.HEALTH = {
+      summary:  r.healthSummary  ?? window.NC_DATA.HEALTH?.summary  ?? null,
+      downtime: r.downtimeEvents ?? window.NC_DATA.HEALTH?.downtime ?? [],
+      timeline: r.uptimeTimeline ?? window.NC_DATA.HEALTH?.timeline ?? [],
+    };
   }
 
   // ── ANALYST ALERTS (Stephanie) ──
