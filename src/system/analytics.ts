@@ -1,4 +1,5 @@
 import { getDb } from '../db';
+import type { DowntimeEvent } from '../db';
 import { logger } from '../utils/logger';
 
 export interface AnalyticsSummary {
@@ -16,6 +17,22 @@ export interface AnalyticsSummary {
   messages_by_day:    Array<{ day: string; count: number }>;
   top_agents:         Array<{ name: string; messages: number }>;
   hive_recent:        Array<{ action: string; count: number }>;
+}
+
+export interface HealthSummary {
+  uptime_pct:       number;
+  downtime_count:   number;
+  errors_24h:       number;
+  warnings_24h:     number;
+  last_incident_at: string | null;
+}
+
+export interface UptimeSegment {
+  started_at:  string;
+  ended_at:    string;
+  status:      'up' | 'down' | 'degraded';
+  event_type?: string;
+  duration_minutes?: number;
 }
 
 export interface SystemHealthStats {
@@ -295,13 +312,105 @@ export function getTopTools(limit = 10): Array<{ tool: string; count: number }> 
 export function getActivityHeatmap(): Array<{ dayOfWeek: number; hour: number; count: number }> {
   const db = getDb();
   return safeAll(db, `
-    SELECT 
+    SELECT
       CAST(strftime('%w', created_at) AS INTEGER) as dayOfWeek,
       CAST(strftime('%H', created_at) AS INTEGER) as hour,
       COUNT(*) as count
-    FROM messages 
+    FROM messages
     WHERE created_at >= datetime('now', '-30 days')
     GROUP BY dayOfWeek, hour
     ORDER BY dayOfWeek, hour
   `);
+}
+
+export function getHealthSummary(): HealthSummary {
+  const db = getDb();
+
+  const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+  const now = new Date().toISOString();
+
+  const downtimeRows = safeAll<{ started_at: string; ended_at: string | null; duration_minutes: number | null }>(db, `
+    SELECT started_at, ended_at, duration_minutes FROM downtime_events
+    WHERE started_at >= '${sevenDaysAgo}'
+  `);
+
+  const totalMinutes = 7 * 24 * 60;
+  const downMinutes = downtimeRows.reduce((sum, r) => sum + (r.duration_minutes ?? 0), 0);
+  const uptime_pct = Math.max(0, Math.min(100, ((totalMinutes - downMinutes) / totalMinutes) * 100));
+
+  const errors_24h = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events
+    WHERE event_type IN ('log_error', 'server_error', 'discord_error')
+      AND json_extract(data, '$.level') != 'warn'
+      AND created_at >= datetime('now', '-24 hours')
+  `);
+
+  const warnings_24h = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events
+    WHERE event_type = 'log_error'
+      AND json_extract(data, '$.level') = 'warn'
+      AND created_at >= datetime('now', '-24 hours')
+  `);
+
+  const lastIncident = safeAll<{ started_at: string }>(db,
+    "SELECT started_at FROM downtime_events ORDER BY started_at DESC LIMIT 1"
+  );
+
+  return {
+    uptime_pct: Math.round(uptime_pct * 10) / 10,
+    downtime_count: downtimeRows.length,
+    errors_24h,
+    warnings_24h,
+    last_incident_at: lastIncident[0]?.started_at ?? null,
+  };
+}
+
+export function getDowntimeEvents(days = 30): DowntimeEvent[] {
+  const db = getDb();
+  return safeAll<DowntimeEvent>(db, `
+    SELECT * FROM downtime_events
+    WHERE started_at >= datetime('now', '-${days} days')
+    ORDER BY started_at DESC
+    LIMIT 100
+  `);
+}
+
+export function getUptimeTimeline(days = 7): UptimeSegment[] {
+  const db = getDb();
+  const windowStart = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  const now = new Date().toISOString();
+
+  const events = safeAll<DowntimeEvent>(db, `
+    SELECT * FROM downtime_events
+    WHERE started_at >= '${windowStart}'
+    ORDER BY started_at ASC
+  `);
+
+  if (events.length === 0) {
+    return [{ started_at: windowStart, ended_at: now, status: 'up' }];
+  }
+
+  const segments: UptimeSegment[] = [];
+  let cursor = windowStart;
+
+  for (const ev of events) {
+    if (ev.started_at > cursor) {
+      segments.push({ started_at: cursor, ended_at: ev.started_at, status: 'up' });
+    }
+    const status: 'down' | 'degraded' = ev.severity === 'critical' ? 'down' : 'degraded';
+    segments.push({
+      started_at: ev.started_at,
+      ended_at: ev.ended_at ?? now,
+      status,
+      event_type: ev.type,
+      duration_minutes: ev.duration_minutes ?? undefined,
+    });
+    cursor = ev.ended_at ?? now;
+  }
+
+  if (cursor < now) {
+    segments.push({ started_at: cursor, ended_at: now, status: 'up' });
+  }
+
+  return segments;
 }
