@@ -395,3 +395,29 @@ export const getJobRunsShape = {
   limit:  z.number().int().min(1).max(200).optional().describe('Number of runs to return (default 20)'),
 };
 export const getJobRunsSchema = z.object(getJobRunsShape);
+
+// ── LogAnalyst tools ──────────────────────────────────────────────────────
+
+export const getRecentErrorsShape = {
+  hours: z.number().int().min(1).max(168).optional()
+          .describe('How many hours back to look (default 24, max 168).'),
+};
+export const getRecentErrorsSchema = z.object(getRecentErrorsShape);
+
+export const getDowntimeWindowsShape = {
+  hours: z.number().int().min(1).max(720).optional()
+          .describe('How many hours back to look (default 168 / 7 days).'),
+};
+export const getDowntimeWindowsSchema = z.object(getDowntimeWindowsShape);
+
+export const searchLogLinesShape = {
+  query: z.string().describe('Substring to search for in log messages.'),
+  limit: z.number().int().min(1).max(200).optional().describe('Max results (default 50).'),
+};
+export const searchLogLinesSchema = z.object(searchLogLinesShape);
+
+export const getErrorTimelineShape = {
+  hours: z.number().int().min(1).max(168).optional()
+          .describe('How many hours back (default 24). Returns one bucket per hour.'),
+};
+export const getErrorTimelineSchema = z.object(getErrorTimelineShape);
