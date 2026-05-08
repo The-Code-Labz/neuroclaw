@@ -121,6 +121,20 @@ const CliToolCard = ({ tool }) => {
   );
 };
 
+const CliToolsOverview = () => (
+  <div style={{ padding: '14px 16px', overflowY: 'auto', flex: 1, minHeight: 0 }}>
+    <div style={{
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
+      gap: 16,
+    }}>
+      {CLI_TOOLS.map(tool => (
+        <CliToolCard key={tool.id} tool={tool} />
+      ))}
+    </div>
+  </div>
+);
+
 const makeTabId = () => Math.random().toString(36).slice(2, 8);
 
 const TerminalMessage = ({ msg, agentName }) => {
