@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-import 'dotenv/config';
+// Load .env from the package root so nclaw works when invoked from any directory.
+import path from 'path';
+import { config as dotenvLoad } from 'dotenv';
+dotenvLoad({ path: path.join(__dirname, '..', '.env') });
 
 // Must be set before config.exec.* is read — config uses live process.env getters.
 const CWD = process.cwd();
