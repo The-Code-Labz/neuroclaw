@@ -1,14 +1,20 @@
 import { stopStream } from './stream-control';
+import { clearHistory } from '../agent/alfred';
+import { getDb } from '../db';
+import { getAgentByName } from '../db';
+
+export type Surface = 'cli' | 'dashboard' | 'discord';
 
 export interface SlashContext {
   sessionId: string;
-  surface: 'cli' | 'dashboard' | 'discord';
+  surface: Surface;
   agentId?: string;
   reply: (text: string) => void | Promise<void>;
 }
 
 interface SlashCommand {
   description: string;
+  surfaces?: Surface[];
   handler: (ctx: SlashContext, args: string) => void | Promise<void>;
 }
 
@@ -16,6 +22,13 @@ const builtins = new Map<string, SlashCommand>();
 
 export function registerBuiltin(name: string, cmd: SlashCommand): void {
   builtins.set(name, cmd);
+}
+
+/** Returns commands available on the given surface (or all commands if no surface given). */
+export function getCommandCatalog(surface?: Surface): { name: string; description: string }[] {
+  return Array.from(builtins.entries())
+    .filter(([, cmd]) => !surface || !cmd.surfaces || cmd.surfaces.includes(surface))
+    .map(([name, cmd]) => ({ name, description: cmd.description }));
 }
 
 export function parseSlash(message: string): { name: string; args: string } | null {
@@ -31,6 +44,7 @@ export async function dispatchSlash(message: string, ctx: SlashContext): Promise
   const parsed = parseSlash(message);
   if (!parsed) return false;
   const cmd = builtins.get(parsed.name)!;
+  if (cmd.surfaces && !cmd.surfaces.includes(ctx.surface)) return false;
   await cmd.handler(ctx, parsed.args);
   return true;
 }
@@ -40,5 +54,44 @@ registerBuiltin('stop', {
   handler: async (ctx) => {
     const stopped = stopStream(ctx.sessionId);
     await ctx.reply(stopped ? '// stream stopped' : '// no active stream');
+  },
+});
+
+registerBuiltin('clear', {
+  description: 'Clear chat history for this session',
+  handler: async (ctx) => {
+    clearHistory(ctx.sessionId);
+    await ctx.reply('// chat history cleared');
+  },
+});
+
+registerBuiltin('status', {
+  description: 'Show system status',
+  handler: async (ctx) => {
+    const db = getDb();
+    const active = (db.prepare("SELECT COUNT(*) as n FROM agents WHERE status = 'active'").get() as { n: number }).n;
+    const msgs = (db.prepare('SELECT COUNT(*) as n FROM messages WHERE session_id = ?').get(ctx.sessionId) as { n: number }).n;
+    await ctx.reply(`// active agents: ${active} · session messages: ${msgs}`);
+  },
+});
+
+registerBuiltin('help', {
+  description: 'List all available commands',
+  handler: async (ctx) => {
+    const lines = Array.from(builtins.entries())
+      .filter(([, cmd]) => !cmd.surfaces || cmd.surfaces.includes(ctx.surface))
+      .map(([name, cmd]) => `/${name} — ${cmd.description}`);
+    await ctx.reply(lines.join('\n'));
+  },
+});
+
+registerBuiltin('agent', {
+  description: 'Switch the active agent',
+  surfaces: ['dashboard'],
+  handler: async (ctx, args) => {
+    if (!args) { await ctx.reply('// usage: /agent [name]'); return; }
+    const agent = getAgentByName(args);
+    if (!agent) { await ctx.reply(`// no agent named '${args}'`); return; }
+    await ctx.reply(`// switched to ${agent.name}`);
   },
 });
