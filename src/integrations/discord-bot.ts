@@ -25,6 +25,7 @@ import {
   Partials,
   type Message,
   type VoiceState,
+  type Interaction,
   ChannelType,
 } from 'discord.js';
 import { config } from '../config';
@@ -41,7 +42,7 @@ import {
 import { transcribe } from '../audio/transcribe';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
-import { dispatchSlash } from '../system/slash-registry';
+import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -494,9 +495,38 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: message received', { botId: bot.row.id, channelId: msg.channelId, userId: msg.author.id, isDm, textLen: text.length });
 
+  // Start a typing indicator loop that refreshes every 8s (Discord's indicator
+  // lasts ~10s). This keeps "Oracle is typing..." visible during long AI responses.
+  // We'll clear the interval once processing completes.
+  let typingInterval: ReturnType<typeof setInterval> | null = null;
+  let thinkingMessage: Message | null = null;
+  const THINKING_DELAY_MS = 10_000; // Show "thinking" message after 10s
+  let thinkingTimeout: ReturnType<typeof setTimeout> | null = null;
+
   if (msg.channel.isSendable() && 'sendTyping' in msg.channel) {
-    msg.channel.sendTyping().catch(() => { /* best-effort */ });
+    const channel = msg.channel;
+    channel.sendTyping().catch(() => { /* best-effort */ });
+    typingInterval = setInterval(() => {
+      channel.sendTyping().catch(() => { /* best-effort */ });
+    }, 8_000);
+
+    // After 10s, send a visible "thinking" message so the user knows we're still working
+    thinkingTimeout = setTimeout(async () => {
+      try {
+        thinkingMessage = await msg.reply('*thinking...*');
+      } catch { /* best-effort */ }
+    }, THINKING_DELAY_MS);
   }
+
+  // Helper to clean up typing indicator and thinking message
+  const cleanupThinking = async () => {
+    if (typingInterval) clearInterval(typingInterval);
+    if (thinkingTimeout) clearTimeout(thinkingTimeout);
+    if (thinkingMessage) {
+      try { await thinkingMessage.delete(); } catch { /* best-effort */ }
+      thinkingMessage = null;
+    }
+  };
 
   // Resolve (or create) a persistent session for this (bot, channel, user) combo.
   // getOrCreateSessionByExternalId stores the mapping in SQLite so it survives
@@ -570,7 +600,10 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
       if (msg.channel.isSendable()) await msg.reply(replyText);
     },
   });
-  if (slashHandled) return;
+  if (slashHandled) {
+    await cleanupThinking();
+    return;
+  }
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
@@ -594,6 +627,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
         : `*(chat error: ${errMsg.slice(0, 200)})*`;
       await msg.reply(label);
     }
+    await cleanupThinking();
     return;
   }
 
@@ -601,13 +635,18 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   if (!result.reply) {
     if (msg.channel.isSendable()) await msg.reply('*(no response)*');
+    await cleanupThinking();
     return;
   }
   const chunks = chunkForDiscord(result.reply, config.discordBot.maxReplyChars);
   if (!msg.channel.isSendable()) {
     logger.warn('discord-bot: channel not sendable, reply dropped', { botId: bot.row.id, channelId: msg.channelId, replyLen: result.reply.length });
+    if (typingInterval) clearInterval(typingInterval);
     return;
   }
+
+  // Stop typing indicator now that we're about to send the reply
+  if (typingInterval) clearInterval(typingInterval);
 
   try {
     for (const c of chunks) await msg.reply(c);
@@ -692,6 +731,39 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       bot_user_id:   u?.id ?? null,
       bot_user_tag:  u?.tag ?? null,
     });
+
+    // Register native slash commands so Discord shows the / autocomplete UI.
+    const catalog = getCommandCatalog('discord').map(cmd => ({
+      name:        cmd.name,
+      description: cmd.description.length > 100
+        ? (logger.warn('discord-bot: command description truncated', { name: cmd.name }), cmd.description.slice(0, 100))
+        : cmd.description,
+    }));
+    client.application?.commands.set(catalog).catch(err =>
+      logger.error('discord-bot: failed to register slash commands', { botId: row.id, err: (err as Error).message }),
+    );
+  });
+
+  client.on('interactionCreate', (interaction: Interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    const agentId = row.default_agent_id ?? resolveAgentId(config.discordBot.defaultAgent);
+    if (!agentId) return;
+    const extId = `discord::${row.id}::${interaction.channelId ?? interaction.user.id}::${interaction.user.id}`;
+    const sessionId = getOrCreateSessionByExternalId(
+      extId,
+      agentId,
+      `Discord #${interaction.channelId ?? 'dm'} (${interaction.user.username ?? interaction.user.id})`,
+    );
+    dispatchSlash(`/${interaction.commandName}`, {
+      sessionId,
+      surface: 'discord',
+      agentId,
+      reply: async (text) => {
+        await interaction.reply({ content: text, ephemeral: true });
+      },
+    }).catch(err =>
+      logger.error('discord-bot: interaction dispatch failed', { botId: row.id, err: (err as Error).message }),
+    );
   });
 
   client.on('messageCreate', (msg) => {
