@@ -84,7 +84,10 @@ export type HiveAction =
   | 'user_note_added'
   | 'user_note_deleted'
   | 'agent_notified_user'
-  | 'user_dismissed_notification';
+  | 'user_dismissed_notification'
+  | 'alert_sent'
+  | 'task_health_alert'
+  | 'sessions_cleaned_up';
 
 export interface HiveEvent {
   id:         string;
