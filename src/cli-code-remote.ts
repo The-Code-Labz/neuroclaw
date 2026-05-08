@@ -116,6 +116,10 @@ export function listAgentsRemote(url: string, token: string): Promise<RemoteAgen
       res.setEncoding('utf8');
       res.on('data', (c: string) => { data += c; });
       res.on('end', () => {
+        if (res.statusCode !== 200) {
+          reject(new Error(`HTTP ${res.statusCode} — failed to fetch agents`));
+          return;
+        }
         try   { resolve(JSON.parse(data) as RemoteAgent[]); }
         catch { reject(new Error('Failed to parse agents response')); }
       });
