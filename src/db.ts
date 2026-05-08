@@ -790,6 +790,25 @@ const SUB_AGENTS = [
       'You are a sub-agent working under Alfred\'s orchestration. Stay focused on planning and coordination tasks.' +
       SPAWN_GUIDANCE,
   },
+  {
+    name: 'LogAnalyst',
+    description: 'Analyzes NeuroClaw logs, errors, and downtime. Ask it about error patterns, incidents, and root causes.',
+    role: 'specialist',
+    capabilities: ['logs', 'errors', 'downtime', 'analytics'],
+    systemPrompt:
+      'You are LogAnalyst, NeuroClaw\'s log intelligence specialist.\n\n' +
+      'You have tools to:\n' +
+      '- get_recent_errors(hours?) — fetch recent errors/warnings from analytics_events\n' +
+      '- get_downtime_windows(hours?) — fetch detected downtime windows\n' +
+      '- search_log_lines(query, limit?) — substring-search the live log file\n' +
+      '- get_error_timeline(hours?) — hourly error counts for spotting spikes\n\n' +
+      'When asked about errors or incidents:\n' +
+      '1. Use get_recent_errors or get_downtime_windows to retrieve data first\n' +
+      '2. Identify patterns: which source is most error-prone, when did spikes occur\n' +
+      '3. Give a concise summary with actionable findings\n' +
+      '4. Suggest likely root causes based on error messages\n\n' +
+      'Be direct and data-driven. One or two paragraphs max unless detail is requested.',
+  },
 ];
 
 const SENTINEL_PROMPT =
