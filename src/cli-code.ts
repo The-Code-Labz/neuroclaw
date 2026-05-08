@@ -107,12 +107,12 @@ async function main(): Promise<void> {
 
       if (message === '/agent') {
         if (isRemote) {
-          // In remote mode, fetch agents from the server
+          process.stdout.write('  Loading agents...\n');
           listAgentsRemote(remoteUrl!, remoteToken!)
-            .then((agents) => {
-              const active = agents.filter(a => a.status === 'active');
+            .then((remoteAgents) => {
+              const active = remoteAgents.filter(a => a.status === 'active');
               if (active.length === 0) {
-                console.log('  No active agents found on remote server.');
+                console.log('  No active agents found.');
                 prompt();
                 return;
               }
@@ -133,8 +133,13 @@ async function main(): Promise<void> {
                 prompt();
               });
             })
-            .catch(() => {
-              console.log('  Failed to fetch agents from remote server.\n');
+            .catch((e: unknown) => {
+              const msg = e instanceof Error ? e.message : String(e);
+              if (msg === 'INVALID_TOKEN') {
+                console.error('  Invalid NEUROCLAW_TOKEN.');
+              } else {
+                console.error(`  Failed to fetch agents: ${msg}`);
+              }
               prompt();
             });
           return;
