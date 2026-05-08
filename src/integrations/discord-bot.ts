@@ -1110,9 +1110,15 @@ export async function reloadDiscordBots(): Promise<void> {
 }
 
 export async function restartBot(botId: string): Promise<void> {
+  logger.info('discord-bot: manual restart', { botId });
   await stopBot(botId);
   const row = getDiscordBot(botId);
-  if (row && row.enabled) await startBot(row);
+  if (row && row.enabled) {
+    await startBot(row);
+    logAnalytics('discord_restart', { botId, reason: 'manual', botName: row.name });
+  } else {
+    logger.info('discord-bot: restart skipped — bot disabled or not found', { botId });
+  }
 }
 
 /**
