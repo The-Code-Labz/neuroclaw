@@ -188,6 +188,7 @@ async function main(): Promise<void> {
               message,
               sessionId: remoteSessionId,
               agentId:   currentAgent.id || undefined,
+              context:   extraSystemContext,
               onChunk:   (chunk) => { finalText += chunk; process.stdout.write(chunk); },
               onSession: (sid)   => { remoteSessionId = sid; },
             })
