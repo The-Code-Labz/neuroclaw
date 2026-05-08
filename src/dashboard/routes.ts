@@ -2584,7 +2584,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 20000);
+      }, 5000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
@@ -2612,7 +2612,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 20000);
+      }, 5000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
@@ -3090,6 +3090,10 @@ export function registerApiRoutes(app: Hono<any>): void {
 
     // ── Built-in slash commands ─────────────────────────────────────────────
     // Intercept before resolveAgent() to avoid an unnecessary classifier call.
+    // Note: /stop is handled client-side in the dashboard (aborts the fetch +
+    // POSTs to /api/chat/stop directly) so this intercept never fires for /stop
+    // from the dashboard. It does handle /stop from CLI and Discord which call
+    // dispatchSlash() directly, not through this route.
     if (rawMessage.startsWith('/')) {
       let slashReply: string | null = null;
       const slashSessionId = body.sessionId ?? randomUUID();
@@ -3099,10 +3103,12 @@ export function registerApiRoutes(app: Hono<any>): void {
         agentId: body.agentId,
         reply: async (text) => { slashReply = text; },
       });
-      if (handled && slashReply !== null) {
+      if (handled) {
         return streamSSE(c, async (stream) => {
           await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId: slashSessionId }) });
-          await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: slashReply }) });
+          if (slashReply !== null) {
+            await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: slashReply }) });
+          }
           await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
         });
       }
@@ -3340,7 +3346,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 20000);
+      }, 5000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
@@ -3403,7 +3409,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 20000);
+      }, 5000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
@@ -3447,7 +3453,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 20000);
+      }, 5000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
@@ -3581,7 +3587,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 20000);
+      }, 5000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
@@ -3721,7 +3727,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
-      }, 15000);
+      }, 5000);
       try {
         await sendToRoom({
           message,
