@@ -87,7 +87,10 @@ export type HiveAction =
   | 'user_dismissed_notification'
   | 'alert_sent'
   | 'task_health_alert'
-  | 'sessions_cleaned_up';
+  | 'sessions_cleaned_up'
+  | 'job_claimed'
+  | 'job_done'
+  | 'job_failed';
 
 export interface HiveEvent {
   id:         string;

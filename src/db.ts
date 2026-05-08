@@ -2557,7 +2557,7 @@ export function claimNextJob(): JobRow | null {
       WHERE id = ?
     `).run(new Date().toISOString(), next.id);
     claimed = db.prepare('SELECT * FROM job_queue WHERE id = ?').get(next.id) as JobRow;
-  })();
+  }).immediate();
   return claimed;
 }
 
@@ -2574,12 +2574,13 @@ export function failJob(id: string, error: string): void {
   if (!job) return;
   const exhausted = job.attempts >= job.max_attempts;
   db.prepare(`
-    UPDATE job_queue SET status = ?, error = ?, completed_at = ?
+    UPDATE job_queue SET status = ?, error = ?, completed_at = ?, claimed_at = ?
     WHERE id = ?
   `).run(
     exhausted ? 'failed' : 'pending',
     error,
     exhausted ? new Date().toISOString() : null,
+    exhausted ? job.claimed_at : null,
     id,
   );
 }
