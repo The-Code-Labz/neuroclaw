@@ -739,9 +739,13 @@ async function startBot(row: DiscordBotRow): Promise<void> {
         ? (logger.warn('discord-bot: command description truncated', { name: cmd.name }), cmd.description.slice(0, 100))
         : cmd.description,
     }));
-    client.application?.commands.set(catalog).catch(err =>
-      logger.error('discord-bot: failed to register slash commands', { botId: row.id, err: (err as Error).message }),
-    );
+    // Register per-guild for instant availability. Global commands take up to
+    // 1 hour to propagate — guild commands appear immediately.
+    client.guilds.cache.forEach(guild => {
+      guild.commands.set(catalog).catch(err =>
+        logger.error('discord-bot: failed to register guild slash commands', { botId: row.id, guildId: guild.id, err: (err as Error).message }),
+      );
+    });
   });
 
   client.on('interactionCreate', (interaction: Interaction) => {
