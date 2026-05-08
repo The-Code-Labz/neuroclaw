@@ -157,7 +157,7 @@ const NeuroRoom = () => {
       setTranscribing(true);
       try {
         const fd = new FormData();
-        fd.append('audio', blob, 'voice.webm');
+        fd.append('file', blob, 'voice.webm');
         const r = await fetch('/api/audio/transcribe', { method: 'POST', credentials: 'same-origin', body: fd });
         if (r.ok) {
           const { text } = await r.json();
@@ -289,6 +289,8 @@ const NeuroRoom = () => {
     return map[a.role] || 'var(--muted)';
   };
 
+  const agentAvatar = (agentId) => liveAgents.find(x => x.id === agentId)?._raw?.avatar_url || null;
+
   const isSelected = (id) => id === 'all'
     ? targetAgentIds.includes('all')
     : targetAgentIds.includes(id) && !targetAgentIds.includes('all');
@@ -340,6 +342,7 @@ const NeuroRoom = () => {
             {liveAgents.map(agent => {
               const color   = agentColor(agent.id);
               const speaking = agentSpeaking === agent.id;
+              const avatarUrl = agent._raw?.avatar_url || null;
               return (
                 <div key={agent.id} onClick={() => selectAgent(agent.id)} style={{
                   background: isSelected(agent.id) ? `${color}15` : 'transparent',
@@ -347,8 +350,10 @@ const NeuroRoom = () => {
                   borderRadius:6, padding:'8px 10px', marginBottom:4, cursor:'pointer',
                   display:'flex', alignItems:'center', gap:8,
                 }}>
-                  <div style={{ width:24, height:24, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:6, display:'flex', alignItems:'center', justifyContent:'center', fontSize:12 }}>
-                    {agent.name?.[0]?.toUpperCase() || '?'}
+                  <div style={{ width:24, height:24, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:6, display:'flex', alignItems:'center', justifyContent:'center', fontSize:12, overflow:'hidden', flexShrink:0 }}>
+                    {avatarUrl
+                      ? <img src={avatarUrl} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
+                      : agent.name?.[0]?.toUpperCase() || '?'}
                   </div>
                   <div style={{ flex:1, minWidth:0 }}>
                     <div style={{ color: isSelected(agent.id) ? color : 'var(--fg)', fontSize:11, overflow:'hidden', textOverflow:'ellipsis', whiteSpace:'nowrap' }}>{agent.name}</div>
@@ -403,10 +408,13 @@ const NeuroRoom = () => {
             );
 
             const color = agentColor(msg.agentId);
+            const msgAvatar = agentAvatar(msg.agentId);
             return (
               <div key={msg.id} style={{ display:'flex', gap:8 }}>
-                <div style={{ width:22, height:22, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:5, display:'flex', alignItems:'center', justifyContent:'center', fontSize:11, fontWeight:700, flexShrink:0, marginTop:2, color }}>
-                  {msg.agentName?.[0]?.toUpperCase() || '?'}
+                <div style={{ width:22, height:22, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:5, display:'flex', alignItems:'center', justifyContent:'center', fontSize:11, fontWeight:700, flexShrink:0, marginTop:2, color, overflow:'hidden' }}>
+                  {msgAvatar
+                    ? <img src={msgAvatar} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
+                    : msg.agentName?.[0]?.toUpperCase() || '?'}
                 </div>
                 <div style={{ maxWidth:'80%' }}>
                   <div style={{ display:'flex', alignItems:'center', gap:6, marginBottom:3 }}>
