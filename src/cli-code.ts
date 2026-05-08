@@ -12,16 +12,17 @@ process.env.EXEC_DEFAULT_CWD = CWD;
 import readline from 'readline';
 import { chatStream } from './agent/alfred';
 import {
-  createSession, getAgentByName, logAudit,
+  createSession, getAgentByName, getAllAgents, logAudit,
   updateAgentRecord, startRun, endRun,
 } from './db';
-import { logger } from './utils/logger';
+import { logger, setCliMode } from './utils/logger';
 import { config } from './config';
 import { dispatchSlash } from './system/slash-registry';
 import { scanTree } from './system/tree-scanner';
 import { installConfirmGate } from './system/confirm-gate';
 
 async function main(): Promise<void> {
+  setCliMode(true);
   const DIM       = '\x1b[2m';
   const BOLD      = '\x1b[1m';
   const CYAN      = '\x1b[36m';
@@ -51,6 +52,8 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  let currentAgent = alfred;
+
   // Enable exec tools for Alfred in code CLI mode.
   if (!alfred.exec_enabled) {
     updateAgentRecord(alfred.id, { exec_enabled: true });
@@ -75,12 +78,38 @@ async function main(): Promise<void> {
 
   installConfirmGate(rl);
 
-  printBanner(alfred.name);
+  printBanner(currentAgent.name);
 
   const prompt = (): void => {
     rl.question(`${DIM}›${RESET_CLR} `, (input) => {
       const message = input.trim();
       if (!message) { prompt(); return; }
+
+      if (message === '/agent') {
+        const agents = getAllAgents().filter(a => a.status === 'active' && !a.temporary);
+        if (agents.length === 0) {
+          console.log('  No active agents found.');
+          prompt();
+          return;
+        }
+        console.log('');
+        agents.forEach((a, i) => {
+          const marker = a.id === currentAgent.id ? `${GREEN}▶${RESET_CLR}` : ' ';
+          console.log(`  ${marker} ${i + 1}. ${a.name}  ${DIM}(${a.role})${RESET_CLR}`);
+        });
+        console.log('');
+        rl.question(`  Select [1-${agents.length}]: `, (ans) => {
+          const idx = parseInt(ans.trim(), 10) - 1;
+          if (idx >= 0 && idx < agents.length) {
+            currentAgent = agents[idx];
+            console.log(`\n  Switched to: ${GREEN}${currentAgent.name}${RESET_CLR}\n`);
+          } else {
+            console.log('  Cancelled.\n');
+          }
+          prompt();
+        });
+        return;
+      }
 
       dispatchSlash(message, {
         sessionId,
@@ -93,11 +122,11 @@ async function main(): Promise<void> {
           const runId = startRun({
             origin:            'code_cli',
             sessionId,
-            initiatingAgentId: alfred.id,
+            initiatingAgentId: currentAgent.id,
             userMessage:       message,
           });
 
-          process.stdout.write(`\n${GREEN}${alfred.name}${RESET_CLR} › `);
+          process.stdout.write(`\n${GREEN}${currentAgent.name}${RESET_CLR} › `);
           let finalText = '';
 
           chatStream(
@@ -107,8 +136,8 @@ async function main(): Promise<void> {
               finalText += chunk;
               process.stdout.write(chunk);
             },
-            alfred.system_prompt ?? '',
-            alfred.id,
+            currentAgent.system_prompt ?? '',
+            currentAgent.id,
             undefined,
             undefined,
             extraSystemContext,
