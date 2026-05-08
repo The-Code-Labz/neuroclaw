@@ -447,9 +447,7 @@ const NeuroRoom = () => {
         {error && <div style={{ color:'var(--red)', fontSize:10, marginBottom:6 }}>⚠ {error}</div>}
         <div style={{ display:'flex', alignItems:'center', gap:8 }}>
           <button
-            onMouseDown={voiceMode === 'ptt' ? startRecording : undefined}
-            onMouseUp={voiceMode === 'ptt' ? stopRecording : undefined}
-            onClick={voiceMode === 'vad' ? (isRecording ? stopRecording : startRecording) : undefined}
+            onClick={isRecording ? stopRecording : startRecording}
             style={{
               width:36, height:36, borderRadius:'50%', cursor:'pointer', border:'none',
               background: isRecording ? 'rgba(255,60,60,0.2)' : 'rgba(0,183,255,0.12)',
@@ -496,7 +494,7 @@ const NeuroRoom = () => {
           <span style={{ color:'var(--muted)', fontSize:9 }}>Speaking to:</span>
           <span style={{ background:'rgba(0,183,255,0.08)', border:'1px solid rgba(0,183,255,0.25)', borderRadius:10, padding:'2px 8px', fontSize:9, color:'var(--neon)' }}>{targetLabel()}</span>
           <span style={{ color:'var(--muted)', fontSize:9, marginLeft:'auto' }}>
-            {voiceMode === 'ptt' ? 'Space = PTT' : 'VAD on'} · Enter = send
+            {voiceMode === 'ptt' ? 'click mic or hold Space' : 'click mic or VAD'} · Enter = send
           </span>
         </div>
       </div>
