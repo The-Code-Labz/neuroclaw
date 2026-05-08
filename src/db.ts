@@ -796,6 +796,56 @@ function runMigrations(database: Database.Database): void {
   } catch (err) {
     logger.warn('job_queue migration skipped', { err: String(err) });
   }
+
+  // Tasks: add failure_count + last_error columns and extend status CHECK to include 'failed'.
+  // SQLite requires table recreation to alter a CHECK constraint.
+  const hasFailureCount = (database.prepare(
+    "SELECT COUNT(*) as c FROM pragma_table_info('tasks') WHERE name='failure_count'"
+  ).get() as { c: number }).c;
+
+  if (!hasFailureCount) {
+    database.pragma('foreign_keys = OFF');
+    database.exec(`
+      CREATE TABLE tasks_v2 (
+        id             TEXT PRIMARY KEY,
+        title          TEXT NOT NULL,
+        description    TEXT,
+        status         TEXT DEFAULT 'todo' CHECK(status IN ('todo','doing','review','done','failed')),
+        priority       INTEGER DEFAULT 50,
+        session_id     TEXT REFERENCES sessions(id),
+        agent_id       TEXT REFERENCES agents(id),
+        created_at     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        project_id     TEXT REFERENCES projects(id),
+        parent_task_id TEXT REFERENCES tasks_v2(id),
+        assignee       TEXT NOT NULL DEFAULT 'User',
+        task_order     INTEGER NOT NULL DEFAULT 0,
+        feature        TEXT,
+        sources        TEXT DEFAULT '[]',
+        code_examples  TEXT DEFAULT '[]',
+        archived       INTEGER NOT NULL DEFAULT 0,
+        archived_at    TEXT,
+        archived_by    TEXT,
+        priority_level TEXT DEFAULT 'medium',
+        failure_count  INTEGER NOT NULL DEFAULT 0,
+        last_error     TEXT
+      );
+      INSERT INTO tasks_v2
+        SELECT id, title, description, status, priority, session_id, agent_id,
+               created_at, updated_at, project_id, parent_task_id, assignee,
+               task_order, feature, sources, code_examples, archived, archived_at,
+               archived_by, priority_level, 0, NULL
+        FROM tasks;
+      DROP TABLE tasks;
+      ALTER TABLE tasks_v2 RENAME TO tasks;
+      CREATE INDEX IF NOT EXISTS idx_tasks_project      ON tasks(project_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_parent       ON tasks(parent_task_id);
+      CREATE INDEX IF NOT EXISTS idx_tasks_archived     ON tasks(archived);
+      CREATE INDEX IF NOT EXISTS idx_tasks_status_order ON tasks(status, task_order ASC);
+    `);
+    database.pragma('foreign_keys = ON');
+    logger.info('Tasks migration: added failure_count/last_error, extended status CHECK to include failed');
+  }
 }
 
 // ── Seed ────────────────────────────────────────────────────────────────────
