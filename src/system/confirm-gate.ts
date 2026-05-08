@@ -13,6 +13,8 @@ const GREEN = '\x1b[32m';
 const CYAN  = '\x1b[36m';
 const BOLD  = '\x1b[1m';
 
+let gateInstalled = false;
+
 function colorDiff(raw: string): string {
   return raw
     .split('\n')
@@ -57,6 +59,8 @@ function askYN(rl: readline.Interface, question: string): Promise<boolean> {
 }
 
 export function installConfirmGate(rl: readline.Interface): void {
+  if (gateInstalled) return;
+  gateInstalled = true;
   // ── Wrap fs_write ────────────────────────────────────────────────────────
   const fsWriteEntry = registry.find((t) => t.name === 'fs_write');
   if (fsWriteEntry) {
@@ -67,6 +71,14 @@ export function installConfirmGate(rl: readline.Interface): void {
       ctx: ToolContext,
     ): Promise<unknown> => {
       const target = path.resolve(args.path);
+      const execRoot = process.env.EXEC_ROOT;
+      if (execRoot) {
+        const resolvedRoot = fs.realpathSync(path.resolve(execRoot));
+        const resolvedTarget = (() => { try { return fs.realpathSync(target); } catch { return target; } })();
+        if (!resolvedTarget.startsWith(resolvedRoot)) {
+          return { ok: false, path: target, error: 'exec: path is outside EXEC_ROOT' };
+        }
+      }
       let oldContent = '';
       let isNew = false;
       try {
@@ -117,7 +129,7 @@ export function installConfirmGate(rl: readline.Interface): void {
           ok: false, exit_code: null, signal: null,
           stdout: '', stderr: 'cancelled by user',
           duration_ms: 0, truncated: false,
-          command: args.command, cwd: args.cwd ?? process.cwd(),
+          command: args.command, cwd: args.cwd ?? (process.env.EXEC_DEFAULT_CWD ?? process.cwd()),
         };
       }
       return original(args, ctx);
