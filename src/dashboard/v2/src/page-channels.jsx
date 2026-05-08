@@ -122,6 +122,7 @@ const Channels = () => {
   const [newRoute, setNewRoute] = React.useState({});       // bot_id → { channel_id, agent }
   const [guildLists, setGuildLists] = React.useState({});   // bot_id → guilds[] from /api/discord/bots/:id/guilds
   const [guildErr, setGuildErr]     = React.useState({});   // bot_id → error string
+  const [restarting, setRestarting] = React.useState({});   // bot_id → bool
 
   const refresh = React.useCallback(async () => {
     setErr(null);
@@ -188,6 +189,21 @@ const Channels = () => {
     if (!confirm(`Delete Discord bot "${bot.name}"? This removes the bot config and all its channel routes. The bot disconnects within 30s.`)) return;
     await fetch(`/api/discord/bots/${bot.id}`, { method: 'DELETE', credentials: 'same-origin' });
     refresh();
+  };
+
+  const restartBot = async (bot) => {
+    setRestarting(p => ({ ...p, [bot.id]: true }));
+    try {
+      const res = await fetch(`/api/discord/bots/${bot.id}/restart`, {
+        method: 'POST',
+        credentials: 'same-origin',
+      });
+      if (!res.ok) console.error('restart failed', await res.text());
+    } catch (e) {
+      console.error('restart failed', e);
+    } finally {
+      setRestarting(p => ({ ...p, [bot.id]: false }));
+    }
   };
 
   const addRoute = async (botId) => {
@@ -365,6 +381,16 @@ const Channels = () => {
               <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => toggleEnabled(bot)}>
                 {bot.enabled ? 'Disable' : 'Enable'}
               </button>
+              <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }}/>
+              <button
+                className="nc-btn ghost"
+                style={{ fontSize: 10, color: restarting[bot.id] ? 'var(--amber)' : undefined }}
+                disabled={!!restarting[bot.id]}
+                onClick={() => restartBot(bot)}
+              >
+                {restarting[bot.id] ? '↺ …' : '↺ Restart'}
+              </button>
+              <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }}/>
               <button className="nc-btn ghost" style={{ fontSize: 10, color: bot.voice_enabled ? 'var(--neon-2)' : undefined }}
                       title="Voice: when on, replies attach a synthesized .mp3 for any agent that has TTS enabled. Inbound voice notes are always transcribed."
                       onClick={() => toggleVoice(bot)}>
