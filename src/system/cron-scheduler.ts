@@ -40,7 +40,11 @@ export function syncJob(id: string): void {
 }
 
 function _register(job: CronJob): void {
-  const task = cron.schedule(job.schedule!, () => { void _execute(job.id, 'schedule'); });
+  const task = cron.schedule(job.schedule!, () => {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires
+    const { enqueueJob } = require('../db') as typeof import('../db');
+    enqueueJob('cron_run', { jobId: job.id, triggeredBy: 'schedule' });
+  });
   scheduled.set(job.id, task);
 }
 
