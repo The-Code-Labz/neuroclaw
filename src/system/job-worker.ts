@@ -2,7 +2,7 @@ import {
   claimNextJob, completeJob, failJob, recoverStaleClaims,
   type BackgroundAgentPayload, type CronRunPayload,
 } from '../db';
-import { completeBackgroundTask, failBackgroundTask } from './background-tasks';
+import { completeBackgroundTask, failBackgroundTask, getTask } from './background-tasks';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 
@@ -11,7 +11,11 @@ let workerTimer: NodeJS.Timeout | null = null;
 export function startJobWorker(): void {
   const stale = recoverStaleClaims();
   if (stale > 0) logger.info(`Job worker: recovered ${stale} stale claimed job(s)`);
-  workerTimer = setInterval(() => { void _pollOnce(); }, 200);
+  workerTimer = setInterval(() => {
+    _pollOnce().catch((err) => {
+      logger.error('Job worker: unexpected poll error', { error: err instanceof Error ? err.message : String(err) });
+    });
+  }, 200);
   logger.info('Job worker started');
 }
 
@@ -19,6 +23,9 @@ export function stopJobWorker(): void {
   if (workerTimer) { clearInterval(workerTimer); workerTimer = null; }
 }
 
+// Each 200ms tick claims and dispatches one job. Since claimNextJob uses an
+// IMMEDIATE transaction, concurrent ticks cannot double-claim. Multiple LLM
+// jobs run concurrently (intentional — one worker, many in-flight promises).
 async function _pollOnce(): Promise<void> {
   const job = claimNextJob();
   if (!job) return;
@@ -65,7 +72,14 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
       undefined,
       payload.runId,
     );
-    completeBackgroundTask(payload.taskId, response, true);
+    const task = getTask(payload.taskId);
+    if (!task) {
+      logger.warn('Job worker: background task not in memory (post-restart run), skipping SSE emit', {
+        taskId: payload.taskId, agentName: payload.agentName,
+      });
+    } else {
+      completeBackgroundTask(payload.taskId, response, true);
+    }
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     failBackgroundTask(payload.taskId, error);
