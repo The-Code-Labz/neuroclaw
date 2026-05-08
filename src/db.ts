@@ -349,7 +349,7 @@ function initSchema(database: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS job_queue (
       id            TEXT PRIMARY KEY,
-      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run')),
+      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task')),
       payload       TEXT NOT NULL,
       status        TEXT NOT NULL DEFAULT 'pending'
                     CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
@@ -734,6 +734,42 @@ function runMigrations(database: Database.Database): void {
       WHERE priority_level = 'medium' AND priority IS NOT NULL
     `);
   } catch { /* legacy numeric priority might not exist on a fresh DB */ }
+
+  // v2.x: extend job_queue CHECK to include 'agent_task'.
+  // SQLite requires full table recreation to change a CHECK constraint.
+  try {
+    const row = database.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='job_queue'"
+    ).get() as { sql: string } | undefined;
+    if (row && !row.sql.includes('agent_task')) {
+      database.exec(`
+        CREATE TABLE job_queue_tmp AS SELECT * FROM job_queue;
+        DROP TABLE job_queue;
+        CREATE TABLE job_queue (
+          id            TEXT PRIMARY KEY,
+          type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task')),
+          payload       TEXT NOT NULL,
+          status        TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
+          attempts      INTEGER NOT NULL DEFAULT 0,
+          max_attempts  INTEGER NOT NULL DEFAULT 3,
+          priority      INTEGER NOT NULL DEFAULT 5,
+          created_at    TEXT NOT NULL,
+          claimed_at    TEXT,
+          completed_at  TEXT,
+          result        TEXT,
+          error         TEXT
+        );
+        INSERT INTO job_queue SELECT * FROM job_queue_tmp;
+        DROP TABLE job_queue_tmp;
+        CREATE INDEX IF NOT EXISTS idx_job_queue_poll
+          ON job_queue(status, priority DESC, created_at ASC);
+      `);
+      logger.info('Migrated job_queue: added agent_task type');
+    }
+  } catch (err) {
+    logger.warn('job_queue migration skipped', { err: String(err) });
+  }
 }
 
 // ── Seed ────────────────────────────────────────────────────────────────────
@@ -2528,7 +2564,7 @@ export function removeDiscordBotSkill(botId: string, skillName: string): void {
 
 export interface JobRow {
   id:           string;
-  type:         'background_agent' | 'cron_run';
+  type:         'background_agent' | 'cron_run' | 'agent_task';
   payload:      string;
   status:       'pending' | 'claimed' | 'done' | 'failed';
   attempts:     number;
@@ -2556,9 +2592,17 @@ export interface CronRunPayload {
   triggeredBy: string;
 }
 
+export interface AgentTaskPayload {
+  taskId:          string;
+  agentId:         string;
+  agentName:       string;
+  taskTitle:       string;
+  taskDescription: string;
+}
+
 export function enqueueJob(
   type: JobRow['type'],
-  payload: BackgroundAgentPayload | CronRunPayload,
+  payload: BackgroundAgentPayload | CronRunPayload | AgentTaskPayload,
   priority    = 5,
   maxAttempts = 3,
 ): JobRow {
@@ -2623,6 +2667,39 @@ export function recoverStaleClaims(staleAfterMs = 60_000): number {
     WHERE status = 'claimed' AND claimed_at < ?
   `).run(cutoff);
   return result.changes;
+}
+
+/**
+ * On startup, find any tasks that are 'todo' with an agent assigned but have
+ * no pending/claimed job_queue row. Enqueue an agent_task job for each so
+ * they are not silently dropped after a restart.
+ */
+export function recoverOrphanAgentTasks(): number {
+  const db = getDb();
+  const orphans = db.prepare(`
+    SELECT t.id, t.title, t.description, t.agent_id, a.name AS agent_name
+    FROM tasks t
+    JOIN agents a ON a.id = t.agent_id
+    WHERE t.status = 'todo'
+      AND t.agent_id IS NOT NULL
+      AND t.archived = 0
+      AND NOT EXISTS (
+        SELECT 1 FROM job_queue jq
+        WHERE jq.status IN ('pending', 'claimed')
+          AND json_extract(jq.payload, '$.taskId') = t.id
+      )
+  `).all() as { id: string; title: string; description: string | null; agent_id: string; agent_name: string }[];
+
+  for (const orphan of orphans) {
+    enqueueJob('agent_task', {
+      taskId:          orphan.id,
+      agentId:         orphan.agent_id,
+      agentName:       orphan.agent_name,
+      taskTitle:       orphan.title,
+      taskDescription: orphan.description ?? '',
+    });
+  }
+  return orphans.length;
 }
 
 // ── Downtime events ──────────────────────────────────────────────────────
