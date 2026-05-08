@@ -1,6 +1,7 @@
 import {
   claimNextJob, completeJob, failJob, recoverStaleClaims,
-  type BackgroundAgentPayload, type CronRunPayload,
+  createSession, getAgentById,
+  type BackgroundAgentPayload, type CronRunPayload, type AgentTaskPayload,
 } from '../db';
 import { completeBackgroundTask, failBackgroundTask, getTask } from './background-tasks';
 import { logHive } from './hive-mind';
@@ -41,6 +42,8 @@ async function _pollOnce(): Promise<void> {
     let result: string;
     if (job.type === 'background_agent') {
       result = await _runBackgroundAgent(JSON.parse(job.payload) as BackgroundAgentPayload);
+    } else if (job.type === 'agent_task') {
+      result = await _runAgentTask(JSON.parse(job.payload) as AgentTaskPayload);
     } else {
       result = await _runCronJob(JSON.parse(job.payload) as CronRunPayload);
     }
@@ -83,6 +86,37 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     failBackgroundTask(payload.taskId, error);
+    throw err;
+  }
+  return response;
+}
+
+async function _runAgentTask(payload: AgentTaskPayload): Promise<string> {
+  const { chatStream } = await import('../agent/alfred');
+  const { updateTask } = await import('../system/task-manager');
+
+  const agent = getAgentById(payload.agentId);
+  if (!agent) throw new Error(`agent_task: agent ${payload.agentId} not found`);
+
+  const sessionId = createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`);
+  updateTask(payload.taskId, { status: 'doing' });
+
+  const userMessage = payload.taskDescription
+    ? `${payload.taskTitle}\n\n${payload.taskDescription}`
+    : payload.taskTitle;
+
+  let response = '';
+  try {
+    await chatStream(
+      userMessage,
+      sessionId,
+      (chunk) => { response += chunk; },
+      agent.system_prompt ?? '',
+      payload.agentId,
+    );
+    updateTask(payload.taskId, { status: 'done' });
+  } catch (err) {
+    updateTask(payload.taskId, { status: 'todo' });
     throw err;
   }
   return response;
