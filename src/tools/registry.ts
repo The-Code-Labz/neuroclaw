@@ -34,7 +34,8 @@ import {
   updateAgentRecord,
   listProjects, getProject, getDefaultProject,
   createProject, updateProject, archiveProject, deleteProjectHard,
-  type AgentRecord, type DiscordBotRow, type ProjectRecord,
+  enqueueJob,
+  type AgentRecord, type DiscordBotRow, type ProjectRecord, type AgentTaskPayload,
 } from '../db';
 import { listVoidAIVoices, listElevenLabsVoices } from '../audio/voices';
 import {
@@ -333,6 +334,13 @@ This is the fallback channel to contact the user — use it proactively when you
           return { ok: false, task_id: task.id, assigned_to: recipient.name, status: 'failed', error: errMsg };
         }
       }
+      enqueueJob('agent_task', {
+        taskId:          task.id,
+        agentId:         recipient.id,
+        agentName:       recipient.name,
+        taskTitle:       args.title,
+        taskDescription: args.description ?? '',
+      } satisfies AgentTaskPayload);
       return { ok: true, task_id: task.id, assigned_to: recipient.name, status: 'queued', title: args.title };
     },
   },
