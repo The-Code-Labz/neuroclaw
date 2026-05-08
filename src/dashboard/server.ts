@@ -24,6 +24,7 @@ import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
+import { startLogAnalyzer } from '../system/log-analyzer';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startJobWorker } from '../system/job-worker';
@@ -314,6 +315,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startDreamScheduler();
   startHeartbeatScheduler();
   startSentinel();
+  startLogAnalyzer();
   startTaskHealthMonitor();
   startStephanieScheduler();
   startCronScheduler();
