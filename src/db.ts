@@ -2702,6 +2702,28 @@ export function recoverOrphanAgentTasks(): number {
   return orphans.length;
 }
 
+/**
+ * On startup, find tasks stuck in 'doing' with no active job (e.g., server
+ * crashed after chatStream completed but before completeJob was written).
+ * Resets them to 'todo' so recoverOrphanAgentTasks() or the worker can retry.
+ */
+export function recoverStuckDoingTasks(): number {
+  const db = getDb();
+  const result = db.prepare(`
+    UPDATE tasks
+    SET status = 'todo', updated_at = datetime('now')
+    WHERE status = 'doing'
+      AND agent_id IS NOT NULL
+      AND archived = 0
+      AND NOT EXISTS (
+        SELECT 1 FROM job_queue jq
+        WHERE jq.status IN ('pending', 'claimed')
+          AND json_extract(jq.payload, '$.taskId') = tasks.id
+      )
+  `).run();
+  return result.changes;
+}
+
 // ── Downtime events ──────────────────────────────────────────────────────
 
 export interface DowntimeEvent {
