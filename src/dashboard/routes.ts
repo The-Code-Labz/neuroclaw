@@ -59,6 +59,7 @@ import { runDreamCycle } from '../memory/dream-cycle';
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
+import { getSessionCleanupStatus } from '../system/session-cleanup';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
@@ -76,6 +77,7 @@ import {
 } from '../system/env-manager';
 import { generateRoomToken, getRoomParticipants, LIVEKIT_ROOM_NAME } from '../integrations/livekit-room';
 import { getRoomSessionId, sendToRoom } from '../system/room-session';
+import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 
 // ── Approval events (module-level, shared across connections) ────────────────
 export const approvalEvents = new EventEmitter();
@@ -956,9 +958,14 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   app.delete('/api/agents/:id/hard', (c) => {
-    const result = deleteAgentHard(c.req.param('id'));
-    if (!result.ok) return c.json({ error: result.reason ?? 'Cannot delete' }, 400);
-    return c.json({ ok: true, hard: true, cleared: result.cleared });
+    try {
+      const result = deleteAgentHard(c.req.param('id'));
+      if (!result.ok) return c.json({ error: result.reason ?? 'Cannot delete' }, 400);
+      return c.json({ ok: true, hard: true, cleared: result.cleared });
+    } catch (err) {
+      console.error('[routes] hard delete agent failed:', err);
+      return c.json({ error: err instanceof Error ? err.message : 'Delete failed' }, 500);
+    }
   });
 
   app.post('/api/agents/:id/activate', (c) => {
@@ -1587,6 +1594,20 @@ export function registerApiRoutes(app: Hono<any>): void {
         })(),
         avatar:      cfgVal('bg_agent_avatar_stephanie'),
       },
+      {
+        key:         'session_cleanup',
+        name:        'Session Cleanup',
+        description: 'Purges stale sessions hourly — comms, dashboard chats, spawns (preserves Discord)',
+        enabled:     (() => { const st = getSessionCleanupStatus(); return st.enabled; })(),
+        lastRunAt:   cfgVal('session_cleanup_last_run'),
+        nextRunAt:   null,
+        intervalSec: 3600,
+        keyStat:     (() => {
+          const st = getSessionCleanupStatus();
+          return { label: 'sessions cleaned', value: st.lifetimeSessionsCleaned };
+        })(),
+        avatar:      cfgVal('bg_agent_avatar_session_cleanup'),
+      },
     ];
 
     return c.json(agents);
@@ -1594,7 +1615,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.patch('/api/bg-agents/:key/avatar', async (c) => {
     const key = c.req.param('key');
-    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie'];
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup'];
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
@@ -1645,6 +1666,10 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.get('/api/analyst/status', (c) => {
     return c.json(getStephanieStatus());
+  });
+
+  app.get('/api/commands', (c) => {
+    return c.json(getCommandCatalog('dashboard'));
   });
 
   // ── Skills catalog (manual selection, no auto-routing) ─────────────────
@@ -3062,6 +3087,26 @@ export function registerApiRoutes(app: Hono<any>): void {
       ? body.attachments.filter(a => a && typeof a.url === 'string')
       : [];
     if (!rawMessage && attachments.length === 0) return c.json({ error: 'message or attachments required' }, 400);
+
+    // ── Built-in slash commands ─────────────────────────────────────────────
+    // Intercept before resolveAgent() to avoid an unnecessary classifier call.
+    if (rawMessage.startsWith('/')) {
+      let slashReply: string | null = null;
+      const slashSessionId = body.sessionId ?? randomUUID();
+      const handled = await dispatchSlash(rawMessage, {
+        sessionId: slashSessionId,
+        surface: 'dashboard',
+        agentId: body.agentId,
+        reply: async (text) => { slashReply = text; },
+      });
+      if (handled && slashReply !== null) {
+        return streamSSE(c, async (stream) => {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId: slashSessionId }) });
+          await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: slashReply }) });
+          await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
+        });
+      }
+    }
 
     const resolved = await resolveAgent(rawMessage || '(image)', body.agentId);
     const { agent } = resolved;
