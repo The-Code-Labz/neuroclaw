@@ -3314,6 +3314,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         author_name:  string;
         voice_reply_enabled?: boolean;
       };
+      context?: string;
     };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON body' }, 400); }
 
@@ -3380,6 +3381,12 @@ Voice output: your text reply WILL be automatically synthesized to speech and at
 If the user asks you to stop sending audio (or to start again), call \`discord_set_user_voice(bot_id="${d.bot_id}", user_id="${d.author_id}", enabled=false|true, reason="…")\` so the preference sticks for future replies. Don't argue — honor the request immediately.` : `
 
 Voice output is NOT enabled for this turn — you only have a text channel back to the user. If the user asks you to start sending audio replies, call \`discord_set_user_voice(bot_id="${d.bot_id}", user_id="${d.author_id}", enabled=true)\`. (This still requires the bot's voice toggle and your TTS to be on globally; if either is off, audio_configure_discord_bot / audio_configure_agent are the right tools.)`}`;
+    }
+
+    if (body.context) {
+      extraSystemContext = extraSystemContext
+        ? `${extraSystemContext}\n\n${body.context}`
+        : body.context;
     }
 
     // Vision routing — decide once, before chatStream, what to do with the images:
