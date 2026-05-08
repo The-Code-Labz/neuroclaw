@@ -2841,6 +2841,7 @@ export function updateWorkflowRun(id: string, fields: Partial<{
   const sets: string[] = [];
   const args: unknown[] = [];
   for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined) continue;
     sets.push(`${key} = ?`);
     args.push(value);
   }
