@@ -20,6 +20,7 @@ const Chat = () => {
   const [pendingImages, setPendingImages] = React.useState([]);   // [{name, dataUrl}]
   const fileInputRef = React.useRef(null);
   const [messages, setMessages] = React.useState([]);
+  const [builtinCmds, setBuiltinCmds] = React.useState([]);
   const [streaming, setStreaming] = React.useState(false);
   const [route, setRoute] = React.useState(null);
   const [tools, setTools] = React.useState([]);
@@ -42,15 +43,15 @@ const Chat = () => {
   // Plain inline compute — recomputes on every render so a late-arriving
   // SKILLS list (live-data tick) updates the popup without keystrokes.
   const slashState = (() => {
-    if (!draft.startsWith('/')) return { open: false, query: '', matches: [], firstWord: '' };
+    if (!draft.startsWith('/')) return { open: false, query: '', cmdMatches: [], skillMatches: [], firstWord: '' };
     const rest = draft.slice(1);
     const spaceIdx = rest.indexOf(' ');
     const firstWord = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
-    if (spaceIdx !== -1) return { open: false, query: firstWord, matches: [], firstWord };
-    const all = window.NC_DATA.SKILLS || [];
+    if (spaceIdx !== -1) return { open: false, query: firstWord, cmdMatches: [], skillMatches: [], firstWord };
     const q = firstWord.toLowerCase();
-    const matches = all.filter(s => s.name.toLowerCase().startsWith(q)).slice(0, 8);
-    return { open: matches.length > 0, query: firstWord, matches, firstWord };
+    const cmdMatches = builtinCmds.filter(c => c.name.toLowerCase().startsWith(q));
+    const skillMatches = (window.NC_DATA.SKILLS || []).filter(s => s.name.toLowerCase().startsWith(q)).slice(0, 8);
+    return { open: cmdMatches.length > 0 || skillMatches.length > 0, query: firstWord, cmdMatches, skillMatches, firstWord };
   })();
 
   const acceptSlash = (name) => setDraft(`/${name} `);
@@ -154,6 +155,11 @@ const Chat = () => {
     }
   };
 
+  // Load built-in slash commands once on mount.
+  React.useEffect(() => {
+    window.NC_API.get('/api/commands').then(setBuiltinCmds).catch(() => {});
+  }, []);
+
   // Load session messages whenever the active session changes.
   React.useEffect(() => {
     if (!activeSession) { setMessages([]); return; }
@@ -247,6 +253,25 @@ const Chat = () => {
       return;
     }
 
+    if (text.startsWith('/agent')) {
+      const name = text.slice(6).trim();
+      if (!name) {
+        setMessages(m => [...m, { kind: 'event', tone: 'warn', text: '// usage: /agent [name]' }]);
+        setDraft('');
+        return;
+      }
+      const found = (window.NC_DATA.AGENTS || []).find(a => a.name.toLowerCase() === name.toLowerCase());
+      if (!found) {
+        setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// no agent named '${name}'` }]);
+        setDraft('');
+        return;
+      }
+      setActiveAgent(found.id);
+      setMessages(m => [...m, { kind: 'event', tone: 'ok', text: `// switched to ${found.name}` }]);
+      setDraft('');
+      return;
+    }
+
     if ((!text && pendingImages.length === 0) || streaming) return;
     const attachments = pendingImages.map(p => ({ url: p.dataUrl, name: p.name }));
     setDraft('');
@@ -280,7 +305,7 @@ const Chat = () => {
     setMessages(m => {
       const idx = m.length;
       liveRef.current = idx;
-      return [...m, { kind: 'agent', agent: '...', model: '', provider: '', mem: 0, t: '...', body: '', streaming: true }];
+      return [...m, { kind: 'agent', agent: '...', model: '', provider: '', mem: 0, t: '...', body: '', streaming: true, activityLog: [{ label: 'connecting', done: false }] }];
     });
 
     const updateLive = () => {
@@ -289,6 +314,15 @@ const Chat = () => {
         agent: assistantAgent || msg.agent,
         model: assistantModel || msg.model,
         body:  assistantBuffer,
+      } : msg));
+    };
+    const pushLog = (label, asDone = false) => {
+      setMessages(m => m.map((msg, i) => i === liveRef.current ? {
+        ...msg,
+        activityLog: [
+          ...(msg.activityLog || []).map(e => ({ ...e, done: true })),
+          { label, done: asDone },
+        ],
       } : msg));
     };
     const pushEvent = (tone, text) => {
@@ -337,9 +371,11 @@ const Chat = () => {
           } else if (evt.type === 'agent') {
             assistantAgent = evt.name;
             updateLive();
+            pushLog('processing');
           } else if (evt.type === 'route') {
             setRoute({ winner: evt.winner || evt.agentName, confidence: evt.confidence, reason: evt.reason });
             pushEvent('blue', `Routed to ${evt.winner || evt.agentName} · confidence ${(evt.confidence || 0).toFixed(2)}`);
+            pushLog('routed → @' + (evt.winner || evt.agentName), true);
           } else if (evt.type === 'chunk') {
             assistantBuffer += evt.content;
             updateLive();
@@ -354,14 +390,17 @@ const Chat = () => {
             pushEvent(evt.shouldSpawn ? 'violet' : 'amber', `Spawn ${evt.shouldSpawn ? 'approved' : 'denied'}: ${evt.task} — ${evt.reason}`);
           } else if (evt.type === 'plan') {
             pushEvent('cyan', `Decomposed into ${evt.steps?.length || 0} steps`);
+            pushLog('planned · ' + (evt.steps?.length || 0) + ' steps', true);
           } else if (evt.type === 'step_start') {
             pushEvent('cyan', `Step ${evt.stepIndex + 1}: ${evt.agentName} · ${evt.task}`);
+            pushLog('step ' + (evt.stepIndex + 1) + ' · @' + evt.agentName);
           } else if (evt.type === 'agent_message') {
             pushEvent('blue', `${evt.fromName} → ${evt.toName}: "${(evt.preview || '').slice(0, 80)}"`);
           } else if (evt.type === 'agent_task_assigned') {
             pushEvent('blue', `${evt.fromName} assigned T-${(evt.taskId || '').slice(0, 6)}: ${evt.title}`);
           } else if (evt.type === 'tool') {
             setTools(t => [...t, { name: evt.name, input: evt.input, ms: evt.ms, status: evt.status }]);
+            pushLog('tool · ' + evt.name, true);
           } else if (evt.type === 'done') {
             // mark live message non-streaming
             setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false } : msg));
@@ -495,6 +534,18 @@ const Chat = () => {
                       </button>
                     )}
                   </div>
+                  {m.body === '' && m.streaming && (m.activityLog?.length ?? 0) > 0 && (
+                    <div style={{ borderLeft: '2px solid rgba(0,183,255,0.2)', paddingLeft: 8, marginBottom: 4 }}>
+                      {m.activityLog.map((entry, ei) => (
+                        <div key={ei} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '2px 0', fontFamily: 'var(--mono)', fontSize: 10, color: entry.done ? 'rgba(255,255,255,0.25)' : 'var(--neon)' }}>
+                          <span style={{ width: 14, textAlign: 'center', display: 'inline-block', animation: entry.done ? 'none' : 'spin 0.8s linear infinite' }}>
+                            {entry.done ? '✓' : '◌'}
+                          </span>
+                          <span>{entry.label}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--text-soft)', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
                     {m.body}{m.streaming && <span className="blink neonc">▌</span>}
                   </div>
@@ -528,19 +579,39 @@ const Chat = () => {
             <span className="neonc mono" style={{ fontSize: 14 }}>▸</span>
             <div style={{ flex: 1, position: 'relative' }}>
               {slashState.open && (
-                <div className="nc-panel" style={{ position: 'absolute', bottom: 'calc(100% + 6px)', left: 0, right: 0, padding: 4, maxHeight: 240, overflow: 'auto', boxShadow: '0 6px 20px rgba(0,0,0,0.5)', zIndex: 5 }}>
-                  <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--neon)' }}>SKILLS · tab/enter to insert</div>
-                  {slashState.matches.map((s, i) => (
-                    <div key={s.name}
-                         onMouseDown={e => { e.preventDefault(); acceptSlash(s.name); }}
-                         className="mono"
-                         style={{ padding: '6px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 2, display: 'flex', justifyContent: 'space-between', gap: 12 }}
-                         onMouseOver={e => e.currentTarget.style.background = 'rgba(0,183,255,0.10)'}
-                         onMouseOut={e => e.currentTarget.style.background = 'transparent'}>
-                      <span><span className="neonc">/{s.name}</span> {s.description && <span className="muted" style={{ fontSize: 10, marginLeft: 6 }}>— {s.description}</span>}</span>
-                      <span className="muted" style={{ fontSize: 10 }}>{s.source}</span>
-                    </div>
-                  ))}
+                <div className="nc-panel" style={{ position: 'absolute', bottom: 'calc(100% + 6px)', left: 0, right: 0, padding: 4, maxHeight: 280, overflow: 'auto', boxShadow: '0 6px 20px rgba(0,0,0,0.5)', zIndex: 5 }}>
+                  {slashState.cmdMatches.length > 0 && (
+                    <>
+                      <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--neon)' }}>COMMANDS · tab/enter to insert</div>
+                      {slashState.cmdMatches.map(c => (
+                        <div key={c.name}
+                             onMouseDown={e => { e.preventDefault(); acceptSlash(c.name); }}
+                             className="mono"
+                             style={{ padding: '6px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 2, display: 'flex', justifyContent: 'space-between', gap: 12 }}
+                             onMouseOver={e => e.currentTarget.style.background = 'rgba(0,183,255,0.10)'}
+                             onMouseOut={e => e.currentTarget.style.background = 'transparent'}>
+                          <span><span style={{ color: 'var(--accent, #7c7cff)' }}>/{c.name}</span>{c.description && <span className="muted" style={{ fontSize: 10, marginLeft: 6 }}>— {c.description}</span>}</span>
+                          <span className="muted" style={{ fontSize: 10 }}>built-in</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                  {slashState.skillMatches.length > 0 && (
+                    <>
+                      <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--neon)', borderTop: slashState.cmdMatches.length > 0 ? '1px solid var(--line)' : 'none', marginTop: slashState.cmdMatches.length > 0 ? 4 : 0 }}>SKILLS · tab/enter to insert</div>
+                      {slashState.skillMatches.map(s => (
+                        <div key={s.name}
+                             onMouseDown={e => { e.preventDefault(); acceptSlash(s.name); }}
+                             className="mono"
+                             style={{ padding: '6px 10px', fontSize: 11, cursor: 'pointer', borderRadius: 2, display: 'flex', justifyContent: 'space-between', gap: 12 }}
+                             onMouseOver={e => e.currentTarget.style.background = 'rgba(0,183,255,0.10)'}
+                             onMouseOut={e => e.currentTarget.style.background = 'transparent'}>
+                          <span><span className="neonc">/{s.name}</span>{s.description && <span className="muted" style={{ fontSize: 10, marginLeft: 6 }}>— {s.description}</span>}</span>
+                          <span className="muted" style={{ fontSize: 10 }}>{s.source}</span>
+                        </div>
+                      ))}
+                    </>
+                  )}
                 </div>
               )}
               <input value={draft}
@@ -548,14 +619,14 @@ const Chat = () => {
                      onPaste={onPaste}
                      onKeyDown={e => {
                        // Accept top slash match on Tab (or Enter when popup open and exact-match isn't already typed).
-                       if (slashState.open && (e.key === 'Tab' || (e.key === 'Enter' && slashState.matches[0]?.name !== slashState.firstWord))) {
+                       if (slashState.open && (e.key === 'Tab' || (e.key === 'Enter' && [...slashState.cmdMatches, ...slashState.skillMatches][0]?.name !== slashState.firstWord))) {
                          e.preventDefault();
-                         acceptSlash(slashState.matches[0].name);
+                         acceptSlash([...slashState.cmdMatches, ...slashState.skillMatches][0].name);
                          return;
                        }
                        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
                      }}
-                     placeholder={pendingImages.length > 0 ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — press Enter to send` : 'Send command — / for skills, @ for agents. Paste images for vision.'}
+                     placeholder={pendingImages.length > 0 ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — press Enter to send` : 'Send command — / for commands & skills, @ for agents. Paste images for vision.'}
                      disabled={streaming}
                      style={{ width: '100%', background: 'transparent', border: 0, outline: 0, color: '#fff', fontFamily: 'var(--mono)', fontSize: 13, opacity: streaming ? 0.5 : 1 }}/>
             </div>
