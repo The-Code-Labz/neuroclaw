@@ -16,6 +16,7 @@ export interface RemoteChatOptions {
   message:    string;
   sessionId?: string;
   agentId?:   string;
+  context?:   string;
   onChunk:    (chunk: string) => void;
   onSession:  (sessionId: string) => void;
 }
@@ -47,6 +48,7 @@ export function chatRemote(opts: RemoteChatOptions): Promise<void> {
     message:   opts.message,
     sessionId: opts.sessionId,
     agentId:   opts.agentId,
+    context:   opts.context,
   });
 
   const reqOpts = makeReqOpts(parsed, 'POST', {
