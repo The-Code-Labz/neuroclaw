@@ -201,9 +201,11 @@ const Channels = () => {
       if (!res.ok) {
         const body = await res.text().catch(() => '');
         console.error('restart failed', body);
+        setErr('Restart failed: ' + body);
       }
     } catch (e) {
       console.error('restart failed', e);
+      setErr('Restart failed: ' + (e.message || 'unknown error'));
     } finally {
       setRestarting(p => ({ ...p, [bot.id]: false }));
       refresh();
