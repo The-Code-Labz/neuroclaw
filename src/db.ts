@@ -651,6 +651,18 @@ function runMigrations(database: Database.Database): void {
     )`,
     'CREATE INDEX IF NOT EXISTS idx_analyst_alerts_created   ON analyst_alerts(created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_analyst_alerts_dismissed ON analyst_alerts(dismissed_at)',
+  `CREATE TABLE IF NOT EXISTS downtime_events (
+    id                TEXT PRIMARY KEY,
+    type              TEXT NOT NULL,
+    started_at        TEXT NOT NULL,
+    ended_at          TEXT,
+    duration_minutes  REAL,
+    severity          TEXT DEFAULT 'warning',
+    summary           TEXT,
+    metadata          TEXT,
+    created_at        TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_downtime_started ON downtime_events(started_at)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2592,4 +2604,47 @@ export function recoverStaleClaims(staleAfterMs = 60_000): number {
     WHERE status = 'claimed' AND claimed_at < ?
   `).run(cutoff);
   return result.changes;
+}
+
+// ── Downtime events ──────────────────────────────────────────────────────
+
+export interface DowntimeEvent {
+  id: string;
+  type: 'heartbeat_gap' | 'error_spike' | 'discord_offline' | 'provider_failure';
+  started_at: string;
+  ended_at: string | null;
+  duration_minutes: number | null;
+  severity: 'warning' | 'critical';
+  summary: string | null;
+  metadata: string | null;
+  created_at: string;
+}
+
+export function insertDowntimeEvent(
+  event: Omit<DowntimeEvent, 'created_at'>
+): void {
+  const db = getDb();
+  db.prepare(`
+    INSERT OR IGNORE INTO downtime_events
+      (id, type, started_at, ended_at, duration_minutes, severity, summary, metadata)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    event.id, event.type, event.started_at, event.ended_at ?? null,
+    event.duration_minutes ?? null, event.severity,
+    event.summary ?? null, event.metadata ? JSON.stringify(event.metadata) : null,
+  );
+}
+
+export function closeDowntimeEvent(id: string, endedAt: string, durationMinutes: number): void {
+  const db = getDb();
+  db.prepare(`
+    UPDATE downtime_events SET ended_at = ?, duration_minutes = ? WHERE id = ?
+  `).run(endedAt, durationMinutes, id);
+}
+
+export function getOpenDowntimeEvent(type: DowntimeEvent['type']): DowntimeEvent | null {
+  const db = getDb();
+  return (db.prepare(`
+    SELECT * FROM downtime_events WHERE type = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1
+  `).get(type) as DowntimeEvent | undefined) ?? null;
 }
