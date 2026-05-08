@@ -308,4 +308,22 @@ export const config = {
       ),
     };
   },
+  get alerts() {
+    return {
+      discordChannelId: process.env.ALERT_DISCORD_CHANNEL_ID?.trim() || null,
+      discordBotId:     process.env.ALERT_DISCORD_BOT_ID?.trim()     || null,
+      gotifyUrl:        process.env.GOTIFY_URL?.trim()                || null,
+      gotifyToken:      process.env.GOTIFY_TOKEN?.trim()              || null,
+      dedupWarnMin:     parseInt(process.env.ALERT_DEDUP_WARN_MIN  ?? '30', 10),
+      dedupErrorMin:    parseInt(process.env.ALERT_DEDUP_ERROR_MIN ?? '10', 10),
+    };
+  },
+  get taskHealth() {
+    return {
+      intervalMin: parseInt(process.env.TASK_HEALTH_INTERVAL_MIN ?? '5',   10),
+      warnMin:     parseInt(process.env.TASK_HEALTH_WARN_MIN     ?? '30',  10),
+      errorMin:    parseInt(process.env.TASK_HEALTH_ERROR_MIN    ?? '120', 10),
+      criticalMin: parseInt(process.env.TASK_HEALTH_CRITICAL_MIN ?? '480', 10),
+    };
+  },
 };
