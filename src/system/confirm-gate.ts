@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { spawnSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import readline from 'readline';
 import { registry } from '../tools/registry';
 import type { ToolContext } from '../tools/context';
@@ -26,7 +27,7 @@ function colorDiff(raw: string): string {
 }
 
 function computeDiff(oldContent: string, newContent: string, label: string): string {
-  const base = `nclaw-${process.pid}`;
+  const base = `nclaw-${process.pid}-${randomBytes(4).toString('hex')}`;
   const tmpA = path.join(os.tmpdir(), `${base}-old`);
   const tmpB = path.join(os.tmpdir(), `${base}-new`);
   try {
@@ -37,6 +38,9 @@ function computeDiff(oldContent: string, newContent: string, label: string): str
       ['-u', '--label', `a/${label}`, '--label', `b/${label}`, tmpA, tmpB],
       { encoding: 'utf8' },
     );
+    if (result.error) {
+      return `(diff unavailable: ${(result.error as NodeJS.ErrnoException).code ?? 'unknown error'} — review carefully before approving)`;
+    }
     return result.stdout || '(no textual differences)';
   } finally {
     try { fs.unlinkSync(tmpA); } catch { /* ignore */ }
@@ -72,9 +76,13 @@ export function installConfirmGate(rl: readline.Interface): void {
       }
 
       process.stdout.write('\n');
+      const isBinary = (s: string) => s.includes('\x00');
       if (isNew) {
         const bytes = Buffer.byteLength(args.content, 'utf8');
         process.stdout.write(`${BOLD}New file:${RESET} ${args.path} (${bytes} bytes)\n`);
+      } else if (isBinary(oldContent) || isBinary(args.content)) {
+        const bytes = Buffer.byteLength(args.content, 'utf8');
+        process.stdout.write(`${CYAN}(binary file — diff skipped, new size: ${bytes} bytes)${RESET}\n`);
       } else {
         const diff = computeDiff(oldContent, args.content, args.path);
         process.stdout.write(colorDiff(diff) + '\n');
