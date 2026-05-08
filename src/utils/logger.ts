@@ -22,6 +22,9 @@ const COLORS: Record<LogLevel, string> = {
 };
 const RESET = '\x1b[0m';
 
+let cliMode = false;
+export function setCliMode(enabled: boolean): void { cliMode = enabled; }
+
 const LOG_DIR  = path.join(process.cwd(), 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'neuroclaw.log');
 
@@ -97,13 +100,15 @@ function log(level: LogLevel, message: string, data?: unknown): void {
   const dataStr = data !== undefined ? ' ' + JSON.stringify(data) : '';
   const plain   = `[${t}] [${level.toUpperCase()}] ${message}${dataStr}`;
 
-  const isError = level === 'error' || level === 'warn';
-  const stream  = isError ? process.stderr : process.stdout;
-  const isTTY   = stream.isTTY ?? false;
-  if (isTTY) {
-    stream.write(`${COLORS[level]}${plain}${RESET}\n`);
-  } else {
-    stream.write(plain + '\n');
+  if (!cliMode) {
+    const isError = level === 'error' || level === 'warn';
+    const stream  = isError ? process.stderr : process.stdout;
+    const isTTY   = stream.isTTY ?? false;
+    if (isTTY) {
+      stream.write(`${COLORS[level]}${plain}${RESET}\n`);
+    } else {
+      stream.write(plain + '\n');
+    }
   }
 
   ensureLogDir();
