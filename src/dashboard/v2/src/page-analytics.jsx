@@ -4,8 +4,14 @@ const Analytics = () => {
   const { msgs, topAgents, topTools, providerSplit, taskStats, c429, routingAccuracy, spawned, memoryWrites, vaultSyncs } = ANALYTICS;
   const max = Math.max(...msgs);
 
-  // heatmap 7x24
-  const heat = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => Math.random()));
+  // heatmap 7x24 — real data from analytics_events
+  const rawHeat = ANALYTICS.heatmap ?? [];
+  const heatMap = {};
+  rawHeat.forEach(h => { heatMap[`${h.day}-${h.hour}`] = h.count; });
+  const heatMax = Math.max(1, ...rawHeat.map(h => h.count));
+  const heat = Array.from({ length: 7 }, (_, d) =>
+    Array.from({ length: 24 }, (_, h) => ((heatMap[`${d}-${h}`] ?? 0) / heatMax))
+  );
 
   return (
     <div>
@@ -13,12 +19,15 @@ const Analytics = () => {
         <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>
       </>}/>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 12, marginBottom: 16 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 12, marginBottom: 16 }}>
         <StatCard label="MEMORY WRITES (24H)" value={memoryWrites || 0} sub={`${vaultSyncs || 0} this hour`} tone="cyan"/>
         <StatCard label="TOKENS (1H)" value={ANALYTICS.tokens || '0'} sub={`${ANALYTICS.callCount || 0} LLM calls`} tone="cyan"/>
         <StatCard label="SPEND (1H)" value={ANALYTICS.estCostUsd != null ? '$' + ANALYTICS.estCostUsd.toFixed(4) : '$0'} sub="estimated USD" tone="cyan"/>
         <StatCard label="429 / HOUR" value={c429 ?? 0} sub={(c429 ?? 0) > 0 ? 'throttled' : 'clean'} tone={(c429 ?? 0) > 0 ? 'amber' : 'cyan'}/>
         <StatCard label="TASKS" value={`${taskStats?.ok || 0}/${(taskStats?.ok || 0) + (taskStats?.fail || 0)}`} sub={`${taskStats?.fail || 0} failed`} tone="cyan"/>
+        <div style={{ cursor: 'pointer' }} onClick={() => window.dispatchEvent(new CustomEvent('nc-goto', { detail: { page: 'health' } }))}>
+          <StatCard label="ERRORS 24H ↗" value={ANALYTICS.logErrors24h ?? 0} sub="click → Health" tone={(ANALYTICS.logErrors24h ?? 0) > 0 ? 'red' : 'cyan'}/>
+        </div>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr', gap: 12, marginBottom: 16 }}>
