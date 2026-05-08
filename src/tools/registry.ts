@@ -53,6 +53,8 @@ import {
 } from '../system/background-tasks';
 import { bashRun, fsRead, fsWrite, fsList, fsSearch } from '../system/exec-tools';
 import { browserlessRequest } from '../system/browser';
+import { getDowntimeEvents } from '../system/analytics';
+import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
 import type { ToolContext } from './context';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
@@ -1374,6 +1376,63 @@ This is the fallback channel to contact the user — use it proactively when you
     handler: async (args) => {
       const { listCronRuns } = await import('../db');
       return listCronRuns(args.job_id, args.limit ?? 20);
+    },
+  },
+
+  // ── LogAnalyst tools ──────────────────────────────────────────────────────
+  {
+    name:        'get_recent_errors',
+    description: 'Get recent errors and warnings from NeuroClaw analytics. Returns up to 100 events.',
+    schema:      S.getRecentErrorsSchema,
+    shape:       S.getRecentErrorsShape,
+    handler: async ({ hours = 24 }: { hours?: number }) => {
+      const db = getDb();
+      return db.prepare(`
+        SELECT id, event_type,
+          json_extract(data, '$.source') as source,
+          COALESCE(json_extract(data, '$.message'), json_extract(data, '$.reason'), '') as message,
+          COALESCE(json_extract(data, '$.level'), 'error') as level,
+          created_at
+        FROM analytics_events
+        WHERE event_type IN ('log_error', 'server_error', 'discord_error')
+          AND created_at >= datetime('now', '-' || ? || ' hours')
+        ORDER BY created_at DESC LIMIT 100
+      `).all(hours);
+    },
+  },
+  {
+    name:        'get_downtime_windows',
+    description: 'Get detected downtime windows (heartbeat gaps, error spikes, discord offline, provider failures).',
+    schema:      S.getDowntimeWindowsSchema,
+    shape:       S.getDowntimeWindowsShape,
+    handler: async ({ hours = 168 }: { hours?: number }) => {
+      return getDowntimeEvents(Math.ceil(hours / 24));
+    },
+  },
+  {
+    name:        'search_log_lines',
+    description: 'Search log lines by substring. Returns matching lines from logs/neuroclaw.log.',
+    schema:      S.searchLogLinesSchema,
+    shape:       S.searchLogLinesShape,
+    handler: async ({ query, limit = 50 }: { query: string; limit?: number }) => {
+      return readFilteredLogLines(limit, [], query);
+    },
+  },
+  {
+    name:        'get_error_timeline',
+    description: 'Get hourly error counts for the past N hours.',
+    schema:      S.getErrorTimelineSchema,
+    shape:       S.getErrorTimelineShape,
+    handler: async ({ hours = 24 }: { hours?: number }) => {
+      const db = getDb();
+      return db.prepare(`
+        SELECT strftime('%Y-%m-%d %H:00', created_at) as hour, COUNT(*) as count
+        FROM analytics_events
+        WHERE event_type IN ('log_error', 'server_error', 'discord_error')
+          AND created_at >= datetime('now', '-' || ? || ' hours')
+        GROUP BY strftime('%Y-%m-%d %H:00', created_at)
+        ORDER BY hour ASC
+      `).all(hours);
     },
   },
 ];
