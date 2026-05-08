@@ -364,6 +364,32 @@ function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_job_queue_poll
       ON job_queue(status, priority DESC, created_at ASC);
+
+    CREATE TABLE IF NOT EXISTS nclaw_workflow_runs (
+      id              TEXT PRIMARY KEY,
+      workflow_name   TEXT NOT NULL,
+      status          TEXT NOT NULL DEFAULT 'pending',
+      started_at      INTEGER,
+      ended_at        INTEGER,
+      worktree_path   TEXT,
+      branch_name     TEXT,
+      input           TEXT NOT NULL DEFAULT '',
+      error           TEXT,
+      outputs         TEXT NOT NULL DEFAULT '{}',
+      completed_nodes TEXT NOT NULL DEFAULT '[]',
+      paused_at_node  TEXT,
+      created_at      INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS nclaw_workflow_events (
+      id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      run_id    TEXT NOT NULL,
+      node_id   TEXT,
+      type      TEXT NOT NULL,
+      data      TEXT,
+      ts        INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_wf_events_run ON nclaw_workflow_events(run_id);
   `);
   logger.info('Database schema initialized');
 }
@@ -2765,4 +2791,71 @@ export function getOpenDowntimeEvent(type: DowntimeEvent['type']): DowntimeEvent
   return (db.prepare(`
     SELECT * FROM downtime_events WHERE type = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1
   `).get(type) as DowntimeEvent | undefined) ?? null;
+}
+
+// ── Workflow runs ──────────────────────────────────────────────────────────
+
+export interface WorkflowRunRow {
+  id: string;
+  workflow_name: string;
+  status: string;
+  started_at: number | null;
+  ended_at: number | null;
+  worktree_path: string | null;
+  branch_name: string | null;
+  input: string;
+  error: string | null;
+  outputs: string;          // JSON: Record<string, { output: string; result?: unknown }>
+  completed_nodes: string;  // JSON: string[]
+  paused_at_node: string | null;
+  created_at: number;
+}
+
+export function createWorkflowRun(workflowName: string, input: string): WorkflowRunRow {
+  const id = randomUUID();
+  const now = Date.now();
+  getDb().prepare(`
+    INSERT INTO nclaw_workflow_runs (id, workflow_name, input, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(id, workflowName, input, now);
+  return getWorkflowRun(id)!;
+}
+
+export function getWorkflowRun(id: string): WorkflowRunRow | null {
+  return (getDb().prepare('SELECT * FROM nclaw_workflow_runs WHERE id = ?').get(id) as WorkflowRunRow | undefined) ?? null;
+}
+
+export function listWorkflowRuns(limit = 20): WorkflowRunRow[] {
+  return getDb().prepare('SELECT * FROM nclaw_workflow_runs ORDER BY created_at DESC LIMIT ?').all(limit) as WorkflowRunRow[];
+}
+
+export function updateWorkflowRun(id: string, fields: Partial<{
+  status: string;
+  started_at: number | null;
+  ended_at: number | null;
+  error: string | null;
+  outputs: string;
+  completed_nodes: string;
+  paused_at_node: string | null;
+}>): void {
+  const sets: string[] = [];
+  const args: unknown[] = [];
+  for (const [key, value] of Object.entries(fields)) {
+    sets.push(`${key} = ?`);
+    args.push(value);
+  }
+  if (sets.length === 0) return;
+  args.push(id);
+  getDb().prepare(`UPDATE nclaw_workflow_runs SET ${sets.join(', ')} WHERE id = ?`).run(...args);
+}
+
+export function addWorkflowEvent(runId: string, nodeId: string | null, type: string, data: Record<string, unknown>): void {
+  getDb().prepare(`
+    INSERT INTO nclaw_workflow_events (run_id, node_id, type, data, ts)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(runId, nodeId, type, JSON.stringify(data), Date.now());
+}
+
+export function getWorkflowEvents(runId: string): Array<{ id: number; node_id: string | null; type: string; data: string; ts: number }> {
+  return getDb().prepare('SELECT * FROM nclaw_workflow_events WHERE run_id = ? ORDER BY id ASC').all(runId) as Array<{ id: number; node_id: string | null; type: string; data: string; ts: number }>;
 }
