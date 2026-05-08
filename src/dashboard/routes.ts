@@ -20,7 +20,7 @@ import {
 } from '../db';
 import { EventEmitter } from 'events';
 import { config } from '../config';
-import { getAnalyticsSummary } from '../system/analytics';
+import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, type ParsedLogLine } from '../utils/logger';
 import { getMemories, saveMemory } from '../memory/memory-service';
@@ -60,6 +60,7 @@ import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
+import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
@@ -1680,6 +1681,20 @@ export function registerApiRoutes(app: Hono<any>): void {
         })(),
         avatar:      cfgVal('bg_agent_avatar_session_cleanup'),
       },
+      {
+        key:         'db_backup',
+        name:        'DB Backup',
+        description: 'Daily database backup with 7-day retention',
+        enabled:     (() => { const st = getBackupStatus(); return st.enabled; })(),
+        lastRunAt:   (() => { const st = getBackupStatus(); return st.lastBackup?.createdAt?.toISOString() ?? null; })(),
+        nextRunAt:   (() => { const st = getBackupStatus(); return st.nextBackupAt; })(),
+        intervalSec: 86400, // 24 hours
+        keyStat:     (() => {
+          const st = getBackupStatus();
+          return { label: 'backups kept', value: st.backupCount };
+        })(),
+        avatar:      cfgVal('bg_agent_avatar_db_backup'),
+      },
     ];
 
     return c.json(agents);
@@ -1687,7 +1702,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.patch('/api/bg-agents/:key/avatar', async (c) => {
     const key = c.req.param('key');
-    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup'];
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup'];
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
@@ -1729,6 +1744,24 @@ export function registerApiRoutes(app: Hono<any>): void {
         messagesDeleted: result.messagesDeleted,
         memoriesDeleted: result.memoriesDeleted,
       });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  // ── Database Backup ────────────────────────────────────────────────────────
+  app.get('/api/backup/status', (c) => {
+    return c.json(getBackupStatus());
+  });
+
+  app.get('/api/backup/list', (c) => {
+    return c.json(listBackups());
+  });
+
+  app.post('/api/backup/run', (c) => {
+    try {
+      const result = performBackup();
+      return c.json(result);
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
     }
@@ -2360,6 +2393,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     });
   });
 
+  app.post('/api/discord/bots/:id/restart', async (c) => {
+    const { getDiscordBot } = await import('../db');
+    const { restartBot } = await import('../integrations/discord-bot');
+    const id = c.req.param('id');
+    if (!getDiscordBot(id)) return c.json({ ok: false, error: 'bot not found' }, 404);
+    await restartBot(id);
+    return c.json({ ok: true });
+  });
+
   app.get('/api/discord/bots/:id/skills', async (c) => {
     const { getDiscordBotSkills } = await import('../db');
     return c.json(getDiscordBotSkills(c.req.param('id')));
@@ -2667,6 +2709,59 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({ ok: true });
   });
     app.get('/api/analytics', (c) => { try { return c.json(getAnalyticsSummary()); } catch(e) { console.error('Analytics:',e); return c.json({error:String(e)},500); } });
+  
+  // System health analytics - errors, disconnects, restarts tracking
+  app.get('/api/analytics/health', (c) => {
+    try {
+      return c.json(getSystemHealthStats());
+    } catch (e) {
+      console.error('Analytics health:', e);
+      return c.json({ error: String(e) }, 500);
+    }
+  });
+
+  // Recent errors for dashboard display
+  app.get('/api/analytics/errors', (c) => {
+    try {
+      const limit = parseInt(c.req.query('limit') ?? '50', 10);
+      return c.json(getRecentErrors(Math.min(limit, 200)));
+    } catch (e) {
+      console.error('Analytics errors:', e);
+      return c.json({ error: String(e) }, 500);
+    }
+  });
+
+  // Message activity sparkline (24h hourly)
+  app.get('/api/analytics/sparkline', (c) => {
+    try {
+      return c.json(getMessageSparkline());
+    } catch (e) {
+      console.error('Analytics sparkline:', e);
+      return c.json({ error: String(e) }, 500);
+    }
+  });
+
+  // Top tools used
+  app.get('/api/analytics/tools', (c) => {
+    try {
+      const limit = parseInt(c.req.query('limit') ?? '10', 10);
+      return c.json(getTopTools(Math.min(limit, 50)));
+    } catch (e) {
+      console.error('Analytics tools:', e);
+      return c.json({ error: String(e) }, 500);
+    }
+  });
+
+  // Activity heatmap
+  app.get('/api/analytics/heatmap', (c) => {
+    try {
+      return c.json(getActivityHeatmap());
+    } catch (e) {
+      console.error('Analytics heatmap:', e);
+      return c.json({ error: String(e) }, 500);
+    }
+  });
+
   app.get('/api/logs',      (c) => c.json(getRecentLogs()));
 
   // ── Live log tail ─────────────────────────────────────────────────────────
