@@ -22,6 +22,24 @@ import { scanTree } from './system/tree-scanner';
 import { installConfirmGate } from './system/confirm-gate';
 
 async function main(): Promise<void> {
+  const DIM       = '\x1b[2m';
+  const BOLD      = '\x1b[1m';
+  const CYAN      = '\x1b[36m';
+  const GREEN     = '\x1b[32m';
+  const RESET_CLR = '\x1b[0m';
+
+  const printBanner = (agentName: string, remote?: string): void => {
+    console.log('');
+    console.log(`  ${BOLD}${CYAN}nclaw${RESET_CLR}  ${DIM}·  code agent${RESET_CLR}`);
+    console.log('');
+    console.log(`  ${DIM}Working in:${RESET_CLR}  ${CWD}`);
+    if (remote) console.log(`  ${DIM}Remote:${RESET_CLR}      ${remote}`);
+    console.log(`  ${DIM}Agent:${RESET_CLR}       ${GREEN}${agentName}${RESET_CLR}`);
+    console.log('');
+    console.log(`  ${DIM}Type a task · /agent to switch · Ctrl+C to exit${RESET_CLR}`);
+    console.log('');
+  };
+
   if (!config.voidai.apiKey) {
     logger.error('VOIDAI_API_KEY is not set. Copy .env.example → .env and add your key.');
     process.exit(1);
@@ -57,14 +75,10 @@ async function main(): Promise<void> {
 
   installConfirmGate(rl);
 
-  console.log('\n╔══════════════════════════════════╗');
-  console.log('║  NeuroClaw — Code Agent (nclaw)  ║');
-  console.log('╚══════════════════════════════════╝');
-  console.log(`\nDirectory: ${CWD}`);
-  console.log('Type your task. Ctrl+C to exit.\n');
+  printBanner(alfred.name);
 
   const prompt = (): void => {
-    rl.question('You: ', (input) => {
+    rl.question(`${DIM}›${RESET_CLR} `, (input) => {
       const message = input.trim();
       if (!message) { prompt(); return; }
 
@@ -83,7 +97,7 @@ async function main(): Promise<void> {
             userMessage:       message,
           });
 
-          process.stdout.write('\nAlfred: ');
+          process.stdout.write(`\n${GREEN}${alfred.name}${RESET_CLR} › `);
           let finalText = '';
 
           chatStream(
@@ -125,7 +139,7 @@ async function main(): Promise<void> {
 
   rl.on('close', () => {
     logAudit('session_ended', 'session', sessionId);
-    logger.info('Code CLI session ended. Goodbye.');
+    console.log('\n  Goodbye.');
     process.exit(0);
   });
 
