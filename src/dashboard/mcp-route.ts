@@ -51,7 +51,12 @@ export async function handleMcpRequest(c: C): Promise<Response> {
     c.req.query('run_id') ??
     null;
 
+  const isExternal =
+    c.req.header('x-neuroclaw-client') === 'external' ||
+    c.req.query('client') === 'external';
+
   const server = createNeuroclawHttpMcpServer({
+    clientType: isExternal ? 'external' : 'internal',
     resolveContext: (): ToolContext => ({
       agentId:   callerAgent,
       sessionId: callerSession,
