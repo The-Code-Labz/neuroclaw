@@ -34,10 +34,12 @@ import {
   getAgentById, getAgentByName,
   listDiscordBots, listDiscordRoutes,
   createDiscordBot, updateDiscordBot,
+  getDiscordBot,
   parseAutoReplyGuilds,
   getDiscordVoicePref, setDiscordVoicePref,
   getOrCreateSessionByExternalId,
   getDiscordBotSkills,
+  logAnalytics,
   type DiscordBotRow,
 } from '../db';
 import { transcribe } from '../audio/transcribe';
@@ -733,6 +735,14 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       bot_user_id:   u?.id ?? null,
       bot_user_tag:  u?.tag ?? null,
     });
+    
+    // Track Discord bot connection in analytics
+    logAnalytics('discord_connected', {
+      botId: row.id,
+      botName: row.name,
+      botTag: u?.tag,
+      guildCount: client.guilds.cache.size,
+    });
 
     // Register built-in commands + any skills the bot owner has opted in to.
     const builtinCmds = getCommandCatalog('discord').map(cmd => ({
@@ -819,6 +829,14 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     logger.error('discord-bot: gateway error', { botId: row.id, err: err.message });
     bot.unhealthySince = bot.unhealthySince ?? Date.now();
     updateDiscordBot(row.id, { status: 'error', status_detail: err.message.slice(0, 240) });
+    
+    // Track Discord bot error in analytics
+    logAnalytics('discord_error', {
+      botId: row.id,
+      botName: row.name,
+      errorType: 'gateway',
+      message: err.message,
+    });
   });
 
   // WebSocket-level errors from individual shards — logged separately from
@@ -826,6 +844,15 @@ async function startBot(row: DiscordBotRow): Promise<void> {
   client.on('shardError', (err, shardId) => {
     logger.warn('discord-bot: shard WebSocket error', { botId: row.id, shardId, err: err.message });
     bot.unhealthySince = bot.unhealthySince ?? Date.now();
+    
+    // Track shard errors in analytics
+    logAnalytics('discord_error', {
+      botId: row.id,
+      botName: row.name,
+      errorType: 'shard',
+      shardId,
+      message: err.message,
+    });
   });
 
   // Shard disconnected — could be a transient network blip. discord.js will
@@ -837,6 +864,15 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     if (!client.isReady()) {
       updateDiscordBot(row.id, { status: 'connecting', status_detail: `reconnecting (close code ${closeEvent.code})` });
     }
+    
+    // Track disconnects in analytics
+    logAnalytics('discord_disconnected', {
+      botId: row.id,
+      botName: row.name,
+      shardId,
+      closeCode: closeEvent.code,
+      reason: closeEvent.reason,
+    });
   });
 
   try {
@@ -847,6 +883,14 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     updateDiscordBot(row.id, { status: 'error', status_detail: msg.slice(0, 240) });
     running.delete(row.id);
     try { await client.destroy(); } catch { /* ignore */ }
+    
+    // Track login failure in analytics
+    logAnalytics('discord_error', {
+      botId: row.id,
+      botName: row.name,
+      errorType: 'login',
+      message: msg,
+    });
   }
 }
 
@@ -859,6 +903,15 @@ async function stopBot(botId: string): Promise<void> {
   try { await bot.client.destroy(); } catch { /* ignore */ }
   updateDiscordBot(botId, { status: 'idle', status_detail: null });
   logger.info('discord-bot: stopped', { botId });
+  
+  // Track bot stop in analytics
+  const uptimeMs = Date.now() - bot.startedAt;
+  logAnalytics('discord_stopped', {
+    botId,
+    botName: bot.row.name,
+    uptimeMs,
+    reason: 'manual_stop',
+  });
 }
 
 // ── Reload loop ────────────────────────────────────────────────────────────
@@ -896,6 +949,16 @@ async function reload(): Promise<void> {
     const unhealthyMs = RELOAD_INTERVAL_SEC * 2 * 1000;
     if (live.unhealthySince !== null && !live.client.isReady() && Date.now() - live.unhealthySince > unhealthyMs) {
       logger.warn('discord-bot: bot has been unhealthy, forcing restart', { botId: row.id, unhealthySec: Math.round((Date.now() - live.unhealthySince) / 1000) });
+      
+      // Track forced restart in analytics
+      const unhealthySec = Math.round((Date.now() - live.unhealthySince) / 1000);
+      logAnalytics('discord_restart', {
+        botId: row.id,
+        botName: row.name,
+        reason: 'unhealthy',
+        unhealthySec,
+      });
+      
       await stopBot(row.id);
       await startBot(row);
       continue;
@@ -1044,6 +1107,12 @@ export async function startDiscordBotManager(): Promise<void> {
 /** Force an immediate reload — called by API endpoints when a bot is added/edited/removed. */
 export async function reloadDiscordBots(): Promise<void> {
   await reload();
+}
+
+export async function restartBot(botId: string): Promise<void> {
+  await stopBot(botId);
+  const row = getDiscordBot(botId);
+  if (row && row.enabled) await startBot(row);
 }
 
 /**
