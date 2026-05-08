@@ -27,6 +27,100 @@ const CLI_TOOLS = [
   },
 ];
 
+const CliToolCard = ({ tool }) => {
+  const [copied, setCopied] = React.useState(false);
+
+  const statusDot = {
+    available: { char: '●', color: 'var(--neon-2)' },
+    building:  { char: '●', color: 'var(--amber)'  },
+    planned:   { char: '○', color: 'var(--muted)'  },
+  }[tool.status] || { char: '○', color: 'var(--muted)' };
+
+  const dim = tool.status === 'planned';
+
+  const copyInstall = () => {
+    if (!tool.install) return;
+    navigator.clipboard.writeText(tool.install).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 800);
+    });
+  };
+
+  const borderColor = dim ? 'rgba(0,183,255,0.15)' : 'rgba(0,183,255,0.35)';
+
+  return (
+    <div
+      style={{
+        fontFamily: 'var(--mono)',
+        fontSize: 11,
+        lineHeight: 1.7,
+        opacity: dim ? 0.55 : 1,
+      }}
+    >
+      {/* Top border */}
+      <div style={{ color: borderColor }}>{'╭' + '─'.repeat(50) + '╮'}</div>
+
+      {/* Name + status */}
+      <div style={{ display: 'flex' }}>
+        <span style={{ color: borderColor }}>│ </span>
+        <span style={{ color: 'var(--neon)', fontWeight: 600 }}>{tool.name}</span>
+        <span style={{ flex: 1 }} />
+        <span style={{ color: statusDot.color }}>{statusDot.char} {tool.status}</span>
+        <span style={{ color: borderColor }}> │</span>
+      </div>
+
+      {/* Tagline */}
+      <div style={{ display: 'flex' }}>
+        <span style={{ color: borderColor }}>│ </span>
+        <span style={{ color: 'var(--text-soft)' }}>{tool.tagline}</span>
+        <span style={{ color: borderColor }}>{' │'}</span>
+      </div>
+
+      {/* Blank row */}
+      <div style={{ display: 'flex' }}>
+        <span style={{ color: borderColor }}>│</span>
+        <span style={{ flex: 1 }} />
+        <span style={{ color: borderColor }}>│</span>
+      </div>
+
+      {/* Features */}
+      {tool.features.map((f, i) => (
+        <div key={i} style={{ display: 'flex' }}>
+          <span style={{ color: borderColor }}>│ </span>
+          <span style={{ color: 'var(--muted)' }}>· </span>
+          <span style={{ color: 'var(--text-soft)' }}>{f}</span>
+          <span style={{ color: borderColor }}>{' │'}</span>
+        </div>
+      ))}
+
+      {/* Blank row before install */}
+      <div style={{ display: 'flex' }}>
+        <span style={{ color: borderColor }}>│</span>
+        <span style={{ flex: 1 }} />
+        <span style={{ color: borderColor }}>│</span>
+      </div>
+
+      {/* Install command (only if present) */}
+      {tool.install && (
+        <div
+          style={{ display: 'flex', cursor: 'pointer' }}
+          onClick={copyInstall}
+          title="Click to copy"
+        >
+          <span style={{ color: borderColor }}>│ </span>
+          <span style={{ color: copied ? 'var(--neon-2)' : 'var(--neon)', transition: 'color 0.15s' }}>
+            $ {tool.install}
+          </span>
+          <span style={{ color: borderColor }}>{' │'}</span>
+        </div>
+      )}
+
+      {/* Bottom border */}
+      <div style={{ color: borderColor }}>{'╰' + '─'.repeat(50) + '╯'}</div>
+    </div>
+  );
+};
+
 const makeTabId = () => Math.random().toString(36).slice(2, 8);
 
 const TerminalMessage = ({ msg, agentName }) => {
