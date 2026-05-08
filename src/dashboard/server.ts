@@ -8,7 +8,7 @@ import type { HttpBindings } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { logAnalytics } from '../db';
+import { logAnalytics, recoverOrphanAgentTasks } from '../db';
 import { registerApiRoutes } from './routes';
 import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
@@ -319,6 +319,8 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startTaskHealthMonitor();
   startStephanieScheduler();
   startCronScheduler();
+  const orphans = recoverOrphanAgentTasks();
+  if (orphans > 0) logger.info(`Startup: re-enqueued ${orphans} orphaned agent task(s)`);
   startJobWorker();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
   // sessions can discover NeuroClaw tools.
