@@ -27,15 +27,31 @@ export function expireTemporaryAgents(): number {
   return expired.length;
 }
 
+let cleanupTimer: NodeJS.Timeout | null = null;
+
 export function startCleanupScheduler(): void {
+  // Singleton guard — prevent duplicate timers if called multiple times
+  if (cleanupTimer) {
+    logger.warn('Cleanup scheduler already running — skipping duplicate start');
+    return;
+  }
+
   const n = expireTemporaryAgents();
   if (n > 0) logger.info(`Cleaned up ${n} expired temporary agent(s) on startup`);
 
   // Every 5 minutes
-  setInterval(() => {
+  cleanupTimer = setInterval(() => {
     const count = expireTemporaryAgents();
     if (count > 0) logger.info(`Cleaned up ${count} expired temporary agent(s)`);
   }, 5 * 60 * 1000);
 
   logger.info('Temp-agent cleanup scheduler started (every 5 min)');
+}
+
+export function stopCleanupScheduler(): void {
+  if (cleanupTimer) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = null;
+    logger.info('Cleanup scheduler stopped');
+  }
 }

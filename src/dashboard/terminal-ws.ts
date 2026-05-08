@@ -81,20 +81,23 @@ export function attachTerminalWs(server: Server): void {
     safeSend(ws, { type: 'session',  sessionId });
     safeSend(ws, { type: 'agent', agentId: agent.id, agentName: agent.name });
 
+    let inFlight = false;
     ws.on('message', async (data: Buffer) => {
       let msg: ClientMsg;
       try { msg = JSON.parse(data.toString()) as ClientMsg; } catch { return; }
 
       if (msg.type === 'ping') { safeSend(ws, { type: 'pong' }); return; }
       if (msg.type !== 'message' || !msg.content?.trim()) return;
+      if (inFlight) return;
 
+      inFlight = true;
       const onMeta = (e: MetaEvent): void => {
         if      (e.type === 'route')          safeSend(ws, { type: 'route', from: e.event.from, to: e.event.to });
         else if (e.type === 'mcp_call_start') safeSend(ws, { type: 'tool',  label: `${e.tool}...` });
         else if (e.type === 'spawn')          safeSend(ws, { type: 'tool',  label: `spawning ${e.event.agentName}...` });
       };
 
-      const onChunk = async (chunk: string): Promise<void> => {
+      const onChunk = (chunk: string): void => {
         safeSend(ws, { type: 'chunk', content: chunk });
       };
 
@@ -107,6 +110,8 @@ export function attachTerminalWs(server: Server): void {
         safeSend(ws, { type: 'done' });
       } catch (err) {
         safeSend(ws, { type: 'error', message: (err as Error).message });
+      } finally {
+        inFlight = false;
       }
     });
 

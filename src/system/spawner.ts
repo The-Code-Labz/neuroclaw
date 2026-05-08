@@ -5,6 +5,28 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { pickModel, pickModelAsync } from './model-triage';
 
+// ── In-flight spawn deduplication ───────────────────────────────────────────
+// Prevents duplicate spawns when the same request comes in rapidly before the
+// first one commits to the database.
+const inFlightSpawns = new Set<string>();
+const SPAWN_KEY_TTL_MS = 5000; // auto-cleanup after 5 seconds
+
+function getSpawnKey(req: SpawnRequest): string {
+  return `${req.parentAgentId}:${req.name}:${req.role}`;
+}
+
+function markSpawnInFlight(key: string): boolean {
+  if (inFlightSpawns.has(key)) return false; // already in progress
+  inFlightSpawns.add(key);
+  // Auto-cleanup in case something goes wrong
+  setTimeout(() => inFlightSpawns.delete(key), SPAWN_KEY_TTL_MS);
+  return true;
+}
+
+function clearSpawnInFlight(key: string): void {
+  inFlightSpawns.delete(key);
+}
+
 export interface SpawnRequest {
   name:            string;
   role:            string;
@@ -57,18 +79,34 @@ function runSpawn(req: SpawnRequest, asyncPick: boolean): SpawnResult | Promise<
 }
 
 function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Promise<SpawnResult> {
+  const spawnKey = getSpawnKey(req);
+  
+  // Check for duplicate in-flight spawn
+  if (!markSpawnInFlight(spawnKey)) {
+    logger.warn('Spawner: duplicate spawn request blocked', { name: req.name, parentAgentId: req.parentAgentId });
+    return { ok: false, reason: 'Duplicate spawn request in progress' };
+  }
+
   const rtCfg = getSpawnConfig();
 
   if (!rtCfg.enabled) {
+    clearSpawnInFlight(spawnKey);
     return { ok: false, reason: 'Agent spawning is disabled' };
   }
 
   const parent = getAgentById(req.parentAgentId);
-  if (!parent)                      return { ok: false, reason: 'Parent agent not found' };
-  if (parent.status !== 'active')   return { ok: false, reason: 'Parent agent is not active' };
+  if (!parent) {
+    clearSpawnInFlight(spawnKey);
+    return { ok: false, reason: 'Parent agent not found' };
+  }
+  if (parent.status !== 'active') {
+    clearSpawnInFlight(spawnKey);
+    return { ok: false, reason: 'Parent agent is not active' };
+  }
 
   const spawnDepth = (parent.spawn_depth ?? 0) + 1;
   if (spawnDepth > rtCfg.maxDepth) {
+    clearSpawnInFlight(spawnKey);
     const reason = `Spawn depth limit reached (depth ${spawnDepth} > ${rtCfg.maxDepth})`;
     logHive('spawn_denied', reason, req.parentAgentId, { name: req.name, spawnDepth });
     return { ok: false, reason };
@@ -76,6 +114,7 @@ function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Prom
 
   const activeCount = countActiveTempAgents();
   if (activeCount >= rtCfg.hardLimit) {
+    clearSpawnInFlight(spawnKey);
     const reason = `Hard limit: ${activeCount}/${rtCfg.hardLimit} temporary agents already active`;
     logHive('spawn_denied', reason, req.parentAgentId, { name: req.name, activeCount });
     logger.warn('Spawner: hard limit reached', { activeCount });
@@ -112,12 +151,17 @@ function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Prom
 
   if (asyncPick) {
     return (async () => {
-      const triage = await pickModelAsync(triageOpts);
-      return finalizeSpawn(req, parent, spawnDepth, expiresAt, augmentedPrompt, tierForSpawn, triage);
+      try {
+        const triage = await pickModelAsync(triageOpts);
+        return finalizeSpawn(req, parent, spawnDepth, expiresAt, augmentedPrompt, tierForSpawn, triage, spawnKey);
+      } catch (err) {
+        clearSpawnInFlight(spawnKey);
+        throw err;
+      }
     })();
   }
   const triage = pickModel(triageOpts);
-  return finalizeSpawn(req, parent, spawnDepth, expiresAt, augmentedPrompt, tierForSpawn, triage);
+  return finalizeSpawn(req, parent, spawnDepth, expiresAt, augmentedPrompt, tierForSpawn, triage, spawnKey);
 }
 
 function finalizeSpawn(
@@ -129,56 +173,61 @@ function finalizeSpawn(
   tierForSpawn: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   triage: any,
+  spawnKey: string,
 ): SpawnResult {
-  const chosenModel =
-    req.model
-    ?? (tierForSpawn !== 'pinned' ? triage.model : null)
-    ?? parent.model
-    ?? config.voidai.model;
+  try {
+    const chosenModel =
+      req.model
+      ?? (tierForSpawn !== 'pinned' ? triage.model : null)
+      ?? parent.model
+      ?? config.voidai.model;
 
-  const id = randomUUID();
-  getDb().prepare(`
-    INSERT INTO agents
-      (id, name, description, system_prompt, model, role, capabilities,
-       status, temporary, spawn_depth, parent_agent_id, created_by_agent_id, expires_at,
-       provider, model_tier)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    req.name,
-    req.description,
-    augmentedPrompt,
-    chosenModel,
-    req.role,
-    JSON.stringify(req.capabilities ?? []),
-    spawnDepth,
-    req.parentAgentId,
-    req.parentAgentId,
-    expiresAt,
-    parent.provider ?? 'openai',
-    tierForSpawn,
-  );
+    const id = randomUUID();
+    getDb().prepare(`
+      INSERT INTO agents
+        (id, name, description, system_prompt, model, role, capabilities,
+         status, temporary, spawn_depth, parent_agent_id, created_by_agent_id, expires_at,
+         provider, model_tier)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      req.name,
+      req.description,
+      augmentedPrompt,
+      chosenModel,
+      req.role,
+      JSON.stringify(req.capabilities ?? []),
+      spawnDepth,
+      req.parentAgentId,
+      req.parentAgentId,
+      expiresAt,
+      parent.provider ?? 'openai',
+      tierForSpawn,
+    );
 
-  if (triage.depthPenalty) {
-    logger.info('Spawner: cascade-depth penalty applied', triage.depthPenalty);
+    if (triage.depthPenalty) {
+      logger.info('Spawner: cascade-depth penalty applied', triage.depthPenalty);
+    }
+    logAudit('agent_spawned', 'agent', id, {
+      name: req.name, parentAgentId: req.parentAgentId, expiresAt,
+      chosenModel, tierForSpawn,
+      triageScore: triage.decision?.score, triageTier: triage.decision?.tier,
+      depthPenalty: triage.depthPenalty, spawnDepth,
+    });
+    logHive(
+      'spawn_success',
+      `${parent.name} spawned temporary agent "${req.name}" (depth ${spawnDepth}, expires ${new Date(expiresAt).toLocaleString()})`,
+      req.parentAgentId,
+      { agentId: id, name: req.name, expiresAt, spawnDepth },
+    );
+    logger.info('Agent spawned', { name: req.name, id, parentAgentId: req.parentAgentId, expiresAt });
+
+    return {
+      ok:    true,
+      agent: getDb().prepare('SELECT * FROM agents WHERE id = ?').get(id) as AgentRecord,
+    };
+  } finally {
+    clearSpawnInFlight(spawnKey);
   }
-  logAudit('agent_spawned', 'agent', id, {
-    name: req.name, parentAgentId: req.parentAgentId, expiresAt,
-    chosenModel, tierForSpawn,
-    triageScore: triage.decision?.score, triageTier: triage.decision?.tier,
-    depthPenalty: triage.depthPenalty, spawnDepth,
-  });
-  logHive(
-    'spawn_success',
-    `${parent.name} spawned temporary agent "${req.name}" (depth ${spawnDepth}, expires ${new Date(expiresAt).toLocaleString()})`,
-    req.parentAgentId,
-    { agentId: id, name: req.name, expiresAt, spawnDepth },
-  );
-  logger.info('Agent spawned', { name: req.name, id, parentAgentId: req.parentAgentId, expiresAt });
-
-  return {
-    ok:    true,
-    agent: getDb().prepare('SELECT * FROM agents WHERE id = ?').get(id) as AgentRecord,
-  };
 }
 

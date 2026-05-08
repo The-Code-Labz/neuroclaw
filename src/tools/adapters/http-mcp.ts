@@ -24,8 +24,9 @@ import { getMcpBackedAgentTools, findMcpBackedAgentTool } from './mcp-backed-age
 import type { ToolContext } from '../context';
 
 export interface McpHttpOptions {
-  /** Resolves the calling agent from request metadata. */
-  resolveContext?: (meta: Record<string, unknown>) => ToolContext;
+  /** Resolves the calling agent context (agentId, sessionId, runId) from request
+   *  metadata. This is a closure set up by mcp-route.ts that captures headers. */
+  resolveContext?: () => ToolContext;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -78,7 +79,11 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
       };
     }
 
-    const ctx: ToolContext = opts.resolveContext?.(request.params.arguments ?? {}) ?? {};
+    // resolveContext is called with no arguments — it's a closure that captures
+    // the context from HTTP headers (agentId, sessionId, runId) set up in mcp-route.ts.
+    // Previously this incorrectly passed request.params.arguments which are the
+    // tool's input args, not context metadata.
+    const ctx: ToolContext = opts.resolveContext?.() ?? {};
 
     if (tool.gate) {
       const g = tool.gate(ctx);

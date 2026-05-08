@@ -121,6 +121,9 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
     };
     child.stdout.on('data', d => append('out', d.toString('utf8')));
     child.stderr.on('data', d => append('err', d.toString('utf8')));
+    child.stdout.on('error', (e: Error) => append('err', `stdout_err: ${e.message}\n`));
+    child.stderr.on('error', (e: Error) => append('err', `stderr_err: ${e.message}\n`));
+    child.stdin.on('error', () => { /* absorb EPIPE if process exits before consuming stdin */ });
 
     if (opts.stdin) {
       try { child.stdin.write(opts.stdin); } catch { /* pipe may be closed */ }

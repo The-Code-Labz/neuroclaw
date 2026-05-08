@@ -41,6 +41,7 @@ export interface GeminiCliOptions {
   sessionId?:    string | null;
   runId?:        string | null;
   onUsage?:      (u: GeminiCliUsage) => void;
+  onToolActivity?: (toolName: string, phase: 'start' | 'done', status?: string) => void | Promise<void>;
 }
 
 let inflight = 0;
@@ -169,9 +170,6 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
   const child: ChildProcess = spawn(cmd, args, { cwd: opts.cwd ?? process.cwd(), env: process.env });
   const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, config.gemini.timeoutMs);
 
-  child.stdin?.write(fullPrompt);
-  child.stdin?.end();
-
   let buf = '';
   let stderrAccum = '';
   let textEmitted = false;
@@ -179,7 +177,17 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
   let stdoutErrorEvent: unknown = null;
   let lastEvent: string | null = null;
 
+  // Must attach error handlers BEFORE writing — if the child exits early the
+  // stdin pipe gets EPIPE and stderr may emit errors. Without listeners these
+  // become uncaught exceptions that crash the server.
+  child.stdin?.on('error', (e: NodeJS.ErrnoException) => {
+    if (e.code !== 'EPIPE') stderrAccum += `stdin_err: ${e.message}\n`;
+  });
+  child.stderr?.on('error', (e: Error) => { stderrAccum += `stderr_err: ${e.message}\n`; });
   child.stderr?.on('data', d => { stderrAccum += d.toString('utf8'); });
+
+  child.stdin?.write(fullPrompt);
+  child.stdin?.end();
 
   try {
     for await (const chunkBuf of child.stdout!) {
@@ -209,6 +217,14 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
           if (chunk) finalResponse = chunk;
           const usage = extractUsage(evt);
           if (usage && opts.onUsage) opts.onUsage(usage);
+        } else if (evt.type === 'tool_use') {
+          if (opts.onToolActivity && typeof evt.tool_name === 'string') {
+            try { await opts.onToolActivity(evt.tool_name, 'start'); } catch { /* stream gone */ }
+          }
+        } else if (evt.type === 'tool_result') {
+          if (opts.onToolActivity && typeof evt.tool_id === 'string') {
+            try { await opts.onToolActivity(evt.tool_id, 'done', String(evt.status ?? 'success')); } catch { /* stream gone */ }
+          }
         } else if (evt.type === 'error') {
           stdoutErrorEvent = evt;
         }

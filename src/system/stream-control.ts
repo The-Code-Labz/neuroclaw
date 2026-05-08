@@ -19,7 +19,11 @@ export function clearStream(sessionId: string): void {
 
 export function isAbortError(err: unknown): boolean {
   if (err instanceof Error) {
-    return err.name === 'AbortError' || err.message === 'This operation was aborted';
+    return (
+      err.name === 'AbortError' ||
+      err.message === 'This operation was aborted' ||
+      err.message === 'client disconnected'
+    );
   }
   return false;
 }

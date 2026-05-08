@@ -7,6 +7,13 @@ const Providers = () => {
   const [refreshing, setRefreshing] = React.useState(false);
   const [stats, setStats] = React.useState({ high: 0, mid: 0, low: 0 });
 
+  // OpenRouter state
+  const [openrouterModels, setOpenrouterModels] = React.useState([]);
+  const [openrouterLoading, setOpenrouterLoading] = React.useState(false);
+  const [openrouterSearch, setOpenrouterSearch] = React.useState('');
+  const [openrouterTier, setOpenrouterTier] = React.useState('all');
+  const [openrouterError, setOpenrouterError] = React.useState(null);
+
   const normalizeProvider = (provider) => {
     const p = String(provider || '').toLowerCase();
     return !p || p === 'openai' ? 'voidai' : p;
@@ -27,6 +34,25 @@ const Providers = () => {
     const rows = modelRows || [];
     setModels(rows);
     setStats(countStats(rows));
+  }, []);
+
+  const loadOpenRouterModels = React.useCallback(async () => {
+    setOpenrouterLoading(true);
+    setOpenrouterError(null);
+    try {
+      const result = await window.NC_API.get('/api/openrouter/models');
+      if (result?.ok && Array.isArray(result.models)) {
+        setOpenrouterModels(result.models);
+      } else {
+        setOpenrouterError(result?.error || 'Failed to load models');
+        setOpenrouterModels([]);
+      }
+    } catch (e) {
+      setOpenrouterError(e.message);
+      setOpenrouterModels([]);
+    } finally {
+      setOpenrouterLoading(false);
+    }
   }, []);
 
   React.useEffect(() => {
@@ -68,6 +94,25 @@ const Providers = () => {
     ...models.map(m => normalizeProvider(m.provider)),
   ])).map(id => displayProviders.find(p => p.id === id) || { id, name: id });
 
+  // Filter OpenRouter models
+  const filteredOpenrouterModels = openrouterModels.filter(m => {
+    const matchesSearch = !openrouterSearch ||
+      m.id.toLowerCase().includes(openrouterSearch.toLowerCase()) ||
+      (m.name || '').toLowerCase().includes(openrouterSearch.toLowerCase());
+    const matchesTier = openrouterTier === 'all' || m.tier === openrouterTier;
+    return matchesSearch && matchesTier;
+  });
+
+  const openrouterStats = {
+    total: openrouterModels.length,
+    free: openrouterModels.filter(m => m.tier === 'free').length,
+    low: openrouterModels.filter(m => m.tier === 'low').length,
+    mid: openrouterModels.filter(m => m.tier === 'mid').length,
+    high: openrouterModels.filter(m => m.tier === 'high').length,
+  };
+
+  const openrouterProvider = displayProviders.find(p => p.id === 'openrouter');
+
   return (
     <div>
       <PageHeader title="Providers" subtitle="// model backends · routing · health" right={<>
@@ -101,6 +146,65 @@ const Providers = () => {
           </div>
         ))}
       </div>
+
+      {/* OpenRouter Models Section */}
+      <Section title={`OPENROUTER MODELS${openrouterModels.length ? ` · ${openrouterStats.total} total · ${openrouterStats.free} FREE · ${openrouterStats.low} LOW · ${openrouterStats.mid} MID · ${openrouterStats.high} HIGH` : ''}`} padded={false}>
+        <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line-soft)', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <input
+            className="nc-input"
+            placeholder="Search models... (e.g. gpt, claude, llama, free)"
+            value={openrouterSearch}
+            onChange={e => setOpenrouterSearch(e.target.value)}
+            style={{ flex: 1, minWidth: 200 }}
+          />
+          <select className="nc-select" value={openrouterTier} onChange={e => setOpenrouterTier(e.target.value)} style={{ width: 120 }}>
+            <option value="all">All tiers</option>
+            <option value="free">Free</option>
+            <option value="low">Low</option>
+            <option value="mid">Mid</option>
+            <option value="high">High</option>
+          </select>
+          <button className="nc-btn" onClick={loadOpenRouterModels} disabled={openrouterLoading}>
+            <Icon name="refresh" size={12}/> {openrouterLoading ? 'Loading...' : openrouterModels.length ? 'Refresh' : 'Fetch Models'}
+          </button>
+          {!openrouterProvider?.configured && (
+            <span className="mono muted" style={{ fontSize: 10 }}>// set OPENROUTER_API_KEY to enable</span>
+          )}
+        </div>
+        {openrouterError && (
+          <div className="mono" style={{ padding: '12px 16px', color: 'var(--danger)', fontSize: 11 }}>// Error: {openrouterError}</div>
+        )}
+        {openrouterModels.length > 0 && (
+          <div style={{ maxHeight: 400, overflow: 'auto' }}>
+            <div className="mono" style={{ display: 'grid', gridTemplateColumns: '80px 1fr 100px 100px 100px', gap: 10, padding: '10px 16px', borderBottom: '1px solid var(--line-soft)', fontSize: 10, color: 'var(--muted)', letterSpacing: '0.14em', position: 'sticky', top: 0, background: 'var(--surface)' }}>
+              <span>TIER</span><span>MODEL ID</span><span>CONTEXT</span><span>$ IN/1K</span><span>$ OUT/1K</span>
+            </div>
+            {filteredOpenrouterModels.slice(0, 200).map(m => {
+              const tone = m.tier === 'free' ? 'greenc' : m.tier === 'high' ? 'amberc' : m.tier === 'mid' ? 'neon2' : 'neonc';
+              const promptPrice = m.pricing?.prompt ? (parseFloat(m.pricing.prompt) * 1000).toFixed(4) : '—';
+              const completionPrice = m.pricing?.completion ? (parseFloat(m.pricing.completion) * 1000).toFixed(4) : '—';
+              return (
+                <div key={m.id} className="mono" style={{ display: 'grid', gridTemplateColumns: '80px 1fr 100px 100px 100px', gap: 10, padding: '8px 16px', borderBottom: '1px dashed rgba(0,183,255,0.05)', fontSize: 11, alignItems: 'center' }}>
+                  <span className={tone} style={{ fontWeight: 600 }}>{m.tier.toUpperCase()}</span>
+                  <span style={{ color: 'var(--text)', cursor: 'pointer' }} onClick={() => { navigator.clipboard.writeText(m.id); }} title="Click to copy">{m.id}</span>
+                  <span className="muted" style={{ fontSize: 10 }}>{m.context_length ? (m.context_length / 1000).toFixed(0) + 'K' : '—'}</span>
+                  <span className="muted" style={{ fontSize: 10 }}>{promptPrice === '0.0000' ? 'FREE' : '$' + promptPrice}</span>
+                  <span className="muted" style={{ fontSize: 10 }}>{completionPrice === '0.0000' ? 'FREE' : '$' + completionPrice}</span>
+                </div>
+              );
+            })}
+            {filteredOpenrouterModels.length > 200 && (
+              <div className="mono muted" style={{ padding: '12px 16px', textAlign: 'center', fontSize: 10 }}>// showing 200 of {filteredOpenrouterModels.length} models</div>
+            )}
+            {filteredOpenrouterModels.length === 0 && openrouterModels.length > 0 && (
+              <div className="mono muted" style={{ padding: 24, textAlign: 'center' }}>// no models match your search</div>
+            )}
+          </div>
+        )}
+        {openrouterModels.length === 0 && !openrouterLoading && !openrouterError && (
+          <div className="mono muted" style={{ padding: 24, textAlign: 'center' }}>// click "Fetch Models" to load OpenRouter catalog</div>
+        )}
+      </Section>
 
       <Section title={`LIVE MODEL CATALOG · ${filteredModels.length} models · ${filteredStats.high} HIGH · ${filteredStats.mid} MID · ${filteredStats.low} LOW`} padded={false}>
         <div style={{ maxHeight: 320, overflow: 'auto' }}>

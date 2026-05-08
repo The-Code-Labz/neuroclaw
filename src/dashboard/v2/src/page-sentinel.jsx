@@ -11,6 +11,14 @@ const BG_AVATARS = {
   cleanup:       `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M14 6h12l2 6H12l2-6z" stroke="currentColor" stroke-width="2"/><rect x="10" y="12" width="20" height="22" rx="2" stroke="currentColor" stroke-width="2"/><line x1="16" y1="18" x2="16" y2="28" stroke="currentColor" stroke-width="2"/><line x1="20" y1="18" x2="20" y2="28" stroke="currentColor" stroke-width="2"/><line x1="24" y1="18" x2="24" y2="28" stroke="currentColor" stroke-width="2"/></svg>`,
   model_catalog: `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="6" y="6" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/><rect x="22" y="6" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/><rect x="6" y="22" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/><rect x="22" y="22" width="12" height="12" rx="1" stroke="currentColor" stroke-width="2"/></svg>`,
   stephanie:     `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="20" cy="14" r="6" stroke="currentColor" stroke-width="2"/><path d="M20 8v6l4 2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><ellipse cx="20" cy="28" rx="10" ry="5" stroke="currentColor" stroke-width="2"/><line x1="10" y1="28" x2="10" y2="34" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="30" y1="28" x2="30" y2="34" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
+  session_cleanup:`<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="6" width="24" height="28" rx="2" stroke="currentColor" stroke-width="2"/><line x1="12" y1="12" x2="28" y2="12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="12" y1="18" x2="28" y2="18" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.5"/><line x1="12" y1="24" x2="28" y2="24" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.3"/><path d="M30 28l4 4m0-4l-4 4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>`,
+  db_backup:     `<svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg"><ellipse cx="20" cy="10" rx="12" ry="4" stroke="currentColor" stroke-width="2"/><path d="M8 10v20c0 2.2 5.4 4 12 4s12-1.8 12-4V10" stroke="currentColor" stroke-width="2"/><ellipse cx="20" cy="20" rx="12" ry="4" stroke="currentColor" stroke-width="2" opacity="0.5"/><path d="M26 26l4-4m0 0l-4-4m4 4H18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+};
+
+// Map of agent keys to their manual run endpoints
+const BG_AGENT_RUN_ENDPOINTS = {
+  session_cleanup: '/api/session-cleanup/run',
+  db_backup: '/api/backup/run',
 };
 
 const AvatarDisplay = ({ agent, size = 56 }) => {
@@ -90,9 +98,29 @@ const AvatarEditor = ({ agentKey, onSaved }) => {
   );
 };
 
-const BgAgentCard = ({ agent }) => {
+const BgAgentCard = ({ agent, onRefresh }) => {
   const [avatar, setAvatar] = React.useState(agent.avatar);
+  const [running, setRunning] = React.useState(false);
+  const [lastResult, setLastResult] = React.useState(null);
   const displayAgent = { ...agent, avatar };
+
+  const runEndpoint = BG_AGENT_RUN_ENDPOINTS[agent.key];
+  const canRun = !!runEndpoint;
+
+  const handleRun = async () => {
+    if (!runEndpoint) return;
+    setRunning(true);
+    setLastResult(null);
+    try {
+      const result = await window.NC_API.post(runEndpoint, {});
+      setLastResult(result);
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      setLastResult({ ok: false, error: err.message });
+    } finally {
+      setRunning(false);
+    }
+  };
 
   const statusColor = agent.enabled ? 'green' : 'muted';
   const statusLabel = agent.enabled ? 'ACTIVE' : 'DISABLED';
@@ -105,8 +133,37 @@ const BgAgentCard = ({ agent }) => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 2 }}>
             <span style={{ fontFamily: 'var(--display)', fontWeight: 600, fontSize: 14 }}>{agent.name}</span>
             <span className={`tag ${statusColor}`} style={{ fontSize: 9 }}>{statusLabel}</span>
+            {canRun && (
+              <button
+                className="nc-btn ghost"
+                style={{ fontSize: 9, padding: '2px 8px', marginLeft: 'auto' }}
+                onClick={handleRun}
+                disabled={running}
+              >
+                {running ? 'Running...' : 'Run Now'}
+              </button>
+            )}
           </div>
           <div className="muted mono" style={{ fontSize: 10, marginBottom: 8, lineHeight: 1.4 }}>{agent.description}</div>
+          {lastResult && (
+            <div
+              className="mono"
+              style={{
+                fontSize: 10,
+                marginBottom: 8,
+                padding: '6px 8px',
+                borderRadius: 4,
+                background: lastResult.ok ? 'rgba(0,255,136,0.1)' : 'rgba(255,68,68,0.1)',
+                color: lastResult.ok ? 'var(--success)' : 'var(--danger)',
+              }}
+            >
+              {lastResult.ok
+                ? (lastResult.filename 
+                    ? `Backup created: ${lastResult.filename}` 
+                    : `Cleaned ${lastResult.deleted ?? 0} session(s), ${lastResult.messagesDeleted ?? 0} message(s)`)
+                : `Error: ${lastResult.error}`}
+            </div>
+          )}
           <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
             <div>
               <div className="label-tiny" style={{ fontSize: 9 }}>LAST RUN</div>
@@ -331,7 +388,7 @@ const Sentinel = () => {
 
       <div className="label-tiny" style={{ color: 'var(--neon)', marginBottom: 10 }}>BACKGROUND AGENTS</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 10 }}>
-        {bgAgents.map(a => <BgAgentCard key={a.key} agent={a} />)}
+        {bgAgents.map(a => <BgAgentCard key={a.key} agent={a} onRefresh={load} />)}
       </div>
       <StephanieAlerts />
     </div>

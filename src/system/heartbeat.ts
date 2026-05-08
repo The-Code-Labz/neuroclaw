@@ -15,8 +15,9 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
-import { getDb, getAllAgents, type AgentRecord } from '../db';
+import { getDb, getAllAgents, logAnalytics, type AgentRecord } from '../db';
 import { getClient as getOpenAi } from '../agent/openai-client';
+import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 
 export type HeartbeatStatus = 'ok' | 'fail' | 'skipped' | 'never';
@@ -67,6 +68,34 @@ async function pingViaAnthropic(model: string): Promise<{ ok: true } | { ok: fal
   }
 }
 
+async function pingViaOpenRouter(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    // Detect if this is a reasoning model that needs the reasoning parameter
+    const isReasoningModel = /(-oss-|deepseek.*r1|\/o1|\/o3|\/o4|thinking)/i.test(model);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const requestBody: any = {
+      model,
+      max_tokens: 16,  // Azure-routed models reject max_tokens < 16
+      temperature: 0,
+      messages: [{ role: 'user', content: 'ping' }],
+    };
+    
+    if (isReasoningModel) {
+      requestBody.reasoning = { enabled: true };
+    }
+    
+    await withTimeout(
+      getOpenRouterClient().chat.completions.create(requestBody),
+      HEARTBEAT_TIMEOUT_MS,
+      `openrouter ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 // ── Single agent heartbeat ──────────────────────────────────────────────────
 
 // Cached cheap-model picks per provider. The heartbeat's purpose is connection
@@ -75,8 +104,10 @@ async function pingViaAnthropic(model: string): Promise<{ ok: true } | { ok: fal
 // cheapest available low-tier model in the same provider's catalog instead.
 let cachedCheapVoidaiModel: string | null = null;
 let cachedCheapAnthropicModel: string | null = null;
-const HEARTBEAT_CHEAP_OPENAI_FALLBACK    = 'gpt-4o-mini';
-const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK = 'claude-haiku-4-5-20251001';
+let cachedCheapOpenRouterModel: string | null = null;
+const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
+const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK   = 'claude-haiku-4-5-20251001';
+const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-4o-mini';
 
 // Preferred picks per provider, by reliability + cost. We pick the first one
 // that's actually in the live catalog. For VoidAI, Anthropic-namespaced models
@@ -94,6 +125,12 @@ const PREFERRED_ANTHROPIC = [
   'claude-3-5-haiku-latest',
   'claude-3-5-haiku-20241022',
 ];
+const PREFERRED_OPENROUTER = [
+  'openai/gpt-4o-mini',
+  'anthropic/claude-3-haiku',
+  'google/gemini-flash-1.5',
+  'meta-llama/llama-3.1-8b-instruct',
+];
 
 function firstAvailable(provider: string, candidates: string[]): string | null {
   try {
@@ -109,11 +146,18 @@ function firstAvailable(provider: string, candidates: string[]): string | null {
 }
 
 function pickCheapModel(provider: string): string {
-  if (config.heartbeat.model) return config.heartbeat.model;
+  // HEARTBEAT_MODEL is a VoidAI/OpenAI override — don't apply it to providers
+  // with their own model routing (OpenRouter has its own preferred-model list).
+  if (config.heartbeat.model && provider !== 'openrouter') return config.heartbeat.model;
   if (provider === 'anthropic') {
     if (cachedCheapAnthropicModel) return cachedCheapAnthropicModel;
     cachedCheapAnthropicModel = firstAvailable('anthropic', PREFERRED_ANTHROPIC) ?? HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK;
     return cachedCheapAnthropicModel;
+  }
+  if (provider === 'openrouter') {
+    if (cachedCheapOpenRouterModel) return cachedCheapOpenRouterModel;
+    cachedCheapOpenRouterModel = firstAvailable('openrouter', PREFERRED_OPENROUTER) ?? HEARTBEAT_CHEAP_OPENROUTER_FALLBACK;
+    return cachedCheapOpenRouterModel;
   }
   // VoidAI / OpenAI-compatible
   if (cachedCheapVoidaiModel) return cachedCheapVoidaiModel;
@@ -125,6 +169,7 @@ function pickCheapModel(provider: string): string {
 export function clearHeartbeatModelCache(): void {
   cachedCheapVoidaiModel = null;
   cachedCheapAnthropicModel = null;
+  cachedCheapOpenRouterModel = null;
 }
 
 function pickModelFor(agent: AgentRecord): string {
@@ -176,6 +221,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   let result: { ok: true } | { ok: false; reason: string };
   if (agent.provider === 'anthropic' && config.claude.backend === 'anthropic-api') {
     result = await pingViaAnthropic(model);
+  } else if (agent.provider === 'openrouter') {
+    result = await pingViaOpenRouter(model);
   } else {
     // OpenAI / VoidAI path (also covers anthropic agents that have somehow
     // ended up routed through the OpenAI-compatible endpoint).
@@ -234,8 +281,26 @@ function record(agent: AgentRecord, status: HeartbeatStatus, latencyMs: number, 
 
 export async function runHeartbeats(): Promise<HeartbeatResult[]> {
   const agents = getAllAgents().filter(a => a.status === 'active' && !a.temporary);
+  const startTime = Date.now();
   // Run in parallel — keeps total wall-time roughly equal to the slowest single ping.
   const results = await Promise.all(agents.map(a => pingAgent(a).catch(err => record(a, 'fail', 0, undefined, (err as Error).message))));
+  const totalMs = Date.now() - startTime;
+  
+  // Track heartbeat batch summary in analytics
+  const okCount = results.filter(r => r.status === 'ok').length;
+  const failCount = results.filter(r => r.status === 'fail').length;
+  const skippedCount = results.filter(r => r.status === 'skipped').length;
+  const avgLatency = results.filter(r => r.status === 'ok').reduce((sum, r) => sum + r.latencyMs, 0) / (okCount || 1);
+  
+  logAnalytics('heartbeat_batch', {
+    totalAgents: agents.length,
+    ok: okCount,
+    fail: failCount,
+    skipped: skippedCount,
+    avgLatencyMs: Math.round(avgLatency),
+    totalDurationMs: totalMs,
+  });
+  
   return results;
 }
 

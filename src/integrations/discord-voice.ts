@@ -95,7 +95,8 @@ function pcmToWav(pcm: Buffer, sampleRate = 48000, channels = 2, bitDepth = 16):
 async function callChatApi(message: string, agentId: string, sessionId: string): Promise<string> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 60_000);
+  const voiceTimeoutMs = parseInt(process.env.DISCORD_STREAM_TIMEOUT_MS ?? '300000', 10);
+  const timer = setTimeout(() => controller.abort(), voiceTimeoutMs);
   try {
     const res = await fetch(url, {
       method:  'POST',
@@ -326,6 +327,10 @@ class VoiceSession {
     if (!ttsResult) { await this.sendTextFallback(reply); return; }
 
     const prev = this.playQueue;
+    // Each utterance is isolated: if playback or the text fallback throw, the
+    // error is caught here so the chain stays alive for the next utterance.
+    // Without this, a single sendTextFallback failure would block all future
+    // voice replies in the session.
     this.playQueue = prev.then(async () => {
       try {
         const resource = createAudioResource(Readable.from(ttsResult.buffer));
@@ -333,8 +338,12 @@ class VoiceSession {
         await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
       } catch (err) {
         logger.warn('discord-voice: playback failed, falling back to text', { botId: this.botId, userId, err: (err as Error).message });
-        await this.sendTextFallback(reply);
+        try { await this.sendTextFallback(reply); } catch (fbErr) {
+          logger.warn('discord-voice: text fallback also failed', { botId: this.botId, err: (fbErr as Error).message });
+        }
       }
+    }).catch((err: Error) => {
+      logger.warn('discord-voice: utterance chain error (skipping)', { botId: this.botId, err: err.message });
     });
     await this.playQueue;
   }

@@ -314,22 +314,24 @@ export const listSkillsShape = {
 };
 export const listSkillsSchema = z.object(listSkillsShape);
 
-// ── Browser tools (browserless-backed) ───────────────────────────────────
+// ── Browserless tools (hosted Chromium) ──────────────────────────────────
 // Hosted Chromium (https://www.browserless.io/) gives us rendered HTML,
 // screenshots, PDFs, and arbitrary JS-in-page eval over plain HTTP — no
 // local Chrome install. All four tools are gated by config.browser.enabled
 // (BROWSERLESS_URL + BROWSERLESS_TOKEN).
+// NOTE: these are NOT web search tools. Use for rendering pages, screenshots,
+// PDFs, and DOM scraping.
 
-export const browserFetchShape = {
-  url:                z.string().url().describe('Absolute URL to fetch. Browserless renders the page in a headless Chromium and returns the post-JS HTML.'),
+export const browserlessFetchShape = {
+  url:                z.string().url().describe('Absolute URL to fetch. Browserless renders the page in a headless Chromium and returns the post-JS HTML. NOT a search — use this when you need the rendered page content.'),
   wait_for:           z.union([z.string(), z.number().int()]).optional().describe('Either a CSS selector to wait for, or a number of milliseconds to delay before snapshotting the DOM. Useful for SPA pages that hydrate after load.'),
   include_main_text:  z.boolean().optional().describe('When true, run @mozilla/readability on the HTML and include {mainText, title, byline, length} alongside the raw html. Great for article extraction.'),
   include_screenshot: z.boolean().optional().describe('When true, also call /screenshot for the same URL and include a base64 JPEG (full page, quality 70) in the response.'),
 };
-export const browserFetchSchema = z.object(browserFetchShape);
+export const browserlessFetchSchema = z.object(browserlessFetchShape);
 
-export const browserScreenshotShape = {
-  url:       z.string().url().describe('Absolute URL to screenshot.'),
+export const browserlessScreenshotShape = {
+  url:       z.string().url().describe('Absolute URL to screenshot using hosted Chromium. Returns a base64 image — NOT a search result.'),
   full_page: z.boolean().optional().describe('Capture the full scrollable page. Default true.'),
   format:    z.enum(['png', 'jpeg']).optional().describe('Image format. Default png.'),
   viewport:  z.object({
@@ -337,21 +339,21 @@ export const browserScreenshotShape = {
     height: z.number().int().min(100).max(2160),
   }).optional().describe('Browser viewport in pixels. Defaults to browserless\'s 1920x1080.'),
 };
-export const browserScreenshotSchema = z.object(browserScreenshotShape);
+export const browserlessScreenshotSchema = z.object(browserlessScreenshotShape);
 
-export const browserPdfShape = {
-  url:       z.string().url().describe('Absolute URL to render as PDF.'),
+export const browserlessPdfShape = {
+  url:       z.string().url().describe('Absolute URL to render as PDF via hosted Chromium.'),
   format:    z.enum(['Letter','Legal','Tabloid','Ledger','A0','A1','A2','A3','A4','A5','A6']).optional().describe('Paper size. Default A4.'),
   landscape: z.boolean().optional().describe('Rotate to landscape. Default false.'),
 };
-export const browserPdfSchema = z.object(browserPdfShape);
+export const browserlessPdfSchema = z.object(browserlessPdfShape);
 
-export const browserRunJsShape = {
+export const browserlessRunJsShape = {
   url:          z.string().url().describe('Absolute URL the script will run against. The page is loaded with networkidle2 before the script body executes.'),
   script:       z.string().describe('Body of an async function executed in the Puppeteer Node context (NOT in the page DOM). The variables `page` and `context` are in scope; `context.url` is the URL above. Use `await page.$eval(...)` to read DOM. End with `return ...;` to return data.'),
   return_value: z.boolean().optional().describe('When true (default), the value returned by the script is JSON-decoded and surfaced as `result`. When false, only ok/status are returned.'),
 };
-export const browserRunJsSchema = z.object(browserRunJsShape);
+export const browserlessRunJsSchema = z.object(browserlessRunJsShape);
 
 // ── Cron / Automation tools ────────────────────────────────────────────────
 

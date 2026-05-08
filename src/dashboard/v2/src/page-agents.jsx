@@ -86,6 +86,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [anthropicModels, setAnthropicModels] = React.useState([]);
   const [codexModels,     setCodexModels]     = React.useState([]);
   const [geminiModels,    setGeminiModels]    = React.useState([]);
+  const [openrouterModels,setOpenrouterModels]= React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -116,17 +117,38 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, g] = await Promise.all([
+      const [v, a, c, g, oCatalog, oLive] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
         window.NC_API.get('/api/models?provider=gemini').catch(() => []),
+        window.NC_API.get('/api/models?provider=openrouter').catch(() => []),
+        // Also fetch live OpenRouter models directly from their API
+        window.NC_API.get('/api/openrouter/models').catch(() => ({ models: [] })),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
       setCodexModels(Array.isArray(c) ? c : []);
       setGeminiModels(Array.isArray(g) ? g : []);
-      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0)) {
+      
+      // For OpenRouter: prefer live API models, fall back to catalog
+      const liveModels = oLive?.models || [];
+      if (liveModels.length > 0) {
+        // Transform live models to match catalog format
+        const transformed = liveModels.map(m => ({
+          model_id: m.id,
+          tier: m.tier === 'free' ? 'low' : m.tier, // map 'free' to 'low' for display grouping
+          provider: 'openrouter',
+          is_available: true,
+          _isFree: m.tier === 'free',
+          _pricing: m.pricing,
+        }));
+        setOpenrouterModels(transformed);
+      } else {
+        setOpenrouterModels(Array.isArray(oCatalog) ? oCatalog : []);
+      }
+      
+      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0) && liveModels.length === 0 && (!oCatalog || oCatalog.length === 0)) {
         setModelsErr('all catalogs empty — try Refresh');
       }
     } catch (e) {
@@ -188,9 +210,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   }, [open, agent, fetchAllCatalogs]);
 
   const refreshCatalog = async () => {
-    const apiProvider = provider === 'anthropic' ? 'anthropic'
-                      : provider === 'codex'     ? 'codex'
-                      :                            'voidai';
+    const apiProvider = provider === 'anthropic'   ? 'anthropic'
+                      : provider === 'codex'       ? 'codex'
+                      : provider === 'gemini'      ? 'gemini'
+                      : provider === 'openrouter'  ? 'openrouter'
+                      :                              'voidai';
     setModelsLoading(true);
     try {
       await fetch('/api/models/refresh?provider=' + apiProvider, { method: 'POST', credentials: 'same-origin' });
@@ -199,14 +223,16 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   };
 
   // The catalog the dropdown should currently render — switches with `provider` state.
-  const activeCatalog       = provider === 'anthropic' ? anthropicModels
-                            : provider === 'codex'     ? codexModels
-                            : provider === 'gemini'    ? geminiModels
-                            :                            voidaiModels;
-  const activeProviderLabel = provider === 'anthropic' ? 'Anthropic'
-                            : provider === 'codex'     ? 'Codex'
-                            : provider === 'gemini'    ? 'Gemini'
-                            :                            'VoidAI';
+  const activeCatalog       = provider === 'anthropic'   ? anthropicModels
+                            : provider === 'codex'       ? codexModels
+                            : provider === 'gemini'      ? geminiModels
+                            : provider === 'openrouter'  ? openrouterModels
+                            :                              voidaiModels;
+  const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
+                            : provider === 'codex'       ? 'Codex'
+                            : provider === 'gemini'      ? 'Gemini'
+                            : provider === 'openrouter'  ? 'OpenRouter'
+                            :                              'VoidAI';
 
   if (!open) return null;
   const save = async () => {
@@ -317,7 +343,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="openrouter">OpenRouter</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
@@ -329,14 +355,41 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
               <a href="#" onClick={(e) => { e.preventDefault(); refreshCatalog(); }} style={{ color: 'var(--neon-2)' }}>↻ refresh</a>
             </span>
           </label>
-          <select className="nc-select" value={model} onChange={e => setModel(e.target.value)} style={{ width: '100%' }}>
-            <option value="">(default — {activeProviderLabel})</option>
-            {['high','mid','low'].map(t => {
-              const inTier = activeCatalog.filter(m => m.tier === t);
-              if (!inTier.length) return null;
-              return <optgroup key={t} label={t.toUpperCase() + ' · ' + inTier.length}>{inTier.map(m => <option key={m.model_id} value={m.model_id}>{m.model_id}</option>)}</optgroup>;
-            })}
-          </select>
+          {provider === 'openrouter' ? (
+            <>
+              <input
+                className="nc-input"
+                placeholder="e.g. anthropic/claude-sonnet-4, openai/gpt-4o, openai/gpt-oss-120b:free"
+                value={model}
+                onChange={e => setModel(e.target.value)}
+                style={{ width: '100%', marginBottom: 6 }}
+              />
+              <select className="nc-select" value="" onChange={e => e.target.value && setModel(e.target.value)} style={{ width: '100%' }}>
+                <option value="">— or pick from catalog ({activeCatalog.length} models) —</option>
+                {/* Free models first */}
+                {(() => {
+                  const freeModels = activeCatalog.filter(m => m._isFree);
+                  if (!freeModels.length) return null;
+                  return <optgroup key="free" label={`FREE · ${freeModels.length}`}>{freeModels.map(m => <option key={m.model_id} value={m.model_id}>{m.model_id}</option>)}</optgroup>;
+                })()}
+                {['high','mid','low'].map(t => {
+                  const inTier = activeCatalog.filter(m => m.tier === t && !m._isFree);
+                  if (!inTier.length) return null;
+                  return <optgroup key={t} label={t.toUpperCase() + ' · ' + inTier.length}>{inTier.map(m => <option key={m.model_id} value={m.model_id}>{m.model_id}</option>)}</optgroup>;
+                })}
+              </select>
+              <div className="mono" style={{ color: 'var(--muted)', fontSize: 10, marginTop: 4 }}>// format: provider/model-name · free models end with :free (see openrouter.ai/models)</div>
+            </>
+          ) : (
+            <select className="nc-select" value={model} onChange={e => setModel(e.target.value)} style={{ width: '100%' }}>
+              <option value="">(default — {activeProviderLabel})</option>
+              {['high','mid','low'].map(t => {
+                const inTier = activeCatalog.filter(m => m.tier === t);
+                if (!inTier.length) return null;
+                return <optgroup key={t} label={t.toUpperCase() + ' · ' + inTier.length}>{inTier.map(m => <option key={m.model_id} value={m.model_id}>{m.model_id}</option>)}</optgroup>;
+              })}
+            </select>
+          )}
           {modelsErr && <div className="mono" style={{ color: 'var(--danger)', fontSize: 10, marginTop: 4 }}>// {modelsErr}</div>}
           {activeCatalog.length === 0 && !modelsLoading && !modelsErr && (
             <div className="mono" style={{ color: 'var(--amber)', fontSize: 10, marginTop: 4 }}>// no models for {activeProviderLabel} — try Refresh</div>

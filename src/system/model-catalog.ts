@@ -1,5 +1,6 @@
 import { getDb, logAudit } from '../db';
 import { getClient } from '../agent/openai-client';
+import { getOpenRouterClient } from '../agent/openrouter-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
@@ -8,7 +9,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'openrouter'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -135,10 +136,11 @@ export function classifyTier(modelId: string): ModelTier {
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
-  if (provider === 'voidai')    return refreshVoidAi();
-  if (provider === 'anthropic') return refreshAnthropic();
-  if (provider === 'codex')     return refreshCodex();
-  if (provider === 'gemini')    return refreshGemini();
+  if (provider === 'voidai')     return refreshVoidAi();
+  if (provider === 'anthropic')  return refreshAnthropic();
+  if (provider === 'codex')      return refreshCodex();
+  if (provider === 'gemini')     return refreshGemini();
+  if (provider === 'openrouter') return refreshOpenRouter();
   return { added: 0, updated: 0, missing: 0 };
 }
 
@@ -206,6 +208,59 @@ async function refreshGemini(): Promise<{ added: number; updated: number; missin
     'gemini-2.5-flash-lite',
   ];
   return upsertSeen('gemini', ids);
+}
+
+async function refreshOpenRouter(): Promise<{ added: number; updated: number; missing: number }> {
+  // OpenRouter is OpenAI-compatible — /v1/models is the standard list endpoint.
+  if (!config.openrouter.enabled) {
+    // Not configured — seed with popular models (including free tier) so dashboard pickers work.
+    const fallbackIds = [
+      // Paid models
+      'anthropic/claude-sonnet-4',
+      'anthropic/claude-3.5-sonnet',
+      'anthropic/claude-3-haiku',
+      'openai/gpt-4o',
+      'openai/gpt-4o-mini',
+      'google/gemini-2.5-pro-preview',
+      'meta-llama/llama-3.3-70b-instruct',
+      'deepseek/deepseek-r1',
+      // Free models
+      'qwen/qwen3-next-80b-a3b-instruct:free',
+      'nvidia/nemotron-nano-12b-v2-vl:free',
+      'openai/gpt-oss-20b:free',
+      'openai/gpt-oss-120b:free',
+      'baidu/cobuddy:free',
+    ];
+    return upsertSeen('openrouter', fallbackIds);
+  }
+
+  let modelIds: string[] = [];
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getOpenRouterClient().models.list();
+    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
+  } catch (err) {
+    logger.warn('model-catalog: OpenRouter /v1/models failed', { error: (err as Error).message });
+    // Fallback to known models (including free tier)
+    modelIds = [
+      'anthropic/claude-sonnet-4',
+      'anthropic/claude-3.5-sonnet',
+      'anthropic/claude-3-haiku',
+      'openai/gpt-4o',
+      'openai/gpt-4o-mini',
+      'google/gemini-2.5-pro-preview',
+      'meta-llama/llama-3.3-70b-instruct',
+      'deepseek/deepseek-r1',
+      'qwen/qwen3-next-80b-a3b-instruct:free',
+      'nvidia/nemotron-nano-12b-v2-vl:free',
+      'openai/gpt-oss-20b:free',
+      'openai/gpt-oss-120b:free',
+    ];
+  }
+
+  return upsertSeen('openrouter', modelIds);
 }
 
 function upsertSeen(provider: string, modelIds: string[]): { added: number; updated: number; missing: number } {

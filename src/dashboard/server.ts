@@ -26,6 +26,7 @@ import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
+import { startJobWorker } from '../system/job-worker';
 import { startStephanieScheduler } from '../system/stephanie';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
@@ -316,6 +317,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startTaskHealthMonitor();
   startStephanieScheduler();
   startCronScheduler();
+  startJobWorker();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
   // sessions can discover NeuroClaw tools.
   ensureCodexMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })

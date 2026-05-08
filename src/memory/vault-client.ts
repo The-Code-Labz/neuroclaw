@@ -168,6 +168,7 @@ export interface VaultSearchInput {
   vault?: string;
   query:  string;
   limit?: number;
+  mode?:  'lexical' | 'semantic' | 'hybrid';
 }
 
 export interface VaultReadInput {
@@ -238,8 +239,22 @@ export async function vaultSearch(input: VaultSearchInput): Promise<unknown[]> {
   const vault_id = await resolveVaultId(input.vault);
   const result = await callTool(url, 'search_vault', {
     vault_id,
-    q:     input.query,
-    limit: input.limit ?? 20,
+    q:               input.query,
+    limit:           input.limit ?? 20,
+    // hybrid = Postgres FTS + vector via reciprocal-rank fusion.
+    // Falls back to lexical-only for files that haven't been embedded yet.
+    mode:            input.mode ?? 'hybrid',
+    snippet_chars:   300,
+    include_content: false,
+    include_folders: false,
+    offset:          0,
+    min_score:       0,
+    path_prefix:     '',
+    tags_any:        '',
+    tags_all:        '',
+    extensions:      '',
+    modified_after:  '',
+    modified_before: '',
   });
   return normalizeList(result);
 }

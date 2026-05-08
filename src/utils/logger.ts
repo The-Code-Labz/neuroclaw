@@ -51,6 +51,47 @@ function parseLine(line: string): ParsedLogLine {
   return { t: t.trim(), lvl, src: extractSrc(rest), msg: rest };
 }
 
+// Analytics integration - lazy loaded to avoid circular dependency
+let analyticsTracker: ((eventType: string, data?: unknown) => void) | null = null;
+let analyticsLoading = false;
+
+function tryLogToAnalytics(level: LogLevel, message: string, data?: unknown): void {
+  // Only track errors and warnings
+  if (level !== 'error' && level !== 'warn') return;
+  
+  // Don't track analytics-related errors to avoid infinite loops
+  if (message.includes('analytics') || message.includes('Analytics')) return;
+  
+  // Lazy load the analytics function to avoid circular dependency
+  if (!analyticsTracker && !analyticsLoading) {
+    analyticsLoading = true;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const db = require('../db');
+      if (typeof db.logAnalytics === 'function') {
+        analyticsTracker = db.logAnalytics;
+      }
+    } catch {
+      // DB not ready yet, will retry on next call
+      analyticsLoading = false;
+    }
+  }
+  
+  if (analyticsTracker) {
+    try {
+      const src = extractSrc(message);
+      analyticsTracker('log_error', {
+        level,
+        source: src,
+        message: message.slice(0, 500),
+        data: data ? JSON.stringify(data).slice(0, 500) : undefined,
+      });
+    } catch {
+      // Never let analytics tracking crash the logger
+    }
+  }
+}
+
 function log(level: LogLevel, message: string, data?: unknown): void {
   const t       = laTimestamp();
   const dataStr = data !== undefined ? ' ' + JSON.stringify(data) : '';
@@ -78,6 +119,9 @@ function log(level: LogLevel, message: string, data?: unknown): void {
       msg: message + dataStr,
     } satisfies ParsedLogLine);
   } catch { /* never crash on emit */ }
+  
+  // Track errors/warnings in analytics for aggregation
+  tryLogToAnalytics(level, message, data);
 }
 
 export function readRecentLogLines(n: number): ParsedLogLine[] {
@@ -86,6 +130,22 @@ export function readRecentLogLines(n: number): ParsedLogLine[] {
     const content = fs.readFileSync(LOG_FILE, 'utf8');
     const lines   = content.split('\n').filter(Boolean);
     return lines.slice(-n).map(parseLine);
+  } catch {
+    return [];
+  }
+}
+
+export function readFilteredLogLines(n: number, srcValues: string[], contains?: string): ParsedLogLine[] {
+  try {
+    if (!fs.existsSync(LOG_FILE)) return [];
+    const content = fs.readFileSync(LOG_FILE, 'utf8');
+    const srcSet  = new Set(srcValues);
+    const matches = content.split('\n').filter(Boolean).map(parseLine).filter(l => {
+      if (srcSet.size > 0 && !srcSet.has(l.src)) return false;
+      if (contains && !l.msg.includes(contains)) return false;
+      return true;
+    });
+    return matches.slice(-n);
   } catch {
     return [];
   }

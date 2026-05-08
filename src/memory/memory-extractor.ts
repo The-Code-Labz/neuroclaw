@@ -3,6 +3,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { combineImportance, clamp01, type ImportanceComponents } from './memory-scorer';
 import { logHive } from '../system/hive-mind';
+import { vaultSearch } from './vault-client';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -111,6 +112,19 @@ const FORCE_NULL = (reason: string): null => {
   return null;
 };
 
+// Attempts to recover valid JSON from a model response that may be wrapped in
+// markdown fences or prefixed with prose (common with lite/flash models).
+function repairJson(raw: string): string {
+  // Strip ```json ... ``` or ``` ... ``` fences
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
+  if (fenced) return fenced[1].trim();
+  // Find the first { and last } and extract that slice
+  const start = raw.indexOf('{');
+  const end   = raw.lastIndexOf('}');
+  if (start !== -1 && end > start) return raw.slice(start, end + 1);
+  return raw;
+}
+
 export async function extract(input: ExtractInput): Promise<ExtractedMemory | null> {
   const text = input.assistant_text ?? '';
   if (text.length < config.memory.extractMinChars) {
@@ -120,7 +134,31 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   const userBlock = (input.user_text ?? '').slice(0, 4000);
   const asstBlock = text.slice(0, 6000);
   const ctx       = input.context_hint ? `\n\nContext: ${input.context_hint}` : '';
-  const userPrompt = `Source: ${input.source}\nAgent: ${input.agent_name ?? 'unknown'}\n\n[user]\n${userBlock}\n\n[assistant]\n${asstBlock}${ctx}`;
+
+  // Fetch related vault memories as context so the LLM can detect duplicates
+  // and calibrate importance against what's already stored. Uses vault-client.ts
+  // (which passes all required fields) — never blocks or throws upstream.
+  let vaultCtx = '';
+  if (config.mcp.enabled && config.mcp.neurovaultUrl) {
+    try {
+      const vaultQuery = `${(input.user_text ?? '').slice(0, 120)} ${text.slice(0, 120)}`
+        .replace(/[\[\]\(\)"'`*\\,;]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+      if (vaultQuery.length >= 4) {
+        const hits = await vaultSearch({ query: vaultQuery, limit: 5 });
+        if (hits.length > 0) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const snippets = (hits as any[]).slice(0, 4).map((h: any) =>
+            `- ${String(h?.title ?? h?.filename ?? h?.full_path ?? 'note').slice(0, 80)}: ${String(h?.summary ?? h?.snippet ?? '').slice(0, 200)}`
+          ).join('\n');
+          vaultCtx = `\n\nRelated vault memories (use to calibrate importance and detect duplicates):\n${snippets}`;
+        }
+      }
+    } catch {
+      // vault context is optional — never block or crash extraction
+    }
+  }
+
+  const userPrompt = `Source: ${input.source}\nAgent: ${input.agent_name ?? 'unknown'}\n\n[user]\n${userBlock}\n\n[assistant]\n${asstBlock}${ctx}${vaultCtx}`;
 
   const model = config.memory.extractModel ?? config.voidai.model;
   let raw: string;
@@ -145,8 +183,15 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   }
 
   let parsed: Partial<ExtractedMemory> & { memorable?: boolean };
-  try { parsed = JSON.parse(raw); } catch {
-    return FORCE_NULL('JSON parse failed');
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    try {
+      parsed = JSON.parse(repairJson(raw));
+      logger.debug('memory-extractor: recovered JSON after repair');
+    } catch {
+      return FORCE_NULL('JSON parse failed');
+    }
   }
 
   if (parsed.memorable === false) return FORCE_NULL('extractor said memorable=false');

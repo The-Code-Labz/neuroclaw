@@ -12,6 +12,7 @@ export const configEvents = new EventEmitter();
 configEvents.setMaxListeners(100);
 
 let lastMtime = 0;
+let watcherTimer: NodeJS.Timeout | null = null;
 
 function getEnvPath(): string {
   return path.resolve(process.cwd(), '.env');
@@ -36,6 +37,12 @@ function syncConfigToDb(): void {
 }
 
 export function startConfigWatcher(): void {
+  // Singleton guard — prevent duplicate timers if called multiple times
+  if (watcherTimer) {
+    logger.warn('Config watcher already running — skipping duplicate start');
+    return;
+  }
+
   const envPath = getEnvPath();
 
   // Snapshot current mtime so the first poll doesn't fire as a change
@@ -45,7 +52,7 @@ export function startConfigWatcher(): void {
     lastMtime = Date.now();
   }
 
-  setInterval(() => {
+  watcherTimer = setInterval(() => {
     try {
       const stat = fs.statSync(envPath);
       if (stat.mtimeMs > lastMtime) {
@@ -63,4 +70,12 @@ export function startConfigWatcher(): void {
   }, 2000);
 
   logger.info('Config watcher started (polling .env every 2 s)');
+}
+
+export function stopConfigWatcher(): void {
+  if (watcherTimer) {
+    clearInterval(watcherTimer);
+    watcherTimer = null;
+    logger.info('Config watcher stopped');
+  }
 }

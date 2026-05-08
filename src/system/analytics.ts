@@ -18,6 +18,20 @@ export interface AnalyticsSummary {
   hive_recent:        Array<{ action: string; count: number }>;
 }
 
+export interface SystemHealthStats {
+  server_starts:      number;
+  server_errors_24h:  number;
+  discord_connects:   number;
+  discord_errors_24h: number;
+  discord_restarts:   number;
+  heartbeat_ok_rate:  number;
+  log_errors_24h:     number;
+  log_warnings_24h:   number;
+  errors_by_source:   Array<{ source: string; count: number }>;
+  discord_events:     Array<{ event_type: string; count: number }>;
+  heartbeat_history:  Array<{ hour: string; ok: number; fail: number; avgLatency: number }>;
+}
+
 function safeCount(db: ReturnType<typeof getDb>, sql: string): number {
   try {
     return (db.prepare(sql).get() as { count: number })?.count ?? 0;
@@ -95,4 +109,199 @@ export function getAnalyticsSummary(): AnalyticsSummary {
     active_agents, temp_agents, tasks_todo, tasks_done, memories_count,
     events_by_type, messages_by_day, top_agents, hive_recent 
   };
+}
+
+/**
+ * Get system health statistics from analytics events
+ * Focuses on errors, disconnects, restarts, and overall system stability
+ */
+export function getSystemHealthStats(): SystemHealthStats {
+  const db = getDb();
+
+  // Server lifecycle
+  const server_starts = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'server_started'
+  `);
+  
+  const server_errors_24h = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'server_error' 
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+
+  // Discord bot stats
+  const discord_connects = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'discord_connected'
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+  
+  const discord_errors_24h = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'discord_error'
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+  
+  const discord_restarts = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'discord_restart'
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+
+  // Heartbeat stats
+  const heartbeatStats = safeAll<{ ok: number; fail: number }>(db, `
+    SELECT 
+      SUM(json_extract(data, '$.ok')) as ok,
+      SUM(json_extract(data, '$.fail')) as fail
+    FROM analytics_events 
+    WHERE event_type = 'heartbeat_batch'
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+  const okTotal = heartbeatStats[0]?.ok ?? 0;
+  const failTotal = heartbeatStats[0]?.fail ?? 0;
+  const heartbeat_ok_rate = (okTotal + failTotal) > 0 ? Math.round((okTotal / (okTotal + failTotal)) * 100) : 100;
+
+  // Log errors (from logger integration)
+  const log_errors_24h = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'log_error'
+    AND json_extract(data, '$.level') = 'error'
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+  
+  const log_warnings_24h = safeCount(db, `
+    SELECT COUNT(*) as count FROM analytics_events 
+    WHERE event_type = 'log_error'
+    AND json_extract(data, '$.level') = 'warn'
+    AND created_at >= datetime('now', '-24 hours')
+  `);
+
+  // Errors by source (from log_error events)
+  const errors_by_source = safeAll<{ source: string; count: number }>(db, `
+    SELECT json_extract(data, '$.source') as source, COUNT(*) as count
+    FROM analytics_events 
+    WHERE event_type = 'log_error'
+    AND created_at >= datetime('now', '-24 hours')
+    GROUP BY json_extract(data, '$.source')
+    ORDER BY count DESC
+    LIMIT 10
+  `);
+
+  // Discord events breakdown
+  const discord_events = safeAll<{ event_type: string; count: number }>(db, `
+    SELECT event_type, COUNT(*) as count
+    FROM analytics_events 
+    WHERE event_type LIKE 'discord_%'
+    AND created_at >= datetime('now', '-24 hours')
+    GROUP BY event_type
+    ORDER BY count DESC
+  `);
+
+  // Heartbeat history by hour
+  const heartbeat_history = safeAll<{ hour: string; ok: number; fail: number; avgLatency: number }>(db, `
+    SELECT 
+      strftime('%Y-%m-%d %H:00', created_at) as hour,
+      COALESCE(SUM(json_extract(data, '$.ok')), 0) as ok,
+      COALESCE(SUM(json_extract(data, '$.fail')), 0) as fail,
+      COALESCE(AVG(json_extract(data, '$.avgLatencyMs')), 0) as avgLatency
+    FROM analytics_events 
+    WHERE event_type = 'heartbeat_batch'
+    AND created_at >= datetime('now', '-24 hours')
+    GROUP BY strftime('%Y-%m-%d %H:00', created_at)
+    ORDER BY hour DESC
+    LIMIT 24
+  `);
+
+  return {
+    server_starts,
+    server_errors_24h,
+    discord_connects,
+    discord_errors_24h,
+    discord_restarts,
+    heartbeat_ok_rate,
+    log_errors_24h,
+    log_warnings_24h,
+    errors_by_source,
+    discord_events,
+    heartbeat_history,
+  };
+}
+
+/**
+ * Get recent errors for display in dashboard
+ */
+export function getRecentErrors(limit = 50): Array<{
+  id: string;
+  event_type: string;
+  source: string;
+  message: string;
+  level: string;
+  created_at: string;
+}> {
+  const db = getDb();
+  return safeAll(db, `
+    SELECT 
+      id,
+      event_type,
+      json_extract(data, '$.source') as source,
+      COALESCE(json_extract(data, '$.message'), json_extract(data, '$.reason'), '') as message,
+      COALESCE(json_extract(data, '$.level'), 'error') as level,
+      created_at
+    FROM analytics_events 
+    WHERE event_type IN ('log_error', 'server_error', 'discord_error')
+    ORDER BY created_at DESC
+    LIMIT ${limit}
+  `);
+}
+
+/**
+ * Get message activity sparkline data (24 hours, hourly)
+ */
+export function getMessageSparkline(): Array<{ hour: string; count: number }> {
+  const db = getDb();
+  return safeAll(db, `
+    SELECT 
+      strftime('%Y-%m-%d %H:00', created_at) as hour,
+      COUNT(*) as count
+    FROM messages 
+    WHERE created_at >= datetime('now', '-24 hours')
+    GROUP BY strftime('%Y-%m-%d %H:00', created_at)
+    ORDER BY hour ASC
+  `);
+}
+
+/**
+ * Get top tools used (from hive_mind tool_call events)
+ */
+export function getTopTools(limit = 10): Array<{ tool: string; count: number }> {
+  const db = getDb();
+  return safeAll(db, `
+    SELECT 
+      COALESCE(json_extract(data, '$.tool'), json_extract(data, '$.toolName'), 'unknown') as tool,
+      COUNT(*) as count
+    FROM hive_mind 
+    WHERE action = 'tool_call'
+    AND created_at >= datetime('now', '-7 days')
+    GROUP BY tool
+    ORDER BY count DESC
+    LIMIT ${limit}
+  `);
+}
+
+/**
+ * Get activity heatmap data (day of week × hour)
+ */
+export function getActivityHeatmap(): Array<{ dayOfWeek: number; hour: number; count: number }> {
+  const db = getDb();
+  return safeAll(db, `
+    SELECT 
+      CAST(strftime('%w', created_at) AS INTEGER) as dayOfWeek,
+      CAST(strftime('%H', created_at) AS INTEGER) as hour,
+      COUNT(*) as count
+    FROM messages 
+    WHERE created_at >= datetime('now', '-30 days')
+    GROUP BY dayOfWeek, hour
+    ORDER BY dayOfWeek, hour
+  `);
 }

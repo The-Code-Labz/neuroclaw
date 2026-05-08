@@ -142,19 +142,24 @@ async function searchVault(query: string, limit: number): Promise<RetrievalHit[]
     const results = await vaultSearch({ query: sanitized, limit });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     return results.map((item: any): RetrievalHit => {
-      const title = String(item?.title ?? item?.filename ?? item?.path ?? 'untitled').slice(0, 120);
+      // VaultMind API returns full_path + filename; older shape used path + title.
+      const vaultPath = item?.full_path ?? item?.path ?? item?.note_id ?? null;
+      const title = String(item?.title ?? item?.filename ?? vaultPath ?? 'untitled').slice(0, 120);
       const summary = String(item?.summary ?? item?.snippet ?? item?.excerpt ?? '').slice(0, 400);
-      const type = String(item?.type ?? inferTypeFromPath(item?.path) ?? 'episodic');
-      // Vault hits don't carry our salience/importance — give them a moderate
-      // baseline that lets fresh memorable content compete with stale SQLite rows.
-      const baseScore = clamp01(typeof item?.score === 'number' ? item.score : 0.55);
+      const type = String(item?.type ?? inferTypeFromPath(vaultPath) ?? 'episodic');
+      // relevance_score is raw Postgres FTS rank (0–200+); normalize to 0–1.
+      // item.score (0–1) is used when present (semantic/hybrid cosine component).
+      const raw = item?.score ?? item?.relevance_score;
+      const baseScore = clamp01(
+        typeof raw === 'number' ? (raw <= 1 ? raw : raw / 200) : 0.55
+      );
       return {
         source:    'vault',
         type,
         title,
         summary,
         score:     baseScore,
-        vault_path: item?.path ?? item?.note_id ?? null,
+        vault_path: vaultPath,
         raw:        item,
       };
     });

@@ -53,6 +53,7 @@ const Overview = () => {
         const ts  = window.NC_DATA.TASKS || [];
         const ss  = window.NC_DATA.SESSIONS || [];
         const ms  = window.NC_DATA.MEMORIES || [];
+        const memStats = window.NC_DATA.MEM_STATS || {};
         const an  = window.NC_DATA.ANALYTICS || {};
         const mcp = window.NC_DATA.MCP_SERVERS || [];
         const live = a.filter(x => x.status === 'live').length;
@@ -61,6 +62,7 @@ const Overview = () => {
         const temp = a.filter(x => x.temp).length;
         const todo = ts.filter(t => t.status === 'todo' || t.status === 'doing').length;
         const promoted = ms.filter(m => m.promoted).length;
+        const totalMemories = memStats.total ?? ms.length; // Use stats total, fallback to array length
         const onlineMcp = mcp.filter(m => m.status === 'online' || m.status === 'ready').length;
         return (
           <div className="stat-grid" style={{ marginBottom: 16 }}>
@@ -68,7 +70,7 @@ const Overview = () => {
             <StatCard label="TEMP AGENTS"     value={temp} sub={temp ? 'spawned, running' : 'none'} tone="violet" icon="bolt"/>
             <StatCard label="ACTIVE SESSIONS" value={ss.length} sub="all sessions" tone="cyan" icon="sessions"/>
             <StatCard label="PENDING TASKS"   value={todo} sub={`${ts.length} total`} tone="amber" icon="tasks"/>
-            <StatCard label="MEMORIES"        value={ms.length.toLocaleString()} sub={`${promoted} in vault`} tone="cyan" icon="memory"/>
+            <StatCard label="MEMORIES"        value={totalMemories.toLocaleString()} sub={`${promoted} in vault`} tone="cyan" icon="memory"/>
             <StatCard label="MCP STATUS"      value={`${onlineMcp} / ${mcp.length}`} sub={mcp.length ? '' : 'none configured'} tone="cyan" icon="mcp"/>
             <StatCard label="CLAUDE 429s"     value={an.c429 ?? 0} sub="last hour" tone={(an.c429 ?? 0) > 0 ? 'amber' : 'cyan'} icon="shield"/>
             <StatCard label="SPEND (1H)"      value={an.estCostUsd != null ? '$' + an.estCostUsd.toFixed(4) : '—'} sub={(an.tokens || '0') + ' tokens'} tone="cyan" icon="vault"/>
@@ -206,8 +208,10 @@ const Overview = () => {
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>AGENT ROSTER</div>
           {AGENTS.slice(0, 6).map(a => (
             <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 4px', borderBottom: '1px dashed rgba(0,183,255,0.06)' }}>
-              <div style={{ width: 28, height: 28, borderRadius: 6, background: a.temp ? 'radial-gradient(circle, rgba(139,92,246,0.5), rgba(139,92,246,0.1))' : 'radial-gradient(circle, rgba(0,183,255,0.5), rgba(0,183,255,0.1))', border: `1px solid ${a.temp ? 'rgba(139,92,246,0.5)' : 'var(--line-hard)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 11, fontWeight: 700 }}>
-                {a.name[0]}
+              <div style={{ width: 28, height: 28, borderRadius: 6, background: a.temp ? 'radial-gradient(circle, rgba(139,92,246,0.5), rgba(139,92,246,0.1))' : 'radial-gradient(circle, rgba(0,183,255,0.5), rgba(0,183,255,0.1))', border: `1px solid ${a.temp ? 'rgba(139,92,246,0.5)' : 'var(--line-hard)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 11, fontWeight: 700, overflow: 'hidden' }}>
+                {a._raw?.avatar_url
+                  ? <img src={a._raw.avatar_url} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 6 }} />
+                  : a.name[0]}
               </div>
               <div style={{ flex: 1 }}>
                 <div className="mono" style={{ fontSize: 12 }}>{a.name} {a.temp && <span className="violetc" style={{ fontSize: 9 }}>· TEMP</span>}</div>

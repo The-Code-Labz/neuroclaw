@@ -131,6 +131,7 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     '\n\nWhen a request needs a specialist, USE `message_agent` or `assign_task_to_agent` to involve them directly. Do NOT tell the user to do it themselves.' +
     AGENT_COMMS_GUIDANCE +
     SPAWN_GUIDANCE_TEXT +
+    buildBrowserlessSection() +
     buildTaskSection('Alfred') +
     buildMemorySection()
   );
@@ -160,6 +161,20 @@ function resolveAgentModel(agent: AgentRecord | undefined, taskText: string, pro
     pinnedModel: fallback,
   });
   return result.model ?? fallback;
+}
+
+function buildBrowserlessSection(): string {
+  if (!config.browser.enabled) return '';
+  return (
+    '\n\n---\n## Browser tools (Browserless — hosted Chromium)\n' +
+    'These tools use a real headless Chromium browser. Use them proactively — do NOT substitute web_search.\n' +
+    '- `browserless_fetch`       — render a URL post-JS, return HTML + optional article text (use for reading any specific page)\n' +
+    '- `browserless_screenshot`  — capture a full-page screenshot as base64 image (use when asked to "take a screenshot" or "show me what X looks like")\n' +
+    '- `browserless_pdf`         — render a page to PDF (use for archiving or saving reports)\n' +
+    '- `browserless_run_js`      — run arbitrary Puppeteer JS against a loaded page (use for complex DOM scraping)\n\n' +
+    'Use for: screenshots, visual inspection, rendered page content, PDF archiving, SPA scraping.\n' +
+    'Do NOT use web_search as a substitute — these tools give you the actual rendered page, not search results.'
+  );
 }
 
 function buildMemorySection(): string {
@@ -197,7 +212,7 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  return teamSection + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection();
+  return teamSection + buildBrowserlessSection() + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection();
 }
 
 // ── History ──────────────────────────────────────────────────────────────────
@@ -1324,6 +1339,16 @@ async function chatStreamGeminiCli(
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
+      },
+      onToolActivity: async (toolName, phase) => {
+        if (!_onMeta) return;
+        try {
+          if (phase === 'start') {
+            await _onMeta({ type: 'mcp_call_start', server: 'gemini', tool: toolName });
+          } else {
+            await _onMeta({ type: 'mcp_call_done', server: 'gemini', tool: toolName, length: 0 });
+          }
+        } catch { /* stream may be gone */ }
       },
     })) {
       if (signal?.aborted) break;

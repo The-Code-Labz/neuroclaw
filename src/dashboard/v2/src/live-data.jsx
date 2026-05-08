@@ -105,6 +105,8 @@ function mapAgent(a) {
       ? 'Codex CLI'
       : a.provider === 'gemini'
         ? 'Gemini CLI'
+        : a.provider === 'openrouter'
+          ? 'OpenRouter'
       : a.provider === 'mcp'
         ? 'MCP-backed'
         : 'VoidAI';
@@ -338,7 +340,7 @@ async function refreshAll() {
     ['agents',     '/api/agents'],
     ['sessions',   '/api/sessions'],
     ['tasks',      '/api/tasks'],
-    ['memory',     '/api/memory/index?limit=200'],
+    ['memory',     '/api/memory/index?limit=500'],
     ['hive',       '/api/hive?limit=120'],
     ['comms',      '/api/agent-messages?limit=80'],
     ['commsNotes', '/api/comms/notes?limit=80'],
@@ -362,6 +364,12 @@ async function refreshAll() {
     ['notifications','/api/notifications?limit=80'],
     ['dreamHistory', '/api/dream/history'],
     ['dreamStatus',  '/api/dream/status'],
+    // New analytics endpoints for system health tracking
+    ['healthStats',  '/api/analytics/health'],
+    ['sparkline',    '/api/analytics/sparkline'],
+    ['topTools',     '/api/analytics/tools'],
+    ['heatmap',      '/api/analytics/heatmap'],
+    ['recentErrors', '/api/analytics/errors?limit=50'],
   ];
   // Use Promise.allSettled so a single hanging or rejected endpoint doesn't
   // stall the whole tick. (Promise.all + per-promise .catch should also be
@@ -417,6 +425,10 @@ async function refreshAll() {
   // ── MEMORIES (memory_index, the v1.4+ long-term store) ──
   if (Array.isArray(r.memory)) {
     window.NC_DATA.MEMORIES = r.memory.map(mapMemory);
+  }
+  // Store total count from stats (not limited by fetch limit)
+  if (r.memStats) {
+    window.NC_DATA.MEM_STATS = r.memStats;
   }
 
   // ── HIVE EVENTS ──
@@ -559,7 +571,7 @@ async function refreshAll() {
     window.NC_DATA.CONFIG = r.config;
   }
 
-  // ── ANALYTICS (synthesized from real spend + agent + memory data) ──
+  // ── ANALYTICS (synthesized from real spend + agent + memory data + health stats) ──
   if (r.spend) {
     const top = (r.spend.byTier || []).map(t => ({ name: t.tier?.toUpperCase() || '—', share: 0 }));
     const lh = r.spend.lastHour || { total_tokens: 0, est_cost_usd: 0, call_count: 0 };
@@ -569,8 +581,27 @@ async function refreshAll() {
       share: t.total_tokens / totalTokens,
       color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--neon-2)' : 'var(--neon)',
     }));
+    
+    // Build message sparkline from real data
+    const sparklineData = Array.isArray(r.sparkline) 
+      ? r.sparkline.map(d => d.count)
+      : window.NC_DATA.ANALYTICS?.msgs || [];
+    
+    // Build top tools from real data
+    const topToolsData = Array.isArray(r.topTools) 
+      ? r.topTools.map(t => ({ name: t.tool, count: t.count }))
+      : window.NC_DATA.ANALYTICS?.topTools || [];
+    
+    // Build heatmap from real data
+    const heatmapData = Array.isArray(r.heatmap)
+      ? r.heatmap.map(h => ({ day: h.dayOfWeek, hour: h.hour, count: h.count }))
+      : window.NC_DATA.ANALYTICS?.heatmap || [];
+    
     window.NC_DATA.ANALYTICS = {
-      ...window.NC_DATA.ANALYTICS,    // keep mock sparkline + topTools placeholder
+      ...window.NC_DATA.ANALYTICS,
+      msgs: sparklineData,
+      topTools: topToolsData,
+      heatmap: heatmapData,
       tokens: lh.total_tokens.toLocaleString(),
       taskStats: {
         ok:    (r.tasks || []).filter(t => t.status === 'done').length,
@@ -585,6 +616,30 @@ async function refreshAll() {
       estCostUsd:   lh.est_cost_usd,
       callCount:    lh.call_count,
     };
+  }
+
+  // ── SYSTEM HEALTH STATS (errors, disconnects, restarts) ──
+  if (r.healthStats) {
+    window.NC_DATA.HEALTH_STATS = r.healthStats;
+    // Merge health stats into analytics for display
+    window.NC_DATA.ANALYTICS = {
+      ...window.NC_DATA.ANALYTICS,
+      serverErrors24h:   r.healthStats.server_errors_24h || 0,
+      discordConnects:   r.healthStats.discord_connects || 0,
+      discordErrors24h:  r.healthStats.discord_errors_24h || 0,
+      discordRestarts:   r.healthStats.discord_restarts || 0,
+      heartbeatOkRate:   r.healthStats.heartbeat_ok_rate ?? 100,
+      logErrors24h:      r.healthStats.log_errors_24h || 0,
+      logWarnings24h:    r.healthStats.log_warnings_24h || 0,
+      errorsBySource:    r.healthStats.errors_by_source || [],
+      discordEvents:     r.healthStats.discord_events || [],
+      heartbeatHistory:  r.healthStats.heartbeat_history || [],
+    };
+  }
+
+  // ── RECENT ERRORS ──
+  if (Array.isArray(r.recentErrors)) {
+    window.NC_DATA.RECENT_ERRORS = r.recentErrors;
   }
 
   // ── ANALYST ALERTS (Stephanie) ──
