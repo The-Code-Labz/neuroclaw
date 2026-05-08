@@ -11,14 +11,14 @@ const BotLogPanel = ({ botId, botName }) => {
   const bottomRef = React.useRef(null);
 
   const matchesBot = (line) =>
-    (line.src === 'discord-bot' || line.src === 'discord-voice') &&
+    line.src === 'discord-bot' &&
     line.msg.includes(botId);
 
   React.useEffect(() => {
-    fetch('/api/logs/tail?limit=500', { credentials: 'same-origin' })
+    fetch(`/api/logs/tail?limit=50&src=discord-bot&contains=${encodeURIComponent(botId)}`, { credentials: 'same-origin' })
       .then(r => r.ok ? r.json() : [])
       .then(data => {
-        if (Array.isArray(data)) setLines(data.filter(matchesBot).slice(-50));
+        if (Array.isArray(data)) setLines(data);
         setLoading(false);
       })
       .catch(() => setLoading(false));
@@ -116,6 +116,9 @@ const Channels = () => {
   const [newBot, setNewBot]   = React.useState({ name: '', token: '', default_agent: '', application_id: '' });
   const [expanded, setExpanded] = React.useState({});       // bot_id → bool
   const [logsOpen, setLogsOpen] = React.useState({});       // bot_id → bool
+  const [skillsOpen, setSkillsOpen] = React.useState({});
+  const [botSkills, setBotSkills] = React.useState({});
+  const [skillsLoading, setSkillsLoading] = React.useState({});
   const [newRoute, setNewRoute] = React.useState({});       // bot_id → { channel_id, agent }
   const [guildLists, setGuildLists] = React.useState({});   // bot_id → guilds[] from /api/discord/bots/:id/guilds
   const [guildErr, setGuildErr]     = React.useState({});   // bot_id → error string
@@ -252,6 +255,31 @@ const Channels = () => {
     refresh();
   };
 
+  const toggleSkills = async (botId) => {
+    const nowOpen = !skillsOpen[botId];
+    setSkillsOpen(s => ({ ...s, [botId]: nowOpen }));
+    if (nowOpen && !botSkills[botId]) {
+      setSkillsLoading(s => ({ ...s, [botId]: true }));
+      try {
+        const registered = await window.NC_API.get(`/api/discord/bots/${botId}/skills`);
+        setBotSkills(s => ({ ...s, [botId]: new Set(registered) }));
+      } catch {}
+      setSkillsLoading(s => ({ ...s, [botId]: false }));
+    }
+  };
+
+  const toggleBotSkill = async (botId, skillName, isRegistered) => {
+    const method = isRegistered ? 'DELETE' : 'PUT';
+    try {
+      await fetch(`/api/discord/bots/${botId}/skills/${encodeURIComponent(skillName)}`, { method, credentials: 'same-origin' });
+      setBotSkills(s => {
+        const next = new Set(s[botId] || []);
+        if (isRegistered) next.delete(skillName); else next.add(skillName);
+        return { ...s, [botId]: next };
+      });
+    } catch (e) { console.error(e); }
+  };
+
   const statusColor = (s) => ({
     ready:      'var(--neon-2)',
     connecting: 'var(--amber)',
@@ -328,6 +356,9 @@ const Channels = () => {
               <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => setExpanded(p => ({ ...p, [bot.id]: !p[bot.id] }))}>
                 {expanded[bot.id] ? 'Hide routes' : 'Routes'}
               </button>
+              <button className="nc-btn ghost" onClick={() => toggleSkills(bot.id)}>
+                {skillsOpen[bot.id] ? 'Slash skills ▲' : 'Slash skills ▼'}
+              </button>
               <button className="nc-btn ghost" style={{ fontSize: 10, color: logsOpen[bot.id] ? 'var(--neon-2)' : undefined }} onClick={() => setLogsOpen(p => ({ ...p, [bot.id]: !p[bot.id] }))}>
                 {logsOpen[bot.id] ? 'Logs ▲' : 'Logs ▼'}
               </button>
@@ -351,6 +382,32 @@ const Channels = () => {
           {logsOpen[bot.id] && (
             <BotLogPanel botId={bot.id} botName={bot.name} />
           )}
+
+          {skillsOpen[bot.id] && (
+              <div style={{ marginTop: 10, padding: '10px 12px', background: 'rgba(0,0,0,0.2)', borderRadius: 4 }}>
+                <div className="label-tiny" style={{ marginBottom: 8 }}>SLASH SKILLS — toggled skills appear in Discord's / autocomplete (restart bot to apply)</div>
+                {skillsLoading[bot.id] && <span className="muted" style={{ fontSize: 12 }}>Loading…</span>}
+                {!skillsLoading[bot.id] && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                    {(window.NC_DATA.SKILLS || []).length === 0 && (
+                      <span className="muted" style={{ fontSize: 12 }}>No skills available. Add .claude/skills/ files first.</span>
+                    )}
+                    {(window.NC_DATA.SKILLS || []).map(s => {
+                      const on = (botSkills[bot.id] || new Set()).has(s.name);
+                      return (
+                        <button key={s.name}
+                          className={`nc-btn ${on ? '' : 'ghost'}`}
+                          style={{ fontSize: 11, padding: '3px 8px' }}
+                          title={s.description || s.name}
+                          onClick={() => toggleBotSkill(bot.id, s.name, on)}>
+                          {on ? '✓ ' : ''}/{s.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
           {expanded[bot.id] && (
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>

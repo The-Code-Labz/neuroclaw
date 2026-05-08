@@ -637,6 +637,16 @@ function runMigrations(database: Database.Database): void {
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
   }
+
+  try {
+    database.prepare(`
+      CREATE TABLE IF NOT EXISTS discord_bot_skills (
+        bot_id     TEXT NOT NULL REFERENCES discord_bots(id) ON DELETE CASCADE,
+        skill_name TEXT NOT NULL,
+        PRIMARY KEY (bot_id, skill_name)
+      )
+    `).run();
+  } catch {}
   // Patch Alfred's role if it was seeded before this column existed
   database.exec("UPDATE agents SET role = 'orchestrator' WHERE name = 'Alfred' AND role = 'agent'");
 
@@ -1308,7 +1318,9 @@ export function createAgentRecord(
     ? 'claude-sonnet-4-6'
     : provider === 'gemini'
       ? config.gemini.model
-      : config.voidai.model;
+      : provider === 'openrouter'
+        ? config.openrouter.model
+        : config.voidai.model;
   db.prepare(`
     INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider, exec_enabled, model_tier, skills, mcp_server_id, mcp_tool_name, mcp_input_field)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1415,11 +1427,12 @@ export function activateAgent(id: string): void {
 }
 
 /**
- * Permanently delete an agent. Alfred is protected. NULLs out the agent_id on
- * tasks / messages / agent_messages so history isn't lost — we just orphan the
- * references. Use deactivateAgent() for the soft-delete (status='inactive').
+ * Permanently delete an agent. Alfred/Sentinel are protected. NULLs out FK
+ * references so history isn't lost — we orphan the references. For discord
+ * channel routes (non-nullable FK), we DELETE the rows since they're config,
+ * not history. Use deactivateAgent() for the soft-delete (status='inactive').
  */
-export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cleared?: { tasks: number; messages: number; agentMessagesFrom: number; agentMessagesTo: number } } {
+export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cleared?: { tasks: number; messages: number; agentMessagesFrom: number; agentMessagesTo: number; discordRoutes: number } } {
   const agent = getAgentById(id);
   if (!agent) return { ok: false, reason: 'not found' };
   if (agent.name === 'Alfred' || agent.name === 'Sentinel') return { ok: false, reason: `${agent.name} is protected from hard delete` };
@@ -1432,7 +1445,19 @@ export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cle
   const agentMessagesToUpd  = db.prepare('UPDATE agent_messages SET to_agent_id = NULL WHERE to_agent_id = ?').run(id);
   // Drop spawned-by references too so child temp agents aren't orphaned with a dangling parent_agent_id.
   db.prepare('UPDATE agents SET parent_agent_id = NULL, created_by_agent_id = NULL WHERE parent_agent_id = ? OR created_by_agent_id = ?').run(id, id);
-  // memory_index keeps agent_id for attribution; we leave it alone — the row is harmless and history-preserving.
+
+  // NULL out other FK references that allow NULL
+  db.prepare('UPDATE sessions SET agent_id = NULL WHERE agent_id = ?').run(id);
+  db.prepare('UPDATE hive_mind SET agent_id = NULL WHERE agent_id = ?').run(id);
+  db.prepare('UPDATE runs SET initiating_agent_id = NULL WHERE initiating_agent_id = ?').run(id);
+  db.prepare('UPDATE comms_notes SET agent_id = NULL WHERE agent_id = ?').run(id);
+  db.prepare('UPDATE agent_user_messages SET from_agent_id = NULL WHERE from_agent_id = ?').run(id);
+  db.prepare('UPDATE memory_index SET agent_id = NULL WHERE agent_id = ?').run(id);
+
+  // discord_channel_routes has NOT NULL FK — delete the config rows (they're
+  // route config, not historical data, so deletion is appropriate here)
+  const discordRoutesUpd = db.prepare('DELETE FROM discord_channel_routes WHERE agent_id = ?').run(id);
+
   db.prepare('DELETE FROM agents WHERE id = ?').run(id);
   logAudit('agent_deleted_hard', 'agent', id, { name: agent.name });
   return {
@@ -1442,6 +1467,7 @@ export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cle
       messages:             messagesUpd.changes,
       agentMessagesFrom:    agentMessagesFromUpd.changes,
       agentMessagesTo:      agentMessagesToUpd.changes,
+      discordRoutes:        discordRoutesUpd.changes,
     },
   };
 }
@@ -2435,4 +2461,16 @@ export function dismissAnalystAlert(id: string): 'ok' | 'already_dismissed' | 'n
     `UPDATE analyst_alerts SET dismissed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
   ).run(id);
   return 'ok';
+}
+
+export function getDiscordBotSkills(botId: string): string[] {
+  return (getDb().prepare('SELECT skill_name FROM discord_bot_skills WHERE bot_id = ?').all(botId) as { skill_name: string }[]).map(r => r.skill_name);
+}
+
+export function addDiscordBotSkill(botId: string, skillName: string): void {
+  getDb().prepare('INSERT OR IGNORE INTO discord_bot_skills (bot_id, skill_name) VALUES (?, ?)').run(botId, skillName);
+}
+
+export function removeDiscordBotSkill(botId: string, skillName: string): void {
+  getDb().prepare('DELETE FROM discord_bot_skills WHERE bot_id = ? AND skill_name = ?').run(botId, skillName);
 }

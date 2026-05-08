@@ -37,12 +37,14 @@ import {
   parseAutoReplyGuilds,
   getDiscordVoicePref, setDiscordVoicePref,
   getOrCreateSessionByExternalId,
+  getDiscordBotSkills,
   type DiscordBotRow,
 } from '../db';
 import { transcribe } from '../audio/transcribe';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
+import { listSkills } from '../skills/skill-loader';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -732,15 +734,23 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       bot_user_tag:  u?.tag ?? null,
     });
 
-    // Register native slash commands so Discord shows the / autocomplete UI.
-    const catalog = getCommandCatalog('discord').map(cmd => ({
+    // Register built-in commands + any skills the bot owner has opted in to.
+    const builtinCmds = getCommandCatalog('discord').map(cmd => ({
       name:        cmd.name,
       description: cmd.description.length > 100
         ? (logger.warn('discord-bot: command description truncated', { name: cmd.name }), cmd.description.slice(0, 100))
         : cmd.description,
     }));
-    // Register per-guild for instant availability. Global commands take up to
-    // 1 hour to propagate — guild commands appear immediately.
+    const registeredSkillNames = getDiscordBotSkills(row.id);
+    const allSkills = listSkills();
+    const skillCmds = registeredSkillNames
+      .map(name => allSkills.find(s => s.name === name))
+      .filter((s): s is NonNullable<typeof s> => s != null)
+      .map(s => ({
+        name: s.name,
+        description: (s.description || `Run the ${s.name} skill`).slice(0, 100),
+      }));
+    const catalog = [...builtinCmds, ...skillCmds];
     client.guilds.cache.forEach(guild => {
       guild.commands.set(catalog).catch(err =>
         logger.error('discord-bot: failed to register guild slash commands', { botId: row.id, guildId: guild.id, err: (err as Error).message }),
@@ -763,8 +773,27 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       surface: 'discord',
       agentId,
       reply: async (text) => {
-        await interaction.reply({ content: text, ephemeral: true });
+        if (interaction.replied || interaction.deferred) {
+          await interaction.followUp({ content: text, ephemeral: true });
+        } else {
+          await interaction.reply({ content: text, ephemeral: true });
+        }
       },
+    }).then(async (handled) => {
+      if (handled) return;
+      // Not a built-in — check if it's a registered skill for this bot.
+      const skill = listSkills().find(s => s.name === interaction.commandName);
+      if (!skill?.body) return;
+      await interaction.deferReply();
+      const result = await streamChatResponse(
+        `[Skill activated: /${skill.name}]\n${skill.body}`,
+        agentId,
+        sessionId,
+        [],
+        undefined,
+      );
+      const reply = result.reply?.trim() || '(no response)';
+      await interaction.editReply({ content: reply.slice(0, 2000) });
     }).catch(err =>
       logger.error('discord-bot: interaction dispatch failed', { botId: row.id, err: (err as Error).message }),
     );

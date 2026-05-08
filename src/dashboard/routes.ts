@@ -59,7 +59,7 @@ import { runDreamCycle } from '../memory/dream-cycle';
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
-import { getSessionCleanupStatus } from '../system/session-cleanup';
+import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
@@ -78,6 +78,37 @@ import {
 import { generateRoomToken, getRoomParticipants, LIVEKIT_ROOM_NAME } from '../integrations/livekit-room';
 import { getRoomSessionId, sendToRoom } from '../system/room-session';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
+import { browserlessRequest } from '../system/browser';
+
+// ── Browserless status cache (30s TTL, shared across buildProviderSummaries) ─
+interface BrowserStatusCache {
+  status: 'online' | 'offline' | 'unconfigured';
+  latency_ms: number | null;
+  error: string | null;
+  checked_at: string;
+}
+let _browserStatusCache: BrowserStatusCache | null = null;
+let _browserStatusCachedAt = 0;
+const BROWSER_STATUS_TTL_MS = 30_000;
+
+async function probeBrowserless(): Promise<BrowserStatusCache> {
+  if (!config.browser.enabled) {
+    return { status: 'unconfigured', latency_ms: null, error: null, checked_at: new Date().toISOString() };
+  }
+  const now = Date.now();
+  if (_browserStatusCache && now - _browserStatusCachedAt < BROWSER_STATUS_TTL_MS) {
+    return _browserStatusCache;
+  }
+  const start = now;
+  try {
+    await browserlessRequest('/content', { url: 'data:text/html,<h1>ping</h1>', gotoOptions: { waitUntil: 'load' } }, { responseType: 'text', timeoutMs: 5000 });
+    _browserStatusCache = { status: 'online', latency_ms: Date.now() - start, error: null, checked_at: new Date().toISOString() };
+  } catch (err) {
+    _browserStatusCache = { status: 'offline', latency_ms: null, error: (err as Error).message, checked_at: new Date().toISOString() };
+  }
+  _browserStatusCachedAt = Date.now();
+  return _browserStatusCache;
+}
 
 // ── Approval events (module-level, shared across connections) ────────────────
 export const approvalEvents = new EventEmitter();
@@ -310,7 +341,7 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
   const geminiProbe = await probeGeminiCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
   const recentClaude429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
 
-  return Array.from(providerIds).sort((a, b) => {
+  const summaries: ProviderSummary[] = Array.from(providerIds).sort((a, b) => {
     const order = new Map<string, number>(MODEL_PROVIDERS.map((p, i) => [p, i]));
     return (order.get(a) ?? 99) - (order.get(b) ?? 99) || a.localeCompare(b);
   }).map(provider => {
@@ -385,6 +416,32 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       detail,
     };
   });
+
+  // Append Browserless as a non-model integration card (reads from cache, never probes inline).
+  const browserCached = _browserStatusCache;
+  const browserStatus: ProviderSummary['status'] = browserCached
+    ? (browserCached.status === 'unconfigured' ? 'idle' : browserCached.status)
+    : (config.browser.enabled ? 'online' : 'idle');
+  summaries.push({
+    id:          'browserless',
+    name:        'Browserless',
+    backend:     'hosted chromium',
+    model:       config.browser.url || '—',
+    status:      browserStatus,
+    queue:       0,
+    errors:      0,
+    rate:        '—',
+    models:      0,
+    high:        0,
+    mid:         0,
+    low:         0,
+    agents:      0,
+    configured:  config.browser.enabled,
+    refreshable: false,
+    detail:      config.browser.enabled ? config.browser.url : 'set BROWSERLESS_URL + BROWSERLESS_TOKEN',
+  });
+
+  return summaries;
 }
 
 function checkScore(state: CoreCheckState): number {
@@ -711,6 +768,21 @@ export function registerApiRoutes(app: Hono<any>): void {
       timeoutMs:        config.gemini.timeoutMs,
       concurrencyLimit: config.gemini.concurrencyLimit,
       queueLength:      getGeminiCliQueueLength(),
+    });
+  });
+
+  // ── Browserless health ──────────────────────────────────────────────────
+  app.get('/api/browser/status', async (c) => {
+    const probe = await probeBrowserless();
+    return c.json({
+      enabled:    config.browser.enabled,
+      url:        config.browser.url || null,
+      token_set:  !!config.browser.token,
+      status:     probe.status,
+      latency_ms: probe.latency_ms,
+      error:      probe.error,
+      cached:     _browserStatusCache?.checked_at === probe.checked_at && Date.now() - _browserStatusCachedAt < BROWSER_STATUS_TTL_MS,
+      checked_at: probe.checked_at,
     });
   });
 
@@ -1639,6 +1711,29 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({ ok: true, key });
   });
 
+  // ── Session Cleanup manual trigger ─────────────────────────────────────────
+  app.get('/api/session-cleanup/status', (c) => {
+    return c.json(getSessionCleanupStatus());
+  });
+
+  app.get('/api/session-cleanup/stats', (c) => {
+    return c.json(getSessionStats());
+  });
+
+  app.post('/api/session-cleanup/run', (c) => {
+    try {
+      const result = cleanupStaleSessions();
+      return c.json({
+        ok: true,
+        deleted: result.deleted,
+        messagesDeleted: result.messagesDeleted,
+        memoriesDeleted: result.memoriesDeleted,
+      });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Analyst / Stephanie ───────────────────────────────────────────────────
 
   app.get('/api/analyst/alerts', (c) => {
@@ -2263,6 +2358,23 @@ export function registerApiRoutes(app: Hono<any>): void {
       ok:     true,
       guilds: guilds.map(g => ({ ...g, auto_reply: enabled.has(g.id) })),
     });
+  });
+
+  app.get('/api/discord/bots/:id/skills', async (c) => {
+    const { getDiscordBotSkills } = await import('../db');
+    return c.json(getDiscordBotSkills(c.req.param('id')));
+  });
+
+  app.put('/api/discord/bots/:id/skills/:skill', async (c) => {
+    const { addDiscordBotSkill } = await import('../db');
+    addDiscordBotSkill(c.req.param('id'), c.req.param('skill'));
+    return c.json({ ok: true });
+  });
+
+  app.delete('/api/discord/bots/:id/skills/:skill', async (c) => {
+    const { removeDiscordBotSkill } = await import('../db');
+    removeDiscordBotSkill(c.req.param('id'), c.req.param('skill'));
+    return c.json({ ok: true });
   });
 
   app.delete('/api/discord/bots/:id', async (c) => {
