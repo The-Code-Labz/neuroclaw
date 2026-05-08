@@ -1,5 +1,32 @@
 /* Terminal page — WebSocket-backed agent REPL with tabbed sessions */
 
+const CLI_TOOLS = [
+  {
+    id: 'nrclw-code',
+    name: 'nrclw code',
+    tagline: 'Claude Code, powered by NeuroClaw agents',
+    status: 'building',
+    features: [
+      'AI pair programming via your agents',
+      'Tool use, file edits, shell access',
+      '@Agent delegation mid-session',
+    ],
+    install: 'npm install -g @neuroclaw/code',
+  },
+  {
+    id: 'nrclw-boilerplates',
+    name: 'nrclw boilerplates',
+    tagline: 'Docker Compose templates via agent',
+    status: 'planned',
+    features: [
+      'Browse agent-managed template library',
+      'Select app, agent generates all config files',
+      'Auto-generated .env guide and deploy docs',
+    ],
+    install: null,
+  },
+];
+
 const makeTabId = () => Math.random().toString(36).slice(2, 8);
 
 const TerminalMessage = ({ msg, agentName }) => {
@@ -49,6 +76,7 @@ const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => 
   const [wsState,    setWsState]    = React.useState('connecting');
   const [sessionId,  setSessionId]  = React.useState(null);
   const wsRef     = React.useRef(null);
+  const inputRef  = React.useRef(null);
   const scrollRef = React.useRef(null);
 
   const setWs = (state) => {
@@ -62,6 +90,8 @@ const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => 
     let destroyed = false;
     let retryDelay = 1000;
     let ws;
+
+    let inFlight = false;
 
     const connect = () => {
       ws = new WebSocket(url);
@@ -119,6 +149,14 @@ const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => 
 
       ws.onclose = () => {
         if (destroyed) return;
+        inFlight = false;
+        setMessages(prev => {
+          const last = prev[prev.length - 1];
+          if (last && last.role === 'agent' && !last.done) {
+            return [...prev.slice(0, -1), { ...last, done: true, error: 'disconnected' }];
+          }
+          return prev;
+        });
         setWs('reconnecting');
         setTimeout(() => {
           if (!destroyed) { retryDelay = Math.min(retryDelay * 2, 8000); connect(); }
@@ -138,10 +176,15 @@ const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => 
     }
   }, [messages, active]);
 
+  React.useEffect(() => {
+    if (active && inputRef.current) inputRef.current.focus();
+  }, [active]);
+
   const sendMessage = () => {
     const content = draft.trim();
     if (!content || wsRef.current?.readyState !== WebSocket.OPEN) return;
     wsRef.current.send(JSON.stringify({ type: 'message', content }));
+    // in-flight guard is on the backend; UI disables input while waiting
     const time = new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
     setMessages(prev => [
       ...prev,
@@ -194,13 +237,13 @@ const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => 
       <div style={{ borderTop: '1px solid var(--line)', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: 10, background: 'rgba(0,8,20,0.6)', flexShrink: 0 }}>
         <span style={{ color: 'var(--neon)', fontSize: 14 }}>›</span>
         <input
+          ref={inputRef}
           value={draft}
           onChange={e => setDraft(e.target.value)}
           onKeyDown={onKeyDown}
           disabled={waiting || wsState !== 'open'}
           placeholder={placeholder}
           style={{ flex: 1, background: 'transparent', border: 0, outline: 0, color: 'var(--text)', fontFamily: 'var(--mono)', fontSize: 12 }}
-          autoFocus={active}
         />
         <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>↑↓ history · ↵ send</span>
       </div>
