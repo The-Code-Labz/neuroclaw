@@ -69,6 +69,9 @@ export interface ToolDef<Schema extends z.ZodTypeAny = z.ZodTypeAny> {
   shape:       z.ZodRawShape;
   gate?:       (ctx: ToolContext) => GateResult;
   handler:     (args: z.infer<Schema>, ctx: ToolContext) => Promise<unknown>;
+  /** When true, this tool appears in the curated external MCP surface
+   *  (Cursor, Claude Desktop). Omit or false for internal-only tools. */
+  externalSurface?: boolean;
 }
 
 const ALLOW: GateResult = { allowed: true };
@@ -125,9 +128,49 @@ async function runAgentTurn(
 // ── The registry ──────────────────────────────────────────────────────────
 
 export const registry: ToolDef[] = [
+  // ── external surface ─────────────────────────────────────────────────────
+  {
+    name:            'ask_alfred',
+    externalSurface: true,
+    description:     'Send a message to the NeuroClaw agent team and get a response. Alfred (the orchestrator) receives the message, routes it to the right specialist if needed, and returns the full response. Use this as the primary way to interact with NeuroClaw from an external client.',
+    schema:          z.object({
+      message:    z.string().describe('The message or question to send to the agent team.'),
+      agent_name: z.string().optional().describe("Route directly to a named agent instead of Alfred. Must match the agent's name exactly (case-insensitive)."),
+      session_id: z.string().optional().describe('Continue an existing conversation session. Omit to start a fresh session.'),
+    }),
+    shape: {
+      message:    z.string().describe('The message or question to send to the agent team.'),
+      agent_name: z.string().optional().describe("Route directly to a named agent instead of Alfred. Must match the agent's name exactly (case-insensitive)."),
+      session_id: z.string().optional().describe('Continue an existing conversation session. Omit to start a fresh session.'),
+    },
+    handler: async (args, _ctx) => {
+      const { chatStream }                    = await import('../agent/alfred');
+      const { createSession, getAgentByName } = await import('../db');
+
+      const targetAgent = args.agent_name
+        ? getAgentByName(args.agent_name)
+        : getAgentByName('Alfred');
+
+      const agentId   = targetAgent?.id ?? null;
+      const sysPrompt = targetAgent?.system_prompt ?? 'You are a helpful AI assistant.';
+      const sessionId = args.session_id ?? createSession(agentId ?? '', 'mcp-external');
+
+      let response = '';
+      await chatStream(
+        args.message,
+        sessionId,
+        (chunk) => { response += chunk; },
+        sysPrompt,
+        agentId ?? undefined,
+      );
+
+      return { response, session_id: sessionId, agent: targetAgent?.name ?? 'Alfred' };
+    },
+  },
   // ── memory / vault ───────────────────────────────────────────────────────
   {
-    name:        'search_memory',
+    name:            'search_memory',
+    externalSurface: true,
     description: 'Search across memory_index + NeuroVault (and ResearchLM/InsightsLM if configured). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
     schema:      S.searchMemorySchema,
     shape:       S.searchMemoryShape,
@@ -292,7 +335,8 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
   {
-    name:        'list_agents',
+    name:            'list_agents',
+    externalSurface: true,
     description: 'List all agents in the registry. Use to discover who you can message or delegate to.',
     schema:      S.listAgentsSchema,
     shape:       S.listAgentsShape,
@@ -855,7 +899,8 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
   {
-    name:        'find_tasks',
+    name:            'find_tasks',
+    externalSurface: true,
     description: 'List, search, or fetch tasks. Use task_id for a single task. Otherwise returns paginated/filtered list. filter_by="status"|"project"|"assignee"|"parent" with filter_value. project_id can be combined with filter_by=status to get one project\'s todo tasks. include_closed defaults to true.',
     schema:      S.findTasksSchema,
     shape:       S.findTasksShape,
