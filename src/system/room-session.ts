@@ -102,5 +102,5 @@ export async function sendToRoom(opts: {
     }
   }
 
-  await onEvent({ type: 'room_done' });
+  if (mentionDepth === 0) await onEvent({ type: 'room_done' });
 }

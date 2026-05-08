@@ -46,7 +46,7 @@ const NeuroRoom = () => {
   React.useEffect(() => {
     const handler = () => {
       const all = window.NC_DATA?.AGENTS || [];
-      setLiveAgents(all.filter(a => a.status === 'active' || a.status === 'live' || a.status === 'idle' || a.status === 'busy'));
+      setLiveAgents(all.filter(a => a.status === 'live' || a.status === 'busy'));
     };
     handler();
     window.addEventListener('nc-data-tick', handler);
@@ -255,6 +255,14 @@ const NeuroRoom = () => {
   const playSpeakForAgent = async (agentId, content) => {
     try {
       if (!content) return;
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+      if (audioUrlRef.current) {
+        URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+      }
       setAgentSpeaking(agentId);
       const r = await fetch('/api/audio/speak', {
         method: 'POST', credentials: 'same-origin',
@@ -351,7 +359,7 @@ const NeuroRoom = () => {
                       : <div style={{ color:'var(--muted)', fontSize:9 }}>{agent.role}</div>
                     }
                   </div>
-                  <div style={{ width:5, height:5, background:['active','live','idle','busy'].includes(agent.status) ? '#00ff88' : '#444', borderRadius:'50%', flexShrink:0 }}/>
+                  <div style={{ width:5, height:5, background:['live','busy'].includes(agent.status) ? '#00ff88' : '#444', borderRadius:'50%', flexShrink:0 }}/>
                 </div>
               );
             })}

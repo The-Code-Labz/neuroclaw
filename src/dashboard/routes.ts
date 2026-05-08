@@ -3125,11 +3125,6 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     }
 
     return streamSSE(c, async (stream) => {
-      // clientGone is set when the HTTP client disconnects (Discord bot timeout,
-      // browser tab closed, network drop). Once true, we throw from the chunk
-      // callback so the LLM streaming loop aborts and the session queue unblocks
-      // for the next message — without this the server-side task ran to completion
-      // even though nobody was listening.
       let clientGone = false;
       const markGone = () => { clientGone = true; };
 
@@ -3137,10 +3132,19 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       // when the HTTP client drops the connection).
       c.req.raw.signal.addEventListener('abort', markGone, { once: true });
 
+      // Keepalive: send an SSE comment every 15 s while the stream is open.
+      // Without this, Node.js / the OS closes the TCP connection during long
+      // idle periods (e.g. a CLI subprocess running tool calls before it emits
+      // any text), which the browser sees as an abrupt disconnect.
+      const keepalive = setInterval(async () => {
+        if (clientGone) { clearInterval(keepalive); return; }
+        try { await stream.writeln(':'); } catch { markGone(); clearInterval(keepalive); }
+      }, 15_000);
+
       try {
         await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
         await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
-      } catch { clientGone = true; return; }
+      } catch { clientGone = true; clearInterval(keepalive); return; }
 
       await sessionQueueManager.enqueue(sessionId, async () => {
         if (clientGone) return; // client disconnected while waiting in queue
@@ -3177,19 +3181,23 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
               await stream.writeSSE({ data: JSON.stringify({ type: 'agent_message', fromName: e.fromName, toName: e.toName, preview: e.preview }) });
             } else if (e.type === 'agent_task_assigned') {
               await stream.writeSSE({ data: JSON.stringify({ type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing }) });
+            } else if (e.type === 'mcp_call_start') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'tool_start', tool: e.tool }) });
+            } else if (e.type === 'mcp_call_done') {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'tool_done', tool: e.tool }) });
             }
           } catch { markGone(); /* stream closed */ }
         };
 
-        // Chunk writer that throws when the client is gone so the LLM streaming
-        // loop aborts immediately rather than running to completion unobserved.
+        // Chunk writer: silently drops chunks when the client is gone so CLI
+        // subprocesses (Gemini, Codex) run to completion and their responses are
+        // saved to the DB — the user can see the result on reconnect.
         const writeChunk = async (chunk: string) => {
-          if (clientGone) throw new Error('client disconnected');
+          if (clientGone) return;
           try {
             await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
           } catch {
             markGone();
-            throw new Error('client disconnected');
           }
         };
 
@@ -3225,6 +3233,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           const msg = err instanceof Error ? err.message : String(err);
           try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
         }
+        clearInterval(keepalive);
       }); // end sessionQueueManager.enqueue
     });
   });
@@ -3675,7 +3684,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* stream closed */ }
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', error: msg }) }); } catch { /* stream closed */ }
       }
       await stream.writeSSE({ data: '[DONE]' });
     });
