@@ -970,6 +970,39 @@ async function reload(): Promise<void> {
   }
 }
 
+/**
+ * Send a plain-text message to a Discord channel using any running bot.
+ * Used by AlertDispatcher for code-level notifications — no LLM in path.
+ * Returns { ok: false, error } on failure instead of throwing.
+ */
+export async function sendToChannel(
+  channelId: string,
+  text: string,
+  botId?: string,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    let bot: RunningBot | undefined;
+    if (botId) {
+      bot = running.get(botId);
+    } else {
+      for (const b of running.values()) {
+        if (b.client.isReady()) { bot = b; break; }
+      }
+    }
+    if (!bot || !bot.client.isReady()) {
+      return { ok: false, error: 'no ready Discord bot available' };
+    }
+    const channel = await bot.client.channels.fetch(channelId);
+    if (!channel || !channel.isTextBased()) {
+      return { ok: false, error: `channel ${channelId} not found or not text-based` };
+    }
+    await (channel as import('discord.js').TextChannel).send({ content: text });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
 /** List the Discord guilds a running bot is a member of, with id/name/icon.
  *  Returns null if the bot isn't currently running (no live gateway). */
 export function listBotGuilds(botId: string): Array<{ id: string; name: string; icon_url: string | null; member_count: number | null }> | null {
