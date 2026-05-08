@@ -20,7 +20,7 @@ import {
 } from '../db';
 import { EventEmitter } from 'events';
 import { config } from '../config';
-import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap } from '../system/analytics';
+import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap, getHealthSummary, getDowntimeEvents, getUptimeTimeline } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, type ParsedLogLine } from '../utils/logger';
 import { getMemories, saveMemory } from '../memory/memory-service';
@@ -2767,6 +2767,27 @@ export function registerApiRoutes(app: Hono<any>): void {
       console.error('Analytics heatmap:', e);
       return c.json({ error: String(e) }, 500);
     }
+  });
+
+  // ── Health endpoints ──────────────────────────────────────────────────────
+
+  app.get('/api/health/summary', (c) => {
+    try { return c.json(getHealthSummary()); }
+    catch (e) { return c.json({ error: String(e) }, 500); }
+  });
+
+  app.get('/api/health/downtime', (c) => {
+    try {
+      const days = Math.min(90, parseInt(c.req.query('days') || '30', 10));
+      return c.json(getDowntimeEvents(days));
+    } catch (e) { return c.json({ error: String(e) }, 500); }
+  });
+
+  app.get('/api/health/timeline', (c) => {
+    try {
+      const days = Math.min(30, parseInt(c.req.query('days') || '7', 10));
+      return c.json(getUptimeTimeline(days));
+    } catch (e) { return c.json({ error: String(e) }, 500); }
   });
 
   app.get('/api/logs',      (c) => c.json(getRecentLogs()));
