@@ -20,9 +20,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const alfred = getAgentByName('A.S.A.G.I');
+  const alfred = getAgentByName('A.S.A.G.I') ?? getAgentByName('Alfred');
   if (!alfred) {
-    logger.error('A.S.A.G.I agent not found in DB — create it in the dashboard first.');
+    logger.error('No default agent found in DB — schema seed may have failed.');
     process.exit(1);
   }
 
