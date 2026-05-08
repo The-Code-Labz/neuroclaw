@@ -3673,6 +3673,10 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       : getRoomSessionId();
 
     return streamSSE(c, async (stream) => {
+      const pingId = setInterval(async () => {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
+        catch { clearInterval(pingId); }
+      }, 15000);
       try {
         await sendToRoom({
           message,
@@ -3685,6 +3689,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', error: msg }) }); } catch { /* stream closed */ }
+      } finally {
+        clearInterval(pingId);
       }
       await stream.writeSSE({ data: '[DONE]' });
     });
