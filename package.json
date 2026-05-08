@@ -3,10 +3,14 @@
   "version": "1.0.0",
   "description": "NeuroClaw v1 — multi-agent registry, delegation, task assignment, and local dashboard",
   "type": "commonjs",
+  "bin": {
+    "nclaw": "dist/cli-code.js"
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "dashboard": "bash scripts/dashboard.sh",
     "dev:cli": "tsx src/index.ts",
+    "code": "tsx src/cli-code.ts",
     "dashboard:once": "tsx src/dashboard/server.ts",
     "skills:sync": "tsx scripts/sync-skill-exports.ts",
     "skills:add": "sh -c 'npx skills add \"$@\" && npm run skills:sync' --",
