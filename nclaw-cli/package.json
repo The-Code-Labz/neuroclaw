@@ -1,0 +1,23 @@
+{
+  "name": "nclaw",
+  "version": "0.1.0",
+  "description": "NeuroClaw coding agent CLI — connect any machine to your hosted NeuroClaw server",
+  "bin": {
+    "nclaw": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "typescript": "^5.5.0",
+    "tsx": "^4.0.0",
+    "@types/node": "^20.0.0"
+  }
+}
