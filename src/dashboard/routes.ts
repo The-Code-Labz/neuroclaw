@@ -1255,7 +1255,8 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   // ── memory_index (v1.4+ long-term memory) ────────────────────────────────
   app.get('/api/memory/index', (c) => {
-    const limit = Math.min(500, parseInt(c.req.query('limit') ?? '100', 10));
+    const limit = Math.min(2000, parseInt(c.req.query('limit') ?? '100', 10));
+    const offset = Math.max(0, parseInt(c.req.query('offset') ?? '0', 10));
     const type  = c.req.query('type');
     const sessionId = c.req.query('sessionId');
     const where: string[] = [];
@@ -1269,9 +1270,9 @@ export function registerApiRoutes(app: Hono<any>): void {
       FROM memory_index
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY datetime(COALESCE(last_accessed, created_at)) DESC
-      LIMIT ?
+      LIMIT ? OFFSET ?
     `;
-    args.push(limit);
+    args.push(limit, offset);
     return c.json(getDb().prepare(sql).all(...args));
   });
 
@@ -2397,8 +2398,14 @@ export function registerApiRoutes(app: Hono<any>): void {
     const { getDiscordBot } = await import('../db');
     const { restartBot } = await import('../integrations/discord-bot');
     const id = c.req.param('id');
-    if (!getDiscordBot(id)) return c.json({ ok: false, error: 'bot not found' }, 404);
-    await restartBot(id);
+    const bot = getDiscordBot(id);
+    if (!bot) return c.json({ ok: false, error: 'bot not found' }, 404);
+    if (!bot.enabled) return c.json({ ok: false, error: 'bot is disabled' }, 409);
+    try {
+      await restartBot(id);
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
     return c.json({ ok: true });
   });
 
