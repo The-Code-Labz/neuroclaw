@@ -346,6 +346,24 @@ function initSchema(database: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_sentinel_task_state_task ON sentinel_task_state(task_id);
     CREATE INDEX IF NOT EXISTS idx_sentinel_task_state_level ON sentinel_task_state(escalation_level);
+
+    CREATE TABLE IF NOT EXISTS job_queue (
+      id            TEXT PRIMARY KEY,
+      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run')),
+      payload       TEXT NOT NULL,
+      status        TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
+      attempts      INTEGER NOT NULL DEFAULT 0,
+      max_attempts  INTEGER NOT NULL DEFAULT 3,
+      priority      INTEGER NOT NULL DEFAULT 5,
+      created_at    TEXT NOT NULL,
+      claimed_at    TEXT,
+      completed_at  TEXT,
+      result        TEXT,
+      error         TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_job_queue_poll
+      ON job_queue(status, priority DESC, created_at ASC);
   `);
   logger.info('Database schema initialized');
 }
@@ -2473,4 +2491,104 @@ export function addDiscordBotSkill(botId: string, skillName: string): void {
 
 export function removeDiscordBotSkill(botId: string, skillName: string): void {
   getDb().prepare('DELETE FROM discord_bot_skills WHERE bot_id = ? AND skill_name = ?').run(botId, skillName);
+}
+
+// ── Job Queue ──────────────────────────────────────────────────────────────
+
+export interface JobRow {
+  id:           string;
+  type:         'background_agent' | 'cron_run';
+  payload:      string;
+  status:       'pending' | 'claimed' | 'done' | 'failed';
+  attempts:     number;
+  max_attempts: number;
+  priority:     number;
+  created_at:   string;
+  claimed_at:   string | null;
+  completed_at: string | null;
+  result:       string | null;
+  error:        string | null;
+}
+
+export interface BackgroundAgentPayload {
+  taskId:          string;
+  agentId:         string;
+  agentName:       string;
+  sessionId:       string;
+  taskDescription: string;
+  systemPrompt:    string;
+  runId?:          string;
+}
+
+export interface CronRunPayload {
+  jobId:       string;
+  triggeredBy: string;
+}
+
+export function enqueueJob(
+  type: JobRow['type'],
+  payload: BackgroundAgentPayload | CronRunPayload,
+  priority    = 5,
+  maxAttempts = 3,
+): JobRow {
+  const id  = randomUUID();
+  const now = new Date().toISOString();
+  getDb().prepare(`
+    INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, created_at)
+    VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)
+  `).run(id, type, JSON.stringify(payload), maxAttempts, priority, now);
+  return getDb().prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as JobRow;
+}
+
+export function claimNextJob(): JobRow | null {
+  const db = getDb();
+  let claimed: JobRow | null = null;
+  db.transaction(() => {
+    const next = db.prepare(`
+      SELECT * FROM job_queue
+      WHERE status = 'pending' AND attempts < max_attempts
+      ORDER BY priority DESC, created_at ASC
+      LIMIT 1
+    `).get() as JobRow | undefined;
+    if (!next) return;
+    db.prepare(`
+      UPDATE job_queue
+      SET status = 'claimed', claimed_at = ?, attempts = attempts + 1
+      WHERE id = ?
+    `).run(new Date().toISOString(), next.id);
+    claimed = db.prepare('SELECT * FROM job_queue WHERE id = ?').get(next.id) as JobRow;
+  })();
+  return claimed;
+}
+
+export function completeJob(id: string, result: string): void {
+  getDb().prepare(`
+    UPDATE job_queue SET status = 'done', completed_at = ?, result = ?
+    WHERE id = ?
+  `).run(new Date().toISOString(), result, id);
+}
+
+export function failJob(id: string, error: string): void {
+  const db  = getDb();
+  const job = db.prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as JobRow | undefined;
+  if (!job) return;
+  const exhausted = job.attempts >= job.max_attempts;
+  db.prepare(`
+    UPDATE job_queue SET status = ?, error = ?, completed_at = ?
+    WHERE id = ?
+  `).run(
+    exhausted ? 'failed' : 'pending',
+    error,
+    exhausted ? new Date().toISOString() : null,
+    id,
+  );
+}
+
+export function recoverStaleClaims(staleAfterMs = 60_000): number {
+  const cutoff = new Date(Date.now() - staleAfterMs).toISOString();
+  const result = getDb().prepare(`
+    UPDATE job_queue SET status = 'pending', claimed_at = NULL
+    WHERE status = 'claimed' AND claimed_at < ?
+  `).run(cutoff);
+  return result.changes;
 }
