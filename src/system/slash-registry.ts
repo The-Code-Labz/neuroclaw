@@ -1,7 +1,6 @@
 import { stopStream } from './stream-control';
 import { clearHistory } from '../agent/alfred';
-import { getDb } from '../db';
-import { getAgentByName } from '../db';
+import { getDb, getAgentByName } from '../db';
 
 export type Surface = 'cli' | 'dashboard' | 'discord';
 
@@ -91,7 +90,7 @@ registerBuiltin('agent', {
   handler: async (ctx, args) => {
     if (!args) { await ctx.reply('// usage: /agent [name]'); return; }
     const agent = getAgentByName(args);
-    if (!agent) { await ctx.reply(`// no agent named '${args}'`); return; }
-    await ctx.reply(`// switched to ${agent.name}`);
+    if (!agent || agent.status !== 'active') { await ctx.reply(`// no active agent named '${args}'`); return; }
+    await ctx.reply(`// agent found: ${agent.name} — select it in the chat sidebar`);
   },
 });
