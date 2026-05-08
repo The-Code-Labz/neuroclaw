@@ -1974,7 +1974,7 @@ export async function resolveAgent(
         routeEvent: { from: 'alfred', to: decision.agent.name, confidence: decision.confidence, reason: decision.reason, manual: false },
       };
     }
-    logHive('route_fallback', 'Auto-routing: no confident match, falling back to Alfred', undefined, { preview: rawMessage.slice(0, 80) });
+    logHive('route_fallback', 'Auto-routing: no confident match, falling back to A.S.A.G.I', undefined, { preview: rawMessage.slice(0, 80) });
   }
 
   // 3. Explicit agentId from caller
@@ -1983,17 +1983,17 @@ export async function resolveAgent(
     if (agent && agent.status === 'active') return { agent, message: rawMessage };
   }
 
-  // 4. Alfred as final fallback
-  const alfred = getAgentByName('Alfred');
-  if (!alfred) throw new Error('Alfred not found — DB seed may have failed');
-  return { agent: alfred, message: rawMessage };
+  // 4. A.S.A.G.I as final fallback
+  const asagi = getAgentByName('A.S.A.G.I') ?? getAgentByName('Alfred');
+  if (!asagi) throw new Error('Default agent not found — DB seed may have failed');
+  return { agent: asagi, message: rawMessage };
 }
 
 // ── CLI entry point ───────────────────────────────────────────────────────────
 
 export async function chat(userMessage: string, sessionId: string): Promise<void> {
-  const alfred = getAgentByName('Alfred');
-  const systemPrompt = alfred?.system_prompt ?? 'You are Alfred, a strategic AI butler.';
+  const alfred = getAgentByName('A.S.A.G.I') ?? getAgentByName('Alfred');
+  const systemPrompt = alfred?.system_prompt ?? 'You are A.S.A.G.I, an advanced strategic AI.';
 
   // CLI entry — open a run with origin='cli' so the dashboard run history can
   // tell apart CLI sessions from dashboard / discord traffic.
@@ -2004,7 +2004,7 @@ export async function chat(userMessage: string, sessionId: string): Promise<void
     userMessage,
   });
 
-  process.stdout.write('\nAlfred: ');
+  process.stdout.write(`\n${alfred?.name ?? 'A.S.A.G.I'}: `);
   let finalText = '';
   try {
     await chatStream(

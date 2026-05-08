@@ -392,13 +392,32 @@ const AgentPickerModal = ({ onPick, onClose }) => {
 const Terminal = () => {
   const [tabs, setTabs] = React.useState(() => {
     const agents = window.NC_DATA.AGENTS || [];
-    const alfred = agents.find(a => a.name === 'Alfred' && (a.status === 'active' || a.status === 'live'))
+    const agent = agents.find(a => a.name === 'A.S.A.G.I' && (a.status === 'active' || a.status === 'live'))
+      ?? agents.find(a => a.name === 'Alfred' && (a.status === 'active' || a.status === 'live'))
       ?? agents.find(a => a.status === 'active' || a.status === 'live');
-    return alfred ? [{ id: makeTabId(), agentId: alfred.id, agentName: alfred.name }] : [];
+    return agent ? [{ id: makeTabId(), agentId: agent.id, agentName: agent.name }] : [];
   });
   const [activeTabId, setActiveTabId] = React.useState(() => tabs[0]?.id ?? null);
   const [pickerOpen,  setPickerOpen]  = React.useState(false);
   const [wsStates,    setWsStates]    = React.useState({});
+
+  // Once live agents load via nc-data-tick, upgrade the default tab to A.S.A.G.I
+  // if it opened on a fallback agent (live data wasn't ready at mount time).
+  React.useEffect(() => {
+    const onTick = () => {
+      const agents = window.NC_DATA.AGENTS || [];
+      const asagi = agents.find(a => a.name === 'A.S.A.G.I' && (a.status === 'active' || a.status === 'live'));
+      if (!asagi) return;
+      setTabs(prev => {
+        if (prev.length !== 1 || prev[0].agentName === 'A.S.A.G.I') return prev;
+        const newTab = { ...prev[0], agentId: asagi.id, agentName: asagi.name };
+        setActiveTabId(newTab.id);
+        return [newTab];
+      });
+    };
+    window.addEventListener('nc-data-tick', onTick);
+    return () => window.removeEventListener('nc-data-tick', onTick);
+  }, []);
 
   const addTab = (agent) => {
     const tab = { id: makeTabId(), agentId: agent.id, agentName: agent.name };

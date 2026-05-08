@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import * as readline from 'readline';
 import { chat } from './agent/alfred';
-import { createSession, getAlfredAgent, logAudit } from './db';
+import { createSession, getAgentByName, logAudit } from './db';
 import { sessionQueueManager } from './system/session-queue-manager';
 import { logger } from './utils/logger';
 import { config } from './config';
@@ -20,9 +20,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const alfred = getAlfredAgent();
+  const alfred = getAgentByName('A.S.A.G.I');
   if (!alfred) {
-    logger.error('Alfred agent not found in DB — schema seed may have failed.');
+    logger.error('A.S.A.G.I agent not found in DB — create it in the dashboard first.');
     process.exit(1);
   }
 
@@ -36,7 +36,7 @@ async function main(): Promise<void> {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
   console.log('\n╔══════════════════════════╗');
-  console.log('║  NeuroClaw — Alfred CLI  ║');
+  console.log('║ NeuroClaw — A.S.A.G.I CLI║');
   console.log('╚══════════════════════════╝');
   console.log('Type your message. Ctrl+C to exit.\n');
 

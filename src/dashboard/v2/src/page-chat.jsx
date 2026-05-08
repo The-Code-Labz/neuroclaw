@@ -7,10 +7,10 @@ const Chat = () => {
   // GET /api/sessions/<bad-id>/messages → 404. Let the user pick, or let the
   // first /api/chat send synthesize a new session id.
   const [activeSession, setActiveSession] = React.useState(null);
-  // Default to Alfred; fall back to first agent if Alfred isn't found.
+  // Default to A.S.A.G.I; fall back to Alfred, then first agent.
   const [activeAgent, setActiveAgent] = React.useState(() => {
     const agents = window.NC_DATA.AGENTS || [];
-    return (agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
+    return (agents.find(a => a.name === 'A.S.A.G.I') || agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
   });
   // When a new session is created mid-stream (session SSE event), we must NOT
   // let the useEffect re-fetch messages — that would overwrite the live streaming
@@ -438,7 +438,7 @@ const Chat = () => {
             <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(false)} style={{ padding: '4px 6px', display: 'none' }}><Icon name="close" size={12}/></button>
             <button className="nc-btn ghost" onClick={() => {
               const agents = window.NC_DATA.AGENTS || [];
-              const alfredId = (agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
+              const alfredId = (agents.find(a => a.name === 'A.S.A.G.I') || agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
               setActiveAgent(alfredId);
               setActiveSession(null);
             }} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>

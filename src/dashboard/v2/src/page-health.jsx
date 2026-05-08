@@ -26,10 +26,9 @@ const Health = () => {
     try {
       const agents = window.NC_DATA.AGENTS ?? [];
       const analyst = agents.find(a => a.name === 'LogAnalyst');
-      const token = new URLSearchParams(location.search).get('token') || '';
-
-      const resp = await fetch(`/api/chat?token=${token}`, {
+      const resp = await fetch('/api/chat', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ message: msg, agentId: analyst?.id ?? null }),
       });
