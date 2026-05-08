@@ -8,6 +8,7 @@ import type { HttpBindings } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { logAnalytics } from '../db';
 import { registerApiRoutes } from './routes';
 import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
@@ -16,15 +17,21 @@ import { syncSkillExports } from '../skills/exporters';
 import { startDiscordBotManager } from '../integrations/discord-bot';
 import { startConfigWatcher } from '../system/config-watcher';
 import { startCleanupScheduler } from '../system/cleanup';
+import { startSessionCleanupScheduler, startAnalyticsRetentionCleanup } from '../system/session-cleanup';
+import { startBackupScheduler } from '../system/db-backup';
 import { startCatalogRefresh } from '../system/model-catalog';
 import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
+import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startStephanieScheduler } from '../system/stephanie';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
+
+// Track server start time for uptime analytics
+const SERVER_START_TIME = Date.now();
 
 // ── Dashboard process singleton guard ────────────────────────────────────────
 // Kills any existing dashboard processes before starting to prevent duplicates.
@@ -52,12 +59,6 @@ function killExistingDashboard(): void {
       // fuser not available or no process on port
     }
     
-    // Method 3: Kill by command pattern (catches orphans)
-    try {
-      execSync(`pkill -f "dashboard/server" 2>/dev/null || true`, { stdio: 'ignore' });
-    } catch {
-      // No matching processes
-    }
   } catch (err) {
     logger.warn('Error during dashboard cleanup', { err: (err as Error).message });
   }
@@ -94,10 +95,31 @@ setTimeout(() => {
   startServer();
 }, startupDelay);
 
-// Cleanup PID file on exit
+// Cleanup PID file on exit and track shutdown analytics
 process.on('exit', cleanupPidFile);
-process.on('SIGINT', () => { cleanupPidFile(); process.exit(0); });
-process.on('SIGTERM', () => { cleanupPidFile(); process.exit(0); });
+process.on('SIGINT', () => {
+  const uptimeMs = Date.now() - SERVER_START_TIME;
+  try { logAnalytics('server_shutdown', { reason: 'SIGINT', uptimeMs }); } catch { /* db may be closed */ }
+  cleanupPidFile();
+  process.exit(0);
+});
+process.on('SIGTERM', () => {
+  const uptimeMs = Date.now() - SERVER_START_TIME;
+  try { logAnalytics('server_shutdown', { reason: 'SIGTERM', uptimeMs }); } catch { /* db may be closed */ }
+  cleanupPidFile();
+  process.exit(0);
+});
+
+// Keep the server alive if a stray uncaught exception slips through (e.g.
+// unhandled stream errors from child processes). Log and track in analytics.
+process.on('uncaughtException', (err) => {
+  logger.error('uncaughtException — server kept alive', { message: err.message, stack: err.stack?.slice(0, 800) });
+  try { logAnalytics('server_error', { type: 'uncaughtException', message: err.message, stack: err.stack?.slice(0, 500) }); } catch { /* ignore */ }
+});
+process.on('unhandledRejection', (reason) => {
+  logger.error('unhandledRejection — server kept alive', { reason: String(reason).slice(0, 400) });
+  try { logAnalytics('server_error', { type: 'unhandledRejection', reason: String(reason).slice(0, 400) }); } catch { /* ignore */ }
+});
 
 function startServer(): void {
   // TODO [Discord bot]: Replace or augment this server with a Discord.js client
@@ -270,15 +292,28 @@ app.get('/', (c) => c.redirect(`/dashboard?token=${config.dashboard.token}`));
 
 const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
   logger.info(`Dashboard → http://localhost:${info.port}/dashboard?token=${config.dashboard.token}`);
+  
+  // Track server startup in analytics
+  logAnalytics('server_started', {
+    port: info.port,
+    nodeVersion: process.version,
+    platform: process.platform,
+    pid: process.pid,
+  });
+  
   attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`MCP HTTP  → http://localhost:${info.port}/mcp`);
   startConfigWatcher();
   startCleanupScheduler();
+  startSessionCleanupScheduler();
+  startAnalyticsRetentionCleanup(); // Prune old analytics/spend data (90/180 days)
+  startBackupScheduler(); // Auto-backup database daily, keep last 7
   startCatalogRefresh();
   seedDefaultAreas();
   startDreamScheduler();
   startHeartbeatScheduler();
   startSentinel();
+  startTaskHealthMonitor();
   startStephanieScheduler();
   startCronScheduler();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
