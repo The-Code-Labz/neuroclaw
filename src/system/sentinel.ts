@@ -17,6 +17,7 @@ import {
 import { chatStream } from '../agent/alfred';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
+import { sendAlert } from './alert-dispatcher';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -171,6 +172,13 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
   );
 
   logger.info('sentinel: check-in complete', { taskId: task.id, agentName: agent.name, replyLen: reply.length });
+  sendAlert({
+    severity: 'warn',
+    source:   'sentinel',
+    title:    `Sentinel checked in with ${agent.name} about stalled task "${task.title}"`,
+    body:     `Task has been in-progress for ${minutesStale}m. Agent response: "${reply.slice(0, 200)}"`,
+    dedupKey: `sentinel_checkin_${task.id}`,
+  }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
 }
 
 async function requestReassignment(task: StaleTask, state: SentinelTaskState): Promise<void> {
@@ -267,6 +275,13 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   );
 
   logger.info('sentinel: task reassigned', { taskId: task.id, newAgentName: newAgent.name });
+  sendAlert({
+    severity: 'warn',
+    source:   'sentinel',
+    title:    `Sentinel reassigned "${task.title}" to ${newAgent.name}`,
+    body:     `Previous agent was stalled. ${newAgent.name} has been onboarded with task context.\nOnboard reply: "${onboardReply.slice(0, 200)}"`,
+    dedupKey: `sentinel_reassign_${task.id}`,
+  }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
 }
 
 async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<void> {
@@ -292,20 +307,13 @@ async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<v
     { taskId: task.id, reason },
   );
 
-  // Notify Alfred so he can alert the user via Discord
-  if (alfred) {
-    const sessionId = createSession(alfred.id, `[sentinel] blocked: ${task.title.slice(0, 50)}`);
-    const msg =
-      `[Sentinel → Alfred] BLOCKED TASK ALERT\n\n` +
-      `Task: "${task.title}" is fully blocked.\n` +
-      (task.description ? `Description: ${task.description}\n` : '') +
-      `\nThis task has been stalled, checked in on, and reassigned — and is still not progressing.\n` +
-      `Last agent response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
-      `Please alert the user via Discord as soon as possible with the task title and the fact it is blocked.`;
-    try {
-      await chatStream(msg, sessionId, () => {}, alfred.system_prompt ?? '', alfred.id);
-    } catch { /* best-effort */ }
-  }
+  await sendAlert({
+    severity: 'critical',
+    source:   'sentinel',
+    title:    `Task "${task.title}" is fully blocked`,
+    body:     `Stalled through check-in and reassignment.\nLast agent response: "${(state.agent_response ?? 'none').slice(0, 300)}"`,
+    dedupKey: `sentinel_blocked_${task.id}`,
+  });
 
   logger.warn('sentinel: task marked blocked', { taskId: task.id, taskTitle: task.title });
 }
