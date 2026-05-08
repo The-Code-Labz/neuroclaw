@@ -5,7 +5,7 @@ const IGNORE_NAMES = new Set([
   'node_modules', '.git', 'dist', 'build', '.next', '.cache', 'coverage', '.nyc_output',
 ]);
 const IGNORE_EXTS = new Set([
-  '.db', '.sqlite', '.sqlite3',
+  '.db', '.sqlite', '.sqlite3', '.db-shm', '.db-wal', '.log',
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg',
   '.mp3', '.mp4', '.wav', '.ogg',
   '.zip', '.tar', '.gz', '.bz2',
