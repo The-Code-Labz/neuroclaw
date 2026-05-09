@@ -3,6 +3,7 @@ import { getDb, logAudit, getAllAgents, getDefaultProject } from '../db';
 import { classifyRoute } from './router';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
+import { runHoldoutReview } from './holdout-reviewer';
 
 export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed';
 export type PriorityLevel = 'low' | 'medium' | 'high' | 'critical';
@@ -187,6 +188,41 @@ export function updateTask(
   logAudit('task_updated', 'task', id, fields);
   if (fields.status) {
     logHive('task_updated', `Task status → ${fields.status}`, undefined, { taskId: id, status: fields.status });
+  }
+
+  if (fields.status === 'review') {
+    const task = getDb().prepare('SELECT * FROM tasks WHERE id = ?').get(id) as AppTask;
+    setImmediate(() => void applyHoldoutVerdict(id, task));
+  }
+}
+
+async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
+  let verdict;
+  try {
+    verdict = await runHoldoutReview(task);
+  } catch (err) {
+    logger.warn('holdout-reviewer: unexpected error (fail-open)', { taskId: id, err: String(err) });
+    updateTask(id, { status: 'done' });
+    return;
+  }
+
+  if (verdict.passed) {
+    updateTask(id, { status: 'done' });
+    return;
+  }
+
+  const maxRetries = task.max_retries ?? 3;
+  if (task.failure_count < maxRetries) {
+    updateTask(id, {
+      status:            'todo',
+      failure_count:     task.failure_count + 1,
+      reviewer_feedback: verdict.feedback,
+    });
+  } else {
+    updateTask(id, {
+      status:     'failed',
+      last_error: verdict.feedback,
+    });
   }
 }
 
