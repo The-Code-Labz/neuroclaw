@@ -689,6 +689,8 @@ function runMigrations(database: Database.Database): void {
     created_at        TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
   )`,
   'CREATE INDEX IF NOT EXISTS idx_downtime_started ON downtime_events(started_at)',
+  'ALTER TABLE tasks ADD COLUMN reviewer_feedback TEXT NOT NULL DEFAULT \'\'',
+  'ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
