@@ -90,7 +90,8 @@ export type HiveAction =
   | 'sessions_cleaned_up'
   | 'job_claimed'
   | 'job_done'
-  | 'job_failed';
+  | 'job_failed'
+  | 'task_recovered';
 
 export interface HiveEvent {
   id:         string;
