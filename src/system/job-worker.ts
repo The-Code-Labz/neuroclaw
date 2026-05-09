@@ -43,7 +43,7 @@ async function _pollOnce(): Promise<void> {
     if (job.type === 'background_agent') {
       result = await _runBackgroundAgent(JSON.parse(job.payload) as BackgroundAgentPayload);
     } else if (job.type === 'agent_task') {
-      result = await _runAgentTask(JSON.parse(job.payload) as AgentTaskPayload);
+      result = await _runAgentTask(JSON.parse(job.payload) as AgentTaskPayload, job.attempts, job.max_attempts);
     } else {
       result = await _runCronJob(JSON.parse(job.payload) as CronRunPayload);
     }
@@ -91,7 +91,7 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
   return response;
 }
 
-async function _runAgentTask(payload: AgentTaskPayload): Promise<string> {
+async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAttempts: number): Promise<string> {
   const { chatStream } = await import('../agent/alfred');
   const { updateTask } = await import('../system/task-manager');
 
@@ -116,7 +116,16 @@ async function _runAgentTask(payload: AgentTaskPayload): Promise<string> {
     );
     updateTask(payload.taskId, { status: 'done' });
   } catch (err) {
-    updateTask(payload.taskId, { status: 'todo' });
+    const error = err instanceof Error ? err.message : String(err);
+    const isLastAttempt = attempts >= maxAttempts;
+    const { getDb } = await import('../db');
+    const currentTask = getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?').get(payload.taskId) as { failure_count: number } | undefined;
+    const newFailureCount = (currentTask?.failure_count ?? 0) + 1;
+    updateTask(payload.taskId, {
+      status:        isLastAttempt ? 'failed' : 'todo',
+      failure_count: newFailureCount,
+      last_error:    isLastAttempt ? error : undefined,
+    });
     throw err;
   }
   return response;
