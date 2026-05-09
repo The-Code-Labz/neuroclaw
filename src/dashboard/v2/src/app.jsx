@@ -64,6 +64,14 @@ const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
   "page": "overview"
 }/*EDITMODE-END*/;
 
+const isStandalone = () =>
+  window.matchMedia('(display-mode: standalone)').matches ||
+  navigator.standalone === true;
+
+const getStoredServer = () => {
+  try { return JSON.parse(localStorage.getItem('nclaw_server') || 'null'); } catch { return null; }
+};
+
 const CommandPalette = ({ open, onClose, setActive }) => {
   const [q, setQ] = React.useState('');
   if (!open) return null;
@@ -132,6 +140,9 @@ const App = () => {
   }, []);
   
   const [cmd, setCmd] = React.useState(false);
+  const [serverConfig, setServerConfig] = React.useState(() =>
+    isStandalone() ? getStoredServer() : 'local'
+  );
   const [tweaks, setTweak] = window.useTweaks(TWEAK_DEFAULTS);
   // Re-render whenever live-data refreshes window.NC_DATA.
   const [, setDataTick] = React.useState(0);
@@ -184,6 +195,12 @@ const App = () => {
   }, []);
 
   React.useEffect(() => {
+    if (serverConfig && serverConfig !== 'local') {
+      window.__ncServer = serverConfig;
+    }
+  }, [serverConfig]);
+
+  React.useEffect(() => {
     const r = document.documentElement;
     r.style.setProperty('--neon', tweaks.accent);
     r.style.setProperty('--neon-2', tweaks.accent2);
@@ -192,6 +209,13 @@ const App = () => {
 
   const Page = PAGES[active]?.cmp || PAGES.overview.cmp;
   const label = PAGES[active]?.label || 'Overview';
+
+  if (serverConfig === null) {
+    return <ConnectScreen onConnected={(cfg) => {
+      window.__ncServer = cfg;
+      setServerConfig(cfg);
+    }} />;
+  }
 
   return (
     <>

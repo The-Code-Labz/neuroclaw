@@ -45,6 +45,10 @@
     --mono: 'JetBrains Mono', ui-monospace, monospace;
     --display: 'Space Grotesk', system-ui, sans-serif;
     --pixel: 'VT323', 'JetBrains Mono', monospace;
+
+    /* Chat page height — desktop default; overridden per breakpoint below */
+    --chat-h: calc(100vh - 56px - 32px - 32px);
+    --chat-min-h: 580px;
   }
 
   * { box-sizing: border-box; }
@@ -736,6 +740,12 @@
       border-right: 1px solid var(--line);
     }
   }
+  @media (max-width: 640px) {
+    .chat-layout .chat-sessions.mob-open {
+      top: calc(48px + env(safe-area-inset-top, 0px));
+      bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+    }
+  }
 
   /* Overview 3-column layout */
   .overview-3col {
@@ -889,7 +899,14 @@
   @media (max-width: 640px) {
     .mobile-bottom-nav { display: block; }
     .app .footer { display: none; }
-    .app .main { padding-bottom: 52px; }
+    /* !important beats inline style={{ padding: N }} from JSX */
+    .app .main { padding: 8px !important; padding-bottom: 52px !important; }
+    /* Direct height override for chat — beats cached JSX inline style too */
+    .chat-layout { height: calc(100dvh - 48px - 52px - 16px) !important; min-height: 0 !important; }
+    :root {
+      --chat-h: calc(100dvh - 48px - 52px - 16px);
+      --chat-min-h: 0px;
+    }
   }
   @media (max-width: 375px) {
     .mobile-bottom-nav {
@@ -900,7 +917,11 @@
       padding: 3px 6px;
     }
     .mobile-bottom-nav a svg { width: 16px; height: 16px; }
-    .app .main { padding-bottom: 48px; }
+    .app .main { padding: 8px !important; padding-bottom: 48px !important; }
+    .chat-layout { height: calc(100dvh - 48px - 48px - 16px) !important; }
+    :root {
+      --chat-h: calc(100dvh - 48px - 48px - 16px);
+    }
   }
 
   /* Safe area insets for notched devices (iPhone X, 11, 12, 13, 14, 15 etc.) */
@@ -955,27 +976,40 @@
       }
       
       /* Main content bottom padding for bottom nav */
-      .app .main { 
-        padding-bottom: calc(52px + env(safe-area-inset-bottom)); 
+      .app .main {
+        padding-bottom: calc(52px + env(safe-area-inset-bottom)) !important;
+      }
+      .chat-layout {
+        height: calc(100dvh - 48px - env(safe-area-inset-top, 0px) - 52px - env(safe-area-inset-bottom, 0px) - 16px) !important;
+        min-height: 0 !important;
+      }
+      :root {
+        --chat-h: calc(100dvh - 48px - env(safe-area-inset-top, 0px) - 52px - env(safe-area-inset-bottom, 0px) - 16px);
       }
     }
-    
+
     @media (max-width: 375px) {
       /* Smaller topbar on tiny phones but still account for safe area */
       .app {
         grid-template-rows: calc(44px + env(safe-area-inset-top)) 1fr 0 !important;
       }
-      
+
       .app .topbar {
         height: calc(44px + env(safe-area-inset-top)) !important;
       }
-      
-      .mobile-bottom-nav { 
-        height: calc(48px + env(safe-area-inset-bottom)); 
+
+      .mobile-bottom-nav {
+        height: calc(48px + env(safe-area-inset-bottom));
       }
-      
-      .app .main { 
-        padding-bottom: calc(48px + env(safe-area-inset-bottom)); 
+
+      .app .main {
+        padding-bottom: calc(48px + env(safe-area-inset-bottom)) !important;
+      }
+      .chat-layout {
+        height: calc(100dvh - 44px - env(safe-area-inset-top, 0px) - 48px - env(safe-area-inset-bottom, 0px) - 16px) !important;
+      }
+      :root {
+        --chat-h: calc(100dvh - 44px - env(safe-area-inset-top, 0px) - 48px - env(safe-area-inset-bottom, 0px) - 16px);
       }
     }
   }
@@ -1303,6 +1337,7 @@
 <script type="text/babel" src="src/page-automation.jsx"></script>
 <script type="text/babel" src="src/page-tasks.jsx"></script>
 <script type="text/babel" src="src/page-sessions.jsx"></script>
+<script type="text/babel" src="src/page-connect.jsx"></script>
 <script type="text/babel" src="src/page-terminal.jsx"></script>
 <script type="text/babel" src="src/page-memory.jsx"></script>
 <script type="text/babel" src="src/page-vault.jsx"></script>
