@@ -28,10 +28,12 @@ export interface AppTask {
   archived:       number;             // 0/1
   archived_at:    string | null;
   archived_by:    string | null;
-  failure_count:  number;
-  last_error:     string | null;
-  created_at:     string;
-  updated_at:     string;
+  failure_count:     number;
+  last_error:        string | null;
+  reviewer_feedback: string;
+  max_retries:       number;
+  created_at:        string;
+  updated_at:        string;
 }
 
 /**
@@ -147,8 +149,10 @@ export function updateTask(
     code_examples?:   unknown;
     archived?:        boolean;
     archived_by?:     string | null;
-    failure_count?:   number;
-    last_error?:      string | null;
+    failure_count?:      number;
+    last_error?:         string | null;
+    reviewer_feedback?:  string;
+    max_retries?:        number;
   },
 ): void {
   const sets: string[] = ["updated_at = datetime('now')"];
@@ -174,6 +178,8 @@ export function updateTask(
   if (fields.archived_by    !== undefined) { sets.push('archived_by = ?');    params.push(fields.archived_by); }
   if (fields.failure_count  !== undefined) { sets.push('failure_count = ?');  params.push(fields.failure_count); }
   if (fields.last_error     !== undefined) { sets.push('last_error = ?');     params.push(fields.last_error); }
+  if (fields.reviewer_feedback !== undefined) { sets.push('reviewer_feedback = ?'); params.push(fields.reviewer_feedback); }
+  if (fields.max_retries       !== undefined) { sets.push('max_retries = ?');       params.push(fields.max_retries); }
 
   if (sets.length === 1) return;
   params.push(id);
