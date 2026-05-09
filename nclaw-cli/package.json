@@ -6,7 +6,9 @@
     "nclaw": "dist/index.js"
   },
   "main": "dist/index.js",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
@@ -16,8 +18,13 @@
     "node": ">=20"
   },
   "devDependencies": {
-    "typescript": "^5.5.0",
+    "@types/node": "^20.0.0",
+    "@types/react": "^19.2.14",
     "tsx": "^4.0.0",
-    "@types/node": "^20.0.0"
+    "typescript": "^5.5.0"
+  },
+  "dependencies": {
+    "ink": "^3.2.0",
+    "react": "^19.2.6"
   }
 }
