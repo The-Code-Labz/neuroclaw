@@ -11,11 +11,12 @@ export interface RemoteAgent {
 }
 
 export interface DisplayEvent {
-  type:       'tool_call'  | 'tool_done' | 'step_start' | 'step_done' |
-              'plan'       | 'spawn_chunk' | 'spawn_done' | 'merge_start' |
-              'route'      | 'agent_message' | 'step_chunk';
-  tool?:      string;
-  args?:      Record<string, unknown>;
+  type:          'tool_call'  | 'tool_done' | 'step_start' | 'step_done' |
+                 'plan'       | 'spawn_chunk' | 'spawn_done' | 'merge_start' |
+                 'route'      | 'agent_message' | 'step_chunk';
+  tool?:         string;
+  toolCallId?:   string;
+  args?:         Record<string, unknown>;
   stepIndex?: number;
   task?:      string;
   agentName?: string;
@@ -151,14 +152,14 @@ export function chat(opts: ChatOptions): Promise<void> {
             reject(new Error(ev.message ?? 'agent error')); processing = false; return;
 
           } else if (ev.type === 'tool_call' && ev.toolCallId && ev.tool) {
-            opts.onDisplay?.({ type: 'tool_call', tool: ev.tool, args: ev.args });
+            opts.onDisplay?.({ type: 'tool_call', tool: ev.tool, toolCallId: ev.toolCallId, args: ev.args });
             try {
               const result = await executeToolCall(ev.tool, ev.args ?? {}, opts.onConfirm);
-              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool });
+              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool, toolCallId: ev.toolCallId });
               await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, result);
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
-              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool });
+              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool, toolCallId: ev.toolCallId });
               await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, JSON.stringify({ error: errMsg }));
             }
 

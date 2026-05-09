@@ -2,10 +2,11 @@ import { Box, Text } from 'ink';
 import type { RemoteAgent } from '../remote';
 
 export type ToolEntry = {
-  tool:        string;
-  label:       string;
-  status:      'running' | 'done' | 'error';
-  durationMs?: number;
+  tool:          string;
+  toolCallId?:   string;
+  label:         string;
+  status:        'running' | 'done' | 'error';
+  durationMs?:   number;
 };
 
 interface Props {
@@ -42,7 +43,7 @@ export default function Sidebar({ currentAgent, toolLog, agents, sessionId, host
 
       <SectionHeader label="Recent tools" />
       {toolLog.length === 0 && <Text dimColor>  —</Text>}
-      {toolLog.slice(-6).map((t, i) => {
+      {toolLog.slice(-8).map((t, i) => {
         const icon  = t.status === 'running' ? '⏳' : t.status === 'done' ? '✓' : '✗';
         const color = t.status === 'running' ? 'yellow' : t.status === 'done' ? 'green' : 'red';
         const dur   = t.durationMs != null ? ` ${(t.durationMs / 1000).toFixed(1)}s` : '';

@@ -54,8 +54,8 @@ export default function InputBar({
       return;
     }
 
-    if (key.upArrow   && value === '') { onScroll('up');   return; }
-    if (key.downArrow && value === '') { onScroll('down'); return; }
+    if (key.upArrow   && value === '' && !streaming) { onScroll('up');   return; }
+    if (key.downArrow && value === '' && !streaming) { onScroll('down'); return; }
 
     if (key.upArrow) {
       const next = Math.min(histIdx + 1, history.length - 1);
@@ -119,7 +119,7 @@ export default function InputBar({
         <Text color="blueBright">{streaming ? '⏳' : '›'} </Text>
         <Text>{value}</Text>
         {!streaming && <Text color="blueBright">█</Text>}
-        <Text dimColor>  {streaming ? 'working...' : '/agent · /help · Ctrl+C'}</Text>
+        <Text dimColor>  {streaming ? 'working...' : '/agent · /quit · Ctrl+C'}</Text>
       </Box>
     </Box>
   );

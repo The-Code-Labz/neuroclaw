@@ -94,17 +94,20 @@ export default function App({ cfg, agents: initialAgents }: Props) {
         onChunk:   appendChunk,
         onDisplay: (e: DisplayEvent) => {
           if (e.type === 'tool_call' && e.tool) {
-            const label = toolLabel(e.args ?? {});
-            toolTimers.current.set(e.tool, Date.now());
-            const entry: ToolEntry = { tool: e.tool, label, status: 'running' };
+            const label   = toolLabel(e.args ?? {});
+            const key     = e.toolCallId ?? e.tool;
+            toolTimers.current.set(key, Date.now());
+            const entry: ToolEntry = { tool: e.tool, toolCallId: e.toolCallId, label, status: 'running' };
             setToolLog(prev => [...prev.slice(-7), entry]);
             appendItem({ kind: 'tool_call', tool: e.tool, label });
           } else if (e.type === 'tool_done' && e.tool) {
-            const started    = toolTimers.current.get(e.tool);
+            const key        = e.toolCallId ?? e.tool;
+            const started    = toolTimers.current.get(key);
             const durationMs = started != null ? Date.now() - started : undefined;
-            toolTimers.current.delete(e.tool);
+            toolTimers.current.delete(key);
             setToolLog(prev => prev.map(t =>
-              t.tool === e.tool && t.status === 'running' ? { ...t, status: 'done', durationMs } : t,
+              (e.toolCallId ? t.toolCallId === e.toolCallId : t.tool === e.tool) && t.status === 'running'
+                ? { ...t, status: 'done', durationMs } : t,
             ));
             appendItem({ kind: 'tool_done', tool: e.tool, durationMs });
           }
@@ -116,7 +119,7 @@ export default function App({ cfg, agents: initialAgents }: Props) {
       if (msg === 'INVALID_TOKEN') { exit(); return; }
     } finally {
       setStreaming(false);
-      setPendingConfirm(null);
+      setPendingConfirm(prev => { prev?.resolve('no'); return null; });
     }
   }, [streaming, sessionId, currentAgent, cfg, context, handleConfirm, appendChunk, appendItem, exit]);
 
