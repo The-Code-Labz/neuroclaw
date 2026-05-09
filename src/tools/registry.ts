@@ -329,8 +329,8 @@ This is the fallback channel to contact the user — use it proactively when you
           const taskMsg = args.description ? `${args.title}\n\n${args.description}` : args.title;
           const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId);
           updateAgentMessageResponse(task.id, response);
-          updateTask(task.id, { status: 'done' });
-          return { ok: true, task_id: task.id, assigned_to: recipient.name, status: 'done', result: response };
+          updateTask(task.id, { status: 'review' });
+          return { ok: true, task_id: task.id, assigned_to: recipient.name, status: 'review', result: response };
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
           updateTask(task.id, { status: 'failed', last_error: errMsg, failure_count: 1 });
