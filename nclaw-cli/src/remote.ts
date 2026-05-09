@@ -1,7 +1,6 @@
 import https from 'https';
 import http from 'http';
 import { URL } from 'url';
-import readline from 'readline';
 import { executeToolCall } from './executor';
 
 export interface RemoteAgent {
@@ -11,16 +10,33 @@ export interface RemoteAgent {
   status: string;
 }
 
+export interface DisplayEvent {
+  type:       'tool_call'  | 'tool_done' | 'step_start' | 'step_done' |
+              'plan'       | 'spawn_chunk' | 'spawn_done' | 'merge_start' |
+              'route'      | 'agent_message' | 'step_chunk';
+  tool?:      string;
+  args?:      Record<string, unknown>;
+  stepIndex?: number;
+  task?:      string;
+  agentName?: string;
+  content?:   string;
+  steps?:     Array<{ index: number; task: string; agent: string }>;
+  fromName?:  string;
+  toName?:    string;
+  preview?:   string;
+}
+
 export interface ChatOptions {
-  url:        string;
-  token:      string;
-  message:    string;
-  sessionId?: string;
-  agentId?:   string;
-  context?:   string;
-  rl:         readline.Interface;
-  onChunk:    (chunk: string) => void;
-  onSession:  (sessionId: string) => void;
+  url:         string;
+  token:       string;
+  message:     string;
+  sessionId?:  string;
+  agentId?:    string;
+  context?:    string;
+  onConfirm:   (command: string) => Promise<import('./confirm').ConfirmResult>;
+  onChunk:     (chunk: string) => void;
+  onSession:   (sessionId: string) => void;
+  onDisplay?:  (e: DisplayEvent) => void;
 }
 
 type SSEEvent = {
@@ -31,6 +47,14 @@ type SSEEvent = {
   toolCallId?: string;
   tool?:       string;
   args?:       Record<string, unknown>;
+  stepIndex?:  number;
+  task?:       string;
+  agentName?:  string;
+  steps?:      Array<{ index: number; task: string; agent: string }>;
+  fromName?:   string;
+  toName?:     string;
+  preview?:    string;
+  result?:     string;
 };
 
 function httpLib(parsed: URL): typeof http | typeof https {
@@ -107,29 +131,53 @@ export function chat(opts: ChatOptions): Promise<void> {
       const eventQueue:     SSEEvent[] = [];
       let processing      = false;
 
-      // Process events sequentially so tool calls (which need await) don't race.
       async function drain(): Promise<void> {
         if (processing) return;
         processing = true;
         while (eventQueue.length > 0) {
           const ev = eventQueue.shift()!;
+
           if (ev.type === 'session' && ev.sessionId) {
             currentSession = ev.sessionId;
             opts.onSession(ev.sessionId);
+
           } else if (ev.type === 'chunk' && ev.content) {
             opts.onChunk(ev.content);
+
           } else if (ev.type === 'done') {
             resolve(); processing = false; return;
+
           } else if (ev.type === 'error') {
             reject(new Error(ev.message ?? 'agent error')); processing = false; return;
+
           } else if (ev.type === 'tool_call' && ev.toolCallId && ev.tool) {
+            opts.onDisplay?.({ type: 'tool_call', tool: ev.tool, args: ev.args });
             try {
-              const result = await executeToolCall(ev.tool, ev.args ?? {}, opts.rl);
+              const result = await executeToolCall(ev.tool, ev.args ?? {}, opts.onConfirm);
+              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool });
               await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, result);
             } catch (e) {
               const errMsg = e instanceof Error ? e.message : String(e);
+              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool });
               await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, JSON.stringify({ error: errMsg }));
             }
+
+          } else if (ev.type === 'step_start') {
+            opts.onDisplay?.({ type: 'step_start', stepIndex: ev.stepIndex, task: ev.task, agentName: ev.agentName });
+          } else if (ev.type === 'step_chunk') {
+            opts.onDisplay?.({ type: 'step_chunk', stepIndex: ev.stepIndex, agentName: ev.agentName, content: ev.content });
+          } else if (ev.type === 'step_done') {
+            opts.onDisplay?.({ type: 'step_done', stepIndex: ev.stepIndex, agentName: ev.agentName });
+          } else if (ev.type === 'plan') {
+            opts.onDisplay?.({ type: 'plan', steps: ev.steps });
+          } else if (ev.type === 'spawn_chunk') {
+            opts.onDisplay?.({ type: 'spawn_chunk', agentName: ev.agentName, content: ev.content });
+          } else if (ev.type === 'spawn_done') {
+            opts.onDisplay?.({ type: 'spawn_done', agentName: ev.agentName });
+          } else if (ev.type === 'merge_start') {
+            opts.onDisplay?.({ type: 'merge_start' });
+          } else if (ev.type === 'agent_message') {
+            opts.onDisplay?.({ type: 'agent_message', fromName: ev.fromName, toName: ev.toName, preview: ev.preview });
           }
         }
         processing = false;
