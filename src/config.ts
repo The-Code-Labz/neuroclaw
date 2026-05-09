@@ -186,6 +186,13 @@ export const config = {
       enabled: !!(process.env.OPENROUTER_API_KEY?.trim()),
     };
   },
+  get ollama() {
+    return {
+      baseURL: process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434/v1',
+      model:   process.env.OLLAMA_MODEL?.trim()   || 'llama3.2',
+      enabled: true, // no key required; offline server fails at chat time
+    };
+  },
   get claude() {
     const raw = (process.env.CLAUDE_BACKEND ?? 'claude-cli').trim().toLowerCase();
     const backend: 'claude-cli' | 'anthropic-api' =
