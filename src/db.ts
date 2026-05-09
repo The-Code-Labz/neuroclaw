@@ -416,7 +416,8 @@ function initSchema(database: Database.Database): void {
       install_command TEXT,
       features        TEXT DEFAULT '[]',
       tool_order      INTEGER DEFAULT 0,
-      created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
   `);
   logger.info('Database schema initialized');
@@ -3030,6 +3031,7 @@ export interface CliToolRecord {
   features:        string;
   tool_order:      number;
   created_at:      string;
+  updated_at:      string;
 }
 
 export function getCliTools(status?: string): CliToolRecord[] {
@@ -3038,6 +3040,10 @@ export function getCliTools(status?: string): CliToolRecord[] {
     return db.prepare('SELECT * FROM cli_tools WHERE status = ? ORDER BY tool_order DESC').all(status) as CliToolRecord[];
   }
   return db.prepare("SELECT * FROM cli_tools WHERE status != 'archived' ORDER BY tool_order DESC").all() as CliToolRecord[];
+}
+
+export function getCliTool(id: string): CliToolRecord | undefined {
+  return getDb().prepare('SELECT * FROM cli_tools WHERE id = ?').get(id) as CliToolRecord | undefined;
 }
 
 export function createCliTool(data: {
@@ -3072,14 +3078,14 @@ export function updateCliTool(
   fields: {
     name?: string;
     slug?: string;
-    description?: string;
+    description?: string | null;
     status?: string;
     install_command?: string | null;
     features?: string[];
     tool_order?: number;
   },
 ): void {
-  const sets: string[] = [];
+  const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const params: unknown[] = [];
 
   if (fields.name !== undefined)            { sets.push('name = ?');            params.push(fields.name); }
