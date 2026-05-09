@@ -87,6 +87,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [codexModels,     setCodexModels]     = React.useState([]);
   const [geminiModels,    setGeminiModels]    = React.useState([]);
   const [openrouterModels,setOpenrouterModels]= React.useState([]);
+  const [ollamaModels,    setOllamaModels]    = React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -117,7 +118,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, g, oCatalog, oLive] = await Promise.all([
+      const [v, a, c, g, oCatalog, oLive, olLive] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -125,6 +126,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         window.NC_API.get('/api/models?provider=openrouter').catch(() => []),
         // Also fetch live OpenRouter models directly from their API
         window.NC_API.get('/api/openrouter/models').catch(() => ({ models: [] })),
+        window.NC_API.get('/api/ollama/models').catch(() => ({ ok: false, models: [] })),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
@@ -148,7 +150,14 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         setOpenrouterModels(Array.isArray(oCatalog) ? oCatalog : []);
       }
       
-      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0) && liveModels.length === 0 && (!oCatalog || oCatalog.length === 0)) {
+      const olModels = (olLive?.models || []).map(m => ({
+        model_id: m.id,
+        tier: 'mid',
+        provider: 'ollama',
+        is_available: true,
+      }));
+      setOllamaModels(olModels);
+      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0) && liveModels.length === 0 && (!oCatalog || oCatalog.length === 0) && olModels.length === 0) {
         setModelsErr('all catalogs empty — try Refresh');
       }
     } catch (e) {
@@ -210,6 +219,21 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   }, [open, agent, fetchAllCatalogs]);
 
   const refreshCatalog = async () => {
+    if (provider === 'ollama') {
+      setModelsLoading(true);
+      try {
+        const res = await window.NC_API.get('/api/ollama/models');
+        const olModels = (res?.models || []).map(m => ({
+          model_id: m.id,
+          tier: 'mid',
+          provider: 'ollama',
+          is_available: true,
+        }));
+        setOllamaModels(olModels);
+      } catch (e) { console.warn('[AgentEditor] ollama refresh failed', e); }
+      finally { setModelsLoading(false); }
+      return;
+    }
     const apiProvider = provider === 'anthropic'   ? 'anthropic'
                       : provider === 'codex'       ? 'codex'
                       : provider === 'gemini'      ? 'gemini'
@@ -227,11 +251,13 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'codex'       ? codexModels
                             : provider === 'gemini'      ? geminiModels
                             : provider === 'openrouter'  ? openrouterModels
+                            : provider === 'ollama'      ? ollamaModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
                             : provider === 'codex'       ? 'Codex'
                             : provider === 'gemini'      ? 'Gemini'
                             : provider === 'openrouter'  ? 'OpenRouter'
+                            : provider === 'ollama'      ? 'Ollama'
                             :                              'VoidAI';
 
   if (!open) return null;
@@ -343,7 +369,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="openrouter">OpenRouter</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama (Local)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
