@@ -16,6 +16,7 @@ import {
   listMcpServers,
   listAnalystAlerts, dismissAnalystAlert,
   saveMessage,
+  getCliTools, createCliTool, updateCliTool, getCliTool,
   type SessionRecord, type MessageRecord,
 } from '../db';
 import { EventEmitter } from 'events';
@@ -27,6 +28,7 @@ import { getMemories, saveMemory } from '../memory/memory-service';
 import { getTasks, createTask, updateTask, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
+import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } from '../system/relay';
 import { registerStream, clearStream, stopStream } from '../system/stream-control';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
@@ -815,6 +817,30 @@ export function registerApiRoutes(app: Hono<any>): void {
         : { ok: false, error: (result.reason as Error)?.message ?? String(result.reason) },
     ]));
     return c.json({ ok: results.every(r => r.status === 'fulfilled'), refreshed, providers: await buildProviderSummaries() });
+  });
+
+  // ── CLI Tools ────────────────────────────────────────────────────────────
+  app.get('/api/cli-tools', (c) => {
+    const status = c.req.query('status');
+    return c.json(getCliTools(status || undefined));
+  });
+
+  app.post('/api/cli-tools', async (c) => {
+    let body: { name?: string; slug?: string; description?: string; status?: string; install_command?: string; features?: string[]; tool_order?: number };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    if (!body.name) return c.json({ error: 'name required' }, 400);
+    if (!body.slug) return c.json({ error: 'slug required' }, 400);
+    const tool = createCliTool(body as { name: string; slug: string; description?: string; status?: string; install_command?: string; features?: string[]; tool_order?: number });
+    return c.json(tool, 201);
+  });
+
+  app.patch('/api/cli-tools/:id', async (c) => {
+    const existing = getCliTool(c.req.param('id'));
+    if (!existing) return c.json({ error: 'Not found' }, 404);
+    let body: { name?: string; slug?: string; description?: string | null; status?: string; install_command?: string | null; features?: string[]; tool_order?: number };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    updateCliTool(c.req.param('id'), body);
+    return c.json(getCliTool(c.req.param('id')));
   });
 
   // ── Sessions / Messages ──────────────────────────────────────────────────
@@ -3417,9 +3443,23 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
     }
 
+    const toolRelay = c.req.header('x-tool-relay') === 'true';
+
     return streamSSE(c, async (stream) => {
       let clientGone = false;
       const markGone = () => { clientGone = true; };
+
+      // Register relay dispatch for this session so agents can call local tools.
+      if (toolRelay) {
+        setRelayDispatch(sessionId, async (toolCallId, tool, argsStr) => {
+          if (!clientGone) {
+            try {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'tool_call', toolCallId, tool, args: JSON.parse(argsStr || '{}') }) });
+            } catch { /* client gone */ }
+          }
+          return createPending(toolCallId);
+        });
+      }
 
       // Detect disconnect via the request's native AbortSignal (fires immediately
       // when the HTTP client drops the connection).
@@ -3527,8 +3567,17 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
         }
         clearInterval(keepalive);
+        if (toolRelay) clearRelayDispatch(sessionId);
       }); // end sessionQueueManager.enqueue
     });
+  });
+
+  app.post('/api/chat/tool-result', async (c) => {
+    const body = await c.req.json<{ toolCallId?: string; result?: string; sessionId?: string }>();
+    const { toolCallId, result } = body;
+    if (!toolCallId || result === undefined) return c.json({ ok: false, error: 'toolCallId and result required' }, 400);
+    const resolved = resolvePending(toolCallId, result);
+    return c.json({ ok: resolved });
   });
 
   // Note: Auth middleware is applied globally via app.use('/api/*', ...)
