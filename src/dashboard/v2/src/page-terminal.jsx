@@ -106,7 +106,7 @@ const CliToolsPanel = () => {
     setError(null);
     setLoading(true);
     fetch('/api/cli-tools', { credentials: 'same-origin' })
-      .then(r => r.json())
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
       .then(data => { setTools(Array.isArray(data) ? data : []); setLoading(false); })
       .catch(() => { setError('Failed to load tools'); setLoading(false); });
   };
@@ -139,16 +139,23 @@ const CliToolsPanel = () => {
           {error} — <span style={{ cursor: 'pointer', color: 'var(--neon)' }} onClick={load}>retry</span>
         </div>
       )}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))', gap: 16 }}>
-        {visible.map(tool => (
-          <CliToolCard key={tool.id} tool={{
-            ...tool,
-            tagline: tool.description,
-            features: (() => { try { return JSON.parse(tool.features || '[]'); } catch { return []; } })(),
-            install: tool.install_command,
-          }} />
-        ))}
-      </div>
+      {!loading && visible.length === 0 && !error && (
+        <div className="mono muted" style={{ fontSize: 11, paddingTop: 8 }}>
+          // no {filter === 'all' ? '' : filter + ' '}tools
+        </div>
+      )}
+      {visible.length > 0 && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))', gap: 16 }}>
+          {visible.map(tool => (
+            <CliToolCard key={tool.id} tool={{
+              ...tool,
+              tagline: tool.description,
+              features: (() => { try { return JSON.parse(tool.features || '[]'); } catch { return []; } })(),
+              install: tool.install_command,
+            }} />
+          ))}
+        </div>
+      )}
     </div>
   );
 };
