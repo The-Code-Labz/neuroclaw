@@ -1462,9 +1462,25 @@ This is the fallback channel to contact the user — use it proactively when you
       const { executeWorkflow } = await import('../workflows/executor');
       const found = findWorkflow(args.name);
       if (!found) return { error: `Workflow '${args.name}' not found. Use list_workflows to see available workflows.` };
-      const run = await executeWorkflow(found.workflow, args.input ?? '');
-      const outputs = JSON.parse(run.outputs) as Record<string, { output: string }>;
-      return { status: run.status, run_id: run.id, outputs };
+      let run;
+      try {
+        run = await executeWorkflow(found.workflow, args.input ?? '');
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+      if (run.status === 'paused') {
+        return {
+          status:          'paused',
+          run_id:          run.id,
+          paused_at_node:  run.paused_at_node,
+          action_required: 'Workflow paused awaiting approval. Use /workflow approve or /workflow reject to resume.',
+        };
+      }
+      const outputs = JSON.parse(run.outputs) as Record<string, { output: string; result?: unknown }>;
+      const truncated = Object.fromEntries(
+        Object.entries(outputs).map(([k, v]) => [k, { ...v, output: v.output.slice(0, 1000) }]),
+      );
+      return { status: run.status, run_id: run.id, outputs: truncated };
     },
   },
   {
