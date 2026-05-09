@@ -390,6 +390,22 @@ function initSchema(database: Database.Database): void {
       ts        INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_wf_events_run ON nclaw_workflow_events(run_id);
+
+    CREATE TABLE IF NOT EXISTS import_sessions (
+      id           TEXT PRIMARY KEY,
+      source       TEXT NOT NULL,
+      filename     TEXT NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'running',
+      total        INTEGER NOT NULL DEFAULT 0,
+      processed    INTEGER NOT NULL DEFAULT 0,
+      created      INTEGER NOT NULL DEFAULT 0,
+      skipped      INTEGER NOT NULL DEFAULT 0,
+      error        TEXT,
+      started_at   TEXT NOT NULL DEFAULT (datetime('now')),
+      finished_at  TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_import_sessions_started
+      ON import_sessions(started_at DESC);
   `);
   logger.info('Database schema initialized');
 }
@@ -2911,4 +2927,62 @@ export function addWorkflowEvent(runId: string, nodeId: string | null, type: str
 
 export function getWorkflowEvents(runId: string): Array<{ id: number; node_id: string | null; type: string; data: string; ts: number }> {
   return getDb().prepare('SELECT * FROM nclaw_workflow_events WHERE run_id = ? ORDER BY id ASC').all(runId) as Array<{ id: number; node_id: string | null; type: string; data: string; ts: number }>;
+}
+
+// ── Import Sessions ───────────────────────────────────────────────────────────
+
+export interface ImportSession {
+  id:          string;
+  source:      string;
+  filename:    string;
+  status:      'running' | 'done' | 'failed' | 'cancelled';
+  total:       number;
+  processed:   number;
+  created:     number;
+  skipped:     number;
+  error:       string | null;
+  started_at:  string;
+  finished_at: string | null;
+}
+
+export function createImportSession(
+  id: string, source: string, filename: string, total: number,
+): ImportSession {
+  getDb().prepare(`
+    INSERT INTO import_sessions (id, source, filename, total)
+    VALUES (?, ?, ?, ?)
+  `).run(id, source, filename, total);
+  return getImportSession(id)!;
+}
+
+export function getImportSession(id: string): ImportSession | null {
+  return getDb()
+    .prepare('SELECT * FROM import_sessions WHERE id = ?')
+    .get(id) as ImportSession | null;
+}
+
+export function listImportSessions(limit = 10): ImportSession[] {
+  return getDb()
+    .prepare('SELECT * FROM import_sessions ORDER BY started_at DESC LIMIT ?')
+    .all(limit) as ImportSession[];
+}
+
+export function updateImportProgress(
+  id: string, processed: number, created: number, skipped: number,
+): void {
+  getDb().prepare(`
+    UPDATE import_sessions SET processed = ?, created = ?, skipped = ? WHERE id = ?
+  `).run(processed, created, skipped, id);
+}
+
+export function finishImportSession(
+  id: string,
+  status: 'done' | 'failed' | 'cancelled',
+  error?: string,
+): void {
+  getDb().prepare(`
+    UPDATE import_sessions
+    SET status = ?, error = ?, finished_at = datetime('now')
+    WHERE id = ?
+  `).run(status, error ?? null, id);
 }
