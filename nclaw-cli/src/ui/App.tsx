@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { Box, useApp } from 'ink';
 import { chat, listAgents, RemoteAgent, DisplayEvent } from '../remote';
 import type { NclawConfig } from '../config';
@@ -38,7 +38,14 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   const [pendingAgentPick, setPendingAgentPick] = useState(false);
   const [error,            setError]            = useState<string | null>(null);
   const [context]                               = useState(() => scanTree(process.cwd()));
+  const [termRows, setTermRows]                 = useState(process.stdout.rows ?? 24);
   const toolTimers                              = useRef(new Map<string, number>());
+
+  useEffect(() => {
+    const onResize = () => setTermRows(process.stdout.rows ?? 24);
+    process.stdout.on('resize', onResize);
+    return () => { process.stdout.off('resize', onResize); };
+  }, []);
 
   const handleConfirm = useCallback((command: string): Promise<ConfirmResult> => {
     return new Promise(resolve => setPendingConfirm({ command, resolve }));
@@ -148,7 +155,7 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   }, [pendingConfirm]);
 
   return (
-    <Box flexDirection="column" height={process.stdout.rows}>
+    <Box flexDirection="column" height={termRows}>
       <Box flexDirection="row" flexGrow={1}>
         <ConversationPane
           messages={messages}

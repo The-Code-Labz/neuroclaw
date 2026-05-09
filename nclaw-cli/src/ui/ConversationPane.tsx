@@ -11,16 +11,35 @@ interface Props {
   agentName:        string;
 }
 
+function countLines(msg: Message): number {
+  let n = 2; // ┌ header + └─ footer
+  for (const item of msg.items) {
+    if (item.kind === 'text') {
+      n += Math.max(1, item.content.split('\n').length);
+    } else {
+      n += 1; // tool_call or tool_done is one line
+    }
+  }
+  return n + 1; // +1 for marginBottom={1}
+}
+
 export default function ConversationPane({
   messages, scrollOffset, pendingAgentPick, agents, cwd, agentName,
 }: Props) {
   const { stdout } = useStdout();
-  const availableRows = ((stdout?.rows) ?? 24) - 5;
-  const maxVisible    = Math.max(1, Math.floor(availableRows / 3));
+  // 2 header rows + 3 input bar rows (border + content + possible error line)
+  const available = Math.max(4, (stdout?.rows ?? 24) - 5);
 
-  const end     = Math.max(0, messages.length - scrollOffset);
-  const start   = Math.max(0, end - maxVisible);
-  const visible = messages.slice(start, end);
+  const end = Math.max(0, messages.length - scrollOffset);
+  let start = end;
+  let used  = 0;
+  while (start > 0) {
+    const h = countLines(messages[start - 1]!);
+    if (used + h > available) break;
+    used += h;
+    start--;
+  }
+  const visible = messages.slice(start, end || undefined);
 
   return (
     <Box flexDirection="column" flexGrow={1} paddingX={1}>
@@ -48,7 +67,7 @@ export default function ConversationPane({
 
       {scrollOffset > 0 && (
         <Box>
-          <Text dimColor>↑ {scrollOffset} more below · ↓ to scroll down</Text>
+          <Text dimColor>{scrollOffset} newer msg below — ↓ to scroll down</Text>
         </Box>
       )}
     </Box>
