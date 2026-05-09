@@ -1451,11 +1451,11 @@ This is the fallback channel to contact the user — use it proactively when you
     description: 'Run a named YAML workflow. Returns the final run status and per-node outputs. If status is "paused", the workflow is awaiting approval — check run_id and action_required for resume instructions.',
     schema:      z.object({
       name:  z.string().describe('Workflow name, e.g. "code-review", "ship"'),
-      input: z.string().optional().describe('Optional input text passed to the workflow'),
+      input: z.string().optional().describe('Optional context string stored with the run record (not interpolated as $INPUT in workflow nodes)'),
     }),
     shape: {
       name:  z.string().describe('Workflow name, e.g. "code-review", "ship"'),
-      input: z.string().optional().describe('Optional input text passed to the workflow'),
+      input: z.string().optional().describe('Optional context string stored with the run record (not interpolated as $INPUT in workflow nodes)'),
     },
     handler: async (args: { name: string; input?: string }, _ctx) => {
       const { findWorkflow }    = await import('../workflows/discovery');
@@ -1492,7 +1492,7 @@ This is the fallback channel to contact the user — use it proactively when you
     name:        'list_workflows',
     description: 'List all available YAML workflows with their names and descriptions.',
     schema:      z.object({}),
-    shape:       {},
+    shape:       {} as Record<string, never>,
     handler: async (_args, _ctx) => {
       const { discoverWorkflows } = await import('../workflows/discovery');
       const all = discoverWorkflows();
