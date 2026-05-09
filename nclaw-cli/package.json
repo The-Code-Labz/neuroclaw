@@ -11,7 +11,7 @@
   ],
   "scripts": {
     "build": "tsc",
-    "dev": "tsx src/index.ts",
+    "dev": "tsx src/index.tsx",
     "typecheck": "tsc --noEmit"
   },
   "engines": {
