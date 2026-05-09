@@ -25,6 +25,10 @@ import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageS
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, type ParsedLogLine } from '../utils/logger';
 import { getMemories, saveMemory } from '../memory/memory-service';
+import {
+  startImport, cancelImport, importEvents,
+} from '../memory/memory-importer';
+import { listImportSessions, getImportSession } from '../db';
 import { getTasks, createTask, updateTask, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
@@ -1328,6 +1332,104 @@ export function registerApiRoutes(app: Hono<any>): void {
          AND created_at > datetime('now','-1 day')
     `).get() as { n: number }).n;
     return c.json({ total, byType, lastHour, lastDay, cappedHour, compactedDay });
+  });
+
+  // ── Memory Import ──────────────────────────────────────────────────────────
+
+  app.post('/api/memory/import', async (c) => {
+    const ct = c.req.header('content-type') ?? '';
+    if (!ct.includes('multipart/form-data')) {
+      return c.json({ error: 'expected multipart/form-data with "file" and "source" fields' }, 400);
+    }
+    let form: FormData;
+    try { form = await c.req.formData(); } catch { return c.json({ error: 'invalid form data' }, 400); }
+
+    const file   = form.get('file');
+    const source = (form.get('source') as string | null)?.trim();
+    if (!(file instanceof File)) return c.json({ error: 'missing "file" field' }, 400);
+    if (!source || !['chatgpt', 'claude_code', 'gemini', 'generic'].includes(source)) {
+      return c.json({ error: 'source must be one of: chatgpt, claude_code, gemini, generic' }, 400);
+    }
+
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const result = await startImport(buffer, source as 'chatgpt' | 'claude_code' | 'gemini' | 'generic', file.name);
+    if (!result.ok) return c.json({ error: result.reason }, result.httpStatus as 400 | 409 | 413);
+    return c.json({ importId: result.importId }, 201);
+  });
+
+  app.get('/api/memory/import/watch/:importId', (c) => {
+    const importId = c.req.param('importId');
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      c.req.raw.signal.addEventListener('abort', () => { closed = true; }, { once: true });
+
+      // Send current snapshot immediately (handles page-refresh reconnects).
+      const session = getImportSession(importId);
+      if (session) {
+        if (session.status === 'done') {
+          await stream.writeSSE({ event: 'done', data: JSON.stringify({ created: session.created, skipped: session.skipped, total: session.total }) });
+          return;
+        }
+        if (session.status === 'failed') {
+          await stream.writeSSE({ event: 'failed', data: JSON.stringify({ error: session.error }) });
+          return;
+        }
+        if (session.status === 'cancelled') {
+          await stream.writeSSE({ event: 'done', data: JSON.stringify({ cancelled: true }) });
+          return;
+        }
+        await stream.writeSSE({ event: 'progress', data: JSON.stringify({ processed: session.processed, total: session.total, created: session.created, skipped: session.skipped, status: 'running' }) });
+      }
+
+      // Subscribe to live progress events.
+      const onProgress = async (data: object) => {
+        if (closed) return;
+        try { await stream.writeSSE({ event: 'progress', data: JSON.stringify(data) }); } catch { closed = true; }
+      };
+      const onDone = async (data: object) => {
+        if (closed) return;
+        try {
+          const hasError = (data as Record<string, unknown>).error;
+          await stream.writeSSE({ event: hasError ? 'failed' : 'done', data: JSON.stringify(data) });
+        } catch { /* client gone */ }
+        closed = true;
+      };
+
+      importEvents.on(importId, onProgress);
+      importEvents.once(`${importId}:done`, onDone);
+
+      // Keep the stream open until the import finishes or client disconnects.
+      const keepalive = setInterval(async () => {
+        if (closed) { clearInterval(keepalive); return; }
+        try { await stream.writeln(':'); } catch { closed = true; clearInterval(keepalive); }
+      }, 15_000);
+
+      // Spin until closed.
+      await new Promise<void>((resolve) => {
+        const check = setInterval(() => { if (closed) { clearInterval(check); resolve(); } }, 200);
+        importEvents.once(`${importId}:done`, () => { clearInterval(check); resolve(); });
+      });
+
+      clearInterval(keepalive);
+      importEvents.off(importId, onProgress);
+      importEvents.off(`${importId}:done`, onDone);
+    });
+  });
+
+  app.get('/api/memory/import/:importId', (c) => {
+    const session = getImportSession(c.req.param('importId'));
+    if (!session) return c.json({ error: 'not found' }, 404);
+    return c.json(session);
+  });
+
+  app.delete('/api/memory/import/:importId', (c) => {
+    const ok = cancelImport(c.req.param('importId'));
+    if (!ok) return c.json({ error: 'import not found or not running' }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.get('/api/memory/imports', (c) => {
+    return c.json(listImportSessions(10));
   });
 
   app.get('/api/memory/hive', (c) => {
