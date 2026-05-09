@@ -1,10 +1,10 @@
 import fs from 'fs';
 import path from 'path';
-import { execFile } from 'child_process';
-import readline from 'readline';
-import { askConfirm } from './confirm';
+import { execFile, spawn } from 'child_process';
+import type { ConfirmResult } from './confirm';
 
 const CWD = process.cwd();
+const sessionApproved = new Set<string>();
 
 function safePath(p: string): string {
   const resolved = path.resolve(CWD, p);
@@ -15,9 +15,9 @@ function safePath(p: string): string {
 }
 
 export async function executeToolCall(
-  tool:  string,
-  args:  Record<string, unknown>,
-  rl:    readline.Interface,
+  tool:      string,
+  args:      Record<string, unknown>,
+  onConfirm: (command: string) => Promise<ConfirmResult>,
 ): Promise<string> {
   switch (tool) {
     case 'fs_read': {
@@ -39,11 +39,20 @@ export async function executeToolCall(
     }
 
     case 'bash_run': {
-      const cmd = args['command'] as string;
-      const ok  = await askConfirm(`\n  [bash] ${cmd}\n  Run? [y/N] `, rl);
-      if (!ok) return JSON.stringify({ error: 'user denied' });
+      const cmd        = args['command'] as string;
+      const isBackground = /&\s*$/.test(cmd);
+      if (!sessionApproved.has('bash_run')) {
+        const answer = await onConfirm(cmd);
+        if (answer === 'always') sessionApproved.add('bash_run');
+        else if (answer === 'no') return JSON.stringify({ error: 'user denied' });
+      }
+      if (isBackground) {
+        const child = spawn('bash', ['-c', cmd], { cwd: CWD, stdio: 'ignore', detached: true });
+        child.unref();
+        return JSON.stringify({ stdout: '[started in background]', stderr: '', exit_code: 0 });
+      }
       return new Promise((resolve) => {
-        execFile('bash', ['-c', cmd], { cwd: CWD, timeout: 30_000 }, (err, stdout, stderr) => {
+        execFile('bash', ['-c', cmd], { cwd: CWD, timeout: 120_000 }, (err, stdout, stderr) => {
           resolve(JSON.stringify({ stdout, stderr, exit_code: err?.code ?? 0 }));
         });
       });
