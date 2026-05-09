@@ -16,7 +16,7 @@
     "skills:add": "sh -c 'npx skills add \"$@\" && npm run skills:sync' --",
     "mcp:stdio": "tsx src/mcp/stdio-server.ts",
     "mcp:stdio:built": "node dist/mcp/stdio-server.js",
-    "build": "tsc",
+    "build": "tsc && mkdir -p dist/workflows/defaults && cp src/workflows/defaults/*.yaml dist/workflows/defaults/",
     "start": "node dist/index.js",
     "check:claude": "tsx src/diagnostics/claude-check.ts",
     "check:memory": "tsx src/diagnostics/memory-check.ts",
