@@ -1407,7 +1407,6 @@ export function registerApiRoutes(app: Hono<any>): void {
       // Spin until closed.
       await new Promise<void>((resolve) => {
         const check = setInterval(() => { if (closed) { clearInterval(check); resolve(); } }, 200);
-        importEvents.once(`${importId}:done`, () => { clearInterval(check); resolve(); });
       });
 
       clearInterval(keepalive);
