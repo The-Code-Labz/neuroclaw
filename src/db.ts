@@ -406,6 +406,18 @@ function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_import_sessions_started
       ON import_sessions(started_at DESC);
+
+    CREATE TABLE IF NOT EXISTS cli_tools (
+      id              TEXT PRIMARY KEY,
+      name            TEXT NOT NULL,
+      slug            TEXT NOT NULL UNIQUE,
+      description     TEXT,
+      status          TEXT NOT NULL DEFAULT 'planned',
+      install_command TEXT,
+      features        TEXT DEFAULT '[]',
+      tool_order      INTEGER DEFAULT 0,
+      created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
   `);
   logger.info('Database schema initialized');
 }
@@ -1051,6 +1063,25 @@ function seedDefaultData(database: Database.Database): void {
     'Background task manager — monitors stalled tasks and escalates intelligently',
     'Sentinel',
   );
+
+  // Seed default CLI tools (idempotent)
+  const insertTool = database.prepare(
+    `INSERT OR IGNORE INTO cli_tools (id, name, slug, description, status, install_command, features, tool_order)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  insertTool.run('cli-tool-code', 'nrclw code', 'code',
+    'Claude Code, powered by NeuroClaw agents', 'building',
+    'npm install -g @neuroclaw/code',
+    JSON.stringify(['AI pair programming via your agents', 'Tool use, file edits, shell access', '@Agent delegation mid-session']),
+    20);
+  insertTool.run('cli-tool-boilerplates', 'nrclw boilerplates', 'boilerplates',
+    'Docker Compose templates via agent', 'planned', null,
+    JSON.stringify(['Browse agent-managed template library', 'Select app, agent generates all config files', 'Auto-generated .env guide and deploy docs']),
+    10);
+  insertTool.run('cli-tool-setup', 'nrclw setup', 'setup',
+    'Easy project setup wizard for new NeuroClaw deployments', 'planned', null,
+    JSON.stringify(['Interactive .env builder', 'One-command install', 'Health checks']),
+    5);
 }
 
 // ── Agent CRUD ───────────────────────────────────────────────────────────────
@@ -2985,4 +3016,81 @@ export function finishImportSession(
     SET status = ?, error = ?, finished_at = datetime('now')
     WHERE id = ?
   `).run(status, error ?? null, id);
+}
+
+// ── CLI Tools ─────────────────────────────────────────────────────────────────
+
+export interface CliToolRecord {
+  id:              string;
+  name:            string;
+  slug:            string;
+  description:     string | null;
+  status:          string;
+  install_command: string | null;
+  features:        string;
+  tool_order:      number;
+  created_at:      string;
+}
+
+export function getCliTools(status?: string): CliToolRecord[] {
+  const db = getDb();
+  if (status) {
+    return db.prepare('SELECT * FROM cli_tools WHERE status = ? ORDER BY tool_order DESC').all(status) as CliToolRecord[];
+  }
+  return db.prepare("SELECT * FROM cli_tools WHERE status != 'archived' ORDER BY tool_order DESC").all() as CliToolRecord[];
+}
+
+export function createCliTool(data: {
+  name: string;
+  slug: string;
+  description?: string;
+  status?: string;
+  install_command?: string;
+  features?: string[];
+  tool_order?: number;
+}): CliToolRecord {
+  const id = randomUUID();
+  const db = getDb();
+  db.prepare(`
+    INSERT INTO cli_tools (id, name, slug, description, status, install_command, features, tool_order)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    data.name,
+    data.slug,
+    data.description ?? null,
+    data.status ?? 'planned',
+    data.install_command ?? null,
+    JSON.stringify(data.features ?? []),
+    data.tool_order ?? 0,
+  );
+  return db.prepare('SELECT * FROM cli_tools WHERE id = ?').get(id) as CliToolRecord;
+}
+
+export function updateCliTool(
+  id: string,
+  fields: {
+    name?: string;
+    slug?: string;
+    description?: string;
+    status?: string;
+    install_command?: string | null;
+    features?: string[];
+    tool_order?: number;
+  },
+): void {
+  const sets: string[] = [];
+  const params: unknown[] = [];
+
+  if (fields.name !== undefined)            { sets.push('name = ?');            params.push(fields.name); }
+  if (fields.slug !== undefined)            { sets.push('slug = ?');            params.push(fields.slug); }
+  if (fields.description !== undefined)     { sets.push('description = ?');     params.push(fields.description); }
+  if (fields.status !== undefined)          { sets.push('status = ?');          params.push(fields.status); }
+  if (fields.install_command !== undefined) { sets.push('install_command = ?'); params.push(fields.install_command); }
+  if (fields.features !== undefined)        { sets.push('features = ?');        params.push(JSON.stringify(fields.features)); }
+  if (fields.tool_order !== undefined)      { sets.push('tool_order = ?');      params.push(fields.tool_order); }
+
+  if (sets.length === 0) return;
+  params.push(id);
+  getDb().prepare(`UPDATE cli_tools SET ${sets.join(', ')} WHERE id = ?`).run(...params);
 }
