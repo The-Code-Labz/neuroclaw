@@ -174,6 +174,16 @@ const App = () => {
   }, []);
 
   React.useEffect(() => {
+    const handler = (e) => {
+      e.preventDefault();
+      window.__pwaInstallPrompt = e;
+      window.dispatchEvent(new Event('pwa-install-available'));
+    };
+    window.addEventListener('beforeinstallprompt', handler);
+    return () => window.removeEventListener('beforeinstallprompt', handler);
+  }, []);
+
+  React.useEffect(() => {
     const r = document.documentElement;
     r.style.setProperty('--neon', tweaks.accent);
     r.style.setProperty('--neon-2', tweaks.accent2);

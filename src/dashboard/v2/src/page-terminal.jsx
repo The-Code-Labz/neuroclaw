@@ -160,6 +160,58 @@ const CliToolsPanel = () => {
   );
 };
 
+const InstallAppButton = () => {
+  const [showModal, setShowModal] = React.useState(false);
+
+  const install = () => {
+    if (window.__pwaInstallPrompt) {
+      window.__pwaInstallPrompt.prompt();
+      window.__pwaInstallPrompt.userChoice.then(() => { window.__pwaInstallPrompt = null; });
+    } else {
+      setShowModal(true);
+    }
+  };
+
+  return (
+    <>
+      <div onClick={install}
+        style={{
+          padding: '4px 10px', fontFamily: 'var(--mono)', fontSize: 10, cursor: 'pointer',
+          color: 'var(--neon)', border: '1px solid rgba(0,183,255,0.3)', borderRadius: 3,
+          background: 'rgba(0,183,255,0.08)',
+        }}>
+        ⬇ install app
+      </div>
+      {showModal && (
+        <div className="modal-back" onClick={() => setShowModal(false)}>
+          <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: 420 }}>
+            <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line-soft)' }}>
+              <div className="label-tiny neonc">INSTALL NEUROCLAW PWA</div>
+            </div>
+            <div style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 14, fontFamily: 'var(--mono)' }}>
+              <div>
+                <div className="label" style={{ marginBottom: 4 }}>Chrome / Edge</div>
+                <div className="muted" style={{ fontSize: 11 }}>Click the install icon (⊕) in the address bar, or open browser Settings → Install NeuroClaw.</div>
+              </div>
+              <div>
+                <div className="label" style={{ marginBottom: 4 }}>Safari — iOS</div>
+                <div className="muted" style={{ fontSize: 11 }}>Tap the Share icon → Add to Home Screen.</div>
+              </div>
+              <div>
+                <div className="label" style={{ marginBottom: 4 }}>Safari — macOS</div>
+                <div className="muted" style={{ fontSize: 11 }}>File menu → Add to Dock.</div>
+              </div>
+              <div style={{ paddingTop: 4, borderTop: '1px solid var(--line-soft)', color: 'var(--muted)', fontSize: 10 }}>
+                Once installed, open the app on any device and use Remote Control to connect.
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
 const makeTabId = () => Math.random().toString(36).slice(2, 8);
 
 const TerminalMessage = ({ msg, agentName }) => {
@@ -490,8 +542,9 @@ const Terminal = () => {
               style={{ padding: '8px 12px', color: 'var(--neon)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
               + new
             </div>
-            <div style={{ marginLeft: 'auto', padding: '0 12px', display: 'flex', alignItems: 'center' }}>
+            <div style={{ marginLeft: 'auto', padding: '0 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>⌘K cmd</span>
+              <InstallAppButton />
             </div>
           </div>
 
