@@ -1448,7 +1448,7 @@ This is the fallback channel to contact the user — use it proactively when you
   },
   {
     name:        'run_workflow',
-    description: 'Run a named YAML workflow. Returns the final run status and per-node outputs.',
+    description: 'Run a named YAML workflow. Returns the final run status and per-node outputs. If status is "paused", the workflow is awaiting approval — check run_id and action_required for resume instructions.',
     schema:      z.object({
       name:  z.string().describe('Workflow name, e.g. "code-review", "ship"'),
       input: z.string().optional().describe('Optional input text passed to the workflow'),
@@ -1461,7 +1461,7 @@ This is the fallback channel to contact the user — use it proactively when you
       const { findWorkflow }    = await import('../workflows/discovery');
       const { executeWorkflow } = await import('../workflows/executor');
       const found = findWorkflow(args.name);
-      if (!found) return { error: `Workflow '${args.name}' not found. Use list_workflows to see available workflows.` };
+      if (!found) return { ok: false, error: `Workflow '${args.name}' not found. Use list_workflows to see available workflows.` };
       let run;
       try {
         run = await executeWorkflow(found.workflow, args.input ?? '');
@@ -1476,7 +1476,12 @@ This is the fallback channel to contact the user — use it proactively when you
           action_required: 'Workflow paused awaiting approval. Use /workflow approve or /workflow reject to resume.',
         };
       }
-      const outputs = JSON.parse(run.outputs) as Record<string, { output: string; result?: unknown }>;
+      let outputs: Record<string, { output: string; result?: unknown }>;
+      try {
+        outputs = JSON.parse(run.outputs) as Record<string, { output: string; result?: unknown }>;
+      } catch {
+        return { ok: false, error: 'Failed to parse workflow outputs from database.' };
+      }
       const truncated = Object.fromEntries(
         Object.entries(outputs).map(([k, v]) => [k, { ...v, output: v.output.slice(0, 1000) }]),
       );
