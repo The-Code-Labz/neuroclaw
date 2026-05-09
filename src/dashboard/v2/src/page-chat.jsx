@@ -423,7 +423,7 @@ const Chat = () => {
   const [mobSessionsOpen, setMobSessionsOpen] = React.useState(false);
 
   return (
-    <div className="chat-layout" style={{ height: 'calc(100vh - 56px - 32px - 32px)', minHeight: 580 }}>
+    <div className="chat-layout" style={{ height: 'var(--chat-h)', minHeight: 'var(--chat-min-h)' }}>
       {/* Mobile toggle for sessions panel */}
       <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(!mobSessionsOpen)} 
               style={{ position: 'absolute', top: 70, left: 12, zIndex: 110, display: 'none' }}>
@@ -479,6 +479,19 @@ const Chat = () => {
           <select className="nc-select" value={activeAgent || ''} onChange={e => setActiveAgent(e.target.value)} style={{ width: 160 }}>
             {AGENTS.map(a => <option key={a.id} value={a.id}>@{a.name}</option>)}
           </select>
+          <button
+            className="nc-btn ghost"
+            style={{ padding: '5px 11px', fontSize: 11, whiteSpace: 'nowrap' }}
+            title="Open Chat Mode in new tab"
+            onClick={() => {
+              const t = new URLSearchParams(location.search).get('token')
+                     || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
+                     || '';
+              window.open('/chat-mode' + (t ? '?token=' + t : ''), '_blank');
+            }}
+          >
+            ⚡ Chat Mode
+          </button>
         </div>
 
         <div ref={scrollRef} style={{ flex: 1, overflow: 'auto', padding: '16px 20px' }}>
