@@ -42,10 +42,10 @@ const MemoryImport = () => {
     try {
       const res  = await fetch(`/api/memory/import?token=${TOKEN}`, { method: 'POST', body: form });
       const json = await res.json();
-      if (!res.ok) { setError(json.error || 'Upload failed'); setStatus('failed'); return; }
+      if (!res.ok) { setError(json.error || 'Upload failed'); setStatus('failed'); loadPast(); return; }
       importId = json.importId;
       setActiveId(importId);
-    } catch (e) { setError(String(e)); setStatus('failed'); return; }
+    } catch (e) { setError(String(e)); setStatus('failed'); loadPast(); return; }
 
     const es = new EventSource(`/api/memory/import/watch/${importId}?token=${TOKEN}`);
     esRef.current = es;
