@@ -16,6 +16,7 @@ import {
 } from '../db';
 import { chatStream } from '../agent/alfred';
 import { logHive } from './hive-mind';
+import { updateTask } from './task-manager';
 import { logger } from '../utils/logger';
 import { sendAlert } from './alert-dispatcher';
 
@@ -338,7 +339,19 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     }
     const agent = getAgentById(agentId);
     if (!agent || agent.status !== 'active') {
-      logger.debug('sentinel: stale task agent inactive, skipping', { taskId: task.id, agentId });
+      try {
+        updateTask(task.id, { status: 'todo', agent_id: null });
+        getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
+        logHive(
+          'orphaned_doing_task_requeued',
+          `Sentinel reset task "${task.title}" to todo — agent ${agentId} is inactive/deleted`,
+          undefined,
+          { taskId: task.id, previousAgentId: agentId, source: 'sentinel' },
+        );
+        logger.info('sentinel: orphaned task reset to todo', { taskId: task.id, agentId });
+      } catch (err) {
+        logger.warn('sentinel: failed to reset orphaned task', { taskId: task.id, error: (err as Error).message });
+      }
       return false;
     }
     await checkInWithAgent(task, agent, state);
