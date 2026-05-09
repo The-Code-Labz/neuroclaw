@@ -1446,6 +1446,42 @@ This is the fallback channel to contact the user — use it proactively when you
       `).all(hours);
     },
   },
+  {
+    name:        'run_workflow',
+    description: 'Run a named YAML workflow. Returns the final run status and per-node outputs.',
+    schema:      z.object({
+      name:  z.string().describe('Workflow name, e.g. "code-review", "ship"'),
+      input: z.string().optional().describe('Optional input text passed to the workflow'),
+    }),
+    shape: {
+      name:  z.string().describe('Workflow name, e.g. "code-review", "ship"'),
+      input: z.string().optional().describe('Optional input text passed to the workflow'),
+    },
+    handler: async (args: { name: string; input?: string }, _ctx) => {
+      const { findWorkflow }    = await import('../workflows/discovery');
+      const { executeWorkflow } = await import('../workflows/executor');
+      const found = findWorkflow(args.name);
+      if (!found) return { error: `Workflow '${args.name}' not found. Use list_workflows to see available workflows.` };
+      const run = await executeWorkflow(found.workflow, args.input ?? '');
+      const outputs = JSON.parse(run.outputs) as Record<string, { output: string }>;
+      return { status: run.status, run_id: run.id, outputs };
+    },
+  },
+  {
+    name:        'list_workflows',
+    description: 'List all available YAML workflows with their names and descriptions.',
+    schema:      z.object({}),
+    shape:       {},
+    handler: async (_args, _ctx) => {
+      const { discoverWorkflows } = await import('../workflows/discovery');
+      const all = discoverWorkflows();
+      return Array.from(all.values()).map(r => ({
+        name:        r.workflow.name,
+        description: r.workflow.description ?? '',
+        source:      r.source,
+      }));
+    },
+  },
 ];
 
 // Internal serializers — keep the wire shape consistent across find_*/manage_*.
