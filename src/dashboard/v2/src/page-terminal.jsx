@@ -258,8 +258,8 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
   const [draft,      setDraft]      = React.useState('');
   const [history,    setHistory]    = React.useState([]);
   const [historyIdx, setHistoryIdx] = React.useState(-1);
-  const [wsState,    setWsState]    = React.useState('connecting');
-  const [sessionId,  setSessionId]  = React.useState(null);
+  const [wsState,        setWsState]        = React.useState('connecting');
+  const [activeSessionId, setActiveSessionId] = React.useState(null);
   const wsRef     = React.useRef(null);
   const inputRef  = React.useRef(null);
   const scrollRef = React.useRef(null);
@@ -271,8 +271,8 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
 
   React.useEffect(() => {
     const host  = remoteUrl ? new URL(remoteUrl).host : location.host;
-    const proto = (remoteUrl ? remoteUrl.startsWith('https') : location.protocol === 'https:') ? 'wss' : 'ws';
-    const sessionParam = sessionId ? `&session=${encodeURIComponent(sessionId)}` : '';
+    const proto = (remoteUrl ? remoteUrl.startsWith('https:') : location.protocol === 'https:') ? 'wss' : 'ws';
+    const sessionParam = (sessionId || activeSessionId) ? `&session=${encodeURIComponent(sessionId || activeSessionId)}` : '';
     const tokenParam   = remoteToken ? `&token=${encodeURIComponent(remoteToken)}` : '';
     const url = `${proto}://${host}/api/terminal?agent=${agentId}${sessionParam}${tokenParam}`;
     let destroyed = false;
@@ -291,7 +291,7 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
         let msg;
         try { msg = JSON.parse(e.data); } catch { return; }
 
-        if (msg.type === 'session') { setSessionId(msg.sessionId); return; }
+        if (msg.type === 'session') { setActiveSessionId(msg.sessionId); return; }
         if (msg.type === 'pong' || msg.type === 'agent') return;
 
         if (msg.type === 'route') {
@@ -408,7 +408,7 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
       <div style={{ padding: '6px 16px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
         <span style={{ width: 6, height: 6, borderRadius: '50%', background: dotColor, flexShrink: 0, display: 'inline-block' }} />
         <span className="mono muted" style={{ fontSize: 10 }}>
-          {sessionId ? `session ${sessionId.slice(0, 8)}` : 'connecting...'}
+          {(activeSessionId || sessionId) ? `session ${(activeSessionId || sessionId).slice(0, 8)}` : 'connecting...'}
         </span>
       </div>
       <div ref={scrollRef} style={{ flex: 1, overflowY: 'auto', padding: '12px 16px', fontFamily: 'var(--mono)', fontSize: 12, display: 'flex', flexDirection: 'column' }}>
