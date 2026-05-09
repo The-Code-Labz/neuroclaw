@@ -253,7 +253,7 @@ const TerminalMessage = ({ msg, agentName }) => {
   );
 };
 
-const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => {
+const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteToken, active, onWsStateChange }) => {
   const [messages,   setMessages]   = React.useState([]);
   const [draft,      setDraft]      = React.useState('');
   const [history,    setHistory]    = React.useState([]);
@@ -270,8 +270,11 @@ const TerminalTab = ({ tabId, agentId, agentName, active, onWsStateChange }) => 
   };
 
   React.useEffect(() => {
-    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url   = `${proto}://${location.host}/api/terminal?agent=${agentId}`;
+    const host  = remoteUrl ? new URL(remoteUrl).host : location.host;
+    const proto = (remoteUrl ? remoteUrl.startsWith('https') : location.protocol === 'https:') ? 'wss' : 'ws';
+    const sessionParam = sessionId ? `&session=${encodeURIComponent(sessionId)}` : '';
+    const tokenParam   = remoteToken ? `&token=${encodeURIComponent(remoteToken)}` : '';
+    const url = `${proto}://${host}/api/terminal?agent=${agentId}${sessionParam}${tokenParam}`;
     let destroyed = false;
     let retryDelay = 1000;
     let ws;
@@ -466,6 +469,80 @@ const AgentPickerModal = ({ onPick, onClose }) => {
   );
 };
 
+const SessionPicker = ({ onClose, onResume }) => {
+  const server = window.__ncServer;
+  const [sessions, setSessions] = React.useState([]);
+  const [loading,  setLoading]  = React.useState(true);
+  const [error,    setError]    = React.useState(null);
+
+  const baseUrl   = server && server !== 'local' ? server.url   : '';
+  const authToken = server && server !== 'local' ? server.token : null;
+
+  React.useEffect(() => {
+    const url     = baseUrl ? `${baseUrl}/api/sessions` : '/api/sessions';
+    const headers = authToken ? { 'x-dashboard-token': authToken } : {};
+    fetch(url, { credentials: baseUrl ? 'omit' : 'same-origin', headers })
+      .then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+      .then(data => { setSessions(Array.isArray(data) ? data : []); setLoading(false); })
+      .catch(() => { setError('Failed to load sessions'); setLoading(false); });
+  }, []);
+
+  const relativeTime = (iso) => {
+    const diff = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (diff < 60)   return `${Math.round(diff)}s ago`;
+    if (diff < 3600) return `${Math.round(diff / 60)}m ago`;
+    return `${Math.round(diff / 3600)}h ago`;
+  };
+
+  const isActive = (s) => (Date.now() - new Date(s.updated_at).getTime()) < 5 * 60 * 1000;
+
+  return (
+    <div className="modal-back" onClick={onClose}>
+      <div className="nc-panel glow" onClick={e => e.stopPropagation()}
+        style={{ width: 480, maxHeight: '75vh', display: 'flex', flexDirection: 'column' }}>
+        <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <div className="label-tiny neonc">
+            SESSIONS{baseUrl ? ` · ${new URL(baseUrl).hostname}` : ''}
+          </div>
+          {baseUrl && (
+            <span className="muted mono" style={{ fontSize: 9, cursor: 'pointer' }}
+              onClick={() => { localStorage.removeItem('nclaw_server'); window.__ncServer = null; window.location.reload(); }}>
+              change server
+            </span>
+          )}
+        </div>
+        <div style={{ overflowY: 'auto', flex: 1 }}>
+          {loading && <div className="mono muted" style={{ padding: '18px 16px', fontSize: 11 }}>// loading…</div>}
+          {error   && <div style={{ padding: '18px 16px', color: 'var(--danger)', fontFamily: 'var(--mono)', fontSize: 11 }}>{error}</div>}
+          {!loading && !error && sessions.length === 0 && (
+            <div className="mono muted" style={{ padding: '18px 16px', fontSize: 11 }}>// no sessions yet</div>
+          )}
+          {sessions.map(s => (
+            <div key={s.id} className="mono"
+              style={{ padding: '10px 16px', borderBottom: '1px dashed rgba(0,183,255,0.06)', display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {s.title || s.id.slice(0, 12) + '…'}
+                </div>
+                <div className="muted" style={{ fontSize: 10, marginTop: 2 }}>
+                  {s.message_count} msg · {relativeTime(s.updated_at)}
+                </div>
+              </div>
+              {isActive(s) && (
+                <span style={{ padding: '2px 6px', background: 'rgba(0,183,255,0.12)', color: 'var(--neon)', borderRadius: 3, fontSize: 9 }}>active</span>
+              )}
+              <button className="nc-btn" onClick={() => onResume(s)}
+                style={{ padding: '4px 10px', fontSize: 10, flexShrink: 0 }}>
+                Resume
+              </button>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 const Terminal = () => {
   const [tabs, setTabs] = React.useState(() => {
     const agents = window.NC_DATA.AGENTS || [];
@@ -476,6 +553,7 @@ const Terminal = () => {
   });
   const [activeTabId, setActiveTabId] = React.useState(() => tabs[0]?.id ?? null);
   const [pickerOpen,  setPickerOpen]  = React.useState(false);
+  const [sessionPickerOpen, setSessionPickerOpen] = React.useState(false);
   const [wsStates,    setWsStates]    = React.useState({});
 
   // Once live agents load via nc-data-tick, upgrade the default tab to A.S.A.G.I
@@ -496,10 +574,32 @@ const Terminal = () => {
     return () => window.removeEventListener('nc-data-tick', onTick);
   }, []);
 
-  const addTab = (agent) => {
-    const tab = { id: makeTabId(), agentId: agent.id, agentName: agent.name };
+  const addTab = (agent, opts = {}) => {
+    const tab = {
+      id: makeTabId(),
+      agentId: agent.id,
+      agentName: agent.name,
+      sessionId:   opts.sessionId   ?? null,
+      remoteUrl:   opts.remoteUrl   ?? null,
+      remoteToken: opts.remoteToken ?? null,
+    };
     setTabs(prev => [...prev, tab]);
     setActiveTabId(tab.id);
+  };
+
+  const resumeSession = (session) => {
+    const server = window.__ncServer;
+    const agents = window.NC_DATA.AGENTS || [];
+    const agent = (session.agent_id && agents.find(a => a.id === session.agent_id))
+      ?? agents.find(a => a.name === 'Alfred' && (a.status === 'active' || a.status === 'live'))
+      ?? agents.find(a => a.status === 'active' || a.status === 'live');
+    if (!agent) return;
+    addTab(agent, {
+      sessionId:   session.id,
+      remoteUrl:   server && server !== 'local' ? server.url   : null,
+      remoteToken: server && server !== 'local' ? server.token : null,
+    });
+    setSessionPickerOpen(false);
   };
 
   const closeTab = (tabId, e) => {
@@ -542,6 +642,12 @@ const Terminal = () => {
               style={{ padding: '8px 12px', color: 'var(--neon)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
               + new
             </div>
+            {window.__ncServer && (
+              <div onClick={() => setSessionPickerOpen(true)}
+                style={{ padding: '8px 12px', color: 'var(--neon-2)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
+                sessions
+              </div>
+            )}
             <div style={{ marginLeft: 'auto', padding: '0 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
               <span className="mono muted hide-mobile" style={{ fontSize: 10 }}>⌘K cmd</span>
               <InstallAppButton />
@@ -558,9 +664,17 @@ const Terminal = () => {
             </div>
           ) : (
             tabs.map(tab => (
-              <TerminalTab key={tab.id} tabId={tab.id} agentId={tab.agentId} agentName={tab.agentName}
+              <TerminalTab
+                key={tab.id}
+                tabId={tab.id}
+                agentId={tab.agentId}
+                agentName={tab.agentName}
+                sessionId={tab.sessionId}
+                remoteUrl={tab.remoteUrl}
+                remoteToken={tab.remoteToken}
                 active={activeTabId === tab.id}
-                onWsStateChange={(state) => setWsStates(prev => ({ ...prev, [tab.id]: state }))} />
+                onWsStateChange={(state) => setWsStates(prev => ({ ...prev, [tab.id]: state }))}
+              />
             ))
           )}
         </div>
@@ -578,6 +692,12 @@ const Terminal = () => {
       </div>
 
       {pickerOpen && <AgentPickerModal onPick={addTab} onClose={() => setPickerOpen(false)} />}
+      {sessionPickerOpen && (
+        <SessionPicker
+          onClose={() => setSessionPickerOpen(false)}
+          onResume={resumeSession}
+        />
+      )}
     </>
   );
 };
