@@ -7,6 +7,7 @@ import { logger } from './utils/logger';
 import { config } from './config';
 import { syncSkillExports } from './skills/exporters';
 import { dispatchSlash } from './system/slash-registry';
+import './workflows/slash'; // registers /workflow slash command
 import { startLogAnalyzer } from './system/log-analyzer';
 
 // TODO [Discord bot]: Replace readline with Discord.js client — import { Client, GatewayIntentBits } from 'discord.js'
