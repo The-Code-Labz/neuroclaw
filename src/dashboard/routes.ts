@@ -290,6 +290,7 @@ function providerName(provider: string): string {
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
   if (provider === 'gemini') return 'Gemini CLI';
   if (provider === 'openrouter') return 'OpenRouter';
+  if (provider === 'ollama') return 'Ollama';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
 }
@@ -300,6 +301,7 @@ function providerBackend(provider: string): string {
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
   if (provider === 'gemini') return 'gemini-cli';
   if (provider === 'openrouter') return 'openai-compatible';
+  if (provider === 'ollama') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
 }
@@ -398,6 +400,11 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = config.openrouter.model || model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = configured ? config.openrouter.baseURL : 'OPENROUTER_API_KEY not set';
+    } else if (provider === 'ollama') {
+      configured = true;
+      model = config.ollama.model || model;
+      status = (agentCounts.get(provider) ?? 0) > 0 ? 'online' : 'idle';
+      detail = config.ollama.baseURL;
     } else if (provider === 'mcp') {
       configured = (agentCounts.get(provider) ?? 0) > 0;
       status = configured ? 'online' : 'idle';
@@ -967,7 +974,9 @@ export function registerApiRoutes(app: Hono<any>): void {
         ? config.gemini.model
         : provider === 'openrouter'
           ? config.openrouter.model
-          : config.voidai.model;
+          : provider === 'ollama'
+            ? config.ollama.model
+            : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),
@@ -1480,6 +1489,25 @@ export function registerApiRoutes(app: Hono<any>): void {
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
     setPriceOverride(provider, modelId, body.input ?? null, body.output ?? null);
     return c.json({ ok: true });
+  });
+
+  // ── Ollama live models ───────────────────────────────────────────────────────
+  app.get('/api/ollama/models', async (c) => {
+    try {
+      const res = await fetch(`${config.ollama.baseURL}/models`, {
+        headers: { Authorization: 'Bearer ollama' },
+        signal:  AbortSignal.timeout(5000),
+      });
+      if (!res.ok) {
+        return c.json({ ok: false, error: `Ollama returned HTTP ${res.status}`, models: [] });
+      }
+      const data = await res.json() as { data?: Array<{ id: string }> };
+      const models = (data?.data ?? []).map((m: { id: string }) => ({ id: m.id, name: m.id }));
+      return c.json({ ok: true, models });
+    } catch (err) {
+      const msg = (err as Error).message || String(err);
+      return c.json({ ok: false, error: msg, models: [] });
+    }
   });
 
   // ── OpenRouter live models (fetches directly from OpenRouter API) ──────────
