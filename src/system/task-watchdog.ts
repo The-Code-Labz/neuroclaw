@@ -18,6 +18,44 @@ interface StuckTaskRow {
   agent_status:  string | null;
 }
 
+interface OrphanedTaskRow {
+  id:                string;
+  title:             string;
+  previous_agent_id: string;
+}
+
+async function recoverOrphanedTasks(): Promise<void> {
+  const db = getDb();
+
+  const orphaned = db.prepare(`
+    SELECT t.id, t.title, t.agent_id AS previous_agent_id
+    FROM tasks t
+    LEFT JOIN agents a ON a.id = t.agent_id
+    WHERE t.status   = 'doing'
+      AND t.archived = 0
+      AND t.agent_id IS NOT NULL
+      AND (a.id IS NULL OR a.status != 'active')
+  `).all() as OrphanedTaskRow[];
+
+  if (orphaned.length === 0) return;
+  logger.info(`task-watchdog: found ${orphaned.length} orphaned task(s) with inactive/deleted agent`);
+
+  for (const task of orphaned) {
+    try {
+      updateTask(task.id, { status: 'todo', agent_id: null });
+      logHive(
+        'orphaned_doing_task_requeued',
+        `Task "${task.title}" reset to todo — agent ${task.previous_agent_id} is inactive/deleted`,
+        undefined,
+        { taskId: task.id, previousAgentId: task.previous_agent_id, source: 'watchdog' },
+      );
+      logger.info(`task-watchdog: orphaned task "${task.title}" (${task.id}) reset — previous agent ${task.previous_agent_id}`);
+    } catch (err) {
+      logger.warn(`task-watchdog: failed to reset orphaned task ${task.id}`, { error: (err as Error).message });
+    }
+  }
+}
+
 async function recoverStuckTasks(): Promise<void> {
   const threshold = new Date(Date.now() - STUCK_THRESHOLD_MS).toISOString();
   const db = getDb();
@@ -93,15 +131,18 @@ async function recoverStuckTasks(): Promise<void> {
 let watchdogTimer: NodeJS.Timeout | null = null;
 
 export function startTaskWatchdog(): void {
-  recoverStuckTasks().catch(err =>
-    logger.warn('task-watchdog: initial scan error', { error: (err as Error).message }),
-  );
-  watchdogTimer = setInterval(() => {
-    recoverStuckTasks().catch(err =>
-      logger.warn('task-watchdog: scan error', { error: (err as Error).message }),
+  const runCycle = (): void => {
+    recoverOrphanedTasks().catch(err =>
+      logger.warn('task-watchdog: orphan scan error', { error: (err as Error).message }),
     );
-  }, POLL_INTERVAL_MS);
-  logger.info('task-watchdog: started (2h threshold, 10m interval)');
+    recoverStuckTasks().catch(err =>
+      logger.warn('task-watchdog: stuck scan error', { error: (err as Error).message }),
+    );
+  };
+
+  runCycle();
+  watchdogTimer = setInterval(runCycle, POLL_INTERVAL_MS);
+  logger.info('task-watchdog: started (orphan pass + 2h stuck threshold, 10m interval)');
 }
 
 export function stopTaskWatchdog(): void {
