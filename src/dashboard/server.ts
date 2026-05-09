@@ -215,10 +215,48 @@ app.get('/icon.svg', (c) => {
 app.get('/sw.js', (c) => {
   c.header('Content-Type', 'application/javascript; charset=utf-8');
   c.header('Cache-Control', 'no-cache');
-  return c.body(`const CACHE='neuroclaw-v1';const SHELL=['/manifest.json','/icon.svg','/favicon.svg'];
+  return c.body(`const CACHE='neuroclaw-v1';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg','/chat-mode'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)));self.skipWaiting();});
 self.addEventListener('activate',e=>{e.waitUntil(Promise.all([clients.claim(),caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))]));});
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/api/')||u.origin!==location.origin||u.pathname.endsWith('.jsx'))return;e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).catch(()=>new Response('',{status:503}))));});`);
+});
+
+app.get('/chat-mode-manifest.json', (c) => {
+  return c.json({
+    name: 'NeuroClaw Chat',
+    short_name: 'NC Chat',
+    description: 'Talk to your AI agents',
+    start_url: '/chat-mode',
+    scope: '/chat-mode',
+    display: 'standalone',
+    background_color: '#1a1814',
+    theme_color: '#d97b5e',
+    icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any maskable' }],
+  });
+});
+
+// Token guard for /chat-mode — same pattern as /dashboard
+app.use('/chat-mode', async (c, next) => {
+  const cookie = c.req.header('cookie') ?? '';
+  const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
+  const token = c.req.query('token') ?? cookieToken ?? '';
+  if (token !== config.dashboard.token) {
+    return c.text('Unauthorized — open Chat Mode from the NeuroClaw dashboard', 401);
+  }
+  await next();
+});
+
+app.get('/chat-mode', (c) => {
+  try {
+    const html = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/dashboard/chat-mode.html'),
+      'utf-8'
+    );
+    c.header('Set-Cookie', `dashboard-token=${config.dashboard.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`);
+    return c.html(html);
+  } catch (err) {
+    return c.text(`Chat Mode not found: ${(err as Error).message}`, 500);
+  }
 });
 
 // Token guard for /dashboard — accepts ?token query OR persistent cookie
