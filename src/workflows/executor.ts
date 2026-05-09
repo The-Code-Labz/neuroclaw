@@ -63,7 +63,7 @@ export async function executeWorkflow(
   }
 
   const workflowId = run.id;
-  const artifactsDir = path.join(os.tmpdir(), 'nclaw-artifacts', workflowId);
+  const artifactsDir = path.join(os.homedir(), '.nclaw', 'artifacts', workflowId);
   fs.mkdirSync(artifactsDir, { recursive: true });
 
   const builtins: InterpolateBuiltins = {
@@ -249,9 +249,7 @@ async function runLoopNode(node: LoopNode, ctx: ExecCtx): Promise<NodeOutput> {
       return { output: text };
     }
 
-    if (!freshCtx) {
-      prevOutput = text;
-    }
+    prevOutput = text;
   }
 
   return { output: lastOutput };
