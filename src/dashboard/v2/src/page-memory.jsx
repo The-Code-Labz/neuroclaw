@@ -1,6 +1,200 @@
 /* Memory page (live-wired) with infinite scroll */
 const PAGE_SIZE = 100;
 
+const IMPORT_SOURCES = [
+  { id: 'chatgpt',    label: 'ChatGPT',     hint: 'conversations.json' },
+  { id: 'claude_code', label: 'Claude Code', hint: '.json / .jsonl' },
+  { id: 'gemini',     label: 'Gemini',       hint: 'Gemini Apps Activity.json' },
+  { id: 'generic',    label: 'Generic',      hint: '{role,content}[] or {user,assistant}[]' },
+];
+
+const MemoryImport = () => {
+  const [open, setOpen]         = React.useState(false);
+  const [source, setSource]     = React.useState('chatgpt');
+  const [dragging, setDrag]     = React.useState(false);
+  const [status, setStatus]     = React.useState(null);
+  const [progress, setProgress] = React.useState({ processed: 0, total: 0, created: 0, skipped: 0 });
+  const [summary, setSummary]   = React.useState(null);
+  const [error, setError]       = React.useState(null);
+  const [pastImports, setPast]  = React.useState([]);
+  const [activeId, setActiveId] = React.useState(null);
+  const esRef = React.useRef(null);
+
+  const TOKEN = new URLSearchParams(location.search).get('token');
+
+  const loadPast = async () => {
+    try { setPast((await window.NC_API.get('/api/memory/imports')) || []); } catch { /* non-fatal */ }
+  };
+
+  React.useEffect(() => { loadPast(); }, []);
+
+  const doImport = async (file) => {
+    setStatus('running');
+    setProgress({ processed: 0, total: 0, created: 0, skipped: 0 });
+    setSummary(null);
+    setError(null);
+
+    const form = new FormData();
+    form.append('file', file);
+    form.append('source', source);
+
+    let importId;
+    try {
+      const res  = await fetch(`/api/memory/import?token=${TOKEN}`, { method: 'POST', body: form });
+      const json = await res.json();
+      if (!res.ok) { setError(json.error || 'Upload failed'); setStatus('failed'); return; }
+      importId = json.importId;
+      setActiveId(importId);
+    } catch (e) { setError(String(e)); setStatus('failed'); return; }
+
+    const es = new EventSource(`/api/memory/import/watch/${importId}?token=${TOKEN}`);
+    esRef.current = es;
+
+    es.addEventListener('progress', (e) => {
+      const d = JSON.parse(e.data);
+      setProgress({ processed: d.processed, total: d.total, created: d.created, skipped: d.skipped });
+    });
+
+    es.addEventListener('done', (e) => {
+      const d = JSON.parse(e.data);
+      es.close(); esRef.current = null;
+      if (d.cancelled) { setStatus(null); } else {
+        setStatus('done'); setSummary(d);
+        setProgress(p => ({ ...p, processed: d.total, created: d.created, skipped: d.skipped }));
+      }
+      loadPast();
+    });
+
+    es.addEventListener('failed', (e) => {
+      const d = JSON.parse(e.data);
+      es.close(); esRef.current = null;
+      setStatus('failed'); setError(d.error || 'Import failed');
+      loadPast();
+    });
+
+    es.onerror = () => { if (esRef.current) { es.close(); esRef.current = null; setStatus('failed'); } };
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault(); setDrag(false);
+    const file = e.dataTransfer.files[0];
+    if (file) doImport(file);
+  };
+
+  const handleFileInput = (e) => {
+    const file = e.target.files[0];
+    if (file) doImport(file);
+    e.target.value = '';
+  };
+
+  const handleCancel = async () => {
+    if (esRef.current) { esRef.current.close(); esRef.current = null; }
+    if (activeId) {
+      try { await window.NC_API.del(`/api/memory/import/${activeId}`); } catch { /* non-fatal */ }
+      setActiveId(null);
+    }
+    setStatus(null);
+  };
+
+  const pct = progress.total > 0 ? Math.round((progress.processed / progress.total) * 100) : 0;
+
+  return (
+    <div className="nc-panel" style={{ marginBottom: 16 }}>
+      <div
+        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '10px 16px', cursor: 'pointer' }}
+        onClick={() => setOpen(o => !o)}
+      >
+        <span className="mono" style={{ fontSize: 12, letterSpacing: 1 }}>// IMPORT MEMORIES</span>
+        <Icon name={open ? 'chevron-up' : 'chevron-down'} size={12} />
+      </div>
+
+      {open && (
+        <div style={{ padding: '0 16px 16px' }}>
+          <div style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+            {IMPORT_SOURCES.map(s => (
+              <button
+                key={s.id}
+                className={`nc-btn${source === s.id ? ' active' : ''}`}
+                onClick={() => setSource(s.id)}
+                disabled={status === 'running'}
+                title={s.hint}
+                style={{ fontSize: 11 }}
+              >{s.label}</button>
+            ))}
+          </div>
+
+          {status !== 'running' && (
+            <div
+              onDrop={handleDrop}
+              onDragOver={e => { e.preventDefault(); setDrag(true); }}
+              onDragLeave={() => setDrag(false)}
+              onClick={() => document.getElementById('nc-import-file').click()}
+              style={{
+                border: `1px dashed ${dragging ? 'var(--nc-accent)' : 'var(--nc-border)'}`,
+                borderRadius: 6, padding: 20, textAlign: 'center', cursor: 'pointer',
+                marginBottom: 12,
+                background: dragging ? 'var(--nc-surface-alt)' : 'transparent',
+                transition: 'all 0.15s',
+              }}
+            >
+              <div className="mono muted" style={{ fontSize: 12 }}>
+                {dragging ? 'drop to import' : 'drag & drop or click to select file'}
+              </div>
+              <div className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>
+                {IMPORT_SOURCES.find(s => s.id === source)?.hint}
+              </div>
+              <input id="nc-import-file" type="file" accept=".json,.jsonl" style={{ display: 'none' }} onChange={handleFileInput} />
+            </div>
+          )}
+
+          {status === 'running' && (
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                <span className="mono" style={{ fontSize: 11 }}>{progress.processed} / {progress.total} exchanges</span>
+                <span className="mono" style={{ fontSize: 11 }}>{progress.created} stored · {progress.skipped} skipped</span>
+              </div>
+              <div style={{ height: 4, background: 'var(--nc-border)', borderRadius: 2, overflow: 'hidden' }}>
+                <div style={{ height: '100%', width: `${pct}%`, background: 'var(--nc-accent)', transition: 'width 0.3s' }} />
+              </div>
+              <div style={{ marginTop: 8, textAlign: 'right' }}>
+                <button className="nc-btn" onClick={handleCancel} style={{ fontSize: 11 }}>Cancel</button>
+              </div>
+            </div>
+          )}
+
+          {status === 'done' && summary && (
+            <div className="nc-panel glow" style={{ padding: '10px 14px', marginBottom: 12, borderColor: 'var(--nc-accent)' }}>
+              <span className="mono" style={{ fontSize: 12 }}>
+                // {summary.created} memories extracted from {summary.total} exchanges · {summary.skipped} skipped
+              </span>
+            </div>
+          )}
+
+          {status === 'failed' && error && (
+            <div className="nc-panel" style={{ padding: '10px 14px', marginBottom: 12, borderColor: '#ef4444' }}>
+              <span className="mono" style={{ fontSize: 11, color: '#ef4444' }}>{error}</span>
+            </div>
+          )}
+
+          {pastImports.length > 0 && (
+            <div>
+              <div className="mono muted" style={{ fontSize: 10, marginBottom: 6 }}>// recent imports</div>
+              {pastImports.map(imp => (
+                <div key={imp.id} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', borderBottom: '1px solid var(--nc-border)' }}>
+                  <span className="mono muted" style={{ fontSize: 10 }}>{imp.filename} · {imp.source}</span>
+                  <span className="mono" style={{ fontSize: 10, color: imp.status === 'done' ? 'var(--nc-accent)' : imp.status === 'failed' ? '#ef4444' : 'inherit' }}>
+                    {imp.status === 'done' ? `${imp.created} created` : imp.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 const Memory = () => {
   const { MEM_STATS } = window.NC_DATA;
   const [memories, setMemories] = React.useState([]);
@@ -89,6 +283,7 @@ const Memory = () => {
         <PageHeader title="Memory" subtitle="// neural archive · salience · promotion" right={<>
           <button className="nc-btn" onClick={() => loadMemories(true)}><Icon name="refresh" size={12}/> Refresh</button>
         </>}/>
+        <MemoryImport />
         <div className="nc-panel glow" style={{ padding: 30, textAlign: 'center' }}>
           <div className="mono muted">// no memories yet — they appear automatically after assistant turns</div>
         </div>
@@ -127,6 +322,7 @@ const Memory = () => {
         <input className="nc-input" placeholder="search…" value={search} onChange={e => setSearch(e.target.value)} style={{ maxWidth: 200 }}/>
         <button className="nc-btn" onClick={() => loadMemories(true)}><Icon name="refresh" size={12}/> Refresh</button>
       </>}/>
+      <MemoryImport />
 
       <div className="stack" style={{ gap: 12 }}>
         {/* Type filters - collapsible on mobile */}
