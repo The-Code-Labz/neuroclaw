@@ -131,17 +131,17 @@ async function recoverStuckTasks(): Promise<void> {
 let watchdogTimer: NodeJS.Timeout | null = null;
 
 export function startTaskWatchdog(): void {
-  const runCycle = (): void => {
-    recoverOrphanedTasks().catch(err =>
+  const runCycle = async (): Promise<void> => {
+    await recoverOrphanedTasks().catch(err =>
       logger.warn('task-watchdog: orphan scan error', { error: (err as Error).message }),
     );
-    recoverStuckTasks().catch(err =>
+    await recoverStuckTasks().catch(err =>
       logger.warn('task-watchdog: stuck scan error', { error: (err as Error).message }),
     );
   };
 
   runCycle();
-  watchdogTimer = setInterval(runCycle, POLL_INTERVAL_MS);
+  watchdogTimer = setInterval(() => void runCycle(), POLL_INTERVAL_MS);
   logger.info('task-watchdog: started (orphan pass + 2h stuck threshold, 10m interval)');
 }
 
