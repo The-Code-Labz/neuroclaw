@@ -91,7 +91,8 @@ export type HiveAction =
   | 'job_claimed'
   | 'job_done'
   | 'job_failed'
-  | 'task_recovered';
+  | 'task_recovered'
+  | 'orphaned_doing_task_requeued';
 
 export interface HiveEvent {
   id:         string;
