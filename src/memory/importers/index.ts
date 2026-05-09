@@ -12,5 +12,6 @@ export function parse(buffer: Buffer, source: ImportSource): ImportedConversatio
     case 'claude_code': return parseClaudeCode(buffer);
     case 'gemini':      return parseGemini(buffer);
     case 'generic':     return parseGeneric(buffer);
+    default:            return [];
   }
 }

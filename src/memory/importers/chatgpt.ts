@@ -55,7 +55,7 @@ export function parseChatGPT(buffer: Buffer): ImportedConversation[] {
     if (!exchanges.length) return [];
     return [{
       id:    (conv.id as string | undefined) ?? randomUUID(),
-      title: (conv.title as string | undefined),
+      title: typeof conv.title === 'string' ? conv.title : undefined,
       exchanges,
     }];
   });
