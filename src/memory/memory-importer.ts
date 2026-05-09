@@ -72,6 +72,7 @@ export function cancelImport(importId: string): boolean {
   const session = getImportSession(importId);
   if (!session || session.status !== 'running') return false;
   finishImportSession(importId, 'cancelled');
+  _activeImportId = null;
   importEvents.emit(`${importId}:done`, { cancelled: true });
   return true;
 }
