@@ -1,32 +1,5 @@
 /* Terminal page — WebSocket-backed agent REPL with tabbed sessions */
 
-const CLI_TOOLS = [
-  {
-    id: 'nrclw-code',
-    name: 'nrclw code',
-    tagline: 'Claude Code, powered by NeuroClaw agents',
-    status: 'building',
-    features: [
-      'AI pair programming via your agents',
-      'Tool use, file edits, shell access',
-      '@Agent delegation mid-session',
-    ],
-    install: 'npm install -g @neuroclaw/code',
-  },
-  {
-    id: 'nrclw-boilerplates',
-    name: 'nrclw boilerplates',
-    tagline: 'Docker Compose templates via agent',
-    status: 'planned',
-    features: [
-      'Browse agent-managed template library',
-      'Select app, agent generates all config files',
-      'Auto-generated .env guide and deploy docs',
-    ],
-    install: null,
-  },
-];
-
 const CliToolCard = ({ tool }) => {
   const [copied, setCopied] = React.useState(false);
 
@@ -121,19 +94,64 @@ const CliToolCard = ({ tool }) => {
   );
 };
 
-const CliToolsOverview = () => (
-  <div style={{ padding: '14px 16px', overflowY: 'auto', flex: 1, minHeight: 0 }}>
-    <div style={{
-      display: 'grid',
-      gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))',
-      gap: 16,
-    }}>
-      {CLI_TOOLS.map(tool => (
-        <CliToolCard key={tool.id} tool={tool} />
-      ))}
+const STATUS_FILTERS = ['all', 'live', 'building', 'planned'];
+
+const CliToolsPanel = () => {
+  const [tools, setTools]     = React.useState([]);
+  const [filter, setFilter]   = React.useState('all');
+  const [error, setError]     = React.useState(null);
+  const [loading, setLoading] = React.useState(true);
+
+  const load = () => {
+    setError(null);
+    setLoading(true);
+    fetch('/api/cli-tools', { credentials: 'same-origin' })
+      .then(r => r.json())
+      .then(data => { setTools(Array.isArray(data) ? data : []); setLoading(false); })
+      .catch(() => { setError('Failed to load tools'); setLoading(false); });
+  };
+
+  React.useEffect(() => { load(); }, []);
+
+  const visible = filter === 'all' ? tools : tools.filter(t => t.status === filter);
+
+  return (
+    <div style={{ padding: '14px 16px', overflowY: 'auto', flex: 1, minHeight: 0 }}>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 12 }}>
+        {STATUS_FILTERS.map(f => (
+          <span key={f} onClick={() => setFilter(f)}
+            style={{
+              padding: '2px 10px', borderRadius: 3, cursor: 'pointer',
+              fontFamily: 'var(--mono)', fontSize: 10,
+              background: filter === f ? 'rgba(0,183,255,0.18)' : 'rgba(255,255,255,0.04)',
+              color: filter === f ? 'var(--neon)' : 'var(--muted)',
+              border: filter === f ? '1px solid rgba(0,183,255,0.3)' : '1px solid var(--line-soft)',
+            }}>
+            {f}
+          </span>
+        ))}
+        <span className="mono muted" style={{ marginLeft: 'auto', fontSize: 10, alignSelf: 'center' }}>
+          {loading ? '…' : `${visible.length} tool${visible.length !== 1 ? 's' : ''}`}
+        </span>
+      </div>
+      {error && (
+        <div style={{ color: 'var(--danger)', fontFamily: 'var(--mono)', fontSize: 11, marginBottom: 12 }}>
+          {error} — <span style={{ cursor: 'pointer', color: 'var(--neon)' }} onClick={load}>retry</span>
+        </div>
+      )}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(380px, 1fr))', gap: 16 }}>
+        {visible.map(tool => (
+          <CliToolCard key={tool.id} tool={{
+            ...tool,
+            tagline: tool.description,
+            features: (() => { try { return JSON.parse(tool.features || '[]'); } catch { return []; } })(),
+            install: tool.install_command,
+          }} />
+        ))}
+      </div>
     </div>
-  </div>
-);
+  );
+};
 
 const makeTabId = () => Math.random().toString(36).slice(2, 8);
 
@@ -491,12 +509,11 @@ const Terminal = () => {
         <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '0 16px', height: 28, background: '#060f1e', borderBottom: '1px solid var(--line-soft)' }}>
           <span style={{ fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--neon-2)', letterSpacing: '0.06em' }}>› nrclw --list-tools</span>
           <div style={{ flex: 1, height: 1, background: 'var(--line-soft)' }} />
-          <span className="mono muted" style={{ fontSize: 10 }}>{CLI_TOOLS.length} tools</span>
         </div>
 
-        {/* BOTTOM HALF — CLI Tools Overview */}
+        {/* BOTTOM HALF — CLI Tools Panel */}
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
-          <CliToolsOverview />
+          <CliToolsPanel />
         </div>
       </div>
 
