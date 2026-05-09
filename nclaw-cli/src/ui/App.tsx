@@ -40,6 +40,8 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   const [context]                               = useState(() => scanTree(process.cwd()));
   const [termRows, setTermRows]                 = useState(process.stdout.rows ?? 24);
   const toolTimers                              = useRef(new Map<string, number>());
+  const chunkBuffer                             = useRef('');
+  const batchScheduled                          = useRef(false);
 
   useEffect(() => {
     const onResize = () => setTermRows(process.stdout.rows ?? 24);
@@ -60,20 +62,32 @@ export default function App({ cfg, agents: initialAgents }: Props) {
     });
   }, []);
 
+  // Batch chunk updates with setImmediate so the event loop can process
+  // stdin between renders instead of re-rendering on every SSE token.
   const appendChunk = useCallback((chunk: string) => {
-    setMessages(prev => {
-      const next = [...prev];
-      const last = next[next.length - 1];
-      if (!last || last.role !== 'agent') return prev;
-      const items = [...last.items];
-      const lastItem = items[items.length - 1];
-      if (lastItem?.kind === 'text') {
-        items[items.length - 1] = { kind: 'text', content: lastItem.content + chunk };
-      } else {
-        items.push({ kind: 'text', content: chunk });
-      }
-      return [...next.slice(0, -1), { ...last, items }];
-    });
+    chunkBuffer.current += chunk;
+    if (!batchScheduled.current) {
+      batchScheduled.current = true;
+      setImmediate(() => {
+        batchScheduled.current = false;
+        const buffered = chunkBuffer.current;
+        chunkBuffer.current = '';
+        if (!buffered) return;
+        setMessages(prev => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          if (!last || last.role !== 'agent') return prev;
+          const items = [...last.items];
+          const lastItem = items[items.length - 1];
+          if (lastItem?.kind === 'text') {
+            items[items.length - 1] = { kind: 'text', content: lastItem.content + buffered };
+          } else {
+            items.push({ kind: 'text', content: buffered });
+          }
+          return [...next.slice(0, -1), { ...last, items }];
+        });
+      });
+    }
   }, []);
 
   const handleSubmit = useCallback(async (text: string) => {

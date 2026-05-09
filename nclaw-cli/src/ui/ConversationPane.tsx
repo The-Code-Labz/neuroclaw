@@ -39,7 +39,7 @@ export default function ConversationPane({
     used += h;
     start--;
   }
-  const visible = messages.slice(start, end || undefined);
+  const visible = messages.slice(start, end);
 
   return (
     <Box flexDirection="column" flexGrow={1} paddingX={1}>
