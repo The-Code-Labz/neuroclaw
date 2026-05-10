@@ -620,6 +620,7 @@ const Chat = () => {
                 <div key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(255,255,255,0.06)', border: '1px solid var(--line)', borderRadius: 4, padding: '4px 8px', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--text-soft)' }}>
                   📄 {d.name}
                   <button onClick={() => setPendingDocs(prev => prev.filter((_, j) => j !== i))}
+                          title={`Remove ${d.name}`}
                           style={{ background: 'none', border: 'none', color: 'var(--text-soft)', cursor: 'pointer', fontSize: 13, padding: '0 2px', marginLeft: 2 }}>×</button>
                 </div>
               ))}
@@ -677,7 +678,13 @@ const Chat = () => {
                   }
                   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
                 }}
-                placeholder={pendingImages.length > 0 ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — press Enter to send` : 'Send command — / for commands & skills, @ for agents. Paste images for vision. Shift+Enter for newline.'}
+                placeholder={
+                  pendingImages.length > 0
+                    ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — add a message or press Enter to send`
+                    : pendingDocs.length > 0
+                    ? 'Files attached — add a message or press Enter to send'
+                    : 'Send command — / for commands & skills, @ for agents. Paste images for vision. Shift+Enter for newline.'
+                }
                 disabled={streaming}
                 rows={1}
                 style={{
