@@ -160,6 +160,23 @@ function log(level: LogLevel, message: string, data?: unknown): void {
     } satisfies ParsedLogLine);
   } catch { /* never crash on emit */ }
 
+  if (level === 'debug') {
+    try {
+      const rawData = (data !== null && typeof data === 'object' && !Array.isArray(data))
+        ? (data as Record<string, unknown>)
+        : undefined;
+      logEvents.emit('debug', {
+        id:         '',
+        session_id: typeof rawData?.sessionId === 'string' ? rawData.sessionId : null,
+        agent_id:   typeof rawData?.agentId   === 'string' ? rawData.agentId   : null,
+        source:     extractSrc(message),
+        message:    message + dataStr,
+        data:       null,
+        created_at: new Date().toISOString(),
+      });
+    } catch { /* never crash */ }
+  }
+
   // Track errors/warnings in analytics for aggregation
   tryLogToAnalytics(level, message, data);
 

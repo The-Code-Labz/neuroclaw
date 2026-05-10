@@ -18,6 +18,7 @@ import {
   saveMessage,
   getCliTools, createCliTool, updateCliTool, getCliTool,
   type SessionRecord, type MessageRecord,
+  getDebugLogs, type DebugLogRow,
 } from '../db';
 import { EventEmitter } from 'events';
 import { config } from '../config';
@@ -667,7 +668,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
 
     const runId = await executeJobNow(job.id, 'inbound_webhook');
-    logHive('cron_inbound_trigger', `Inbound webhook fired job "${job.name}"`, undefined, { jobId: job.id, runId, slug });
+    logHive('cron_inbound_trigger', `dashboard: Inbound webhook fired job "${job.name}"`, undefined, { jobId: job.id, runId, slug });
     return c.json({ runId });
   });
 
@@ -2962,6 +2963,14 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.get('/api/logs',      (c) => c.json(getRecentLogs()));
 
+  app.get('/api/logs/debug', (c) => {
+    const limit      = Math.min(parseInt(c.req.query('limit') ?? '500', 10), 1000);
+    const source     = c.req.query('source')     ?? undefined;
+    const session_id = c.req.query('session_id') ?? undefined;
+    const agent_id   = c.req.query('agent_id')   ?? undefined;
+    return c.json(getDebugLogs({ limit, source, session_id, agent_id }));
+  });
+
   // ── Live log tail ─────────────────────────────────────────────────────────
   app.get('/api/logs/tail', (c) => {
     const limit    = Math.min(parseInt(c.req.query('limit') ?? '100', 10) || 100, 500);
@@ -2986,6 +2995,21 @@ export function registerApiRoutes(app: Hono<any>): void {
 
       logEvents.on('line', onLine);
 
+      const onDebug = async (row: DebugLogRow) => {
+        try {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'debug', line: {
+            t:          row.created_at,
+            lvl:        'DEBUG',
+            src:        row.source,
+            msg:        row.message,
+            session_id: row.session_id,
+            agent_id:   row.agent_id,
+          }}) });
+        } catch { /* stream closed */ }
+      };
+
+      logEvents.on('debug', onDebug);
+
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
         catch { clearInterval(pingId); }
@@ -2994,6 +3018,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
           logEvents.off('line', onLine);
+          logEvents.off('debug', onDebug);
           clearInterval(pingId);
           resolve();
         });
@@ -3071,19 +3096,14 @@ export function registerApiRoutes(app: Hono<any>): void {
           message,
           body.sessionId,
         );
-        logHive(
-          'user_message_sent',
-          `User → @all → ${recipient.name}: "${message.slice(0, 60)}"`,
-          recipient.id,
-          {
+        logHive('user_message_sent', `dashboard: User → @all → ${recipient.name}: "${message.slice(0, 60)}"`, recipient.id, {
             toAgentId: recipient.id,
             preview: message.slice(0, 80),
             messageId: rec.id,
             broadcast: true,
             broadcastId,
             broadcastSize: recipients.length,
-          },
-        );
+          });
         return { recipient, record: rec };
       });
 
@@ -3143,29 +3163,14 @@ export function registerApiRoutes(app: Hono<any>): void {
               },
               sessionId: sessId,
             });
-            logHive(
-              'agent_notified_user',
-              `${recipient.name} replied to broadcast: "${response.slice(0, 60)}"`,
-              recipient.id,
-              { messageId: record.id, sessionId: sessId, broadcast: true, broadcastId },
-            );
+            logHive('agent_notified_user', `dashboard: ${recipient.name} replied to broadcast: "${response.slice(0, 60)}"`, recipient.id, { messageId: record.id, sessionId: sessId, broadcast: true, broadcastId });
 
-            logHive(
-              'agent_response',
-              `${recipient.name} → User (@all): "${response.slice(0, 60)}"`,
-              recipient.id,
-              { messageId: record.id, sessionId: sessId, broadcast: true, broadcastId },
-            );
+            logHive('agent_response', `dashboard: ${recipient.name} → User (@all): "${response.slice(0, 60)}"`, recipient.id, { messageId: record.id, sessionId: sessId, broadcast: true, broadcastId });
             transcript.push(`### @${recipient.name} replied:`, response, '');
           } catch (err) {
             const errMsg = err instanceof Error ? err.message : String(err);
             updateAgentMessageResponse(record.id, errMsg, 'failed');
-            logHive(
-              'llm_error',
-              `User→@all→${recipient.name} failed: ${errMsg}`,
-              recipient.id,
-              { messageId: record.id, broadcast: true, broadcastId },
-            );
+            logHive('llm_error', `dashboard: User→@all→${recipient.name} failed: ${errMsg}`, recipient.id, { messageId: record.id, broadcast: true, broadcastId });
             // Continue with the rest of the broadcast even if one agent fails.
           }
         }
@@ -3198,12 +3203,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       body.sessionId,
     );
 
-    logHive(
-      'user_message_sent',
-      `User → ${recipient.name}: "${message.slice(0, 60)}"`,
-      recipient.id,
-      { toAgentId: recipient.id, preview: message.slice(0, 80), messageId: msgRecord.id },
-    );
+    logHive('user_message_sent', `dashboard: User → ${recipient.name}: "${message.slice(0, 60)}"`, recipient.id, { toAgentId: recipient.id, preview: message.slice(0, 80), messageId: msgRecord.id });
 
     // Run the recipient asynchronously — don't block the HTTP response on a
     // multi-second LLM turn. The frontend will see status flip from
@@ -3239,23 +3239,13 @@ export function registerApiRoutes(app: Hono<any>): void {
           },
           sessionId: sessId,
         });
-        logHive(
-          'agent_notified_user',
-          `${recipient.name} replied: "${response.slice(0, 60)}"`,
-          recipient.id,
-          { messageId: msgRecord.id, sessionId: sessId },
-        );
+        logHive('agent_notified_user', `dashboard: ${recipient.name} replied: "${response.slice(0, 60)}"`, recipient.id, { messageId: msgRecord.id, sessionId: sessId });
 
-        logHive(
-          'agent_response',
-          `${recipient.name} → User: "${response.slice(0, 60)}"`,
-          recipient.id,
-          { messageId: msgRecord.id, sessionId: sessId },
-        );
+        logHive('agent_response', `dashboard: ${recipient.name} → User: "${response.slice(0, 60)}"`, recipient.id, { messageId: msgRecord.id, sessionId: sessId });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
         updateAgentMessageResponse(msgRecord.id, errMsg, 'failed');
-        logHive('llm_error', `User→${recipient.name} failed: ${errMsg}`, recipient.id, { messageId: msgRecord.id });
+        logHive('llm_error', `dashboard: User→${recipient.name} failed: ${errMsg}`, recipient.id, { messageId: msgRecord.id });
       }
     })();
 
@@ -3307,12 +3297,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       pinned:       !!body.pinned,
     });
 
-    logHive(
-      'user_note_added',
-      `Note (${visibility}): "${text.slice(0, 60)}"`,
-      body.agentId ?? undefined,
-      { noteId: note.id, visibility, refMessageId: body.refMessageId ?? null },
-    );
+    logHive('user_note_added', `dashboard: Note (${visibility}): "${text.slice(0, 60)}"`, body.agentId ?? undefined, { noteId: note.id, visibility, refMessageId: body.refMessageId ?? null });
 
     return c.json({ ok: true, note });
   });
@@ -3334,7 +3319,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const id = c.req.param('id');
     const ok = deleteCommsNote(id);
     if (!ok) return c.json({ error: 'note not found' }, 404);
-    logHive('user_note_deleted', `Deleted note ${id.slice(0, 8)}`, undefined, { noteId: id });
+    logHive('user_note_deleted', `dashboard: Deleted note ${id.slice(0, 8)}`, undefined, { noteId: id });
     return c.json({ ok: true });
   });
 
@@ -3364,7 +3349,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const existing = getAgentUserMessageById(id);
     if (!existing) return c.json({ error: 'notification not found' }, 404);
     const updated = markAgentUserMessageDismissed(id);
-    logHive('user_dismissed_notification', `User dismissed notification ${id.slice(0, 8)}`, existing.from_agent_id, { notificationId: id });
+    logHive('user_dismissed_notification', `dashboard: User dismissed notification ${id.slice(0, 8)}`, existing.from_agent_id, { notificationId: id });
     return c.json({ ok: true, notification: updated });
   });
 
@@ -4065,7 +4050,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       next_run_at:             null,
     });
     syncJob(job.id);
-    logHive('cron_job_created', `Cron job "${job.name}" created`, undefined, { jobId: job.id, type: job.job_type });
+    logHive('cron_job_created', `dashboard: Cron job "${job.name}" created`, undefined, { jobId: job.id, type: job.job_type });
     return c.json(job, 201);
   });
 
@@ -4077,7 +4062,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (body.schedule && !cron.validate(body.schedule)) return c.json({ error: 'invalid cron expression' }, 400);
     const updated = updateCronJob(id, body);
     syncJob(id);
-    logHive('cron_job_updated', `Cron job "${updated?.name}" updated`, undefined, { jobId: id });
+    logHive('cron_job_updated', `dashboard: Cron job "${updated?.name}" updated`, undefined, { jobId: id });
     return c.json(updated);
   });
 
@@ -4087,7 +4072,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (!job) return c.json({ error: 'not found' }, 404);
     deleteCronJob(id);
     syncJob(id);
-    logHive('cron_job_deleted', `Cron job "${job.name}" deleted`, undefined, { jobId: id });
+    logHive('cron_job_deleted', `dashboard: Cron job "${job.name}" deleted`, undefined, { jobId: id });
     return c.json({ ok: true });
   });
 
@@ -4104,7 +4089,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (!job) return c.json({ error: 'not found' }, 404);
     try {
       const runId = await executeJobNow(id, 'manual');
-      logHive('cron_inbound_trigger', `Cron job "${job.name}" manually triggered`, undefined, { jobId: id, runId });
+      logHive('cron_inbound_trigger', `dashboard: Cron job "${job.name}" manually triggered`, undefined, { jobId: id, runId });
       return c.json({ ok: true, runId });
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
