@@ -15,8 +15,10 @@ const Logs = () => {
 
   // Fetch initial lines — branches on DEBUG filter
   React.useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
     if (lvl === 'DEBUG') {
-      fetch('/api/logs/debug?limit=500', { credentials: 'same-origin' })
+      fetch('/api/logs/debug?limit=500', { credentials: 'same-origin', signal })
         .then(r => r.ok ? r.json() : [])
         .then(data => {
           if (!Array.isArray(data)) return;
@@ -29,11 +31,12 @@ const Logs = () => {
         })
         .catch(() => {});
     } else {
-      fetch('/api/logs/tail?limit=100', { credentials: 'same-origin' })
+      fetch('/api/logs/tail?limit=100', { credentials: 'same-origin', signal })
         .then(r => r.ok ? r.json() : [])
         .then(data => { if (Array.isArray(data)) setLines(data); })
         .catch(() => {});
     }
+    return () => controller.abort();
   }, [lvl]);
 
   // SSE live stream
@@ -105,7 +108,7 @@ const Logs = () => {
     <div>
       <PageHeader
         title="Logs"
-        subtitle="// live tail · America/Los_Angeles · last 100 lines"
+        subtitle={`// live tail · America/Los_Angeles · last ${lvl === 'DEBUG' ? 500 : 100} lines`}
         right={<>
           <input
             className="nc-input"
