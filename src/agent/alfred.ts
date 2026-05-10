@@ -45,6 +45,7 @@ import { buildComposioOpenAiTools, dispatchComposioTool, isComposioTool } from '
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
 import { isAbortError } from '../system/stream-control';
+import { onTaskStart, onTaskComplete } from '../system/archon-lifecycle';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -2136,43 +2137,51 @@ export async function chatStream(
   // they've never had one), kick a tiny ping in parallel with the chat call so
   // the MCP / provider connection is hot for the next turn.
   if (agentRecord) prewarmAgentAsync(agentRecord);
-  if (agentRecord?.provider === 'anthropic') {
-    // Anthropic + Codex paths default to preprocess (descriptions inlined upstream),
-    // so any attachments still here are bonus — Anthropic API can take them but
-    // we'd need to extend the path. For now, drop with a warning if present.
-    if (attachments && attachments.length > 0) {
-      logger.warn('chatStream: native attachments dropped on anthropic path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+
+  const archonTaskIds = await onTaskStart(userMessage, agentId ?? '', sessionId);
+  try {
+    if (agentRecord?.provider === 'anthropic') {
+      // Anthropic + Codex paths default to preprocess (descriptions inlined upstream),
+      // so any attachments still here are bonus — Anthropic API can take them but
+      // we'd need to extend the path. For now, drop with a warning if present.
+      if (attachments && attachments.length > 0) {
+        logger.warn('chatStream: native attachments dropped on anthropic path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+      }
+      return await chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
     }
-    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
-  }
-  if (agentRecord?.provider === 'codex') {
-    if (attachments && attachments.length > 0) {
-      logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+    if (agentRecord?.provider === 'codex') {
+      if (attachments && attachments.length > 0) {
+        logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+      }
+      return await chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
     }
-    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
-  }
-  if (agentRecord?.provider === 'gemini') {
-    if (attachments && attachments.length > 0) {
-      logger.warn('chatStream: native attachments dropped on gemini path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+    if (agentRecord?.provider === 'gemini') {
+      if (attachments && attachments.length > 0) {
+        logger.warn('chatStream: native attachments dropped on gemini path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
+      }
+      return await chatStreamGeminiCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
     }
-    return chatStreamGeminiCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, signal);
-  }
-  if (agentRecord?.provider === 'openrouter') {
-    // OpenRouter is OpenAI-compatible, supports native vision attachments
-    return chatStreamOpenRouter(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
-  }
-  if (agentRecord?.provider === 'ollama') {
-    return chatStreamOllama(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
-  }
-  if (agentRecord?.provider === 'mcp') {
-    if (attachments && attachments.length > 0) {
-      logger.warn('chatStream: native attachments dropped on mcp path', { agentId, count: attachments.length });
+    if (agentRecord?.provider === 'openrouter') {
+      // OpenRouter is OpenAI-compatible, supports native vision attachments
+      return await chatStreamOpenRouter(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
     }
-    // extraSystemContext is intentionally ignored — MCP-backed agents have no
-    // local system prompt; their behavior is fully owned by the remote process.
-    return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId, signal);
+    if (agentRecord?.provider === 'ollama') {
+      return await chatStreamOllama(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
+    }
+    if (agentRecord?.provider === 'mcp') {
+      if (attachments && attachments.length > 0) {
+        logger.warn('chatStream: native attachments dropped on mcp path', { agentId, count: attachments.length });
+      }
+      // extraSystemContext is intentionally ignored — MCP-backed agents have no
+      // local system prompt; their behavior is fully owned by the remote process.
+      return await chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId, signal);
+    }
+    return await chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
+  } finally {
+    if (archonTaskIds.length > 0) {
+      await onTaskComplete(archonTaskIds, agentId ?? '', sessionId);
+    }
   }
-  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, signal);
 }
 
 // ── Multi-agent orchestration ─────────────────────────────────────────────────
