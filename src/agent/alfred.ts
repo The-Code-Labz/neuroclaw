@@ -396,7 +396,7 @@ async function chatStreamOpenAI(
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
+  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId, spawnDepth: agentRecord?.spawn_depth ?? 0 };
   // Match prior buildTools behavior: no tools at all when there's no active agent.
   const baseTools     = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
   const composioTools = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
@@ -703,7 +703,7 @@ async function chatStreamAnthropic(
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
+  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId, spawnDepth: agentRecord?.spawn_depth ?? 0 };
   const baseOpenAiTools = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
   const composioTools   = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
   const openAiTools = [...baseOpenAiTools, ...composioTools];
@@ -1555,7 +1555,7 @@ async function chatStreamOpenRouter(
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
+  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId, spawnDepth: agentRecord?.spawn_depth ?? 0 };
   const baseTools     = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
   const composioTools = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
   const tools = [...baseTools, ...composioTools];
@@ -1845,7 +1845,7 @@ async function chatStreamOllama(
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
+  const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId, spawnDepth: agentRecord?.spawn_depth ?? 0 };
   const baseTools     = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
   const composioTools = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
   const tools = [...baseTools, ...composioTools];
