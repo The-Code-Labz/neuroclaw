@@ -27,6 +27,7 @@ const NAV = [
   ]},
   { group: 'OBSERVE', items: [
     { id: 'analytics',label: 'Analytics',  icon: 'analytics' },
+    { id: 'usage',    label: 'Usage',      icon: 'analytics' },
     { id: 'health',   label: 'Health',     icon: 'shield' },
     { id: 'logs',     label: 'Logs',       icon: 'logs' },
     { id: 'approvals',label: 'Approvals',  icon: 'shield' },

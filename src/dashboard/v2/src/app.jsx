@@ -47,6 +47,7 @@ const PAGES = {
   skills: { label: 'Skills', cmp: () => <Skills/> },
   providers: { label: 'Providers', cmp: () => <Providers/> },
   analytics: { label: 'Analytics', cmp: () => typeof Analytics !== 'undefined' ? <Analytics/> : <div className="mono muted" style={{padding:32}}>Analytics module failed to load — refresh the page.</div> },
+  usage: { label: 'Usage', cmp: () => typeof Usage !== 'undefined' ? <Usage/> : <div className="mono muted" style={{padding:32}}>Usage module failed to load.</div> },
   logs: { label: 'Logs', cmp: () => <Logs/> },
   health: { label: 'Health', cmp: () => typeof Health !== 'undefined' ? <Health/> : <div className="mono muted" style={{padding:32}}>Health module failed to load.</div> },
   settings: { label: 'Settings', cmp: () => <Settings/> },
