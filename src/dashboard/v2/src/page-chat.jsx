@@ -304,17 +304,24 @@ const Chat = () => {
       return;
     }
 
-    if ((!text && pendingImages.length === 0) || streaming) return;
+    if ((!text && pendingImages.length === 0 && pendingDocs.length === 0) || streaming) return;
     const attachments = pendingImages.map(p => ({ url: p.dataUrl, name: p.name }));
+
+    // Build doc prefix — text files are inlined as fenced blocks; binary files get a placeholder.
+    let docPrefix = '';
+    for (const d of pendingDocs) {
+      docPrefix += d.text !== null
+        ? `[file: ${d.name}]\n\`\`\`\n${d.text}\n\`\`\`\n\n`
+        : `[file: ${d.name} — binary content not extracted]\n\n`;
+    }
+
     setDraft('');
     setPendingImages([]);
+    setPendingDocs([]);
     setError(null);
 
-    // Slash-command expansion: client-side prompt rewrite. The display bubble
-    // keeps the user's literal `/foo bar` so the thread is readable, but the
-    // payload sent to /api/chat carries the full skill body. Works regardless
-    // of which provider the chosen agent ends up routing through.
-    const sentText = text.startsWith('/') ? expandSlashCommand(text) : text;
+    const fullText = docPrefix + (text || '');
+    const sentText = fullText.startsWith('/') ? expandSlashCommand(fullText) : fullText;
     const slashSkill = (text.startsWith('/') && sentText !== text)
       ? text.slice(1).split(/\s+/)[0]
       : null;
@@ -322,8 +329,9 @@ const Chat = () => {
     const userMsg = {
       kind: 'user', who: 'You',
       t: new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }),
-      body: text || (attachments.length > 0 ? `[${attachments.length} image${attachments.length === 1 ? '' : 's'}]` : ''),
+      body: text || (attachments.length > 0 ? `[${attachments.length} image${attachments.length === 1 ? '' : 's'}]` : pendingDocs.length > 0 ? '[file attached]' : ''),
       attachments,
+      docs: pendingDocs.map(d => d.name),
       slashSkill,
     };
     setMessages(m => [...m, userMsg]);
@@ -549,6 +557,18 @@ const Chat = () => {
                       <span>@{m.who}</span><span className="muted">·</span><span className="muted">{m.t}</span>
                       {m.slashSkill && <span className="tag cyan" style={{ fontSize: 9, padding: '1px 5px' }}>/{m.slashSkill}</span>}
                     </div>
+                    {((m.attachments?.length || 0) + (m.docs?.length || 0)) > 0 && (
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+                        {(m.attachments || []).map((a, ai) => (
+                          <img key={ai} src={a.url} alt={a.name} style={{ height: 48, borderRadius: 4, border: '1px solid rgba(0,183,255,0.3)' }} />
+                        ))}
+                        {(m.docs || []).map((d, di) => (
+                          <span key={di} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(0,183,255,0.2)', borderRadius: 4, padding: '2px 6px', fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--neon-2)' }}>
+                            📄 {d}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div style={{ fontFamily: 'var(--mono)', fontSize: 13, color: '#fff', lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>{m.body}</div>
                   </div>
                 </div>
