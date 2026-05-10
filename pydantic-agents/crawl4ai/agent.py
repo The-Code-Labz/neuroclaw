@@ -40,7 +40,7 @@ from fastmcp import FastMCP
 
 load_dotenv()
 
-PORT = int(os.getenv("PYDANTIC_CRAWL4AI_PORT", "7102"))
+PORT = int(os.getenv("PYDANTIC_CRAWL4AI_PORT", "7105"))
 MAX_PAGES_CAP = int(os.getenv("CRAWL4AI_DEEP_MAX_PAGES", "50"))
 MODEL_NAME = os.getenv("PYDANTIC_AGENT_MODEL", "gpt-5.1")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.voidai.app/v1")
@@ -166,10 +166,9 @@ async def extract_structured(url: str, schema_json: str) -> str:
         return f"Invalid schema JSON: {exc}"
 
     llm_cfg = LLMConfig(
-        provider="openai",
+        provider=f"openai/{MODEL_NAME}",
         api_token=OPENAI_API_KEY,
         base_url=OPENAI_BASE_URL,
-        model=MODEL_NAME,
     )
     extraction_strategy = LLMExtractionStrategy(
         llm_config=llm_cfg,
