@@ -94,7 +94,11 @@ export type HiveAction =
   | 'task_recovered'
   | 'orphaned_doing_task_requeued'
   | 'archon_task_started'
-  | 'archon_task_reviewed';
+  | 'archon_task_reviewed'
+  | 'subtask_started'
+  | 'subtask_triage'
+  | 'subtask_complete'
+  | 'subtask_failed';
 
 export interface HiveEvent {
   id:         string;
