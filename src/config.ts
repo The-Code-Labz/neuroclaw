@@ -86,6 +86,7 @@ export const config = {
       // doesn't see custom tools) get baseline memory awareness.
       preinjectEnabled:    (process.env.MEMORY_PREINJECT_ENABLED ?? 'true').toLowerCase() !== 'false',
       preinjectMax:        parseInt(process.env.MEMORY_PREINJECT_MAX ?? '5', 10),
+      preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.45'),
     };
   },
   get triage() {
@@ -106,10 +107,24 @@ export const config = {
     };
   },
   get compaction() {
+    const contextWindow = parseInt(process.env.COMPACT_CONTEXT_WINDOW ?? '200000', 10);
     return {
       enabled:              (process.env.COMPACT_ENABLED ?? 'true').toLowerCase() !== 'false',
+      /** Total token budget for this model / backend (default 200k for GPT-5.1 / o3). */
+      contextWindow,
+      /** Compaction triggers when estimated tokens exceed contextWindow * triggerRatio. */
+      triggerRatio:         parseFloat(process.env.COMPACT_TRIGGER_RATIO ?? '0.70'),
+      /** After compaction we aim for contextWindow * targetRatio tokens remaining. */
+      targetRatio:          parseFloat(process.env.COMPACT_TARGET_RATIO ?? '0.75'),
+      /** Hard floor — never keep fewer than this many recent turns regardless of ratios. */
+      keepRecentMin:        parseInt(process.env.COMPACT_KEEP_RECENT_MIN ?? '4', 10),
+      /** Hard ceiling — never compact more than this many turns in one pass. */
+      maxCompactTurns:      parseInt(process.env.COMPACT_MAX_TURNS ?? '60', 10),
+      /** Legacy absolute threshold (fallback when contextWindow is 0). */
       tokenThreshold:       parseInt(process.env.COMPACT_TOKEN_THRESHOLD ?? '100000', 10),
+      /** Legacy absolute turn threshold (fallback when contextWindow is 0). */
       turnThreshold:        parseInt(process.env.COMPACT_TURN_THRESHOLD  ?? '30',   10),
+      /** Deprecated: replaced by keepRecentMin. Kept for backwards compat. */
       keepRecent:           parseInt(process.env.COMPACT_KEEP_RECENT     ?? '6',    10),
       reinjectMemories:     parseInt(process.env.COMPACT_REINJECT_MEMORIES ?? '3',  10),
       model:                process.env.COMPACT_MODEL?.trim() || undefined,
@@ -323,6 +338,15 @@ export const config = {
       gotifyToken:      process.env.GOTIFY_TOKEN?.trim()              || null,
       dedupWarnMin:     parseInt(process.env.ALERT_DEDUP_WARN_MIN  ?? '30', 10),
       dedupErrorMin:    parseInt(process.env.ALERT_DEDUP_ERROR_MIN ?? '10', 10),
+    };
+  },
+  get notifications() {
+    return {
+      // Mirror dashboard notifications (agent_user_message, approval, analyst_alert) to Discord.
+      // When enabled, every new notification also posts to ALERT_DISCORD_CHANNEL_ID (or a separate channel).
+      discordEnabled:   (process.env.NOTIFY_DISCORD_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+      discordChannelId: process.env.NOTIFY_DISCORD_CHANNEL_ID?.trim() || process.env.ALERT_DISCORD_CHANNEL_ID?.trim() || null,
+      discordBotId:     process.env.NOTIFY_DISCORD_BOT_ID?.trim()     || process.env.ALERT_DISCORD_BOT_ID?.trim()     || null,
     };
   },
   get taskHealth() {
