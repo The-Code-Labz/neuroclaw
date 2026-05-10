@@ -116,13 +116,15 @@ function tryLogToDebug(message: string, data?: unknown): void {
   if (debugInserter) {
     try {
       const src = extractSrc(message);
-      const rawData = data as Record<string, unknown> | undefined;
+      const rawData = (data !== null && typeof data === 'object' && !Array.isArray(data))
+        ? (data as Record<string, unknown>)
+        : undefined;
       debugInserter({
-        session_id: (rawData?.sessionId as string) ?? null,
-        agent_id:   (rawData?.agentId   as string) ?? null,
+        session_id: typeof rawData?.sessionId === 'string' ? rawData.sessionId : null,
+        agent_id:   typeof rawData?.agentId   === 'string' ? rawData.agentId   : null,
         source:     src,
         message:    message.slice(0, 2000),
-        data:       data !== undefined ? JSON.stringify(data).slice(0, 1000) : null,
+        data:       (() => { try { return data !== undefined ? JSON.stringify(data).slice(0, 1000) : null; } catch { return '[unserializable]'; } })(),
       });
     } catch { /* never crash the logger */ }
   }
