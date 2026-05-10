@@ -1507,7 +1507,7 @@ This is the fallback channel to contact the user — use it proactively when you
   },
   {
     name:        'run_subtask',
-    description: 'Spawn a non-blocking sub-agent to handle a task in an isolated context. The sub-agent runs in the background — you receive a task ID immediately and can continue responding. Results appear in Hive Mind and the Tasks page.',
+    description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents.',
     schema: z.object({
       task:       z.string().describe('What the sub-agent should do — be specific and self-contained'),
       context:    z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
