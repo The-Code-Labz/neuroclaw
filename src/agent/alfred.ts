@@ -137,7 +137,8 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     buildBrowserlessSection() +
     buildTaskSection('Alfred') +
     buildMemorySection() +
-    buildArchonSection('Alfred', true)
+    buildArchonSection('Alfred', true) +
+    buildAutoSubAgentSection()
   );
 }
 
@@ -217,7 +218,37 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  return teamSection + buildBrowserlessSection() + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection() + buildArchonSection(currentAgent?.name ?? 'this agent', false);
+  return teamSection + buildBrowserlessSection() + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection() + buildArchonSection(currentAgent?.name ?? 'this agent', false) + buildAutoSubAgentSection();
+}
+
+function buildAutoSubAgentSection(): string {
+  return (
+    '\n\n---\n## Auto Sub-Agent Delegation — MANDATORY\n\n' +
+    '**When to delegate:**\n' +
+    '- Tasks involve multiple independent operations\n' +
+    '- Separate expertise domains are involved\n' +
+    '- Context can be partitioned efficiently\n' +
+    '- Work can execute in parallel\n\n' +
+    '**Rules:**\n' +
+    '- Do NOT perform large independent subtasks sequentially when they can be delegated in parallel.\n' +
+    '  Call run_subtask multiple times in the SAME turn — one per independent component.\n' +
+    '- Only you (the primary agent receiving the user\'s request) may spawn sub-agents.\n' +
+    '  Sub-agents do not spawn further sub-agents.\n' +
+    '- Your main response must be brief: state what you delegated and the task IDs.\n' +
+    '  Sub-agents handle the work. You synthesize when they complete.\n\n' +
+    '**Sub-agent output format:**\n' +
+    'Sub-agents must return concise, structured output — NOT conversational explanations:\n' +
+    '- Findings → bullet points or JSON\n' +
+    '- Code changes → diffs or patches\n' +
+    '- Analysis → structured summary\n' +
+    '- Data → JSON or table\n' +
+    'Only produce prose if the user explicitly requested an explanation.\n\n' +
+    '**Delegation triggers (MUST use run_subtask):**\n' +
+    '- "Research X and write Y" → parallel: research sub-agent + writing sub-agent\n' +
+    '- "Analyze code and suggest improvements" → analysis sub-agent\n' +
+    '- "Build a feature and document it" → parallel: coding sub-agent + docs sub-agent\n' +
+    '- Any task with independent operations that don\'t need each other\'s output first'
+  );
 }
 
 function buildArchonSection(agentName: string, isOrchestrator: boolean): string {
