@@ -18,6 +18,7 @@ const Chat = () => {
   const skipSessionReloadRef = React.useRef(null);
   const [draft, setDraft] = React.useState('');
   const [pendingImages, setPendingImages] = React.useState([]);   // [{name, dataUrl}]
+  const [pendingDocs, setPendingDocs] = React.useState([]);        // [{name, text|null}]
   const fileInputRef = React.useRef(null);
   const [messages, setMessages] = React.useState([]);
   const [builtinCmds, setBuiltinCmds] = React.useState([]);
@@ -226,13 +227,35 @@ const Chat = () => {
     r.readAsDataURL(f);
   });
 
+  const MAX_TEXT_SIZE = 100 * 1024;
+  const TEXT_EXTS_CHAT = ['.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.xml', '.py', '.js', '.ts', '.html', '.css', '.sh', '.sql'];
+
+  const fileToText = (f) => new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      let t = r.result;
+      if (t.length > MAX_TEXT_SIZE) t = t.slice(0, MAX_TEXT_SIZE) + '\n[truncated — file exceeds 100 KB]';
+      resolve(t);
+    };
+    r.onerror = () => reject(r.error);
+    r.readAsText(f);
+  });
+
+  const isTextFile = (f) => TEXT_EXTS_CHAT.some(ext => f.name.toLowerCase().endsWith(ext));
+  const isBinaryDoc = (f) => f.name.toLowerCase().endsWith('.pdf') || f.name.toLowerCase().endsWith('.docx');
+
   const onPickFiles = async (filesLike) => {
-    const files = [...filesLike].filter(f => f.type.startsWith('image/'));
-    if (files.length === 0) return;
-    const items = await Promise.all(files.map(async (f) => ({
-      name: f.name, dataUrl: await fileToDataUrl(f),
-    })));
-    setPendingImages(p => [...p, ...items]);
+    for (const f of [...filesLike]) {
+      if (f.type.startsWith('image/')) {
+        const dataUrl = await fileToDataUrl(f);
+        setPendingImages(p => [...p, { name: f.name, dataUrl }]);
+      } else if (isTextFile(f)) {
+        const text = await fileToText(f);
+        setPendingDocs(p => [...p, { name: f.name, text }]);
+      } else if (isBinaryDoc(f)) {
+        setPendingDocs(p => [...p, { name: f.name, text: null }]);
+      }
+    }
   };
 
   // Paste images directly into the input — works for screenshots and copied images.
@@ -658,7 +681,7 @@ const Chat = () => {
                 }}
               />
             </div>
-            <input ref={fileInputRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={e => onPickFiles(e.target.files)}/>
+            <input ref={fileInputRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.html,.css,.sh,.sql,.pdf,.docx" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
             <button className="nc-btn ghost" onClick={() => fileInputRef.current?.click()} disabled={streaming} title="Attach image" style={{ padding: '4px 8px', fontSize: 11 }}>📎</button>
             <button className="nc-btn ghost" onClick={toggleRecording} disabled={streaming || transcribing}
                     title={recording ? 'Stop recording' : transcribing ? 'Transcribing…' : 'Voice input'}
