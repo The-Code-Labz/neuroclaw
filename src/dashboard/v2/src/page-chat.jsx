@@ -606,7 +606,7 @@ const Chat = () => {
             <span className="tag muted">{streaming ? 'streaming' : 'idle'}</span>
             <span style={{ flex: 1 }}/>
           </div>
-          {pendingImages.length > 0 && (
+          {(pendingImages.length > 0 || pendingDocs.length > 0) && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
               {pendingImages.map((p, i) => (
                 <div key={i} style={{ position: 'relative', display: 'inline-block' }}>
@@ -614,6 +614,13 @@ const Chat = () => {
                   <button onClick={() => setPendingImages(prev => prev.filter((_, j) => j !== i))}
                           title={`Remove ${p.name}`}
                           style={{ position: 'absolute', top: -6, right: -6, background: 'var(--danger)', color: '#fff', border: 0, borderRadius: '50%', width: 18, height: 18, fontSize: 11, cursor: 'pointer' }}>×</button>
+                </div>
+              ))}
+              {pendingDocs.map((d, i) => (
+                <div key={i} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(255,255,255,0.06)', border: '1px solid var(--line)', borderRadius: 4, padding: '4px 8px', fontFamily: 'var(--mono)', fontSize: 11, color: 'var(--text-soft)' }}>
+                  📄 {d.name}
+                  <button onClick={() => setPendingDocs(prev => prev.filter((_, j) => j !== i))}
+                          style={{ background: 'none', border: 'none', color: 'var(--text-soft)', cursor: 'pointer', fontSize: 13, padding: '0 2px', marginLeft: 2 }}>×</button>
                 </div>
               ))}
             </div>
