@@ -51,7 +51,6 @@ const MODEL_MATRIX: Record<SubAgentProvider, Record<SubAgentComplexity, string>>
 export function triageSubAgentModel(
   taskText: string,
   priorityOverride?: string,
-  claudeCliAvailable?: boolean,
 ): SubAgentTriage {
   // Pass 1: provider
   const codeScore      = score(taskText, CODE_KEYWORDS);
@@ -72,10 +71,8 @@ export function triageSubAgentModel(
   const complexity = resolveComplexity(taskText, priorityOverride);
 
   // Frontier fallback: prefer Kimi or fall back on unavailability
-  if (complexity === 'frontier') {
-    if (provider === 'claude-cli' && (preferKimi() || claudeCliAvailable === false)) {
-      provider = 'ollama';
-    } else if (provider === 'voidai' && preferKimi()) {
+  if (complexity === 'frontier' && preferKimi()) {
+    if (provider === 'claude-cli' || provider === 'voidai') {
       provider = 'ollama';
     }
   }

@@ -92,6 +92,10 @@ function gateSpawn(ctx: ToolContext): GateResult {
   return ALLOW;
 }
 function gateSubAgent(ctx: ToolContext): GateResult {
+  // Sub-agents dispatched via executeSubAgent in sub-agent-runner.ts use direct
+  // provider clients (no chatStream, no toolCtx) so they never reach this gate.
+  // This check defends against future code paths that might route sub-agents
+  // through chatStream, where they would build a toolCtx with spawnDepth from DB.
   if ((ctx.spawnDepth ?? 0) >= 1) return { allowed: false, reason: 'run_subtask not available inside a sub-agent (depth limit)' };
   return ALLOW;
 }
