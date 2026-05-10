@@ -1151,7 +1151,7 @@ async function chatStreamClaudeCli(
   generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
   trace?.update({ output: textAccum });
   logSpend({
-    provider:      'anthropic',
+    provider:      'claude-cli',
     model_id:      model,
     input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
     output_tokens: realOutputTokens ?? estimateTokens(textAccum),
