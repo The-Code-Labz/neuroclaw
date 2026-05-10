@@ -2964,7 +2964,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/logs',      (c) => c.json(getRecentLogs()));
 
   app.get('/api/logs/debug', (c) => {
-    const limit      = Math.min(parseInt(c.req.query('limit') ?? '500', 10), 1000);
+    const limit      = Math.min(parseInt(c.req.query('limit') ?? '500', 10) || 500, 1000);
     const source     = c.req.query('source')     ?? undefined;
     const session_id = c.req.query('session_id') ?? undefined;
     const agent_id   = c.req.query('agent_id')   ?? undefined;
