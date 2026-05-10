@@ -38,6 +38,7 @@ const Chat = () => {
   const recorderRef = React.useRef(null);
   const recordChunksRef = React.useRef([]);
   const audioRef = React.useRef(null);
+  const textareaRef = React.useRef(null);
 
   // ── Slash-command autocomplete (skills) ────────────────────────────────
   // Plain inline compute — recomputes on every render so a late-arriving
@@ -207,6 +208,14 @@ const Chat = () => {
   React.useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [messages.length, streaming]);
+
+  // Auto-resize textarea as draft content grows.
+  React.useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(ta.scrollHeight, 140) + 'px';
+  }, [draft]);
 
   // Convert a File to a data URL (base64 inline). VoidAI/OpenAI's vision
   // endpoint accepts data: URIs, so no temp upload service required.
@@ -426,7 +435,7 @@ const Chat = () => {
     <div className="chat-layout" style={{ height: 'var(--chat-h)', minHeight: 'var(--chat-min-h)' }}>
       {/* Mobile toggle for sessions panel */}
       <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(!mobSessionsOpen)} 
-              style={{ position: 'absolute', top: 70, left: 12, zIndex: 110, display: 'none' }}>
+              style={{ position: 'absolute', top: 70, left: 12, zIndex: 110 }}>
         <Icon name="sessions" size={14}/> Sessions
       </button>
 
@@ -435,7 +444,7 @@ const Chat = () => {
         <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span className="label-tiny neonc">SESSIONS</span>
           <div style={{ display: 'flex', gap: 6 }}>
-            <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(false)} style={{ padding: '4px 6px', display: 'none' }}><Icon name="close" size={12}/></button>
+            <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(false)} style={{ padding: '4px 6px' }}><Icon name="close" size={12}/></button>
             <button className="nc-btn ghost" onClick={() => {
               const agents = window.NC_DATA.AGENTS || [];
               const alfredId = (agents.find(a => a.name === 'A.S.A.G.I') || agents.find(a => a.name === 'Alfred') || agents[0])?.id || null;
@@ -484,9 +493,7 @@ const Chat = () => {
             style={{ padding: '5px 11px', fontSize: 11, whiteSpace: 'nowrap' }}
             title="Open Chat Mode in new tab"
             onClick={() => {
-              const t = new URLSearchParams(location.search).get('token')
-                     || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
-                     || '';
+              const t = window.NC_API?.token || new URLSearchParams(location.search).get('token') || '';
               window.open('/chat-mode' + (t ? '?token=' + t : ''), '_blank');
             }}
           >
@@ -627,21 +634,29 @@ const Chat = () => {
                   )}
                 </div>
               )}
-              <input value={draft}
-                     onChange={e => setDraft(e.target.value)}
-                     onPaste={onPaste}
-                     onKeyDown={e => {
-                       // Accept top slash match on Tab (or Enter when popup open and exact-match isn't already typed).
-                       if (slashState.open && (e.key === 'Tab' || (e.key === 'Enter' && [...slashState.cmdMatches, ...slashState.skillMatches][0]?.name !== slashState.firstWord))) {
-                         e.preventDefault();
-                         acceptSlash([...slashState.cmdMatches, ...slashState.skillMatches][0].name);
-                         return;
-                       }
-                       if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
-                     }}
-                     placeholder={pendingImages.length > 0 ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — press Enter to send` : 'Send command — / for commands & skills, @ for agents. Paste images for vision.'}
-                     disabled={streaming}
-                     style={{ width: '100%', background: 'transparent', border: 0, outline: 0, color: '#fff', fontFamily: 'var(--mono)', fontSize: 13, opacity: streaming ? 0.5 : 1 }}/>
+              <textarea
+                ref={textareaRef}
+                value={draft}
+                onChange={e => setDraft(e.target.value)}
+                onPaste={onPaste}
+                onKeyDown={e => {
+                  if (slashState.open && (e.key === 'Tab' || (e.key === 'Enter' && [...slashState.cmdMatches, ...slashState.skillMatches][0]?.name !== slashState.firstWord))) {
+                    e.preventDefault();
+                    acceptSlash([...slashState.cmdMatches, ...slashState.skillMatches][0].name);
+                    return;
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+                }}
+                placeholder={pendingImages.length > 0 ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — press Enter to send` : 'Send command — / for commands & skills, @ for agents. Paste images for vision. Shift+Enter for newline.'}
+                disabled={streaming}
+                rows={1}
+                style={{
+                  width: '100%', background: 'transparent', border: 0, outline: 0,
+                  color: '#fff', fontFamily: 'var(--mono)', fontSize: 13,
+                  opacity: streaming ? 0.5 : 1, resize: 'none', lineHeight: 1.5,
+                  minHeight: 36, maxHeight: 140, overflowY: 'auto',
+                }}
+              />
             </div>
             <input ref={fileInputRef} type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={e => onPickFiles(e.target.files)}/>
             <button className="nc-btn ghost" onClick={() => fileInputRef.current?.click()} disabled={streaming} title="Attach image" style={{ padding: '4px 8px', fontSize: 11 }}>📎</button>
