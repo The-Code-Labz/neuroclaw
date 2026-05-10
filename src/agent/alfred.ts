@@ -46,6 +46,7 @@ import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
 import { isAbortError } from '../system/stream-control';
 import { onTaskStart, onTaskComplete } from '../system/archon-lifecycle';
+import { supportsExplicitCache, buildCachedSystemBlocks } from '../system/prompt-cache';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -444,6 +445,7 @@ async function chatStreamOpenAI(
   let iteration = 0;
   let continueLoop = true;
   let hadAnyToolCalls = false;
+  let resolvedModel = config.voidai.model;
 
   const lf = getLangfuse();
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
@@ -464,7 +466,7 @@ async function chatStreamOpenAI(
       metadata:  { inputTokens, iteration },
     });
 
-    const resolvedModel = resolveAgentModel(agentRecord, userMessage, 'voidai');
+    resolvedModel = resolveAgentModel(agentRecord, userMessage, 'voidai');
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let stream: any;
     try {
@@ -479,7 +481,7 @@ async function chatStreamOpenAI(
       const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
       const summary = `VoidAI error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
       logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
-      logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
+      logHive(action, `llm: ${ summary }`, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
       generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
       if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
       if (iteration === 1) history.pop();
@@ -542,7 +544,7 @@ async function chatStreamOpenAI(
       hadToolCalls = true;
 
       if (textAccum) {
-        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId, sessionId);
+        logHive('agent_thought', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum, iteration }, activeRunId, sessionId);
         logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
       }
 
@@ -563,7 +565,7 @@ async function chatStreamOpenAI(
       // Execute each tool and add results
       for (const tc of toolCalls) {
         logger.info('Executing tool call', { name: tc.function.name });
-        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
+        logHive('tool_call', `tool: Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -572,11 +574,11 @@ async function chatStreamOpenAI(
             : await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx, tc.id);
         } catch (toolErr) {
           const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-          logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
+          logHive('tool_error', `tool: Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
         const toolDuration = Date.now() - toolStart;
-        logHive('tool_result', `Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logHive('tool_result', `tool: Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
         logger.debug(`tool-result: ${tc.function.name}: ${result.slice(0, 200)}`);
         logToolSpan(trace, tc.function.name, tc.function.arguments, result, toolDuration);
         const toolMsg: ChatCompletionToolMessageParam = {
@@ -598,7 +600,7 @@ async function chatStreamOpenAI(
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
       logger.debug('Agent responded', { agentId, chars: textAccum.length });
       if (hadToolCalls) {
-        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId, sessionId);
+        logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId, sessionId);
       }
       logSpend({
         provider:      'voidai',
@@ -643,7 +645,7 @@ async function chatStreamOpenAI(
   // Schedule compaction for the next turn after this response is fully delivered.
   // Running it here (post-turn) means no silent delay before the agent replies.
   schedulePostTurnCompaction(hKey, () =>
-    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId, resolvedModel)
   );
 
   // Non-blocking flush — don't await in hot path
@@ -711,28 +713,23 @@ async function chatStreamAnthropic(
     input_schema: t.function.parameters as Anthropic.Messages.Tool.InputSchema,
   }));
 
-  // Refresh dynamic system prompt (same logic as OpenAI path)
+  // Build stable system prompt (base + team + skills). This portion rarely
+  // changes within a session and is eligible for Anthropic prompt caching.
   const allAgents = getAllAgents();
-  let activeSystemPrompt = systemPrompt;
+  let stableSystemPrompt = systemPrompt;
   if (agentRecord?.name === 'Alfred') {
-    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+    stableSystemPrompt = buildOrchestratorPrompt(allAgents);
   } else if (agentRecord) {
-    activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
+    stableSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
-
-  // Append declared skills before pre-injecting memory.
   const skillsBlock = buildSkillsBlock(resolveEffectiveSkillNames(parseAgentSkills(agentRecord?.skills)));
-  if (skillsBlock) activeSystemPrompt += skillsBlock;
+  if (skillsBlock) stableSystemPrompt += skillsBlock;
 
-  // Pre-inject relevant long-term memories.
-  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
-  if (memoryBlock) activeSystemPrompt += memoryBlock;
-
-  if (agentId) activeSystemPrompt += getCrossSessionContext(agentId, sessionId);
-  if (agentId) activeSystemPrompt += getSharedCommsNotesContext(agentId);
-
-  // Extra per-turn context (e.g. nclaw CLI file tree + AGENT.md, Discord turn ids).
-  if (extraSystemContext) activeSystemPrompt += extraSystemContext;
+  // Dynamic context — changes every turn, never cached.
+  const memoryBlock    = await buildMemoryContextBlock({ query: userMessage, agentId });
+  const crossSession   = agentId ? getCrossSessionContext(agentId, sessionId) : '';
+  const sharedComms    = agentId ? getSharedCommsNotesContext(agentId) : '';
+  const dynamicContext = [memoryBlock, crossSession, sharedComms, extraSystemContext ?? ''].join('');
 
   const model = resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6';
   const lf     = getLangfuse();
@@ -757,11 +754,16 @@ async function chatStreamAnthropic(
       metadata:  { inputTokens: estimateTokens(inputText), iteration },
     });
 
+    const provider    = agentRecord?.provider ?? 'anthropic';
+    const systemParam = supportsExplicitCache(provider, model)
+      ? buildCachedSystemBlocks(stableSystemPrompt, dynamicContext)
+      : stableSystemPrompt + dynamicContext;
+
     const stream = getAnthropicClient().messages.stream(
       {
         model,
         max_tokens: 8096,
-        system: activeSystemPrompt,
+        system: systemParam as string | Anthropic.Messages.TextBlockParam[],
         messages: history,
         ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
       },
@@ -771,15 +773,19 @@ async function chatStreamAnthropic(
     let textAccum = '';
     const toolBlocks = new Map<number, { id: string; name: string; inputAcc: string }>();
     let stopReason: string | null = null;
-    let realInputTokens:  number | null = null;
-    let realOutputTokens: number | null = null;
+    let realInputTokens:   number | null = null;
+    let realOutputTokens:  number | null = null;
+    let cacheReadTokens:   number | null = null;
+    let cacheWriteTokens:  number | null = null;
 
     try {
       for await (const event of stream) {
         if (event.type === 'message_start') {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const u = (event as any).message?.usage;
-          if (u && typeof u.input_tokens === 'number') realInputTokens = u.input_tokens;
+          if (u && typeof u.input_tokens === 'number')                  realInputTokens  = u.input_tokens;
+          if (u && typeof u.cache_read_input_tokens === 'number')       cacheReadTokens  = u.cache_read_input_tokens;
+          if (u && typeof u.cache_creation_input_tokens === 'number')   cacheWriteTokens = u.cache_creation_input_tokens;
         } else if (event.type === 'content_block_start') {
           if (event.content_block.type === 'tool_use') {
             toolBlocks.set(event.index, { id: event.content_block.id, name: event.content_block.name, inputAcc: '' });
@@ -807,7 +813,7 @@ async function chatStreamAnthropic(
       const llmErrMsg = llmErr instanceof Error ? llmErr.message : String(llmErr);
       const summary = `Anthropic error (${model}): ${llmErrMsg.slice(0, 180)}`;
       logger.error(summary, { model, agentId });
-      logHive('llm_error', summary, agentId, { model, error: llmErrMsg }, activeRunId);
+      logHive('llm_error', `llm: ${ summary }`, agentId, { model, error: llmErrMsg }, activeRunId);
       generation?.end({ output: '[error]', metadata: { error: llmErrMsg } });
       if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
       if (iteration === 1) history.pop();
@@ -819,7 +825,7 @@ async function chatStreamAnthropic(
       hadToolCalls = true;
 
       if (textAccum) {
-        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId, sessionId);
+        logHive('agent_thought', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum, iteration }, activeRunId, sessionId);
         logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
       }
 
@@ -841,7 +847,7 @@ async function chatStreamAnthropic(
       const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
       for (const [, tb] of toolBlocks) {
         logger.info('Executing tool call (Anthropic)', { name: tb.name });
-        logHive('tool_call', `Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc }, activeRunId);
+        logHive('tool_call', `tool: Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -850,11 +856,11 @@ async function chatStreamAnthropic(
             : await dispatchOpenAiTool(tb.name, tb.inputAcc, toolCtx, tb.id);
         } catch (toolErr) {
           const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-          logHive('tool_error', `Tool error: ${tb.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tb.name, error: toolErrMsg }, activeRunId);
+          logHive('tool_error', `tool: Tool error: ${tb.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tb.name, error: toolErrMsg }, activeRunId);
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
         const toolDuration = Date.now() - toolStart;
-        logHive('tool_result', `Result: ${tb.name} (${toolDuration}ms)`, agentId, { tool: tb.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logHive('tool_result', `tool: Result: ${tb.name} (${toolDuration}ms)`, agentId, { tool: tb.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
         logger.debug(`tool-result: ${tb.name}: ${result.slice(0, 200)}`);
         logToolSpan(trace, tb.name, tb.inputAcc, result, toolDuration);
         toolResults.push({ type: 'tool_result', tool_use_id: tb.id, content: result });
@@ -874,9 +880,17 @@ async function chatStreamAnthropic(
       history.push({ role: 'assistant', content: textAccum });
       saveMessage(sessionId, 'assistant', textAccum, agentId);
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
+      if (cacheReadTokens !== null || cacheWriteTokens !== null) {
+        logAnalytics('cache_hit', {
+          model,
+          agentId,
+          cache_read_tokens:   cacheReadTokens  ?? 0,
+          cache_write_tokens:  cacheWriteTokens ?? 0,
+        }, sessionId);
+      }
       logger.debug('Anthropic agent responded', { agentId, chars: textAccum.length });
       if (hadToolCalls) {
-        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId, sessionId);
+        logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId, sessionId);
       }
       logSpend({
         provider:      'anthropic',
@@ -914,7 +928,7 @@ async function chatStreamAnthropic(
     await onChunk('\n\n' + sentinel);
     history.push({ role: 'assistant', content: sentinel });
     saveMessage(sessionId, 'assistant', sentinel, agentId);
-    logHive('agent_response', sentinel, agentId, { text: sentinel, reason: 'tool_iteration_limit' }, activeRunId, sessionId);
+    logHive('agent_response', `agent: ${ sentinel }`, agentId, { text: sentinel, reason: 'tool_iteration_limit' }, activeRunId, sessionId);
   }
 
   if (trace) {
@@ -930,7 +944,7 @@ async function chatStreamAnthropic(
   }
 
   schedulePostTurnCompaction(hKey, () =>
-    compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+    compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId, model)
   );
 
   lf?.flushAsync().catch(() => {});
@@ -991,9 +1005,10 @@ async function compactOpenAi(
   agentId?: string,
   agentName?: string | null,
   sessionId?: string | null,
+  model?: string,
 ): Promise<void> {
   const turns = openAiHistoryToTurns(history);
-  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null });
+  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null, model });
   if (!plan) return;
   const safeTo = extendSpliceEndPastToolPair(history, plan.from, plan.to);
   history.splice(plan.from, safeTo - plan.from + 1, { role: 'system', content: plan.replacement.text });
@@ -1031,9 +1046,10 @@ async function compactAnthropic(
   agentId?: string,
   agentName?: string | null,
   sessionId?: string | null,
+  model?: string,
 ): Promise<void> {
   const turns = anthropicHistoryToTurns(history);
-  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null });
+  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null, model });
   if (!plan) return;
   const safeTo = extendAnthropicSpliceEnd(history, plan.from, plan.to);
   // Anthropic messages must alternate user/assistant. Splice in as a user message
@@ -1167,7 +1183,7 @@ async function chatStreamClaudeCli(
         attempt++;
         logger.warn('Claude CLI 429 — backing off', { attempt, delayMs: delay });
         try {
-          logHive('claude_cli_throttled', 'Claude CLI 429, retrying with backoff', agentId, {
+          logHive('claude_cli_throttled', 'llm: Claude CLI 429, retrying with backoff', agentId, {
             attempt,
             delayMs: delay,
           }, activeRunId);
@@ -1178,7 +1194,7 @@ async function chatStreamClaudeCli(
         continue;
       }
       generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-      logHive('llm_error', `Claude CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
+      logHive('llm_error', `llm: Claude CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
       if (err instanceof ClaudeCliAuthError) {
         logger.error('Claude CLI auth failed — run `claude` to refresh credentials');
       }
@@ -1204,7 +1220,7 @@ async function chatStreamClaudeCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+  logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId);
   ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
@@ -1218,7 +1234,7 @@ async function chatStreamClaudeCli(
   }
 
   schedulePostTurnCompaction(hKey, () =>
-    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
+    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model ?? undefined)
   );
 }
 
@@ -1306,7 +1322,7 @@ async function chatStreamCodexCli(
   } catch (err) {
     if (isAbortError(err)) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
     generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-    logHive('llm_error', `Codex CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
+    logHive('llm_error', `llm: Codex CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
     if (err instanceof CodexCliAuthError) {
       logger.error('Codex CLI auth failed — run `codex login` to refresh credentials');
     } else if (err instanceof CodexCliRateLimitError) {
@@ -1342,7 +1358,7 @@ async function chatStreamCodexCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+  logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId);
   ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
@@ -1356,7 +1372,7 @@ async function chatStreamCodexCli(
   }
 
   schedulePostTurnCompaction(hKey, () =>
-    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
+    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model ?? undefined)
   );
 }
 
@@ -1453,7 +1469,7 @@ async function chatStreamGeminiCli(
   } catch (err) {
     if (isAbortError(err)) { if (ownsRun) endRun(activeRunId, { status: 'done', final_output: textAccum }); return; }
     generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-    logHive('llm_error', `Gemini CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
+    logHive('llm_error', `llm: Gemini CLI error: ${(err as Error).message.slice(0, 120)}`, agentId, { error: (err as Error).message }, activeRunId);
     if (err instanceof GeminiCliAuthError) {
       logger.error('Gemini CLI auth failed — run `gemini` to refresh credentials');
     } else if (err instanceof GeminiCliRateLimitError) {
@@ -1480,7 +1496,7 @@ async function chatStreamGeminiCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId);
+  logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId);
   ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
@@ -1494,7 +1510,7 @@ async function chatStreamGeminiCli(
   }
 
   schedulePostTurnCompaction(hKey, () =>
-    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId)
+    compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model ?? undefined)
   );
 }
 
@@ -1583,6 +1599,7 @@ async function chatStreamOpenRouter(
   const MAX_TOOL_ITERATIONS = 5;
   let iteration = 0;
   let continueLoop = true;
+  let resolvedModel = config.openrouter.model;
 
   const lf = getLangfuse();
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
@@ -1594,7 +1611,7 @@ async function chatStreamOpenRouter(
 
     const genStart = Date.now();
     const inputTokens = history.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
-    const resolvedModel = resolveAgentModel(agentRecord, userMessage, 'openrouter');
+    resolvedModel = resolveAgentModel(agentRecord, userMessage, 'openrouter');
     const generation = trace?.generation({
       name:      `completion-${iteration}`,
       model:     resolvedModel,
@@ -1631,7 +1648,7 @@ async function chatStreamOpenRouter(
       const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
       const summary = `OpenRouter error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
       logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
-      logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
+      logHive(action, `llm: ${ summary }`, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
       generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
       if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
       throw llmErr;
@@ -1692,7 +1709,7 @@ async function chatStreamOpenRouter(
       hadToolCalls = true;
 
       if (textAccum) {
-        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId, sessionId);
+        logHive('agent_thought', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum, iteration }, activeRunId, sessionId);
         logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
       }
 
@@ -1711,7 +1728,7 @@ async function chatStreamOpenRouter(
 
       for (const tc of toolCalls) {
         logger.info('Executing tool call (OpenRouter)', { name: tc.function.name });
-        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
+        logHive('tool_call', `tool: Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -1720,11 +1737,11 @@ async function chatStreamOpenRouter(
             : await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx, tc.id);
         } catch (toolErr) {
           const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-          logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
+          logHive('tool_error', `tool: Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
         const toolDuration = Date.now() - toolStart;
-        logHive('tool_result', `Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logHive('tool_result', `tool: Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
         logger.debug(`tool-result: ${tc.function.name}: ${result.slice(0, 200)}`);
         logToolSpan(trace, tc.function.name, tc.function.arguments, result, toolDuration);
         const toolMsg: ChatCompletionToolMessageParam = {
@@ -1745,7 +1762,7 @@ async function chatStreamOpenRouter(
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
       logger.debug('OpenRouter agent responded', { agentId, chars: textAccum.length });
       if (hadToolCalls) {
-        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId, sessionId);
+        logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId, sessionId);
       }
       logSpend({
         provider:      'openrouter',
@@ -1784,7 +1801,7 @@ async function chatStreamOpenRouter(
   }
 
   schedulePostTurnCompaction(hKey, () =>
-    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId, resolvedModel)
   );
 
   lf?.flushAsync().catch(() => {});
@@ -1867,6 +1884,7 @@ async function chatStreamOllama(
   const MAX_TOOL_ITERATIONS = 5;
   let iteration = 0;
   let continueLoop = true;
+  let resolvedModel = config.ollama.model;
 
   const lf = getLangfuse();
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
@@ -1879,7 +1897,7 @@ async function chatStreamOllama(
 
     const genStart = Date.now();
     const inputTokens = history.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
-    const resolvedModel = resolveAgentModel(agentRecord, userMessage, 'ollama');
+    resolvedModel = resolveAgentModel(agentRecord, userMessage, 'ollama');
     const generation = trace?.generation({
       name:      `completion-${iteration}`,
       model:     resolvedModel,
@@ -1918,7 +1936,7 @@ async function chatStreamOllama(
       if (!stream) {
         const summary = `Ollama error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
         logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
-        logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
+        logHive(action, `llm: ${ summary }`, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
         generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
         if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
         // Roll back history so the next request starts clean:
@@ -1994,7 +2012,7 @@ async function chatStreamOllama(
       hadToolCalls = true;
 
       if (textAccum) {
-        logHive('agent_thought', textAccum.slice(0, 120), agentId, { text: textAccum, iteration }, activeRunId, sessionId);
+        logHive('agent_thought', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum, iteration }, activeRunId, sessionId);
         logger.debug(`agent-thought: ${textAccum.slice(0, 200)}`);
       }
 
@@ -2019,7 +2037,7 @@ async function chatStreamOllama(
 
       for (const tc of toolCalls) {
         logger.info('Executing tool call (Ollama)', { name: tc.function.name });
-        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
+        logHive('tool_call', `tool: Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -2028,11 +2046,11 @@ async function chatStreamOllama(
             : await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx, tc.id);
         } catch (toolErr) {
           const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-          logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
+          logHive('tool_error', `tool: Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
         const toolDuration = Date.now() - toolStart;
-        logHive('tool_result', `Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
+        logHive('tool_result', `tool: Result: ${tc.function.name} (${toolDuration}ms)`, agentId, { tool: tc.function.name, result: result.slice(0, 2000), duration_ms: toolDuration, ok: !result.includes('"ok":false') }, activeRunId);
         logger.debug(`tool-result: ${tc.function.name}: ${result.slice(0, 200)}`);
         logToolSpan(trace, tc.function.name, tc.function.arguments, result, toolDuration);
         const toolMsg: ChatCompletionToolMessageParam = {
@@ -2053,7 +2071,7 @@ async function chatStreamOllama(
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
       logger.debug('Ollama agent responded', { agentId, chars: textAccum.length });
       if (hadToolCalls) {
-        logHive('agent_response', textAccum.slice(0, 120), agentId, { text: textAccum }, activeRunId, sessionId);
+        logHive('agent_response', `agent: ${textAccum.slice(0, 120)}`, agentId, { text: textAccum }, activeRunId, sessionId);
       }
       logSpend({
         provider:      'ollama',
@@ -2092,7 +2110,7 @@ async function chatStreamOllama(
   }
 
   schedulePostTurnCompaction(hKey, () =>
-    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId)
+    compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId, resolvedModel)
   );
 
   lf?.flushAsync().catch(() => {});
@@ -2223,8 +2241,8 @@ export async function orchestrateMultiAgent(
     logHive(
       'task_decomposed',
       decomp.isComplex
-        ? `Multi-agent plan: ${decomp.steps.length} steps — ${decomp.reason}`
-        : `Single-agent task — ${decomp.reason}`,
+        ? `route: Multi-agent plan: ${decomp.steps.length} steps — ${decomp.reason}`
+        : `route: Single-agent task — ${decomp.reason}`,
       alfredId,
       { isComplex: decomp.isComplex, steps: decomp.steps },
       runId,
@@ -2327,18 +2345,12 @@ export async function orchestrateMultiAgent(
       stepResults.push({ task: step.task, agent: stepAgent.name, result: stepResult });
       await onMeta?.({ type: 'step_done', stepIndex: i, agentName: stepAgent.name });
 
-      logHive(
-        'multi_agent_step',
-        `Step ${i + 1}/${decomp.steps.length}: "${step.task.slice(0, 60)}" by ${stepAgent.name}`,
-        stepAgent.id,
-        { stepIndex: i, chars: stepResult.length },
-        runId,
-      );
+      logHive('multi_agent_step', `agent: Step ${i + 1}/${decomp.steps.length}: "${step.task.slice(0, 60)}" by ${stepAgent.name}`, stepAgent.id, { stepIndex: i, chars: stepResult.length }, runId);
     }
 
     // Merge all step results into a final cohesive response
     await onMeta?.({ type: 'merge_start' });
-    logHive('result_merged', `Merging ${stepResults.length} agent results`, alfredId, { steps: stepResults.length }, runId);
+    logHive('result_merged', `orchestrate: Merging ${stepResults.length} agent results`, alfredId, { steps: stepResults.length }, runId);
 
     const merged = await mergeResults(rawMessage, stepResults);
 
@@ -2375,7 +2387,7 @@ export async function resolveAgent(
     const [, mentionName, rest] = mention;
     const found = getAgentByName(mentionName);
     if (found && found.status === 'active') {
-      logHive('manual_delegation', `User delegated to ${found.name} via @mention`, found.id, { preview: rest.trim().slice(0, 80) });
+      logHive('manual_delegation', `route: User delegated to ${found.name} via @mention`, found.id, { preview: rest.trim().slice(0, 80) });
       return {
         agent:      found,
         message:    rest.trim(),
@@ -2389,19 +2401,14 @@ export async function resolveAgent(
     const candidates = getAllAgents().filter(a => a.status === 'active' && a.name !== 'Alfred');
     const decision   = await classifyRoute(rawMessage, candidates);
     if (decision) {
-      logHive(
-        'auto_route',
-        `Auto-routed to ${decision.agent.name} (${Math.round(decision.confidence * 100)}%) — ${decision.reason}`,
-        decision.agent.id,
-        { confidence: decision.confidence, reason: decision.reason },
-      );
+      logHive('auto_route', `agent: Auto-routed to ${decision.agent.name} (${Math.round(decision.confidence * 100)}%) — ${decision.reason}`, decision.agent.id, { confidence: decision.confidence, reason: decision.reason });
       return {
         agent:      decision.agent,
         message:    rawMessage,
         routeEvent: { from: 'alfred', to: decision.agent.name, confidence: decision.confidence, reason: decision.reason, manual: false },
       };
     }
-    logHive('route_fallback', 'Auto-routing: no confident match, falling back to A.S.A.G.I', undefined, { preview: rawMessage.slice(0, 80) });
+    logHive('route_fallback', 'route: Auto-routing: no confident match, falling back to A.S.A.G.I', undefined, { preview: rawMessage.slice(0, 80) });
   }
 
   // 3. Explicit agentId from caller
@@ -2418,7 +2425,11 @@ export async function resolveAgent(
 
 // ── CLI entry point ───────────────────────────────────────────────────────────
 
-export async function chat(userMessage: string, sessionId: string): Promise<void> {
+export async function chat(
+  userMessage: string,
+  sessionId: string,
+  onChunk?: (chunk: string) => void | Promise<void>,
+): Promise<void> {
   const alfred = getAgentByName('A.S.A.G.I') ?? getAgentByName('Alfred');
   const systemPrompt = alfred?.system_prompt ?? 'You are A.S.A.G.I, an advanced strategic AI.';
 
@@ -2431,7 +2442,6 @@ export async function chat(userMessage: string, sessionId: string): Promise<void
     userMessage,
   });
 
-  process.stdout.write(`\n${alfred?.name ?? 'A.S.A.G.I'}: `);
   let finalText = '';
   try {
     await chatStream(
@@ -2439,7 +2449,8 @@ export async function chat(userMessage: string, sessionId: string): Promise<void
       sessionId,
       (chunk) => {
         finalText += chunk;
-        process.stdout.write(chunk);
+        if (onChunk) onChunk(chunk);
+        else process.stdout.write(chunk);
       },
       systemPrompt,
       alfred?.id,
@@ -2453,7 +2464,7 @@ export async function chat(userMessage: string, sessionId: string): Promise<void
     endRun(runId, { status: 'error', error_text: (err as Error).message });
     throw err;
   }
-  process.stdout.write('\n\n');
+  if (!onChunk) process.stdout.write('\n\n');
 }
 
 export function clearHistory(sessionId: string, agentId?: string): void {
