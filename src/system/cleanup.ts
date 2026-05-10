@@ -21,10 +21,17 @@ export function expireTemporaryAgents(): number {
     stmt.run(agent.id);
     logAudit('agent_expired', 'agent', agent.id, { name: agent.name, expires_at: agent.expires_at });
     logHive('agent_expired', `Temporary agent "${agent.name}" expired and was deactivated`, agent.id, { expires_at: agent.expires_at });
-    logger.info('Temporary agent expired', { name: agent.name, id: agent.id });
+    logger.info('cleanup: temp agent expired', { name: agent.name, id: agent.id });
   }
 
   return expired.length;
+}
+
+function purgeOldDebugLogs(): void {
+  try {
+    const db = getDb();
+    db.prepare("DELETE FROM debug_logs WHERE created_at < datetime('now', '-24 hours')").run();
+  } catch { /* non-fatal */ }
 }
 
 let cleanupTimer: NodeJS.Timeout | null = null;
@@ -32,26 +39,28 @@ let cleanupTimer: NodeJS.Timeout | null = null;
 export function startCleanupScheduler(): void {
   // Singleton guard — prevent duplicate timers if called multiple times
   if (cleanupTimer) {
-    logger.warn('Cleanup scheduler already running — skipping duplicate start');
+    logger.warn('cleanup: scheduler already running — skipping duplicate start');
     return;
   }
 
   const n = expireTemporaryAgents();
-  if (n > 0) logger.info(`Cleaned up ${n} expired temporary agent(s) on startup`);
+  if (n > 0) logger.info(`cleanup: expired ${n} temp agent(s) on startup`);
+  purgeOldDebugLogs();
 
   // Every 5 minutes
   cleanupTimer = setInterval(() => {
     const count = expireTemporaryAgents();
-    if (count > 0) logger.info(`Cleaned up ${count} expired temporary agent(s)`);
+    if (count > 0) logger.info(`cleanup: expired ${count} temp agent(s)`);
+    purgeOldDebugLogs();
   }, 5 * 60 * 1000);
 
-  logger.info('Temp-agent cleanup scheduler started (every 5 min)');
+  logger.info('cleanup: temp-agent scheduler started (every 5 min)');
 }
 
 export function stopCleanupScheduler(): void {
   if (cleanupTimer) {
     clearInterval(cleanupTimer);
     cleanupTimer = null;
-    logger.info('Cleanup scheduler stopped');
+    logger.info('cleanup: scheduler stopped');
   }
 }
