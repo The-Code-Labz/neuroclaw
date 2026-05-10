@@ -58,6 +58,10 @@ function parseLine(line: string): ParsedLogLine {
 let analyticsTracker: ((eventType: string, data?: unknown) => void) | null = null;
 let analyticsLoading = false;
 
+// Debug log persistence - lazy loaded to avoid circular dependency
+let debugInserter: ((row: { id?: string; session_id: string | null; agent_id: string | null; source: string; message: string; data: string | null }) => void) | null = null;
+let debugLoading = false;
+
 function tryLogToAnalytics(level: LogLevel, message: string, data?: unknown): void {
   // Only track errors and warnings
   if (level !== 'error' && level !== 'warn') return;
@@ -95,6 +99,35 @@ function tryLogToAnalytics(level: LogLevel, message: string, data?: unknown): vo
   }
 }
 
+function tryLogToDebug(message: string, data?: unknown): void {
+  if (!debugInserter && !debugLoading) {
+    debugLoading = true;
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const db = require('../db');
+      if (typeof db.insertDebugLog === 'function') {
+        debugInserter = db.insertDebugLog;
+      }
+    } catch {
+      debugLoading = false;
+    }
+  }
+
+  if (debugInserter) {
+    try {
+      const src = extractSrc(message);
+      const rawData = data as Record<string, unknown> | undefined;
+      debugInserter({
+        session_id: (rawData?.sessionId as string) ?? null,
+        agent_id:   (rawData?.agentId   as string) ?? null,
+        source:     src,
+        message:    message.slice(0, 2000),
+        data:       data !== undefined ? JSON.stringify(data).slice(0, 1000) : null,
+      });
+    } catch { /* never crash the logger */ }
+  }
+}
+
 function log(level: LogLevel, message: string, data?: unknown): void {
   const t       = laTimestamp();
   const dataStr = data !== undefined ? ' ' + JSON.stringify(data) : '';
@@ -124,9 +157,12 @@ function log(level: LogLevel, message: string, data?: unknown): void {
       msg: message + dataStr,
     } satisfies ParsedLogLine);
   } catch { /* never crash on emit */ }
-  
+
   // Track errors/warnings in analytics for aggregation
   tryLogToAnalytics(level, message, data);
+
+  // Persist debug logs to database
+  if (level === 'debug') tryLogToDebug(message, data);
 }
 
 export function readRecentLogLines(n: number): ParsedLogLine[] {
