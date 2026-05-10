@@ -8,11 +8,11 @@ Tools:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import re
 import sys
+import sysconfig
 
 # ---------------------------------------------------------------------------
 # Path fix — the local pydantic-agents/crawl4ai/ package directory shadows the
@@ -20,11 +20,10 @@ import sys
 # the pydantic-agents/ directory.  Ensure site-packages is resolved BEFORE the
 # implicit '' (cwd) entry so the real installed package is found first.
 # ---------------------------------------------------------------------------
-_SP = os.path.join(os.path.dirname(__file__), "..", ".venv", "lib", "python3.12", "site-packages")
-_SP = os.path.normpath(_SP)
-if _SP not in sys.path:
+_SP = sysconfig.get_path("purelib")
+if _SP and _SP not in sys.path:
     sys.path.insert(0, _SP)
-# Also remove '' (cwd) so Python never picks up the local crawl4ai/ dir again.
+# Remove '' (cwd) so Python never picks up the local crawl4ai/ dir.
 sys.path = [p for p in sys.path if p != ""]
 
 from dotenv import load_dotenv
@@ -112,6 +111,13 @@ async def deep_crawl(
     """
     max_pages = min(max_pages, MAX_PAGES_CAP)
 
+    compiled_filter: re.Pattern | None = None
+    if url_filter is not None:
+        try:
+            compiled_filter = re.compile(url_filter)
+        except re.error as exc:
+            return f"Invalid url_filter regex: {exc}"
+
     strategy = BFSDeepCrawlStrategy(max_depth=max_depth, max_pages=max_pages)
     browser_cfg = BrowserConfig(headless=True, verbose=False)
     run_cfg = CrawlerRunConfig(
@@ -128,7 +134,7 @@ async def deep_crawl(
 
     parts: list[str] = []
     for r in results:
-        if url_filter is not None and not re.search(url_filter, r.url):
+        if compiled_filter is not None and not compiled_filter.search(r.url):
             continue
         if not r.success:
             parts.append(f"## {r.url}\n\n*Error: {r.error_message}*\n")
@@ -163,6 +169,7 @@ async def extract_structured(url: str, schema_json: str) -> str:
         provider="openai",
         api_token=OPENAI_API_KEY,
         base_url=OPENAI_BASE_URL,
+        model=MODEL_NAME,
     )
     extraction_strategy = LLMExtractionStrategy(
         llm_config=llm_cfg,
