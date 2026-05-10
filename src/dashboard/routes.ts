@@ -46,7 +46,7 @@ import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
   MODEL_PROVIDERS, type ModelTier, type ModelProvider,
 } from '../system/model-catalog';
-import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour } from '../system/model-spend';
+import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent } from '../system/model-spend';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import {
   vaultGetTree, vaultReadNote, vaultListFiles, vaultListCollections,
@@ -2920,6 +2920,20 @@ export function registerApiRoutes(app: Hono<any>): void {
       return c.json(getActivityHeatmap());
     } catch (e) {
       console.error('Analytics heatmap:', e);
+      return c.json({ error: String(e) }, 500);
+    }
+  });
+
+  // Usage by provider and agent
+  app.get('/api/analytics/usage', (c) => {
+    try {
+      const hours = Math.min(720, Math.max(1, parseInt(c.req.query('hours') ?? '24', 10)));
+      return c.json({
+        byProvider:      spendByProvider(hours),
+        byProviderAgent: spendByProviderAndAgent(hours),
+      });
+    } catch (e) {
+      console.error('Analytics usage:', e);
       return c.json({ error: String(e) }, 500);
     }
   });
