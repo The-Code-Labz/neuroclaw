@@ -35,15 +35,26 @@ function toLA(raw) {
 // tick bounded.
 const FETCH_TIMEOUT_MS = 10000;
 
+// Extract token from URL so API calls work even when the cookie is stale
+// or the user opens a new tab without the cookie set yet.
+const _NC_TOKEN = new URLSearchParams(location.search).get('token') || '';
+
+function _withToken(path) {
+  if (!_NC_TOKEN) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return path + sep + 'token=' + _NC_TOKEN;
+}
+
 function fetchWithTimeout(path, init = {}, ms = FETCH_TIMEOUT_MS) {
   const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
   const timer = ctl ? setTimeout(() => ctl.abort(), ms) : null;
-  return fetch(path, { credentials: 'same-origin', ...init, signal: ctl ? ctl.signal : undefined })
+  return fetch(_withToken(path), { credentials: 'same-origin', ...init, signal: ctl ? ctl.signal : undefined })
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 
 window.NC_API = {
   base: '',
+  token: _NC_TOKEN,
   async get(path) {
     const r = await fetchWithTimeout(path);
     if (!r.ok) throw new Error(`${r.status} ${r.statusText}: ${path}`);
@@ -369,6 +380,7 @@ async function refreshAll() {
     ['sparkline',    '/api/analytics/sparkline'],
     ['topTools',     '/api/analytics/tools'],
     ['heatmap',      '/api/analytics/heatmap'],
+    ['providerUsage', '/api/analytics/usage?hours=1'],
     ['recentErrors', '/api/analytics/errors?limit=50'],
     ['healthSummary',  '/api/health/summary'],
     ['downtimeEvents', '/api/health/downtime?days=7'],
@@ -392,6 +404,10 @@ async function refreshAll() {
     loaded,
     failed,
   };
+
+  if (r.providerUsage) {
+    window.NC_DATA.USAGE = r.providerUsage;
+  }
 
   // ── STATUS SNAPSHOT (global header/footer source of truth) ──
   if (r.status) {
@@ -579,11 +595,37 @@ async function refreshAll() {
     const top = (r.spend.byTier || []).map(t => ({ name: t.tier?.toUpperCase() || '—', share: 0 }));
     const lh = r.spend.lastHour || { total_tokens: 0, est_cost_usd: 0, call_count: 0 };
     const totalTokens = lh.total_tokens || 1;
-    const providerSplit = (r.spend.byTier || []).map(t => ({
-      name: (t.tier || '').toUpperCase(),
-      share: t.total_tokens / totalTokens,
-      color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--neon-2)' : 'var(--neon)',
-    }));
+    const providerColors = {
+      voidai:      'var(--neon)',
+      anthropic:   'var(--neon-2)',
+      'claude-cli':'#7dd3fc',
+      codex:       'var(--violet)',
+      gemini:      '#4ade80',
+      openrouter:  '#fb923c',
+      ollama:      '#a78bfa',
+    };
+    const providerNames = {
+      voidai:      'VoidAI',
+      anthropic:   'Anthropic API',
+      'claude-cli':'Claude CLI',
+      codex:       'Codex CLI',
+      gemini:      'Gemini CLI',
+      openrouter:  'OpenRouter',
+      ollama:      'Ollama',
+    };
+    const puRows = r.providerUsage?.byProvider ?? [];
+    const puTotal = puRows.reduce((s, p) => s + p.total_tokens, 1);
+    const providerSplit = puRows.length > 0
+      ? puRows.map(p => ({
+          name:  providerNames[p.provider] || p.provider,
+          share: p.total_tokens / puTotal,
+          color: providerColors[p.provider] || 'var(--muted)',
+        }))
+      : (r.spend.byTier || []).map(t => ({
+          name:  (t.tier || '').toUpperCase(),
+          share: t.total_tokens / totalTokens,
+          color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--neon-2)' : 'var(--neon)',
+        }));
     
     // Build message sparkline from real data
     const sparklineData = Array.isArray(r.sparkline) 
