@@ -20,6 +20,7 @@ env/
 **/.venv/
 **/venv/
 pydantic-agents/.venv/
+pydantic-agents/image_agent/outputs/
 
 # ---------- Secrets & env files ----------
 .env
