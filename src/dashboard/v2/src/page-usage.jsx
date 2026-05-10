@@ -7,7 +7,7 @@ const USAGE_RANGES = [
   { label: '30D', hours: 720 },
 ];
 
-const CLI_PROVIDERS = new Set(['codex', 'gemini']);
+const CLI_PROVIDERS = new Set(['codex', 'gemini', 'claude-cli']);
 
 function providerLabel(p) {
   const names = {
@@ -172,7 +172,7 @@ const Usage = () => {
                     <div style={{ background: 'rgba(0,0,0,0.2)', borderBottom: '1px solid var(--line-soft)' }}>
                       {agents.map((a) => (
                         <div
-                          key={a.agent_id ?? 'unknown'}
+                          key={`${row.provider}:${a.agent_id ?? 'null'}`}
                           style={{
                             display: 'grid',
                             gridTemplateColumns: '2fr 1.2fr 0.8fr 0.8fr 1.4fr',

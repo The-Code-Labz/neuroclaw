@@ -2927,7 +2927,8 @@ export function registerApiRoutes(app: Hono<any>): void {
   // Usage by provider and agent
   app.get('/api/analytics/usage', (c) => {
     try {
-      const hours = Math.min(720, Math.max(1, parseInt(c.req.query('hours') ?? '24', 10)));
+      const raw = parseInt(c.req.query('hours') ?? '24', 10);
+      const hours = Math.min(720, Math.max(1, isNaN(raw) ? 24 : raw));
       return c.json({
         byProvider:      spendByProvider(hours),
         byProviderAgent: spendByProviderAndAgent(hours),
