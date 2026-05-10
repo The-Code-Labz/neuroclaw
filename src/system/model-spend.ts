@@ -103,6 +103,23 @@ export interface SpendByModel {
   est_cost_usd: number;
 }
 
+export interface ProviderUsageRow {
+  provider:     string;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  call_count:   number;
+  est_cost_usd: number;
+}
+
+export interface ProviderAgentRow {
+  provider:   string;
+  agent_id:   string | null;
+  agent_name: string;
+  total_tokens: number;
+  call_count:   number;
+}
+
 export function spendByModelLastHour(limit = 20): SpendByModel[] {
   return getDb().prepare(`
     SELECT s.provider, s.model_id, s.tier,
@@ -162,4 +179,43 @@ export function spendLastHourWithCost(): SpendCostTotals {
     WHERE s.created_at > datetime('now', '-1 hour')
   `).get() as SpendCostTotals;
   return row;
+}
+
+export function spendByProvider(hours: number): ProviderUsageRow[] {
+  const cutoff = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  return getDb().prepare(`
+    SELECT
+      s.provider,
+      COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS total_tokens,
+      COALESCE(SUM(s.input_tokens),  0) AS input_tokens,
+      COALESCE(SUM(s.output_tokens), 0) AS output_tokens,
+      COUNT(*) AS call_count,
+      COALESCE(SUM(
+        (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
+        (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+      ), 0) AS est_cost_usd
+    FROM model_spend s
+    LEFT JOIN model_catalog c
+      ON c.provider = s.provider AND c.model_id = s.model_id
+    WHERE s.created_at > ?
+    GROUP BY s.provider
+    ORDER BY total_tokens DESC
+  `).all(cutoff) as ProviderUsageRow[];
+}
+
+export function spendByProviderAndAgent(hours: number): ProviderAgentRow[] {
+  const cutoff = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  return getDb().prepare(`
+    SELECT
+      s.provider,
+      s.agent_id,
+      COALESCE(a.name, 'unknown') AS agent_name,
+      COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS total_tokens,
+      COUNT(*) AS call_count
+    FROM model_spend s
+    LEFT JOIN agents a ON a.id = s.agent_id
+    WHERE s.created_at > ?
+    GROUP BY s.provider, s.agent_id
+    ORDER BY s.provider, total_tokens DESC
+  `).all(cutoff) as ProviderAgentRow[];
 }
