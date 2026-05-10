@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 import { config } from './config';
 import { logger } from './utils/logger';
+import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
 
 let db: Database.Database | null = null;
 
@@ -718,6 +719,17 @@ function runMigrations(database: Database.Database): void {
     created_at        TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
   )`,
   'CREATE INDEX IF NOT EXISTS idx_downtime_started ON downtime_events(started_at)',
+  `CREATE TABLE IF NOT EXISTS debug_logs (
+    id         TEXT PRIMARY KEY,
+    session_id TEXT,
+    agent_id   TEXT,
+    source     TEXT NOT NULL DEFAULT 'system',
+    message    TEXT NOT NULL,
+    data       TEXT,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_debug_logs_created_at ON debug_logs(created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_debug_logs_source     ON debug_logs(source)',
   'ALTER TABLE tasks ADD COLUMN reviewer_feedback TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3',
   ];
@@ -2221,7 +2233,19 @@ export function createAgentUserMessage(input: {
     input.metadata ? JSON.stringify(input.metadata) : null,
     input.sessionId ?? null,
   );
-  return db.prepare('SELECT * FROM agent_user_messages WHERE id = ?').get(id) as AgentUserMessageRecord;
+  const record = db.prepare('SELECT * FROM agent_user_messages WHERE id = ?').get(id) as AgentUserMessageRecord;
+  const event: DashboardNotificationEvent = {
+    type: 'agent_user_message',
+    id: record.id,
+    source: record.from_name,
+    title: `${record.from_name} (${record.kind})`,
+    body: record.body,
+    severity: record.kind as DashboardNotificationEvent['severity'],
+    metadata: record.metadata ? JSON.parse(record.metadata) : undefined,
+    url: `/dashboard?token=${config.dashboard.token}#/comms`,
+  };
+  notificationEvents.emit('new', event);
+  return record;
 }
 
 export function getAgentUserMessages(opts: {
@@ -2446,7 +2470,19 @@ export function createApproval(fields: {
     fields.tool_name,
     JSON.stringify(fields.tool_input),
   );
-  return getApproval(id)!;
+  const record = getApproval(id)!;
+  const event: DashboardNotificationEvent = {
+    type: 'approval',
+    id: record.id,
+    source: record.agent_name ?? 'system',
+    title: `Approval: ${record.tool_name}`,
+    body: `Agent ${record.agent_name ?? 'system'} requests approval for \`${record.tool_name}\`.`,
+    severity: 'warn',
+    metadata: { toolInput: JSON.parse(record.tool_input) },
+    url: `/dashboard?token=${config.dashboard.token}#/approvals`,
+  };
+  notificationEvents.emit('new', event);
+  return record;
 }
 
 export function getApproval(id: string): ApprovalRecord | undefined {
@@ -2649,8 +2685,20 @@ export function createAnalystAlert(
   db.prepare(`
     INSERT INTO analyst_alerts (id, type, agent_id, severity, message, metadata)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(id, fields.type, fields.agent_id ?? null, fields.severity, fields.message, fields.metadata ?? null);
-  return db.prepare('SELECT * FROM analyst_alerts WHERE id = ?').get(id) as AnalystAlert;
+  `  ).run(id, fields.type, fields.agent_id ?? null, fields.severity, fields.message, fields.metadata ?? null);
+  const record = db.prepare('SELECT * FROM analyst_alerts WHERE id = ?').get(id) as AnalystAlert;
+  const event: DashboardNotificationEvent = {
+    type: 'analyst_alert',
+    id: record.id,
+    source: record.type,
+    title: `${record.type.toUpperCase()} alert`,
+    body: record.message,
+    severity: record.severity,
+    metadata: record.metadata ? JSON.parse(record.metadata) : undefined,
+    url: `/dashboard?token=${config.dashboard.token}#/comms`,
+  };
+  notificationEvents.emit('new', event);
+  return record;
 }
 
 export function listAnalystAlerts(opts: { unreadOnly?: boolean; limit?: number } = {}): AnalystAlert[] {
@@ -2891,6 +2939,69 @@ export function getOpenDowntimeEvent(type: DowntimeEvent['type']): DowntimeEvent
   return (db.prepare(`
     SELECT * FROM downtime_events WHERE type = ? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1
   `).get(type) as DowntimeEvent | undefined) ?? null;
+}
+
+// ── Debug logs ────────────────────────────────────────────────────────────
+
+export interface DebugLogRow {
+  id:         string;
+  session_id: string | null;
+  agent_id:   string | null;
+  source:     string;
+  message:    string;
+  data:       string | null;
+  created_at: string;
+}
+
+export function insertDebugLog(row: Omit<DebugLogRow, 'created_at'>): void {
+  try {
+    getDb().prepare(`
+      INSERT INTO debug_logs (id, session_id, agent_id, source, message, data)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      row.id,
+      row.session_id ?? null,
+      row.agent_id   ?? null,
+      row.source,
+      row.message.slice(0, 2000),
+      row.data ?? null,
+    );
+  } catch { /* never crash callers */ }
+}
+
+export function getDebugLogs(opts: {
+  limit?:      number;
+  source?:     string;
+  session_id?: string;
+  agent_id?:   string;
+}): DebugLogRow[] {
+  try {
+    const { limit = 500, source, session_id, agent_id } = opts;
+    const conditions: string[] = [];
+    const params: unknown[]    = [];
+
+    if (source) {
+      conditions.push("source LIKE ?");
+      params.push(`%${source}%`);
+    }
+    if (session_id) {
+      conditions.push("session_id = ?");
+      params.push(session_id);
+    }
+    if (agent_id) {
+      conditions.push("agent_id = ?");
+      params.push(agent_id);
+    }
+
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(Math.min(limit, 1000));
+
+    return getDb().prepare(`
+      SELECT * FROM debug_logs ${where} ORDER BY created_at DESC LIMIT ?
+    `).all(...params) as DebugLogRow[];
+  } catch {
+    return [];
+  }
 }
 
 // ── Workflow runs ──────────────────────────────────────────────────────────
