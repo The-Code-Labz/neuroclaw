@@ -9,6 +9,7 @@ Returns: "path: /abs/path/to/image.png\ndescription: ..."
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import urllib.request
@@ -19,7 +20,7 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from openai import AsyncOpenAI
 from pydantic_ai import Agent, RunContext
-from pydantic_ai.models.openai import OpenAIModel
+from pydantic_ai.models.openai import OpenAIChatModel as OpenAIModel
 from pydantic_ai.providers.openai import OpenAIProvider
 
 load_dotenv()
@@ -58,7 +59,7 @@ def _normalize_quality(quality: str) -> tuple[str, str]:
     return "standard", f"(unrecognized quality '{quality}'; defaulted to standard)"
 
 
-def _save_png(image_obj) -> str:
+async def _save_png(image_obj) -> str:
     """Save image response object (b64_json or url) to outputs dir. Returns abs path."""
     filename = f"{uuid.uuid4().hex}.png"
     path = os.path.join(OUTPUT_DIR, filename)
@@ -66,7 +67,7 @@ def _save_png(image_obj) -> str:
         with open(path, "wb") as f:
             f.write(base64.b64decode(image_obj.b64_json))
     elif getattr(image_obj, "url", None):
-        urllib.request.urlretrieve(image_obj.url, path)
+        await asyncio.to_thread(urllib.request.urlretrieve, image_obj.url, path)
     else:
         raise ValueError("No image data in API response")
     return os.path.abspath(path)
@@ -101,23 +102,23 @@ async def generate_image(
     quality: str = "standard",
 ) -> str:
     """Generate a new image from a text prompt. Returns the absolute path to the saved PNG."""
-    size, size_note = _normalize_size(size)
-    quality, quality_note = _normalize_quality(quality)
-    notes = " ".join(n for n in [size_note, quality_note] if n)
+    size, _ = _normalize_size(size)
+    quality, _ = _normalize_quality(quality)
     try:
         response = await image_client.images.generate(
             model="gpt-image-2",
             prompt=prompt,
             size=size,
+            quality=quality,
             n=1,
         )
     except Exception as exc:
         return f"Error: {exc}"
     try:
-        path = _save_png(response.data[0])
+        path = await _save_png(response.data[0])
     except Exception as exc:
         return f"Error saving image: {exc}"
-    return path + (f" {notes}" if notes else "")
+    return path
 
 
 @image_ai_agent.tool
@@ -131,25 +132,25 @@ async def edit_image(
     """Edit an existing image using a text prompt. Returns the absolute path to the saved PNG."""
     if not os.path.exists(image_path):
         return f"Error: image_path does not exist: {image_path}"
-    size, size_note = _normalize_size(size)
-    quality, quality_note = _normalize_quality(quality)
-    notes = " ".join(n for n in [size_note, quality_note] if n)
+    size, _ = _normalize_size(size)
+    quality, _ = _normalize_quality(quality)
     try:
         with open(image_path, "rb") as f:
             response = await image_client.images.edit(
                 model="gpt-image-2",
                 image=f,
                 prompt=prompt,
-                n=1,
                 size=size,
+                quality=quality,
+                n=1,
             )
     except Exception as exc:
         return f"Error: {exc}"
     try:
-        path = _save_png(response.data[0])
+        path = await _save_png(response.data[0])
     except Exception as exc:
         return f"Error saving image: {exc}"
-    return path + (f" {notes}" if notes else "")
+    return path
 
 
 mcp = FastMCP("image-agent")
