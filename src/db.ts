@@ -732,6 +732,7 @@ function runMigrations(database: Database.Database): void {
   'CREATE INDEX IF NOT EXISTS idx_debug_logs_source     ON debug_logs(source)',
   'ALTER TABLE tasks ADD COLUMN reviewer_feedback TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3',
+  'ALTER TABLE tasks ADD COLUMN output TEXT',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -871,13 +872,14 @@ function runMigrations(database: Database.Database): void {
         archived_by    TEXT,
         priority_level TEXT DEFAULT 'medium',
         failure_count  INTEGER NOT NULL DEFAULT 0,
-        last_error     TEXT
+        last_error     TEXT,
+        output         TEXT
       );
       INSERT INTO tasks_v2
         SELECT id, title, description, status, priority, session_id, agent_id,
                created_at, updated_at, project_id, parent_task_id, assignee,
                task_order, feature, sources, code_examples, archived, archived_at,
-               archived_by, priority_level, 0, NULL
+               archived_by, priority_level, 0, NULL, NULL
         FROM tasks;
       DROP TABLE tasks;
       ALTER TABLE tasks_v2 RENAME TO tasks;
