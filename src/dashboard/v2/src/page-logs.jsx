@@ -5,18 +5,36 @@ const Logs = () => {
   const [lvl,    setLvl]    = React.useState('ALL');
   const [grep,   setGrep]   = React.useState('');
   const [bufLen, setBufLen] = React.useState(0);
+  const [debugLines, setDebugLines] = React.useState([]);
 
   const pausedRef = React.useRef(false);
+  const lvlRef = React.useRef(lvl);
+  React.useEffect(() => { lvlRef.current = lvl; }, [lvl]);
   const bufRef    = React.useRef([]);
   const bottomRef = React.useRef(null);
 
-  // Fetch last 100 lines on mount
+  // Fetch initial lines — branches on DEBUG filter
   React.useEffect(() => {
-    fetch('/api/logs/tail?limit=100', { credentials: 'same-origin' })
-      .then(r => r.ok ? r.json() : [])
-      .then(data => { if (Array.isArray(data)) setLines(data); })
-      .catch(() => {});
-  }, []);
+    if (lvl === 'DEBUG') {
+      fetch('/api/logs/debug?limit=500', { credentials: 'same-origin' })
+        .then(r => r.ok ? r.json() : [])
+        .then(data => {
+          if (!Array.isArray(data)) return;
+          setDebugLines(data.map(r => ({
+            t:   r.created_at,
+            lvl: 'DEBUG',
+            src: r.source,
+            msg: r.message,
+          })));
+        })
+        .catch(() => {});
+    } else {
+      fetch('/api/logs/tail?limit=100', { credentials: 'same-origin' })
+        .then(r => r.ok ? r.json() : [])
+        .then(data => { if (Array.isArray(data)) setLines(data); })
+        .catch(() => {});
+    }
+  }, [lvl]);
 
   // SSE live stream
   React.useEffect(() => {
@@ -26,6 +44,12 @@ const Logs = () => {
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data);
+          if (ev.type === 'debug') {
+            if (lvlRef.current === 'DEBUG') {
+              setDebugLines(prev => [...prev.slice(-300), ev.line]);
+            }
+            return;
+          }
           if (ev.type !== 'line') return;
           if (pausedRef.current) {
             bufRef.current.push(ev.line);
@@ -67,7 +91,8 @@ const Logs = () => {
     }[lv] || 'var(--neon-2)');
   };
 
-  const filtered = lines
+  const activeLines = lvl === 'DEBUG' ? debugLines : lines;
+  const filtered = activeLines
     .filter(l => {
       if (lvl === 'ALL') return true;
       if (lvl === 'TRACE') return l.lvl === 'DEBUG';
@@ -116,7 +141,7 @@ const Logs = () => {
         <div className="scan-line"/>
         <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between' }}>
           <div className="mono neonc" style={{ fontSize: 11 }}>$ tail -f logs/neuroclaw.log</div>
-          <div className="mono muted" style={{ fontSize: 10 }}>{filtered.length} of {lines.length} lines</div>
+          <div className="mono muted" style={{ fontSize: 10 }}>{filtered.length} of {activeLines.length} lines</div>
         </div>
 
         <div style={{ background: 'rgba(0,4,12,0.7)', padding: '10px 14px', maxHeight: 560, overflow: 'auto' }}>
