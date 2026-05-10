@@ -11,20 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
-import sysconfig
-
-# ---------------------------------------------------------------------------
-# Path fix — the local pydantic-agents/crawl4ai/ package directory shadows the
-# installed crawl4ai package when running as `python -m crawl4ai.agent` from
-# the pydantic-agents/ directory.  Ensure site-packages is resolved BEFORE the
-# implicit '' (cwd) entry so the real installed package is found first.
-# ---------------------------------------------------------------------------
-_SP = sysconfig.get_path("purelib")
-if _SP and _SP not in sys.path:
-    sys.path.insert(0, _SP)
-# Remove '' (cwd) so Python never picks up the local crawl4ai/ dir.
-sys.path = [p for p in sys.path if p != ""]
 
 from dotenv import load_dotenv
 from crawl4ai import (

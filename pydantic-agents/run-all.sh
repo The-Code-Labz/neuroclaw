@@ -21,7 +21,7 @@ python -m github_agent.agent &
 GH_PID=$!
 python -m reviewer_council.agent &
 RC_PID=$!
-python -m crawl4ai.agent &
+python -m crawl4ai_agent.agent &
 CA_PID=$!
 
 trap "kill $DR_PID $WR_PID $NLM_PID $GH_PID $RC_PID $CA_PID 2>/dev/null || true" EXIT INT TERM
