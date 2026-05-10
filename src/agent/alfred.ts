@@ -134,7 +134,8 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     SPAWN_GUIDANCE_TEXT +
     buildBrowserlessSection() +
     buildTaskSection('Alfred') +
-    buildMemorySection()
+    buildMemorySection() +
+    buildArchonSection('Alfred', true)
   );
 }
 
@@ -214,7 +215,34 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  return teamSection + buildBrowserlessSection() + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection();
+  return teamSection + buildBrowserlessSection() + buildTaskSection(currentAgent?.name ?? 'this agent') + buildMemorySection() + buildArchonSection(currentAgent?.name ?? 'this agent', false);
+}
+
+function buildArchonSection(agentName: string, isOrchestrator: boolean): string {
+  const ragBlock =
+    '\n\n---\n## Archon Knowledge Base — Research Before Implementation\n\n' +
+    'Before writing any code or detailed implementation:\n' +
+    '1. Call `mcp__archon__rag_search_knowledge_base` with a 2-5 keyword query relevant to the task\n' +
+    '2. Call `mcp__archon__rag_search_code_examples` if you need patterns or working examples\n' +
+    '3. Briefly note what you found — or confirm nothing was found — before proceeding\n\n' +
+    'Skip only for conversational replies or simple factual questions with no implementation component.\n';
+
+  const taskBlock =
+    '\n## Archon Task Awareness\n\n' +
+    `At the start of work, check tasks assigned to you: \`mcp__archon__find_tasks(filter_by="assignee", filter_value="${agentName}")\`\n` +
+    '- When you begin a task: `mcp__archon__manage_task("update", task_id="<id>", status="doing")`\n' +
+    '- When your work is ready for review: `mcp__archon__manage_task("update", task_id="<id>", status="review")`\n' +
+    '- When a task is fully verified complete: `mcp__archon__manage_task("update", task_id="<id>", status="done")`\n';
+
+  const orchestratorBlock = isOrchestrator
+    ? '\n## Archon Task Orchestration\n\n' +
+      'When decomposing a complex request, create Archon tasks for each specialist:\n' +
+      '`mcp__archon__manage_task("create", title="...", assignee="<AgentName>", project_id="...")`\n\n' +
+      'After specialists complete their work, verify the review queue before closing:\n' +
+      '`mcp__archon__find_tasks(filter_by="status", filter_value="review")`\n'
+    : '';
+
+  return ragBlock + taskBlock + orchestratorBlock;
 }
 
 // ── History ──────────────────────────────────────────────────────────────────
@@ -453,6 +481,7 @@ async function chatStreamOpenAI(
       logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
       generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
       if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
+      if (iteration === 1) history.pop();
       throw llmErr;
     }
     let realInputTokens:  number | null = null;
@@ -479,9 +508,23 @@ async function chatStreamOpenAI(
           for (const td of toolDeltas) {
             const idx = td.index ?? 0;
             if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
-            if (td.id)                toolAcc[idx].id   = td.id;
-            if (td.function?.name)    toolAcc[idx].name  += td.function.name;
-            if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+            if (td.id) toolAcc[idx].id = td.id;
+            if (td.function?.name) {
+              const existing = toolAcc[idx].name;
+              if (!existing) {
+                toolAcc[idx].name = td.function.name;
+              } else if (existing !== td.function.name) {
+                const nextIdx = Math.max(...Object.keys(toolAcc).map(Number)) + 1;
+                toolAcc[nextIdx] = { id: randomId(), name: td.function.name, args: '' };
+              }
+            }
+            // Ollama models may return arguments as a plain object rather than a
+            // JSON-encoded string. Normalise to string so the pipeline can JSON.parse().
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const argChunk: any = td.function?.arguments;
+            if (argChunk !== undefined && argChunk !== null) {
+              toolAcc[idx].args += typeof argChunk === 'string' ? argChunk : JSON.stringify(argChunk);
+            }
           }
         }
       }
@@ -505,7 +548,7 @@ async function chatStreamOpenAI(
       const toolCalls = Object.values(toolAcc).map(tc => ({
         id:       tc.id || randomId(),
         type:     'function' as const,
-        function: { name: tc.name, arguments: tc.args },
+        function: { name: tc.name, arguments: tc.args || '{}' },
       }));
 
       // Add assistant tool-call message to history
@@ -766,6 +809,7 @@ async function chatStreamAnthropic(
       logHive('llm_error', summary, agentId, { model, error: llmErrMsg }, activeRunId);
       generation?.end({ output: '[error]', metadata: { error: llmErrMsg } });
       if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
+      if (iteration === 1) history.pop();
       throw llmErr;
     }
 
@@ -1614,9 +1658,23 @@ async function chatStreamOpenRouter(
           for (const td of toolDeltas) {
             const idx = td.index ?? 0;
             if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
-            if (td.id)                toolAcc[idx].id   = td.id;
-            if (td.function?.name)    toolAcc[idx].name  += td.function.name;
-            if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+            if (td.id) toolAcc[idx].id = td.id;
+            if (td.function?.name) {
+              const existing = toolAcc[idx].name;
+              if (!existing) {
+                toolAcc[idx].name = td.function.name;
+              } else if (existing !== td.function.name) {
+                const nextIdx = Math.max(...Object.keys(toolAcc).map(Number)) + 1;
+                toolAcc[nextIdx] = { id: randomId(), name: td.function.name, args: '' };
+              }
+            }
+            // Ollama models may return arguments as a plain object rather than a
+            // JSON-encoded string. Normalise to string so the pipeline can JSON.parse().
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const argChunk: any = td.function?.arguments;
+            if (argChunk !== undefined && argChunk !== null) {
+              toolAcc[idx].args += typeof argChunk === 'string' ? argChunk : JSON.stringify(argChunk);
+            }
           }
         }
       }
@@ -1640,7 +1698,7 @@ async function chatStreamOpenRouter(
       const toolCalls = Object.values(toolAcc).map(tc => ({
         id:       tc.id || randomId(),
         type:     'function' as const,
-        function: { name: tc.name, arguments: tc.args },
+        function: { name: tc.name, arguments: tc.args || '{}' },
       }));
 
       const assistantMsg: ChatCompletionAssistantMessageParam = {
@@ -1816,6 +1874,7 @@ async function chatStreamOllama(
     iteration++;
     continueLoop = false;
     let hadToolCalls = false;
+    let historyCheckpoint: number | undefined;
 
     const genStart = Date.now();
     const inputTokens = history.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
@@ -1830,6 +1889,7 @@ async function chatStreamOllama(
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let stream: any;
+    logger.debug('Ollama create', { model: resolvedModel, tools: tools.length, toolNames: tools.slice(0, 5).map(t => t.function.name), historyLen: history.length, iteration });
     try {
       stream = await getOllamaClient().chat.completions.create({
         model:    resolvedModel,
@@ -1840,12 +1900,37 @@ async function chatStreamOllama(
       });
     } catch (llmErr) {
       const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
-      const summary = `Ollama error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
-      logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
-      logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
-      generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
-      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
-      throw llmErr;
+      // If the model rejects the tool schemas (a common compatibility issue with
+      // Ollama-proxied models like minimax), retry without tools so the user gets
+      // a text response. Log the fallback clearly.
+      if (httpStatus === 400 && llmErrMsg.includes('invalid tool call') && tools.length > 0 && iteration === 1) {
+        logger.warn(`Ollama 400 tool-schema rejection (${resolvedModel}) — retrying without tools`, { toolCount: tools.length });
+        try {
+          stream = await getOllamaClient().chat.completions.create({
+            model:    resolvedModel,
+            messages: history,
+            stream:   true,
+            ...(signal ? { signal } : {}),
+          });
+        } catch { /* fall through to original error below */ }
+      }
+      if (!stream) {
+        const summary = `Ollama error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
+        logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
+        logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
+        generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
+        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
+        // Roll back history so the next request starts clean:
+        // - iteration 1: remove the dangling user message
+        // - iteration > 1: remove the tool-call assistant msg + tool results
+        //   added in the previous iteration (tracked via historyCheckpoint)
+        if (iteration === 1) {
+          history.pop();
+        } else if (typeof historyCheckpoint !== 'undefined') {
+          history.splice(historyCheckpoint);
+        }
+        throw llmErr;
+      }
     }
 
     let realInputTokens:  number | null = null;
@@ -1870,9 +1955,28 @@ async function chatStreamOllama(
           for (const td of toolDeltas) {
             const idx = td.index ?? 0;
             if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
-            if (td.id)                  toolAcc[idx].id   = td.id;
-            if (td.function?.name)      toolAcc[idx].name += td.function.name;
-            if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+            if (td.id) toolAcc[idx].id = td.id;
+            if (td.function?.name) {
+              // Per OpenAI spec the name arrives complete in the first chunk — use
+              // assignment, not concatenation. MiniMax (via Ollama) sometimes emits a
+              // SECOND distinct tool name at the same index instead of incrementing the
+              // index; detect that and create a new slot rather than concatenating names
+              // into garbage like "search_memorysearch_vault".
+              const existing = toolAcc[idx].name;
+              if (!existing) {
+                toolAcc[idx].name = td.function.name;
+              } else if (existing !== td.function.name) {
+                const nextIdx = Math.max(...Object.keys(toolAcc).map(Number)) + 1;
+                toolAcc[nextIdx] = { id: randomId(), name: td.function.name, args: '' };
+              }
+            }
+            // Ollama models may return arguments as a plain object rather than a
+            // JSON-encoded string. Normalise to string so the pipeline can JSON.parse().
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const argChunk: any = td.function?.arguments;
+            if (argChunk !== undefined && argChunk !== null) {
+              toolAcc[idx].args += typeof argChunk === 'string' ? argChunk : JSON.stringify(argChunk);
+            }
           }
         }
       }
@@ -1896,8 +2000,14 @@ async function chatStreamOllama(
       const toolCalls = Object.values(toolAcc).map(tc => ({
         id:       tc.id || randomId(),
         type:     'function' as const,
-        function: { name: tc.name, arguments: tc.args },
+        // Guarantee valid JSON — some models (e.g. minimax via Ollama) stream
+        // empty argument strings; storing "" in history causes a 400 on the
+        // next API call because the model validates arguments against the schema.
+        function: { name: tc.name, arguments: tc.args || '{}' },
       }));
+
+      // Snapshot so the catch block can roll back if the next iteration fails.
+      historyCheckpoint = history.length;
 
       const assistantMsg: ChatCompletionAssistantMessageParam = {
         role:       'assistant',
