@@ -2953,13 +2953,13 @@ export interface DebugLogRow {
   created_at: string;
 }
 
-export function insertDebugLog(row: Omit<DebugLogRow, 'created_at'>): void {
+export function insertDebugLog(row: Omit<DebugLogRow, 'created_at'> & { id?: string }): void {
   try {
     getDb().prepare(`
       INSERT INTO debug_logs (id, session_id, agent_id, source, message, data)
       VALUES (?, ?, ?, ?, ?, ?)
     `).run(
-      row.id,
+      row.id || randomUUID(),
       row.session_id ?? null,
       row.agent_id   ?? null,
       row.source,
