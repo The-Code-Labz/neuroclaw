@@ -49,6 +49,7 @@ import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
 import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
 import { logHive } from '../system/hive-mind';
+import { runSubAgentAsync } from '../system/sub-agent-runner';
 import {
   createBackgroundTask, completeBackgroundTask, failBackgroundTask, taskEvents,
 } from '../system/background-tasks';
@@ -88,6 +89,10 @@ function gateSpawn(ctx: ToolContext): GateResult {
   if (!ctx.agentId) return { allowed: false, reason: 'cannot spawn without a parent agent context' };
   const agent = getAgentById(ctx.agentId);
   if ((agent?.spawn_depth ?? 0) >= 3) return { allowed: false, reason: 'spawn depth limit reached' };
+  return ALLOW;
+}
+function gateSubAgent(ctx: ToolContext): GateResult {
+  if ((ctx.spawnDepth ?? 0) >= 1) return { allowed: false, reason: 'run_subtask not available inside a sub-agent (depth limit)' };
   return ALLOW;
 }
 function gateExec(ctx: ToolContext): GateResult {
@@ -256,7 +261,7 @@ export const registry: ToolDef[] = [
         : null;
 
       await ctx.onMeta?.({ type: 'agent_message', fromName: senderName, toName: recipient.name, preview: args.message.slice(0, 80) });
-      logHive('agent_message_sent', `${senderName} → ${recipient.name}: "${args.message.slice(0, 60)}"`, sender?.id, { toAgentId: recipient.id, preview: args.message.slice(0, 80) });
+      logHive('agent_message_sent', `registry: ${senderName} → ${recipient.name}: "${args.message.slice(0, 60)}"`, sender?.id, { toAgentId: recipient.id, preview: args.message.slice(0, 80) });
 
       try {
         const { sessionId, response } = await runAgentTurn(fullMessage, recipient, `Comms: ${senderName} → ${recipient.name}`, ctx.runId);
@@ -297,7 +302,7 @@ This is the fallback channel to contact the user — use it proactively when you
       });
 
       await ctx.onMeta?.({ type: 'agent_notified_user', fromName: senderName, kind, preview: args.message.slice(0, 80) });
-      logHive('agent_notified_user', `${senderName} → User (${kind}): "${args.message.slice(0, 60)}"`, sender?.id, {
+      logHive('agent_notified_user', `registry: ${senderName} → User (${kind}): "${args.message.slice(0, 60)}"`, sender?.id, {
         notificationId: msgRecord.id,
         kind,
         preview: args.message.slice(0, 80),
@@ -320,7 +325,7 @@ This is the fallback channel to contact the user — use it proactively when you
       const senderName = sender?.name ?? 'system';
 
       await ctx.onMeta?.({ type: 'agent_task_assigned', fromName: senderName, toName: recipient.name, title: args.title, taskId: task.id, executing: !!args.execute_now });
-      logHive('agent_task_assigned', `${senderName} assigned task "${args.title}" to ${recipient.name}`, recipient.id, { taskId: task.id, executeNow: !!args.execute_now });
+      logHive('agent_task_assigned', `registry: ${senderName} assigned task "${args.title}" to ${recipient.name}`, recipient.id, { taskId: task.id, executeNow: !!args.execute_now });
       taskEvents.emit('task_created', { taskId: task.id, title: task.title, toName: recipient.name, fromName: senderName, status: task.status });
 
       if (args.execute_now) {
@@ -378,11 +383,11 @@ This is the fallback channel to contact the user — use it proactively when you
       let evaluation: Awaited<ReturnType<typeof evaluateSpawn>>;
       if (isExempt) {
         evaluation = { shouldSpawn: true, reason: 'agent is spawn-exempt', expectedBenefit: 1 };
-        logHive('spawn_evaluated', `Spawn evaluation skipped for "${args.name}" (agent "${callingAgent?.name}" is exempt)`, ctx.agentId ?? undefined, evaluation);
+        logHive('spawn_evaluated', `registry: Spawn evaluation skipped for "${args.name}" (agent "${callingAgent?.name}" is exempt)`, ctx.agentId ?? undefined, evaluation);
       } else {
         evaluation = await evaluateSpawn(args.taskDescription ?? args.description, existing, rtCfg.evalThreshold);
         await ctx.onMeta?.({ type: 'spawn_eval', task: args.name, shouldSpawn: evaluation.shouldSpawn, benefit: evaluation.expectedBenefit, reason: evaluation.reason });
-        logHive('spawn_evaluated', `Spawn evaluation for "${args.name}": ${evaluation.shouldSpawn ? 'APPROVED' : 'DENIED'} (benefit ${evaluation.expectedBenefit}) — ${evaluation.reason}`, ctx.agentId ?? undefined, evaluation);
+        logHive('spawn_evaluated', `registry: Spawn evaluation for "${args.name}": ${evaluation.shouldSpawn ? 'APPROVED' : 'DENIED'} (benefit ${evaluation.expectedBenefit}) — ${evaluation.reason}`, ctx.agentId ?? undefined, evaluation);
       }
 
       if (!evaluation.shouldSpawn) {
@@ -1051,11 +1056,7 @@ This is the fallback channel to contact the user — use it proactively when you
         timeout_ms: args.timeout_ms,
         agentId:    ctx.agentId ?? null,
       });
-      logHive('skill_script_run',
-        `Skill "${args.skill_name}" ran ${args.script} (exit ${result.exit_code}, ${result.duration_ms}ms)`,
-        ctx.agentId ?? undefined,
-        { skill: args.skill_name, script: args.script, exit_code: result.exit_code, duration_ms: result.duration_ms, ok: result.ok },
-      );
+      logHive('skill_script_run', `registry: Skill "${args.skill_name}" ran ${args.script} (exit ${result.exit_code}, ${result.duration_ms}ms)`, ctx.agentId ?? undefined, { skill: args.skill_name, script: args.script, exit_code: result.exit_code, duration_ms: result.duration_ms, ok: result.ok });
       return result;
     },
   },
@@ -1077,8 +1078,7 @@ This is the fallback channel to contact the user — use it proactively when you
             scripts:     args.scripts,
             authoredBy:  ctx.agentId ?? undefined,
           });
-          logHive('skill_created', `Skill "${summary.name}" created with ${summary.scripts.length} script(s)`, ctx.agentId ?? undefined,
-            { skill: summary.name, scripts: summary.scripts });
+          logHive('skill_created', `registry: Skill "${summary.name}" created with ${summary.scripts.length} script(s)`, ctx.agentId ?? undefined, { skill: summary.name, scripts: summary.scripts });
           await syncSkillExports();
           return { ok: true, skill: summary, message: `Skill "${summary.name}" created. Every agent now has it in their tool catalog (via list_skills + run_skill_script).` };
         }
@@ -1089,13 +1089,13 @@ This is the fallback channel to contact the user — use it proactively when you
             triggers:    args.triggers,
             tools:       args.tools,
           });
-          logHive('skill_updated', `Skill "${summary.name}" updated`, ctx.agentId ?? undefined, { skill: summary.name });
+          logHive('skill_updated', `registry: Skill "${summary.name}" updated`, ctx.agentId ?? undefined, { skill: summary.name });
           await syncSkillExports();
           return { ok: true, skill: summary };
         }
         if (args.action === 'delete') {
           deleteSkill(args.name);
-          logHive('skill_deleted', `Skill "${args.name}" deleted`, ctx.agentId ?? undefined, { skill: args.name });
+          logHive('skill_deleted', `registry: Skill "${args.name}" deleted`, ctx.agentId ?? undefined, { skill: args.name });
           await syncSkillExports();
           return { ok: true, deleted: args.name };
         }
@@ -1115,15 +1115,13 @@ This is the fallback channel to contact the user — use it proactively when you
         if (args.action === 'create' || args.action === 'update') {
           if (typeof args.content !== 'string') return { ok: false, error: 'content is required for create/update' };
           const result = writeSkillScript(args.skill_name, args.filename, args.content);
-          logHive('skill_script_written', `Script ${args.filename} written to skill "${args.skill_name}" (${result.bytes} bytes)`,
-            ctx.agentId ?? undefined, { skill: args.skill_name, filename: args.filename, bytes: result.bytes });
+          logHive('skill_script_written', `registry: Script ${args.filename} written to skill "${args.skill_name}" (${result.bytes} bytes)`, ctx.agentId ?? undefined, { skill: args.skill_name, filename: args.filename, bytes: result.bytes });
           await syncSkillExports();
           return { ok: true, path: result.path, bytes: result.bytes };
         }
         if (args.action === 'delete') {
           deleteSkillScript(args.skill_name, args.filename);
-          logHive('skill_script_deleted', `Script ${args.filename} deleted from skill "${args.skill_name}"`,
-            ctx.agentId ?? undefined, { skill: args.skill_name, filename: args.filename });
+          logHive('skill_script_deleted', `registry: Script ${args.filename} deleted from skill "${args.skill_name}"`, ctx.agentId ?? undefined, { skill: args.skill_name, filename: args.filename });
           await syncSkillExports();
           return { ok: true, deleted: args.filename };
         }
@@ -1209,7 +1207,7 @@ This is the fallback channel to contact the user — use it proactively when you
           }
         }
 
-        logHive('browser_action', `browser_fetch ${args.url}`, ctx.agentId ?? undefined, {
+        logHive('browser_action', `registry: browser_fetch ${args.url}`, ctx.agentId ?? undefined, {
           tool: 'browser_fetch', url: args.url, html_bytes: html.length, html_truncated,
           included: { main_text: !!args.include_main_text, screenshot: !!args.include_screenshot },
         });
@@ -1237,7 +1235,7 @@ This is the fallback channel to contact the user — use it proactively when you
         const buf = await browserlessRequest('/screenshot', body, { responseType: 'binary' }) as Buffer;
         const mime = fmt === 'jpeg' ? 'image/jpeg' : 'image/png';
 
-        logHive('browser_action', `browser_screenshot ${args.url}`, ctx.agentId ?? undefined, {
+        logHive('browser_action', `registry: browser_screenshot ${args.url}`, ctx.agentId ?? undefined, {
           tool: 'browser_screenshot', url: args.url, bytes: buf.length, format: fmt, full_page: args.full_page ?? true,
         });
         return { ok: true, url: args.url, base64: buf.toString('base64'), bytes: buf.length, mime };
@@ -1263,7 +1261,7 @@ This is the fallback channel to contact the user — use it proactively when you
           },
         }, { responseType: 'binary' }) as Buffer;
 
-        logHive('browser_action', `browser_pdf ${args.url}`, ctx.agentId ?? undefined, {
+        logHive('browser_action', `registry: browser_pdf ${args.url}`, ctx.agentId ?? undefined, {
           tool: 'browser_pdf', url: args.url, bytes: buf.length,
           format: args.format ?? 'A4', landscape: !!args.landscape,
         });
@@ -1297,7 +1295,7 @@ This is the fallback channel to contact the user — use it proactively when you
           result = (resp as Record<string, unknown>).data;
         }
 
-        logHive('browser_action', `browser_run_js ${args.url}`, ctx.agentId ?? undefined, {
+        logHive('browser_action', `registry: browser_run_js ${args.url}`, ctx.agentId ?? undefined, {
           tool: 'browser_run_js', url: args.url, script_chars: args.script.length,
         });
         const wantsValue = args.return_value !== false;
@@ -1330,7 +1328,7 @@ This is the fallback channel to contact the user — use it proactively when you
         last_run_at: null, next_run_at: null,
       });
       syncJob(job.id);
-      logHive('cron_job_created', `Agent scheduled job "${args.name}" (${args.job_type})`, ctx.agentId ?? undefined, { jobId: job.id });
+      logHive('cron_job_created', `registry: Agent scheduled job "${args.name}" (${args.job_type})`, ctx.agentId ?? undefined, { jobId: job.id });
       return { ok: true, jobId: job.id, inbound_slug: job.inbound_slug };
     },
   },
@@ -1359,7 +1357,7 @@ This is the fallback channel to contact the user — use it proactively when you
       const updated = updateCronJob(job_id, patch);
       if (!updated) return { ok: false, error: 'job not found' };
       syncJob(job_id);
-      logHive('cron_job_updated', `Agent updated job "${updated.name}"`, ctx.agentId ?? undefined, { jobId: job_id });
+      logHive('cron_job_updated', `registry: Agent updated job "${updated.name}"`, ctx.agentId ?? undefined, { jobId: job_id });
       return { ok: true, job: updated };
     },
   },
@@ -1375,7 +1373,7 @@ This is the fallback channel to contact the user — use it proactively when you
       if (!job) return { ok: false, error: 'job not found' };
       deleteCronJob(args.job_id);
       syncJob(args.job_id);
-      logHive('cron_job_deleted', `Agent deleted job "${job.name}"`, ctx.agentId ?? undefined, { jobId: args.job_id });
+      logHive('cron_job_deleted', `registry: Agent deleted job "${job.name}"`, ctx.agentId ?? undefined, { jobId: args.job_id });
       return { ok: true };
     },
   },
@@ -1501,6 +1499,40 @@ This is the fallback channel to contact the user — use it proactively when you
         description: r.workflow.description ?? '',
         source:      r.source,
       }));
+    },
+  },
+  {
+    name:        'run_subtask',
+    description: 'Spawn a non-blocking sub-agent to handle a task in an isolated context. The sub-agent runs in the background — you receive a task ID immediately and can continue responding. Results appear in Hive Mind and the Tasks page.',
+    schema: z.object({
+      task:       z.string().describe('What the sub-agent should do — be specific and self-contained'),
+      context:    z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
+      agent_name: z.string().optional().describe('Optional specialist persona name for the sub-agent'),
+      priority:   z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
+    }),
+    shape: {
+      task:       z.string().describe('What the sub-agent should do — be specific and self-contained'),
+      context:    z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
+      agent_name: z.string().optional().describe('Optional specialist persona name for the sub-agent'),
+      priority:   z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
+    },
+    gate: gateSubAgent,
+    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string }, ctx: ToolContext) => {
+      const handle = runSubAgentAsync({
+        task:             args.task,
+        context:          args.context,
+        agentName:        args.agent_name,
+        parentAgentId:    ctx.agentId,
+        parentSessionId:  ctx.sessionId,
+        priorityOverride: args.priority,
+      });
+      return {
+        ok:       true,
+        taskId:   handle.taskId,
+        provider: handle.provider,
+        model:    handle.model,
+        message:  `SubAgent spawned [task-id: ${handle.taskId}] using ${handle.provider}/${handle.model} — tracking in Hive Mind`,
+      };
     },
   },
 ];
