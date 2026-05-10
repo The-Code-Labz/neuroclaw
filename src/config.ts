@@ -201,6 +201,12 @@ export const config = {
       enabled: !!(process.env.OPENROUTER_API_KEY?.trim()),
     };
   },
+  get subAgent() {
+    return {
+      preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
+      contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '2000', 10),
+    };
+  },
   get ollama() {
     return {
       baseURL: process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434/v1',
