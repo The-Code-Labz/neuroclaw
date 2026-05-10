@@ -3,7 +3,7 @@
 Tools:
   crawl_page(url, format)           — single URL → clean markdown or HTML
   deep_crawl(url, ...)              — BFS multi-page crawl → markdown report
-  extract_structured(url, schema)   — LLM schema-driven extraction → JSON
+  extract_structured(url, schema_json) — LLM schema-driven extraction → JSON
 """
 
 from __future__ import annotations
@@ -94,6 +94,7 @@ async def deep_crawl(
     url: str,
     max_pages: int = 10,
     max_depth: int = 2,
+    url_filter: str | None = None,
 ) -> str:
     """BFS multi-page crawl starting from a root URL.
 
@@ -104,6 +105,7 @@ async def deep_crawl(
         url: Root URL to start crawling from.
         max_pages: Maximum number of pages to crawl (default 10, max 50).
         max_depth: Maximum link depth from the root URL (default 2).
+        url_filter: Optional regex — only include pages whose URL matches.
 
     Returns:
         A markdown report with each crawled page's content and URL.
@@ -126,6 +128,8 @@ async def deep_crawl(
 
     parts: list[str] = []
     for r in results:
+        if url_filter is not None and not re.search(url_filter, r.url):
+            continue
         if not r.success:
             parts.append(f"## {r.url}\n\n*Error: {r.error_message}*\n")
             continue
@@ -139,19 +143,19 @@ async def deep_crawl(
 
 
 @mcp.tool()
-async def extract_structured(url: str, schema: str) -> str:
+async def extract_structured(url: str, schema_json: str) -> str:
     """Extract structured data from a page using LLM-driven schema extraction.
 
     Args:
         url: The page URL to extract data from.
-        schema: A JSON string describing the extraction schema, e.g.:
-                '{"type":"object","properties":{"title":{"type":"string"}}}'
+        schema_json: A JSON string describing the extraction schema, e.g.:
+                     '{"type":"object","properties":{"title":{"type":"string"}}}'
 
     Returns:
         Extracted data as a JSON string, or an error message.
     """
     try:
-        schema_dict = json.loads(schema)
+        schema_dict = json.loads(schema_json)
     except json.JSONDecodeError as exc:
         return f"Invalid schema JSON: {exc}"
 
@@ -182,4 +186,4 @@ async def extract_structured(url: str, schema: str) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="streamable-http", host="0.0.0.0", port=PORT)
+    mcp.run(transport="http", host="127.0.0.1", port=PORT)
