@@ -28,7 +28,7 @@ load_dotenv()
 PORT = int(os.getenv("PYDANTIC_IMAGE_AGENT_PORT", "7106"))
 
 _AGENT_DIR = os.path.dirname(os.path.abspath(__file__))
-OUTPUT_DIR = os.getenv("IMAGE_AGENT_OUTPUT_DIR", os.path.join(_AGENT_DIR, "outputs"))
+OUTPUT_DIR = os.getenv("IMAGE_AGENT_OUTPUT_DIR") or os.path.join(_AGENT_DIR, "outputs")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 VALID_SIZES = {"1024x1024", "1024x1792", "1792x1024"}

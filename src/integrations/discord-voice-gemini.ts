@@ -26,6 +26,7 @@ import {
 } from '@discordjs/voice';
 import { Readable } from 'stream';
 import { GoogleGenAI, Modality } from '@google/genai';
+import type { Session, FunctionResponse } from '@google/genai';
 import { config } from '../config';
 import { getAgentById, getDiscordVoicePref } from '../db';
 import { toGeminiFunctionDeclarations } from './gemini-tools';
@@ -131,14 +132,14 @@ export class GeminiLiveVoiceSession {
 
   private connection:    VoiceConnection;
   private player:        AudioPlayer;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  private geminiSession: any = null;
+  private geminiSession: Session | null = null;
   private activeUsers  = new Set<string>();
   private mixBuffers   = new Map<string, Int16Array>();
   private mixInterval: ReturnType<typeof setInterval> | null = null;
   private idleTimer:   ReturnType<typeof setTimeout>  | null = null;
   private lastAudioAt  = Date.now();
   private playQueue    = Promise.resolve();
+  private interruptToken = 0;
 
   constructor(
     ctx: BotVoiceContext,
@@ -171,7 +172,7 @@ export class GeminiLiveVoiceSession {
     this.clearIdleTimer();
     if (this.geminiSession) {
       try {
-        (this.geminiSession as { close?: () => void }).close?.();
+        this.geminiSession.close();
       } catch (err) {
         logger.warn('gemini-live: error closing session', { err });
       }
@@ -198,7 +199,10 @@ export class GeminiLiveVoiceSession {
     }
 
     const OpusCtor = getOpusCtor();
-    if (!OpusCtor) return;
+    if (!OpusCtor) {
+      this.activeUsers.delete(userId);
+      return;
+    }
 
     const receiver = this.connection.receiver;
     const stream   = receiver.subscribe(userId, {
@@ -291,21 +295,23 @@ export class GeminiLiveVoiceSession {
       const frames = [...this.mixBuffers.values()];
       if (frames.length === 0) return;
 
-      const mixed = mixFrames(frames);
+      if (!this.geminiSession) {
+        this.mixBuffers.clear();
+        return;
+      }
+
+      this.lastAudioAt = Date.now();
       this.mixBuffers.clear();
 
-      if (!this.geminiSession) return;
-      this.lastAudioAt = Date.now();
+      const mixed = mixFrames(frames);
 
       // Convert Int16Array to base64 for Gemini
       const raw    = Buffer.from(mixed.buffer, mixed.byteOffset, mixed.byteLength);
       const b64    = raw.toString('base64');
 
       try {
-        (this.geminiSession as {
-          sendRealtimeInput: (params: { audio: { data: string; mimeType: string } }) => void;
-        }).sendRealtimeInput({
-          audio: { data: b64, mimeType: 'audio/pcm;rate=16000' },
+        this.geminiSession.sendRealtimeInput({
+          audio: { data: b64, mimeType: 'audio/l16;rate=16000' },
         });
       } catch (err) {
         logger.warn('gemini-live: sendRealtimeInput failed', { err });
@@ -361,6 +367,7 @@ export class GeminiLiveVoiceSession {
 
     // Barge-in: stop playback immediately if Gemini signals interruption
     if (message.serverContent?.interrupted) {
+      this.interruptToken++;
       this.player.stop(true);
       this.playQueue = Promise.resolve();
       return;
@@ -386,7 +393,8 @@ export class GeminiLiveVoiceSession {
       // Upsample to 48kHz mono; playAudioBuffer handles stereo expansion
       const mono48 = upsample24to48(pcm);
       const mono48k = Buffer.from(mono48.buffer, mono48.byteOffset, mono48.byteLength);
-      this.playQueue = this.playQueue.then(() => this.playAudioBuffer(mono48k));
+      const tok = this.interruptToken;
+      this.playQueue = this.playQueue.then(() => this.playAudioBuffer(mono48k, tok));
     }
   }
 
@@ -396,7 +404,8 @@ export class GeminiLiveVoiceSession {
    * Expand mono Int16 48kHz PCM to stereo, then play it via the AudioPlayer.
    * Awaits the player reaching Idle state with a 30-second timeout.
    */
-  private async playAudioBuffer(pcmMono48k: Buffer): Promise<void> {
+  private async playAudioBuffer(pcmMono48k: Buffer, token: number): Promise<void> {
+    if (token !== this.interruptToken) return;
     // Expand mono → stereo (duplicate each sample into L and R channels)
     const mono   = new Int16Array(pcmMono48k.buffer, pcmMono48k.byteOffset, pcmMono48k.byteLength / 2);
     const stereo = new Int16Array(mono.length * 2);
@@ -427,7 +436,7 @@ export class GeminiLiveVoiceSession {
   // ── Internal: tool call handler ───────────────────────────────────────────
 
   private async handleToolCalls(calls: unknown[]): Promise<void> {
-    const responses: unknown[] = [];
+    const responses: FunctionResponse[] = [];
     for (const call of calls) {
       const c = call as Record<string, unknown>;
       let result = 'Tool execution unavailable';
@@ -449,12 +458,10 @@ export class GeminiLiveVoiceSession {
       } catch (err) {
         result = `Error: ${(err as Error).message}`;
       }
-      responses.push({ id: c.id, name: c.name, response: { output: result } });
+      responses.push({ id: c.id as string, name: c.name as string, response: { output: result } });
     }
     try {
-      (this.geminiSession as {
-        sendToolResponse: (params: { functionResponses: unknown[] }) => void;
-      }).sendToolResponse({ functionResponses: responses });
+      this.geminiSession?.sendToolResponse({ functionResponses: responses });
     } catch (err) {
       logger.warn('gemini-live: failed to send tool response', { err });
     }
