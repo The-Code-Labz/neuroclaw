@@ -65,29 +65,27 @@ Note: `activeMsgs: Message[]` is **not** tracked. No consumer was identified for
 
 1. `handleMessage` posts `▌` immediately after the duplicate-message check (before any async work) and passes the resulting `Message` as `activeMsg` into `liveEditLoop`
 2. `liveEditLoop` starts `setInterval` at 750ms — the flush tick
-3. `streamChatResponse(..., onChunk)` is called, where `onChunk`:
-   - Appends `token` to `liveBuffer`
-   - If `liveBuffer.length >= 1900` after appending: sets a `needsEmergencyFlush` flag (the next interval tick will fire immediately; see below)
-4. Each flush tick:
-   - If `isFlushing`: skip (re-entrancy guard)
-   - Set `isFlushing = true`
+3. `streamChatResponse(..., onChunk)` is called, where `onChunk` appends `token` to `liveBuffer`
+4. Each flush tick (subject to `isFlushing` guard):
+   - If `isFlushing`: skip (re-entrancy guard — a normal flush in-flight will handle the buffer on completion)
+   - Set `isFlushing = true` (inside `try/finally` so it always releases)
    - If `liveBuffer === lastFlushed`: set `isFlushing = false`, return (no-op)
    - **Split path** (`liveBuffer.length >= 1800`):
-     - `await activeMsg.edit(liveBuffer)` — finalizes current message (no cursor)
+     - Clamp: `const content = liveBuffer.slice(0, 1990); const remainder = liveBuffer.slice(1990);`
+     - `await activeMsg.edit(content)` — finalizes current message (no cursor)
      - `activeMsg = await msg.reply('▌')` — new placeholder
-     - `liveBuffer = ''`
-     - `lastFlushed = ''`  ← **must reset here** to avoid a spurious empty-edit on the next tick
+     - `liveBuffer = remainder`  ← carry over chars beyond 1990; never discard
+     - `lastFlushed = ''`  ← must reset here to avoid a spurious empty-edit on the next tick
    - **Normal path**:
      - `await activeMsg.edit(liveBuffer + '▌')`
      - `lastFlushed = liveBuffer`
-   - Set `isFlushing = false`
+   - Set `isFlushing = false` (via `finally`)
 5. On stream complete: clear interval, then:
    - If `liveBuffer` is empty (stream ended exactly at a split boundary): `await activeMsg.edit('​')` (zero-width space — Discord rejects empty edits)
    - Else: `await activeMsg.edit(liveBuffer)` (no cursor)
 6. Return `ChatStreamResult` from `streamChatResponse`
 
-**Emergency flush for large single chunks:**
-When `onChunk` sets `needsEmergencyFlush = true`, the interval callback checks this flag at the top (before the `isFlushing` guard) and fires immediately. This prevents a single oversized SSE event (e.g. a 3000-char code block) from exceeding Discord's 2000-char message limit between ticks. The edit in the emergency path clamps content to 1990 chars before calling `message.edit()` as a hard safety net.
+**Large single chunks:** A single oversized SSE event (e.g. a 3000-char code block) will push `liveBuffer` past 1800 between ticks. The split path's 1990-char clamp catches this on the next unblocked tick — no separate emergency flush mechanism or `needsEmergencyFlush` flag is needed. The `isFlushing` guard must not be bypassed; if a flush is already in-flight, the oversized buffer will be handled when that flush completes and releases the guard. Code comment: "oversized buffer caught on next unblocked tick (≤750ms) — not truly immediate."
 
 ### `handleMessage()` — updated call site
 
@@ -132,10 +130,10 @@ if (activeMsg) {
 - Edge case — empty completion: `​` (zero-width space, avoids Discord's empty-edit rejection)
 
 ### Message splitting
-- Normal threshold: `liveBuffer.length >= 1800` at a flush tick (200-char headroom)
-- Emergency threshold: `liveBuffer.length >= 1900` after `onChunk` append (hard safety for large single chunks)
-- Edit hard cap: never pass more than 1990 chars to `message.edit()` — clamped in the emergency path
-- Split resets both `liveBuffer` and `lastFlushed` to `''`
+- Threshold: `liveBuffer.length >= 1800` at a flush tick (200-char headroom for gradual overflow; 1990-char clamp handles large single chunks)
+- Edit hard cap: `liveBuffer.slice(0, 1990)` — chars beyond 1990 carried in `remainder` and become the new `liveBuffer` on the next message; nothing is ever discarded
+- Split resets `lastFlushed = ''` (must be explicit — avoids spurious empty-edit on the next tick)
+- Oversized buffer from a large single SSE chunk caught on next unblocked tick (≤750ms); no separate emergency-flush mechanism needed
 - Splits are tick-timed, not word-boundary-aware — intentional; word-boundary logic adds complexity with no user-visible benefit at 750ms cadence
 
 ### Re-entrancy
@@ -168,5 +166,5 @@ if (activeMsg) {
 ## Files Changed
 - `src/integrations/discord-bot.ts` — only file touched
   - Add `onChunk` param to `streamChatResponse`
-  - Add `liveEditLoop` helper (with `isFlushing` guard, `needsEmergencyFlush` flag, empty-edit guard, `lastFlushed` reset on split)
+  - Add `liveEditLoop` helper (with `isFlushing` guard, 1990-char clamp with remainder carry-over, empty-edit guard, `lastFlushed` reset on split)
   - Update `handleMessage`: post `▌` before async work, remove `thinkingMessage`/`typingInterval`/`cleanupThinking`, call `liveEditLoop` with fallback
