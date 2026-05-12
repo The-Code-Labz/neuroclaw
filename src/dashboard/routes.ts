@@ -24,7 +24,7 @@ import { EventEmitter } from 'events';
 import { config } from '../config';
 import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap, getHealthSummary, getDowntimeEvents, getUptimeTimeline } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
-import { logEvents, readRecentLogLines, readFilteredLogLines, type ParsedLogLine } from '../utils/logger';
+import { logEvents, readRecentLogLines, readFilteredLogLines, logger, type ParsedLogLine } from '../utils/logger';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import {
   startImport, cancelImport, importEvents,
@@ -67,6 +67,7 @@ import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
+import { maybeGenerateSessionTitle } from '../system/session-namer';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
 import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { transcribe } from '../audio/transcribe';
@@ -290,6 +291,7 @@ function providerName(provider: string): string {
   if (provider === 'anthropic') return config.claude.backend === 'claude-cli' ? 'Claude CLI' : 'Anthropic API';
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
   if (provider === 'gemini') return 'Gemini CLI';
+  if (provider === 'gemini-api') return 'Gemini API';
   if (provider === 'openrouter') return 'OpenRouter';
   if (provider === 'ollama') return 'Ollama';
   if (provider === 'mcp') return 'MCP-backed';
@@ -301,6 +303,7 @@ function providerBackend(provider: string): string {
   if (provider === 'anthropic') return config.claude.backend;
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
   if (provider === 'gemini') return 'gemini-cli';
+  if (provider === 'gemini-api') return 'gemini-api';
   if (provider === 'openrouter') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
@@ -396,6 +399,13 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = geminiProbe.version ?? config.gemini.model ?? model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = geminiProbe.error ?? config.gemini.cliCommand;
+    } else if (provider === 'gemini-api') {
+      configured = !!(config.geminiApi.apiKey.trim());
+      model = config.geminiApi.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = config.geminiApi.apiKey.trim()
+        ? `api · ${config.geminiApi.model}`
+        : 'GEMINI_API_KEY not set';
     } else if (provider === 'openrouter') {
       configured = config.openrouter.enabled;
       model = config.openrouter.model || model;
@@ -1631,6 +1641,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       intervalSec: config.heartbeat.intervalSec,
       model:       config.heartbeat.model ?? '(per-agent)',
       skipClaudeCli: config.heartbeat.skipClaudeCli,
+      openrouterViaVoidai: config.heartbeat.openrouterViaVoidai,
       agents:      rows,
     });
   });
@@ -3457,6 +3468,13 @@ export function registerApiRoutes(app: Hono<any>): void {
       sessionId?:   string;
       agentId?:     string;
       attachments?: Array<{ url: string; mime_type?: string; name?: string }>;
+      /** Binary document uploads (PDF / DOCX / EPUB / HTML). The frontend
+       *  reads files as base64 and posts them here; the backend registers
+       *  each in the per-session attachment registry and threads a descriptor
+       *  block into the agent's system context. The agent retrieves bytes
+       *  via the `get_attachment` tool, then forwards them to a parser MCP
+       *  tool (e.g. mcp__docuflow__parse_pdf_base64). */
+      documents?: Array<{ name: string; data: string; mime_type?: string }>;
       // Optional Discord turn context — present when the request originates
       // from the Discord bot so the agent can react / reply with real ids.
       discord?: {
@@ -3477,7 +3495,12 @@ export function registerApiRoutes(app: Hono<any>): void {
     const attachments = Array.isArray(body.attachments)
       ? body.attachments.filter(a => a && typeof a.url === 'string')
       : [];
-    if (!rawMessage && attachments.length === 0) return c.json({ error: 'message or attachments required' }, 400);
+    const documents = Array.isArray(body.documents)
+      ? body.documents.filter(d => d && typeof d.name === 'string' && typeof d.data === 'string')
+      : [];
+    if (!rawMessage && attachments.length === 0 && documents.length === 0) {
+      return c.json({ error: 'message, attachments, or documents required' }, 400);
+    }
 
     // ── Built-in slash commands ─────────────────────────────────────────────
     // Intercept before resolveAgent() to avoid an unnecessary classifier call.
@@ -3505,11 +3528,42 @@ export function registerApiRoutes(app: Hono<any>): void {
       }
     }
 
-    const resolved = await resolveAgent(rawMessage || '(image)', body.agentId);
+    const resolved = await resolveAgent(rawMessage || (documents.length > 0 ? '(document)' : '(image)'), body.agentId);
     const { agent } = resolved;
     let { message } = resolved;
     const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat');
     const systemPrompt = agent.system_prompt ?? 'You are a helpful AI assistant.';
+
+    // ── Register document attachments in the per-session registry ──────────
+    // PDF / DOCX / EPUB / HTML bytes were posted as base64; we stash them in
+    // an in-memory registry keyed by attachment_id and tell the agent how to
+    // retrieve them via the `get_attachment` tool. This keeps the raw bytes
+    // OUT of the message body (which would balloon context and re-stream on
+    // every turn) while still making them reachable by MCP parsers like
+    // docuflow that accept base64.
+    const documentDescriptors: Array<{ id: string; name: string; mime: string; size: number }> = [];
+    const documentRegistrationErrors: string[] = [];
+    if (documents.length > 0) {
+      const { registerAttachment } = await import('../system/attachment-registry');
+      for (const doc of documents) {
+        const result = registerAttachment({
+          sessionId,
+          name: doc.name,
+          data: doc.data,
+          mime: doc.mime_type,
+        });
+        if (result.ok) {
+          documentDescriptors.push(result.descriptor);
+        } else {
+          documentRegistrationErrors.push(`${doc.name}: ${result.error}`);
+        }
+      }
+      if (documentRegistrationErrors.length > 0) {
+        logger.warn('chat: some document attachments rejected', {
+          sessionId, errors: documentRegistrationErrors,
+        });
+      }
+    }
 
     // Discord turn context goes in `extraSystemContext`, NOT systemPrompt.
     // The chat stream functions overwrite systemPrompt with the agent's own
@@ -3542,6 +3596,24 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       extraSystemContext = extraSystemContext
         ? `${extraSystemContext}\n\n${body.context}`
         : body.context;
+    }
+
+    // Append attachment registry context (PDF / DOCX / EPUB / HTML uploads).
+    // This block tells the agent which attachment_ids exist and how to fetch
+    // them via the `get_attachment` tool — without it, the agent would only
+    // see a placeholder like "[file: foo.pdf]" in the user message and have
+    // no way to reach the actual bytes.
+    if (documentDescriptors.length > 0) {
+      const { buildAttachmentContextBlock } = await import('../system/attachment-registry');
+      const block = buildAttachmentContextBlock(documentDescriptors);
+      extraSystemContext = extraSystemContext ? extraSystemContext + block : block;
+    }
+    if (documentRegistrationErrors.length > 0) {
+      // Surface rejected uploads so the agent can be honest with the user
+      // instead of pretending the file is available.
+      const errLines = documentRegistrationErrors.map(e => `  - ${e}`).join('\n');
+      const errBlock = `\n\n---\nSome documents the user tried to attach could NOT be registered and are unavailable to tools:\n${errLines}`;
+      extraSystemContext = extraSystemContext ? extraSystemContext + errBlock : errBlock;
     }
 
     // Vision routing — decide once, before chatStream, what to do with the images:
@@ -3697,6 +3769,10 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         }
         clearInterval(keepalive);
         if (toolRelay) clearRelayDispatch(sessionId);
+        // New session? Kick off a best-effort auto-title after the first exchange.
+        if (!body.sessionId) {
+          maybeGenerateSessionTitle(sessionId);
+        }
       }); // end sessionQueueManager.enqueue
     });
   });
@@ -4165,5 +4241,35 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
       await stream.writeSSE({ data: '[DONE]' });
     });
+  });
+
+  // POST /api/tools/execute — internal endpoint for out-of-process tool calls
+  // (Gemini Live voice relay, LiveKit agent). 10s hard timeout; always returns
+  // HTTP 200 so the caller receives a valid function response even on timeout/error.
+  app.post('/api/tools/execute', async (c) => {
+    const body = await c.req.json<{ tool: string; args: Record<string, unknown>; agent_id?: string }>();
+    const { tool, args, agent_id } = body;
+
+    if (!tool || typeof tool !== 'string') {
+      return c.json({ result: 'Error: missing tool name' });
+    }
+
+    let result = 'Error: tool execution failed';
+    try {
+      result = await Promise.race([
+        (async () => {
+          const { dispatchOpenAiTool } = await import('../tools/adapters/openai');
+          const ctx: import('../tools/context').ToolContext = { agentId: agent_id ?? '' };
+          return dispatchOpenAiTool(tool, JSON.stringify(args ?? {}), ctx);
+        })(),
+        new Promise<string>(resolve =>
+          setTimeout(() => resolve('Error: tool timed out after 10s'), 10_000),
+        ),
+      ]);
+    } catch (err) {
+      result = `Error: ${(err as Error).message}`;
+    }
+
+    return c.json({ result });
   });
 }
