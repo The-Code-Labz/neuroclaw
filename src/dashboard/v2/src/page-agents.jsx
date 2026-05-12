@@ -86,6 +86,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [anthropicModels, setAnthropicModels] = React.useState([]);
   const [codexModels,     setCodexModels]     = React.useState([]);
   const [geminiModels,    setGeminiModels]    = React.useState([]);
+  const [geminiApiModels,  setGeminiApiModels] = React.useState([]);
   const [openrouterModels,setOpenrouterModels]= React.useState([]);
   const [ollamaModels,    setOllamaModels]    = React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
@@ -103,6 +104,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [ttsEnabled,  setTtsEnabled]  = React.useState(false);
   const [ttsProvider, setTtsProvider] = React.useState('voidai');
   const [ttsVoice,    setTtsVoice]    = React.useState('');
+  const [voiceProvider, setVoiceProvider] = React.useState('default');
+  const [geminiVoice,   setGeminiVoice]   = React.useState('Zephyr');
   const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], elevenlabsAvailable: false });
   // MCP-backed agent fields
   const [mcpServers,   setMcpServers]   = React.useState([]);
@@ -118,11 +121,12 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, g, oCatalog, oLive, olLive] = await Promise.all([
+      const [v, a, c, g, ga, oCatalog, oLive, olLive] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
         window.NC_API.get('/api/models?provider=gemini').catch(() => []),
+        window.NC_API.get('/api/models?provider=gemini-api').catch(() => []),
         window.NC_API.get('/api/models?provider=openrouter').catch(() => []),
         // Also fetch live OpenRouter models directly from their API
         window.NC_API.get('/api/openrouter/models').catch(() => ({ models: [] })),
@@ -132,6 +136,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setAnthropicModels(Array.isArray(a) ? a : []);
       setCodexModels(Array.isArray(c) ? c : []);
       setGeminiModels(Array.isArray(g) ? g : []);
+      setGeminiApiModels(Array.isArray(ga) ? ga : []);
       
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
@@ -190,6 +195,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setTtsEnabled(!!agent._raw?.tts_enabled);
       setTtsProvider(agent._raw?.tts_provider || 'voidai');
       setTtsVoice(agent._raw?.tts_voice || '');
+      setVoiceProvider(agent._raw?.voice_provider || 'default');
+      setGeminiVoice(agent._raw?.gemini_live_voice || 'Zephyr');
       setMcpServerId(agent._raw?.mcp_server_id || '');
       setMcpToolName(agent._raw?.mcp_tool_name || '');
       setMcpInputField(agent._raw?.mcp_input_field || '');
@@ -201,6 +208,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setVisionMode('auto');
       setComposioEnabled(false); setComposioUserId(''); setPickedToolkits(null);
       setTtsEnabled(false); setTtsProvider('voidai'); setTtsVoice('');
+      setVoiceProvider('default'); setGeminiVoice('Zephyr');
       setMcpServerId(''); setMcpToolName(''); setMcpInputField('');
       setPendingAvatarUrl(null);
     }
@@ -237,6 +245,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     const apiProvider = provider === 'anthropic'   ? 'anthropic'
                       : provider === 'codex'       ? 'codex'
                       : provider === 'gemini'      ? 'gemini'
+                      : provider === 'gemini-api'    ? 'gemini-api'
                       : provider === 'openrouter'  ? 'openrouter'
                       :                              'voidai';
     setModelsLoading(true);
@@ -250,12 +259,14 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const activeCatalog       = provider === 'anthropic'   ? anthropicModels
                             : provider === 'codex'       ? codexModels
                             : provider === 'gemini'      ? geminiModels
+                            : provider === 'gemini-api'    ? geminiApiModels
                             : provider === 'openrouter'  ? openrouterModels
                             : provider === 'ollama'      ? ollamaModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
                             : provider === 'codex'       ? 'Codex'
-                            : provider === 'gemini'      ? 'Gemini'
+                            : provider === 'gemini'      ? 'Gemini CLI'
+                            : provider === 'gemini-api'    ? 'Gemini API'
                             : provider === 'openrouter'  ? 'OpenRouter'
                             : provider === 'ollama'      ? 'Ollama'
                             :                              'VoidAI';
@@ -281,6 +292,9 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       tts_enabled:  ttsEnabled,
       tts_provider: ttsProvider,
       tts_voice:    ttsVoice.trim() || null,
+      voice_provider:       voiceProvider,
+      gemini_live_voice:    geminiVoice,
+      gemini_tools_enabled: 1,
       avatar_url:   pendingAvatarUrl !== undefined ? pendingAvatarUrl : undefined,
       ...(provider === 'mcp' ? {
         mcp_server_id:   mcpServerId || null,
@@ -369,7 +383,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama (Local)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="gemini-api">Gemini API</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama (Local)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
@@ -602,6 +616,39 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                 ))}
               </select>
             </div>
+          </div>
+        )}
+        {ttsEnabled && (
+          <div style={{ marginTop: 10 }}>
+            <div className="field">
+              <label>Voice provider</label>
+              <select className="nc-select" value={voiceProvider} onChange={e => setVoiceProvider(e.target.value)}>
+                <option value="default">Default Pipeline (STT → Agent → TTS)</option>
+                <option value="gemini_live">Gemini Live (low-latency, bypasses agent)</option>
+              </select>
+            </div>
+            {voiceProvider === 'gemini_live' && (
+              <div className="field" style={{ marginTop: 8 }}>
+                <label>Gemini voice</label>
+                <select className="nc-select" value={geminiVoice} onChange={e => setGeminiVoice(e.target.value)}>
+                  {[
+                    { id: 'Zephyr',     label: 'Zephyr — Bright' },
+                    { id: 'Puck',       label: 'Puck — Upbeat' },
+                    { id: 'Charon',     label: 'Charon — Informative' },
+                    { id: 'Kore',       label: 'Kore — Firm' },
+                    { id: 'Fenrir',     label: 'Fenrir — Excitable' },
+                    { id: 'Aoede',      label: 'Aoede — Breezy' },
+                    { id: 'Orbit',      label: 'Orbit — Authoritative' },
+                    { id: 'Callirrhoe', label: 'Callirrhoe — Easy-going' },
+                    { id: 'Umbriel',    label: 'Umbriel — Easy-going' },
+                    { id: 'Algieba',    label: 'Algieba — Smooth' },
+                  ].map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+                </select>
+                <p className="muted" style={{ fontSize: 10, marginTop: 4 }}>
+                  Gemini Live replaces STT/TTS — the agent's system prompt becomes Gemini's persona. Requires GEMINI_API_KEY.
+                </p>
+              </div>
+            )}
           </div>
         )}
         <div className="field" style={{ marginTop: 10 }}><label>System prompt</label><textarea className="nc-input" rows={6} value={prompt} onChange={e => setPrompt(e.target.value)}/></div>
