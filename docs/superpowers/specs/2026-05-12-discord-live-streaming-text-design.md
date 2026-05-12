@@ -42,7 +42,8 @@ Owns the Discord live-message state. Called from `handleMessage()` instead of th
 
 ```ts
 async function liveEditLoop(
-  msg: Message,
+  activeMsg: Message,   // already-posted ▌ placeholder, created by handleMessage BEFORE async work
+  msg: Message,         // original user message (for subsequent reply() calls on splits)
   agentId: string,
   sessionId: string | undefined,
   text: string,
@@ -54,73 +55,118 @@ async function liveEditLoop(
 
 **Internal state:**
 - `liveBuffer: string` — accumulated tokens since last message reset
-- `lastFlushed: string` — what was last sent to Discord (skip edit if unchanged)
-- `activeMsgs: Message[]` — all live messages posted so far (for reference/logging)
-- `activeMsg: Message` — the message currently being edited
+- `lastFlushed: string` — content last sent to Discord; skip edit if unchanged
+- `activeMsg: Message` — the message currently being edited (mutable, replaced on splits)
+- `isFlushing: boolean` — re-entrancy guard; interval ticks are skipped while a flush is in-flight
+
+Note: `activeMsgs: Message[]` is **not** tracked. No consumer was identified for it; it is dropped to avoid dead state.
 
 **Lifecycle:**
 
-1. Send initial reply: `activeMsg = await msg.reply('▌')`
-2. Start `setInterval` at 750ms — the flush tick
-3. Call `streamChatResponse(..., onChunk)` where `onChunk` appends to `liveBuffer`
+1. `handleMessage` posts `▌` immediately after the duplicate-message check (before any async work) and passes the resulting `Message` as `activeMsg` into `liveEditLoop`
+2. `liveEditLoop` starts `setInterval` at 750ms — the flush tick
+3. `streamChatResponse(..., onChunk)` is called, where `onChunk`:
+   - Appends `token` to `liveBuffer`
+   - If `liveBuffer.length >= 1900` after appending: sets a `needsEmergencyFlush` flag (the next interval tick will fire immediately; see below)
 4. Each flush tick:
-   - If `liveBuffer === lastFlushed`: no-op
-   - If `liveBuffer.length >= 1800`: edit `activeMsg` to `liveBuffer` (no cursor), post new `msg.reply('▌')`, reset `liveBuffer = ''`, update `activeMsg`
-   - Else: edit `activeMsg` to `${liveBuffer}▌`
-   - Update `lastFlushed`
-5. On stream complete: clear interval, do one final edit to `liveBuffer` (no cursor)
+   - If `isFlushing`: skip (re-entrancy guard)
+   - Set `isFlushing = true`
+   - If `liveBuffer === lastFlushed`: set `isFlushing = false`, return (no-op)
+   - **Split path** (`liveBuffer.length >= 1800`):
+     - `await activeMsg.edit(liveBuffer)` — finalizes current message (no cursor)
+     - `activeMsg = await msg.reply('▌')` — new placeholder
+     - `liveBuffer = ''`
+     - `lastFlushed = ''`  ← **must reset here** to avoid a spurious empty-edit on the next tick
+   - **Normal path**:
+     - `await activeMsg.edit(liveBuffer + '▌')`
+     - `lastFlushed = liveBuffer`
+   - Set `isFlushing = false`
+5. On stream complete: clear interval, then:
+   - If `liveBuffer` is empty (stream ended exactly at a split boundary): `await activeMsg.edit('​')` (zero-width space — Discord rejects empty edits)
+   - Else: `await activeMsg.edit(liveBuffer)` (no cursor)
 6. Return `ChatStreamResult` from `streamChatResponse`
+
+**Emergency flush for large single chunks:**
+When `onChunk` sets `needsEmergencyFlush = true`, the interval callback checks this flag at the top (before the `isFlushing` guard) and fires immediately. This prevents a single oversized SSE event (e.g. a 3000-char code block) from exceeding Discord's 2000-char message limit between ticks. The edit in the emergency path clamps content to 1990 chars before calling `message.edit()` as a hard safety net.
 
 ### `handleMessage()` — updated call site
 
-Replace:
+**Before any async work** (immediately after the duplicate-message check), post the `▌` placeholder:
+
 ```ts
-result = await streamChatResponse(text, agentId, sessionId, ...);
-// ... cleanupThinking() ...
-// ... msg.reply(chunks) ...
+let activeMsg: Message | null = null;
+if (msg.channel.isSendable()) {
+  activeMsg = await msg.reply('▌').catch(() => null);
+}
 ```
 
-With:
+Then remove `thinkingMessage`, `thinkingTimeout`, `typingInterval`, and `cleanupThinking`. The `▌` placeholder replaces all of these — it appears before any async work begins, so there is no silence window.
+
+Replace the `streamChatResponse()` call + post-stream `msg.reply(chunks)` block with:
+
 ```ts
-result = await liveEditLoop(msg, agentId, sessionId, text, ...);
+if (activeMsg) {
+  result = await liveEditLoop(activeMsg, msg, agentId, sessionId, text, ...);
+} else {
+  // channel became unsendable after the check — fall back to silent collect-and-send
+  result = await streamChatResponse(text, agentId, sessionId, ...);
+  if (result.reply && msg.channel.isSendable()) {
+    for (const c of chunkForDiscord(result.reply, config.discordBot.maxReplyChars)) {
+      await msg.reply(c);
+    }
+  }
+}
 ```
 
-The `thinkingMessage` / typing indicator logic is removed — the live `▌` message itself serves as the progress indicator from the first token onward. The 10s `thinkingTimeout` that currently posts `*thinking...*` is replaced: `liveEditLoop` posts the `▌` placeholder immediately on call, so the user sees something within milliseconds of the bot deciding to respond.
+**thinkingMessage cleanup:** All references to `thinkingMessage`, `thinkingTimeout`, `typingInterval`, and `cleanupThinking` must be removed from `handleMessage` — including in the error path and any early-return branches. These are the specific diff items:
+- Remove `let typingInterval` declaration and `setInterval` block
+- Remove `let thinkingMessage` declaration and `setTimeout` block
+- Remove `cleanupThinking` function and all call sites
+- Remove `sendTyping` calls
 
 ## Behavior Details
 
 ### Cursor convention
 - In-progress message: `${liveBuffer}▌`
 - Completed message: `${liveBuffer}` (cursor stripped on final edit)
+- Edge case — empty completion: `​` (zero-width space, avoids Discord's empty-edit rejection)
 
 ### Message splitting
-- Threshold: `liveBuffer.length >= 1800` (leaves 200 chars of headroom below Discord's 2000-char limit)
-- Split happens at the next 750ms tick after the threshold is crossed — no mid-token logic needed
-- Each split: finalize current message (no cursor), post new `▌` reply, reset buffer
+- Normal threshold: `liveBuffer.length >= 1800` at a flush tick (200-char headroom)
+- Emergency threshold: `liveBuffer.length >= 1900` after `onChunk` append (hard safety for large single chunks)
+- Edit hard cap: never pass more than 1990 chars to `message.edit()` — clamped in the emergency path
+- Split resets both `liveBuffer` and `lastFlushed` to `''`
+- Splits are tick-timed, not word-boundary-aware — intentional; word-boundary logic adds complexity with no user-visible benefit at 750ms cadence
+
+### Re-entrancy
+- `isFlushing` boolean guards the interval callback
+- Any tick that fires while a flush is in-flight is silently skipped
+- The `finally { isFlushing = false }` pattern ensures the guard is always released even if `message.edit()` throws
 
 ### Rate limiting
 - 750ms interval = ~1.3 edits/sec max per message
-- Discord allows 5 edits/sec; this gives 3.5× headroom
-- Skip edit if buffer unchanged since last flush (idle ticks are no-ops)
+- Discord allows 5 edits/sec; this gives ~3.5× headroom
+- In channels with multiple active bots, rate limit buckets are shared — the headroom absorbs this in practice, but worth noting in a code comment
+- Idle ticks (buffer unchanged) are no-ops and don't count against the rate limit
 
 ### Error handling
-- If `message.edit()` throws (message deleted, permissions lost): swallow error, continue streaming — final reply is still returned from `streamChatResponse`
-- If the overall stream errors: edit the last live message to `*(chat error: ...)*`; re-throw so `handleMessage` error path still runs
+- `message.edit()` throws (message deleted, permissions lost): swallow, `isFlushing = false`, continue streaming — `streamChatResponse` still returns the assembled reply
+- Overall stream error: clear interval, edit last live message to `*(chat error: ...)*`, re-throw so `handleMessage` error path handles user-facing messaging
+- `activeMsg` post fails (channel went unsendable): fall through to silent collect-and-send fallback in `handleMessage`
 
 ### Backward compatibility
 - `onChunk` is optional on `streamChatResponse` — all existing callers unaffected
-- Slash command handler, interaction handler (`/chat` slash command), and voice pipeline all bypass `liveEditLoop` and call `streamChatResponse` directly as today
-- `chunkForDiscord` is no longer used in `handleMessage` but remains for potential future use
+- Slash command handler, interaction handler (`/chat` slash command), and voice pipeline all bypass `liveEditLoop` and call `streamChatResponse` directly as today — no shared state with `handleMessage`'s live path
+- `chunkForDiscord` is retained (used in the fallback path above)
 
 ## What Does Not Change
 - Session management
 - Voice TTS pipeline
 - All `/api/chat` call sites outside of `handleMessage`
 - SSE event handling logic inside `streamChatResponse`
-- `chunkForDiscord` (kept, unused by live path)
 
 ## Files Changed
 - `src/integrations/discord-bot.ts` — only file touched
   - Add `onChunk` param to `streamChatResponse`
-  - Add `liveEditLoop` helper
-  - Update `handleMessage` to use `liveEditLoop`, remove post-stream reply logic and `thinkingTimeout`
+  - Add `liveEditLoop` helper (with `isFlushing` guard, `needsEmergencyFlush` flag, empty-edit guard, `lastFlushed` reset on split)
+  - Update `handleMessage`: post `▌` before async work, remove `thinkingMessage`/`typingInterval`/`cleanupThinking`, call `liveEditLoop` with fallback
