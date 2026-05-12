@@ -140,6 +140,9 @@ export const config = {
       model:       process.env.HEARTBEAT_MODEL?.trim() || 'gpt-4.1',
       // Skip Claude CLI agents — pinging would burn subscription quota every interval.
       skipClaudeCli: (process.env.HEARTBEAT_SKIP_CLAUDE_CLI ?? 'true').toLowerCase() !== 'false',
+      // Route OpenRouter-provider heartbeats through the VoidAI (OpenAI-compatible)
+      // client instead of OpenRouter. Useful when OpenRouter is flaky for pings.
+      openrouterViaVoidai: (process.env.HEARTBEAT_OPENROUTER_VIA_VOIDAI ?? 'false').toLowerCase() === 'true',
     };
   },
   get exec() {
@@ -191,6 +194,13 @@ export const config = {
       model:            process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-pro',
       timeoutMs:        parseInt(process.env.GEMINI_TIMEOUT_MS ?? '900000', 10),
       concurrencyLimit: parseInt(process.env.GEMINI_CONCURRENCY_LIMIT ?? '1', 10),
+    };
+  },
+  get geminiApi() {
+    return {
+      apiKey:  process.env.GEMINI_API_KEY?.trim() ?? '',
+      baseURL: process.env.GEMINI_BASE_URL?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model:   process.env.GEMINI_API_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-pro',
     };
   },
   get openrouter() {
@@ -302,6 +312,16 @@ export const config = {
       // Hard cap on uploaded audio (transcription) and on text length (TTS) to avoid runaway spend.
       maxFileMb:    parseInt(process.env.AUDIO_MAX_MB        ?? '25',   10),
       maxTtsChars:  parseInt(process.env.AUDIO_MAX_TTS_CHARS ?? '4000', 10),
+    };
+  },
+  get geminiLive() {
+    const apiKey = process.env.GEMINI_API_KEY?.trim() ?? '';
+    return {
+      apiKey,
+      liveModel:    process.env.GEMINI_LIVE_MODEL?.trim()                    ?? 'gemini-2.0-flash-live',
+      liveVoice:    process.env.GEMINI_LIVE_VOICE?.trim()                    ?? 'Zephyr',
+      idleTimeoutMs: parseInt(process.env.GEMINI_LIVE_IDLE_TIMEOUT_MINUTES ?? '5', 10) * 60_000,
+      enabled:      !!apiKey,
     };
   },
   get browser() {

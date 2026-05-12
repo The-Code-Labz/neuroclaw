@@ -733,6 +733,10 @@ function runMigrations(database: Database.Database): void {
   'ALTER TABLE tasks ADD COLUMN reviewer_feedback TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3',
   'ALTER TABLE tasks ADD COLUMN output TEXT',
+  // Gemini Live voice provider
+  "ALTER TABLE agents ADD COLUMN voice_provider TEXT DEFAULT 'default'",
+  "ALTER TABLE agents ADD COLUMN gemini_live_voice TEXT DEFAULT 'Zephyr'",
+  'ALTER TABLE agents ADD COLUMN gemini_tools_enabled INTEGER DEFAULT 1',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -1135,6 +1139,9 @@ export interface AgentRecord {
   tts_voice:           string | null;     // provider-specific voice id (e.g. 'alloy' or an ElevenLabs voice_id)
   spawn_exempt:        number;            // 0/1 — skips evaluateSpawn() LLM gate when spawning
   avatar_url:          string | null;
+  voice_provider:      string;            // 'default' | 'gemini_live'
+  gemini_live_voice:   string;            // e.g. 'Zephyr'
+  gemini_tools_enabled: number;           // 0/1
   created_at:          string;
   updated_at:          string;
 }
@@ -1543,9 +1550,11 @@ export function createAgentRecord(
     ? 'claude-sonnet-4-6'
     : provider === 'gemini'
       ? config.gemini.model
-      : provider === 'openrouter'
-        ? config.openrouter.model
-        : config.voidai.model;
+      : provider === 'gemini-api'
+        ? config.geminiApi.model
+        : provider === 'openrouter'
+          ? config.openrouter.model
+          : config.voidai.model;
   db.prepare(`
     INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider, exec_enabled, model_tier, skills, mcp_server_id, mcp_tool_name, mcp_input_field)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1863,6 +1872,16 @@ export function saveMessage(
   database.prepare(`
     UPDATE sessions SET message_count = message_count + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?
   `).run(sessionId);
+}
+
+export function deleteLastUserMessage(sessionId: string, agentId?: string): void {
+  const db = getDb();
+  const row = agentId
+    ? db.prepare(`SELECT id FROM messages WHERE session_id = ? AND agent_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1`).get(sessionId, agentId) as { id: string } | undefined
+    : db.prepare(`SELECT id FROM messages WHERE session_id = ? AND role = 'user' ORDER BY created_at DESC LIMIT 1`).get(sessionId) as { id: string } | undefined;
+  if (!row) return;
+  db.prepare('DELETE FROM messages WHERE id = ?').run(row.id);
+  db.prepare(`UPDATE sessions SET message_count = MAX(0, message_count - 1), updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(sessionId);
 }
 
 export function getAlfredAgent(): AgentRecord | undefined {
