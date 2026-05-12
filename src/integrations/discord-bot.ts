@@ -95,24 +95,111 @@ const TEXT_EXTENSIONS = new Set([
   // code
   'ts','tsx','js','jsx','mjs','cjs','py','rb','go','rs','java','kt','swift',
   'c','cpp','cc','h','hpp','cs','php','lua','dart','scala','clj','ex','exs',
-  'html','htm','css','scss','sass','less','vue','svelte',
+  'css','scss','sass','less','vue','svelte',
   'sh','bash','zsh','fish','ps1','bat','cmd',
   'sql','graphql','gql','proto',
   'dockerfile','makefile','gitignore','gitattributes',
   // misc
   'patch','diff','srt','vtt','ipynb',
+  // NOTE: html / htm / xhtml are intentionally NOT here. They route through
+  // the binary-document path (DOC_EXTENSIONS below) so docuflow can extract
+  // structured text instead of the agent receiving raw markup as a fenced
+  // block. Keep these in sync with the dashboard chat input.
 ]);
+
+// Binary / structured documents — fetched from Discord, base64-encoded, and
+// forwarded to /api/chat as `documents[]`. The chat route registers them in
+// the per-session attachment registry; agents retrieve bytes via the
+// `get_attachment` tool and feed them to docuflow (or any other parser MCP).
+const DOC_EXTENSIONS = new Set(['pdf', 'docx', 'epub', 'html', 'htm', 'xhtml']);
+const DOC_MIME_EXACT = new Set([
+  'application/pdf',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document', // docx
+  'application/epub+zip',
+  'text/html',
+  'application/xhtml+xml',
+]);
+const DOC_PER_FILE_MAX_BYTES = 25 * 1024 * 1024;   // 25 MB / file (Discord caps at 25 MB on most servers anyway)
+const DOC_TOTAL_MAX_BYTES    = 50 * 1024 * 1024;   // 50 MB / turn — matches attachment-registry per-session cap
+
+function isDocumentAttachment(name: string | null, contentType: string | null): boolean {
+  const ct = (contentType ?? '').toLowerCase().split(';')[0].trim();
+  if (ct && DOC_MIME_EXACT.has(ct)) return true;
+  const lower = (name ?? '').toLowerCase();
+  if (!lower) return false;
+  const base = lower.split('/').pop() ?? lower;
+  const dot  = base.lastIndexOf('.');
+  if (dot < 0) return false;
+  return DOC_EXTENSIONS.has(base.slice(dot + 1));
+}
+
+interface FetchedDocument {
+  name:      string;
+  mime_type: string;
+  /** Base64 (no data: prefix) ready for the /api/chat `documents[]` field. */
+  data:      string;
+  /** Decoded byte size — used for budget accounting. */
+  size:      number;
+}
+
+async function fetchDocumentAttachments(
+  attachments: Array<{ url: string; name: string | null; contentType: string | null; size: number }>,
+  perFileMaxBytes: number,
+  totalMaxBytes:   number,
+): Promise<{ docs: FetchedDocument[]; skipped: string[] }> {
+  const docs: FetchedDocument[] = [];
+  const skipped: string[] = [];
+  let consumed = 0;
+  for (const a of attachments) {
+    const label = a.name ?? 'attachment';
+    if (a.size > perFileMaxBytes) {
+      skipped.push(`${label} (over per-file limit: ${Math.round(perFileMaxBytes / 1024 / 1024)} MB)`);
+      continue;
+    }
+    if (consumed + a.size > totalMaxBytes) {
+      skipped.push(`${label} (would exceed per-turn budget)`);
+      continue;
+    }
+    try {
+      const r = await fetch(a.url);
+      if (!r.ok) { skipped.push(`${label} (HTTP ${r.status})`); continue; }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length === 0) { skipped.push(`${label} (empty file)`); continue; }
+      if (buf.length > perFileMaxBytes) {
+        // Discord lied about size in the metadata — re-check post-download.
+        skipped.push(`${label} (post-download size over limit)`);
+        continue;
+      }
+      docs.push({
+        name:      label,
+        mime_type: a.contentType ?? 'application/octet-stream',
+        data:      buf.toString('base64'),
+        size:      buf.length,
+      });
+      consumed += buf.length;
+    } catch (err) {
+      skipped.push(`${label} (${(err as Error).message})`);
+    }
+  }
+  return { docs, skipped };
+}
 
 const TEXT_MIME_PREFIXES = ['text/'];
 const TEXT_MIME_EXACT = new Set([
-  'application/json','application/ld+json','application/xml','application/xhtml+xml',
+  'application/json','application/ld+json','application/xml',
   'application/yaml','application/x-yaml','application/toml','application/x-toml',
   'application/javascript','application/typescript','application/sql','application/graphql',
   'application/x-sh','application/x-shellscript','application/x-httpd-php',
+  // NOTE: application/xhtml+xml is intentionally NOT here — it's a document
+  // (handled by isDocumentAttachment + docuflow), not raw text to inline.
 ]);
 
 function isTextAttachment(name: string | null, contentType: string | null): boolean {
   const ct = (contentType ?? '').toLowerCase().split(';')[0].trim();
+  // HTML / XHTML are documents, not raw-inlined text. Route them through the
+  // document path so docuflow can structure them. Check this FIRST so the
+  // text/* MIME prefix below doesn't claim text/html.
+  if (ct === 'text/html' || ct === 'application/xhtml+xml') return false;
   if (ct) {
     if (TEXT_MIME_PREFIXES.some(p => ct.startsWith(p))) return true;
     if (TEXT_MIME_EXACT.has(ct)) return true;
@@ -314,6 +401,7 @@ async function streamChatResponse(
   sessionId?: string,
   attachments?: Array<{ url: string; mime_type?: string; name?: string }>,
   discordContext?: DiscordTurnContext,
+  documents?: Array<{ name: string; data: string; mime_type?: string }>,
 ): Promise<ChatStreamResult> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
@@ -331,6 +419,11 @@ async function streamChatResponse(
         agentId,
         sessionId,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
+        // Binary document uploads (PDF / DOCX / EPUB / HTML) fetched from
+        // Discord and base64-encoded server-side. The chat handler registers
+        // them in the per-session attachment registry and tells the agent
+        // how to retrieve the bytes via `get_attachment`.
+        ...(documents && documents.length > 0 ? { documents } : {}),
         // Pass the Discord IDs through so the agent knows which platform it's
         // on and which bot/channel/message to act on. The chat handler injects
         // a system note so the agent can call discord_react/etc with real IDs
@@ -480,13 +573,51 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     }
   }
 
-  // Allow image-only messages (text empty but attachments present) — the
-  // chat API accepts attachments without a text body. The agent will see
-  // either the native image or the preprocessed description.
+  // Binary document attachments (PDF / DOCX / EPUB / HTML): fetch them from
+  // Discord's CDN, base64-encode, and stage them for `/api/chat`'s
+  // `documents[]` field. The chat handler then registers each in the
+  // per-session attachment registry and threads attachment_ids into the
+  // agent's system context so it can pull bytes via `get_attachment` and
+  // feed them to docuflow (or any other parser MCP). Without this branch
+  // PDFs were silently dropped by the image-only filter below — the agent
+  // never knew a file was attached.
+  const docCandidates = [...msg.attachments.values()]
+    .filter(a => isDocumentAttachment(a.name ?? null, a.contentType ?? null))
+    .map(a => ({ url: a.url, name: a.name ?? null, contentType: a.contentType ?? null, size: a.size ?? 0 }));
+  let documents: FetchedDocument[] = [];
+  let docSkipped: string[] = [];
+  if (docCandidates.length > 0) {
+    const result = await fetchDocumentAttachments(docCandidates, DOC_PER_FILE_MAX_BYTES, DOC_TOTAL_MAX_BYTES);
+    documents  = result.docs;
+    docSkipped = result.skipped;
+    if (docSkipped.length > 0) {
+      logger.warn('discord-bot: document attachments skipped', { botId: bot.row.id, skipped: docSkipped });
+    }
+    if (documents.length > 0) {
+      // Append a short user-visible note about which docs are in play. The
+      // detailed system block (attachment_ids + how to fetch) is injected
+      // server-side by /api/chat once the docs are registered.
+      const names = documents.map(d => d.name).join(', ');
+      const note = `[Attached document${documents.length === 1 ? '' : 's'}: ${names}]`;
+      text = text ? `${text}\n\n${note}` : note;
+    }
+  }
+
+  // Allow image-only AND document-only messages (text empty but attachments
+  // present) — the chat API accepts attachments without a text body. The
+  // agent will see native images, preprocessed image descriptions, or the
+  // attachment registry descriptors for binary documents.
   const hasImages = msg.attachments.some(a => (a.contentType ?? '').startsWith('image/'));
-  if (!text && !hasImages) {
+  if (!text && !hasImages && documents.length === 0) {
     if (msg.channel.isSendable()) await msg.reply('Yes? (mention me with a question)');
     return;
+  }
+
+  // Surface document-rejection errors to the user up front so they don't
+  // wonder why their PDF was ignored. The agent reply still goes through.
+  if (docSkipped.length > 0 && msg.channel.isSendable()) {
+    const lines = docSkipped.map(s => `  • ${s}`).join('\n');
+    await msg.reply(`*Heads up — some documents couldn't be attached:*\n${lines}`).catch(() => {});
   }
 
   // Resolve agent: per-channel route → bot's default → instance default.
@@ -616,7 +747,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     // /api/chat already serializes turns per session. Wrapping this HTTP call
     // in the same queue deadlocks: this handler holds the queue slot while the
     // API route waits for that slot before it can stream a response.
-    result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx);
+    result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx, documents);
   } catch (err) {
     const errMsg = (err as Error).message;
     const isTimeout = (err as Error).name === 'AbortError' || errMsg === 'This operation was aborted';
@@ -645,12 +776,11 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   const chunks = chunkForDiscord(result.reply, config.discordBot.maxReplyChars);
   if (!msg.channel.isSendable()) {
     logger.warn('discord-bot: channel not sendable, reply dropped', { botId: bot.row.id, channelId: msg.channelId, replyLen: result.reply.length });
-    if (typingInterval) clearInterval(typingInterval);
+    await cleanupThinking();
     return;
   }
 
-  // Stop typing indicator now that we're about to send the reply
-  if (typingInterval) clearInterval(typingInterval);
+  await cleanupThinking();
 
   try {
     for (const c of chunks) await msg.reply(c);
@@ -899,7 +1029,7 @@ async function stopBot(botId: string): Promise<void> {
   if (!bot) return;
   running.delete(botId);
   seenMessageIds.delete(botId); // free dedup set so stopped bots don't leak memory
-  destroyBotSessions(botId);
+  await destroyBotSessions(botId);
   try { await bot.client.destroy(); } catch { /* ignore */ }
   updateDiscordBot(botId, { status: 'idle', status_detail: null });
   logger.info('discord-bot: stopped', { botId });

@@ -24,6 +24,7 @@ import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { getAgentById, getOrCreateSessionByExternalId, listDiscordRoutes } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { GeminiLiveVoiceSession } from './discord-voice-gemini';
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -432,6 +433,25 @@ export async function handleVoiceStateUpdate(
         selfMute:        false,
       });
 
+      // Route to GeminiLiveVoiceSession if the agent is configured for it
+      const agentRow = await getAgentById(route.agentId);
+      if (agentRow?.voice_provider === 'gemini_live' && config.geminiLive.enabled) {
+        const geminiSession = new GeminiLiveVoiceSession(ctx, guildId, channel.id, route.agentId, connection);
+        sessions.set(sessionKey, geminiSession as unknown as VoiceSession);
+        logger.info('discord-voice: joined channel (gemini-live)', {
+          botId: ctx.botId, guildId, channelId: channel.id, agentId: route.agentId,
+        });
+        await geminiSession.start().catch(err => {
+          logger.error('discord-voice: GeminiLiveVoiceSession failed to start', { err });
+          sessions.delete(sessionKey);
+          connection.destroy();
+        });
+        for (const existingMember of channel.members.values()) {
+          if (!existingMember.user.bot) geminiSession.subscribeUser(existingMember.id);
+        }
+        return; // early return — GeminiLiveVoiceSession manages its own subscriptions
+      }
+
       session = new VoiceSession(ctx, guildId, channel.id, route.agentId, connection);
       sessions.set(sessionKey, session);
       logger.info('discord-voice: joined channel', {
@@ -456,8 +476,10 @@ export async function handleVoiceStateUpdate(
  * Destroy all active voice sessions for a given bot. Called when a bot is
  * stopped so connections are cleaned up before the gateway disconnects.
  */
-export function destroyBotSessions(botId: string): void {
-  for (const session of [...sessions.values()]) {
-    if (session.botId === botId) session.leave();
-  }
+export async function destroyBotSessions(botId: string): Promise<void> {
+  await Promise.all(
+    [...sessions.values()]
+      .filter(s => s.botId === botId)
+      .map(s => Promise.resolve(s.leave())),
+  );
 }
