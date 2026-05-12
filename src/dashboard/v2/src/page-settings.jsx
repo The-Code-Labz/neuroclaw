@@ -9,20 +9,61 @@ const SettingRow = ({ label, hint, children }) => (
   </div>
 );
 
-const Toggle = ({ on }) => (
-  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-    <span style={{ width: 32, height: 16, borderRadius: 999, background: on ? 'rgba(0,183,255,0.4)' : 'rgba(100,116,139,0.3)', border: '1px solid var(--line)', position: 'relative', boxShadow: on ? '0 0 8px rgba(0,183,255,0.5)' : 'none' }}>
-      <span style={{ position: 'absolute', top: 1, left: on ? 17 : 2, width: 12, height: 12, borderRadius: '50%', background: on ? 'var(--neon)' : '#334155', boxShadow: on ? '0 0 6px var(--neon)' : 'none', transition: 'left 0.15s' }}/>
+const InteractiveToggle = ({ value, onChange }) => (
+  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => onChange(!value)}>
+    <span style={{ width: 32, height: 16, borderRadius: 999, background: value ? 'rgba(0,183,255,0.4)' : 'rgba(100,116,139,0.3)', border: '1px solid var(--line)', position: 'relative', boxShadow: value ? '0 0 8px rgba(0,183,255,0.5)' : 'none' }}>
+      <span style={{ position: 'absolute', top: 1, left: value ? 17 : 2, width: 12, height: 12, borderRadius: '50%', background: value ? 'var(--neon)' : '#334155', boxShadow: value ? '0 0 6px var(--neon)' : 'none', transition: 'left 0.15s' }}/>
     </span>
-    <span className="mono" style={{ fontSize: 10, color: on ? 'var(--neon-2)' : 'var(--muted)' }}>{on ? 'ENABLED' : 'DISABLED'}</span>
+    <span className="mono" style={{ fontSize: 10, color: value ? 'var(--neon-2)' : 'var(--muted)' }}>{value ? 'ENABLED' : 'DISABLED'}</span>
   </span>
 );
 
-const Redacted = ({ label }) => (
-  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-    <code className="mono" style={{ background: 'rgba(2,6,23,0.7)', border: '1px solid var(--line)', padding: '6px 10px', fontSize: 11, color: 'var(--text-soft)', borderRadius: 2, flex: 1, fontFamily: 'var(--mono)' }}>{label}······</code>
-    <span className="tag amber" style={{ fontSize: 9 }}><Icon name="shield" size={10}/> REDACTED</span>
-    <button className="nc-btn ghost" style={{ padding: 6 }}><Icon name="eye" size={12}/></button>
+/* Shared hook — loads specific env keys and exposes save */
+const useEnvConfig = (keys) => {
+  const [values, setValues] = React.useState({});
+  const [original, setOriginal] = React.useState({});
+  const [loading, setLoading] = React.useState(true);
+  const [saving, setSaving] = React.useState(false);
+  const [saved, setSaved] = React.useState(false);
+  const [err, setErr] = React.useState(null);
+
+  React.useEffect(() => {
+    window.NC_API.get('/api/env').then(res => {
+      const vars = Array.isArray(res) ? res : (res.variables || []);
+      const relevant = {};
+      vars.forEach(v => { if (keys.includes(v.key)) relevant[v.key] = v.value; });
+      setValues(relevant);
+      setOriginal(relevant);
+    }).catch(e => setErr(e.message)).finally(() => setLoading(false));
+  }, []);
+
+  const set = (key, val) => setValues(prev => ({ ...prev, [key]: val }));
+
+  const dirty = Object.keys(values).some(k => values[k] !== original[k]);
+
+  const save = async () => {
+    setSaving(true); setErr(null);
+    try {
+      const updates = {};
+      Object.keys(values).forEach(k => { if (values[k] !== original[k]) updates[k] = String(values[k]); });
+      const res = await window.NC_API.patch('/api/env', { updates });
+      if (!res?.success) throw new Error(res?.error || 'Save failed');
+      setOriginal({ ...values });
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e) { setErr(e.message); }
+    finally { setSaving(false); }
+  };
+
+  return { values, set, dirty, save, saving, saved, err, loading };
+};
+
+const SaveBar = ({ dirty, saving, saved, onSave, label = 'Save' }) => (
+  <div style={{ marginTop: 16, display: 'flex', gap: 8, alignItems: 'center' }}>
+    <button className="nc-btn primary" disabled={!dirty || saving} onClick={onSave}>
+      {saving ? '…' : saved ? '✓ Saved' : label}
+    </button>
+    {dirty && <span className="mono" style={{ fontSize: 10, color: 'var(--amber)' }}>// unsaved changes</span>}
   </div>
 );
 
@@ -71,15 +112,6 @@ const SpawnTab = () => {
     } catch (e) { setErr(e.message); }
   };
 
-  const InteractiveToggle = ({ value, onChange }) => (
-    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => onChange(!value)}>
-      <span style={{ width: 32, height: 16, borderRadius: 999, background: value ? 'rgba(0,183,255,0.4)' : 'rgba(100,116,139,0.3)', border: '1px solid var(--line)', position: 'relative', boxShadow: value ? '0 0 8px rgba(0,183,255,0.5)' : 'none' }}>
-        <span style={{ position: 'absolute', top: 1, left: value ? 17 : 2, width: 12, height: 12, borderRadius: '50%', background: value ? 'var(--neon)' : '#334155', boxShadow: value ? '0 0 6px var(--neon)' : 'none', transition: 'left 0.15s' }}/>
-      </span>
-      <span className="mono" style={{ fontSize: 10, color: value ? 'var(--neon-2)' : 'var(--muted)' }}>{value ? 'ENABLED' : 'DISABLED'}</span>
-    </span>
-  );
-
   return (
     <>
       {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
@@ -114,12 +146,7 @@ const SpawnTab = () => {
         </div>
       </SettingRow>
 
-      <div style={{ marginTop: 16, display: 'flex', gap: 8, alignItems: 'center' }}>
-        <button className="nc-btn primary" disabled={!isDirty || saving} onClick={save}>
-          {saving ? '…' : saved ? '✓ Saved' : 'Save Spawn Config'}
-        </button>
-        {isDirty && <span className="mono" style={{ fontSize: 10, color: 'var(--amber)' }}>// unsaved changes</span>}
-      </div>
+      <SaveBar dirty={isDirty} saving={saving} saved={saved} onSave={save} label="Save Spawn Config"/>
 
       {/* Spawn exceptions */}
       <div style={{ marginTop: 28, borderTop: '1px solid var(--line-soft)', paddingTop: 20 }}>
@@ -437,6 +464,268 @@ const EnvEditorTab = () => {
   );
 };
 
+/* ── Routing Tab ────────────────────────────────────────────────────────── */
+const RoutingTab = () => {
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig([
+    'AUTO_DELEGATION_ENABLED', 'AUTO_DELEGATION_MIN_CONFIDENCE', 'ROUTER_MODEL',
+  ]);
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+  const enabled = values['AUTO_DELEGATION_ENABLED'] === 'true';
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SettingRow label="Auto-delegation" hint="AUTO_DELEGATION_ENABLED — routes ambiguous msgs to specialists">
+        <InteractiveToggle value={enabled} onChange={v => set('AUTO_DELEGATION_ENABLED', String(v))}/>
+      </SettingRow>
+      <SettingRow label="Confidence threshold" hint="AUTO_DELEGATION_MIN_CONFIDENCE — below this, falls back to Alfred">
+        <input className="nc-input" value={values['AUTO_DELEGATION_MIN_CONFIDENCE'] ?? '0.65'} type="number"
+          min={0} max={1} step={0.05} style={{ maxWidth: 120 }}
+          onChange={e => set('AUTO_DELEGATION_MIN_CONFIDENCE', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Router model" hint="ROUTER_MODEL — leave blank to use VOIDAI_MODEL">
+        <input className="nc-input" value={values['ROUTER_MODEL'] ?? ''} placeholder="(uses VOIDAI_MODEL)"
+          style={{ maxWidth: 280 }} onChange={e => set('ROUTER_MODEL', e.target.value)}/>
+      </SettingRow>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save Routing Config"/>
+    </>
+  );
+};
+
+/* ── Memory Tab ─────────────────────────────────────────────────────────── */
+const MemoryTab = () => {
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig([
+    'MEMORY_IMPORTANCE_THRESHOLD', 'MEMORY_PREINJECT_ENABLED', 'MEMORY_PREINJECT_MAX',
+    'MEMORY_EXTRACT_MIN_CHARS', 'MEMORY_PER_SESSION_MAX', 'MEMORY_PER_HOUR_MAX',
+  ]);
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+  const preinject = (values['MEMORY_PREINJECT_ENABLED'] ?? 'true') !== 'false';
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SettingRow label="Pre-inject enabled" hint="MEMORY_PREINJECT_ENABLED — inject top memories into every turn">
+        <InteractiveToggle value={preinject} onChange={v => set('MEMORY_PREINJECT_ENABLED', String(v))}/>
+      </SettingRow>
+      <SettingRow label="Pre-inject top-N" hint="MEMORY_PREINJECT_MAX — max memories injected per turn">
+        <input className="nc-input" value={values['MEMORY_PREINJECT_MAX'] ?? '5'} type="number" min={1} max={50}
+          style={{ maxWidth: 80 }} onChange={e => set('MEMORY_PREINJECT_MAX', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Importance threshold" hint="MEMORY_IMPORTANCE_THRESHOLD — min score to persist a memory (0–1)">
+        <input className="nc-input" value={values['MEMORY_IMPORTANCE_THRESHOLD'] ?? '0.6'} type="number"
+          min={0} max={1} step={0.05} style={{ maxWidth: 100 }}
+          onChange={e => set('MEMORY_IMPORTANCE_THRESHOLD', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Extract min chars" hint="MEMORY_EXTRACT_MIN_CHARS — skip extraction on short turns">
+        <input className="nc-input" value={values['MEMORY_EXTRACT_MIN_CHARS'] ?? '200'} type="number" min={0}
+          style={{ maxWidth: 100 }} onChange={e => set('MEMORY_EXTRACT_MIN_CHARS', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Per-session cap" hint="MEMORY_PER_SESSION_MAX — max memories stored per session">
+        <input className="nc-input" value={values['MEMORY_PER_SESSION_MAX'] ?? '50'} type="number" min={1}
+          style={{ maxWidth: 80 }} onChange={e => set('MEMORY_PER_SESSION_MAX', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Per-hour cap" hint="MEMORY_PER_HOUR_MAX — max memories stored per hour">
+        <input className="nc-input" value={values['MEMORY_PER_HOUR_MAX'] ?? '200'} type="number" min={1}
+          style={{ maxWidth: 80 }} onChange={e => set('MEMORY_PER_HOUR_MAX', e.target.value)}/>
+      </SettingRow>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save Memory Config"/>
+    </>
+  );
+};
+
+/* ── Dream Cycle Tab ────────────────────────────────────────────────────── */
+const DreamTab = () => {
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig([
+    'DREAM_ENABLED', 'DREAM_RUN_TIME', 'DREAM_LOOKBACK_HOURS', 'DREAM_MODEL',
+  ]);
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+  const enabled = values['DREAM_ENABLED'] === 'true';
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SettingRow label="Enabled" hint="DREAM_ENABLED — nightly cognitive consolidation loop">
+        <InteractiveToggle value={enabled} onChange={v => set('DREAM_ENABLED', String(v))}/>
+      </SettingRow>
+      <SettingRow label="Run time" hint="DREAM_RUN_TIME — 24h HH:MM format (e.g. 03:00)">
+        <input className="nc-input" value={values['DREAM_RUN_TIME'] ?? '03:00'} placeholder="03:00"
+          style={{ maxWidth: 120 }} onChange={e => set('DREAM_RUN_TIME', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Lookback hours" hint="DREAM_LOOKBACK_HOURS — how far back to scan sessions">
+        <input className="nc-input" value={values['DREAM_LOOKBACK_HOURS'] ?? '24'} type="number" min={1} max={168}
+          style={{ maxWidth: 100 }} onChange={e => set('DREAM_LOOKBACK_HOURS', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Model override" hint="DREAM_MODEL — blank to use VOIDAI_MODEL">
+        <input className="nc-input" value={values['DREAM_MODEL'] ?? ''} placeholder="(uses VOIDAI_MODEL)"
+          style={{ maxWidth: 280 }} onChange={e => set('DREAM_MODEL', e.target.value)}/>
+      </SettingRow>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save Dream Config"/>
+    </>
+  );
+};
+
+/* ── Providers Tab ──────────────────────────────────────────────────────── */
+const ProvidersTab = () => {
+  const KEYS = ['ANTHROPIC_API_KEY','VOIDAI_API_KEY','VOIDAI_BASE_URL','VOIDAI_MODEL','CLAUDE_CLI_COMMAND','GEMINI_API_KEY'];
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig(KEYS);
+  const [show, setShow] = React.useState({});
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+
+  const SecretRow = ({ envKey, label, hint, prefix }) => {
+    const val = values[envKey] ?? '';
+    const revealed = show[envKey];
+    return (
+      <SettingRow label={label} hint={hint}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input className="nc-input" value={val} type={revealed ? 'text' : 'password'}
+            style={{ flex: 1, maxWidth: 360, fontSize: 11 }}
+            onChange={e => set(envKey, e.target.value)}
+            placeholder={val ? '' : `${prefix}…`}/>
+          <button className="nc-btn ghost" style={{ padding: 6 }}
+            onClick={() => setShow(s => ({ ...s, [envKey]: !s[envKey] }))}>
+            <Icon name={revealed ? 'eye-off' : 'eye'} size={12}/>
+          </button>
+          <span className="tag amber" style={{ fontSize: 8 }}>SECRET</span>
+        </div>
+      </SettingRow>
+    );
+  };
+
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SecretRow envKey="ANTHROPIC_API_KEY" label="Anthropic API key" hint="ANTHROPIC_API_KEY" prefix="sk-ant-"/>
+      <SecretRow envKey="GEMINI_API_KEY" label="Gemini API key" hint="GEMINI_API_KEY — required for voice_provider=gemini_live" prefix="AIza"/>
+      <SecretRow envKey="VOIDAI_API_KEY" label="VoidAI API key" hint="VOIDAI_API_KEY" prefix="sk-voidai-"/>
+      <SettingRow label="VoidAI base URL" hint="VOIDAI_BASE_URL">
+        <input className="nc-input" value={values['VOIDAI_BASE_URL'] ?? ''} style={{ maxWidth: 360 }}
+          onChange={e => set('VOIDAI_BASE_URL', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Default model" hint="VOIDAI_MODEL — used by all agents unless overridden">
+        <input className="nc-input" value={values['VOIDAI_MODEL'] ?? ''} style={{ maxWidth: 280 }}
+          onChange={e => set('VOIDAI_MODEL', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Claude CLI command" hint="CLAUDE_CLI_COMMAND — binary name or full path">
+        <input className="nc-input" value={values['CLAUDE_CLI_COMMAND'] ?? 'claude'} style={{ maxWidth: 280 }}
+          onChange={e => set('CLAUDE_CLI_COMMAND', e.target.value)}/>
+      </SettingRow>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save Provider Config"/>
+    </>
+  );
+};
+
+/* ── MCP Tab ────────────────────────────────────────────────────────────── */
+const McpTab = () => {
+  const KEYS = ['NEUROVAULT_MCP_URL','NEUROVAULT_DEFAULT_VAULT','RESEARCHLM_MCP_URL','RESEARCHLM_SEARCH_TOOL','INSIGHTSLM_MCP_URL','INSIGHTSLM_SEARCH_TOOL'];
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig(KEYS);
+  const [show, setShow] = React.useState({});
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+
+  const SecretRow = ({ envKey, label, hint }) => {
+    const val = values[envKey] ?? '';
+    const revealed = show[envKey];
+    return (
+      <SettingRow label={label} hint={hint}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input className="nc-input" value={val} type={revealed ? 'text' : 'password'}
+            style={{ flex: 1, maxWidth: 400, fontSize: 11 }}
+            onChange={e => set(envKey, e.target.value)}
+            placeholder="not set"/>
+          <button className="nc-btn ghost" style={{ padding: 6 }}
+            onClick={() => setShow(s => ({ ...s, [envKey]: !s[envKey] }))}>
+            <Icon name={revealed ? 'eye-off' : 'eye'} size={12}/>
+          </button>
+        </div>
+      </SettingRow>
+    );
+  };
+
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SecretRow envKey="NEUROVAULT_MCP_URL" label="NeuroVault URL" hint="NEUROVAULT_MCP_URL — WebSocket URL of the vault server"/>
+      <SettingRow label="Default vault" hint="NEUROVAULT_DEFAULT_VAULT — vault name for uncategorized writes">
+        <input className="nc-input" value={values['NEUROVAULT_DEFAULT_VAULT'] ?? ''} style={{ maxWidth: 280 }}
+          placeholder="not set" onChange={e => set('NEUROVAULT_DEFAULT_VAULT', e.target.value)}/>
+      </SettingRow>
+      <SecretRow envKey="RESEARCHLM_MCP_URL" label="ResearchLM URL" hint="RESEARCHLM_MCP_URL"/>
+      <SettingRow label="ResearchLM tool name" hint="RESEARCHLM_SEARCH_TOOL — must match the tool the server exposes">
+        <input className="nc-input" value={values['RESEARCHLM_SEARCH_TOOL'] ?? ''} style={{ maxWidth: 280 }}
+          placeholder="not set" onChange={e => set('RESEARCHLM_SEARCH_TOOL', e.target.value)}/>
+      </SettingRow>
+      <SecretRow envKey="INSIGHTSLM_MCP_URL" label="InsightsLM URL" hint="INSIGHTSLM_MCP_URL"/>
+      <SettingRow label="InsightsLM tool name" hint="INSIGHTSLM_SEARCH_TOOL — must match the tool the server exposes">
+        <input className="nc-input" value={values['INSIGHTSLM_SEARCH_TOOL'] ?? ''} style={{ maxWidth: 280 }}
+          placeholder="not set" onChange={e => set('INSIGHTSLM_SEARCH_TOOL', e.target.value)}/>
+      </SettingRow>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save MCP Config"/>
+    </>
+  );
+};
+
+/* ── Exec & Safety Tab ──────────────────────────────────────────────────── */
+const ExecTab = () => {
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig([
+    'EXEC_TIMEOUT_MS', 'EXEC_OUTPUT_MAX_BYTES', 'EXEC_ROOT', 'EXEC_DEFAULT_CWD', 'EXEC_BASH_DENY',
+  ]);
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SettingRow label="Timeout (ms)" hint="EXEC_TIMEOUT_MS — max ms a bash_run command can run">
+        <input className="nc-input" value={values['EXEC_TIMEOUT_MS'] ?? '60000'} type="number" min={1000}
+          style={{ maxWidth: 120 }} onChange={e => set('EXEC_TIMEOUT_MS', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Output cap (bytes)" hint="EXEC_OUTPUT_MAX_BYTES — truncate stdout above this">
+        <input className="nc-input" value={values['EXEC_OUTPUT_MAX_BYTES'] ?? '200000'} type="number" min={1024}
+          style={{ maxWidth: 120 }} onChange={e => set('EXEC_OUTPUT_MAX_BYTES', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Sandbox root" hint="EXEC_ROOT — fs boundary; blank = no restriction">
+        <input className="nc-input" value={values['EXEC_ROOT'] ?? ''} placeholder="(no restriction)"
+          style={{ maxWidth: 320 }} onChange={e => set('EXEC_ROOT', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Default CWD" hint="EXEC_DEFAULT_CWD — working dir for exec tools; blank = process.cwd()">
+        <input className="nc-input" value={values['EXEC_DEFAULT_CWD'] ?? ''} placeholder="(process.cwd())"
+          style={{ maxWidth: 320 }} onChange={e => set('EXEC_DEFAULT_CWD', e.target.value)}/>
+      </SettingRow>
+      <SettingRow label="Bash deny list" hint="EXEC_BASH_DENY — comma-separated prefixes that are blocked">
+        <input className="nc-input" value={values['EXEC_BASH_DENY'] ?? ''} placeholder="e.g. rm -rf,dd if="
+          style={{ maxWidth: 400 }} onChange={e => set('EXEC_BASH_DENY', e.target.value)}/>
+      </SettingRow>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save Exec Config"/>
+    </>
+  );
+};
+
+/* ── Dashboard Tab ──────────────────────────────────────────────────────── */
+const DashboardTab = () => {
+  const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig([
+    'DASHBOARD_TOKEN', 'DASHBOARD_PORT',
+  ]);
+  const [showToken, setShowToken] = React.useState(false);
+  if (loading) return <div className="mono muted" style={{ fontSize: 11 }}>// loading…</div>;
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <SettingRow label="Dashboard token" hint="DASHBOARD_TOKEN — required on all /dashboard and /api/* routes">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input className="nc-input" value={values['DASHBOARD_TOKEN'] ?? ''} type={showToken ? 'text' : 'password'}
+            style={{ flex: 1, maxWidth: 360, fontSize: 11 }} onChange={e => set('DASHBOARD_TOKEN', e.target.value)}/>
+          <button className="nc-btn ghost" style={{ padding: 6 }} onClick={() => setShowToken(s => !s)}>
+            <Icon name={showToken ? 'eye-off' : 'eye'} size={12}/>
+          </button>
+          <span className="tag amber" style={{ fontSize: 8 }}>SECRET</span>
+        </div>
+      </SettingRow>
+      <SettingRow label="Port" hint="DASHBOARD_PORT — restart required to take effect">
+        <input className="nc-input" value={values['DASHBOARD_PORT'] ?? '3141'} type="number" min={1024} max={65535}
+          style={{ maxWidth: 100 }} onChange={e => set('DASHBOARD_PORT', e.target.value)}/>
+      </SettingRow>
+      <div className="mono muted" style={{ fontSize: 10, marginTop: 8 }}>
+        // token changes take effect on next request · port changes require a server restart
+      </div>
+      <SaveBar dirty={dirty} saving={saving} saved={saved} onSave={save} label="Save Dashboard Config"/>
+    </>
+  );
+};
+
 const Settings = () => {
   const tabs = ['Routing','Spawn','Memory','Dream Cycle','Providers','MCP','Exec & Safety','Dashboard','Live .env'];
   const [tab, setTab] = React.useState('Routing');
@@ -453,63 +742,15 @@ const Settings = () => {
       </div>
 
       <div className="nc-panel glow" style={{ padding: 18 }}>
-        {tab === 'Routing' && <>
-          <SettingRow label="Auto-delegation" hint="Alfred routes ambiguous user msgs">
-            <Toggle on/>
-          </SettingRow>
-          <SettingRow label="Confidence threshold" hint="Below this, ask user">
-            <input className="nc-input" defaultValue="0.65" style={{ maxWidth: 120 }}/>
-          </SettingRow>
-          <SettingRow label="Fallback chain">
-            <div style={{ display: 'flex', gap: 6 }}>
-              <span className="tag blue">claude-cli</span><Icon name="arrow-right" size={12} className="muted"/>
-              <span className="tag blue">voidai</span><Icon name="arrow-right" size={12} className="muted"/>
-              <span className="tag blue">anthropic-api</span>
-            </div>
-          </SettingRow>
-        </>}
-        {tab === 'Spawn' && <SpawnTab/>}
-        {tab === 'Memory' && <>
-          <SettingRow label="Decay rate" hint="Per-day importance reduction"><input className="nc-input" defaultValue="0.04" style={{ maxWidth: 100 }}/></SettingRow>
-          <SettingRow label="Auto-promote threshold"><input className="nc-input" defaultValue="0.85" style={{ maxWidth: 100 }}/></SettingRow>
-          <SettingRow label="Working window" hint="Last N messages kept hot"><input className="nc-input" defaultValue="32" style={{ maxWidth: 80 }}/></SettingRow>
-          <SettingRow label="Persist to vault"><Toggle on/></SettingRow>
-        </>}
-        {tab === 'Dream Cycle' && <>
-          <SettingRow label="Enabled"><Toggle on/></SettingRow>
-          <SettingRow label="Schedule (cron)"><input className="nc-input" defaultValue="0 3 * * *" style={{ maxWidth: 200 }}/></SettingRow>
-          <SettingRow label="Lookback window"><input className="nc-input" defaultValue="24h" style={{ maxWidth: 100 }}/></SettingRow>
-          <SettingRow label="Generate tomorrow plan"><Toggle on/></SettingRow>
-        </>}
-        {tab === 'Providers' && <>
-          <SettingRow label="ANTHROPIC_API_KEY"><Redacted label="sk-ant-"/></SettingRow>
-          <SettingRow label="VOIDAI_KEY"><Redacted label="vai-"/></SettingRow>
-          <SettingRow label="Claude CLI binary"><input className="nc-input" defaultValue="/usr/local/bin/claude" style={{ maxWidth: 320 }}/></SettingRow>
-          <SettingRow label="Default model"><input className="nc-input" defaultValue="claude-opus-4.1" style={{ maxWidth: 240 }}/></SettingRow>
-        </>}
-        {tab === 'MCP' && <>
-          <SettingRow label="NeuroVault URL"><Redacted label="wss://vault."/></SettingRow>
-          <SettingRow label="ResearchLM URL"><Redacted label="https://research."/></SettingRow>
-          <SettingRow label="InsightsLM URL"><Redacted label="https://insights."/></SettingRow>
-          <SettingRow label="MCP timeout"><input className="nc-input" defaultValue="8000ms" style={{ maxWidth: 120 }}/></SettingRow>
-        </>}
-        {tab === 'Exec & Safety' && <>
-          <SettingRow label="Allow exec tools" hint="bash_run, edit, git"><Toggle on/></SettingRow>
-          <SettingRow label="Sandbox path"><input className="nc-input" defaultValue="/tmp/nc-sandbox" style={{ maxWidth: 320 }}/></SettingRow>
-          <SettingRow label="Block destructive"><Toggle on/></SettingRow>
-          <SettingRow label="Approve > P1 actions"><Toggle on/></SettingRow>
-          <SettingRow label="Audit all exec"><Toggle on/></SettingRow>
-        </>}
-        {tab === 'Dashboard' && <>
-          <SettingRow label="Dashboard token"><Redacted label="nc-dash-"/></SettingRow>
-          <SettingRow label="WebSocket URL"><input className="nc-input" defaultValue="wss://nc.local/ws" style={{ maxWidth: 320 }}/></SettingRow>
-          <SettingRow label="Theme accent">
-            <div style={{ display: 'flex', gap: 6 }}>
-              {['#00b7ff','#00f5d4','#8b5cf6','#facc15'].map(c => <span key={c} style={{ width: 22, height: 22, borderRadius: 4, background: c, boxShadow: `0 0 8px ${c}`, cursor: 'pointer', border: '1px solid rgba(255,255,255,0.2)' }}/>)}
-            </div>
-          </SettingRow>
-        </>}
-        {tab === 'Live .env' && <EnvEditorTab/>}
+        {tab === 'Routing'    && <RoutingTab/>}
+        {tab === 'Spawn'      && <SpawnTab/>}
+        {tab === 'Memory'     && <MemoryTab/>}
+        {tab === 'Dream Cycle'&& <DreamTab/>}
+        {tab === 'Providers'  && <ProvidersTab/>}
+        {tab === 'MCP'        && <McpTab/>}
+        {tab === 'Exec & Safety' && <ExecTab/>}
+        {tab === 'Dashboard'  && <DashboardTab/>}
+        {tab === 'Live .env'  && <EnvEditorTab/>}
       </div>
     </div>
   );
