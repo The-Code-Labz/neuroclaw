@@ -32,7 +32,6 @@ OUTPUT_DIR = os.getenv("IMAGE_AGENT_OUTPUT_DIR", os.path.join(_AGENT_DIR, "outpu
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 VALID_SIZES = {"1024x1024", "1024x1792", "1792x1024"}
-VALID_QUALITIES = {"standard", "hd"}
 
 provider = OpenAIProvider(
     base_url=os.getenv("OPENAI_BASE_URL", "https://api.voidai.app/v1"),
@@ -52,11 +51,6 @@ def _normalize_size(size: str) -> tuple[str, str]:
         return size, ""
     return "1024x1024", f"(unrecognized size '{size}'; defaulted to 1024x1024)"
 
-
-def _normalize_quality(quality: str) -> tuple[str, str]:
-    if quality in VALID_QUALITIES:
-        return quality, ""
-    return "standard", f"(unrecognized quality '{quality}'; defaulted to standard)"
 
 
 async def _save_png(image_obj) -> str:
@@ -99,17 +93,14 @@ async def generate_image(
     ctx: RunContext[ImageDeps],
     prompt: str,
     size: str = "1024x1024",
-    quality: str = "standard",
 ) -> str:
     """Generate a new image from a text prompt. Returns the absolute path to the saved PNG."""
     size, _ = _normalize_size(size)
-    quality, _ = _normalize_quality(quality)
     try:
         response = await image_client.images.generate(
             model="gpt-image-2",
             prompt=prompt,
             size=size,
-            quality=quality,
             n=1,
         )
     except Exception as exc:
@@ -127,13 +118,11 @@ async def edit_image(
     image_path: str,
     prompt: str,
     size: str = "1024x1024",
-    quality: str = "standard",
 ) -> str:
     """Edit an existing image using a text prompt. Returns the absolute path to the saved PNG."""
     if not os.path.exists(image_path):
         return f"Error: image_path does not exist: {image_path}"
     size, _ = _normalize_size(size)
-    quality, _ = _normalize_quality(quality)
     try:
         with open(image_path, "rb") as f:
             response = await image_client.images.edit(
@@ -141,7 +130,6 @@ async def edit_image(
                 image=f,
                 prompt=prompt,
                 size=size,
-                quality=quality,
                 n=1,
             )
     except Exception as exc:
