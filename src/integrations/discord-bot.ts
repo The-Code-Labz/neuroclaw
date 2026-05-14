@@ -608,6 +608,14 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     return;
   }
 
+  // Post ▌ immediately — before any async work — so the user sees a response
+  // within milliseconds of the bot deciding to reply. Passed into liveEditLoop
+  // as the first message to edit. Null if the channel became unsendable.
+  let activeMsg: Message | null = null;
+  if (msg.channel.isSendable()) {
+    activeMsg = await msg.reply('▌').catch(() => null);
+  }
+
   const botMention = bot.client.user ? `<@${bot.client.user.id}>` : '';
   let text = msg.content.replace(new RegExp(botMention, 'g'), '').trim();
 
@@ -698,6 +706,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   // attachment registry descriptors for binary documents.
   const hasImages = msg.attachments.some(a => (a.contentType ?? '').startsWith('image/'));
   if (!text && !hasImages && documents.length === 0) {
+    if (activeMsg) await activeMsg.delete().catch(() => {});
     if (msg.channel.isSendable()) await msg.reply('Yes? (mention me with a question)');
     return;
   }
@@ -713,19 +722,12 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   const routeAgentId = channelRoute?.agentId;
   const agentId = routeAgentId ?? bot.row.default_agent_id ?? resolveAgentId(config.discordBot.defaultAgent);
   if (!agentId) {
+    if (activeMsg) await activeMsg.delete().catch(() => {});
     if (msg.channel.isSendable()) await msg.reply(`*(no agent route — set a default for bot "${bot.row.name}" or add a channel route)*`);
     return;
   }
 
   logger.info('discord-bot: message received', { botId: bot.row.id, channelId: msg.channelId, userId: msg.author.id, isDm, textLen: text.length });
-
-  // Post ▌ immediately — before any async work — so the user sees a response
-  // within milliseconds of the bot deciding to reply. Passed into liveEditLoop
-  // as the first message to edit. Null if the channel became unsendable.
-  let activeMsg: Message | null = null;
-  if (msg.channel.isSendable()) {
-    activeMsg = await msg.reply('▌').catch(() => null);
-  }
 
   // Resolve (or create) a persistent session for this (bot, channel, user) combo.
   // getOrCreateSessionByExternalId stores the mapping in SQLite so it survives
@@ -800,6 +802,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     },
   });
   if (slashHandled) {
+    if (activeMsg) await activeMsg.delete().catch(() => {});
     return;
   }
 
