@@ -13,7 +13,8 @@ export interface RemoteAgent {
 export interface DisplayEvent {
   type:          'tool_call'  | 'tool_done' | 'step_start' | 'step_done' |
                  'plan'       | 'spawn_chunk' | 'spawn_done' | 'merge_start' |
-                 'route'      | 'agent_message' | 'step_chunk' | 'interrupted';
+                 'route'      | 'agent_message' | 'step_chunk' | 'interrupted' |
+                 'meta';
   tool?:         string;
   toolCallId?:   string;
   args?:         Record<string, unknown>;
@@ -27,6 +28,11 @@ export interface DisplayEvent {
   preview?:      string;
   /** For `interrupted`: human-readable reason the stream was cut short. */
   reason?:       string;
+  /** For `meta`: live model/token/cost info from the server. */
+  tokensIn?:     number;
+  tokensOut?:    number;
+  costUsd?:      number;
+  model?:        string;
 }
 
 export interface ChatOptions {
@@ -68,6 +74,10 @@ type SSEEvent = {
   toName?:     string;
   preview?:    string;
   result?:     string;
+  tokensIn?:   number;
+  tokensOut?:  number;
+  costUsd?:    number;
+  model?:      string;
 };
 
 function httpLib(parsed: URL): typeof http | typeof https {
@@ -280,6 +290,14 @@ export function chat(opts: ChatOptions): Promise<void> {
                 opts.onDisplay?.({ type: 'route', fromName: ev.fromName, toName: ev.toName });
               } else if (ev.type === 'agent_message') {
                 opts.onDisplay?.({ type: 'agent_message', fromName: ev.fromName, toName: ev.toName, preview: ev.preview });
+              } else if (ev.type === 'meta') {
+                opts.onDisplay?.({
+                  type:      'meta',
+                  tokensIn:  ev.tokensIn,
+                  tokensOut: ev.tokensOut,
+                  costUsd:   ev.costUsd,
+                  model:     ev.model,
+                });
               }
             } catch (handlerErr) {
               // eslint-disable-next-line no-console

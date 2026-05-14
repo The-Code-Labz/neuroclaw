@@ -1,5 +1,8 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
 import { Box, Static, useApp } from 'ink';
+import fs from 'fs';
+import path from 'path';
+import { execFile } from 'child_process';
 import { chat, listAgents, RemoteAgent, DisplayEvent } from '../remote';
 import type { NclawConfig } from '../config';
 import { scanTree } from '../tree';
@@ -9,6 +12,25 @@ import Footer from './Footer';
 import type { ConfirmResult } from '../confirm';
 import { commands } from '../commands/registry';
 import type { CommandContext } from '../commands/types';
+
+// ── Git status detection ──────────────────────────────────────────────────
+function readGitBranch(): string | undefined {
+  try {
+    const head = fs.readFileSync(path.join(process.cwd(), '.git', 'HEAD'), 'utf8').trim();
+    const m = head.match(/^ref:\s+refs\/heads\/(.+)$/);
+    if (m) return m[1];
+    if (/^[0-9a-f]{7,40}$/i.test(head)) return head.slice(0, 7);
+  } catch { /* not a repo */ }
+  return undefined;
+}
+function readGitDirty(): Promise<boolean> {
+  return new Promise(resolve => {
+    execFile('git', ['status', '--porcelain'], { cwd: process.cwd(), timeout: 5000 }, (err, stdout) => {
+      if (err) { resolve(false); return; }
+      resolve(stdout.trim().length > 0);
+    });
+  });
+}
 
 interface Props {
   cfg:    NclawConfig;
@@ -40,6 +62,10 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   const [stalled,          setStalled]          = useState(false);
   const [toolCount,        setToolCount]        = useState(0);
   const [context]                               = useState(() => scanTree(process.cwd()));
+  const [metaInfo,         setMetaInfo]         = useState<{
+    tokensIn?: number; tokensOut?: number; costUsd?: number; model?: string;
+  }>({});
+  const [gitInfo,          setGitInfo]          = useState<{ branch?: string; dirty?: boolean }>({});
 
   const toolTimers   = useRef(new Map<string, number>());
   const chunkBuffer  = useRef('');
@@ -50,6 +76,28 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   const staticRef    = useRef<Message[]>([]);
 
   useEffect(() => { staticRef.current = staticMessages; }, [staticMessages]);
+
+  // Git status: branch from .git/HEAD, dirty via `git status --porcelain`.
+  // Re-checked every 10s while not streaming. Silent if git isn't installed.
+  useEffect(() => {
+    const branch = readGitBranch();
+    if (!branch) return;
+    setGitInfo(prev => ({ ...prev, branch }));
+
+    let cancelled = false;
+    const refresh = async () => {
+      if (cancelled) return;
+      const dirty = await readGitDirty();
+      if (cancelled) return;
+      setGitInfo(prev => ({ ...prev, dirty }));
+    };
+    void refresh();
+    const id = setInterval(() => {
+      // Skip refresh while streaming to avoid spawning git mid-response.
+      if (!streaming) void refresh();
+    }, 10_000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [streaming]);
 
   useEffect(() => { activeRef.current = activeMessage; }, [activeMessage]);
 
@@ -181,6 +229,17 @@ export default function App({ cfg, agents: initialAgents }: Props) {
       case 'interrupted':
         flushChunkBuffer();
         appendItem({ kind: 'interrupted', reason: e.reason ?? 'stream ended unexpectedly' });
+        break;
+
+      case 'meta':
+        // Server-side metadata: model id, token counts, cost. All optional;
+        // merge into existing state so partial updates don't clobber fields.
+        setMetaInfo(prev => ({
+          tokensIn:  e.tokensIn  ?? prev.tokensIn,
+          tokensOut: e.tokensOut ?? prev.tokensOut,
+          costUsd:   e.costUsd   ?? prev.costUsd,
+          model:     e.model     ?? prev.model,
+        }));
         break;
     }
   }, [appendItem, flushChunkBuffer]);
@@ -378,6 +437,12 @@ export default function App({ cfg, agents: initialAgents }: Props) {
         host={getHost(cfg.url)}
         streaming={streaming}
         toolCount={toolCount}
+        tokensIn={metaInfo.tokensIn}
+        tokensOut={metaInfo.tokensOut}
+        costUsd={metaInfo.costUsd}
+        model={metaInfo.model}
+        branch={gitInfo.branch}
+        dirty={gitInfo.dirty}
       />
     </Box>
   );
