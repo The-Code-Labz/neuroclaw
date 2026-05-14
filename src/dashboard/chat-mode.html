@@ -251,6 +251,10 @@ window.__copyCode = (btn) => {
 
 // ── File helpers ─────────────────────────────────────────────────────────────
 const MAX_TEXT = 100 * 1024;
+// Hard cap on binary attachment size. Mirrors the backend per-session cap
+// (attachment-registry.ts MAX_BYTES_PER_SES = 50 MB) so the user sees the
+// rejection immediately instead of after a round-trip.
+const MAX_DOC_BYTES = 50 * 1024 * 1024;
 const fileToDataUrl = f => new Promise((res, rej) => {
   const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(f);
 });
@@ -264,11 +268,28 @@ const fileToText = f => new Promise((res, rej) => {
   r.onerror = () => rej(r.error);
   r.readAsText(f);
 });
-const TEXT_EXTS = ['.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.xml', '.py', '.js', '.ts', '.html', '.css', '.sh', '.sql'];
+// Read a File as raw base64 (no data: prefix) for the binary-document path.
+// The backend registers these bytes in the per-session attachment registry
+// and tells the agent how to retrieve them via the `get_attachment` tool,
+// which forwards to docuflow's parse_document_base64 / parse_pdf_base64.
+const fileToBase64 = f => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => {
+    const result = r.result || '';
+    const comma = result.indexOf(',');
+    res(comma >= 0 ? result.slice(comma + 1) : result);
+  };
+  r.onerror = () => rej(r.error);
+  r.readAsDataURL(f);
+});
+// Text files inlined as fenced blocks. .html intentionally excluded — it
+// flows through the binary-doc path so docuflow can structure it.
+const TEXT_EXTS = ['.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.xml', '.py', '.js', '.ts', '.css', '.sh', '.sql'];
+// Binary / structured documents — sent as base64 to the registry, parsed by docuflow.
+const DOC_EXTS = ['.pdf', '.docx', '.epub', '.html', '.htm', '.xhtml'];
 const isText = f => TEXT_EXTS.some(e => f.name.toLowerCase().endsWith(e));
 const isImage = f => f.type.startsWith('image/');
-const isPdf = f => f.name.toLowerCase().endsWith('.pdf');
-const isDoc = f => f.name.toLowerCase().endsWith('.docx');
+const isBinaryDoc = f => DOC_EXTS.some(e => f.name.toLowerCase().endsWith(e));
 
 const nowTime = () => new Date().toLocaleTimeString('en-US', { hour12: true });
 
@@ -382,16 +403,29 @@ const ChatMode = () => {
   };
 
   // ── File pick ────────────────────────────────────────────────────────────
+  // Order matters: check binary-doc BEFORE text so .html / .htm flow through
+  // the parser path (docuflow) rather than being inlined as raw markup.
   const pickFiles = async files => {
     for (const f of [...files]) {
       if (isImage(f)) {
         const dataUrl = await fileToDataUrl(f);
         setPendingImgs(p => [...p, { name: f.name, dataUrl }]);
+      } else if (isBinaryDoc(f)) {
+        if (f.size > MAX_DOC_BYTES) {
+          setError(`${f.name} exceeds ${Math.round(MAX_DOC_BYTES / 1024 / 1024)} MB limit`);
+          continue;
+        }
+        try {
+          const base64 = await fileToBase64(f);
+          setPendingDocs(p => [...p, { name: f.name, base64, mime: f.type || null, size: f.size, kind: 'binary' }]);
+        } catch (err) {
+          setError(`Failed to read ${f.name}: ${err.message || err}`);
+        }
       } else if (isText(f)) {
         const text = await fileToText(f);
-        setPendingDocs(p => [...p, { name: f.name, text }]);
-      } else if (isPdf(f) || isDoc(f)) {
-        setPendingDocs(p => [...p, { name: f.name, text: null }]);
+        setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
+      } else {
+        setError(`Unsupported file type: ${f.name}`);
       }
     }
   };
@@ -463,11 +497,25 @@ const ChatMode = () => {
     if ((!text && !pendingImgs.length && !pendingDocs.length) || streaming) return;
 
     const attachments = pendingImgs.map(p => ({ url: p.dataUrl, name: p.name }));
+
+    // Split pending docs:
+    //   text-mode   → inline as fenced blocks in the message (cheap, fits in
+    //                 the prompt for source files / notes).
+    //   binary-mode → send as base64 in the `documents[]` field; backend
+    //                 registers them in the per-session attachment registry
+    //                 and tells the agent how to retrieve them via
+    //                 `get_attachment` → docuflow. The bytes never enter the
+    //                 user message — they reach MCP parsers on demand.
     let docPrefix = '';
-    for (const d of pendingDocs)
-      docPrefix += d.text !== null
-        ? `[file: ${d.name}]\n\`\`\`\n${d.text}\n\`\`\`\n\n`
-        : `[file: ${d.name} — binary content not extracted]\n\n`;
+    const documents = [];
+    for (const d of pendingDocs) {
+      if (d.kind === 'binary' && d.base64) {
+        documents.push({ name: d.name, data: d.base64, mime_type: d.mime || undefined });
+      } else if ((d.kind === 'text' || d.kind === undefined) && d.text != null) {
+        // d.kind undefined = legacy entry shape (text-only); fall through.
+        docPrefix += `[file: ${d.name}]\n\`\`\`\n${d.text}\n\`\`\`\n\n`;
+      }
+    }
 
     const fullText = docPrefix + (text || '');
     const sentText = fullText.startsWith('/') ? expand(fullText) : fullText;
@@ -500,7 +548,13 @@ const ChatMode = () => {
       const r = await fetch('/api/chat', {
         method: 'POST', credentials: 'same-origin', signal: ctrl.signal,
         headers: { 'content-type': 'application/json', 'x-dashboard-token': TOKEN },
-        body: JSON.stringify({ message: sentText, sessionId: activeSession, agentId: activeAgent, ...(attachments.length ? { attachments } : {}) }),
+        body: JSON.stringify({
+          message: sentText,
+          sessionId: activeSession,
+          agentId: activeAgent,
+          ...(attachments.length ? { attachments } : {}),
+          ...(documents.length  ? { documents }  : {}),
+        }),
       });
       if (!r.body) throw new Error('No SSE stream');
       const reader = r.body.getReader(); const dec = new TextDecoder(); let rbuf = '';
@@ -716,7 +770,7 @@ const ChatMode = () => {
               />
             </div>
             <div className="cm-actions">
-              <input ref={fileRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.html,.css,.sh,.sql,.pdf,.docx" multiple
+              <input ref={fileRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.css,.sh,.sql,.pdf,.docx,.epub,.html,.htm,.xhtml" multiple
                      style={{display:'none'}} onChange={e=>{pickFiles(e.target.files);e.target.value='';}}/>
               <button className="cm-act-btn" onClick={()=>fileRef.current?.click()} disabled={streaming}>📎 Attach</button>
               <button

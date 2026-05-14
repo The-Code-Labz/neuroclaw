@@ -2248,6 +2248,17 @@ export async function orchestrateMultiAgent(
   onMeta?: (e: MetaEvent) => void | Promise<void>,
   origin: string = 'orchestrate',
   signal?: AbortSignal,
+  // Per-turn context the route built up (Discord ids, body.context, and —
+  // critically — the attachment-registry block that tells the agent which
+  // `attachment_id`s are available + how to call `get_attachment` →
+  // `mcp__docuflow__parse_document_base64`). Without this thread, any PDF /
+  // DOCX uploaded to an Alfred-routed chat gets silently dropped on the floor
+  // and the agent hallucinates from the filename. Additive.
+  extraSystemContext?: string,
+  // Native vision attachments (data-URI images) for the simple single-agent
+  // path. Multi-step decomposition still preprocesses upstream — only the
+  // top-level Alfred reply gets native images here.
+  attachments?: ChatImageAttachment[],
 ): Promise<string> {
   const alfred = getAgentById(alfredId);
   if (!alfred) throw new Error('Alfred not found');
@@ -2292,8 +2303,8 @@ export async function orchestrateMultiAgent(
         alfred.system_prompt ?? '',
         alfredId,
         onMeta,
-        undefined,
-        undefined,
+        attachments,            // native vision attachments
+        extraSystemContext,     // attachment registry block + Discord ctx
         runId,
         signal,
       );
@@ -2367,8 +2378,11 @@ export async function orchestrateMultiAgent(
         stepAgent.system_prompt ?? '',
         stepAgent.id,
         undefined,
-        undefined,
-        undefined,
+        undefined,                // native attachments only flow to the
+                                  // top-level Alfred reply, not to every step
+        extraSystemContext,       // each step sees the attachment registry
+                                  // block too, so any sub-agent can call
+                                  // get_attachment + docuflow when it needs the bytes
         runId,
         signal,
       );

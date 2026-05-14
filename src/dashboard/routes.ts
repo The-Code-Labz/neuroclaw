@@ -3739,7 +3739,17 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           const signal = registerStream(sessionId);
           try {
             if (agent.name === 'Alfred') {
-              await orchestrateMultiAgent(message, sessionId, writeChunk, agent.id, onMeta, 'dashboard', signal);
+              // Thread per-turn context + native attachments so PDFs / DOCX
+              // uploaded to Alfred-routed chats actually surface in the
+              // agent's system prompt (attachment-registry block tells it how
+              // to call get_attachment + docuflow). Without these two args
+              // Alfred only sees the user's text and hallucinates from the
+              // filename.
+              await orchestrateMultiAgent(
+                message, sessionId, writeChunk, agent.id, onMeta, 'dashboard', signal,
+                extraSystemContext,
+                nativeAttachments,
+              );
             } else {
               const dashboardRunId = startRun({
                 origin:            'dashboard',
