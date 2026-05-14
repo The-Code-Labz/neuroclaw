@@ -13,18 +13,20 @@ export interface RemoteAgent {
 export interface DisplayEvent {
   type:          'tool_call'  | 'tool_done' | 'step_start' | 'step_done' |
                  'plan'       | 'spawn_chunk' | 'spawn_done' | 'merge_start' |
-                 'route'      | 'agent_message' | 'step_chunk';
+                 'route'      | 'agent_message' | 'step_chunk' | 'interrupted';
   tool?:         string;
   toolCallId?:   string;
   args?:         Record<string, unknown>;
-  stepIndex?: number;
-  task?:      string;
-  agentName?: string;
-  content?:   string;
-  steps?:     Array<{ index: number; task: string; agent: string }>;
-  fromName?:  string;
-  toName?:    string;
-  preview?:   string;
+  stepIndex?:    number;
+  task?:         string;
+  agentName?:    string;
+  content?:      string;
+  steps?:        Array<{ index: number; task: string; agent: string }>;
+  fromName?:     string;
+  toName?:       string;
+  preview?:      string;
+  /** For `interrupted`: human-readable reason the stream was cut short. */
+  reason?:       string;
 }
 
 export interface ChatOptions {
@@ -34,6 +36,16 @@ export interface ChatOptions {
   sessionId?:  string;
   agentId?:    string;
   context?:    string;
+  /** Optional abort signal to cancel the stream */
+  signal?:     AbortSignal;
+  /** Called when the stream has been idle (no chunk + no tool work) this long */
+  onStall?:    (idleMs: number) => void;
+  /** Called when the stall clears */
+  onStallClear?: () => void;
+  /** Idle threshold before onStall fires (default 45_000 ms) */
+  stallTimeoutMs?: number;
+  /** Hard kill — abort the request if idle for this long (default 180_000 ms = 3 min) */
+  hardAbortMs?: number;
   onConfirm:   (command: string) => Promise<import('./confirm').ConfirmResult>;
   onChunk:     (chunk: string) => void;
   onSession:   (sessionId: string) => void;
@@ -102,6 +114,19 @@ function postToolResult(
   });
 }
 
+/**
+ * Open an SSE chat stream against the NeuroClaw server.
+ *
+ * Lifecycle:
+ *   - `res.on('data')` parses `data: { ... }` lines into an event queue.
+ *   - A single `drain()` runs serially, awaiting tool execution so we can
+ *     post results back before more chunks arrive.
+ *   - Resolves only when the server signals `[DONE]` AND the queue has drained.
+ *   - `signal` aborts the entire request (destroys socket, posts nothing).
+ *   - `onStall` fires after `stallTimeoutMs` of no progress (no chunks, no
+ *     tool work). The stall timer resets every time data arrives or a tool
+ *     completes. If still idle after `hardAbortMs`, we forcibly abort.
+ */
 export function chat(opts: ChatOptions): Promise<void> {
   const parsed = new URL(`${opts.url.replace(/\/$/, '')}/api/chat`);
   const body   = JSON.stringify({
@@ -118,6 +143,9 @@ export function chat(opts: ChatOptions): Promise<void> {
     'x-tool-relay':      'true',
   });
 
+  const STALL_MS = opts.stallTimeoutMs ?? 45_000;
+  const HARD_MS  = opts.hardAbortMs    ?? 180_000;
+
   return new Promise((resolve, reject) => {
     const req = httpLib(parsed).request(reqOpts, (res) => {
       if (res.statusCode === 401 || res.statusCode === 403) {
@@ -131,61 +159,142 @@ export function chat(opts: ChatOptions): Promise<void> {
       let currentSession  = opts.sessionId ?? '';
       const eventQueue:     SSEEvent[] = [];
       let processing      = false;
+      let serverDone      = false;
+      let settled         = false;
+      let toolBusy        = false;  // suppress stall detection while a tool is running
+
+      // ── Stall detection ────────────────────────────────────────────────
+      let lastProgressAt   = Date.now();
+      let stallNotified    = false;
+      const stallInterval  = setInterval(() => {
+        if (settled || toolBusy) return;
+        const idle = Date.now() - lastProgressAt;
+        if (idle >= HARD_MS) {
+          settle(new Error(`agent stalled — no progress for ${Math.round(idle / 1000)}s. Aborted.`));
+          try { req.destroy(); } catch { /* ignore */ }
+          return;
+        }
+        if (idle >= STALL_MS && !stallNotified) {
+          stallNotified = true;
+          opts.onStall?.(idle);
+        }
+      }, 1_000);
+
+      const markProgress = () => {
+        lastProgressAt = Date.now();
+        if (stallNotified) {
+          stallNotified = false;
+          opts.onStallClear?.();
+        }
+      };
+
+      const settle = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearInterval(stallInterval);
+        if (signalListener) opts.signal?.removeEventListener?.('abort', signalListener);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const maybeResolve = (): void => {
+        if (settled) return;
+        if (serverDone && eventQueue.length === 0 && !processing) settle();
+      };
+
+      // ── Abort signal handling ──────────────────────────────────────────
+      const signalListener = () => {
+        try { req.destroy(); } catch { /* ignore */ }
+        settle(new Error('cancelled by user'));
+      };
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          signalListener();
+          return;
+        }
+        opts.signal.addEventListener('abort', signalListener, { once: true });
+      }
 
       async function drain(): Promise<void> {
         if (processing) return;
         processing = true;
-        while (eventQueue.length > 0) {
-          const ev = eventQueue.shift()!;
+        try {
+          while (eventQueue.length > 0) {
+            if (settled) return; // got aborted mid-drain
+            const ev = eventQueue.shift()!;
 
-          if (ev.type === 'session' && ev.sessionId) {
-            currentSession = ev.sessionId;
-            opts.onSession(ev.sessionId);
-
-          } else if (ev.type === 'chunk' && ev.content) {
-            opts.onChunk(ev.content);
-
-          } else if (ev.type === 'done') {
-            resolve(); processing = false; return;
-
-          } else if (ev.type === 'error') {
-            reject(new Error(ev.message ?? 'agent error')); processing = false; return;
-
-          } else if (ev.type === 'tool_call' && ev.toolCallId && ev.tool) {
-            opts.onDisplay?.({ type: 'tool_call', tool: ev.tool, toolCallId: ev.toolCallId, args: ev.args });
             try {
-              const result = await executeToolCall(ev.tool, ev.args ?? {}, opts.onConfirm);
-              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool, toolCallId: ev.toolCallId });
-              await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, result);
-            } catch (e) {
-              const errMsg = e instanceof Error ? e.message : String(e);
-              opts.onDisplay?.({ type: 'tool_done', tool: ev.tool, toolCallId: ev.toolCallId });
-              await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, JSON.stringify({ error: errMsg }));
-            }
+              if (ev.type === 'session' && ev.sessionId) {
+                currentSession = ev.sessionId;
+                opts.onSession(ev.sessionId);
 
-          } else if (ev.type === 'step_start') {
-            opts.onDisplay?.({ type: 'step_start', stepIndex: ev.stepIndex, task: ev.task, agentName: ev.agentName });
-          } else if (ev.type === 'step_chunk') {
-            opts.onDisplay?.({ type: 'step_chunk', stepIndex: ev.stepIndex, agentName: ev.agentName, content: ev.content });
-          } else if (ev.type === 'step_done') {
-            opts.onDisplay?.({ type: 'step_done', stepIndex: ev.stepIndex, agentName: ev.agentName });
-          } else if (ev.type === 'plan') {
-            opts.onDisplay?.({ type: 'plan', steps: ev.steps });
-          } else if (ev.type === 'spawn_chunk') {
-            opts.onDisplay?.({ type: 'spawn_chunk', agentName: ev.agentName, content: ev.content });
-          } else if (ev.type === 'spawn_done') {
-            opts.onDisplay?.({ type: 'spawn_done', agentName: ev.agentName });
-          } else if (ev.type === 'merge_start') {
-            opts.onDisplay?.({ type: 'merge_start' });
-          } else if (ev.type === 'agent_message') {
-            opts.onDisplay?.({ type: 'agent_message', fromName: ev.fromName, toName: ev.toName, preview: ev.preview });
+              } else if (ev.type === 'chunk' && ev.content) {
+                opts.onChunk(ev.content);
+                markProgress();
+
+              } else if (ev.type === 'done') {
+                serverDone = true;
+
+              } else if (ev.type === 'error') {
+                settle(new Error(ev.message ?? 'agent error'));
+                return;
+
+              } else if (ev.type === 'tool_call' && ev.toolCallId && ev.tool) {
+                opts.onDisplay?.({ type: 'tool_call', tool: ev.tool, toolCallId: ev.toolCallId, args: ev.args });
+                toolBusy = true;
+                let result: string;
+                try {
+                  result = await executeToolCall(ev.tool, ev.args ?? {}, opts.onConfirm);
+                } catch (e) {
+                  result = JSON.stringify({ error: e instanceof Error ? e.message : String(e) });
+                }
+                toolBusy = false;
+                markProgress(); // tool completion counts as progress
+                opts.onDisplay?.({ type: 'tool_done', tool: ev.tool, toolCallId: ev.toolCallId });
+                if (settled) return;
+                try {
+                  await postToolResult(opts.url, opts.token, currentSession, ev.toolCallId, result);
+                } catch (e) {
+                  settle(new Error(`(connection lost) failed to post tool result: ${e instanceof Error ? e.message : String(e)}`));
+                  return;
+                }
+
+              } else if (ev.type === 'step_start') {
+                opts.onDisplay?.({ type: 'step_start', stepIndex: ev.stepIndex, task: ev.task, agentName: ev.agentName });
+                markProgress();
+              } else if (ev.type === 'step_chunk') {
+                opts.onDisplay?.({ type: 'step_chunk', stepIndex: ev.stepIndex, agentName: ev.agentName, content: ev.content });
+                markProgress();
+              } else if (ev.type === 'step_done') {
+                opts.onDisplay?.({ type: 'step_done', stepIndex: ev.stepIndex, agentName: ev.agentName });
+              } else if (ev.type === 'plan') {
+                opts.onDisplay?.({ type: 'plan', steps: ev.steps });
+              } else if (ev.type === 'spawn_chunk') {
+                opts.onDisplay?.({ type: 'spawn_chunk', agentName: ev.agentName, content: ev.content });
+                markProgress();
+              } else if (ev.type === 'spawn_done') {
+                opts.onDisplay?.({ type: 'spawn_done', agentName: ev.agentName });
+              } else if (ev.type === 'merge_start') {
+                opts.onDisplay?.({ type: 'merge_start' });
+              } else if (ev.type === 'route' && ev.fromName && ev.toName) {
+                opts.onDisplay?.({ type: 'route', fromName: ev.fromName, toName: ev.toName });
+              } else if (ev.type === 'agent_message') {
+                opts.onDisplay?.({ type: 'agent_message', fromName: ev.fromName, toName: ev.toName, preview: ev.preview });
+              }
+            } catch (handlerErr) {
+              // eslint-disable-next-line no-console
+              console.error('[nclaw] event handler error:', handlerErr);
+            }
           }
+        } finally {
+          processing = false;
+          maybeResolve();
         }
-        processing = false;
       }
 
       res.setEncoding('utf8');
       res.on('data', (raw: string) => {
+        markProgress();
         buf += raw;
         const lines = buf.split('\n');
         buf = lines.pop() ?? '';
@@ -193,16 +302,61 @@ export function chat(opts: ChatOptions): Promise<void> {
           const trimmed = line.trim();
           if (!trimmed.startsWith('data: ')) continue;
           const data = trimmed.slice(6);
-          if (data === '[DONE]') { resolve(); return; }
-          try { eventQueue.push(JSON.parse(data) as SSEEvent); drain(); }
-          catch { /* skip malformed */ }
+          if (data === '[DONE]') { serverDone = true; void drain(); continue; }
+          try {
+            eventQueue.push(JSON.parse(data) as SSEEvent);
+          } catch (parseErr) {
+            // eslint-disable-next-line no-console
+            console.error('[nclaw] SSE parse error:', parseErr, 'data:', data.slice(0, 200));
+          }
         }
+        void drain();
       });
 
-      res.on('end',   () => resolve());
-      res.on('error', (e) => reject(new Error(`(connection lost) ${e.message}`)));
+      res.on('end', () => {
+        if (buf.trim()) {
+          const trimmed = buf.trim();
+          if (trimmed.startsWith('data: ')) {
+            const data = trimmed.slice(6);
+            if (data === '[DONE]') { serverDone = true; }
+            else {
+              try { eventQueue.push(JSON.parse(data) as SSEEvent); }
+              catch { /* ignore */ }
+            }
+          }
+          buf = '';
+        }
+        void drain();
+        Promise.resolve().then(async () => {
+          // Wait for the in-progress drain to finish (max 10s).
+          const deadline = Date.now() + 10_000;
+          while (processing && Date.now() < deadline) {
+            await new Promise(r => setTimeout(r, 10));
+          }
+          if (!serverDone) {
+            // The stream ended without a [DONE] sentinel. Don't reject — that
+            // would lose any text we already streamed into the active bubble.
+            // Instead, emit an `interrupted` display event so the bubble can
+            // show a marker, and resolve normally; the App's finally block
+            // finalizes the partial message into staticMessages.
+            opts.onDisplay?.({
+              type:   'interrupted',
+              reason: 'connection ended without [DONE]',
+            });
+            settle();
+          } else {
+            maybeResolve();
+          }
+        });
+      });
+      res.on('error', (e) => settle(new Error(`(connection lost) ${e.message}`)));
     });
 
+    req.on('socket', (socket) => {
+      socket.setKeepAlive(true, 10_000);
+      // Disable Node's built-in socket timeout; we manage our own stall timer.
+      socket.setTimeout(0);
+    });
     req.on('error', (e) => reject(new Error(`(connection failed) ${e.message}`)));
     req.write(body);
     req.end();

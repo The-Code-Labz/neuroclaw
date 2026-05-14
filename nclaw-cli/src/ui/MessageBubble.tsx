@@ -19,6 +19,7 @@ export type MessageItem =
   | { kind: 'merge_start' }
   | { kind: 'route';         from: string; to: string }
   | { kind: 'agent_message'; from: string; to: string; preview: string }
+  | { kind: 'interrupted';   reason: string }
   | { kind: 'error';         message: string };
 
 export type Message = {
@@ -177,6 +178,17 @@ function ErrorLine({ message }: { message: string }) {
   );
 }
 
+function InterruptedLine({ reason }: { reason: string }) {
+  return (
+    <Box paddingLeft={3}>
+      <Text color={theme.warning}>⚠ </Text>
+      <Text color={theme.warning}>stream interrupted: </Text>
+      <Text dimColor>{reason}</Text>
+      <Text color={theme.warning}> · /retry to resume</Text>
+    </Box>
+  );
+}
+
 function TextBlock({ content }: { content: string }) {
   if (!content) return null;
   // Render markdown -> ANSI; fall back to raw input on parse errors.
@@ -274,6 +286,7 @@ export default function MessageBubble({ message, isStreaming }: Props) {
       case 'merge_start':  rendered.push(<MergeStart key={`b-${key++}`} />); break;
       case 'route':        rendered.push(<Route key={`b-${key++}`} from={item.from} to={item.to} />); break;
       case 'agent_message':rendered.push(<AgentMessage key={`b-${key++}`} from={item.from} to={item.to} preview={item.preview} />); break;
+      case 'interrupted':  rendered.push(<InterruptedLine key={`b-${key++}`} reason={item.reason} />); break;
       case 'error':        rendered.push(<ErrorLine key={`b-${key++}`} message={item.message} />); break;
     }
   }

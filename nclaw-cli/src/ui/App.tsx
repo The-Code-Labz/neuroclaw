@@ -177,6 +177,11 @@ export default function App({ cfg, agents: initialAgents }: Props) {
           appendItem({ kind: 'agent_message', from: e.fromName, to: e.toName, preview: e.preview });
         }
         break;
+
+      case 'interrupted':
+        flushChunkBuffer();
+        appendItem({ kind: 'interrupted', reason: e.reason ?? 'stream ended unexpectedly' });
+        break;
     }
   }, [appendItem, flushChunkBuffer]);
 
