@@ -402,6 +402,7 @@ async function streamChatResponse(
   attachments?: Array<{ url: string; mime_type?: string; name?: string }>,
   discordContext?: DiscordTurnContext,
   documents?: Array<{ name: string; data: string; mime_type?: string }>,
+  onChunk?: (token: string) => void,
 ): Promise<ChatStreamResult> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
@@ -463,6 +464,7 @@ async function streamChatResponse(
           capturedSessionId = evt.sessionId;
         } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
           assembled += evt.content;
+          onChunk?.(evt.content);
         } else if (evt.type === 'done') {
           // Server signals turn complete. We have everything we need; stop reading
           // so any post-turn pipeline events (memory extractor, langfuse flush, etc.)
