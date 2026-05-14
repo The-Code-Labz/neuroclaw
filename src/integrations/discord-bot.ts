@@ -563,9 +563,11 @@ async function liveEditLoop(
     );
   } catch (err) {
     clearInterval(intervalId);
-    // Edit the live message to show the error, then re-throw so handleMessage
-    // can handle user-facing error logging.
-    const errText = `*(chat error: ${(err as Error).message.slice(0, 200)})*`;
+    const isTimeout = err instanceof Error &&
+      (err.name === 'AbortError' || (err as Error).message === 'This operation was aborted');
+    const errText = isTimeout
+      ? `*(response timed out — the request is still processing on the server; try again in a moment)*`
+      : `*(chat error: ${(err as Error).message.slice(0, 200)})*`;
     await activeMsg.edit({ content: errText }).catch(() => {});
     throw err;
   }
@@ -845,8 +847,12 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: agent replied', { botId: bot.row.id, agentId, replyLen: result.reply.length });
 
-  if (!result.reply && !activeMsg && msg.channel.isSendable()) {
-    await msg.reply('*(no response)*');
+  if (!result.reply) {
+    if (activeMsg) {
+      await activeMsg.edit({ content: '*(no response)*' }).catch(() => {});
+    } else if (msg.channel.isSendable()) {
+      await msg.reply('*(no response)*');
+    }
     return;
   }
 
