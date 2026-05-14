@@ -719,38 +719,13 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: message received', { botId: bot.row.id, channelId: msg.channelId, userId: msg.author.id, isDm, textLen: text.length });
 
-  // Start a typing indicator loop that refreshes every 8s (Discord's indicator
-  // lasts ~10s). This keeps "Oracle is typing..." visible during long AI responses.
-  // We'll clear the interval once processing completes.
-  let typingInterval: ReturnType<typeof setInterval> | null = null;
-  let thinkingMessage: Message | null = null;
-  const THINKING_DELAY_MS = 10_000; // Show "thinking" message after 10s
-  let thinkingTimeout: ReturnType<typeof setTimeout> | null = null;
-
-  if (msg.channel.isSendable() && 'sendTyping' in msg.channel) {
-    const channel = msg.channel;
-    channel.sendTyping().catch(() => { /* best-effort */ });
-    typingInterval = setInterval(() => {
-      channel.sendTyping().catch(() => { /* best-effort */ });
-    }, 8_000);
-
-    // After 10s, send a visible "thinking" message so the user knows we're still working
-    thinkingTimeout = setTimeout(async () => {
-      try {
-        thinkingMessage = await msg.reply('*thinking...*');
-      } catch { /* best-effort */ }
-    }, THINKING_DELAY_MS);
+  // Post ▌ immediately — before any async work — so the user sees a response
+  // within milliseconds of the bot deciding to reply. Passed into liveEditLoop
+  // as the first message to edit. Null if the channel became unsendable.
+  let activeMsg: Message | null = null;
+  if (msg.channel.isSendable()) {
+    activeMsg = await msg.reply('▌').catch(() => null);
   }
-
-  // Helper to clean up typing indicator and thinking message
-  const cleanupThinking = async () => {
-    if (typingInterval) clearInterval(typingInterval);
-    if (thinkingTimeout) clearTimeout(thinkingTimeout);
-    if (thinkingMessage) {
-      try { await thinkingMessage.delete(); } catch { /* best-effort */ }
-      thinkingMessage = null;
-    }
-  };
 
   // Resolve (or create) a persistent session for this (bot, channel, user) combo.
   // getOrCreateSessionByExternalId stores the mapping in SQLite so it survives
@@ -825,18 +800,27 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     },
   });
   if (slashHandled) {
-    await cleanupThinking();
     return;
   }
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
-  let result: ChatStreamResult;
+  let result: ChatStreamResult = { reply: '', sessionId: null };
   try {
-    // /api/chat already serializes turns per session. Wrapping this HTTP call
-    // in the same queue deadlocks: this handler holds the queue slot while the
-    // API route waits for that slot before it can stream a response.
-    result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx, documents);
+    if (activeMsg) {
+      // Live streaming path — tokens appear in Discord as they arrive.
+      // /api/chat already serializes turns per session; no queue wrapping needed here.
+      result = await liveEditLoop(activeMsg, msg, agentId, sessionId, text, imageAttachments, discordCtx, documents);
+    } else {
+      // Fallback: channel became unsendable after the initial ▌ post attempt.
+      // Collect the full reply silently and send in chunks if the channel recovers.
+      result = await streamChatResponse(text, agentId, sessionId, imageAttachments, discordCtx, documents);
+      if (result.reply && msg.channel.isSendable()) {
+        for (const c of chunkForDiscord(result.reply, config.discordBot.maxReplyChars)) {
+          await msg.reply(c);
+        }
+      }
+    }
   } catch (err) {
     const errMsg = (err as Error).message;
     const isTimeout = (err as Error).name === 'AbortError' || errMsg === 'This operation was aborted';
@@ -845,37 +829,22 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
       err:   errMsg,
       kind:  isTimeout ? `timeout after ${STREAM_TIMEOUT_MS / 1000}s` : 'stream error',
     });
-    if (msg.channel.isSendable()) {
+    // liveEditLoop already edited the live message with the error text.
+    // For the fallback path (activeMsg null), post a new error reply.
+    if (!activeMsg && msg.channel.isSendable()) {
       const label = isTimeout
         ? `*(response timed out after ${STREAM_TIMEOUT_MS / 1000}s — the request is still processing on the server; try again in a moment)*`
         : `*(chat error: ${errMsg.slice(0, 200)})*`;
       await msg.reply(label);
     }
-    await cleanupThinking();
     return;
   }
 
   logger.info('discord-bot: agent replied', { botId: bot.row.id, agentId, replyLen: result.reply.length });
 
-  if (!result.reply) {
-    if (msg.channel.isSendable()) await msg.reply('*(no response)*');
-    await cleanupThinking();
+  if (!result.reply && !activeMsg && msg.channel.isSendable()) {
+    await msg.reply('*(no response)*');
     return;
-  }
-  const chunks = chunkForDiscord(result.reply, config.discordBot.maxReplyChars);
-  if (!msg.channel.isSendable()) {
-    logger.warn('discord-bot: channel not sendable, reply dropped', { botId: bot.row.id, channelId: msg.channelId, replyLen: result.reply.length });
-    await cleanupThinking();
-    return;
-  }
-
-  await cleanupThinking();
-
-  try {
-    for (const c of chunks) await msg.reply(c);
-    logger.info('discord-bot: reply sent', { botId: bot.row.id, channelId: msg.channelId, chunks: chunks.length });
-  } catch (err) {
-    logger.error('discord-bot: reply send failed', { botId: bot.row.id, channelId: msg.channelId, err: (err as Error).message });
   }
 
   // Voice reply: same gate as voiceReplyEnabled above, re-evaluated post-turn
