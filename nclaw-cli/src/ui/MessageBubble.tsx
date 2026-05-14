@@ -242,7 +242,14 @@ export default function MessageBubble({ message, isStreaming }: Props) {
 
   for (let i = 0; i < message.items.length; i++) {
     const item = message.items[i]!;
-    if (item.kind === 'text') { flushReasoning(); textBuf += item.content; continue; }
+    if (item.kind === 'text') {
+      flushReasoning();
+      textBuf += item.content;
+      // A text item ending in \n is "closed" — flush it as its own block
+      // so React only re-renders the trailing (mutable) line during streaming.
+      if (item.content.endsWith('\n')) flushText();
+      continue;
+    }
     if (item.kind === 'reasoning') { flushText(); reasoningBuf += item.content; continue; }
     flushText(); flushReasoning();
 

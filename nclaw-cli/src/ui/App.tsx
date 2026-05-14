@@ -122,6 +122,10 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   }, [mutateActive]);
 
   // ── Streamed text batching ────────────────────────────────────────────────
+  // Split incoming buffered chunks into closed lines (terminated by \n) and
+  // a tail. Closed lines become their own immutable `text` items so React
+  // can skip re-rendering them on subsequent flushes; only the tail (the
+  // last partial line) lives in mutable state and re-renders each tick.
   const flushChunkBuffer = useCallback(() => {
     flushTimer.current = null;
     const buffered = chunkBuffer.current;
@@ -130,10 +134,32 @@ export default function App({ cfg, agents: initialAgents }: Props) {
     mutateActive(prev => {
       const items = [...prev.items];
       const last  = items[items.length - 1];
-      if (last?.kind === 'text') {
-        items[items.length - 1] = { kind: 'text', content: last.content + buffered };
+
+      // If the last item is a text item that has not been "closed" (does
+      // not end with \n), we're allowed to extend it. Otherwise we start a
+      // new text item.
+      let pending = '';
+      if (last?.kind === 'text' && !last.content.endsWith('\n')) {
+        pending = last.content;
+        items.pop();
+      }
+      const combined = pending + buffered;
+
+      // Split into [finalizedWithNewline..., tail]. Each finalized line is
+      // pushed as its own `text` item ending in '\n'; the tail (if any)
+      // remains mutable as the new last item.
+      const newlineIdx = combined.lastIndexOf('\n');
+      if (newlineIdx === -1) {
+        items.push({ kind: 'text', content: combined });
       } else {
-        items.push({ kind: 'text', content: buffered });
+        const finalized = combined.slice(0, newlineIdx + 1);
+        const tail      = combined.slice(newlineIdx + 1);
+        // Push each line (including its trailing \n) as a separate item so
+        // re-renders only touch the last (mutable) tail item.
+        for (const line of finalized.split(/(?<=\n)/)) {
+          if (line) items.push({ kind: 'text', content: line });
+        }
+        if (tail) items.push({ kind: 'text', content: tail });
       }
       return { ...prev, items };
     });
