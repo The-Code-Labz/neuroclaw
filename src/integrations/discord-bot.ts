@@ -524,10 +524,17 @@ async function liveEditLoop(
         // Oversized single SSE chunks (e.g. 3000-char code blocks) are caught here on
         // the next unblocked tick (≤750ms) — not truly immediate.
         const content   = liveBuffer.slice(0, 1990);
-        const remainder = liveBuffer.slice(1990);
         await activeMsg.edit({ content }).catch(() => { /* message deleted or permissions lost */ });
-        activeMsg   = await userMsg.reply('▌');
-        liveBuffer  = remainder;
+        try {
+          activeMsg = await userMsg.reply('▌');
+        } catch {
+          // Channel became unsendable mid-stream — keep editing the old message
+          // (already finalized without cursor). Future edits will be best-effort.
+          lastFlushed = content; // mark as flushed so we don't retry the split
+          liveBuffer  = liveBuffer.slice(1990); // re-slice from current value — tokens may have arrived during the awaits above
+          return;
+        }
+        liveBuffer  = liveBuffer.slice(1990); // re-slice from current value — tokens may have arrived during the awaits above
         lastFlushed = '';   // must reset — avoids a spurious empty-edit on the next tick
       } else {
         // Normal path — edit with cursor appended.
