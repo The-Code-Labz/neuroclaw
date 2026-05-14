@@ -12,6 +12,7 @@ import Footer from './Footer';
 import type { ConfirmResult } from '../confirm';
 import { commands } from '../commands/registry';
 import type { CommandContext } from '../commands/types';
+import { isYoloMode } from '../permissions';
 
 // ── Git status detection ──────────────────────────────────────────────────
 function readGitBranch(): string | undefined {
@@ -443,6 +444,7 @@ export default function App({ cfg, agents: initialAgents }: Props) {
         model={metaInfo.model}
         branch={gitInfo.branch}
         dirty={gitInfo.dirty}
+        yolo={isYoloMode()}
       />
     </Box>
   );
