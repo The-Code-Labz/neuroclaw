@@ -1,13 +1,14 @@
-import { useState, useCallback, useRef, useEffect } from 'react';
-import { Box, useApp } from 'ink';
+import { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import { Box, Static, useApp } from 'ink';
 import { chat, listAgents, RemoteAgent, DisplayEvent } from '../remote';
 import type { NclawConfig } from '../config';
 import { scanTree } from '../tree';
-import ConversationPane from './ConversationPane';
-import Sidebar, { ToolEntry } from './Sidebar';
+import MessageBubble, { Message, MessageItem } from './MessageBubble';
 import InputBar, { ConfirmRequest } from './InputBar';
-import type { Message, MessageItem } from './MessageBubble';
+import Footer from './Footer';
 import type { ConfirmResult } from '../confirm';
+import { commands } from '../commands/registry';
+import type { CommandContext } from '../commands/types';
 
 interface Props {
   cfg:    NclawConfig;
@@ -19,7 +20,7 @@ function getHost(url: string): string {
 }
 
 function toolLabel(args: Record<string, unknown>): string {
-  return String(args['path'] ?? args['command'] ?? '').slice(0, 25);
+  return String(args['path'] ?? args['command'] ?? '').slice(0, 60);
 }
 
 export default function App({ cfg, agents: initialAgents }: Props) {
@@ -29,78 +30,173 @@ export default function App({ cfg, agents: initialAgents }: Props) {
   const [currentAgent,     setCurrentAgent]     = useState<RemoteAgent>(
     () => initialAgents.find(a => a.status === 'active') ?? initialAgents[0]!,
   );
-  const [messages,         setMessages]         = useState<Message[]>([]);
-  const [toolLog,          setToolLog]          = useState<ToolEntry[]>([]);
+  const [staticMessages,   setStaticMessages]   = useState<Message[]>([]);
+  const [activeMessage,    setActiveMessage]    = useState<Message | null>(null);
   const [sessionId,        setSessionId]        = useState<string | undefined>();
   const [streaming,        setStreaming]        = useState(false);
-  const [scrollOffset,     setScrollOffset]     = useState(0);
   const [pendingConfirm,   setPendingConfirm]   = useState<ConfirmRequest | null>(null);
   const [pendingAgentPick, setPendingAgentPick] = useState(false);
   const [error,            setError]            = useState<string | null>(null);
+  const [stalled,          setStalled]          = useState(false);
+  const [toolCount,        setToolCount]        = useState(0);
   const [context]                               = useState(() => scanTree(process.cwd()));
-  const [termRows, setTermRows]                 = useState(process.stdout.rows ?? 24);
-  const toolTimers                              = useRef(new Map<string, number>());
-  const chunkBuffer                             = useRef('');
-  const batchScheduled                          = useRef(false);
 
-  useEffect(() => {
-    const onResize = () => setTermRows(process.stdout.rows ?? 24);
-    process.stdout.on('resize', onResize);
-    return () => { process.stdout.off('resize', onResize); };
-  }, []);
+  const toolTimers   = useRef(new Map<string, number>());
+  const chunkBuffer  = useRef('');
+  const flushTimer   = useRef<NodeJS.Timeout | null>(null);
+  const activeRef    = useRef<Message | null>(null);
+  const abortRef     = useRef<AbortController | null>(null);
+  const lastUserRef  = useRef<string | null>(null);
+  const staticRef    = useRef<Message[]>([]);
 
+  useEffect(() => { staticRef.current = staticMessages; }, [staticMessages]);
+
+  useEffect(() => { activeRef.current = activeMessage; }, [activeMessage]);
+
+  // ── Confirmation gate ─────────────────────────────────────────────────────
   const handleConfirm = useCallback((command: string): Promise<ConfirmResult> => {
     return new Promise(resolve => setPendingConfirm({ command, resolve }));
   }, []);
 
-  const appendItem = useCallback((item: MessageItem) => {
-    setMessages(prev => {
-      const next = [...prev];
-      const last = next[next.length - 1];
-      if (!last || last.role !== 'agent') return prev;
-      return [...next.slice(0, -1), { ...last, items: [...last.items, item] }];
+  // ── Active-message mutation helpers ───────────────────────────────────────
+  const mutateActive = useCallback((mutator: (m: Message) => Message) => {
+    setActiveMessage(prev => {
+      if (!prev) return prev;
+      const next = mutator(prev);
+      activeRef.current = next;
+      return next;
     });
   }, []);
 
-  // Batch chunk updates with setImmediate so the event loop can process
-  // stdin between renders instead of re-rendering on every SSE token.
+  const appendItem = useCallback((item: MessageItem) => {
+    mutateActive(prev => ({ ...prev, items: [...prev.items, item] }));
+  }, [mutateActive]);
+
+  // ── Streamed text batching ────────────────────────────────────────────────
+  const flushChunkBuffer = useCallback(() => {
+    flushTimer.current = null;
+    const buffered = chunkBuffer.current;
+    chunkBuffer.current = '';
+    if (!buffered) return;
+    mutateActive(prev => {
+      const items = [...prev.items];
+      const last  = items[items.length - 1];
+      if (last?.kind === 'text') {
+        items[items.length - 1] = { kind: 'text', content: last.content + buffered };
+      } else {
+        items.push({ kind: 'text', content: buffered });
+      }
+      return { ...prev, items };
+    });
+  }, [mutateActive]);
+
   const appendChunk = useCallback((chunk: string) => {
     chunkBuffer.current += chunk;
-    if (!batchScheduled.current) {
-      batchScheduled.current = true;
-      setImmediate(() => {
-        batchScheduled.current = false;
-        const buffered = chunkBuffer.current;
-        chunkBuffer.current = '';
-        if (!buffered) return;
-        setMessages(prev => {
-          const next = [...prev];
-          const last = next[next.length - 1];
-          if (!last || last.role !== 'agent') return prev;
-          const items = [...last.items];
-          const lastItem = items[items.length - 1];
-          if (lastItem?.kind === 'text') {
-            items[items.length - 1] = { kind: 'text', content: lastItem.content + buffered };
-          } else {
-            items.push({ kind: 'text', content: buffered });
-          }
-          return [...next.slice(0, -1), { ...last, items }];
-        });
-      });
+    if (flushTimer.current == null) {
+      flushTimer.current = setTimeout(flushChunkBuffer, 30);
     }
-  }, []);
+  }, [flushChunkBuffer]);
 
+  // ── Display-event handler ─────────────────────────────────────────────────
+  const handleDisplay = useCallback((e: DisplayEvent) => {
+    switch (e.type) {
+      case 'tool_call':
+        if (e.tool) {
+          const key = e.toolCallId ?? e.tool;
+          toolTimers.current.set(key, Date.now());
+          flushChunkBuffer();
+          appendItem({
+            kind:       'tool_call',
+            tool:       e.tool,
+            label:      toolLabel(e.args ?? {}),
+            toolCallId: e.toolCallId,
+          });
+          setToolCount(c => c + 1);
+        }
+        break;
+
+      case 'tool_done':
+        if (e.tool) {
+          const key      = e.toolCallId ?? e.tool;
+          const started  = toolTimers.current.get(key);
+          const duration = started != null ? Date.now() - started : undefined;
+          toolTimers.current.delete(key);
+          flushChunkBuffer();
+          appendItem({ kind: 'tool_done', tool: e.tool, toolCallId: e.toolCallId, durationMs: duration });
+        }
+        break;
+
+      case 'plan':
+        if (e.steps) { flushChunkBuffer(); appendItem({ kind: 'plan', steps: e.steps }); }
+        break;
+
+      case 'step_start':
+        if (e.stepIndex != null && e.task && e.agentName) {
+          flushChunkBuffer();
+          appendItem({ kind: 'step_start', stepIndex: e.stepIndex, task: e.task, agentName: e.agentName });
+        }
+        break;
+
+      case 'step_chunk':
+        if (e.stepIndex != null && e.agentName && e.content) {
+          appendItem({ kind: 'step_chunk', stepIndex: e.stepIndex, agentName: e.agentName, content: e.content });
+        }
+        break;
+
+      case 'step_done':
+        if (e.stepIndex != null && e.agentName) {
+          appendItem({ kind: 'step_done', stepIndex: e.stepIndex, agentName: e.agentName });
+        }
+        break;
+
+      case 'spawn_chunk':
+        if (e.agentName && e.content) {
+          appendItem({ kind: 'spawn_chunk', agentName: e.agentName, content: e.content });
+        }
+        break;
+
+      case 'spawn_done':
+        if (e.agentName) appendItem({ kind: 'spawn_done', agentName: e.agentName });
+        break;
+
+      case 'merge_start':
+        flushChunkBuffer();
+        appendItem({ kind: 'merge_start' });
+        break;
+
+      case 'route':
+        if (e.fromName && e.toName) {
+          flushChunkBuffer();
+          appendItem({ kind: 'route', from: e.fromName, to: e.toName });
+        }
+        break;
+
+      case 'agent_message':
+        if (e.fromName && e.toName && e.preview) {
+          flushChunkBuffer();
+          appendItem({ kind: 'agent_message', from: e.fromName, to: e.toName, preview: e.preview });
+        }
+        break;
+    }
+  }, [appendItem, flushChunkBuffer]);
+
+  // ── Submit a user message ─────────────────────────────────────────────────
   const handleSubmit = useCallback(async (text: string) => {
     if (streaming) return;
     setError(null);
-    setScrollOffset(0);
+    setStalled(false);
 
-    setMessages(prev => [
-      ...prev,
-      { role: 'user',  items: [{ kind: 'text', content: text }] },
-      { role: 'agent', agentName: currentAgent.name, items: [] },
-    ]);
+    lastUserRef.current = text;
+    const userMsg: Message = { role: 'user', items: [{ kind: 'text', content: text }] };
+    setStaticMessages(prev => [...prev, userMsg]);
+
+    const newActive: Message = { role: 'agent', agentName: currentAgent.name, items: [] };
+    setActiveMessage(newActive);
+    activeRef.current = newActive;
     setStreaming(true);
+
+    const ac = new AbortController();
+    abortRef.current = ac;
 
     try {
       await chat({
@@ -110,40 +206,47 @@ export default function App({ cfg, agents: initialAgents }: Props) {
         sessionId,
         agentId:   currentAgent.id,
         context,
+        signal:    ac.signal,
+        onStall:      () => setStalled(true),
+        onStallClear: () => setStalled(false),
         onConfirm: handleConfirm,
         onSession: (id) => setSessionId(id),
         onChunk:   appendChunk,
-        onDisplay: (e: DisplayEvent) => {
-          if (e.type === 'tool_call' && e.tool) {
-            const label   = toolLabel(e.args ?? {});
-            const key     = e.toolCallId ?? e.tool;
-            toolTimers.current.set(key, Date.now());
-            const entry: ToolEntry = { tool: e.tool, toolCallId: e.toolCallId, label, status: 'running' };
-            setToolLog(prev => [...prev.slice(-7), entry]);
-            appendItem({ kind: 'tool_call', tool: e.tool, label });
-          } else if (e.type === 'tool_done' && e.tool) {
-            const key        = e.toolCallId ?? e.tool;
-            const started    = toolTimers.current.get(key);
-            const durationMs = started != null ? Date.now() - started : undefined;
-            toolTimers.current.delete(key);
-            setToolLog(prev => prev.map(t =>
-              (e.toolCallId ? t.toolCallId === e.toolCallId : t.tool === e.tool) && t.status === 'running'
-                ? { ...t, status: 'done', durationMs } : t,
-            ));
-            appendItem({ kind: 'tool_done', tool: e.tool, durationMs });
-          }
-        },
+        onDisplay: handleDisplay,
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      setError(msg);
-      if (msg === 'INVALID_TOKEN') { exit(); return; }
+      if (msg === 'INVALID_TOKEN') {
+        setError('Invalid token. Run `nclaw config` to re-authenticate.');
+        exit();
+        return;
+      }
+      // Surface as part of the transcript, not as a global error toast.
+      mutateActive(prev => ({ ...prev, items: [...prev.items, { kind: 'error', message: msg }] }));
     } finally {
+      if (flushTimer.current) { clearTimeout(flushTimer.current); flushTimer.current = null; }
+      flushChunkBuffer();
+      const finalActive = activeRef.current;
+      if (finalActive) setStaticMessages(prev => [...prev, finalActive]);
+      setActiveMessage(null);
+      activeRef.current = null;
       setStreaming(false);
+      setStalled(false);
+      abortRef.current = null;
       setPendingConfirm(prev => { prev?.resolve('no'); return null; });
     }
-  }, [streaming, sessionId, currentAgent, cfg, context, handleConfirm, appendChunk, appendItem, exit]);
+  }, [
+    streaming, sessionId, currentAgent, cfg, context,
+    handleConfirm, appendChunk, handleDisplay, flushChunkBuffer, mutateActive, exit,
+  ]);
 
+  // ── Cancel the in-flight request ─────────────────────────────────────────
+  const handleAbort = useCallback(() => {
+    if (!streaming) return;
+    abortRef.current?.abort();
+  }, [streaming]);
+
+  // ── Agent picker ──────────────────────────────────────────────────────────
   const handleAgentPick = useCallback(async () => {
     setPendingAgentPick(true);
     try {
@@ -159,46 +262,117 @@ export default function App({ cfg, agents: initialAgents }: Props) {
     setPendingAgentPick(false);
   }, [agents]);
 
-  const handleScroll = useCallback((dir: 'up' | 'down') => {
-    setScrollOffset(prev => Math.max(0, dir === 'up' ? prev + 1 : prev - 1));
-  }, []);
-
   const handleConfirmResolve = useCallback((r: ConfirmResult) => {
     pendingConfirm?.resolve(r);
     setPendingConfirm(null);
   }, [pendingConfirm]);
 
+  // ── Slash-command helpers ────────────────────────────────────────────────
+  const emitSystem = useCallback((text: string) => {
+    // Render help inline as a synthetic agent message so it integrates with
+    // the existing transcript / Static rendering pipeline.
+    if (text === '__internal_help__') {
+      const helpLines = commands
+        .map(c => `  **${c.slash}**${c.aliases?.length ? ` (${c.aliases.join(', ')})` : ''} — ${c.description}`)
+        .join('\n');
+      const body = `### Commands\n\n${helpLines}\n\nKeys: Shift+Enter newline · Ctrl+C abort · Esc cancel stream`;
+      setStaticMessages(prev => [...prev, {
+        role: 'agent', agentName: 'nclaw', items: [{ kind: 'text', content: body }],
+      }]);
+      return;
+    }
+    setStaticMessages(prev => [...prev, {
+      role: 'agent', agentName: 'nclaw', items: [{ kind: 'text', content: text }],
+    }]);
+  }, []);
+
+  const handleNewSession = useCallback(() => {
+    setSessionId(undefined);
+    setStaticMessages([]);
+    setActiveMessage(null);
+    activeRef.current = null;
+    setToolCount(0);
+    lastUserRef.current = null;
+  }, []);
+
+  const handleClearScreen = useCallback(() => {
+    // Ink's <Static> only flushes finalized items; clearing scrollback means
+    // dropping all static messages so the next render starts fresh.
+    setStaticMessages([]);
+    setActiveMessage(null);
+    activeRef.current = null;
+    // Also try to actually clear the terminal scrollback.
+    if (process.stdout.isTTY) process.stdout.write('\x1b[2J\x1b[3J\x1b[H');
+  }, []);
+
+  const handleRetryLast = useCallback(() => {
+    const last = lastUserRef.current;
+    if (!last) { emitSystem('Nothing to retry — no previous message.'); return; }
+    void handleSubmit(last);
+  }, [handleSubmit, emitSystem]);
+
+  const getLastAgentMessage = useCallback((): string | null => {
+    // Search staticMessages in reverse for the most recent agent text content.
+    const msgs = staticRef.current;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (!m || m.role !== 'agent') continue;
+      const text = m.items
+        .filter((it): it is { kind: 'text'; content: string } => it.kind === 'text')
+        .map(it => it.content)
+        .join('');
+      if (text.trim()) return text;
+    }
+    return null;
+  }, []);
+
+  const cmdCtx = useMemo<CommandContext>(() => ({
+    submit:        (t) => void handleSubmit(t),
+    clearScreen:   handleClearScreen,
+    openAgentPick: () => void handleAgentPick(),
+    exit:          () => exit(),
+    retryLast:     handleRetryLast,
+    newSession:    handleNewSession,
+    setCwdDisplay: () => { /* footer reads process.cwd() directly */ },
+    getLastAgentMessage,
+    emitSystem,
+  }), [
+    handleSubmit, handleClearScreen, handleAgentPick, exit,
+    handleRetryLast, handleNewSession, getLastAgentMessage, emitSystem,
+  ]);
+
   return (
-    <Box flexDirection="column" height={termRows}>
-      <Box flexDirection="row" flexGrow={1}>
-        <ConversationPane
-          messages={messages}
-          scrollOffset={scrollOffset}
-          pendingAgentPick={pendingAgentPick}
-          agents={agents.filter(a => a.status === 'active')}
-          cwd={process.cwd()}
-          agentName={currentAgent.name}
-        />
-        <Sidebar
-          currentAgent={currentAgent}
-          toolLog={toolLog}
-          agents={agents}
-          sessionId={sessionId}
-          host={getHost(cfg.url)}
-        />
-      </Box>
+    <Box flexDirection="column">
+      <Static items={staticMessages}>
+        {(msg, i) => <MessageBubble key={i} message={msg} />}
+      </Static>
+
+      {activeMessage && (
+        <MessageBubble message={activeMessage} isStreaming={streaming} />
+      )}
+
       <InputBar
         streaming={streaming}
         pendingConfirm={pendingConfirm}
         pendingAgentPick={pendingAgentPick}
-        agentCount={agents.filter(a => a.status === 'active').length}
+        agents={agents.filter(a => a.status === 'active')}
         error={error}
+        stalled={stalled}
         onSubmit={handleSubmit}
+        onAbort={handleAbort}
         onConfirmResolve={handleConfirmResolve}
         onAgentPick={handleAgentPick}
         onAgentSelected={handleAgentSelected}
-        onScroll={handleScroll}
         onExit={exit}
+        cmdCtx={cmdCtx}
+      />
+
+      <Footer
+        cwd={process.cwd()}
+        agentName={currentAgent.name}
+        host={getHost(cfg.url)}
+        streaming={streaming}
+        toolCount={toolCount}
       />
     </Box>
   );
