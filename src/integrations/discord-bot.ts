@@ -493,6 +493,86 @@ async function streamChatResponse(
   }
 }
 
+// Streams LLM tokens into a Discord message in real-time by progressively
+// editing a reply. Splits into a new message when the buffer approaches
+// Discord's 2000-char limit. The ▌ placeholder must already be posted by
+// the caller (handleMessage) before any async work so there's no silence window.
+async function liveEditLoop(
+  initialMsg: Message,   // already-posted ▌ placeholder
+  userMsg: Message,      // original user message — used for reply() on splits
+  agentId: string,
+  sessionId: string | undefined,
+  text: string,
+  imageAttachments: Array<{ url: string; mime_type?: string; name?: string }>,
+  discordCtx: DiscordTurnContext,
+  documents: Array<{ name: string; data: string; mime_type?: string }>,
+): Promise<ChatStreamResult> {
+  let liveBuffer   = '';
+  let lastFlushed  = '';
+  let activeMsg    = initialMsg;
+  let isFlushing   = false;
+
+  const flush = async () => {
+    if (isFlushing) return;
+    isFlushing = true;
+    try {
+      if (liveBuffer === lastFlushed) return;
+
+      if (liveBuffer.length >= 1800) {
+        // Split path — finalize current message and open a new one.
+        // Clamp to 1990 chars; carry remainder into the new message so nothing is lost.
+        // Oversized single SSE chunks (e.g. 3000-char code blocks) are caught here on
+        // the next unblocked tick (≤750ms) — not truly immediate.
+        const content   = liveBuffer.slice(0, 1990);
+        const remainder = liveBuffer.slice(1990);
+        await activeMsg.edit({ content }).catch(() => { /* message deleted or permissions lost */ });
+        activeMsg   = await userMsg.reply('▌');
+        liveBuffer  = remainder;
+        lastFlushed = '';   // must reset — avoids a spurious empty-edit on the next tick
+      } else {
+        // Normal path — edit with cursor appended.
+        // Rate limit: 750ms interval ≈ 1.3 edits/sec vs Discord's 5/sec limit.
+        // In channels with multiple active bots, buckets are shared; headroom covers this.
+        await activeMsg.edit({ content: liveBuffer + '▌' }).catch(() => { /* best-effort */ });
+        lastFlushed = liveBuffer;
+      }
+    } finally {
+      isFlushing = false;
+    }
+  };
+
+  const intervalId = setInterval(() => { flush().catch(() => {}); }, 750);
+
+  let result: ChatStreamResult;
+  try {
+    result = await streamChatResponse(
+      text,
+      agentId,
+      sessionId,
+      imageAttachments,
+      discordCtx,
+      documents,
+      (token) => { liveBuffer += token; },
+    );
+  } catch (err) {
+    clearInterval(intervalId);
+    // Edit the live message to show the error, then re-throw so handleMessage
+    // can handle user-facing error logging.
+    const errText = `*(chat error: ${(err as Error).message.slice(0, 200)})*`;
+    await activeMsg.edit({ content: errText }).catch(() => {});
+    throw err;
+  }
+
+  clearInterval(intervalId);
+
+  // Final edit — strip the cursor. Guard against empty-string edit (Discord rejects it).
+  // Empty buffer happens when the stream ends exactly at a split boundary.
+  const finalContent = liveBuffer || '​';  // ​ = zero-width space
+  await activeMsg.edit({ content: finalContent }).catch(() => {});
+
+  return result;
+}
+
 // ── Per-bot message handler ────────────────────────────────────────────────
 
 async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
