@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, cloneElement } from 'react';
 import { Box, Text, useInput } from 'ink';
 import { Spinner } from './Spinner';
 import { theme } from './theme';
@@ -48,11 +48,25 @@ export default function InputBar({
   error, stalled,
   onSubmit, onAbort, onConfirmResolve, onAgentPick, onAgentSelected, onExit, cmdCtx,
 }: Props) {
-  const [value,   setValue]    = useState('');
+  const [value,   setValueRaw] = useState('');
+  const [cursor,  setCursorRaw] = useState(0);
   const [history, setHistory]  = useState<string[]>([]);
   const [histIdx, setHistIdx]  = useState(-1);
   const [cursorOn, setCursorOn] = useState(true);
   const [suggestIdx, setSuggestIdx] = useState(0);
+
+  // Wrapped setValue that keeps cursor sane when value mutates externally
+  // (history navigation, slash-command completion, paste insertion).
+  function setValue(v: string | ((p: string) => string)) {
+    setValueRaw(prev => {
+      const next = typeof v === 'function' ? (v as (p: string) => string)(prev) : v;
+      // If the new value is shorter than the old cursor pos, clamp to end.
+      // Most external setValue callers want cursor at end-of-text.
+      setCursorRaw(next.length);
+      return next;
+    });
+  }
+
 
   // Command-suggestion dropdown is visible when the input starts with "/"
   // and the user has not yet typed a space (i.e. they're still typing the
@@ -88,12 +102,21 @@ export default function InputBar({
     return `[Pasted ${lines} line${lines === 1 ? '' : 's'} #${++pasteSeq}]`;
   }
 
+  function insertAtCursor(text: string) {
+    setValueRaw(v => {
+      const c = Math.min(cursor, v.length);
+      const next = v.slice(0, c) + text + v.slice(c);
+      setCursorRaw(c + text.length);
+      return next;
+    });
+  }
+
   function insertPaste(raw: string) {
     // Normalize newlines so terminals that send \r\n don't break the count
     const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const marker = buildMarker(normalized);
     pastesRef.current.set(marker, { id: marker, marker, text: normalized });
-    setValue(v => v + marker);
+    insertAtCursor(marker);
   }
 
   function expandPastes(input: string): string {
@@ -157,10 +180,59 @@ export default function InputBar({
         insertPaste(candidate);
         return;
       }
-      // Fallthrough: short multi-line paste, just inline it.
-      setValue(v => v + candidate.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
+      // Fallthrough: short multi-line paste, just inline it at cursor.
+      insertAtCursor(candidate.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
       return;
     }
+
+    // ── Bash-style line keybinds ───────────────────────────────────────
+    // Shift+Enter / Ctrl+J: insert a literal newline instead of submitting.
+    if ((key.shift && key.return) || (key.ctrl && input === 'j')) {
+      insertAtCursor('\n');
+      return;
+    }
+    // Ctrl+U: clear the entire input.
+    if (key.ctrl && input === 'u') {
+      pastesRef.current.clear();
+      setValue('');
+      return;
+    }
+    // Ctrl+W: delete the previous word (or full paste marker at the tail).
+    if (key.ctrl && input === 'w') {
+      setValueRaw(v => {
+        const c = Math.min(cursor, v.length);
+        // If a paste marker ends at the cursor, remove it whole.
+        for (const marker of pastesRef.current.keys()) {
+          if (v.slice(0, c).endsWith(marker)) {
+            pastesRef.current.delete(marker);
+            const next = v.slice(0, c - marker.length) + v.slice(c);
+            setCursorRaw(c - marker.length);
+            return next;
+          }
+        }
+        // Otherwise, trailing whitespace + run of non-whitespace.
+        let end = c;
+        let start = c;
+        while (start > 0 && /\s/.test(v[start - 1]!)) start--;
+        while (start > 0 && !/\s/.test(v[start - 1]!)) start--;
+        const next = v.slice(0, start) + v.slice(end);
+        setCursorRaw(start);
+        return next;
+      });
+      return;
+    }
+    // Ctrl+A: cursor to start.
+    if (key.ctrl && input === 'a') { setCursorRaw(0); return; }
+    // Ctrl+E: cursor to end.
+    if (key.ctrl && input === 'e') { setCursorRaw(value.length); return; }
+    // Ctrl+L: clear screen via registry.
+    if (key.ctrl && input === 'l') {
+      cmdCtx?.clearScreen();
+      return;
+    }
+    // Left / Right arrow: move cursor.
+    if (key.leftArrow)  { setCursorRaw(c => Math.max(0, c - 1)); return; }
+    if (key.rightArrow) { setCursorRaw(c => Math.min(value.length, c + 1)); return; }
 
     // Slash-command suggestion dropdown: hijack Up/Down/Tab while visible.
     if (showSuggest && suggestions.length > 0) {
@@ -168,7 +240,11 @@ export default function InputBar({
       if (key.downArrow) { setSuggestIdx(i => (i + 1) % suggestions.length); return; }
       if (key.tab) {
         const picked = suggestions[suggestIdx];
-        if (picked) setValue(picked.slash + ' ');
+        if (picked) {
+          const completed = picked.slash + ' ';
+          setValueRaw(completed);
+          setCursorRaw(completed.length);
+        }
         return;
       }
     }
@@ -218,20 +294,29 @@ export default function InputBar({
     }
 
     if (key.backspace || key.delete) {
-      // If the cursor is at the end and the tail is a paste marker,
-      // remove the entire marker (and its stored content) in one keypress.
-      setValue(v => {
+      // Delete the character to the LEFT of the cursor. If the segment
+      // ending at the cursor matches a paste marker, remove the entire
+      // marker (and its stored content) in one keypress.
+      setValueRaw(v => {
+        const c = Math.min(cursor, v.length);
+        if (c === 0) return v;
         for (const marker of pastesRef.current.keys()) {
-          if (v.endsWith(marker)) {
+          if (v.slice(0, c).endsWith(marker)) {
             pastesRef.current.delete(marker);
-            return v.slice(0, -marker.length);
+            const next = v.slice(0, c - marker.length) + v.slice(c);
+            setCursorRaw(c - marker.length);
+            return next;
           }
         }
-        return v.slice(0, -1);
+        const next = v.slice(0, c - 1) + v.slice(c);
+        setCursorRaw(c - 1);
+        return next;
       });
       return;
     }
-    if (input && !key.ctrl && !key.meta) { setValue(v => v + input); }
+    if (input && !key.ctrl && !key.meta) {
+      insertAtCursor(input);
+    }
   });
 
   // ── Confirmation dialog ──────────────────────────────────────────────────
@@ -285,8 +370,41 @@ export default function InputBar({
     ? (stalled ? theme.borderError : theme.borderWarn)
     : error ? theme.borderError : theme.border;
 
-  // Render the value with paste markers highlighted differently.
-  const segments = renderValueWithPastes(value, pastesRef.current);
+  // Multi-line rendering: split the value at \n boundaries and emit one row
+  // per logical line. The prompt arrow only decorates the first line; later
+  // lines get a 2-space indent so they visually align under the typed text.
+  // The cursor block is drawn at its exact position by splitting whichever
+  // line contains it into (before|cursor|after).
+  const lines = value.length === 0 ? [''] : value.split('\n');
+  // Map cursor (absolute index in value) to (lineIdx, colIdx).
+  let cursorLine = 0;
+  let cursorCol  = 0;
+  {
+    let remaining = Math.min(cursor, value.length);
+    for (let i = 0; i < lines.length; i++) {
+      const lineLen = lines[i]!.length;
+      if (remaining <= lineLen) { cursorLine = i; cursorCol = remaining; break; }
+      remaining -= lineLen + 1; // +1 for the consumed \n
+    }
+  }
+
+  function renderLine(line: string, idx: number, isCursorLine: boolean): JSX.Element[] {
+    const reKey = (els: JSX.Element[], prefix: string) =>
+      els.map((el, i) => cloneElement(el, { key: `${prefix}-${idx}-${i}` }));
+    const segs = reKey(renderValueWithPastes(line, pastesRef.current), 's');
+    if (!isCursorLine || streaming || !cursorOn) {
+      return segs.length ? segs : [<Text key={`empty-${idx}`}> </Text>];
+    }
+    // Split at cursor column. Each half is rendered through the same
+    // paste-aware helper so marker styling is preserved.
+    const before = line.slice(0, cursorCol);
+    const after  = line.slice(cursorCol);
+    return [
+      ...reKey(renderValueWithPastes(before, pastesRef.current), 'b'),
+      <Text key={`c-${idx}`} color={theme.secondary}>█</Text>,
+      ...reKey(renderValueWithPastes(after, pastesRef.current), 'a'),
+    ];
+  }
 
   return (
     <Box flexDirection="column">
@@ -323,13 +441,18 @@ export default function InputBar({
         </Box>
       )}
 
-      <Box paddingX={1} borderStyle="round" borderColor={borderColor}>
-        {streaming
-          ? <Spinner color={stalled ? theme.error : theme.warning} />
-          : <Text color={theme.secondary}>›</Text>}
-        <Text> </Text>
-        {segments}
-        {!streaming && cursorOn && <Text color={theme.secondary}>█</Text>}
+      <Box flexDirection="column" paddingX={1} borderStyle="round" borderColor={borderColor}>
+        {lines.map((line, idx) => (
+          <Box key={`l-${idx}`}>
+            {idx === 0
+              ? (streaming
+                  ? <Spinner color={stalled ? theme.error : theme.warning} />
+                  : <Text color={theme.secondary}>›</Text>)
+              : <Text>  </Text>}
+            <Text> </Text>
+            {renderLine(line, idx, idx === cursorLine)}
+          </Box>
+        ))}
       </Box>
     </Box>
   );
