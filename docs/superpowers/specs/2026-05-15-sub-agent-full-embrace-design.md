@@ -123,6 +123,8 @@ This is the read barrier. `output` is never read without `status` being confirme
 
 `sub-agent-runner.ts` must write `output` and `status` atomically in a single `UPDATE` statement (not two separate calls). This is the paired write-side fix.
 
+**DB isolation level:** The read must execute at **SERIALIZABLE** isolation (SQLite: wrap in `BEGIN IMMEDIATE … COMMIT`). READ COMMITTED is not sufficient — a concurrent write can still land between the status check and any downstream operation in the same logical read. A single-statement SELECT is fine for the read itself; the isolation requirement applies if the implementer ever wraps read+write in a transaction (e.g. a check-then-update pattern). For the current single-statement read, `BEGIN IMMEDIATE` on the write side in `sub-agent-runner.ts` is the correct pairing.
+
 Registered alongside `run_subtask` in `src/tools/manifest.ts`. No schema change needed — `output` and `status` already exist in the `tasks` table.
 
 ---
@@ -155,15 +157,17 @@ Each step in a parallel batch receives its own deep-cloned snapshot of `priorCon
 
 **Unhandled rejection fix:**
 
-Each step call is wrapped in `.catch()` before entering `Promise.all()` so a single step failure cannot reject the entire batch:
+Each step call uses two `.catch()` layers before entering `Promise.all()`. The inner catch handles `runStep()` failures; the outer catch handles the case where `failedStepResult()` itself throws (malformed step object, serialization error, etc.):
 
 ```typescript
 Promise.all(batch.map(step =>
-  runStep(step, contextSnapshot).catch(err => failedStepResult(step, err))
+  runStep(step, contextSnapshot)
+    .catch(err => failedStepResult(step, err))
+    .catch(err => ({ ok: false, step: step.id, error: 'failedStepResult threw', raw: String(err) }))
 ))
 ```
 
-`failedStepResult()` returns a structured failure object that `mergeResults()` can handle and annotate. Individual failures are logged to Hive Mind as `subtask_failed`.
+`failedStepResult()` must be a **pure synchronous function** — no async operations, no DB writes, no external calls. This makes the outer `.catch()` a true last-resort fallback rather than a routine path. Individual failures are logged to Hive Mind as `subtask_failed`.
 
 **Before:**
 ```
@@ -183,6 +187,8 @@ snapshot(priorContext)
 ### Global concurrency limit
 
 A per-call cap of 6 is not a global limit. Add `SUB_AGENT_MAX_CONCURRENT` env var (default: `20`). Before dispatching a parallel batch, check an in-process counter (same pattern as `background-tasks.ts`). If `activeConcurrentSubAgents >= SUB_AGENT_MAX_CONCURRENT`, the batch falls back to sequential execution and logs a Hive Mind warning event (`subtask_global_limit_hit`). This is an emergency brake, not a queue — requests are not dropped, just serialized.
+
+**Process-locality caveat:** The in-process counter enforces `SUB_AGENT_MAX_CONCURRENT` within a **single process only**. In multi-instance deployments (PM2 cluster mode, horizontal scale, multi-container), each process has its own counter and the cap becomes per-instance rather than global. For current single-process deployments this is sufficient. If multi-instance is ever added, replace the in-process counter with a Redis `INCR`/`DECR` on a TTL-keyed counter (`subtask:active:count`) — the surrounding logic is unchanged, only the counter implementation swaps out.
 
 ---
 
