@@ -4876,6 +4876,49 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     return c.body(a.content);
   });
 
+  // New-tab artifact viewer — opened by the ⧉ button in the /canvas tab.
+  // Returns a trusted wrapper page that embeds the artifact in a sandboxed
+  // iframe via `srcdoc` (no tokened URL reaches artifact code — see the
+  // 2026-05-15 canvas design spec §2). `?token=` on THIS url is safe: the
+  // sandboxed iframe has no allow-same-origin, so artifact script cannot read
+  // this wrapper's location.
+  app.get('/api/canvas/artifact/:id/view', async (c) => {
+    const { getArtifact, withCspMeta, escapeHtmlAttr, escapeHtmlText } =
+      await import('../skills/canvas');
+    const a = getArtifact(c.req.param('id'));
+    if (!a) return c.text('not found', 404);
+
+    c.header('Content-Type', 'text/html; charset=utf-8');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('Content-Security-Policy', "frame-ancestors 'none'");
+
+    // srcdoc is HTML-only; other artifact types get a graceful message.
+    if (a.type !== 'html') {
+      return c.body(
+        '<!doctype html><html><head><meta charset="utf-8">' +
+        '<title>Canvas artifact</title></head>' +
+        '<body style="margin:0;height:100vh;display:flex;align-items:center;' +
+        'justify-content:center;font-family:system-ui,sans-serif;' +
+        'background:#0a0e1a;color:#cbd5e1">' +
+        '<div>Preview unavailable for artifact type "' +
+        escapeHtmlText(a.type) + '".</div></body></html>',
+      );
+    }
+
+    // order matters: inject the CSP <meta> first, THEN attr-escape for srcdoc="..."
+    const srcdoc = escapeHtmlAttr(withCspMeta(a.content));
+    return c.body(
+      '<!doctype html><html><head><meta charset="utf-8">' +
+      '<title>' + escapeHtmlText(a.title || 'Canvas artifact') + '</title>' +
+      '<style>html,body{margin:0;height:100%}' +
+      'iframe{border:0;display:block;width:100vw;height:100vh}</style>' +
+      '</head><body>' +
+      '<iframe sandbox="allow-scripts" srcdoc="' + srcdoc + '"></iframe>' +
+      '</body></html>',
+    );
+  });
+
   // POST /api/tools/execute — internal endpoint for out-of-process tool calls
   // (Gemini Live voice relay, LiveKit agent). 10s hard timeout; always returns
   // HTTP 200 so the caller receives a valid function response even on timeout/error.
