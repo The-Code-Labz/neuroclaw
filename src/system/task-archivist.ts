@@ -6,6 +6,7 @@ const ARCHIVE_AGE_MS    = 24 * 60 * 60 * 1000; // 24 hours
 const SWEEP_INTERVAL_MS = 30 * 60 * 1000;       // 30 minutes
 
 let isRunning = false;
+let archivistTimer: NodeJS.Timeout | null = null;
 
 async function sweep(): Promise<void> {
   if (isRunning) return;
@@ -49,7 +50,11 @@ async function sweep(): Promise<void> {
 }
 
 export function startTaskArchivist(): void {
-  void sweep(); // immediate run on startup
-  setInterval(() => void sweep(), SWEEP_INTERVAL_MS);
+  if (archivistTimer) {
+    logger.warn('task-archivist: scheduler already running — skipping duplicate start');
+    return;
+  }
+  void sweep();
+  archivistTimer = setInterval(() => void sweep(), SWEEP_INTERVAL_MS);
   logger.info('task-archivist: started (24h threshold, 30-min interval)');
 }
