@@ -84,6 +84,7 @@ export type HiveAction =
   | 'user_note_added'
   | 'user_note_deleted'
   | 'agent_notified_user'
+  | 'agent_image_sent'
   | 'user_dismissed_notification'
   | 'alert_sent'
   | 'task_health_alert'
@@ -95,10 +96,19 @@ export type HiveAction =
   | 'orphaned_doing_task_requeued'
   | 'archon_task_started'
   | 'archon_task_reviewed'
+  | 'agent_introduced'
+  | 'tasks_archived'
   | 'subtask_started'
   | 'subtask_triage'
   | 'subtask_complete'
-  | 'subtask_failed';
+  | 'subtask_failed'
+  | 'subtask_global_limit_hit'
+  | 'subtask_overflow_sequential'
+  // NC Broker / MCP supervisor lifecycle (see src/mcp/mcpSpawner.ts)
+  | 'mcp_spawned'
+  | 'mcp_exited'
+  | 'mcp_rotation_applied'
+  | 'mcp_rotation_failed';
 
 export interface HiveEvent {
   id:         string;
