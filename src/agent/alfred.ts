@@ -38,7 +38,7 @@ import { classifyRoute } from '../system/router';
 import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
-import { decomposeTask, mergeResults } from '../system/decomposer';
+import { decomposeTask, mergeResults, type TaskStep } from '../system/decomposer';
 import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
 import { buildComposioOpenAiTools, dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
@@ -1272,6 +1272,26 @@ export async function chatStream(
   return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId);
 }
 
+// ── Parallel step execution helpers ──────────────────────────────────────────
+
+// Process-local counter for SUB_AGENT_MAX_CONCURRENT.
+// In multi-instance deployments (PM2 cluster, multi-container), replace with
+// a Redis INCR/DECR on a TTL-keyed counter for distributed enforcement.
+let _activeOrchSteps = 0;
+
+// Pure synchronous helper — return type is NOT Promise<...>.
+// MUST stay synchronous: a unit test asserting
+//   !(failedStepResult(...) instanceof Promise)
+// guards against accidental async drift. If this function ever grows to need
+// async work (logging, DB writes), move that work outside this function.
+function failedStepResult(step: TaskStep, err: unknown): { task: string; agent: string; result: string } {
+  return {
+    task:   step.task,
+    agent:  step.agent,
+    result: `[step failed: ${String(err instanceof Error ? err.message : err)}]`,
+  };
+}
+
 // ── Multi-agent orchestration ─────────────────────────────────────────────────
 
 /**
@@ -1363,18 +1383,23 @@ export async function orchestrateMultiAgent(
     }
 
     const stepResults: Array<{ task: string; agent: string; result: string }> = [];
+    const BATCH_CAP     = 6;
+    const totalSteps    = decomp.steps.length;
+    const maxConcurrent = config.subAgent.maxConcurrent;
 
-    for (let i = 0; i < decomp.steps.length; i++) {
-      const step      = decomp.steps[i];
+    // runStep: runs one step and returns its result. Receives a pre-built
+    // context string so the caller controls whether prior-group results are
+    // included (parallel batches snapshot context before dispatch; sequential
+    // groups rebuild after each step for within-group chaining).
+    const runStep = async (
+      step: TaskStep,
+      globalIdx: number,
+      ctx: string,
+    ): Promise<{ task: string; agent: string; result: string }> => {
       const stepAgent = getAgentByName(step.agent) ?? alfred;
+      await onMeta?.({ type: 'step_start', stepIndex: globalIdx, task: step.task, agentName: stepAgent.name });
 
-      await onMeta?.({ type: 'step_start', stepIndex: i, task: step.task, agentName: stepAgent.name });
-
-      let stepResult  = '';
-      const stepSess  = createSession(stepAgent.id, `Step ${i + 1}: ${step.task.slice(0, 50)}`);
-
-      // Goal ancestry: link this step task to the parent so child agents
-      // working on it can be traced back to the originating user goal.
+      const stepSess = createSession(stepAgent.id, `Step ${globalIdx + 1}: ${step.task.slice(0, 50)}`);
       if (parentTaskId) {
         try {
           await createTask(step.task.slice(0, 80), {
@@ -1383,41 +1408,113 @@ export async function orchestrateMultiAgent(
             sessionId:      stepSess,
             parent_task_id: parentTaskId,
           });
-        } catch {
-          // best-effort — don't block the step if task tracking trips
+        } catch { /* best-effort — don't block the step if task tracking trips */ }
+      }
+
+      let stepResult = '';
+      await chatStream(
+        ctx, stepSess,
+        async (chunk) => {
+          stepResult += chunk;
+          await onMeta?.({ type: 'step_chunk', stepIndex: globalIdx, agentName: stepAgent.name, content: chunk });
+        },
+        stepAgent.system_prompt ?? '', stepAgent.id, undefined, undefined, undefined, runId,
+      );
+
+      await onMeta?.({ type: 'step_done', stepIndex: globalIdx, agentName: stepAgent.name });
+      logHive(
+        'multi_agent_step',
+        `Step ${globalIdx + 1}/${totalSteps}: "${step.task.slice(0, 60)}" by ${stepAgent.name}`,
+        stepAgent.id, { stepIndex: globalIdx, chars: stepResult.length }, runId,
+      );
+      return { task: step.task, agent: stepAgent.name, result: stepResult };
+    };
+
+    // Group consecutive steps by parallel flag
+    interface StepGroup { parallel: boolean; steps: TaskStep[] }
+    const groups: StepGroup[] = [];
+    for (const step of decomp.steps) {
+      const last = groups[groups.length - 1];
+      if (last && last.parallel === (step.parallel ?? false)) { last.steps.push(step); }
+      else groups.push({ parallel: step.parallel ?? false, steps: [step] });
+    }
+
+    let globalIdx = 0;
+
+    for (const group of groups) {
+      const batchSteps = group.steps.slice(0, BATCH_CAP);
+      const overflow   = group.steps.slice(BATCH_CAP);
+
+      if (!group.parallel || batchSteps.length === 1) {
+        // Sequential group: rebuild context after each step so within-group
+        // results are visible to later steps in the same group.
+        for (const step of batchSteps) {
+          const ctx = stepResults.length > 0
+            ? `Context from previous steps:\n${stepResults.map(r => `${r.agent}: ${r.result.slice(0, 600)}`).join('\n\n')}\n\n---\n\nYour task: ${step.task}`
+            : step.task;
+          const result = await runStep(step, globalIdx++, ctx)
+            .catch(err => failedStepResult(step, err));
+          stepResults.push(result);
+        }
+      } else {
+        // Parallel group: snapshot priorContext ONCE before dispatch so all
+        // steps in this batch see the same context (steps within the batch
+        // are independent; they must not observe each other's in-flight writes).
+        const priorSnapshot = stepResults.length > 0
+          ? `Context from previous steps:\n${stepResults.map(r => `${r.agent}: ${r.result.slice(0, 600)}`).join('\n\n')}\n\n---\n\nYour task: `
+          : '';
+
+        if (_activeOrchSteps + batchSteps.length > maxConcurrent) {
+          // Global limit hit — serialize instead of dropping
+          logHive('subtask_global_limit_hit',
+            `Concurrent limit (${maxConcurrent}) hit — serializing batch of ${batchSteps.length}`,
+            alfredId, { limit: maxConcurrent, batchSize: batchSteps.length }, runId,
+          );
+          for (const step of batchSteps) {
+            const ctx = priorSnapshot ? priorSnapshot + step.task : step.task;
+            const result = await runStep(step, globalIdx++, ctx)
+              .catch(err => failedStepResult(step, err));
+            stepResults.push(result);
+          }
+        } else {
+          // Assign all indices before dispatch — prevents index mutation races
+          const startIdx = globalIdx;
+          globalIdx += batchSteps.length;
+          _activeOrchSteps += batchSteps.length;
+          try {
+            const results = await Promise.all(
+              batchSteps.map((step, i) => {
+                const ctx = priorSnapshot ? priorSnapshot + step.task : step.task;
+                return runStep(step, startIdx + i, ctx)
+                  .catch(err => failedStepResult(step, err))
+                  // Second catch: guards against failedStepResult() itself throwing.
+                  // failedStepResult() is pure synchronous so this should never fire;
+                  // it exists as a last-resort safety net for Promise.all().
+                  .catch(err => ({ task: step.task, agent: step.agent, result: `[failedStepResult threw: ${String(err)}]` }));
+              }),
+            );
+            stepResults.push(...results);
+          } finally {
+            _activeOrchSteps -= batchSteps.length;
+          }
         }
       }
 
-      // Build task message with context from prior steps
-      const context = stepResults.length > 0
-        ? `Context from previous steps:\n${stepResults.map(r => `${r.agent}: ${r.result.slice(0, 600)}`).join('\n\n')}\n\n---\n\nYour task: ${step.task}`
-        : step.task;
-
-      await chatStream(
-        context,
-        stepSess,
-        async (chunk) => {
-          stepResult += chunk;
-          await onMeta?.({ type: 'step_chunk', stepIndex: i, agentName: stepAgent.name, content: chunk });
-        },
-        stepAgent.system_prompt ?? '',
-        stepAgent.id,
-        undefined,
-        undefined,
-        undefined,
-        runId,
-      );
-
-      stepResults.push({ task: step.task, agent: stepAgent.name, result: stepResult });
-      await onMeta?.({ type: 'step_done', stepIndex: i, agentName: stepAgent.name });
-
-      logHive(
-        'multi_agent_step',
-        `Step ${i + 1}/${decomp.steps.length}: "${step.task.slice(0, 60)}" by ${stepAgent.name}`,
-        stepAgent.id,
-        { stepIndex: i, chars: stepResult.length },
-        runId,
-      );
+      // Steps beyond BATCH_CAP run sequentially and are annotated in Hive Mind
+      if (overflow.length > 0) {
+        logHive('subtask_overflow_sequential',
+          `Batch cap (${BATCH_CAP}) exceeded — ${overflow.length} step(s) serialized`,
+          alfredId, { overflow: overflow.length }, runId,
+        );
+        for (const step of overflow) {
+          const ctx = stepResults.length > 0
+            ? `Context from previous steps:\n${stepResults.map(r => `${r.agent}: ${r.result.slice(0, 600)}`).join('\n\n')}\n\n---\n\nYour task: ${step.task}`
+            : step.task;
+          const result = await runStep(step, globalIdx++, ctx)
+            .catch(err => failedStepResult(step, err));
+          stepResults.push(result);
+        }
+      }
     }
 
     // Merge all step results into a final cohesive response
