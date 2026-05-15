@@ -4,7 +4,8 @@
   "description": "NeuroClaw v1 — multi-agent registry, delegation, task assignment, and local dashboard",
   "type": "commonjs",
   "bin": {
-    "nclaw": "dist/cli-code.js"
+    "nclaw": "dist/cli-code.js",
+    "nc-broker": "bin/nc-broker"
   },
   "scripts": {
     "dev": "tsx watch src/index.ts",
@@ -20,6 +21,11 @@
     "start": "node dist/index.js",
     "check:claude": "tsx src/diagnostics/claude-check.ts",
     "check:memory": "tsx src/diagnostics/memory-check.ts",
+    "doctor": "tsx src/doctor/index.ts",
+    "doctor:fix": "tsx src/doctor/index.ts --fix",
+    "broker:bootstrap": "node bin/nc-broker bootstrap",
+    "broker:status": "node bin/nc-broker keyring-status",
+    "test:broker": "tsx tests/broker/run-all.ts",
     "bot:discord": "tsx src/integrations/discord-bot.ts",
     "bot:discord:watch": "tsx watch src/integrations/discord-bot.ts",
     "pydantic:install": "cd pydantic-agents && python -m venv .venv && .venv/bin/pip install -r requirements.txt",
@@ -30,11 +36,12 @@
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
     "@anthropic-ai/sdk": "^0.91.1",
-    "@composio/core": "^0.8.1",
+    "@composio/core": "^0.10.0",
     "@discordjs/opus": "^0.10.0",
     "@discordjs/voice": "^0.19.2",
     "@google/genai": "^2.0.1",
     "@hono/node-server": "^1.12.0",
+    "@infisical/sdk": "^5.0.2",
     "@mozilla/readability": "^0.6.0",
     "better-sqlite3": "^11.1.2",
     "discord.js": "^14.26.4",

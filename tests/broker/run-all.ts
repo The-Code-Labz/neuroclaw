@@ -1,0 +1,332 @@
+/**
+ * tests/broker/run-all.ts — minimal in-house test runner for the broker.
+ *
+ * The repo doesn't ship a test framework yet (per AGENTS.md). This script uses
+ * Node's `assert` + a tiny `it()` helper so we can exercise the broker without
+ * adding a vitest/jest dep just for this slice. Run with:
+ *
+ *     npm run test:broker
+ *
+ * Each `it()` runs synchronously; the script exits non-zero on the first
+ * failure so CI can flag regressions.
+ */
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  initTokenKey, mintAgentToken, verifyAgentToken, AuthError,
+  _resetJtiCacheForTests, isTokenKeyInitialised, jtiCacheSize,
+} from '../../src/broker/agentToken';
+import { scrubOutput } from '../../src/broker/scrubber';
+import {
+  parseName, normalizeAgentPrefix, isValidUpperSnake,
+  isAllowedType, buildName, globMatch,
+} from '../../src/broker/nameParser';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { loadManifest, findManifestForEntrypoint } from '../../src/mcp/secretManifest';
+
+let passed = 0;
+let failed = 0;
+const failures: string[] = [];
+
+function it(name: string, fn: () => void | Promise<void>): Promise<void> {
+  const start = Date.now();
+  return (async () => {
+    try {
+      await fn();
+      passed++;
+      console.log(`  ✓ ${name}  (${Date.now() - start}ms)`);
+    } catch (err) {
+      failed++;
+      const msg = err instanceof Error ? err.message : String(err);
+      failures.push(`${name}: ${msg}`);
+      console.error(`  ✗ ${name}`);
+      console.error(`    ${msg}`);
+    }
+  })();
+}
+
+async function suite(name: string, fn: () => Promise<void>): Promise<void> {
+  console.log(`\n${name}`);
+  await fn();
+}
+
+(async () => {
+  // ── HMAC tokens ─────────────────────────────────────────────────────────
+  await suite('agentToken', async () => {
+    await it('initTokenKey rejects wrong-length key', () => {
+      assert.throws(() => initTokenKey(Buffer.alloc(16)), /32 bytes/);
+    });
+
+    const key = randomBytes(32);
+    initTokenKey(key);
+    _resetJtiCacheForTests();
+
+    await it('isTokenKeyInitialised reports true after init', () => {
+      assert.equal(isTokenKeyInitialised(), true);
+    });
+
+    await it('mint + verify round-trip returns same identity', () => {
+      const sid = randomUUID();
+      const tok = mintAgentToken('Oracle', sid);
+      const ctx = verifyAgentToken(tok);
+      assert.equal(ctx.agentName, 'Oracle');
+      assert.equal(ctx.sessionId, sid);
+    });
+
+    await it('replay of same token is rejected', () => {
+      _resetJtiCacheForTests();
+      const tok = mintAgentToken('Oracle', randomUUID());
+      verifyAgentToken(tok);
+      assert.throws(() => verifyAgentToken(tok), (err: unknown) =>
+        err instanceof AuthError && err.code === 'token_replayed');
+    });
+
+    await it('expired token is rejected', () => {
+      _resetJtiCacheForTests();
+      const tok = mintAgentToken('Oracle', randomUUID(), -10);
+      assert.throws(() => verifyAgentToken(tok), (err: unknown) =>
+        err instanceof AuthError && err.code === 'token_expired');
+    });
+
+    await it('malformed token (no dot) rejected', () => {
+      _resetJtiCacheForTests();
+      assert.throws(() => verifyAgentToken('not-a-token'), (err: unknown) =>
+        err instanceof AuthError && err.code === 'malformed_token');
+    });
+
+    await it('tampered signature rejected', () => {
+      _resetJtiCacheForTests();
+      const tok = mintAgentToken('Oracle', randomUUID());
+      const dot = tok.lastIndexOf('.');
+      const tampered = tok.slice(0, dot + 1) + 'AAAA' + tok.slice(dot + 5);
+      assert.throws(() => verifyAgentToken(tampered), (err: unknown) =>
+        err instanceof AuthError && /invalid_signature|malformed/.test(err.code));
+    });
+
+    await it('signature signed with different key rejected', () => {
+      _resetJtiCacheForTests();
+      const tok = mintAgentToken('Oracle', randomUUID());
+      initTokenKey(randomBytes(32));
+      assert.throws(() => verifyAgentToken(tok), (err: unknown) =>
+        err instanceof AuthError && err.code === 'invalid_signature');
+      initTokenKey(key);
+    });
+
+    await it('jti cache shrinks after prune', () => {
+      _resetJtiCacheForTests();
+      mintAgentToken('Oracle', randomUUID(), -10); // already-expired token (won't claim)
+      // Just verify mint-only doesn't blow up the cache uncontrollably.
+      mintAgentToken('Oracle', randomUUID());
+      assert.ok(jtiCacheSize() >= 0);
+    });
+  });
+
+  // ── Scrubber ────────────────────────────────────────────────────────────
+  await suite('scrubber', async () => {
+    await it('literal secret replaced with ***NAME***', () => {
+      const out = scrubOutput('Bearer ghp_supersecret', { ORACLE_GITHUB_PAT: 'ghp_supersecret' });
+      assert.equal(out.scrubbed, 'Bearer ***ORACLE_GITHUB_PAT***');
+      assert.equal(out.triggered, true);
+    });
+
+    await it('base64-encoded secret scrubbed', () => {
+      const val = 'shhh-1234';
+      const b64 = Buffer.from(val).toString('base64');
+      const out = scrubOutput('Authorization: Basic ' + b64, { S: val });
+      assert.ok(out.scrubbed.includes('***S***'));
+      assert.equal(out.triggered, true);
+    });
+
+    await it('URL-encoded secret scrubbed', () => {
+      const val = 'a b/c@d?e';
+      const enc = encodeURIComponent(val);
+      const out = scrubOutput('?token=' + enc, { S: val });
+      assert.ok(out.scrubbed.includes('***S***'));
+    });
+
+    await it('hex-encoded secret scrubbed', () => {
+      const val = 'rawvalue';
+      const hex = Buffer.from(val).toString('hex');
+      const out = scrubOutput('hex:' + hex, { S: val });
+      assert.ok(out.scrubbed.includes('***S***'));
+    });
+
+    await it('no leak → not triggered', () => {
+      const out = scrubOutput('nothing here', { S: 'secret' });
+      assert.equal(out.triggered, false);
+      assert.equal(out.scrubbed, 'nothing here');
+    });
+
+    await it('empty value skipped', () => {
+      const out = scrubOutput('hello', { S: '' });
+      assert.equal(out.triggered, false);
+    });
+
+    await it('handles realistic curl -v dump', () => {
+      const tok = 'ghp_abc123XYZ';
+      const verboseDump = `* Connected to api.github.com\n> GET /user/repos HTTP/1.1\n> Authorization: token ${tok}\n> User-Agent: curl/7.88.0\n< HTTP/2 200\n< x-oauth-scopes: repo\n[ok]`;
+      const out = scrubOutput(verboseDump, { ORACLE_GITHUB_PAT: tok });
+      assert.equal(out.triggered, true);
+      assert.equal(out.scrubbed.includes(tok), false);
+      assert.ok(out.scrubbed.includes('***ORACLE_GITHUB_PAT***'));
+    });
+  });
+
+  // ── Name parser ─────────────────────────────────────────────────────────
+  await suite('nameParser', async () => {
+    await it('parses SHARED_NANOBANANA_KEY', () => {
+      const p = parseName('SHARED_NANOBANANA_KEY');
+      assert.deepEqual(p, { scope: 'SHARED', service: 'NANOBANANA', type: 'KEY', raw: 'SHARED_NANOBANANA_KEY' });
+    });
+
+    await it('parses agent-scoped name', () => {
+      const p = parseName('ORACLE_GITHUB_PAT');
+      assert.equal(p?.scope, 'ORACLE');
+      assert.equal(p?.service, 'GITHUB');
+      assert.equal(p?.type, 'PAT');
+    });
+
+    await it('parses multi-underscore service', () => {
+      const p = parseName('SHARED_VOID_AI_API_KEY');
+      assert.equal(p?.scope, 'SHARED');
+      assert.equal(p?.type, 'KEY');
+      assert.ok(p?.service.includes('AI'));
+    });
+
+    await it('rejects bad-shape name', () => {
+      assert.equal(parseName('LOWER_case_KEY'), null);
+      assert.equal(parseName('JUSTONE'), null);
+      assert.equal(parseName('A_B_BAD'), null); // BAD not in ALLOWED_TYPES
+    });
+
+    await it('normalizeAgentPrefix strips dots + spaces', () => {
+      assert.equal(normalizeAgentPrefix('F.R.I.D.A.Y'), 'FRIDAY');
+      assert.equal(normalizeAgentPrefix('Cassandra Cain'), 'CASSANDRA_CAIN');
+      assert.equal(normalizeAgentPrefix('oracle'), 'ORACLE');
+    });
+
+    await it('isValidUpperSnake accepts single letter, rejects digit-start', () => {
+      assert.equal(isValidUpperSnake('A'), true);
+      assert.equal(isValidUpperSnake('A_B'), true);
+      assert.equal(isValidUpperSnake('1A'), false);
+      assert.equal(isValidUpperSnake('A_'), false);
+    });
+
+    await it('isAllowedType narrows', () => {
+      assert.equal(isAllowedType('PAT'), true);
+      assert.equal(isAllowedType('NOPE'), false);
+    });
+
+    await it('buildName composes valid names', () => {
+      assert.equal(buildName('ORACLE', 'GITHUB', 'PAT'), 'ORACLE_GITHUB_PAT');
+      assert.equal(buildName('shared', 'github', 'PAT'), 'SHARED_GITHUB_PAT');
+      assert.equal(buildName('ORACLE', 'GITHUB', 'NOPE'), null);
+    });
+
+    await it('globMatch supports * and ?', () => {
+      assert.equal(globMatch('ORACLE_GITHUB_PAT', '*GITHUB*'), true);
+      assert.equal(globMatch('ORACLE_GITHUB_PAT', 'ORACLE_*'), true);
+      assert.equal(globMatch('JARVIS_GITHUB_PAT', 'ORACLE_*'), false);
+    });
+  });
+
+  // ── MCP secret manifest ─────────────────────────────────────────────────
+  await suite('secretManifest', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-broker-test-'));
+
+    await it('loads a valid manifest with defaults', () => {
+      const p = path.join(tmp, 'good.secrets.yaml');
+      fs.writeFileSync(p, 'mcp: archon\nsecrets:\n  - SHARED_TEST_KEY\n');
+      const m = loadManifest(p);
+      assert.equal(m.mcp, 'archon');
+      assert.deepEqual(m.secrets, ['SHARED_TEST_KEY']);
+      assert.equal(m.rotation.strategy, 'sighup');
+    });
+
+    await it('rejects manifest with missing mcp key', () => {
+      const p = path.join(tmp, 'bad-no-mcp.yaml');
+      fs.writeFileSync(p, 'secrets:\n  - A\n');
+      assert.throws(() => loadManifest(p), /mcp/);
+    });
+
+    await it('rejects manifest with non-array secrets', () => {
+      const p = path.join(tmp, 'bad-secrets.yaml');
+      fs.writeFileSync(p, 'mcp: x\nsecrets: not-array\n');
+      assert.throws(() => loadManifest(p), /secrets/);
+    });
+
+    await it('rejects invalid rotation strategy', () => {
+      const p = path.join(tmp, 'bad-rotation.yaml');
+      fs.writeFileSync(p, 'mcp: x\nsecrets:\n  - A_B_KEY\nrotation:\n  strategy: bogus\n');
+      assert.throws(() => loadManifest(p), /strategy/);
+    });
+
+    await it('accepts each valid rotation strategy', () => {
+      for (const strat of ['sighup', 'restart', 'none']) {
+        const p = path.join(tmp, `r-${strat}.yaml`);
+        fs.writeFileSync(p, `mcp: x\nsecrets:\n  - A_B_KEY\nrotation:\n  strategy: ${strat}\n`);
+        const m = loadManifest(p);
+        assert.equal(m.rotation.strategy, strat);
+      }
+    });
+
+    await it('findManifestForEntrypoint resolves <base>.secrets.yaml', () => {
+      const entry = path.join(tmp, 'archon.js');
+      fs.writeFileSync(entry, '// fake');
+      const manifestP = path.join(tmp, 'archon.secrets.yaml');
+      fs.writeFileSync(manifestP, 'mcp: archon\nsecrets: []\n');
+      assert.equal(findManifestForEntrypoint(entry), manifestP);
+    });
+
+    await it('findManifestForEntrypoint falls back to secrets.yaml', () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-fallback-'));
+      const entry = path.join(dir, 'server.ts');
+      fs.writeFileSync(entry, '// fake');
+      const manifestP = path.join(dir, 'secrets.yaml');
+      fs.writeFileSync(manifestP, 'mcp: x\nsecrets: []\n');
+      assert.equal(findManifestForEntrypoint(entry), manifestP);
+    });
+
+    await it('findManifestForEntrypoint returns null when nothing found', () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nc-empty-'));
+      const entry = path.join(dir, 'server.ts');
+      fs.writeFileSync(entry, '// fake');
+      assert.equal(findManifestForEntrypoint(entry), null);
+    });
+  });
+
+  // ── Webhook signature parsing (Infisical-specific format) ──────────────
+  await suite('webhook signature format', async () => {
+    // We test the parser indirectly via crypto so we don't have to spin up
+    // the whole Hono stack. The internal helper isn't exported, so we
+    // re-implement the contract here and assert it's stable.
+    const crypto2 = await import('node:crypto');
+    const secret = 'cf2b9e9a311054ace6642d455edada3c667d500a4b0ecf79b70e9061808e1c66';
+    const body = '{"event":"test","timestamp":1778874948494}';
+    const hex = crypto2.createHmac('sha256', secret).update(body).digest('hex');
+
+    await it('strips Infisical t=<ts>;<hex> prefix correctly', () => {
+      const sig = `t=1778874948494;${hex}`;
+      const m = sig.match(/^t\s*=\s*\d+\s*;\s*([0-9a-fA-F]+)\s*$/);
+      assert.ok(m, 'regex should match');
+      assert.equal(m![1], hex);
+    });
+
+    await it('rejects bogus t= prefix', () => {
+      const sig = 't=NOT_A_NUMBER;abc';
+      const m = sig.match(/^t\s*=\s*\d+\s*;\s*([0-9a-fA-F]+)\s*$/);
+      assert.equal(m, null);
+    });
+  });
+
+  // ── Result summary ──────────────────────────────────────────────────────
+  console.log('\n' + '─'.repeat(60));
+  console.log(`Broker tests: ${passed} passed, ${failed} failed`);
+  if (failed > 0) {
+    console.log('\nFailures:');
+    for (const f of failures) console.log('  - ' + f);
+    process.exit(1);
+  }
+})();

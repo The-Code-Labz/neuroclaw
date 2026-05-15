@@ -1,0 +1,111 @@
+# docker-compose.yml — NC Broker storage stack (spec v3 §0.1)
+#
+# Brings up a self-hosted Infisical instance + its Postgres + Redis on the
+# loopback interface. The NC Broker (running in the main NeuroClaw process)
+# talks to it as the secrets storage backend via @infisical/sdk.
+#
+# First-time setup (one-shot, ~3 minutes):
+#
+#   1. cp .env.example .env  (already done)
+#   2. Generate the per-instance Infisical keys:
+#        openssl rand -hex 16   → INFISICAL_ENCRYPTION_KEY    (16 bytes hex)
+#        openssl rand -base64 32 → INFISICAL_AUTH_SECRET
+#        openssl rand -base64 24 → INFISICAL_DB_PASSWORD
+#      Paste them into .env.
+#   3. docker compose up -d infisical
+#   4. Open http://localhost:8222 in a browser, create the admin account.
+#   5. Create a project named "NeuroClaw" (the broker expects this slug — see
+#      NC_BROKER_INFISICAL_PROJECT_ID below).
+#   6. In Project Settings → Access Control → Machine Identities, create a
+#      "broker" identity with Read/Write on all environments. Copy its
+#      universal-auth Client ID + Client Secret into:
+#        NC_BROKER_INFISICAL_CLIENT_ID
+#        NC_BROKER_INFISICAL_CLIENT_SECRET
+#   7. Copy the project ID from the URL (`/projects/<UUID>/...`) into
+#      NC_BROKER_INFISICAL_PROJECT_ID.
+#   8. Set NC_BROKER_STORAGE=infisical in .env.
+#   9. Restart the dashboard.
+#
+# Migration from env-manager:
+#   npm run broker:bootstrap        # if you haven't already
+#   nc-broker migrate-env --dry-run # while NC_BROKER_STORAGE is still env-manager
+#   nc-broker migrate-env --apply   # writes existing .env secrets into Infisical
+#                                   # (the broker /admin/create endpoint is what
+#                                   # actually pipes them through to Infisical
+#                                   # — works either backend)
+#
+# Ports (loopback-only by design — Infisical is NOT exposed to other hosts):
+#   8222  → Infisical Web UI + REST API
+#   (Postgres + Redis stay on the internal Docker network)
+
+services:
+  infisical-db:
+    image: postgres:16-alpine
+    container_name: nc-infisical-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: infisical
+      POSTGRES_PASSWORD: ${INFISICAL_DB_PASSWORD:?missing INFISICAL_DB_PASSWORD in .env}
+      POSTGRES_DB: infisical
+    volumes:
+      - infisical_db_data:/var/lib/postgresql/data
+    networks:
+      - nc-internal
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U infisical -d infisical']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  infisical-redis:
+    image: redis:7-alpine
+    container_name: nc-infisical-redis
+    restart: unless-stopped
+    networks:
+      - nc-internal
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  infisical:
+    # Self-hosted Infisical. Pin to a major version so upgrades are intentional.
+    image: infisical/infisical:v0.94.0-postgres
+    container_name: nc-infisical
+    restart: unless-stopped
+    depends_on:
+      infisical-db:
+        condition: service_healthy
+      infisical-redis:
+        condition: service_healthy
+    environment:
+      # ── Required ─────────────────────────────────────────────────────────
+      ENCRYPTION_KEY: ${INFISICAL_ENCRYPTION_KEY:?missing INFISICAL_ENCRYPTION_KEY in .env}
+      AUTH_SECRET:    ${INFISICAL_AUTH_SECRET:?missing INFISICAL_AUTH_SECRET in .env}
+      DB_CONNECTION_URI: postgresql://infisical:${INFISICAL_DB_PASSWORD}@infisical-db:5432/infisical
+      REDIS_URL: redis://infisical-redis:6379
+      # ── Site URL (browser + SDK both target this) ────────────────────────
+      SITE_URL: ${INFISICAL_SITE_URL:-http://localhost:8222}
+      # ── Telemetry off (self-hosted, single-tenant) ───────────────────────
+      TELEMETRY_ENABLED: 'false'
+    ports:
+      # Loopback ONLY — never expose to 0.0.0.0. Even with the dashboard token
+      # check, the Infisical web UI is a separate auth surface and we don't
+      # want it discoverable.
+      - '127.0.0.1:8222:8080'
+    networks:
+      - nc-internal
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://localhost:8080/api/status || exit 1']
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  infisical_db_data:
+
+networks:
+  nc-internal:
+    driver: bridge
