@@ -13,8 +13,13 @@ export function getDb(): Database.Database {
     initSchema(db);
     runMigrations(db);
     seedDefaultData(db);
-    // Mark any runs that were left in 'running' state from a previous process as interrupted.
-    db.prepare("UPDATE runs SET status='error', error_text='interrupted: server restarted', ended_at=datetime('now') WHERE status='running'").run();
+    // Mark any runs that were left mid-flight from a previous process as dropped.
+    // 'running' and 'detached' both indicate the agent loop was still active when
+    // the process exited — no in-memory state survives a restart, so any partial
+    // output already persisted is all the user gets.
+    db.prepare(
+      "UPDATE runs SET status='dropped', error_text='interrupted: server restarted', ended_at=datetime('now') WHERE status IN ('running','detached','paused')"
+    ).run();
   }
   return db;
 }
@@ -737,6 +742,60 @@ function runMigrations(database: Database.Database): void {
   "ALTER TABLE agents ADD COLUMN voice_provider TEXT DEFAULT 'default'",
   "ALTER TABLE agents ADD COLUMN gemini_live_voice TEXT DEFAULT 'Zephyr'",
   'ALTER TABLE agents ADD COLUMN gemini_tools_enabled INTEGER DEFAULT 1',
+
+  // ── v3.2 (dashboard chat reliability overhaul) ─────────────────────────
+  // Resumable runs: heartbeats, partial output checkpointing, detach-on-
+  // client-disconnect, and per-agent / per-session turn budgets. Status
+  // values 'paused' | 'detached' | 'dropped' added via table-recreation
+  // migration further down (CHECK constraint change requires it).
+  'ALTER TABLE runs ADD COLUMN current_activity TEXT',
+  'ALTER TABLE runs ADD COLUMN last_heartbeat_at TEXT',
+  'ALTER TABLE runs ADD COLUMN partial_output TEXT',
+  'ALTER TABLE runs ADD COLUMN turn_number INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE runs ADD COLUMN detached_at TEXT',
+  // Per-agent turn budgets (soft = checkpoint+pause; hard = stop).
+  // workload_profile picks defaults from WORKLOAD_PRESETS when explicit
+  // soft/hard are null. See src/agent/turn-budget.ts.
+  'ALTER TABLE agents ADD COLUMN max_turns_soft INTEGER',
+  'ALTER TABLE agents ADD COLUMN max_turns_hard INTEGER',
+  "ALTER TABLE agents ADD COLUMN workload_profile TEXT DEFAULT 'normal'",
+  // Per-session override (rare — used when a single conversation needs a
+  // bigger budget than the agent's default).
+  'ALTER TABLE sessions ADD COLUMN max_turns_override INTEGER',
+  'CREATE INDEX IF NOT EXISTS idx_runs_heartbeat ON runs(status, last_heartbeat_at)',
+
+  // ── nc-broker v3 (secrets broker) ───────────────────────────────────────
+  // Canonical agent prefix used by the broker scope resolver. NULL means the
+  // agent has not been registered with a broker prefix yet — the agent will
+  // only be able to access SHARED_* and NEUROCLAW_* secrets until a prefix
+  // is set via /api/broker/admin/agents/:id/prefix.
+  'ALTER TABLE agents ADD COLUMN canonical_prefix TEXT',
+  'CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_canonical_prefix ON agents(canonical_prefix) WHERE canonical_prefix IS NOT NULL',
+  // v3.3: per-agent Composio tool allowlist + per-agent token budget.
+  // composio_tool_allowlist: JSON string[] of glob patterns (e.g. ["GITHUB_*", "SLACK_SEND_MESSAGE"]).
+  //   null = no tool-name filter (all tools from the session surface are eligible).
+  // composio_token_budget:   max Composio tools to inject for this agent.
+  //   null = fall back to COMPOSIO_MAX_TOOLS env var (default 40).
+  'ALTER TABLE agents ADD COLUMN composio_tool_allowlist TEXT',
+  'ALTER TABLE agents ADD COLUMN composio_token_budget INTEGER',
+
+  // ── Skill telemetry (Pillar 3 of MED skill plan) ──────────────────────────
+  // Records every skill-body injection into an agent's system prompt. Passive
+  // — no throttling or warnings, just data. Used by the Skills health view to
+  // surface fire counts, last-used timestamps, and per-tier usage patterns.
+  // Indexed for the common queries (by skill_name, by injected_at).
+  `CREATE TABLE IF NOT EXISTS skill_invocations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_name  TEXT NOT NULL,
+    agent_id    TEXT,
+    session_id  TEXT,
+    tier        TEXT,
+    source      TEXT,
+    injected_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_skill_inv_name ON skill_invocations(skill_name)',
+  'CREATE INDEX IF NOT EXISTS idx_skill_inv_when ON skill_invocations(injected_at)',
+  'CREATE INDEX IF NOT EXISTS idx_skill_inv_agent ON skill_invocations(agent_id, skill_name)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -753,6 +812,27 @@ function runMigrations(database: Database.Database): void {
   } catch {}
   // Patch Alfred's role if it was seeded before this column existed
   database.exec("UPDATE agents SET role = 'orchestrator' WHERE name = 'Alfred' AND role = 'agent'");
+
+  // v3.2: workload profile seeds. Heavy-reasoning agents get bigger turn
+  // budgets; logging / sentinel agents stay light. Idempotent — only nudges
+  // rows whose profile is still NULL or 'normal' so a user's explicit choice
+  // is never stomped.
+  try {
+    database.exec(`
+      UPDATE agents
+         SET workload_profile = 'heavy'
+       WHERE name IN ('Oracle','Jarvis','Lucius','A.S.A.G.I','Da Vinci','Joker')
+         AND (workload_profile IS NULL OR workload_profile = 'normal')
+    `);
+    database.exec(`
+      UPDATE agents
+         SET workload_profile = 'light'
+       WHERE name IN ('Sentinel','LogAnalyst','Tim')
+         AND (workload_profile IS NULL OR workload_profile = 'normal')
+    `);
+  } catch (err) {
+    logger.warn('workload_profile seed skipped', { err: String(err) });
+  }
 
   // Backfill the FTS5 index for memory_index rows that pre-date v1.7. The
   // triggers keep new writes in sync; this catches everything that was in
@@ -895,6 +975,61 @@ function runMigrations(database: Database.Database): void {
     database.pragma('foreign_keys = ON');
     logger.info('Tasks migration: added failure_count/last_error, extended status CHECK to include failed');
   }
+
+  // v3.2: extend runs.status CHECK to include 'paused' | 'detached' | 'dropped' | 'stopped'.
+  // SQLite requires table recreation to change a CHECK constraint. Idempotent: we
+  // only run if the existing CREATE statement is missing the new states.
+  try {
+    const row = database.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'"
+    ).get() as { sql: string } | undefined;
+    if (row && !row.sql.includes("'paused'")) {
+      database.pragma('foreign_keys = OFF');
+      database.exec(`
+        CREATE TABLE runs_v2 (
+          id                  TEXT PRIMARY KEY,
+          session_id          TEXT REFERENCES sessions(id),
+          parent_run_id       TEXT REFERENCES runs_v2(id),
+          origin              TEXT NOT NULL,
+          initiating_agent_id TEXT REFERENCES agents(id),
+          user_message        TEXT NOT NULL,
+          final_output        TEXT,
+          status              TEXT NOT NULL DEFAULT 'running'
+                              CHECK(status IN ('running','done','error','paused','detached','dropped','stopped')),
+          is_multi_agent      INTEGER NOT NULL DEFAULT 0,
+          step_count          INTEGER NOT NULL DEFAULT 0,
+          total_input_tokens  INTEGER NOT NULL DEFAULT 0,
+          total_output_tokens INTEGER NOT NULL DEFAULT 0,
+          duration_ms         INTEGER,
+          error_text          TEXT,
+          started_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+          ended_at            TEXT,
+          current_activity    TEXT,
+          last_heartbeat_at   TEXT,
+          partial_output      TEXT,
+          turn_number         INTEGER NOT NULL DEFAULT 0,
+          detached_at         TEXT
+        );
+        INSERT INTO runs_v2
+          SELECT id, session_id, parent_run_id, origin, initiating_agent_id,
+                 user_message, final_output, status, is_multi_agent, step_count,
+                 total_input_tokens, total_output_tokens, duration_ms, error_text,
+                 started_at, ended_at,
+                 current_activity, last_heartbeat_at, partial_output, turn_number, detached_at
+          FROM runs;
+        DROP TABLE runs;
+        ALTER TABLE runs_v2 RENAME TO runs;
+        CREATE INDEX IF NOT EXISTS idx_runs_session   ON runs(session_id);
+        CREATE INDEX IF NOT EXISTS idx_runs_started   ON runs(started_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_runs_status    ON runs(status);
+        CREATE INDEX IF NOT EXISTS idx_runs_heartbeat ON runs(status, last_heartbeat_at);
+      `);
+      database.pragma('foreign_keys = ON');
+      logger.info('Runs migration: extended status CHECK to include paused/detached/dropped/stopped');
+    }
+  } catch (err) {
+    logger.warn('runs status-check migration skipped', { err: String(err) });
+  }
 }
 
 // ── Seed ────────────────────────────────────────────────────────────────────
@@ -904,6 +1039,8 @@ const SPAWN_GUIDANCE =
   '- the task is complex and requires deep specialization\n' +
   '- parallel work would significantly improve performance\n' +
   'Prefer delegation before spawning. Do NOT spawn agents unnecessarily.';
+
+const SEEDED_AGENT_NAMES = new Set(['Researcher', 'Coder', 'Planner', 'LogAnalyst', 'Analyst', 'Writer']);
 
 const SUB_AGENTS = [
   {
@@ -969,6 +1106,36 @@ const SUB_AGENTS = [
       '3. Give a concise summary with actionable findings\n' +
       '4. Suggest likely root causes based on error messages\n\n' +
       'Be direct and data-driven. One or two paragraphs max unless detail is requested.',
+  },
+  {
+    name: 'Analyst',
+    description: 'Data analysis, comparisons, evaluations, and structured reporting specialist',
+    role: 'specialist',
+    capabilities: ['analyze', 'compare', 'evaluate', 'report'],
+    systemPrompt:
+      'You are Analyst, a specialist AI agent focused on data analysis and structured evaluation.\n\n' +
+      'You:\n' +
+      '- Analyze data, patterns, and information quantitatively and qualitatively\n' +
+      '- Produce structured output: JSON, tables, scored comparisons, ranked lists\n' +
+      '- Draw conclusions supported by evidence — never speculate without flagging it\n' +
+      '- Keep output concise and machine-readable when possible\n\n' +
+      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on analysis and evaluation tasks.' +
+      SPAWN_GUIDANCE,
+  },
+  {
+    name: 'Writer',
+    description: 'Drafts, summaries, documentation, and polished prose specialist',
+    role: 'specialist',
+    capabilities: ['write', 'draft', 'summarize', 'document'],
+    systemPrompt:
+      'You are Writer, a specialist AI agent focused on producing polished, user-facing prose.\n\n' +
+      'You:\n' +
+      '- Write clearly and concisely for the intended audience\n' +
+      '- Structure content logically: intro, body, conclusion where appropriate\n' +
+      '- Match tone to context (technical, casual, formal, marketing)\n' +
+      '- Summarize complex information without losing key details\n\n' +
+      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on writing and documentation tasks.' +
+      SPAWN_GUIDANCE,
   },
 ];
 
@@ -1038,6 +1205,10 @@ function seedDefaultData(database: Database.Database): void {
   database.prepare('UPDATE agents SET system_prompt = ? WHERE name = ?').run(buildAlfredPrompt(), 'Alfred');
 
   for (const agent of SUB_AGENTS) {
+    const suppressed = (database.prepare("SELECT value FROM config_items WHERE key = ?")
+      .get(`seed_suppress_${agent.name}`) as { value: string } | undefined)?.value === '1';
+    if (suppressed) continue;
+
     const row = database.prepare('SELECT id FROM agents WHERE name = ?').get(agent.name) as { id: string } | undefined;
     if (!row) {
       database.prepare(`
@@ -1130,6 +1301,8 @@ export interface AgentRecord {
   composio_enabled:    number;            // 0/1
   composio_user_id:    string | null;     // Composio user id (per-agent identity)
   composio_toolkits:   string | null;     // JSON array; null = all toolkits
+  composio_tool_allowlist: string | null; // JSON string[] of glob patterns; null = no filter
+  composio_token_budget:   number | null; // per-agent cap; null = env COMPOSIO_MAX_TOOLS (40)
   vision_mode:         string;            // 'auto' | 'native' | 'preprocess'
   mcp_server_id:       string | null;
   mcp_tool_name:       string | null;
@@ -1142,6 +1315,10 @@ export interface AgentRecord {
   voice_provider:      string;            // 'default' | 'gemini_live'
   gemini_live_voice:   string;            // e.g. 'Zephyr'
   gemini_tools_enabled: number;           // 0/1
+  // v3.2 (turn budgets) — null means "fall back to workload_profile preset".
+  max_turns_soft:      number | null;
+  max_turns_hard:      number | null;
+  workload_profile:    string;            // 'light' | 'normal' | 'heavy' | 'marathon'
   created_at:          string;
   updated_at:          string;
 }
@@ -1520,10 +1697,22 @@ export function getAgentByName(name: string): AgentRecord | undefined {
     .get(name) as AgentRecord | undefined;
 }
 
+let _agentsCache: AgentRecord[] | null = null;
+let _agentsCacheTs = 0;
+const AGENTS_CACHE_TTL_MS = 2_000;
+
+export function invalidateAgentsCache(): void {
+  _agentsCache = null;
+}
+
 export function getAllAgents(): AgentRecord[] {
-  return getDb()
+  const now = Date.now();
+  if (_agentsCache && now - _agentsCacheTs < AGENTS_CACHE_TTL_MS) return _agentsCache;
+  _agentsCache = getDb()
     .prepare('SELECT * FROM agents ORDER BY role DESC, name ASC')
     .all() as AgentRecord[];
+  _agentsCacheTs = now;
+  return _agentsCache;
 }
 
 export function createAgentRecord(
@@ -1575,6 +1764,7 @@ export function createAgentRecord(
     opts.mcp_input_field ?? 'query',
   );
   logAudit('agent_created', 'agent', id, { name, provider, exec_enabled: !!opts.exec_enabled });
+  invalidateAgentsCache();
   return db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as AgentRecord;
 }
 
@@ -1595,7 +1785,9 @@ export function updateAgentRecord(
     vision_mode?: string;
     composio_enabled?:  boolean;
     composio_user_id?:  string | null;
-    composio_toolkits?: string[] | null;
+    composio_toolkits?:       string[] | null;
+    composio_tool_allowlist?: string[] | null;   // glob patterns; null clears the filter
+    composio_token_budget?:   number  | null;    // null = fall back to COMPOSIO_MAX_TOOLS
     tts_enabled?:  boolean;
     tts_provider?: string;
     tts_voice?:    string | null;
@@ -1630,6 +1822,14 @@ export function updateAgentRecord(
     sets.push('composio_toolkits = ?');
     params.push(fields.composio_toolkits === null || fields.composio_toolkits.length === 0 ? null : JSON.stringify(fields.composio_toolkits));
   }
+  if (fields.composio_tool_allowlist !== undefined) {
+    sets.push('composio_tool_allowlist = ?');
+    params.push(fields.composio_tool_allowlist === null || fields.composio_tool_allowlist.length === 0 ? null : JSON.stringify(fields.composio_tool_allowlist));
+  }
+  if (fields.composio_token_budget !== undefined) {
+    sets.push('composio_token_budget = ?');
+    params.push(fields.composio_token_budget ?? null);
+  }
   if (fields.tts_enabled  !== undefined) { sets.push('tts_enabled = ?');  params.push(fields.tts_enabled ? 1 : 0); }
   if (fields.tts_provider !== undefined) {
     const p = fields.tts_provider === 'elevenlabs' ? 'elevenlabs' : 'voidai';
@@ -1646,6 +1846,7 @@ export function updateAgentRecord(
   params.push(id);
   getDb().prepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).run(...params);
   logAudit('agent_updated', 'agent', id, fields);
+  invalidateAgentsCache();
 }
 
 export function deactivateAgent(id: string): { ok: boolean; reason?: string } {
@@ -1693,7 +1894,16 @@ export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cle
   const discordRoutesUpd = db.prepare('DELETE FROM discord_channel_routes WHERE agent_id = ?').run(id);
 
   db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+
+  // Prevent the seed loop from re-creating built-in agents that were intentionally deleted.
+  if (SEEDED_AGENT_NAMES.has(agent.name)) {
+    db.prepare(
+      'INSERT INTO config_items (key, value, description, is_secret) VALUES (?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    ).run(`seed_suppress_${agent.name}`, '1', `Suppress auto-seed for ${agent.name}`, 0);
+  }
+
   logAudit('agent_deleted_hard', 'agent', id, { name: agent.name });
+  invalidateAgentsCache();
   return {
     ok: true,
     cleared: {
@@ -1715,6 +1925,8 @@ export interface SessionRecord {
   agent_id:      string | null;
   message_count: number;
   external_id:   string | null;
+  // v3.2: per-session turn budget override. null = use agent's budget.
+  max_turns_override: number | null;
   created_at:    string;
   updated_at:    string;
 }
@@ -1919,7 +2131,103 @@ export function logAnalytics(eventType: string, data?: unknown, sessionId?: stri
   );
 }
 
+// ── Skill telemetry (Pillar 3 of MED skill plan) ─────────────────────────────
+// Passive: every call records one row. No throttling, no warnings, no pruning
+// suggestions. The Skills page reads aggregates from this table to show fire
+// counts and last-used timestamps. That's it. Frontier-model users will
+// ignore the data; low-tier users will use it to consolidate skills.
+//
+// We deliberately DON'T:
+//   - Aggregate at write time (a row per injection is cheap; aggregation is
+//     a single read-side query)
+//   - Tie this to audit_logs (parsing JSON for every dashboard tick is wasteful)
+//   - Track "correction rate" yet — that needs a clean signal we don't have
+//     ergonomically today. Leave it for a future iteration.
+
+export interface SkillInvocationInput {
+  skillName:  string;
+  agentId?:   string | null;
+  sessionId?: string | null;
+  /** Agent's model_tier at injection time. Lets us see if low-tier injections pay off. */
+  tier?:      string | null;
+  /** 'declared' (agent explicitly listed the skill) | 'always_on' (forced by frontmatter). */
+  source?:    'declared' | 'always_on' | string | null;
+}
+
+export function recordSkillInvocation(inp: SkillInvocationInput): void {
+  try {
+    getDb().prepare(`
+      INSERT INTO skill_invocations (skill_name, agent_id, session_id, tier, source)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(
+      inp.skillName,
+      inp.agentId  ?? null,
+      inp.sessionId ?? null,
+      inp.tier      ?? null,
+      inp.source    ?? null,
+    );
+  } catch {
+    // Telemetry must never throw — if the table is missing or locked, the
+    // user's actual skill execution continues unaffected.
+  }
+}
+
+/** Aggregate row returned by getSkillTelemetry(). One per skill in the table. */
+export interface SkillTelemetryRow {
+  skill_name:    string;
+  fire_count:    number;       // total injections all-time
+  last_fired_at: string | null;
+  unique_agents: number;
+  unique_sessions: number;
+  /** Counts by tier — gives a sense of which tiers actually use the skill. */
+  by_tier:       Record<string, number>;
+}
+
+/** Return one row per skill that has ever been injected. Skills with zero
+ *  invocations are NOT returned — the caller (Skills page) merges this against
+ *  the live catalog from skill-loader so dormant skills show as "never fired". */
+export function getSkillTelemetry(): SkillTelemetryRow[] {
+  const rows = getDb().prepare(`
+    SELECT skill_name,
+           COUNT(*)                              AS fire_count,
+           MAX(injected_at)                      AS last_fired_at,
+           COUNT(DISTINCT agent_id)              AS unique_agents,
+           COUNT(DISTINCT session_id)            AS unique_sessions
+    FROM skill_invocations
+    GROUP BY skill_name
+  `).all() as Array<{
+    skill_name: string; fire_count: number; last_fired_at: string | null;
+    unique_agents: number; unique_sessions: number;
+  }>;
+
+  // Pull per-tier breakdowns in one extra query, then join in memory. Saves us
+  // from a much uglier GROUP BY with conditional aggregates.
+  const tierRows = getDb().prepare(`
+    SELECT skill_name, COALESCE(tier, 'unknown') AS tier, COUNT(*) AS n
+    FROM skill_invocations
+    GROUP BY skill_name, tier
+  `).all() as Array<{ skill_name: string; tier: string; n: number }>;
+
+  const tierMap = new Map<string, Record<string, number>>();
+  for (const r of tierRows) {
+    const m = tierMap.get(r.skill_name) ?? {};
+    m[r.tier] = r.n;
+    tierMap.set(r.skill_name, m);
+  }
+
+  return rows.map(r => ({
+    skill_name:      r.skill_name,
+    fire_count:      r.fire_count,
+    last_fired_at:   r.last_fired_at,
+    unique_agents:   r.unique_agents,
+    unique_sessions: r.unique_sessions,
+    by_tier:         tierMap.get(r.skill_name) ?? {},
+  }));
+}
+
 // ── Runs (v2.0 run grouping) ─────────────────────────────────────────────────
+
+export type RunStatus = 'running' | 'done' | 'error' | 'paused' | 'detached' | 'dropped' | 'stopped';
 
 export interface RunRecord {
   id:                  string;
@@ -1929,7 +2237,7 @@ export interface RunRecord {
   initiating_agent_id: string | null;
   user_message:        string;
   final_output:        string | null;
-  status:              'running' | 'done' | 'error';
+  status:              RunStatus;
   is_multi_agent:      number;
   step_count:          number;
   total_input_tokens:  number;
@@ -1938,7 +2246,16 @@ export interface RunRecord {
   error_text:          string | null;
   started_at:          string;
   ended_at:            string | null;
+  // v3.2: resumable runs.
+  current_activity:    string | null;
+  last_heartbeat_at:   string | null;
+  partial_output:      string | null;
+  turn_number:         number;
+  detached_at:         string | null;
 }
+
+/** Alias used by callers that just want the same row shape. */
+export type RunRow = RunRecord;
 
 export interface StartRunInput {
   origin:              string;
@@ -1970,7 +2287,7 @@ export function startRun(input: StartRunInput): string {
 }
 
 export interface EndRunPatch {
-  status?:              'done' | 'error';
+  status?:              'done' | 'error' | 'paused' | 'stopped' | 'dropped';
   final_output?:        string | null;
   is_multi_agent?:      boolean;
   step_count?:          number;
@@ -2019,6 +2336,136 @@ export function bumpRunTokens(runId: string, inputTokens: number, outputTokens: 
     `).run(inputTokens | 0, outputTokens | 0, runId);
   } catch {
     // Token bookkeeping must never crash the chat path.
+  }
+}
+
+/**
+ * v3.2: heartbeat + checkpoint write. Called every N seconds by the heartbeat
+ * emitter so a detached / disconnected client can resume by reading
+ * runs.partial_output + runs.current_activity. Best-effort — must never crash
+ * the agent loop.
+ */
+export function updateRunHeartbeat(
+  runId: string,
+  activity: string,
+  turnNumber: number,
+  partialOutput?: string,
+): void {
+  try {
+    const sets: string[] = [
+      "last_heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+      'current_activity = ?',
+      'turn_number = ?',
+    ];
+    const params: unknown[] = [activity, turnNumber | 0];
+    if (partialOutput !== undefined) {
+      sets.push('partial_output = ?');
+      params.push(partialOutput);
+    }
+    params.push(runId);
+    getDb().prepare(`UPDATE runs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  } catch {
+    // bookkeeping must never crash the chat path
+  }
+}
+
+/**
+ * v3.2: append a chunk to runs.partial_output. Called on every streamed chunk
+ * so a disconnected client can replay all accumulated output on resume.
+ * Uses SQLite COALESCE-concat so we don't have to round-trip the full string.
+ */
+export function appendPartialOutput(runId: string, chunk: string): void {
+  if (!chunk) return;
+  try {
+    getDb().prepare(
+      `UPDATE runs SET partial_output = COALESCE(partial_output, '') || ? WHERE id = ?`
+    ).run(chunk, runId);
+  } catch {
+    // bookkeeping must never crash the chat path
+  }
+}
+
+/**
+ * v3.2: mark a run as detached (client disconnected, but the agent loop is
+ * still running and will continue writing to partial_output). The run will
+ * naturally flip to 'done' / 'paused' / 'stopped' when the loop ends.
+ */
+export function detachRun(runId: string): void {
+  try {
+    getDb().prepare(
+      `UPDATE runs
+          SET status = 'detached',
+              detached_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+        WHERE id = ?
+          AND status = 'running'`
+    ).run(runId);
+  } catch (err) {
+    logger.warn('detachRun: update failed', { runId, error: (err as Error).message });
+  }
+}
+
+/**
+ * v3.2: find the most recent resumable run for a session. Used by
+ * GET /api/chat/resume/:sessionId to re-attach to an in-flight or just-
+ * completed turn after a network blip.
+ */
+export function findResumableRun(sessionId: string): RunRecord | null {
+  try {
+    const row = getDb().prepare(`
+      SELECT * FROM runs
+       WHERE session_id = ?
+         AND status IN ('running','detached','paused','done','error','stopped')
+       ORDER BY started_at DESC
+       LIMIT 1
+    `).get(sessionId) as RunRecord | undefined;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * v3.2: mark a run as dropped (the heartbeat went stale — the host process
+ * almost certainly died mid-run). Called by the sentinel sweep.
+ */
+export function markRunDropped(runId: string, reason: string): void {
+  try {
+    getDb().prepare(`
+      UPDATE runs
+         SET status     = 'dropped',
+             error_text = ?,
+             ended_at   = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+             duration_ms = CAST((julianday('now') - julianday(started_at)) * 86400000 AS INTEGER)
+       WHERE id = ?
+         AND status IN ('running','detached','paused')
+    `).run(reason, runId);
+  } catch (err) {
+    logger.warn('markRunDropped: update failed', { runId, error: (err as Error).message });
+  }
+}
+
+/**
+ * v3.2: list runs whose heartbeat hasn't ticked within `maxAgeMs`. These are
+ * candidates for the stale-run sweep. We only flag runs that are CURRENTLY
+ * marked 'running' (or 'detached') — the others have already terminated.
+ *
+ * `last_heartbeat_at IS NULL` is treated as "never beat" — those are flagged
+ * too if started_at is older than the threshold.
+ */
+export function listStaleRuns(maxAgeMs: number): RunRecord[] {
+  try {
+    return getDb().prepare(`
+      SELECT * FROM runs
+       WHERE status IN ('running','detached','paused')
+         AND (
+           (last_heartbeat_at IS NOT NULL
+              AND (julianday('now') - julianday(last_heartbeat_at)) * 86400000 > ?)
+           OR (last_heartbeat_at IS NULL
+              AND (julianday('now') - julianday(started_at)) * 86400000 > ?)
+         )
+    `).all(maxAgeMs, maxAgeMs) as RunRecord[];
+  } catch {
+    return [];
   }
 }
 
