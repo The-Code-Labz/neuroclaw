@@ -8,12 +8,37 @@ export const config = {
       apiKey:  process.env.VOIDAI_API_KEY  ?? '',
       baseURL: process.env.VOIDAI_BASE_URL ?? 'https://api.voidai.app/v1',
       model:   process.env.VOIDAI_MODEL    ?? 'gpt-5.1',
+      // Optional override model for the task decomposer. Falls back to `model`
+      // when unset. Useful for routing decomposition to a cheaper / faster model
+      // than the main chat completion model.
+      decomposerModel: process.env.DECOMPOSER_MODEL?.trim() || undefined,
     };
   },
   get dashboard() {
+    const port = parseInt(process.env.DASHBOARD_PORT ?? '3141', 10);
+    // Public-facing origin used for OAuth callbacks (Composio, GitHub Apps, etc.)
+    // Precedence: explicit DASHBOARD_PUBLIC_URL → local http fallback.
+    // Production deployments MUST set DASHBOARD_PUBLIC_URL or external OAuth
+    // providers can't reach the callback from the public internet.
+    const rawPublic = process.env.DASHBOARD_PUBLIC_URL?.trim();
+    const publicUrl = (rawPublic && rawPublic.length > 0)
+      ? rawPublic.replace(/\/+$/, '')
+      : `http://localhost:${port}`;
     return {
-      port:  parseInt(process.env.DASHBOARD_PORT ?? '3141', 10),
+      port,
       token: process.env.DASHBOARD_TOKEN ?? 'change-me',
+      publicUrl,
+      // Heartbeat staleness threshold for the stale-run sweeper. Runs whose
+      // last_heartbeat_at exceeds this many ms get flipped to 'dropped'.
+      // Lives on dashboard config because the sweeper is owned by the
+      // dashboard server lifecycle (started/stopped with it).
+      runStaleMs: parseInt(process.env.AGENT_RUN_STALE_MS ?? '180000', 10),
+      // v3.2 dashboard chat reliability — when true (default), a client SSE
+      // disconnect detaches the run rather than killing the agent loop. The
+      // loop keeps running, partial output accumulates in the DB, and the user
+      // can reconnect from any tab. Set false to restore the legacy
+      // stopStream-on-disconnect behaviour.
+      detachOnDisconnect: (process.env.DASHBOARD_CHAT_DETACH_ON_DISCONNECT ?? 'true').toLowerCase() !== 'false',
     };
   },
   get db() {
@@ -87,6 +112,11 @@ export const config = {
       preinjectEnabled:    (process.env.MEMORY_PREINJECT_ENABLED ?? 'true').toLowerCase() !== 'false',
       preinjectMax:        parseInt(process.env.MEMORY_PREINJECT_MAX ?? '5', 10),
       preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.45'),
+      // Bulk-import parallelism. The importer fans out N exchanges through the
+      // extractor concurrently — each in-flight worker = one outstanding LLM
+      // call. Higher = faster imports until VoidAI rate-limits push back. Set
+      // to 1 to restore the legacy serial behaviour.
+      importConcurrency:   Math.max(1, parseInt(process.env.MEMORY_IMPORT_CONCURRENCY ?? '6', 10)),
     };
   },
   get triage() {
@@ -215,6 +245,7 @@ export const config = {
     return {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
       contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '2000', 10),
+      maxConcurrent:      parseInt(process.env.SUB_AGENT_MAX_CONCURRENT ?? '20', 10),
     };
   },
   get ollama() {
@@ -341,7 +372,11 @@ export const config = {
       enabled:    !!apiKey,
       apiKey:     apiKey || undefined,
       baseUrl:    process.env.COMPOSIO_BASE_URL?.trim() || undefined,
-      sessionTtlSec: parseInt(process.env.COMPOSIO_SESSION_TTL_SEC ?? '900', 10),
+      sessionTtlSec:    parseInt(process.env.COMPOSIO_SESSION_TTL_SEC ?? '900', 10),
+      // Global default cap on the number of Composio tools surfaced to any
+      // single agent per turn. Per-agent overrides live on
+      // agents.composio_token_budget; null there falls back to this value.
+      maxToolsPerAgent: parseInt(process.env.COMPOSIO_MAX_TOOLS ?? '40', 10),
     };
   },
   get livekit() {
