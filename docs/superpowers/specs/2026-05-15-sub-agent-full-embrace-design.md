@@ -1,6 +1,6 @@
 # Sub-Agent Full Embrace — Design Spec
 **Date:** 2026-05-15
-**Status:** Approved
+**Status:** Approved (rev 2 — review fixes applied)
 
 ## Goal
 
@@ -22,6 +22,10 @@ Four targeted additions, nothing torn down:
 ---
 
 ## Section 1: Prompt Layer
+
+### Enforcement model (explicit)
+
+The prompt guidance is **behavioral nudging, not hard enforcement.** The LLM still decides whether to call `run_subtask`. This is the correct tradeoff: hard enforcement (e.g. post-response parsing that rejects turns where `run_subtask` wasn't called) adds latency, produces false positives on genuinely simple requests, and fights against the model's own judgment. The guidance makes the right behavior the path of least resistance. Monitoring via Hive Mind (`subtask_started` events) provides observability to tune over time.
 
 ### New constant: `RUN_SUBTASK_GUIDANCE`
 
@@ -54,7 +58,8 @@ Use agent_name to route to a specialist:
 
 Use get_subtask_result(taskId) on your next turn to pull a completed
 result back into context. Only call it after the user prompts again
-(do not poll in a loop).
+(do not poll in a loop). If the result is still running, tell the user
+the sub-task is still in progress and wait for their next message.
 ```
 
 ### Where it's injected
@@ -89,7 +94,7 @@ get_subtask_result({
 
 **Returns (running):**
 ```json
-{ "ok": true, "status": "running", "message": "Sub-agent still working" }
+{ "ok": true, "status": "running", "message": "Sub-agent still working — wait for user's next message before retrying" }
 ```
 
 **Returns (failed):**
@@ -97,13 +102,28 @@ get_subtask_result({
 { "ok": false, "status": "failed", "error": "..." }
 ```
 
-### Gate
+**Returns (unknown task_id):**
+```json
+{ "ok": false, "error": "task not found" }
+```
 
-Suppressed at `spawnDepth >= 1` (same gate as `run_subtask`). Sub-agents cannot retrieve other sub-agents' results.
+### Gate and architecture intent
 
-### Implementation
+Suppressed at `spawnDepth >= 1` (same gate as `run_subtask`). **This architecture is intentionally flat-only (max depth 1).** Sub-agents cannot retrieve other sub-agents' results, and cannot spawn further sub-agents. Chained `run_subtask → get_subtask_result` patterns inside a sub-agent are a deliberate non-goal in this phase. If deeper chains are needed in a future phase, the gate should move from the registry gate function into runner logic so it can be context-aware, rather than a blanket depth check.
 
-Reads from the `tasks` table by `task_id`. The `output` and `status` columns are already populated by `sub-agent-runner.ts` on completion — no schema change needed. Registered alongside `run_subtask` in `src/tools/manifest.ts`.
+### Implementation — atomic DB read
+
+Reads from the `tasks` table using a single query that only returns `output` when `status = 'done'`:
+
+```sql
+SELECT status, output, metadata FROM tasks WHERE id = ? AND status IN ('done', 'failed', 'doing')
+```
+
+This is the read barrier. `output` is never read without `status` being confirmed in the same query — avoiding dirty reads from `sub-agent-runner.ts` writing `output` and `status` in separate statements.
+
+`sub-agent-runner.ts` must write `output` and `status` atomically in a single `UPDATE` statement (not two separate calls). This is the paired write-side fix.
+
+Registered alongside `run_subtask` in `src/tools/manifest.ts`. No schema change needed — `output` and `status` already exist in the `tasks` table.
 
 ---
 
@@ -112,6 +132,10 @@ Reads from the `tasks` table by `task_id`. The `output` and `status` columns are
 ### Problem
 
 `orchestrateMultiAgent()` in `alfred.ts` runs all decomposed steps sequentially in a `for` loop, even when the decomposer marks them `parallel: true`.
+
+### Scope
+
+Parallel execution applies only **within a single `orchestrateMultiAgent()` call**, not across turns. Multi-turn orchestrations run each turn's decomposition independently.
 
 ### Fix: Parallel group execution
 
@@ -123,7 +147,23 @@ Reads from the `tasks` table by `task_id`. The `output` and `status` columns are
 4. Batches of size 1 run normally; batches of 2+ run via `Promise.all()`
 5. Each batch's combined output is passed as `priorContext` to the next batch
 
-**Cap:** 6 parallel steps per batch maximum (decomposer's existing 4-step limit already prevents larger fan-outs in practice).
+**Cap:** 6 parallel steps per batch maximum (decomposer's existing 4-step limit already prevents larger fan-outs in practice). If a batch somehow exceeds 6, the excess steps are appended as a sequential batch after the capped parallel batch completes — no steps are dropped. Both the parallel batch and any overflow sequential batch are annotated in Hive Mind so the degradation is observable, not silent.
+
+**Context snapshot (race condition fix):**
+
+Each step in a parallel batch receives its own deep-cloned snapshot of `priorContext` at dispatch time. Steps must not share a mutable reference — if they did, concurrent writes would corrupt the context passed to `mergeResults()`. Snapshot before `Promise.all()`, never after.
+
+**Unhandled rejection fix:**
+
+Each step call is wrapped in `.catch()` before entering `Promise.all()` so a single step failure cannot reject the entire batch:
+
+```typescript
+Promise.all(batch.map(step =>
+  runStep(step, contextSnapshot).catch(err => failedStepResult(step, err))
+))
+```
+
+`failedStepResult()` returns a structured failure object that `mergeResults()` can handle and annotate. Individual failures are logged to Hive Mind as `subtask_failed`.
 
 **Before:**
 ```
@@ -132,12 +172,17 @@ step[0] → wait → step[1] → wait → step[2] → wait → merge
 
 **After:**
 ```
-┌─ step[0] parallel ─┐
-├─ step[1] parallel ─┤  → Promise.all() → step[2] sequential → merge
-└─ step[2] parallel ─┘       (one wait for the group)
+snapshot(priorContext)
+┌─ step[0](snapshot) ─┐
+├─ step[1](snapshot) ─┤  → Promise.all(.catch) → step[2] sequential → merge
+└─ step[2](snapshot) ─┘       (one wait for the group)
 ```
 
-**Change scope:** ~40 lines inside `orchestrateMultiAgent()` in `alfred.ts`. Decomposer, step structure, and merge logic are untouched.
+**Change scope:** ~50 lines inside `orchestrateMultiAgent()` in `alfred.ts`. Decomposer, step structure, and merge logic are untouched.
+
+### Global concurrency limit
+
+A per-call cap of 6 is not a global limit. Add `SUB_AGENT_MAX_CONCURRENT` env var (default: `20`). Before dispatching a parallel batch, check an in-process counter (same pattern as `background-tasks.ts`). If `activeConcurrentSubAgents >= SUB_AGENT_MAX_CONCURRENT`, the batch falls back to sequential execution and logs a Hive Mind warning event (`subtask_global_limit_hit`). This is an emergency brake, not a queue — requests are not dropped, just serialized.
 
 ---
 
@@ -169,10 +214,10 @@ When `run_subtask` receives `agent_name: "Researcher"`, `sub-agent-runner.ts` lo
 
 | File | Change |
 |---|---|
-| `src/agent/alfred.ts` | Add `RUN_SUBTASK_GUIDANCE` constant; inject into `buildOrchestratorPrompt()` and `buildTeamSection()`; refactor parallel-step loop in `orchestrateMultiAgent()` |
+| `src/agent/alfred.ts` | Add `RUN_SUBTASK_GUIDANCE` constant; inject into `buildOrchestratorPrompt()` and `buildTeamSection()`; refactor parallel-step loop in `orchestrateMultiAgent()` with snapshot, `.catch()` wrapping, and global limit check |
 | `src/tools/registry.ts` | Add `get_subtask_result` tool handler |
 | `src/tools/manifest.ts` | Register `get_subtask_result` name |
-| `src/system/sub-agent-runner.ts` | Accept `agentName` lookup → use persona system prompt when found |
+| `src/system/sub-agent-runner.ts` | Accept `agentName` lookup → use persona system prompt when found; make output+status write atomic in single UPDATE |
 | `src/db.ts` | Seed 5 specialist personas in `seedAgents()` |
 
 ### No schema changes
@@ -181,15 +226,23 @@ All data needed by `get_subtask_result` already exists in the `tasks` table (`ou
 
 ---
 
-## Error Handling
+## Environment Variables
 
-- `get_subtask_result` with unknown `task_id` → `{ ok: false, error: "task not found" }`
-- `agent_name` not found in DB → falls back to generic sub-agent persona silently
-- `Promise.all()` failure in parallel group → failed steps are logged to Hive Mind individually; merge proceeds with available results and notes which steps failed
-- Parallel group exceeding 6 steps → excess steps are appended as a second sequential batch (not dropped)
+| Variable | Default | Notes |
+|---|---|---|
+| `SUB_AGENT_MAX_CONCURRENT` | `20` | Global cap on parallel sub-agents across all calls. Breaching it serializes the batch rather than dropping requests. |
+| `SUB_AGENT_CONTEXT_LIMIT` | `2000` | Existing. Max tokens injected as context into a sub-agent. |
+| `PREFER_KIMI_FRONTIER` | `false` | Existing. Use Kimi K2 at frontier tier. |
 
 ---
 
-## Environment Variables
+## Error Handling Summary
 
-No new variables. Existing `SUB_AGENT_CONTEXT_LIMIT` and `PREFER_KIMI_FRONTIER` apply as before.
+| Condition | Behavior |
+|---|---|
+| Unknown `task_id` in `get_subtask_result` | `{ ok: false, error: "task not found" }` |
+| `agent_name` not found in DB | Falls back to generic sub-agent persona silently |
+| Single step failure in parallel batch | Caught by `.catch()`, logged to Hive Mind as `subtask_failed`, merge continues with remaining results |
+| Parallel batch exceeds 6 steps | Excess steps run sequentially after; annotated in Hive Mind as `subtask_overflow_sequential` |
+| Global concurrent limit hit | Batch serialized (not dropped); logged as `subtask_global_limit_hit` |
+| `get_subtask_result` while task still running | Returns `{ status: "running" }`; agent instructs user to wait |
