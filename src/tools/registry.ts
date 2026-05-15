@@ -13,6 +13,9 @@
 //
 // New tool? Add it here. All three adapters pick it up automatically.
 
+import * as fs from 'fs';
+import * as path from 'path';
+import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -316,6 +319,133 @@ This is the fallback channel to contact the user — use it proactively when you
     },
   },
   {
+    name:        'send_image_to_user',
+    description: `Display an image inline in the current chat reply to the human user.
+
+Use this tool when:
+- You produced an image via another tool (e.g. browserless_screenshot returned base64) and want the user to actually see it in the chat bubble.
+- You want to reference an existing remote image by URL so it renders inline.
+- A visual is genuinely more useful than describing the image in text.
+
+Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_type\`, OR a remote \`url\` — never both. Always include \`alt\` for accessibility. The image renders live in the dashboard chat AND chat-mode bubbles, and is persisted as a markdown image tag in the saved message so it survives reload. Returns the public URL of the rendered image.`,
+    schema:      S.sendImageToUserSchema,
+    shape:       S.sendImageToUserShape,
+    handler: async (args, ctx) => {
+      try {
+        const hasBase64 = !!args.base64 && args.base64.length > 0;
+        const hasUrl    = !!args.url    && args.url.length > 0;
+        if (hasBase64 === hasUrl) {
+          return { ok: false, error: 'Provide exactly one of base64 or url (not both, not neither).' };
+        }
+
+        let publicUrl: string;
+        let mime: string;
+
+        if (hasBase64) {
+          mime = args.mime_type ?? 'image/png';
+          const extFromMime: Record<string, string> = {
+            'image/png':  'png',
+            'image/jpeg': 'jpg',
+            'image/gif':  'gif',
+            'image/webp': 'webp',
+          };
+          const ext = extFromMime[mime] ?? 'png';
+
+          // Strip an accidental data: prefix if the agent passed one anyway.
+          const cleaned = args.base64!.replace(/^data:[^;]+;base64,/, '');
+          let buf: Buffer;
+          try {
+            buf = Buffer.from(cleaned, 'base64');
+          } catch {
+            return { ok: false, error: 'Invalid base64 payload.' };
+          }
+          if (buf.length === 0) return { ok: false, error: 'Empty base64 payload after decode.' };
+          if (buf.length > 25 * 1024 * 1024) return { ok: false, error: `Image too large (${buf.length} bytes, max 25 MB).` };
+
+          const sessionDir = ctx.sessionId ?? 'orphan';
+          // Sanity: session ids are uuid-like; still defang any path separators.
+          const safeSession = sessionDir.replace(/[^a-zA-Z0-9._-]/g, '_');
+          const filename    = `${Date.now()}-${randomUUID()}.${ext}`;
+          const absDir      = path.resolve(process.cwd(), 'uploads', 'chat', safeSession);
+          fs.mkdirSync(absDir, { recursive: true });
+          const absPath = path.join(absDir, filename);
+          fs.writeFileSync(absPath, buf);
+
+          publicUrl = `/uploads/chat/${safeSession}/${filename}`;
+          logger.info('send_image_to_user: wrote base64 image', {
+            agentId: ctx.agentId, sessionId: ctx.sessionId, bytes: buf.length, mime, url: publicUrl,
+          });
+        } else {
+          // URL passthrough — validate http(s) and accept as-is.
+          try {
+            const u = new URL(args.url!);
+            if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+              return { ok: false, error: `Only http(s) URLs are accepted (got ${u.protocol}).` };
+            }
+            publicUrl = u.toString();
+          } catch {
+            return { ok: false, error: 'Invalid url.' };
+          }
+          // Best-effort mime hint from extension.
+          const extMime: Record<string, string> = {
+            '.png':  'image/png',
+            '.jpg':  'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.gif':  'image/gif',
+            '.webp': 'image/webp',
+          };
+          const ext = path.extname(new URL(publicUrl).pathname).toLowerCase();
+          mime = args.mime_type ?? extMime[ext] ?? 'image/*';
+          logger.info('send_image_to_user: passthrough url', {
+            agentId: ctx.agentId, sessionId: ctx.sessionId, url: publicUrl,
+          });
+        }
+
+        const sender = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+        const senderName = sender?.name ?? ctx.agentId ?? 'agent';
+        const alt     = args.alt ?? 'image';
+        const caption = args.caption ?? '';
+
+        // Live SSE display — fires immediately, before the next LLM token.
+        await ctx.onMeta?.({
+          type: 'agent_image',
+          fromName: senderName,
+          url: publicUrl,
+          alt,
+          caption: caption || undefined,
+          mime,
+        });
+
+        logHive('agent_image_sent', `registry: ${senderName} → User: image ${publicUrl}`, sender?.id, {
+          url: publicUrl, mime, alt, hasCaption: !!caption,
+        });
+
+        // Returning the markdown tag in the tool result causes the LLM to
+        // re-emit it in its assistant reply, which is what gets persisted to
+        // messages.content. Both chat surfaces render markdown, so the image
+        // survives reload without a new DB column.
+        const safeAlt = alt.replace(/[\[\]]/g, '');
+        const markdown = caption
+          ? `![${safeAlt}](${publicUrl})\n*${caption}*`
+          : `![${safeAlt}](${publicUrl})`;
+
+        return {
+          ok: true,
+          url: publicUrl,
+          mime,
+          alt,
+          caption: caption || null,
+          markdown,
+          instructions: 'Image has already been delivered to the user inline. Include the markdown verbatim in your text reply so it persists across reload.',
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.error('send_image_to_user failed', { error: msg });
+        return { ok: false, error: msg };
+      }
+    },
+  },
+  {
     name:        'assign_task_to_agent',
     description: 'Create a task and assign it to a specific agent; optionally execute it immediately.',
     schema:      S.assignTaskSchema,
@@ -494,7 +624,14 @@ This is the fallback channel to contact the user — use it proactively when you
     shape:       S.bashRunShape,
     gate:        gateExec,
     handler: async (args, ctx) =>
-      bashRun({ command: args.command, cwd: args.cwd, timeout_ms: args.timeout_ms, agentId: ctx.agentId ?? undefined }),
+      bashRun({
+        command:    args.command,
+        cwd:        args.cwd,
+        timeout_ms: args.timeout_ms,
+        agentId:    ctx.agentId ?? undefined,
+        secrets:    args.secrets,
+        purpose:    args.purpose,
+      }),
   },
   {
     name:        'fs_read',
@@ -1537,6 +1674,80 @@ This is the fallback channel to contact the user — use it proactively when you
         model:    handle.model,
         message:  `SubAgent spawned [task-id: ${handle.taskId}] using ${handle.provider}/${handle.model} — tracking in Hive Mind`,
       };
+    },
+  },
+  {
+    name:        'get_subtask_result',
+    description: 'Retrieve the output of a previously spawned run_subtask call. Call on your NEXT TURN after spawning — do NOT poll in a loop. Returns status: running | done | failed.',
+    schema: z.object({
+      task_id: z.string().describe('The taskId returned by a prior run_subtask call'),
+    }),
+    shape: {
+      task_id: z.string().describe('The taskId returned by a prior run_subtask call'),
+    },
+    gate: gateSubAgent,
+    handler: async (args: { task_id: string }) => {
+      // Read status and output atomically in one query — never read output without
+      // confirming status in the same statement (dirty-read guard).
+      // The write side (resolveSubAgentTask / failSubAgentTask) writes status+output
+      // in a single UPDATE statement, enforcing write-side atomicity.
+      // If that write path ever expands beyond one UPDATE, wrap all statements in
+      // BEGIN IMMEDIATE … COMMIT to preserve the invariant.
+      const row = getDb().prepare(
+        `SELECT status, output FROM tasks WHERE id = ? AND status IN ('done', 'failed', 'doing')`,
+      ).get(args.task_id) as { status: string; output: string | null } | undefined;
+
+      if (!row) return { ok: false, error: 'task not found' };
+
+      if (row.status === 'doing') {
+        return {
+          ok:      true,
+          status:  'running',
+          message: "Sub-agent still working — wait for the user's next message before retrying",
+        };
+      }
+      if (row.status === 'failed') {
+        let error = row.output ?? 'unknown error';
+        try { error = (JSON.parse(error) as { error?: string }).error ?? error; } catch { /* raw string */ }
+        return { ok: false, status: 'failed', error };
+      }
+      // status === 'done'
+      return { ok: true, status: 'done', result: row.output ?? '' };
+    },
+  },
+
+  // ── chat attachments (PDF / DOCX / EPUB / HTML uploads) ──────────────────
+  {
+    name:        'get_attachment',
+    description: 'Retrieve a document the user uploaded in this chat session as base64. Use this when the system context lists "attachment_id: …" entries. Forward the returned base64 to a parser MCP tool (e.g. mcp__docuflow__parse_pdf_base64 or mcp__docuflow__parse_document_base64) to extract text/markdown. Do NOT echo the base64 back to the user — it is binary content meant for tool input only.',
+    schema:      S.getAttachmentSchema,
+    shape:       S.getAttachmentShape,
+    handler: async (args, ctx) => {
+      const { getAttachment } = await import('../system/attachment-registry');
+      const rec = getAttachment(args.id);
+      if (!rec) return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
+      if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
+        return { ok: false, error: 'attachment belongs to a different session' };
+      }
+      return {
+        ok:     true,
+        id:     rec.id,
+        name:   rec.name,
+        mime:   rec.mime,
+        size:   rec.size,
+        base64: rec.base64,
+      };
+    },
+  },
+  {
+    name:        'list_attachments',
+    description: 'List all documents the user has uploaded in the current chat session (descriptors only — no base64). Useful when the agent loses track of which attachment_ids are available.',
+    schema:      S.listAttachmentsSchema,
+    shape:       S.listAttachmentsShape,
+    handler: async (_args, ctx) => {
+      const { listAttachments } = await import('../system/attachment-registry');
+      if (!ctx.sessionId) return { ok: true, attachments: [] };
+      return { ok: true, attachments: listAttachments(ctx.sessionId) };
     },
   },
 ];
