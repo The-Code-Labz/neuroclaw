@@ -1881,6 +1881,40 @@ export function registerApiRoutes(app: Hono<any>): void {
         })(),
         avatar:      cfgVal('bg_agent_avatar_db_backup'),
       },
+      {
+        key:         'herald',
+        name:        'Herald',
+        description: 'Broadcasts introduction messages to all active agents when a new agent joins the team',
+        enabled:     true,
+        lastRunAt:   (() => {
+          const row = db.prepare("SELECT created_at FROM hive_mind WHERE action = 'agent_introduced' ORDER BY created_at DESC LIMIT 1").get() as { created_at: string } | undefined;
+          return row?.created_at ?? null;
+        })(),
+        nextRunAt:   null,
+        intervalSec: null,
+        keyStat:     {
+          label: 'intros sent (lifetime)',
+          value: (db.prepare("SELECT COUNT(*) AS n FROM agent_messages WHERE from_name = 'Herald'").get() as { n: number } | undefined)?.n ?? 0,
+        },
+        avatar:      cfgVal('bg_agent_avatar_herald'),
+      },
+      {
+        key:         'task_archivist',
+        name:        'Task Archivist',
+        description: 'Auto-archives done tasks older than 24h, sweeps every 30 minutes',
+        enabled:     true,
+        lastRunAt:   (() => {
+          const row = db.prepare("SELECT created_at FROM hive_mind WHERE action = 'tasks_archived' ORDER BY created_at DESC LIMIT 1").get() as { created_at: string } | undefined;
+          return row?.created_at ?? null;
+        })(),
+        nextRunAt:   null,
+        intervalSec: 1800,
+        keyStat:     {
+          label: 'tasks archived (lifetime)',
+          value: (db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE archived = 1 AND archived_by = 'task-archivist'").get() as { n: number } | undefined)?.n ?? 0,
+        },
+        avatar:      cfgVal('bg_agent_avatar_task_archivist'),
+      },
     ];
 
     return c.json(agents);
