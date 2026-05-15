@@ -11,6 +11,7 @@ import {
   listAreas, createArea, updateArea, deleteArea, setAgentArea,
   listProjects, getProject, createProject, updateProject, archiveProject, deleteProjectHard,
   startRun, endRun, getRun, listRuns, getRunHiveEvents,
+  appendPartialOutput, detachRun, findResumableRun,
   createApproval, getApproval, resolveApproval, listApprovals,
   getSpawnConfig, setSpawnConfig,
   listMcpServers,
@@ -35,8 +36,12 @@ import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
 import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } from '../system/relay';
 import { registerStream, clearStream, stopStream } from '../system/stream-control';
+import { startHeartbeat } from '../agent/heartbeat';
+import { agentBus, type AgentEvent } from '../system/event-bus';
+import { markTurnDone } from '../agent/turn-state';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
+import { broadcastIntroduction } from '../system/herald';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
@@ -78,6 +83,7 @@ import {
   createCronJob, updateCronJob, deleteCronJob, listCronRuns,
   type CronJob,
 } from '../db';
+import { getSkillTelemetry } from '../db';
 import cron from 'node-cron';
 import { syncJob, executeJobNow, cronEvents } from '../system/cron-scheduler';
 import {
@@ -88,6 +94,7 @@ import { generateRoomToken, getRoomParticipants, LIVEKIT_ROOM_NAME } from '../in
 import { getRoomSessionId, sendToRoom } from '../system/room-session';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { browserlessRequest } from '../system/browser';
+import { registerBrokerRoutes, registerBrokerPublicRoutes } from '../broker/server';
 
 // ── Browserless status cache (30s TTL, shared across buildProviderSummaries) ─
 interface BrowserStatusCache {
@@ -682,6 +689,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({ runId });
   });
 
+  // ── Public broker webhooks (HMAC-signature gated, no dashboard token) ────
+  // Must be registered BEFORE the /api/* auth middleware so external services
+  // (Infisical, etc.) can reach /webhooks/broker/* without a dashboard token.
+  registerBrokerPublicRoutes(app);
+
   // ── Auth middleware ──────────────────────────────────────────────────────
   app.use('/api/*', async (c, next) => {
     const cookie = c.req.header('cookie') ?? '';
@@ -690,6 +702,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (token !== config.dashboard.token) return c.json({ error: 'Unauthorized' }, 401);
     await next();
   });
+
+  // ── NC Broker (secrets) — mounts /api/broker/{agent,admin}/* ────────────
+  // Agent routes add an HMAC Bearer check on top of the dashboard token;
+  // admin routes inherit dashboard-token gating from the middleware above.
+  registerBrokerRoutes(app);
 
   // ── Status ───────────────────────────────────────────────────────────────
   app.get('/api/status', (c) => {
@@ -1002,6 +1019,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       mcp_tool_name:   body.mcp_tool_name ?? null,
       mcp_input_field: body.mcp_input_field ?? null,
     });
+    broadcastIntroduction(agent);
     return c.json(agent, 201);
   });
 
@@ -1987,6 +2005,54 @@ export function registerApiRoutes(app: Hono<any>): void {
     })));
   });
 
+  // Skill telemetry (Pillar 3 of MED skill plan) — passive, read-only.
+  // Returns one row per skill with fire count + last-used timestamp + tier
+  // breakdown. The UI merges this against listSkills() so dormant skills
+  // show as "never fired". We deliberately put this BEFORE /api/skills/:name
+  // so Hono doesn't route "telemetry" as a skill name.
+  app.get('/api/skills/telemetry', (c) => {
+    const rows = getSkillTelemetry();
+    // Index by name for O(1) merge on the client. Caller can rebuild a list
+    // from this map if they prefer.
+    const byName: Record<string, typeof rows[number]> = {};
+    for (const r of rows) byName[r.skill_name] = r;
+    return c.json({
+      rows,
+      byName,
+      total_invocations: rows.reduce((acc, r) => acc + r.fire_count, 0),
+      tracked_skills:    rows.length,
+    });
+  });
+
+  // Skill collision audit (Pillar 4) — surfaces overlapping descriptions across
+  // the entire live catalog. Hint-only; nothing is blocked or pruned. Run on
+  // demand from the Skills page "Audit overlaps" button or via the SPA on load.
+  app.get('/api/skills/collisions', (c) => {
+    const threshold = parseFloat(c.req.query('threshold') ?? '0.5');
+    const { listAllCollisions } = require('../skills/collisions') as typeof import('../skills/collisions');
+    const pairs = listAllCollisions(Number.isFinite(threshold) ? threshold : 0.5);
+    return c.json({ pairs, threshold });
+  });
+
+  // Single-shot collision check used by the Skills edit form. Pass a draft
+  // description; returns the top-N existing skills with overlapping descriptions
+  // above the threshold. Empty array means no collisions worth mentioning.
+  app.post('/api/skills/check-collision', async (c) => {
+    let body: { name?: string; description?: string; threshold?: number; limit?: number };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'invalid JSON body' }, 400); }
+    if (!body.description || typeof body.description !== 'string') {
+      return c.json({ error: '`description` is required' }, 400);
+    }
+    const { checkCollision } = require('../skills/collisions') as typeof import('../skills/collisions');
+    const hits = checkCollision({
+      name:        body.name,
+      description: body.description,
+      threshold:   typeof body.threshold === 'number' ? body.threshold : undefined,
+      limit:       typeof body.limit     === 'number' ? body.limit     : undefined,
+    });
+    return c.json({ hits });
+  });
+
   app.get('/api/skills/:name', (c) => {
     const name = c.req.param('name');
     const s = getSkill(name);
@@ -2473,6 +2539,216 @@ export function registerApiRoutes(app: Hono<any>): void {
       const { listConnectedAccounts } = await import('../composio/client');
       const accounts = await listConnectedAccounts(c.req.param('userId'));
       return c.json({ ok: true, accounts });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  // ── Composio connections panel ────────────────────────────────────────────
+  //
+  // Backs /dashboard/connections. Lists every connected account with our
+  // dashboard-managed owner/shared metadata merged in, plus the pending
+  // queue (T2 conflicts + T3 admin approvals). The agent-side enforcement
+  // happens in src/composio/connection-policy.ts; these routes are the
+  // user-facing manual override layer.
+  app.get('/api/composio/connections', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    try {
+      const { listAccountsWithMeta } = await import('../composio/connection-policy');
+      const { tierFor, tierLabel }    = await import('../composio/tier-policy');
+      const accounts = await listAccountsWithMeta();
+      return c.json({
+        ok: true,
+        accounts: accounts.map(a => ({
+          id:         a.id,
+          toolkit:    a.toolkit,
+          owner:      a.owner,
+          shared:     a.shared,
+          status:     a.status,
+          tier:       tierFor(a.toolkit),
+          tierLabel:  tierLabel(tierFor(a.toolkit)),
+        })),
+      });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.patch('/api/composio/connections/:id', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    let body: { owner?: string | null; shared?: boolean; toolkit?: string };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ ok: false, error: 'invalid JSON' }, 400); }
+    try {
+      const { setAccountMeta, listAccountsWithMeta } = await import('../composio/connection-policy');
+      // We need the toolkit slug to upsert the meta row when it doesn't exist yet.
+      const id  = c.req.param('id');
+      const all = await listAccountsWithMeta();
+      const existing = all.find(a => a.id === id);
+      if (!existing) return c.json({ ok: false, error: 'connection not found' }, 404);
+
+      setAccountMeta({
+        account_id: id,
+        toolkit:    body.toolkit ?? existing.toolkit,
+        owner:      body.owner   !== undefined ? body.owner   : undefined,
+        shared:     body.shared  !== undefined ? body.shared  : undefined,
+      });
+      // Any change to a connection means cached sessions wired to it are stale.
+      const { clearComposioSessionCache } = await import('../composio/client');
+      clearComposioSessionCache();
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.delete('/api/composio/connections/:id', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    try {
+      const { deleteConnectedAccount } = await import('../composio/client');
+      await deleteConnectedAccount(c.req.param('id'));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/composio/auth-configs', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    try {
+      const { listAuthConfigs } = await import('../composio/client');
+      const configs = await listAuthConfigs();
+      return c.json({ ok: true, configs });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  // POST /api/composio/connections/initiate — start OAuth for a specific user.
+  // The dashboard collects (userId, authConfigId) from the UI, we ask
+  // Composio for a redirect URL, then the user completes OAuth in a popup /
+  // new tab. Upon success Composio redirects back to our callback URL where
+  // we stamp the owner.
+  app.post('/api/composio/connections/initiate', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    let body: { userId?: string; authConfigId?: string; toolkit?: string; share?: boolean };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ ok: false, error: 'invalid JSON' }, 400); }
+    if (!body.userId)        return c.json({ ok: false, error: 'userId required' }, 400);
+    if (!body.authConfigId)  return c.json({ ok: false, error: 'authConfigId required' }, 400);
+    try {
+      const { initiateConnection } = await import('../composio/client');
+      const { setAccountMeta }     = await import('../composio/connection-policy');
+      const r = await initiateConnection({ userId: body.userId, authConfigId: body.authConfigId });
+
+      // Eagerly stamp the dashboard-meta with the owner we already know.
+      // Composio's webhook callback will fire when OAuth actually completes
+      // and we'll update status+toolkit then.
+      if (r.accountId) {
+        setAccountMeta({
+          account_id: r.accountId,
+          toolkit:    body.toolkit ?? 'unknown',
+          owner:      body.userId,
+          shared:     !!body.share,
+        });
+      }
+      return c.json({ ok: true, redirectUrl: r.redirectUrl, accountId: r.accountId });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  // Composio fires this after the user finishes OAuth. We use it to stamp
+  // owner / shared metadata and apply the tier policy. The callback payload
+  // shape isn't 100% stable across SDK versions, so we defensively pull from
+  // body OR query params.
+  //
+  // SECURITY NOTE: this endpoint is unauthenticated by design — Composio
+  // calls it from the public internet. Treat the body as untrusted; never
+  // trust the `owner` field from here, only the connection IDs.
+  app.post('/api/composio/connect/callback', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let body: any = {};
+    try { body = await c.req.json(); } catch { /* might be GET-style query payload */ }
+    const accountId = String(body.connectedAccountId ?? body.connected_account_id ?? body.id ?? c.req.query('connectedAccountId') ?? '');
+    if (!accountId) {
+      logger.warn('composio callback received without an account id', { body });
+      return c.json({ ok: false, error: 'connectedAccountId missing' }, 400);
+    }
+    try {
+      // Live-fetch the canonical record from Composio to verify what was
+      // actually connected (and to discover the real toolkit slug).
+      const { listAccountsWithMeta, setAccountMeta } = await import('../composio/connection-policy');
+      const accounts = await listAccountsWithMeta();
+      const fresh = accounts.find(a => a.id === accountId);
+      if (!fresh) {
+        logger.warn('composio callback: account not visible to our API key', { accountId });
+        return c.json({ ok: false, error: 'account not visible to this project key' }, 404);
+      }
+      // If the dashboard already eagerly-stamped meta during initiate(), this
+      // is a no-op except for status sync. If not (callback came from an
+      // agent-driven manage-connections flow), we'll attempt to read
+      // user_id from the Composio record so we can stamp owner.
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const raw: any = fresh.rawComposio ?? {};
+      const ownerFromComposio = String(raw.user_id ?? raw.userId ?? raw.entity_id ?? '').trim() || null;
+      setAccountMeta({
+        account_id: accountId,
+        toolkit:    fresh.toolkit,
+        owner:      fresh.owner ?? ownerFromComposio,
+        // shared status is dashboard-managed; never auto-toggle from the callback.
+        shared:     fresh.shared,
+      });
+      logger.info('composio callback: account meta updated', {
+        accountId,
+        toolkit: fresh.toolkit,
+        owner:   fresh.owner ?? ownerFromComposio,
+        status:  fresh.status,
+      });
+      const { clearComposioSessionCache } = await import('../composio/client');
+      clearComposioSessionCache();
+      return c.json({ ok: true });
+    } catch (err) {
+      logger.warn('composio callback handler failed', { error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/composio/pending', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    try {
+      const { listPendingConnections } = await import('../composio/connection-policy');
+      const includeResolved = c.req.query('include_resolved') === '1';
+      const pending = listPendingConnections(includeResolved ? { resolved: true } : { resolved: false });
+      return c.json({ ok: true, pending });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/composio/pending/:id/resolve', async (c) => {
+    if (!config.composio.enabled) return c.json({ ok: false, error: 'Composio not configured' }, 400);
+    let body: { resolution?: 'use_existing_shared' | 'create_new_owned' | 'rejected'; resolved_by?: string; share_existing?: boolean };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ ok: false, error: 'invalid JSON' }, 400); }
+    if (!body.resolution) return c.json({ ok: false, error: 'resolution required' }, 400);
+    try {
+      const { resolvePending, setAccountMeta, listPendingConnections, listAccountsWithMeta } = await import('../composio/connection-policy');
+      const pending = listPendingConnections({ resolved: true }).find(p => p.id === c.req.param('id'));
+      // Side effect: if the user picked "use_existing_shared" and supplied
+      // share_existing=true, flip the meta to shared at the same time.
+      if (body.share_existing && body.resolution === 'use_existing_shared' && pending?.conflict_account) {
+        const all = await listAccountsWithMeta();
+        const acc = all.find(a => a.id === pending.conflict_account);
+        if (acc) setAccountMeta({ account_id: acc.id, toolkit: acc.toolkit, shared: true });
+      }
+      const ok = resolvePending({
+        id:          c.req.param('id'),
+        resolution:  body.resolution,
+        resolved_by: body.resolved_by ?? 'user',
+      });
+      if (!ok) return c.json({ ok: false, error: 'pending not found or already resolved' }, 404);
+      const { clearComposioSessionCache } = await import('../composio/client');
+      clearComposioSessionCache();
+      return c.json({ ok: true });
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
     }
@@ -3646,9 +3922,34 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
 
     const toolRelay = c.req.header('x-tool-relay') === 'true';
 
+    // v3.2: pre-create the runId here so the route owns persistence (partial
+    // output, detach-on-disconnect, heartbeat). orchestrate / chatStream reuse
+    // this id instead of opening their own row.
+    const runId = startRun({
+      origin:            agent.name === 'Alfred' ? 'dashboard' : 'dashboard',
+      sessionId,
+      initiatingAgentId: agent.id,
+      userMessage:       message,
+    });
+
     return streamSSE(c, async (stream) => {
       let clientGone = false;
-      const markGone = () => { clientGone = true; };
+      const markGone = () => {
+        if (clientGone) return;
+        clientGone = true;
+        // v3.2: client disconnected mid-stream. Mark the run as 'detached' so
+        // the resume endpoint knows to keep listening, but keep the agent
+        // loop running — partial_output accumulates in the DB and the user
+        // can re-attach from any tab.
+        const detach = config.dashboard.detachOnDisconnect;
+        if (detach) {
+          try { detachRun(runId); } catch { /* best-effort */ }
+          logger.info('chat: client disconnected; run detached, loop continues', { sessionId, runId });
+        } else {
+          // Legacy behavior preserved for ops that want to opt out via env.
+          try { stopStream(sessionId); } catch { /* best-effort */ }
+        }
+      };
 
       // Register relay dispatch for this session so agents can call local tools.
       if (toolRelay) {
@@ -3663,29 +3964,40 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
 
       // Detect disconnect via the request's native AbortSignal (fires immediately
-      // when the HTTP client drops the connection).
+      // when the HTTP client drops the connection). v3.2: this NO LONGER aborts
+      // the agent loop — it just marks the client gone so writeChunk falls back
+      // to DB-only persistence.
       c.req.raw.signal.addEventListener('abort', markGone, { once: true });
 
-      // Keepalive: send an SSE comment every 15 s while the stream is open.
-      // Without this, Node.js / the OS closes the TCP connection during long
-      // idle periods (e.g. a CLI subprocess running tool calls before it emits
-      // any text), which the browser sees as an abrupt disconnect.
-      const keepalive = setInterval(async () => {
-        if (clientGone) { clearInterval(keepalive); return; }
-        try { await stream.writeln(':'); } catch { markGone(); clearInterval(keepalive); }
-      }, 15_000);
+      // v3.2: structured heartbeat replaces the silent 15s `:` keepalive. The
+      // heartbeat module auto-clears once the turn is marked done/paused/
+      // stopped, and writes to runs.last_heartbeat_at on every tick so the
+      // stale-run sweep can detect a dead process.
+      const heartbeatStop = startHeartbeat(sessionId, runId, (e) => {
+        if (clientGone) return;
+        try {
+          stream.writeSSE({ data: JSON.stringify(e) });
+        } catch {
+          markGone();
+        }
+      });
 
       try {
         await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
         await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
-      } catch { clientGone = true; clearInterval(keepalive); return; }
+        await stream.writeSSE({ data: JSON.stringify({ type: 'run', runId }) });
+      } catch { markGone(); heartbeatStop(); return; }
 
       await sessionQueueManager.enqueue(sessionId, async () => {
-        if (clientGone) return; // client disconnected while waiting in queue
+        // v3.2: even if client disconnected while we were queued, the agent
+        // loop should still run — partial_output captures the work for a
+        // future reconnect via /api/chat/resume.
         if (resolved.routeEvent) {
-          try {
-            await stream.writeSSE({ data: JSON.stringify({ type: 'route', ...resolved.routeEvent }) });
-          } catch { markGone(); }
+          if (!clientGone) {
+            try {
+              await stream.writeSSE({ data: JSON.stringify({ type: 'route', ...resolved.routeEvent }) });
+            } catch { markGone(); }
+          }
         }
 
         const onMeta = async (e: MetaEvent) => {
@@ -3715,6 +4027,12 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
               await stream.writeSSE({ data: JSON.stringify({ type: 'agent_message', fromName: e.fromName, toName: e.toName, preview: e.preview }) });
             } else if (e.type === 'agent_task_assigned') {
               await stream.writeSSE({ data: JSON.stringify({ type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing }) });
+            } else if (e.type === 'agent_image') {
+              // Agent-produced image (send_image_to_user tool). Live event so the
+              // image appears in the bubble before the next LLM token; the markdown
+              // tag returned by the tool gets persisted into messages.content for
+              // the reload path.
+              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_image', fromName: e.fromName, url: e.url, alt: e.alt, caption: e.caption, mime: e.mime }) });
             } else if (e.type === 'mcp_call_start') {
               await stream.writeSSE({ data: JSON.stringify({ type: 'tool_start', tool: e.tool }) });
             } else if (e.type === 'mcp_call_done') {
@@ -3723,10 +4041,13 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           } catch { markGone(); /* stream closed */ }
         };
 
-        // Chunk writer: silently drops chunks when the client is gone so CLI
-        // subprocesses (Gemini, Codex) run to completion and their responses are
-        // saved to the DB — the user can see the result on reconnect.
+        // v3.2: chunk writer. ALWAYS persists to runs.partial_output so a
+        // reconnecting client (or a freshly-opened tab) can replay accumulated
+        // text via /api/chat/resume. The SSE write itself is best-effort.
+        let finalText = '';
         const writeChunk = async (chunk: string) => {
+          finalText += chunk;
+          try { appendPartialOutput(runId, chunk); } catch { /* best-effort */ }
           if (clientGone) return;
           try {
             await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
@@ -3735,49 +4056,50 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           }
         };
 
+        // v3.2: the stop-stream signal is now reserved for explicit
+        // /api/chat/stop calls. Client disconnect does NOT abort the agent
+        // loop — the loop continues to completion and writes to partial_output.
+        const signal = registerStream(sessionId);
         try {
-          const signal = registerStream(sessionId);
           try {
             if (agent.name === 'Alfred') {
-              // Thread per-turn context + native attachments so PDFs / DOCX
-              // uploaded to Alfred-routed chats actually surface in the
-              // agent's system prompt (attachment-registry block tells it how
-              // to call get_attachment + docuflow). Without these two args
-              // Alfred only sees the user's text and hallucinates from the
-              // filename.
               await orchestrateMultiAgent(
-                message, sessionId, writeChunk, agent.id, onMeta, 'dashboard', signal,
+                message, sessionId, writeChunk, agent.id, onMeta, 'dashboard', signal, runId,
+                // v3.3: thread per-turn context + native attachments so PDFs
+                // / DOCX uploaded to Alfred-routed chats actually surface in
+                // the agent's system prompt (attachment-registry block tells
+                // it how to call get_attachment + docuflow). Without these
+                // two args Alfred only sees the user's text and hallucinates
+                // from the filename.
                 extraSystemContext,
                 nativeAttachments,
               );
             } else {
-              const dashboardRunId = startRun({
-                origin:            'dashboard',
-                sessionId,
-                initiatingAgentId: agent.id,
-                userMessage:       message,
-              });
-              let finalText = '';
-              try {
-                await chatStream(message, sessionId, async (chunk) => {
-                  finalText += chunk;
-                  await writeChunk(chunk);
-                }, systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, dashboardRunId, signal);
-                endRun(dashboardRunId, { status: 'done', final_output: finalText });
-              } catch (err) {
-                endRun(dashboardRunId, { status: 'error', error_text: (err as Error).message });
-                throw err;
-              }
+              await chatStream(
+                message, sessionId, writeChunk,
+                systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, runId, signal,
+              );
+            }
+            if (!clientGone) {
+              try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch { /* closed */ }
             }
           } finally {
             clearStream(sessionId);
           }
-          await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
+          // chatStream / orchestrate already endRun() with status='error' for
+          // most paths; if the error path was missed, surface it here.
+          try { endRun(runId, { status: 'error', error_text: msg }); } catch {}
+          if (!clientGone) {
+            try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
+          }
+          logger.warn('chat: agent loop ended with error', { sessionId, runId, error: msg });
         }
-        clearInterval(keepalive);
+        // Silence the unused-var linter on the captured final text — the
+        // canonical record is runs.partial_output / runs.final_output.
+        void finalText;
+        heartbeatStop();
         if (toolRelay) clearRelayDispatch(sessionId);
         // New session? Kick off a best-effort auto-title after the first exchange.
         if (!body.sessionId) {
@@ -3797,12 +4119,129 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
 
   // Note: Auth middleware is applied globally via app.use('/api/*', ...)
   // so this route is already protected — no need to add it again
+  // v3.2: stop now also flips the turn-state signal so the agent loop's next
+  // iteration sees 'stopped' and exits cleanly, AND marks any running runs
+  // for the session as stopped in the DB so the resume endpoint reports the
+  // correct terminal state to a re-attaching client.
   app.post('/api/chat/stop', async (c) => {
     const body = await c.req.json<{ sessionId?: string }>();
     const { sessionId } = body;
     if (!sessionId) return c.json({ ok: false, error: 'sessionId required' }, 400);
     const stopped = stopStream(sessionId);
+    try { markTurnDone(sessionId, 'stopped', 'user_stop'); } catch { /* best-effort */ }
+    try {
+      // Flip any running / detached run for this session to 'stopped'.
+      getDb().prepare(`
+        UPDATE runs
+           SET status = 'stopped',
+               error_text = 'user requested stop',
+               ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now'),
+               duration_ms = CAST((julianday('now') - julianday(started_at)) * 86400000 AS INTEGER)
+         WHERE session_id = ?
+           AND status IN ('running','detached','paused')
+      `).run(sessionId);
+    } catch (err) {
+      logger.warn('chat/stop: run update failed', { sessionId, error: (err as Error).message });
+    }
     return c.json({ ok: stopped });
+  });
+
+  // v3.2: resume / re-attach to an in-flight or recently-finished run. The
+  // dashboard frontend calls this on EventSource error / page reload — it
+  // replays accumulated partial_output, then either signals terminal status
+  // (done/error/stopped) or subscribes to the live agentBus and forwards
+  // ongoing chunks + heartbeats until the run ends.
+  app.get('/api/chat/resume/:sessionId', (c) => {
+    const sessionId = c.req.param('sessionId');
+    const run = findResumableRun(sessionId);
+    if (!run) return c.json({ resumable: false }, 404);
+
+    return streamSSE(c, async (stream) => {
+      let clientGone = false;
+      c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+
+      // 1. Replay the run's identity + accumulated text.
+      try {
+        await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
+        await stream.writeSSE({ data: JSON.stringify({ type: 'run', runId: run.id, status: run.status }) });
+        if (run.partial_output) {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'replay', content: run.partial_output }) });
+        }
+      } catch {
+        return; // client already gone
+      }
+
+      // 2. If the run is already terminal, emit the final state and exit.
+      if (run.status === 'done') {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch {}
+        return;
+      }
+      if (run.status === 'error' || run.status === 'dropped' || run.status === 'stopped') {
+        try {
+          await stream.writeSSE({
+            data: JSON.stringify({
+              type:    'error',
+              message: run.error_text ?? `run ended (${run.status})`,
+              status:  run.status,
+            }),
+          });
+        } catch {}
+        return;
+      }
+
+      // 3. Run is still 'running', 'detached', or 'paused' — subscribe to
+      //    live events for its sessionId and forward until thought_end fires.
+      //    NB: agentBus is process-local — clustered deployments would need a
+      //    different mechanism (Redis pubsub) but that's out of scope.
+      const onEvent = (e: AgentEvent) => {
+        if (clientGone) return;
+        // Filter to events for THIS session only.
+        if (e.sessionId !== sessionId) return;
+        try {
+          stream.writeSSE({ data: JSON.stringify(e) });
+        } catch {
+          clientGone = true;
+        }
+      };
+      agentBus.on('agent', onEvent);
+
+      // 4. Wait until the run terminates (or the client goes away). We poll
+      //    runs.status because the bus may miss a 'thought_end' if the agent
+      //    crashed; the DB is the source of truth.
+      const startedWaiting = Date.now();
+      const MAX_WAIT_MS = 30 * 60_000;  // 30 min absolute ceiling for one resume connection
+      while (!clientGone) {
+        await new Promise(r => setTimeout(r, 1500));
+        if (Date.now() - startedWaiting > MAX_WAIT_MS) break;
+        const fresh = findResumableRun(sessionId);
+        // If it's a NEWER run, we attached too early — bail; client should reconnect.
+        if (!fresh || fresh.id !== run.id) break;
+        if (fresh.status === 'done') {
+          if (!clientGone) {
+            try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch {}
+          }
+          break;
+        }
+        if (fresh.status === 'error' || fresh.status === 'dropped' || fresh.status === 'stopped') {
+          if (!clientGone) {
+            try {
+              await stream.writeSSE({
+                data: JSON.stringify({ type: 'error', message: fresh.error_text ?? `run ended (${fresh.status})`, status: fresh.status }),
+              });
+            } catch {}
+          }
+          break;
+        }
+        if (fresh.status === 'paused') {
+          if (!clientGone) {
+            try { await stream.writeSSE({ data: JSON.stringify({ type: 'paused', reason: 'soft_cap' }) }); } catch {}
+          }
+          break;
+        }
+      }
+
+      agentBus.off('agent', onEvent);
+    });
   });
 
   // ── Background task updates (SSE) ────────────────────────────────────────────
@@ -4251,6 +4690,156 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
       await stream.writeSSE({ data: '[DONE]' });
     });
+  });
+
+  // ── Canvas (Design Studio) ─────────────────────────────────────────────
+  // See docs/specs/design-tab-ASAGI-brief.md. The /canvas dashboard tab and
+  // (eventually) the chat surface both call into the same canvas skill.
+  app.get('/api/canvas/directions', async (c) => {
+    const { DIRECTIONS } = await import('../skills/canvas');
+    return c.json(DIRECTIONS);
+  });
+
+  app.get('/api/canvas/projects', async (c) => {
+    const { listProjects } = await import('../skills/canvas');
+    // Strip heavy HTML bodies from the list; UI pulls the active project separately.
+    const list = listProjects().map(p => ({
+      ...p,
+      artifacts: p.artifacts.map(a => ({ ...a, content: a.type === 'html' ? `[${a.content.length} bytes]` : a.content })),
+    }));
+    return c.json(list);
+  });
+
+  app.get('/api/canvas/projects/:id', async (c) => {
+    const { getProject } = await import('../skills/canvas');
+    const p = getProject(c.req.param('id'));
+    if (!p) return c.json({ error: 'not found' }, 404);
+    return c.json(p);
+  });
+
+  app.delete('/api/canvas/projects/:id', async (c) => {
+    const { deleteProject } = await import('../skills/canvas');
+    const ok = deleteProject(c.req.param('id'));
+    return c.json({ ok });
+  });
+
+  app.post('/api/canvas/generate', async (c) => {
+    const body = await c.req.json<{
+      brief: string;
+      surface?: string;
+      audience?: string;
+      tone?: string;
+      scale?: string;
+      direction?: string;
+      projectId?: string;
+    }>().catch(() => ({} as any));
+
+    if (!body.brief || typeof body.brief !== 'string') {
+      return c.json({ error: 'brief is required' }, 400);
+    }
+
+    const { generate } = await import('../skills/canvas');
+    return streamSSE(c, async (stream) => {
+      let clientGone = false;
+      c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      try {
+        for await (const evt of generate({
+          brief:     body.brief,
+          surface:   body.surface   as any,
+          audience:  body.audience,
+          tone:      body.tone,
+          scale:     body.scale     as any,
+          direction: body.direction,
+        }, { projectId: body.projectId })) {
+          if (clientGone) break;
+          try { await stream.writeSSE({ data: JSON.stringify(evt) }); }
+          catch { clientGone = true; break; }
+        }
+      } catch (err) {
+        try {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
+        } catch { /* client gone */ }
+      }
+      try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
+    });
+  });
+
+  app.post('/api/canvas/iterate', async (c) => {
+    const body = await c.req.json<{ artifactId: string; instruction: string }>().catch(() => ({} as any));
+    if (!body.artifactId || !body.instruction) {
+      return c.json({ error: 'artifactId and instruction are required' }, 400);
+    }
+    const { iterate } = await import('../skills/canvas');
+    return streamSSE(c, async (stream) => {
+      let clientGone = false;
+      c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      try {
+        for await (const evt of iterate(body.artifactId, body.instruction)) {
+          if (clientGone) break;
+          try { await stream.writeSSE({ data: JSON.stringify(evt) }); }
+          catch { clientGone = true; break; }
+        }
+      } catch (err) {
+        try {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
+        } catch { /* client gone */ }
+      }
+      try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
+    });
+  });
+
+  app.post('/api/canvas/critique', async (c) => {
+    const body = await c.req.json<{ artifactId: string; multiAgent?: boolean }>().catch(() => ({} as any));
+    if (!body.artifactId) return c.json({ error: 'artifactId is required' }, 400);
+    try {
+      const { critique } = await import('../skills/canvas');
+      const r = await critique(body.artifactId, { multiAgent: !!body.multiAgent });
+      return c.json(r);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  app.post('/api/canvas/export', async (c) => {
+    const body = await c.req.json<{ artifactId: string; format: 'html' | 'pdf' | 'pptx' | 'zip' | 'mp4' }>()
+      .catch(() => ({} as any));
+    if (!body.artifactId || !body.format) {
+      return c.json({ error: 'artifactId and format are required' }, 400);
+    }
+    try {
+      const { exportArtifact } = await import('../skills/canvas');
+      const r = await exportArtifact(body.artifactId, body.format);
+      return c.json({ url: r.url, bytes: r.bytes });
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  });
+
+  // Raw artifact viewer — used by the sandboxed iframe in the /canvas tab.
+  // Served WITHOUT the dashboard token cookie because the iframe sandbox has
+  // no allow-same-origin (per §7 of the brief), so cookies aren't sent. We
+  // therefore re-auth via the same query token used elsewhere.
+  app.get('/api/canvas/artifact/:id/file', async (c) => {
+    const { getArtifact } = await import('../skills/canvas');
+    const a = getArtifact(c.req.param('id'));
+    if (!a) return c.text('not found', 404);
+
+    // CSP that matches the iframe sandbox guarantees (§7 security rules):
+    // allow inline styles & scripts but block any network egress beyond
+    // Google Fonts (which the engine prompt explicitly permits).
+    c.header('Content-Type', 'text/html; charset=utf-8');
+    c.header('Content-Security-Policy', [
+      "default-src 'none'",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+      "font-src https://fonts.gstatic.com",
+      "img-src data: https:",
+      "script-src 'unsafe-inline'",
+      "connect-src 'none'",
+      "frame-ancestors 'self'",
+    ].join('; '));
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    return c.body(a.content);
   });
 
   // POST /api/tools/execute — internal endpoint for out-of-process tool calls
