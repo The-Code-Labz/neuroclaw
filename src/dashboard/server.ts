@@ -14,6 +14,7 @@ import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
 import { ensureGeminiMcpRegistered } from '../system/gemini-config-writer';
 import { syncSkillExports } from '../skills/exporters';
+import { startDiscordNotifier } from '../system/discord-notifier';
 import { startDiscordBotManager } from '../integrations/discord-bot';
 import { startConfigWatcher } from '../system/config-watcher';
 import { startCleanupScheduler } from '../system/cleanup';
@@ -24,12 +25,14 @@ import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
+import { startStaleRunSweeper } from '../system/stale-run-sweeper';
 import { startLogAnalyzer } from '../system/log-analyzer';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startJobWorker } from '../system/job-worker';
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
+import { startTaskArchivist } from '../system/task-archivist';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
 
@@ -48,7 +51,7 @@ function killExistingDashboard(): void {
       if (oldPid && !isNaN(oldPid) && oldPid !== process.pid) {
         try {
           process.kill(oldPid, 'SIGTERM');
-          logger.info(`Killed previous dashboard process (PID ${oldPid})`);
+          logger.info(`dashboard: killed previous process (PID ${oldPid})`);
         } catch {
           // Process may already be dead
         }
@@ -63,7 +66,7 @@ function killExistingDashboard(): void {
     }
     
   } catch (err) {
-    logger.warn('Error during dashboard cleanup', { err: (err as Error).message });
+    logger.warn('dashboard: cleanup error', { err: (err as Error).message });
   }
 }
 
@@ -71,7 +74,7 @@ function writePidFile(): void {
   try {
     fs.writeFileSync(PIDFILE, String(process.pid));
   } catch (err) {
-    logger.warn('Failed to write PID file', { err: (err as Error).message });
+    logger.warn('dashboard: failed to write PID file', { err: (err as Error).message });
   }
 }
 
@@ -116,11 +119,11 @@ process.on('SIGTERM', () => {
 // Keep the server alive if a stray uncaught exception slips through (e.g.
 // unhandled stream errors from child processes). Log and track in analytics.
 process.on('uncaughtException', (err) => {
-  logger.error('uncaughtException — server kept alive', { message: err.message, stack: err.stack?.slice(0, 800) });
+  logger.error('dashboard: uncaughtException — server kept alive', { message: err.message, stack: err.stack?.slice(0, 800) });
   try { logAnalytics('server_error', { type: 'uncaughtException', message: err.message, stack: err.stack?.slice(0, 500) }); } catch { /* ignore */ }
 });
 process.on('unhandledRejection', (reason) => {
-  logger.error('unhandledRejection — server kept alive', { reason: String(reason).slice(0, 400) });
+  logger.error('dashboard: unhandledRejection — server kept alive', { reason: String(reason).slice(0, 400) });
   try { logAnalytics('server_error', { type: 'unhandledRejection', reason: String(reason).slice(0, 400) }); } catch { /* ignore */ }
 });
 
@@ -248,9 +251,16 @@ app.use('/chat-mode', async (c, next) => {
 
 app.get('/chat-mode', (c) => {
   try {
-    const html = fs.readFileSync(
+    let html = fs.readFileSync(
       path.resolve(process.cwd(), 'src/dashboard/chat-mode.html'),
       'utf-8'
+    );
+    // Inject token into the HTML so the PWA has it even when launched standalone
+    // (without ?token= in the URL). The HttpOnly cookie handles server-side auth,
+    // but the client-side JS needs the token for API calls.
+    html = html.replace(
+      "const TOKEN = _tokenFromUrl || localStorage.getItem('nclaw-token') || '';",
+      `const _serverInjectedToken = '${config.dashboard.token}';\nconst TOKEN = _tokenFromUrl || localStorage.getItem('nclaw-token') || _serverInjectedToken;`
     );
     c.header('Set-Cookie', `dashboard-token=${config.dashboard.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`);
     return c.html(html);
@@ -307,9 +317,10 @@ app.get('/dashboard-v2/*', (c) => {
   return c.redirect(subpath);
 });
 
-// Serve uploaded agent avatars
+// Serve uploaded agent avatars + agent-sent chat images
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 fs.mkdirSync(path.join(UPLOADS_DIR, 'avatars'), { recursive: true });
+fs.mkdirSync(path.join(UPLOADS_DIR, 'chat'),    { recursive: true });
 app.get('/uploads/*', (c) => {
   const rel = c.req.path.replace(/^\/uploads\//, '');
   const abs = path.join(UPLOADS_DIR, rel);
@@ -332,7 +343,7 @@ app.all('/mcp', handleMcpRequest);
 app.get('/', (c) => c.redirect(`/dashboard?token=${config.dashboard.token}`));
 
 const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
-  logger.info(`Dashboard → http://localhost:${info.port}/dashboard?token=${config.dashboard.token}`);
+  logger.info(`dashboard: listening → http://localhost:${info.port}/dashboard?token=${config.dashboard.token}`);
   
   // Track server startup in analytics
   logAnalytics('server_started', {
@@ -343,7 +354,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   });
   
   attachTerminalWs(httpServer as unknown as import('http').Server);
-  logger.info(`MCP HTTP  → http://localhost:${info.port}/mcp`);
+  logger.info(`dashboard: MCP HTTP  → http://localhost:${info.port}/mcp`);
   startConfigWatcher();
   startCleanupScheduler();
   startSessionCleanupScheduler();
@@ -354,35 +365,39 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startDreamScheduler();
   startHeartbeatScheduler();
   startSentinel();
+  startStaleRunSweeper();  // v3.2: flip mid-flight runs to 'dropped' if heartbeat goes silent
   startLogAnalyzer();
   startTaskHealthMonitor();
   startStephanieScheduler();
   startCronScheduler();
+  startTaskArchivist();
   const stuck = recoverStuckDoingTasks();
-  if (stuck > 0) logger.info(`Startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
+  if (stuck > 0) logger.info(`startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
   const orphans = recoverOrphanAgentTasks();
-  if (orphans > 0) logger.info(`Startup: re-enqueued ${orphans} orphaned agent task(s)`);
+  if (orphans > 0) logger.info(`startup: re-enqueued ${orphans} orphaned agent task(s)`);
   startJobWorker();
   startTaskWatchdog();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
   // sessions can discover NeuroClaw tools.
   ensureCodexMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
-    .catch((err: unknown) => logger.warn('codex MCP registration failed', { err: (err as Error).message }));
+    .catch((err: unknown) => logger.warn('dashboard: codex MCP registration failed', { err: (err as Error).message }));
   ensureGeminiMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
-    .catch((err: unknown) => logger.warn('gemini MCP registration failed', { err: (err as Error).message }));
+    .catch((err: unknown) => logger.warn('dashboard: gemini MCP registration failed', { err: (err as Error).message }));
   syncSkillExports({ refresh: true })
-    .catch((err: unknown) => logger.warn('skill export sync failed', { err: (err as Error).message }));
+    .catch((err: unknown) => logger.warn('dashboard: skill export sync failed', { err: (err as Error).message }));
   // Multi-bot Discord manager — reads `discord_bots` table, spawns one
   // gateway client per enabled row, polls every 30s for adds/removes.
   startDiscordBotManager()
-    .catch((err: unknown) => logger.warn('discord-bot manager failed to start', { err: (err as Error).message }));
+    .catch((err: unknown) => logger.warn('dashboard: discord-bot manager failed to start', { err: (err as Error).message }));
+  // Dashboard notification → Discord mirror (needs a bot running).
+  startDiscordNotifier();
   // MCP server registry — probe every enabled server once on boot, then
   // periodically refresh so the dashboard sees up-to-date status. Probe
   // failures are logged but never propagate.
-  probeMcpServers(true).catch((err: unknown) => logger.warn('mcp registry initial probe failed', { err: (err as Error).message }));
+  probeMcpServers(true).catch((err: unknown) => logger.warn('dashboard: mcp registry initial probe failed', { err: (err as Error).message }));
     if (!mcpProbeTimer) {
       mcpProbeTimer = setInterval(() => {
-        probeMcpServers(false).catch((err: unknown) => logger.warn('mcp registry probe tick failed', { err: (err as Error).message }));
+        probeMcpServers(false).catch((err: unknown) => logger.warn('dashboard: mcp registry probe tick failed', { err: (err as Error).message }));
       }, 60_000);
     }
   });
