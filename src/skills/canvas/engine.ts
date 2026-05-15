@@ -1,0 +1,460 @@
+// Canvas — engine.
+//
+// Implements the 4-function public API from §5 of the ASAGI brief.
+// In v1 we use the VoidAI / OpenAI-compatible client already wired into
+// NeuroClaw. Real-time SSE is exposed by `generate` and `iterate` as async
+// iterables.
+
+import { randomUUID } from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { logger } from '../../utils/logger';
+import { config } from '../../config';
+import { getClient } from '../../agent/openai-client';
+import { DIRECTIONS } from './directions';
+import {
+  createProject, getProject, attachArtifact, setDirection, setArtifactCritique,
+  findProjectByArtifact, getArtifact, CANVAS_ROOT,
+} from './store';
+import type {
+  CanvasEvent, DesignBrief, Direction, Artifact, CritiqueResult,
+  DiscoveryForm, TodoItem,
+} from './types';
+
+const DEFAULT_MODEL = process.env.CANVAS_MODEL || config.voidai.model || 'gpt-4o-mini';
+
+const DISCOVERY_FORM: DiscoveryForm = {
+  surfaces: [
+    { id: 'deck',        label: 'Pitch deck',        hint: 'Slide deck (PPTX / PDF)' },
+    { id: 'web',         label: 'Web page',          hint: 'Landing page or hero section (HTML)' },
+    { id: 'mobile',      label: 'Mobile screen',     hint: 'iOS / Android UI mock (HTML)' },
+    { id: 'poster',      label: 'Poster',            hint: 'Single-frame visual (HTML / PDF)' },
+    { id: 'motion',      label: 'Motion piece',      hint: 'Animated HTML (MP4 export later)' },
+    { id: 'infographic', label: 'Infographic',       hint: 'Data-driven explainer (HTML)' },
+  ],
+  audiences: ['Investors', 'Engineers', 'Designers', 'Executives', 'End users', 'General public'],
+  tones:     ['Cinematic', 'Minimal', 'Playful', 'Authoritative', 'Editorial', 'Experimental'],
+  scales: [
+    { id: 'single',      label: 'Single artifact' },
+    { id: 'multi-page',  label: 'Multi-page set' },
+    { id: 'prototype',   label: 'Interactive prototype' },
+  ],
+};
+
+function systemPromptFor(brief: DesignBrief, direction: Direction): string {
+  const brand = brief.brandKit
+    ? `\nBrand kit:\n- Name: ${brief.brandKit.name || 'Untitled'}\n- Colors: ${(brief.brandKit.colors || []).join(', ') || 'designer\'s choice'}\n- Voice: ${brief.brandKit.voice || 'designer\'s choice'}`
+    : '';
+
+  return [
+    'You are Asia, NeuroClaw\'s in-house design lead. You write production-quality, accessible HTML+CSS in a single self-contained document.',
+    '',
+    'Constraints (non-negotiable):',
+    '- Output ONE complete HTML document. <!doctype html> through </html>. No surrounding markdown, no commentary, no code fences.',
+    '- Inline ALL CSS in a <style> block. No external requests except Google Fonts (which is allowed).',
+    '- The artifact MUST render inside a sandboxed iframe with `sandbox="allow-scripts"` and NO `allow-same-origin`. Therefore: no fetch(), no localStorage, no parent-window calls, no service workers.',
+    '- Mobile-friendly. Semantic HTML. Sufficient contrast (WCAG AA).',
+    '- Polished. Editorial-quality typography. Real spacing rhythm.',
+    '',
+    `Visual direction: ${direction.name}`,
+    `Philosophy: ${direction.philosophy}`,
+    `Palette hint: ${direction.paletteHint}`,
+    `Typography hint: ${direction.typeHint}`,
+    `Exemplars to study: ${direction.exemplars.join(', ')}`,
+    '',
+    `Brief: ${brief.brief}`,
+    brief.surface  ? `Surface: ${brief.surface}` : '',
+    brief.audience ? `Audience: ${brief.audience}` : '',
+    brief.tone     ? `Tone: ${brief.tone}` : '',
+    brief.scale    ? `Scale: ${brief.scale}` : '',
+    brand,
+  ].filter(Boolean).join('\n');
+}
+
+function buildTodos(brief: DesignBrief): TodoItem[] {
+  return [
+    { id: 't1', text: 'Lock brief & direction',           status: 'completed'   },
+    { id: 't2', text: 'Sketch layout (grid, hierarchy)',  status: 'in_progress' },
+    { id: 't3', text: 'Generate typography & color',      status: 'pending'     },
+    { id: 't4', text: 'Render single HTML artifact',      status: 'pending'     },
+    { id: 't5', text: 'Self-critique (5 dimensions)',     status: 'pending'     },
+    { id: 't6', text: 'Ready for export & iteration',     status: 'pending'     },
+  ];
+}
+
+function pickDefaultDirection(brief: DesignBrief): Direction {
+  if (brief.direction) {
+    const hit = DIRECTIONS.find(d => d.id === brief.direction);
+    if (hit) return hit;
+  }
+  // Heuristic: cyber tones → neuroclaw house brand.
+  const text = (brief.brief + ' ' + (brief.tone || '')).toLowerCase();
+  if (/cyber|neon|dark|terminal|hud|techn|ai-?os/.test(text)) {
+    return DIRECTIONS.find(d => d.id === 'neuroclaw') || DIRECTIONS[0];
+  }
+  return DIRECTIONS[0];
+}
+
+/** Pull a single HTML document out of a model response, stripping fences if any. */
+function extractHtml(raw: string): string {
+  let s = (raw || '').trim();
+  // Strip ```html ... ``` fences.
+  const fence = s.match(/```(?:html)?\s*([\s\S]+?)```/i);
+  if (fence) s = fence[1].trim();
+  // If model added preamble before <!doctype, slice from the doctype.
+  const dt = s.search(/<!doctype\s+html/i);
+  if (dt > 0) s = s.slice(dt);
+  if (!/<!doctype\s+html/i.test(s) && !/<html[\s>]/i.test(s)) {
+    // Wrap fragment in a minimal doc so the iframe still renders something.
+    s = `<!doctype html><html><head><meta charset="utf-8"><title>Artifact</title></head><body>${s}</body></html>`;
+  }
+  return s;
+}
+
+async function callModelForHtml(brief: DesignBrief, direction: Direction): Promise<string> {
+  const sys = systemPromptFor(brief, direction);
+  const client = getClient();
+  const r = await client.chat.completions.create({
+    model:       DEFAULT_MODEL,
+    temperature: 0.65,
+    max_tokens:  16000,
+    messages: [
+      { role: 'system', content: sys },
+      { role: 'user',   content: `Design now. Return only the HTML document.` },
+    ],
+  });
+  const raw = r.choices?.[0]?.message?.content || '';
+  return extractHtml(raw);
+}
+
+async function callModelForCritique(html: string, brief: DesignBrief, persona: 'asia' | 'lucius' | 'joker' = 'asia'): Promise<CritiqueResult> {
+  const personaPrompt = {
+    asia:   'You are Asia, design lead. Critique for taste, hierarchy, and emotional resonance.',
+    lucius: 'You are Lucius, the architecture critic. Critique for structural soundness, accessibility, and code craft.',
+    joker:  'You are Joker, the copy critic. Critique for narrative voice, headline punch, and content clarity.',
+  }[persona];
+
+  const sys = [
+    personaPrompt,
+    '',
+    'You will be given an HTML artifact. Score it on 5 dimensions, each 0–10:',
+    '- clarity:   message is immediately readable',
+    '- hierarchy: visual order guides the eye correctly',
+    '- craft:     typographic + spacing precision',
+    '- brandFit:  matches the brief\'s intended tone',
+    '- emotion:   evokes the intended feeling',
+    '',
+    'Return STRICT JSON, no commentary, matching:',
+    '{ "scores": { "clarity": <n>, "hierarchy": <n>, "craft": <n>, "brandFit": <n>, "emotion": <n> }, "notes": ["short bullet", ...] }',
+    'Notes must be 3–6 short, actionable bullets.',
+  ].join('\n');
+
+  const client = getClient();
+  const r = await client.chat.completions.create({
+    model:       DEFAULT_MODEL,
+    temperature: 0.2,
+    max_tokens:  1200,
+    messages: [
+      { role: 'system', content: sys },
+      { role: 'user',   content: `Brief: ${brief.brief}\n\nArtifact (HTML, truncated):\n${html.slice(0, 12_000)}` },
+    ],
+  });
+  const text = r.choices?.[0]?.message?.content || '{}';
+  try {
+    const json = JSON.parse(text.replace(/^```json\s*|\s*```$/g, ''));
+    const s = json.scores || {};
+    return {
+      scores: {
+        clarity:   clamp10(s.clarity),
+        hierarchy: clamp10(s.hierarchy),
+        craft:     clamp10(s.craft),
+        brandFit:  clamp10(s.brandFit),
+        emotion:   clamp10(s.emotion),
+      },
+      notes: Array.isArray(json.notes) ? json.notes.slice(0, 8) : [],
+    };
+  } catch (err) {
+    logger.warn('canvas/critique: JSON parse failed', { err: (err as Error).message });
+    return {
+      scores: { clarity: 5, hierarchy: 5, craft: 5, brandFit: 5, emotion: 5 },
+      notes:  ['Critique parser failed — defaulted to 5/10 across the board.', text.slice(0, 200)],
+    };
+  }
+}
+
+function clamp10(n: unknown): number {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return 5;
+  return Math.max(0, Math.min(10, Math.round(v * 10) / 10));
+}
+
+/** Collapse whitespace and cap free text for a single tidy log line. */
+function truncForLog(s: string, n = 120): string {
+  const t = (s || '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? t.slice(0, n) + '…' : t;
+}
+
+function mergeCritiques(...rs: CritiqueResult[]): CritiqueResult {
+  const avg = (k: keyof CritiqueResult['scores']) =>
+    Math.round((rs.reduce((s, r) => s + r.scores[k], 0) / rs.length) * 10) / 10;
+  const notes = Array.from(new Set(rs.flatMap(r => r.notes)));
+  return {
+    scores: {
+      clarity:   avg('clarity'),
+      hierarchy: avg('hierarchy'),
+      craft:     avg('craft'),
+      brandFit:  avg('brandFit'),
+      emotion:   avg('emotion'),
+    },
+    notes,
+  };
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// PUBLIC API — §5 of the ASAGI brief
+// ──────────────────────────────────────────────────────────────────────────
+
+export interface GenerateOpts {
+  projectId?: string;
+  agent?:     'asia' | 'friday' | 'jarvis';
+  /** Skip the interactive discovery prompt and go straight to generation. */
+  autoDirection?: boolean;
+}
+
+export async function* generate(
+  brief: DesignBrief,
+  opts: GenerateOpts = {},
+): AsyncIterable<CanvasEvent> {
+  let project = opts.projectId ? getProject(opts.projectId) : undefined;
+  if (!project) project = createProject(brief);
+
+  yield { type: 'project.start', payload: { projectId: project.id, briefId: project.briefId } };
+  logger.info(`canvas/generate: start — surface=${brief.surface || '?'} audience=${brief.audience || '?'}`, { projectId: project.id });
+
+  // Phase 1: discovery (UI surface picks one; the engine also accepts whatever
+  // partial brief came in and skips ahead if direction is already chosen).
+  if (!brief.surface || !brief.audience || !brief.tone) {
+    yield { type: 'discovery.form.show', payload: DISCOVERY_FORM };
+  }
+
+  // Phase 2: direction picker
+  yield { type: 'direction.form.show', payload: DIRECTIONS };
+
+  // Phase 3: pick a default direction if caller didn't lock one — UI can call
+  // /api/canvas/generate again with `direction` set to override.
+  const direction = pickDefaultDirection(brief);
+  setDirection(project.id, direction);
+  logger.info(`canvas/generate: direction=${direction.id}`, { projectId: project.id });
+
+  const todos = buildTodos(brief);
+  yield { type: 'todo.update', payload: todos };
+
+  yield {
+    type:    'tool.call',
+    payload: { name: 'llm.complete', args: { direction: direction.id, model: DEFAULT_MODEL } },
+  };
+
+  // Phase 4: actually generate.
+  let html = '';
+  const t0 = Date.now();
+  logger.info(`canvas/generate: llm.complete start — model=${DEFAULT_MODEL}`);
+  try {
+    html = await callModelForHtml(brief, direction);
+  } catch (err) {
+    const msg = (err as Error).message;
+    logger.warn('canvas/generate: model call failed', { err: msg });
+    yield { type: 'error', payload: { message: `Generation failed: ${msg}` } };
+    return;
+  }
+
+  const ms = Date.now() - t0;
+  logger.info(`canvas/generate: llm.complete ok — ${ms}ms`);
+  yield { type: 'tool.call', payload: { name: 'llm.complete', ms, ok: true } };
+
+  const artifact: Artifact = {
+    id:        randomUUID(),
+    projectId: project.id,
+    type:      'html',
+    title:     brief.brief.slice(0, 80),
+    content:   html,
+    createdAt: Date.now(),
+  };
+  attachArtifact(project.id, artifact);
+  logger.info(`canvas/generate: artifact emitted — ${artifact.id}`);
+
+  // Persist HTML to disk so /api/canvas/artifact/:id can serve it raw.
+  try {
+    const dir = path.join(CANVAS_ROOT, project.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${artifact.id}.html`), html);
+  } catch (err) {
+    logger.warn('canvas/generate: artifact persist failed', { err: (err as Error).message });
+  }
+
+  yield { type: 'artifact.emit', payload: artifact };
+
+  // Phase 5: self-critique.
+  for (const t of todos) {
+    if (t.id === 't5') t.status = 'in_progress';
+    else if (['t1', 't2', 't3', 't4'].includes(t.id)) t.status = 'completed';
+  }
+  yield { type: 'todo.update', payload: todos };
+
+  try {
+    const c = await callModelForCritique(html, brief, 'asia');
+    setArtifactCritique(artifact.id, c);
+    yield { type: 'critique.result', payload: c };
+    logger.info('canvas/generate: critique done');
+  } catch (err) {
+    logger.warn('canvas/generate: critique failed', { err: (err as Error).message });
+  }
+
+  for (const t of todos) {
+    if (t.id === 't5' || t.id === 't6') t.status = 'completed';
+  }
+  yield { type: 'todo.update', payload: todos };
+  logger.info(`canvas/generate: project complete — ${project.id}`);
+  yield { type: 'project.complete', payload: { projectId: project.id } };
+}
+
+export async function critique(
+  artifactId: string,
+  opts: { multiAgent?: boolean } = {},
+): Promise<CritiqueResult> {
+  const a = getArtifact(artifactId);
+  if (!a) throw new Error(`unknown artifact: ${artifactId}`);
+  const p = findProjectByArtifact(artifactId);
+  if (!p) throw new Error(`no project for artifact: ${artifactId}`);
+
+  const html = a.content;
+  if (!opts.multiAgent) {
+    const r = await callModelForCritique(html, p.brief, 'asia');
+    setArtifactCritique(artifactId, r);
+    return r;
+  }
+
+  const [asia, lucius, joker] = await Promise.all([
+    callModelForCritique(html, p.brief, 'asia'),
+    callModelForCritique(html, p.brief, 'lucius'),
+    callModelForCritique(html, p.brief, 'joker'),
+  ]);
+  const merged = mergeCritiques(asia, lucius, joker);
+  merged.multiAgent = { asia, lucius, joker };
+  setArtifactCritique(artifactId, merged);
+  return merged;
+}
+
+export async function* iterate(
+  artifactId: string,
+  instruction: string,
+): AsyncIterable<CanvasEvent> {
+  const a = getArtifact(artifactId);
+  if (!a) {
+    yield { type: 'error', payload: { message: `unknown artifact: ${artifactId}` } };
+    return;
+  }
+  const p = findProjectByArtifact(artifactId);
+  if (!p) {
+    yield { type: 'error', payload: { message: `no project for artifact: ${artifactId}` } };
+    return;
+  }
+
+  yield { type: 'project.start', payload: { projectId: p.id, briefId: p.briefId } };
+  logger.info(`canvas/iterate: start — ${truncForLog(instruction)}`, { artifactId });
+  yield { type: 'tool.call',     payload: { name: 'llm.iterate', args: { instruction } } };
+
+  const direction = p.direction || pickDefaultDirection(p.brief);
+  const sys = [
+    systemPromptFor(p.brief, direction),
+    '',
+    'You are iterating on an existing artifact. Modify only what the instruction requests; keep everything else identical. Return the FULL updated HTML document.',
+  ].join('\n');
+
+  const t0 = Date.now();
+  let html = '';
+  try {
+    const client = getClient();
+    const r = await client.chat.completions.create({
+      model:       DEFAULT_MODEL,
+      temperature: 0.55,
+      max_tokens:  16000,
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user',   content: `Existing artifact:\n${a.content}\n\nChange request:\n${instruction}\n\nReturn the full updated HTML.` },
+      ],
+    });
+    html = extractHtml(r.choices?.[0]?.message?.content || '');
+  } catch (err) {
+    yield { type: 'error', payload: { message: `Iteration failed: ${(err as Error).message}` } };
+    return;
+  }
+
+  const ms = Date.now() - t0;
+  yield { type: 'tool.call', payload: { name: 'llm.iterate', ms, ok: true } };
+  logger.info(`canvas/iterate: llm.iterate ok — ${ms}ms`);
+
+  const next: Artifact = {
+    id:        randomUUID(),
+    projectId: p.id,
+    type:      'html',
+    title:     `${a.title || 'Artifact'} — iter`,
+    content:   html,
+    createdAt: Date.now(),
+  };
+  attachArtifact(p.id, next);
+  logger.info(`canvas/iterate: artifact emitted — ${next.id}`);
+  try {
+    const dir = path.join(CANVAS_ROOT, p.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${next.id}.html`), html);
+  } catch { /* best-effort */ }
+
+  yield { type: 'artifact.emit', payload: next };
+  logger.info(`canvas/iterate: project complete — ${p.id}`);
+  yield { type: 'project.complete', payload: { projectId: p.id } };
+}
+
+export interface ExportResult {
+  url:   string;     // dashboard-relative URL for download
+  bytes: number;
+  path:  string;     // absolute server-side path
+}
+
+export async function exportArtifact(
+  artifactId: string,
+  format: 'html' | 'pdf' | 'pptx' | 'zip' | 'mp4',
+): Promise<ExportResult> {
+  const a = getArtifact(artifactId);
+  if (!a) throw new Error(`unknown artifact: ${artifactId}`);
+  const p = findProjectByArtifact(artifactId);
+  if (!p) throw new Error(`no project for artifact: ${artifactId}`);
+
+  const dir = path.join(CANVAS_ROOT, p.id);
+  fs.mkdirSync(dir, { recursive: true });
+
+  if (format === 'html') {
+    const fp = path.join(dir, `${a.id}.html`);
+    if (!fs.existsSync(fp)) fs.writeFileSync(fp, a.content);
+    return { url: `/api/canvas/artifact/${a.id}/file?format=html`, bytes: fs.statSync(fp).size, path: fp };
+  }
+
+  if (format === 'zip') {
+    // Tiny "zip" — just write a folder bundle and stat the html. Real zipping
+    // can come later via archiver; v1 keeps the dep surface small.
+    const fp = path.join(dir, `${a.id}.html`);
+    if (!fs.existsSync(fp)) fs.writeFileSync(fp, a.content);
+    return { url: `/api/canvas/artifact/${a.id}/file?format=html`, bytes: fs.statSync(fp).size, path: fp };
+  }
+
+  // PDF / PPTX / MP4 are deferred to Phase 5 of the brief (huashu-design has
+  // real exporters in huashu-design/scripts/export_deck_*.mjs that we'll wire
+  // once huashu-design is installed as an opt-in skill).
+  throw new Error(`Export to ${format} not yet implemented in v1 — install the huashu-design skill (opt-in) to enable PDF/PPTX/MP4 export.`);
+}
+
+// Convenience for routes — load a generated HTML file off disk.
+export function readArtifactFile(artifactId: string): { content: string; type: string } | undefined {
+  const a = getArtifact(artifactId);
+  if (!a) return undefined;
+  return { content: a.content, type: 'text/html; charset=utf-8' };
+}
