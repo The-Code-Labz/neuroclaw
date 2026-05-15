@@ -121,9 +121,9 @@ SELECT status, output, metadata FROM tasks WHERE id = ? AND status IN ('done', '
 
 This is the read barrier. `output` is never read without `status` being confirmed in the same query — avoiding dirty reads from `sub-agent-runner.ts` writing `output` and `status` in separate statements.
 
-`sub-agent-runner.ts` must write `output` and `status` atomically in a single `UPDATE` statement (not two separate calls). This is the paired write-side fix.
+`sub-agent-runner.ts` must write `output` and `status` atomically in a single `UPDATE` statement (not two separate calls). If the write path ever expands beyond this single `UPDATE` (e.g. a metrics write or Hive Mind call added inline), all statements must be wrapped in a `BEGIN IMMEDIATE … COMMIT` block — a comment in the code should enforce this intent so the requirement survives future edits.
 
-**DB isolation level:** The read must execute at **SERIALIZABLE** isolation (SQLite: wrap in `BEGIN IMMEDIATE … COMMIT`). READ COMMITTED is not sufficient — a concurrent write can still land between the status check and any downstream operation in the same logical read. A single-statement SELECT is fine for the read itself; the isolation requirement applies if the implementer ever wraps read+write in a transaction (e.g. a check-then-update pattern). For the current single-statement read, `BEGIN IMMEDIATE` on the write side in `sub-agent-runner.ts` is the correct pairing.
+**DB isolation level:** `BEGIN IMMEDIATE` is required only when the read and write are wrapped in the same transaction (a check-then-update pattern). For the standalone `SELECT` in `get_subtask_result`, a normal read transaction is sufficient — isolation is provided by the write side's `BEGIN IMMEDIATE` in `sub-agent-runner.ts`. Applying `BEGIN IMMEDIATE` to a standalone read-only `SELECT` in SQLite acquires a reserved lock unnecessarily and hurts read concurrency under load.
 
 Registered alongside `run_subtask` in `src/tools/manifest.ts`. No schema change needed — `output` and `status` already exist in the `tasks` table.
 
@@ -167,7 +167,7 @@ Promise.all(batch.map(step =>
 ))
 ```
 
-`failedStepResult()` must be a **pure synchronous function** — no async operations, no DB writes, no external calls. This makes the outer `.catch()` a true last-resort fallback rather than a routine path. Individual failures are logged to Hive Mind as `subtask_failed`.
+`failedStepResult()` must be a **pure synchronous function** — no async operations, no DB writes, no external calls. Its return type annotation must be `StepFailureResult` (not `Promise<StepFailureResult>`); TypeScript does not prevent a function from being accidentally made async, so a unit test asserting `!(failedStepResult(...) instanceof Promise)` or a `no-async` lint rule on this function should guard the invariant. This makes the outer `.catch()` a true last-resort fallback rather than a routine path. Individual failures are logged to Hive Mind as `subtask_failed`.
 
 **Before:**
 ```
