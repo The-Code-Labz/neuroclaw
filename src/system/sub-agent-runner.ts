@@ -69,9 +69,25 @@ function failSubAgentTask(taskId: string, error: string): void {
 
 async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<typeof triageSubAgentModel>): Promise<string> {
   const ctx = truncateContext(opts.context);
-  const systemPrompt = opts.agentName
-    ? `You are a specialized sub-agent named ${opts.agentName}. Complete the assigned task concisely and accurately.`
-    : 'You are a focused sub-agent. Complete the assigned task concisely and accurately.';
+
+  // Persona lookup: if agentName matches an active agent in the DB, use its
+  // system_prompt so the sub-agent inherits the specialist's full persona.
+  // Fallback to a generic prompt if the name is unknown or DB lookup fails.
+  // BEGIN IMMEDIATE is not required here — this is a read-only SELECT with no
+  // paired write in the same transaction. Isolation is provided by the write
+  // side's atomic UPDATE in resolveSubAgentTask/failSubAgentTask.
+  let systemPrompt = 'You are a focused sub-agent. Complete the assigned task concisely and accurately.';
+  if (opts.agentName) {
+    try {
+      const agentRow = getDb().prepare(
+        `SELECT system_prompt FROM agents WHERE lower(name) = lower(?) AND status = 'active' LIMIT 1`,
+      ).get(opts.agentName) as { system_prompt: string | null } | undefined;
+      systemPrompt = agentRow?.system_prompt
+        ?? `You are a specialized sub-agent named ${opts.agentName}. Complete the assigned task concisely and accurately.`;
+    } catch {
+      systemPrompt = `You are a specialized sub-agent named ${opts.agentName}. Complete the assigned task concisely and accurately.`;
+    }
+  }
 
   if (triage.provider === 'codex') {
     let result = '';
@@ -103,8 +119,16 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
     return result;
   }
 
-  // VoidAI or Ollama (both OpenAI-compat)
-  const client = triage.provider === 'ollama' ? getOllamaClient() : getClient();
+  // VoidAI, Gemini API, or Ollama (all OpenAI-compat)
+  let client;
+  if (triage.provider === 'ollama') {
+    client = getOllamaClient();
+  } else if (triage.provider === 'gemini-api') {
+    const { getGeminiClient } = await import('../agent/gemini-client');
+    client = getGeminiClient();
+  } else {
+    client = getClient();
+  }
   const messages = [
     { role: 'system' as const, content: systemPrompt },
     ...(ctx ? [{ role: 'user' as const, content: `Context:\n${ctx}` }] : []),
