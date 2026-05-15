@@ -1240,6 +1240,7 @@ export async function chatStream(
   attachments?: ChatImageAttachment[],
   extraSystemContext?: string,
   runId?: string,
+  signal?: AbortSignal,
 ): Promise<void> {
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   // Pre-warm fire-and-forget: if this agent's last heartbeat is stale (or
@@ -1267,7 +1268,7 @@ export async function chatStream(
     }
     // extraSystemContext is intentionally ignored — MCP-backed agents have no
     // local system prompt; their behavior is fully owned by the remote process.
-    return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId);
+    return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId, signal);
   }
   return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId);
 }
@@ -1306,6 +1307,10 @@ export async function orchestrateMultiAgent(
   alfredId: string,
   onMeta?: (e: MetaEvent) => void | Promise<void>,
   origin: string = 'orchestrate',
+  signal?: AbortSignal,
+  runIdIn?: string,
+  extraSystemContext?: string,
+  attachments?: ChatImageAttachment[],
 ): Promise<string> {
   const alfred = getAgentById(alfredId);
   if (!alfred) throw new Error('Alfred not found');
@@ -1316,7 +1321,10 @@ export async function orchestrateMultiAgent(
   // v2.0: open a run that ties together the decompose decision, every step, the
   // merge, and final output. Inner chatStream calls inherit this id so every
   // hive_mind event from this turn rolls up under one run row.
-  const runId = startRun({
+  // v3.3: if the caller already opened a run (the dashboard route does, so its
+  // partial_output writes and our hive events must share one row), inherit it
+  // instead of orphaning a second run.
+  const runId = runIdIn ?? startRun({
     origin,
     sessionId,
     initiatingAgentId: alfredId,
@@ -1350,9 +1358,10 @@ export async function orchestrateMultiAgent(
         alfred.system_prompt ?? '',
         alfredId,
         onMeta,
-        undefined,
-        undefined,
+        attachments,
+        extraSystemContext,
         runId,
+        signal,
       );
       endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });
       return sessionId;
@@ -1418,7 +1427,7 @@ export async function orchestrateMultiAgent(
           stepResult += chunk;
           await onMeta?.({ type: 'step_chunk', stepIndex: globalIdx, agentName: stepAgent.name, content: chunk });
         },
-        stepAgent.system_prompt ?? '', stepAgent.id, undefined, undefined, undefined, runId,
+        stepAgent.system_prompt ?? '', stepAgent.id, undefined, undefined, undefined, runId, signal,
       );
 
       await onMeta?.({ type: 'step_done', stepIndex: globalIdx, agentName: stepAgent.name });
@@ -1599,7 +1608,11 @@ export async function resolveAgent(
 
 // ── CLI entry point ───────────────────────────────────────────────────────────
 
-export async function chat(userMessage: string, sessionId: string): Promise<void> {
+export async function chat(
+  userMessage: string,
+  sessionId: string,
+  onChunk?: (chunk: string) => void | Promise<void>,
+): Promise<void> {
   const alfred = getAgentByName('Alfred');
   const systemPrompt = alfred?.system_prompt ?? 'You are Alfred, a strategic AI butler.';
 
@@ -1612,15 +1625,19 @@ export async function chat(userMessage: string, sessionId: string): Promise<void
     userMessage,
   });
 
-  process.stdout.write('\nAlfred: ');
+  // When a caller supplies onChunk (the TUI CLI does), stream chunks to it and
+  // suppress the raw stdout framing — writing "\nAlfred: " / "\n\n" directly
+  // would corrupt a TUI-managed screen.
+  if (!onChunk) process.stdout.write('\nAlfred: ');
   let finalText = '';
   try {
     await chatStream(
       userMessage,
       sessionId,
-      (chunk) => {
+      async (chunk) => {
         finalText += chunk;
-        process.stdout.write(chunk);
+        if (onChunk) await onChunk(chunk);
+        else process.stdout.write(chunk);
       },
       systemPrompt,
       alfred?.id,
@@ -1634,7 +1651,7 @@ export async function chat(userMessage: string, sessionId: string): Promise<void
     endRun(runId, { status: 'error', error_text: (err as Error).message });
     throw err;
   }
-  process.stdout.write('\n\n');
+  if (!onChunk) process.stdout.write('\n\n');
 }
 
 export function clearHistory(sessionId: string, agentId?: string): void {
