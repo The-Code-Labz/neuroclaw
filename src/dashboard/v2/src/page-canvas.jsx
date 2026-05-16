@@ -113,6 +113,8 @@ function activityLineFor(evt) {
     case 'critique.result':  return { kind: 'ok',    text: 'critique scored' };
     case 'project.complete': return { kind: 'ok',    text: 'complete' };
     case 'error':            return { kind: 'error', text: '✗ ' + (p.message || 'unknown error') };
+    // 'chunk' (streaming tokens) and any future events fall through here and
+    // are intentionally skipped — pushActivity drops null lines.
     default: return null;
   }
 }
@@ -519,7 +521,7 @@ const ActivityLog = ({ entries, open, onToggle }) => {
       <div onClick={onToggle} style={{
         cursor: 'pointer', padding: '8px 12px', display: 'flex',
         justifyContent: 'space-between', alignItems: 'center',
-        borderBottom: open ? '1px solid var(--line-soft)' : 0,
+        borderBottom: open ? '1px solid var(--line-soft)' : 'none',
       }}>
         <span className="label-tiny" style={{ color: 'var(--neon)' }}>// ACTIVITY · {entries.length} events</span>
         <span className="mono muted" style={{ fontSize: 11 }}>{open ? '▾' : '▸'}</span>
