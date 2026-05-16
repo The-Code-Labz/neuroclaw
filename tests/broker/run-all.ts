@@ -28,6 +28,7 @@ import { loadManifest, findManifestForEntrypoint } from '../../src/mcp/secretMan
 import {
   CredentialDeniedError, CredentialMissingError, agentNameForBroker,
   listAccessibleForName, resolveEnvBundleForName,
+  resolveCredential, resolveEnvBundle,
 } from '../../src/broker/agentSecrets';
 import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
@@ -525,6 +526,53 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.deepEqual(r.env, { SHARED_N8N_KEY: 'a' });
       assert.deepEqual(r.denied, ['ORACLE_GH_TOKEN']);
       assert.deepEqual(r.missing, ['SHARED_GONE_KEY']);
+    });
+  });
+
+  await suite('agentSecrets — public wrappers & concurrency', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) {
+        // small async hop so concurrent calls genuinely interleave
+        await new Promise((res) => setTimeout(res, 1));
+        return name in secrets ? secrets[name] : null;
+      },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('resolveCredential with an unknown agentId resolves SHARED only', async () => {
+      setStorage(fakeStorage({ SHARED_N8N_KEY: 'shared' }));
+      const r = await resolveCredential(
+        '00000000-0000-0000-0000-000000000000',
+        { service: 'N8N', type: 'KEY' }, 'test');
+      assert.equal(r.outcome, 'ok');
+      if (r.outcome === 'ok') assert.equal(r.name, 'SHARED_N8N_KEY');
+    });
+
+    await it('resolveEnvBundle with a null agentId denies <PREFIX>_ names', async () => {
+      setStorage(fakeStorage({ SHARED_N8N_KEY: 'a', LIESE_GH_TOKEN: 'b' }));
+      const r = await resolveEnvBundle(null, ['SHARED_N8N_KEY', 'LIESE_GH_TOKEN'], 'test');
+      assert.deepEqual(r.env, { SHARED_N8N_KEY: 'a' });
+      assert.deepEqual(r.denied, ['LIESE_GH_TOKEN']);
+    });
+
+    await it('two agents resolving in parallel get their own values — no cross-talk', async () => {
+      setStorage(fakeStorage({
+        LIESE_N8N_KEY: 'liese-value',
+        ORACLE_N8N_KEY: 'oracle-value',
+      }));
+      const [liese, oracle] = await Promise.all([
+        resolveCredentialForName('Liese', 'LIESE', { service: 'N8N', type: 'KEY' }, 'test'),
+        resolveCredentialForName('Oracle', 'ORACLE', { service: 'N8N', type: 'KEY' }, 'test'),
+      ]);
+      assert.equal(liese.outcome, 'ok');
+      assert.equal(oracle.outcome, 'ok');
+      if (liese.outcome === 'ok') assert.equal(liese.value, 'liese-value');
+      if (oracle.outcome === 'ok') assert.equal(oracle.value, 'oracle-value');
     });
   });
 

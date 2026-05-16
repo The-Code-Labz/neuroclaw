@@ -262,3 +262,45 @@ export async function resolveEnvBundleForName(
   }
   return { env, denied, missing };
 }
+
+// ── Public agentId-based wrappers ─────────────────────────────────────────
+// Thin: look up identity from the DB, then delegate to the *ForName cores.
+
+function identityFor(agentId: string | null): { name: string | null; prefix: string | null } {
+  const name = agentNameForBroker(agentId);
+  const prefix = name ? getCanonicalPrefix(name) : null;
+  return { name, prefix };
+}
+
+export function resolveCredential(
+  agentId: string | null,
+  spec: SecretSpec,
+  purpose: string,
+  fallback?: string,
+): Promise<ResolveOutcome> {
+  const { name, prefix } = identityFor(agentId);
+  return resolveCredentialForName(name, prefix, spec, purpose, fallback);
+}
+
+export function resolveByName(
+  agentId: string | null,
+  name: string,
+  purpose: string,
+): Promise<ResolveOutcome> {
+  const { name: agentName, prefix } = identityFor(agentId);
+  return resolveByNameForName(agentName, prefix, name, purpose);
+}
+
+export function listAccessible(agentId: string | null): Promise<SecretMeta[]> {
+  const { prefix } = identityFor(agentId);
+  return listAccessibleForName(prefix);
+}
+
+export function resolveEnvBundle(
+  agentId: string | null,
+  names: string[],
+  purpose: string,
+): Promise<EnvBundleResult> {
+  const { name, prefix } = identityFor(agentId);
+  return resolveEnvBundleForName(name, prefix, names, purpose);
+}
