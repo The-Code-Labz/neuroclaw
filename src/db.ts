@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { config } from './config';
 import { logger } from './utils/logger';
 import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
+import { runEvents, type RunTerminalEvent } from './system/event-bus';
 
 let db: Database.Database | null = null;
 
@@ -2254,6 +2255,17 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
     getDb().prepare(`UPDATE runs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
   } catch (err) {
     logger.warn('endRun: update failed', { runId, error: (err as Error).message });
+  }
+
+  // Notify delivery subscribers when the run reaches a terminal state.
+  // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
+  const finalStatus = patch.status ?? 'done';
+  if (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped') {
+    try {
+      runEvents.emit('run:terminal', { runId, status: finalStatus } as RunTerminalEvent);
+    } catch {
+      // Event emission must never crash the chat path.
+    }
   }
 }
 
