@@ -367,7 +367,7 @@ Expected: PASS — both `run_skill_script schema — secrets & purpose` tests sh
 - [ ] **Step 5: Full regression check**
 
 Run: `npm run test:broker`
-Expected: `Broker tests: N passed, 0 failed` — N = the count after Phase 4 (80) plus this phase's suites (3 + 2 = 5), i.e. **85 passed, 0 failed**.
+Expected: `Broker tests: N passed, 0 failed` — N = the count after Phase 4 (75) plus this phase's suites (3 + 2 = 5), i.e. **80 passed, 0 failed**.
 
 Run: `npx tsc --noEmit 2>&1 | grep -c 'error TS'`
 Expected: `47` (unchanged).
@@ -385,7 +385,7 @@ git commit -m "feat(broker): run_skill_script tool exposes secrets + purpose arg
 
 ## Phase 5 Done — Definition
 
-After Task 2: the `run_skill_script` tool is a complete broker-secret consumer. An agent can pass `secrets: ["SHARED_GH_TOKEN"]` to `run_skill_script`; the broker resolves it scoped to that agent, injects it into the skill script's process environment, and scrubs the value from the returned stdout/stderr. Denied/missing names surface as `secrets_denied`/`secrets_missing`. `npm run test:broker` is green (85 tests); `npx tsc --noEmit` is unchanged at 47 errors. With Phase 2 (shell), Phase 4 (discovery + awareness), the pre-existing MCP path, and now skill scripts, every subprocess consumer of the broker is covered; the only remaining consumer class is in-process tools (Phase 3, deferred pending a real consumer).
+After Task 2: the `run_skill_script` tool is a complete broker-secret consumer. An agent can pass `secrets: ["SHARED_GH_TOKEN"]` to `run_skill_script`; the broker resolves it scoped to that agent, injects it into the skill script's process environment, and scrubs the value from the returned stdout/stderr. Denied/missing names surface as `secrets_denied`/`secrets_missing`. `npm run test:broker` is green (80 tests); `npx tsc --noEmit` is unchanged at 47 errors. With Phase 2 (shell), Phase 4 (discovery + awareness), the pre-existing MCP path, and now skill scripts, every subprocess consumer of the broker is covered; the only remaining consumer class is in-process tools (Phase 3, deferred pending a real consumer).
 
 ## Self-Review
 
