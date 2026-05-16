@@ -18,7 +18,7 @@ export interface SecretMeta {
   name: string;
   scope: string;
   service: string;
-  type: string;
+  type: SecretType;
   notes: string;
   tags: string[];
 }

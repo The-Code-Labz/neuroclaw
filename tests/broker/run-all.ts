@@ -339,6 +339,7 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.equal(e.name, 'CredentialMissingError');
       assert.deepEqual(e.attempted, ['SHARED_N8N_KEY']);
       assert.equal(e.agentId, null);
+      assert.equal(e.purpose, 'list_n8n_workflows');
       assert.ok(e instanceof Error);
     });
   });
