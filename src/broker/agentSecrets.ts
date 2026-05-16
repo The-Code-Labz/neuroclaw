@@ -161,7 +161,7 @@ export async function resolveCredentialForName(
     logger.warn('broker: falling back to env value (secret not resolved from broker)', {
       service, type: spec.type, purpose, attempted: candidates,
     });
-    auditUse(agentName, null, lastCandidate, purpose, 'ok', 'env fallback');
+    auditUse(agentName, null, lastCandidate, purpose, 'error', 'env fallback (broker did not serve this secret)');
     return { outcome: 'fallback', name: lastCandidate, value: fallback, source: 'env' };
   }
 

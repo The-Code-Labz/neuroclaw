@@ -576,6 +576,40 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
     });
   });
 
+  await suite('agentSecrets — degraded storage', async () => {
+    const throwingStorage = (): SecretStorage => ({
+      async list() { throw new Error('broker unavailable'); },
+      async getValue() { throw new Error('broker unavailable'); },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('resolveCredentialForName degrades to fallback on storage error', async () => {
+      setStorage(throwingStorage());
+      const r = await resolveCredentialForName('Liese', 'LIESE',
+        { service: 'N8N', type: 'KEY' }, 'test', 'env-val');
+      assert.equal(r.outcome, 'fallback');
+      if (r.outcome === 'fallback') assert.equal(r.value, 'env-val');
+    });
+
+    await it('resolveCredentialForName is missing on storage error with no fallback', async () => {
+      setStorage(throwingStorage());
+      const r = await resolveCredentialForName('Liese', 'LIESE',
+        { service: 'N8N', type: 'KEY' }, 'test');
+      assert.equal(r.outcome, 'missing');
+    });
+
+    await it('resolveByNameForName degrades to missing on storage error', async () => {
+      setStorage(throwingStorage());
+      const r = await resolveByNameForName('Liese', 'LIESE', 'SHARED_GH_TOKEN', 'test');
+      assert.equal(r.outcome, 'missing');
+    });
+
+    await it('listAccessibleForName returns [] on storage error', async () => {
+      setStorage(throwingStorage());
+      assert.deepEqual(await listAccessibleForName('LIESE'), []);
+    });
+  });
+
   // ── Result summary ──────────────────────────────────────────────────────
   console.log('\n' + '─'.repeat(60));
   console.log(`Broker tests: ${passed} passed, ${failed} failed`);
