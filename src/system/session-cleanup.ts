@@ -1,142 +1,73 @@
 /**
  * Session Cleanup Background Agent
  *
- * Periodically cleans up stale sessions to prevent database bloat:
- * - Finished agent-to-agent communication sessions (Comms:)
- * - Inactive dashboard chat sessions
- * - Completed spawn sessions
- * - Old terminal sessions
+ * Periodically cleans up stale sessions to prevent database bloat.
+ * Selects sessions by the immutable `source` column (not title patterns).
+ * Extracts memories before deleting.
  *
- * EXCLUDES:
- * - Discord sessions (external_id starting with 'discord::')
- * - Room sessions (external_id = 'room::neuroroom')
- * - Active sessions with recent activity
- * - Sessions tied to active tasks
+ * DELETABLE sources: comms, spawn, step, sentinel, cron, agent_task
+ *
+ * NEVER deletes: dashboard, cli, terminal, voice, discord, room, unknown
  */
 
 import { getDb, logAudit } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
+import { config } from '../config';
+import { archiveSessionMemories } from '../memory/session-archiver';
 
-export interface StaleSessionResult {
-  id: string;
-  title: string | null;
-  external_id: string | null;
-  message_count: number;
-  updated_at: string;
-  days_idle: number;
+/** Sources cleanup is allowed to delete (agent-machinery bloat). Everything
+ *  else — dashboard, cli, terminal, voice, discord, room, unknown — is never
+ *  auto-deleted. */
+const DELETABLE_SOURCES = ['comms', 'spawn', 'step', 'sentinel', 'cron', 'agent_task'] as const;
+
+export interface StaleSessionRow {
+  id:                     string;
+  title:                  string | null;
+  source:                 string;
+  message_count:          number;
+  archived_at:            string | null;
+  archived_message_count: number;
+  updated_at:             string;
+  idle_hours:             number;
+  has_running_run:        number; // 0 | 1
+  has_active_task:        number; // 0 | 1
+  has_pending_msg:        number; // 0 | 1
 }
-
-export interface CleanupConfig {
-  /** Days of inactivity before a Comms session is considered stale (default: 1) */
-  commsIdleDays: number;
-  /** Days of inactivity before a Dashboard Chat is considered stale (default: 3) */
-  dashboardIdleDays: number;
-  /** Days of inactivity before a Spawn session is considered stale (default: 1) */
-  spawnIdleDays: number;
-  /** Days of inactivity before a Terminal session is considered stale (default: 1) */
-  terminalIdleDays: number;
-  /** Days of inactivity before a CLI session is considered stale (default: 7) */
-  cliIdleDays: number;
-  /** Days of inactivity for any other session type (default: 7) */
-  defaultIdleDays: number;
-  /** Maximum sessions to delete per cleanup run (safety limit) */
-  maxDeletePerRun: number;
-  /** If true, only report what would be deleted (dry run) */
-  dryRun: boolean;
-}
-
-const DEFAULT_CONFIG: CleanupConfig = {
-  commsIdleDays: 1,         // Comms are usually one-shot
-  dashboardIdleDays: 3,     // Dashboard chats may be revisited
-  spawnIdleDays: 1,         // Spawned agent sessions are ephemeral
-  terminalIdleDays: 1,      // Terminal sessions are ephemeral
-  cliIdleDays: 7,           // CLI sessions may be long-running
-  defaultIdleDays: 7,       // Default for unknown types
-  maxDeletePerRun: 100,     // Safety limit
-  dryRun: false,
-};
 
 /**
- * Identifies stale sessions based on type and idle time.
- * NEVER returns Discord or Room sessions.
+ * Returns deletable-source sessions idle for at least CLEANUP_COMMS_MIN_HOURS,
+ * with the signals needed to decide whether each has "ended".
  */
-export function findStaleSessions(config: Partial<CleanupConfig> = {}): StaleSessionResult[] {
-  const cfg = { ...DEFAULT_CONFIG, ...config };
+export function findStaleSessions(limit = 500): StaleSessionRow[] {
   const db = getDb();
-
-  // Build a query that:
-  // 1. Excludes Discord sessions (external_id LIKE 'discord::%')
-  // 2. Excludes Room sessions (external_id = 'room::neuroroom')
-  // 3. Categorizes by title pattern and applies appropriate idle threshold
-  // 4. Only returns sessions that have no active runs
-  const staleSessions = db.prepare(`
-    WITH session_categories AS (
-      SELECT
-        s.id,
-        s.title,
-        s.external_id,
-        s.message_count,
-        s.updated_at,
-        CAST((julianday('now') - julianday(s.updated_at)) AS INTEGER) AS days_idle,
-        CASE
-          WHEN s.title LIKE 'Comms:%' THEN 'comms'
-          WHEN s.title = 'Dashboard Chat' THEN 'dashboard'
-          WHEN s.title LIKE 'Spawn:%' THEN 'spawn'
-          WHEN s.title = 'Terminal' THEN 'terminal'
-          WHEN s.title LIKE 'CLI Session%' THEN 'cli'
-          WHEN s.title LIKE 'Step %:%' THEN 'multi_agent_step'
-          WHEN s.title LIKE '[sentinel]%' THEN 'sentinel'
-          WHEN s.title LIKE 'cron-%' THEN 'cron'
-          WHEN s.title LIKE 'Voice%' THEN 'voice'
-          ELSE 'other'
-        END AS category
-      FROM sessions s
-      WHERE
-        -- Exclude Discord sessions (must preserve cross-restart)
-        (s.external_id IS NULL OR s.external_id NOT LIKE 'discord::%')
-        -- Exclude Room sessions
-        AND (s.external_id IS NULL OR s.external_id != 'room::neuroroom')
-        -- Exclude sessions with active runs
-        AND NOT EXISTS (
-          SELECT 1 FROM runs r
-          WHERE r.session_id = s.id AND r.status = 'running'
-        )
-        -- Exclude sessions tied to active tasks
-        AND NOT EXISTS (
-          SELECT 1 FROM tasks t
-          WHERE t.session_id = s.id AND t.status IN ('todo', 'doing', 'review')
-        )
-    )
-    SELECT * FROM session_categories
-    WHERE
-      (category = 'comms' AND days_idle >= ?)
-      OR (category = 'dashboard' AND days_idle >= ?)
-      OR (category = 'spawn' AND days_idle >= ?)
-      OR (category = 'terminal' AND days_idle >= ?)
-      OR (category = 'cli' AND days_idle >= ?)
-      OR (category = 'multi_agent_step' AND days_idle >= ?)
-      OR (category = 'sentinel' AND days_idle >= ?)
-      OR (category = 'cron' AND days_idle >= ?)
-      OR (category = 'voice' AND days_idle >= ?)
-      OR (category = 'other' AND days_idle >= ?)
-    ORDER BY days_idle DESC, updated_at ASC
+  const placeholders = DELETABLE_SOURCES.map(() => '?').join(',');
+  return db.prepare(`
+    SELECT
+      s.id, s.title, s.source, s.message_count, s.archived_at,
+      s.archived_message_count, s.updated_at,
+      (julianday('now') - julianday(s.updated_at)) * 24 AS idle_hours,
+      EXISTS(SELECT 1 FROM runs r
+             WHERE r.session_id = s.id AND r.status = 'running')                       AS has_running_run,
+      EXISTS(SELECT 1 FROM tasks t
+             WHERE t.session_id = s.id AND t.status IN ('todo','doing','review'))       AS has_active_task,
+      EXISTS(SELECT 1 FROM agent_messages am
+             WHERE am.session_id = s.id AND am.status = 'pending')                      AS has_pending_msg
+    FROM sessions s
+    WHERE s.source IN (${placeholders})
+      AND (julianday('now') - julianday(s.updated_at)) * 24 >= ?
+    ORDER BY idle_hours DESC
     LIMIT ?
-  `).all(
-    cfg.commsIdleDays,           // comms
-    cfg.dashboardIdleDays,       // dashboard
-    cfg.spawnIdleDays,           // spawn
-    cfg.terminalIdleDays,        // terminal
-    cfg.cliIdleDays,             // cli
-    cfg.spawnIdleDays,           // multi_agent_step (same as spawn)
-    cfg.commsIdleDays,           // sentinel (same as comms)
-    cfg.commsIdleDays,           // cron (same as comms)
-    cfg.terminalIdleDays,        // voice (same as terminal)
-    cfg.defaultIdleDays,         // other
-    cfg.maxDeletePerRun,
-  ) as StaleSessionResult[];
+  `).all(...DELETABLE_SOURCES, config.cleanup.commsMinHours, limit) as StaleSessionRow[];
+}
 
-  return staleSessions;
+/** 'force' = past the hard cap, delete regardless of ended-state.
+ *  'delete' = within window and ended.  'skip' = not yet deletable. */
+function classifyEligibility(row: StaleSessionRow): 'delete' | 'force' | 'skip' {
+  if (row.has_running_run) return 'skip';                 // never delete an in-flight run
+  if (row.idle_hours > config.cleanup.hardCapHours) return 'force';
+  const ended = !row.has_active_task && !row.has_pending_msg;
+  return ended ? 'delete' : 'skip';
 }
 
 /**
@@ -181,81 +112,90 @@ export function deleteSessionWithRelated(sessionId: string): { messagesDeleted: 
 }
 
 /**
- * Clean up stale sessions according to configuration.
- * Returns summary of what was cleaned.
+ * Extract memories from, then delete, stale bloat sessions.
+ * For each candidate: archive its memories first; delete if ended (>= 24h) or
+ * force-delete past the 54h hard cap (even if extraction failed — logged loud).
  */
-export function cleanupStaleSessions(config: Partial<CleanupConfig> = {}): {
+export async function cleanupStaleSessions(opts: { dryRun?: boolean } = {}): Promise<{
   deleted: number;
   messagesDeleted: number;
-  memoriesDeleted: number;
-  sessionIds: string[];
+  forced: number;
+  archived: number;
   dryRun: boolean;
-} {
-  const cfg = { ...DEFAULT_CONFIG, ...config };
-  const staleSessions = findStaleSessions(cfg);
+}> {
+  const candidates = findStaleSessions(500);
+  const maxDelete = 100;                          // safety limit per run
+  const maxExtract = config.cleanup.maxExtractPerRun;
 
-  if (staleSessions.length === 0) {
-    return { deleted: 0, messagesDeleted: 0, memoriesDeleted: 0, sessionIds: [], dryRun: cfg.dryRun };
-  }
+  let deleted = 0, messagesDeleted = 0, forced = 0, archived = 0, freshExtracts = 0;
 
-  if (cfg.dryRun) {
-    logger.info('cleanup: session dry run', {
-      wouldDelete: staleSessions.length,
-      sessions: staleSessions.map(s => ({ id: s.id, title: s.title, daysIdle: s.days_idle })),
-    });
-    return {
-      deleted: 0,
-      messagesDeleted: 0,
-      memoriesDeleted: 0,
-      sessionIds: staleSessions.map(s => s.id),
-      dryRun: true,
-    };
-  }
+  for (const row of candidates) {
+    if (deleted >= maxDelete) break;
 
-  let totalMessages = 0;
-  let totalMemories = 0;
-  const deletedIds: string[] = [];
+    const verdict = classifyEligibility(row);
+    if (verdict === 'skip') continue;
 
-  for (const session of staleSessions) {
+    if (opts.dryRun) { deleted++; continue; }
+
+    // Extract memories before deleting. archiveSessionMemories() is a cheap
+    // no-op when the session is already archived and unchanged.
+    const needsExtraction = !row.archived_at || row.message_count > row.archived_message_count;
+    let archiveOk = true;
+
+    if (needsExtraction) {
+      // Bound fresh LLM extraction per run — but never defer a force case.
+      if (freshExtracts >= maxExtract && verdict !== 'force') continue;
+      try {
+        const r = await archiveSessionMemories(row.id);
+        archiveOk = r.ok;
+        if (!r.skipped) { freshExtracts++; archived++; }
+      } catch (err) {
+        archiveOk = false;
+        logger.warn('cleanup: archive threw', { sessionId: row.id, error: (err as Error).message });
+      }
+    }
+
+    if (!archiveOk && verdict !== 'force') continue;   // retry next pass
+
+    if (!archiveOk && verdict === 'force') {
+      logger.warn('cleanup: FORCE-DELETING session past hard cap with FAILED memory extraction', {
+        sessionId: row.id, source: row.source, idleHours: Math.round(row.idle_hours),
+      });
+      try {
+        logHive('cleanup_force_deleted_unarchived',
+          `cleanup: force-deleted un-archived session ${row.id} (${Math.round(row.idle_hours)}h idle)`,
+          undefined,
+          { session_id: row.id, source: row.source, idle_hours: Math.round(row.idle_hours) });
+      } catch { /* best-effort */ }
+      forced++;
+    }
+
     try {
-      const { messagesDeleted, memoriesDeleted } = deleteSessionWithRelated(session.id);
-      totalMessages += messagesDeleted;
-      totalMemories += memoriesDeleted;
-      deletedIds.push(session.id);
-
-      logAudit('session_cleaned_up', 'session', session.id, {
-        title: session.title,
-        days_idle: session.days_idle,
-        messages_deleted: messagesDeleted,
-        memories_deleted: memoriesDeleted,
+      const { messagesDeleted: md } = deleteSessionWithRelated(row.id);
+      messagesDeleted += md;
+      deleted++;
+      logAudit('session_cleaned_up', 'session', row.id, {
+        title: row.title, source: row.source, idle_hours: Math.round(row.idle_hours),
+        messages_deleted: md, forced: verdict === 'force' && !archiveOk,
       });
     } catch (err) {
       logger.error('cleanup: failed to delete session', {
-        sessionId: session.id,
-        error: err instanceof Error ? err.message : String(err),
+        sessionId: row.id, error: err instanceof Error ? err.message : String(err),
       });
     }
   }
 
-  if (deletedIds.length > 0) {
-    logHive('sessions_cleaned_up', `session-cleanup: Cleaned up ${deletedIds.length} stale session(s)`, undefined, {
-      count: deletedIds.length,
-      messages_deleted: totalMessages,
-      memories_deleted: totalMemories,
+  if (deleted > 0 && !opts.dryRun) {
+    logHive('sessions_cleaned_up', `session-cleanup: removed ${deleted} stale session(s)`, undefined, {
+      count: deleted, messages_deleted: messagesDeleted, forced, archived,
     });
   }
 
-  return {
-    deleted: deletedIds.length,
-    messagesDeleted: totalMessages,
-    memoriesDeleted: totalMemories,
-    sessionIds: deletedIds,
-    dryRun: false,
-  };
+  return { deleted, messagesDeleted, forced, archived, dryRun: !!opts.dryRun };
 }
 
 /**
- * Get statistics about session health without deleting anything.
+ * Statistics about session health without deleting anything.
  */
 export function getSessionStats(): {
   total: number;
@@ -264,44 +204,22 @@ export function getSessionStats(): {
   protectedCount: number;
 } {
   const db = getDb();
-
   const total = (db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n;
 
-  const byCategory = db.prepare(`
-    SELECT
-      CASE
-        WHEN external_id LIKE 'discord::%' THEN 'discord'
-        WHEN external_id = 'room::neuroroom' THEN 'room'
-        WHEN title LIKE 'Comms:%' THEN 'comms'
-        WHEN title = 'Dashboard Chat' THEN 'dashboard'
-        WHEN title LIKE 'Spawn:%' THEN 'spawn'
-        WHEN title = 'Terminal' THEN 'terminal'
-        WHEN title LIKE 'CLI Session%' THEN 'cli'
-        WHEN title LIKE 'Step %:%' THEN 'multi_agent_step'
-        WHEN title LIKE '[sentinel]%' THEN 'sentinel'
-        WHEN title LIKE 'cron-%' THEN 'cron'
-        WHEN title LIKE 'Voice%' THEN 'voice'
-        ELSE 'other'
-      END AS category,
-      COUNT(*) AS count
-    FROM sessions
-    GROUP BY category
+  const rows = db.prepare(`
+    SELECT COALESCE(source, 'unknown') AS category, COUNT(*) AS count
+    FROM sessions GROUP BY COALESCE(source, 'unknown')
   `).all() as Array<{ category: string; count: number }>;
 
   const categoryMap: Record<string, number> = {};
-  for (const row of byCategory) {
-    categoryMap[row.category] = row.count;
-  }
+  for (const r of rows) categoryMap[r.category] = r.count;
 
-  const staleCount = findStaleSessions({ dryRun: true }).length;
-  const protectedCount = (categoryMap.discord ?? 0) + (categoryMap.room ?? 0);
+  const staleCount = findStaleSessions(500)
+    .filter(s => classifyEligibility(s) !== 'skip').length;
+  const deletable = (['comms','spawn','step','sentinel','cron','agent_task'] as const)
+    .reduce((n, k) => n + (categoryMap[k] ?? 0), 0);
 
-  return {
-    total,
-    byCategory: categoryMap,
-    staleCount,
-    protectedCount,
-  };
+  return { total, byCategory: categoryMap, staleCount, protectedCount: total - deletable };
 }
 
 // ── Scheduler ─────────────────────────────────────────────────────────────────
@@ -341,7 +259,7 @@ export function getSessionCleanupStatus(): SessionCleanupStatus {
     intervalSec: 3600, // 1 hour
     lifetimeSessionsCleaned,
     lifetimeMessagesCleaned,
-    currentStaleCount: findStaleSessions({ dryRun: true, maxDeletePerRun: 500 }).length,
+    currentStaleCount: findStaleSessions(500).filter(s => classifyEligibility(s) !== 'skip').length,
   };
 }
 
@@ -349,20 +267,19 @@ export function getSessionCleanupStatus(): SessionCleanupStatus {
  * Start the session cleanup scheduler.
  * Runs cleanup on startup and then every hour.
  */
-export function startSessionCleanupScheduler(config: Partial<CleanupConfig> = {}): void {
+export function startSessionCleanupScheduler(): void {
   if (cleanupTimer) {
     logger.warn('cleanup: scheduler already running — skipping duplicate start');
     return;
   }
 
   // Helper to run cleanup and update stats
-  const runCleanup = (): void => {
-    const result = cleanupStaleSessions(config);
+  const runCleanup = async (): Promise<void> => {
+    const result = await cleanupStaleSessions();
     lastRunAt = new Date().toISOString();
     lifetimeSessionsCleaned += result.deleted;
     lifetimeMessagesCleaned += result.messagesDeleted;
 
-    // Persist last run time to config for dashboard visibility
     try {
       const db = getDb();
       db.prepare(`
@@ -374,21 +291,18 @@ export function startSessionCleanupScheduler(config: Partial<CleanupConfig> = {}
 
     if (result.deleted > 0) {
       logger.info(`cleanup: pruned ${result.deleted} stale session(s)`, {
-        messagesDeleted: result.messagesDeleted,
-        memoriesDeleted: result.memoriesDeleted,
+        messagesDeleted: result.messagesDeleted, forced: result.forced, archived: result.archived,
       });
     }
   };
 
   // Run on startup
-  runCleanup();
+  void runCleanup();
 
   // Run every hour
-  cleanupTimer = setInterval(runCleanup, 60 * 60 * 1000);
+  cleanupTimer = setInterval(() => void runCleanup(), 60 * 60 * 1000);
 
-  logger.info('cleanup: session scheduler started (every 1 hour)', {
-    config: { ...DEFAULT_CONFIG, ...config },
-  });
+  logger.info('cleanup: session scheduler started (every 1 hour, source-based)');
 }
 
 /**
@@ -418,30 +332,30 @@ let analyticsCleanupTimer: NodeJS.Timeout | null = null;
  */
 export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number } {
   const db = getDb();
-  
+
   try {
     // Delete analytics_events older than retention period
     const analyticsResult = db.prepare(`
-      DELETE FROM analytics_events 
+      DELETE FROM analytics_events
       WHERE created_at < datetime('now', '-${ANALYTICS_RETENTION_DAYS} days')
     `).run();
-    
+
     // Delete model_spend older than retention period
     const spendResult = db.prepare(`
-      DELETE FROM model_spend 
+      DELETE FROM model_spend
       WHERE created_at < datetime('now', '-${SPEND_RETENTION_DAYS} days')
     `).run();
-    
+
     const result = {
       analyticsDeleted: analyticsResult.changes,
       spendDeleted: spendResult.changes,
     };
-    
+
     if (result.analyticsDeleted > 0 || result.spendDeleted > 0) {
       logger.info('cleanup: pruned old analytics/spend data', result);
       logAudit('analytics_pruned', 'system', undefined, result);
     }
-    
+
     return result;
   } catch (err) {
     logger.warn('cleanup: failed to prune analytics data', { error: err instanceof Error ? err.message : String(err) });
@@ -454,13 +368,13 @@ export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDelete
  */
 export function startAnalyticsRetentionCleanup(): void {
   if (analyticsCleanupTimer) return;
-  
+
   // Run once on startup (after a delay to not slow down boot)
   setTimeout(() => pruneOldAnalyticsData(), 60_000);
-  
+
   // Run daily
   analyticsCleanupTimer = setInterval(pruneOldAnalyticsData, 24 * 60 * 60 * 1000);
-  
+
   logger.info('cleanup: analytics retention started', {
     analyticsRetentionDays: ANALYTICS_RETENTION_DAYS,
     spendRetentionDays: SPEND_RETENTION_DAYS,

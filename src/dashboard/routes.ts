@@ -1955,14 +1955,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json(getSessionStats());
   });
 
-  app.post('/api/session-cleanup/run', (c) => {
+  app.post('/api/session-cleanup/run', async (c) => {
     try {
-      const result = cleanupStaleSessions();
+      const result = await cleanupStaleSessions();
       return c.json({
         ok: true,
         deleted: result.deleted,
         messagesDeleted: result.messagesDeleted,
-        memoriesDeleted: result.memoriesDeleted,
+        forced: result.forced,
+        archived: result.archived,
       });
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
