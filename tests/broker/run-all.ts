@@ -29,6 +29,9 @@ import {
   CredentialDeniedError, CredentialMissingError, agentNameForBroker,
 } from '../../src/broker/agentSecrets';
 import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
+import { setStorage } from '../../src/broker/storage';
+import type { SecretStorage } from '../../src/broker/storage';
+import { resolveCredentialForName } from '../../src/broker/agentSecrets';
 
 let passed = 0;
 let failed = 0;
@@ -368,6 +371,73 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
 
     await it('returns null for an unknown agentId', () => {
       assert.equal(agentNameForBroker('00000000-0000-0000-0000-000000000000'), null);
+    });
+  });
+
+  await suite('agentSecrets — resolveCredentialForName', async () => {
+    // Fake SecretStorage so resolution is tested without .env or Infisical.
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('prefers <PREFIX>_ over SHARED_ over NEUROCLAW_', async () => {
+      setStorage(fakeStorage({
+        LIESE_N8N_KEY: 'liese-key',
+        SHARED_N8N_KEY: 'shared-key',
+        NEUROCLAW_N8N_KEY: 'nc-key',
+      }));
+      const r = await resolveCredentialForName('Liese', 'LIESE',
+        { service: 'N8N', type: 'KEY' }, 'test');
+      assert.equal(r.outcome, 'ok');
+      if (r.outcome === 'ok') {
+        assert.equal(r.name, 'LIESE_N8N_KEY');
+        assert.equal(r.value, 'liese-key');
+        assert.equal(r.source, 'broker');
+      }
+    });
+
+    await it('falls back to SHARED_ when no agent-prefixed secret exists', async () => {
+      setStorage(fakeStorage({ SHARED_N8N_KEY: 'shared-key' }));
+      const r = await resolveCredentialForName('Liese', 'LIESE',
+        { service: 'N8N', type: 'KEY' }, 'test');
+      assert.equal(r.outcome, 'ok');
+      if (r.outcome === 'ok') assert.equal(r.name, 'SHARED_N8N_KEY');
+    });
+
+    await it('returns fallback when the secret is in neither broker nor missing', async () => {
+      setStorage(fakeStorage({}));
+      const r = await resolveCredentialForName('Liese', 'LIESE',
+        { service: 'N8N', type: 'KEY' }, 'test', 'env-value');
+      assert.equal(r.outcome, 'fallback');
+      if (r.outcome === 'fallback') {
+        assert.equal(r.value, 'env-value');
+        assert.equal(r.source, 'env');
+      }
+    });
+
+    await it('returns missing when absent and no fallback supplied', async () => {
+      setStorage(fakeStorage({}));
+      const r = await resolveCredentialForName('Liese', 'LIESE',
+        { service: 'N8N', type: 'KEY' }, 'test');
+      assert.equal(r.outcome, 'missing');
+      if (r.outcome === 'missing') {
+        assert.deepEqual(r.attempted,
+          ['LIESE_N8N_KEY', 'SHARED_N8N_KEY', 'NEUROCLAW_N8N_KEY']);
+      }
+    });
+
+    await it('a null-prefix agent never tries a <PREFIX>_ candidate', async () => {
+      setStorage(fakeStorage({ SHARED_N8N_KEY: 'shared-key' }));
+      const r = await resolveCredentialForName(null, null,
+        { service: 'N8N', type: 'KEY' }, 'test');
+      assert.equal(r.outcome, 'ok');
+      if (r.outcome === 'ok') assert.equal(r.name, 'SHARED_N8N_KEY');
     });
   });
 

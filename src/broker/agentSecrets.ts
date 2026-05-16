@@ -112,3 +112,59 @@ function auditUse(
     detail,
   });
 }
+
+/**
+ * Resolve a credential by service + type, scoped to the named agent.
+ *
+ * Tries <PREFIX>_SVC_TYPE, then SHARED_SVC_TYPE, then NEUROCLAW_SVC_TYPE.
+ * Every candidate is in-scope for this agent by construction, so this
+ * function never returns `denied` — only `ok`, `fallback`, or `missing`.
+ *
+ * DB-free: pass an already-resolved `agentName` + `prefix`. `getStorage()`
+ * is the only external dependency (swap it in tests via `setStorage`).
+ */
+export async function resolveCredentialForName(
+  agentName: string | null,
+  prefix: string | null,
+  spec: SecretSpec,
+  purpose: string,
+  fallback?: string,
+): Promise<ResolveOutcome> {
+  const service = normalizeAgentPrefix(spec.service);
+  const candidates: string[] = [];
+  if (prefix) candidates.push(`${prefix}_${service}_${spec.type}`);
+  candidates.push(`SHARED_${service}_${spec.type}`, `NEUROCLAW_${service}_${spec.type}`);
+
+  let sawStorageError = false;
+  for (const name of candidates) {
+    let value: string | null;
+    try {
+      value = await getStorage().getValue(name);
+    } catch (err) {
+      sawStorageError = true;
+      logger.warn('broker: storage error during resolveCredential candidate probe', {
+        secret: name, err: (err as Error).message,
+      });
+      continue;
+    }
+    if (value === null) continue;
+    auditUse(agentName, null, name, purpose, 'ok', 'resolved from broker');
+    return { outcome: 'ok', name, value, source: 'broker' };
+  }
+
+  if (sawStorageError) {
+    logger.warn('broker: storage unavailable — degraded resolution', { purpose, attempted: candidates });
+  }
+
+  const lastCandidate = candidates[candidates.length - 1];
+  if (fallback !== undefined) {
+    logger.warn('broker: falling back to env value (secret not resolved from broker)', {
+      service, type: spec.type, purpose, attempted: candidates,
+    });
+    auditUse(agentName, null, lastCandidate, purpose, 'ok', 'env fallback');
+    return { outcome: 'fallback', name: lastCandidate, value: fallback, source: 'env' };
+  }
+
+  auditUse(agentName, null, undefined, purpose, 'error', `missing: ${candidates.join(',')}`);
+  return { outcome: 'missing', attempted: candidates };
+}
