@@ -34,7 +34,9 @@ export function getCanonicalPrefix(agentName: string): string | null {
   const row = db
     .prepare('SELECT canonical_prefix FROM agents WHERE name = ? COLLATE NOCASE LIMIT 1')
     .get(agentName) as { canonical_prefix: string | null } | undefined;
-  return row?.canonical_prefix ?? null;
+  if (!row) return null;                                 // unknown agent
+  if (row.canonical_prefix) return row.canonical_prefix;  // explicit override wins
+  return deriveCanonicalPrefix(agentName);                // auto-derive when unset
 }
 
 export interface AgentPrefixRow {
