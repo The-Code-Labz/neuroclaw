@@ -1,7 +1,7 @@
 # Agent-Native Broker Secret Injection
 
 **Date:** 2026-05-15
-**Status:** Design approved — pending spec review
+**Status:** Design — revised after spec review (rev 2)
 
 ## Problem
 
@@ -23,12 +23,16 @@ prompts have no awareness the broker exists, and per-agent scoped secrets
 
 ## Goals
 
-- Any consumer — tool, skill, shell/curl, MCP — can have broker secrets
-  injected into it, scoped to the **calling agent**.
+- Any consumer — in-process tool, skill, shell/curl, MCP — can have broker
+  secrets injected into it, scoped to the **calling agent**.
 - One universal resolution path: declare → scope-check → resolve → audit →
   scrub. Consumers differ only in the final delivery hop.
 - Agents are *aware* of the secrets they are scoped to (names + metadata).
 - Agents can *discover* secrets on demand via a tool.
+
+`curl` is **not** a distinct consumer type — it is an ordinary shell command
+run through `bash_run`, and uses `bash_run`'s `secrets[]` path. No separate
+delivery path exists or is needed for it.
 
 ## Non-goals
 
@@ -36,12 +40,15 @@ prompts have no awareness the broker exists, and per-agent scoped secrets
   `messages` table, the memory pipeline, or traces. (Decided: "Option 1".)
 - No value-returning fetch tool. "Using" a secret = the broker injects it
   into a tool/command/process; the model only ever sees names.
-- Not building a full declarative tool-dependency dispatcher (Approach C).
-  A `secrets` declaration field is added as **optional metadata** only.
+- Not building a full declarative tool-dependency dispatcher. A `secrets`
+  declaration field is added as **optional metadata** only.
 - Not migrating actual secret values into the broker — that is the separate
   `nc-broker migrate-env` task.
 - Not rewriting MCP injection — it works; it is only re-routed through the
   unified helper.
+- Not hardening every existing `process.env` mutation in the codebase. This
+  design adds a *targeted* CI guard (see Security) but does not audit
+  unrelated legacy code.
 
 ## Key constraint — values never reach the model
 
@@ -91,18 +98,51 @@ The single module every layer and adapter goes through. Depends on existing
 `storage.ts`, `scopeResolver.ts`, `agentRegistry.ts`, `audit.ts`,
 `nameParser.ts` — no new storage code.
 
-```ts
-type ResolveOutcome =
-  | { outcome: 'ok'; name: string; value: string; source: 'broker' }
-  | { outcome: 'fallback'; value: string; source: 'env' }
-  | { outcome: 'denied'; name: string }
-  | { outcome: 'missing' };
+### Shared types (all exported)
 
+```ts
+interface SecretSpec { service: string; type: SecretType }   // SecretType from nameParser.ts
+
+interface SecretMeta {
+  name: string; scope: string; service: string;
+  type: SecretType; notes: string; tags: string[];
+}
+
+interface EnvBundleResult {
+  env: Record<string, string>;
+  denied: string[];
+  missing: string[];
+}
+
+// Discriminated union. Consumers MUST `switch (r.outcome)`; TypeScript then
+// narrows each branch to exactly its own fields. Variants are intentionally
+// NOT field-padded — `denied` and `missing` have no `value`/`source` by
+// design, and the compiler enforces that. Do not add `value: null` etc.
+type ResolveOutcome =
+  | { outcome: 'ok';       name: string;       value: string; source: 'broker' }
+  | { outcome: 'fallback'; name: string;       value: string; source: 'env' }
+  | { outcome: 'denied';   name: string }
+  | { outcome: 'missing';  attempted: string[] };
+```
+
+### Typed errors (all exported)
+
+`ctx.secrets.get()` and other accessors throw **typed** errors — never bare
+`Error` with a string message — so tool handlers can `catch` precisely
+instead of string-matching:
+
+```ts
+class CredentialDeniedError  extends Error { secretName: string; agentId: string | null; purpose: string }
+class CredentialMissingError extends Error { attempted: string[]; agentId: string | null; purpose: string }
+```
+
+### Functions
+
+```ts
 // Resolve by service + type — the common path.
 resolveCredential(
   agentId: string | null,
-  service: string,
-  type: SecretType,
+  spec: SecretSpec,
   purpose: string,
   fallback?: string,          // legacy env value, used only on 'missing'
 ): Promise<ResolveOutcome>;
@@ -122,25 +162,34 @@ resolveEnvBundle(
   agentId: string | null,
   names: string[],
   purpose: string,
-): Promise<{ env: Record<string, string>; denied: string[]; missing: string[] }>;
+): Promise<EnvBundleResult>;
 
-// agentId → broker identity (canonical version of exec-tools' helper).
+// agentId → broker identity. Returns null for null/undefined/unknown/
+// unregistered agentId. Never throws. A null result means resolution is
+// limited to SHARED_* / NEUROCLAW_* (no <PREFIX>_* access).
 agentNameForBroker(agentId: string | null): string | null;
 ```
+
+**Identity validation.** In-process, `ctx.agentId` is set by NeuroClaw's tool
+dispatch from the agent record — the model never supplies `ctx`, so it is not
+agent-controlled and is trusted. The HTTP `/api/broker/agent/*` path validates
+identity cryptographically via minted Bearer tokens (`agentToken.ts`). As a
+defensive measure against bugs and stale references, `resolveCredential`
+treats an `agentId` that is absent from the agents DB the same as a null
+agent (SHARED/NEUROCLAW only) and logs `broker_unknown_agent`.
 
 **Resolution order** (`resolveCredential`): given the agent's canonical
 prefix `P`, try in order — `P_<SERVICE>_<TYPE>`, `SHARED_<SERVICE>_<TYPE>`,
 `NEUROCLAW_<SERVICE>_<TYPE>`. The first candidate that the agent is scoped
-to (`resolveScope`) **and** that exists in storage wins. This gives a
-per-agent override with a shared fallback.
+to (`resolveScope`) **and** that exists in storage wins. Per-agent override,
+shared fallback.
 
 **`missing` vs `denied`:**
-- `denied` — the secret exists in the broker but the agent's scope check
+- `denied` — a candidate exists in the broker but the agent's scope check
   fails. Hard stop. **No env fallback** — falling back would bypass scoping.
 - `missing` — no candidate exists in the broker at all. Env `fallback` (if
   supplied) is used and a `broker_fallback_to_env` warning is logged so
-  un-migrated secrets are observable. This keeps tools working during the
-  migration off `.env` and is intended to be transitional.
+  un-migrated secrets are observable. Transitional; see Degraded Mode.
 
 **Audit:** every call emits a broker audit row (`event: 'use'`, agent,
 `secret_name`, `purpose`, outcome). `purpose` is the tool/skill name.
@@ -152,7 +201,8 @@ merged into `spawn({ env: { ...process.env, ...injected } })`. Output is
 scrubbed via the existing `scrubber`.
 
 - `bash_run` — `src/system/exec-tools.ts` already hand-rolls this
-  (lines ~126-160); refactored to call the shared helper.
+  (lines ~126-160); refactored to call the shared helper. `curl` invoked
+  inside `bash_run` is covered automatically.
 - MCP servers — `mcpSpawner` / `secretManifest` injection re-routed through
   the shared helper so manifest values resolve via the broker core.
 - Skill scripts — when a skill executes a subprocess, it uses the same
@@ -164,19 +214,18 @@ The tool-context (`ToolCtx`) — already carrying `ctx.agentId` — gains a lazy
 accessor `ctx.secrets`, created per tool-call and bound to the agent:
 
 ```ts
-ctx.secrets.get(service, type, { fallback?: string }): Promise<string>
+ctx.secrets.get(spec: SecretSpec, opts?: { fallback?: string }): Promise<string>
 ```
 
 Lazy on purpose: a secret is resolved (and audited) only if the handler
-actually reaches the line that needs it — no resolution or audit noise for
-tool paths that never touch a credential. On `denied` the accessor throws a
-clear error; on `missing` with no `fallback` it throws "credential not
-configured".
+actually reaches the line that needs it. The accessor maps `ResolveOutcome`:
+`ok`/`fallback` → returns the value; `denied` → throws `CredentialDeniedError`;
+`missing` with no `fallback` → throws `CredentialMissingError`.
 
 ## Component 4 — tool/skill secret declaration (optional metadata)
 
-Tool/skill definitions may carry an optional `secrets?: { service, type }[]`
-field. It is **not** load-bearing for resolution — a handler resolves via
+Tool/skill definitions may carry an optional `secrets?: SecretSpec[]` field.
+It is **not** load-bearing for resolution — a handler resolves via
 `ctx.secrets.get(...)` regardless. The declaration exists so the awareness
 block and `secrets_list` can cross-reference "which tools consume which
 secret". Omitting it is fine.
@@ -188,7 +237,7 @@ of `config.*`:
 
 - `create_n8n_workflow`, `list_n8n_workflows`, `get_n8n_workflow`
   (`src/tools/registry.ts`) — `config.n8n.apiKey` →
-  `ctx.secrets.get('N8N', 'KEY', { fallback: config.n8n.apiKey })`;
+  `ctx.secrets.get({ service: 'N8N', type: 'KEY' }, { fallback: config.n8n.apiKey })`;
   base URL similarly (`N8N` / `URL`).
 - A sweep of `registry.ts` for other `config.*` / `process.env` credential
   reads; each retrofitted the same way.
@@ -197,10 +246,16 @@ of `config.*`:
 ## Layer B — `secrets_list` tool
 
 A new tool, available to all agents, returning `listAccessible(ctx.agentId)`
-— metadata only (`name`, `scope`, `service`, `type`, `notes`). Optional
-`service` filter. The tool description tells the agent: credential-aware
-tools resolve these automatically; for shell, pass the name into
-`bash_run`'s `secrets` argument. No value is ever returned.
+— `SecretMeta[]`, metadata only. Optional `service` filter. The tool
+description tells the agent: credential-aware tools resolve these
+automatically; for shell, pass the name into `bash_run`'s `secrets`
+argument.
+
+**No-value guarantee.** The enforcement point is `listAccessible()`, whose
+return type is `SecretMeta[]` — a type with no `value` field. No crafted
+tool argument can make it return a value, because no value is ever fetched
+on this code path. A test asserts the response shape contains no `value`
+key.
 
 ## Layer C — prompt awareness block
 
@@ -222,14 +277,24 @@ derive the same prefix, a warning is logged and explicit disambiguation is
 required. This is additive — agents only gain `<PREFIX>_*` access on top of
 the `SHARED_*` / `NEUROCLAW_*` they already had.
 
+## Degraded mode — broker storage unavailable
+
+A storage *error* (e.g. Infisical unreachable) is distinct from `missing`.
+`resolveCredential` catches storage errors, logs `broker_unavailable`, and
+then behaves as `missing`: if a `fallback` was supplied it is used (so tools
+whose secret still lives in `.env` keep working); otherwise it returns
+`missing` and the `ctx.secrets` accessor throws `CredentialMissingError`.
+Storage errors are never silently swallowed — every one is logged and
+audited. There is no automatic retry in v1; the next tool call re-probes.
+
 ## Data flow
 
 **In-process (Liese runs `create_n8n_workflow`):**
 
 ```
 Liese → create_n8n_workflow handler
-      → ctx.secrets.get('N8N', 'KEY', { fallback: config.n8n.apiKey })
-      → resolveCredential(liese-id, 'N8N', 'KEY', 'create_n8n_workflow')
+      → ctx.secrets.get({service:'N8N',type:'KEY'}, {fallback: config.n8n.apiKey})
+      → resolveCredential(liese-id, {N8N,KEY}, 'create_n8n_workflow')
       → agentName "Liese" → prefix "LIESE"
       → try LIESE_N8N_KEY  (scoped ✓, exists ✓) → outcome 'ok'
       → value used in X-N8N-API-KEY header, inside the handler
@@ -250,17 +315,27 @@ bash_run handler → resolveEnvBundle(agentId, ['SHARED_GH_TOKEN'], 'bash_run')
 
 | Case | Behaviour |
 |---|---|
-| Scope denied (secret exists, agent not allowed) | `denied`; hard error; no env fallback; audited `denied` |
+| Scope denied (secret exists, agent not allowed) | `denied`; `CredentialDeniedError`; no env fallback; audited `denied` |
 | Missing from broker, `fallback` supplied | `fallback`; `broker_fallback_to_env` warning; audited `fallback` |
-| Missing everywhere | accessor throws "credential not configured"; tool returns a clear error |
+| Missing everywhere | `CredentialMissingError`; tool returns a clear error |
+| Broker storage unreachable | `broker_unavailable` logged; treated as `missing` (see Degraded mode) |
+| Unknown / unregistered `agentId` | treated as null agent (SHARED/NEUROCLAW only); `broker_unknown_agent` logged |
 | Subprocess output contains a secret value | scrubbed by existing `scrubber`; `scrub_triggered` audit row |
 
 ## Security considerations
 
 - Values never enter LLM context (the central constraint).
-- Resolution is always scope-checked with the **calling agent's** identity —
-  no agent can resolve another agent's `<PREFIX>_*` secret.
-- `process.env` is never mutated; concurrency-safe by construction.
+- Resolution is always scope-checked with the **calling agent's** identity.
+  In-process `ctx.agentId` is framework-set (not model-controlled); the HTTP
+  agent API validates via minted tokens. `resolveCredential` additionally
+  rejects unknown agent IDs.
+- `process.env` is never mutated by this design; concurrency-safety is by
+  construction. **Guard:** a CI lint rule (`no-restricted-syntax` on
+  `process.env.* = …` assignment within `src/`) prevents regressions.
+  `Object.freeze(process.env)` and a throwing `Proxy` were considered and
+  **rejected** — `config-watcher.ts` legitimately re-runs `dotenv.config()`
+  on `.env` change, which writes `process.env`; freezing it would break
+  config hot-reload.
 - Every resolution is audited with a `purpose`.
 
 ## Testing
@@ -270,17 +345,39 @@ Extend `tests/broker/run-all.ts`:
 - `resolveCredential` resolution order: `PREFIX` > `SHARED` > `NEUROCLAW`.
 - Scope-denied → `denied`, and **no** env fallback occurs.
 - Missing-from-broker → `fallback` used, `broker_fallback_to_env` logged.
-- `listAccessible` returns only scope-permitted entries, never a value.
+- Storage error → `broker_unavailable` logged, treated as `missing`.
+- Unknown `agentId` → treated as null agent, `broker_unknown_agent` logged.
+- `listAccessible` returns only scope-permitted entries; response shape has
+  no `value` key.
 - `resolveEnvBundle` omits denied/missing names from the env map.
 - Prefix auto-derivation and same-prefix collision warning.
+- **Multi-agent concurrency:** two agents resolve different `<PREFIX>_*`
+  secrets in parallel; assert each gets its own value with zero
+  cross-contamination. This exercises the in-process `ctx.secrets` model —
+  the hardest runtime scenario.
 
 Manual: Liese runs `create_n8n_workflow` → `LIESE_N8N_KEY` used; a different
 agent calling it is `denied` (or falls back to `SHARED_N8N_KEY` if present).
 
+## Delivery sequencing
+
+High-level order (detailed task breakdown belongs in the implementation
+plan produced by writing-plans):
+
+1. **Core** — `agentSecrets.ts` (types, errors, resolver) + unit tests.
+2. **Subprocess adapter** — unify `bash_run` onto it.
+3. **In-process adapter** — `ctx.secrets` + retrofit the n8n tools.
+4. **Discovery + awareness** — `secrets_list` tool, `buildSecretsBlock`.
+5. **MCP + skill scripts** — re-route onto the subprocess adapter.
+
+Step 1 is the anchor — every later step depends on it. The canonical-prefix
+auto-derivation prerequisite lands with Step 1.
+
 ## Files touched
 
 **New**
-- `src/broker/agentSecrets.ts` — injector core + subprocess bundle helper.
+- `src/broker/agentSecrets.ts` — injector core, types, errors, subprocess
+  bundle helper.
 
 **Modified**
 - `src/broker/agentRegistry.ts` — canonical prefix auto-derivation + backfill.
@@ -292,8 +389,9 @@ agent calling it is `denied` (or falls back to `SHARED_N8N_KEY` if present).
 - `src/agent/alfred.ts` — prompt builders append `buildSecretsBlock`.
 - Skill execution path — subprocess adapter for skill scripts.
 - `tests/broker/run-all.ts` — new tests.
+- ESLint config — `no-restricted-syntax` guard on `process.env` assignment.
 
-## Risks / open questions
+## Risks / residual
 
 - **Prefix collisions.** Two agents whose names normalise to the same prefix
   share a scope. Mitigated by a startup warning + explicit override; an
