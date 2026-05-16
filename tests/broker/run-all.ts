@@ -34,6 +34,11 @@ import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
 import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
+import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
+import { bashRun } from '../../src/system/exec-tools';
+import { runSkillScript } from '../../src/system/skill-runner';
+import { bashRunSchema, secretsListSchema, runSkillScriptSchema } from '../../src/tools/schemas';
+import { buildSecretsBlock } from '../../src/agent/secretsBlock';
 
 let passed = 0;
 let failed = 0;
@@ -607,6 +612,261 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
     await it('listAccessibleForName returns [] on storage error', async () => {
       setStorage(throwingStorage());
       assert.deepEqual(await listAccessibleForName('LIESE'), []);
+    });
+  });
+
+  await suite('subprocessSecrets — buildSubprocessEnv', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('empty / undefined names is a no-op fast path', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok' }));
+      const base = { PATH: '/usr/bin' };
+      const r = await buildSubprocessEnv(null, [], 'test', base);
+      assert.equal(r.env, base);                 // same reference — untouched
+      assert.deepEqual(r.resolved, {});
+      assert.deepEqual(r.denied, []);
+      assert.deepEqual(r.missing, []);
+      const r2 = await buildSubprocessEnv(null, undefined, 'test', base);
+      assert.equal(r2.env, base);
+    });
+
+    await it('merges a resolved SHARED secret onto the base env', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok-value' }));
+      const r = await buildSubprocessEnv(
+        null, ['SHARED_GH_TOKEN'], 'test', { PATH: '/usr/bin' });
+      assert.equal(r.env.PATH, '/usr/bin');
+      assert.equal(r.env.SHARED_GH_TOKEN, 'tok-value');
+      assert.deepEqual(r.resolved, { SHARED_GH_TOKEN: 'tok-value' });
+      assert.deepEqual(r.denied, []);
+      assert.deepEqual(r.missing, []);
+    });
+
+    await it('reports denied and missing names without injecting them', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok' }));
+      const r = await buildSubprocessEnv(
+        null, ['SHARED_GH_TOKEN', 'ORACLE_GH_TOKEN', 'SHARED_GONE_KEY'], 'test', {});
+      assert.deepEqual(r.resolved, { SHARED_GH_TOKEN: 'tok' });
+      assert.deepEqual(r.denied, ['ORACLE_GH_TOKEN']);
+      assert.deepEqual(r.missing, ['SHARED_GONE_KEY']);
+      assert.equal(r.env.ORACLE_GH_TOKEN, undefined);
+      assert.equal(r.env.SHARED_GONE_KEY, undefined);
+    });
+  });
+
+  await suite('bash_run — broker secret injection', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('injects a resolved secret into the child env and scrubs it from stdout', async () => {
+      setStorage(fakeStorage({ SHARED_DEMO_TOKEN: 's3cr3t-value-xyz' }));
+      const r = await bashRun({
+        command: 'echo "out=$SHARED_DEMO_TOKEN"',
+        cwd: process.cwd(),
+        secrets: ['SHARED_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.equal(r.ok, true);
+      // the value was injected (echo expanded it) but is scrubbed in the result
+      assert.equal(r.stdout.trim(), 'out=***SHARED_DEMO_TOKEN***');
+      assert.ok(!r.stdout.includes('s3cr3t-value-xyz'));
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.secrets_missing, undefined);
+    });
+
+    await it('scrubs an injected secret from stderr as well', async () => {
+      setStorage(fakeStorage({ SHARED_DEMO_TOKEN: 's3cr3t-value-xyz' }));
+      const r = await bashRun({
+        command: 'echo "err=$SHARED_DEMO_TOKEN" 1>&2',
+        cwd: process.cwd(),
+        secrets: ['SHARED_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.equal(r.stderr.trim(), 'err=***SHARED_DEMO_TOKEN***');
+      assert.ok(!r.stderr.includes('s3cr3t-value-xyz'));
+    });
+
+    await it('reports a scope-denied secret and does not inject it', async () => {
+      setStorage(fakeStorage({ ORACLE_DEMO_TOKEN: 'should-never-be-read' }));
+      const r = await bashRun({
+        command: 'echo "v=[$ORACLE_DEMO_TOKEN]"',
+        cwd: process.cwd(),
+        secrets: ['ORACLE_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.deepEqual(r.secrets_denied, ['ORACLE_DEMO_TOKEN']);
+      assert.equal(r.secrets_missing, undefined);
+      assert.equal(r.stdout.trim(), 'v=[]');   // env var unset → empty expansion
+    });
+
+    await it('reports a missing secret', async () => {
+      setStorage(fakeStorage({}));
+      const r = await bashRun({
+        command: 'echo hi',
+        cwd: process.cwd(),
+        secrets: ['SHARED_ABSENT_TOKEN'],
+        purpose: 'test',
+      });
+      assert.deepEqual(r.secrets_missing, ['SHARED_ABSENT_TOKEN']);
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.stdout.trim(), 'hi');
+    });
+
+    await it('no secrets requested — behaves exactly as before', async () => {
+      setStorage(fakeStorage({}));
+      const r = await bashRun({ command: 'echo plain', cwd: process.cwd() });
+      assert.equal(r.ok, true);
+      assert.equal(r.stdout.trim(), 'plain');
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.secrets_missing, undefined);
+    });
+  });
+
+  await suite('bash_run schema — secrets & purpose', async () => {
+    await it('accepts secrets and purpose', () => {
+      const r = bashRunSchema.parse({
+        command: 'echo hi', secrets: ['SHARED_GH_TOKEN'], purpose: 'deploy',
+      });
+      assert.deepEqual(r.secrets, ['SHARED_GH_TOKEN']);
+      assert.equal(r.purpose, 'deploy');
+    });
+
+    await it('secrets and purpose are optional', () => {
+      const r = bashRunSchema.parse({ command: 'echo hi' });
+      assert.equal(r.secrets, undefined);
+      assert.equal(r.purpose, undefined);
+    });
+  });
+
+  await suite('secrets_list schema', async () => {
+    await it('accepts an optional service filter', () => {
+      const r = secretsListSchema.parse({ service: 'N8N' });
+      assert.equal(r.service, 'N8N');
+    });
+
+    await it('service is optional', () => {
+      const r = secretsListSchema.parse({});
+      assert.equal(r.service, undefined);
+    });
+  });
+
+  await suite('secretsBlock — buildSecretsBlock', async () => {
+    const fakeStorage = (names: string[]): SecretStorage => ({
+      async list() {
+        return names.map((name) => ({
+          name, tags: [], notes: `notes for ${name}`, createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue() { return null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('returns an empty string when the agent has no scoped secrets', async () => {
+      setStorage(fakeStorage([]));
+      assert.equal(await buildSecretsBlock(null), '');
+    });
+
+    await it('renders each scoped secret name with service/type and notes', async () => {
+      setStorage(fakeStorage(['SHARED_N8N_KEY', 'SHARED_GH_TOKEN']));
+      const block = await buildSecretsBlock(null);
+      assert.ok(block.includes('SHARED_N8N_KEY'));
+      assert.ok(block.includes('(N8N/KEY)'));
+      assert.ok(block.includes('SHARED_GH_TOKEN'));
+      assert.ok(block.includes('(GH/TOKEN)'));
+      assert.ok(block.includes('notes for SHARED_N8N_KEY'));
+      assert.ok(block.toLowerCase().includes('bash_run'));
+      assert.ok(block.toLowerCase().includes('never'));
+    });
+
+    await it('caps the list at 30 entries with an overflow line', async () => {
+      const many = Array.from({ length: 42 }, (_, i) => `SHARED_SVC${i}_KEY`);
+      setStorage(fakeStorage(many));
+      const block = await buildSecretsBlock(null);
+      assert.equal(block.split('\n').filter((l) => l.startsWith('- ')).length, 30);
+      assert.ok(block.includes('12 more'));
+      assert.ok(block.includes('secrets_list'));
+    });
+  });
+
+  await suite('runSkillScript — broker secret injection', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'broker-skill-'));
+    const scriptPath = path.join(tmpDir, 'echo-secret.sh');
+    fs.writeFileSync(scriptPath, 'echo "out=$SHARED_DEMO_TOKEN"\n');
+
+    await it('injects a resolved secret into the skill-script env and scrubs it from stdout', async () => {
+      setStorage(fakeStorage({ SHARED_DEMO_TOKEN: 's3cr3t-skill-xyz' }));
+      const r = await runSkillScript({
+        skillName: 'test-skill',
+        scriptPath,
+        secrets: ['SHARED_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.equal(r.ok, true);
+      assert.equal(r.stdout.trim(), 'out=***SHARED_DEMO_TOKEN***');
+      assert.ok(!r.stdout.includes('s3cr3t-skill-xyz'));
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.secrets_missing, undefined);
+    });
+
+    await it('reports scope-denied and missing secrets without injecting them', async () => {
+      setStorage(fakeStorage({ ORACLE_DEMO_TOKEN: 'should-never-be-read' }));
+      const r = await runSkillScript({
+        skillName: 'test-skill',
+        scriptPath,
+        secrets: ['ORACLE_DEMO_TOKEN', 'SHARED_ABSENT_TOKEN'],
+        purpose: 'test',
+      });
+      assert.deepEqual(r.secrets_denied, ['ORACLE_DEMO_TOKEN']);
+      assert.deepEqual(r.secrets_missing, ['SHARED_ABSENT_TOKEN']);
+    });
+
+    await it('no secrets requested — behaves exactly as before', async () => {
+      setStorage(fakeStorage({}));
+      const r = await runSkillScript({ skillName: 'test-skill', scriptPath });
+      assert.equal(r.ok, true);
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.secrets_missing, undefined);
+    });
+  });
+
+  await suite('run_skill_script schema — secrets & purpose', async () => {
+    await it('accepts secrets and purpose', () => {
+      const r = runSkillScriptSchema.parse({
+        skill_name: 'demo', script: 'go.sh',
+        secrets: ['SHARED_GH_TOKEN'], purpose: 'deploy',
+      });
+      assert.deepEqual(r.secrets, ['SHARED_GH_TOKEN']);
+      assert.equal(r.purpose, 'deploy');
+    });
+
+    await it('secrets and purpose are optional', () => {
+      const r = runSkillScriptSchema.parse({ skill_name: 'demo', script: 'go.sh' });
+      assert.equal(r.secrets, undefined);
+      assert.equal(r.purpose, undefined);
     });
   });
 

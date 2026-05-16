@@ -5,11 +5,8 @@ import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logAudit } from '../db';
-import { resolveScope } from '../broker/scopeResolver';
-import { getStorage } from '../broker/storage';
+import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
-import { auditLog as brokerAuditLog } from '../broker/audit';
-import { getAgentById } from '../db';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
 // with a hard-deny denylist for catastrophic commands. All calls are audited.
@@ -31,20 +28,6 @@ function buildChildEnv(): Record<string, string | undefined> {
   // Never leak the supervisor token into child shells.
   delete out.NC_AGENT_TOKEN;
   return out;
-}
-
-/**
- * Map an internal agent id (UUID) to the canonical agent name used by the
- * broker scope resolver. Returns null if the id isn't a known agent.
- */
-function lookupAgentNameForBroker(agentId: string | undefined): string | null {
-  if (!agentId) return null;
-  try {
-    const row = getAgentById(agentId);
-    return row?.name ?? null;
-  } catch {
-    return null;
-  }
 }
 
 // ── Filesystem boundary ──────────────────────────────────────────────────────
@@ -87,9 +70,12 @@ export interface BashRunOpts {
   cwd?:        string;
   timeout_ms?: number;
   agentId?:    string;
-  /** Broker secret names to inject as env vars (spec v3 §8.4). */
+  /** Broker secret names to inject as env vars for this command, scoped to the agent. */
   secrets?:    string[];
-  /** Audit-trail purpose string for the broker access. */
+  /**
+   * Reason the secrets are needed — recorded in the broker audit log.
+   * A blank or whitespace-only value is normalised to `'bash_run'`.
+   */
   purpose?:    string;
 }
 
@@ -103,6 +89,10 @@ export interface BashRunResult {
   truncated:   boolean;
   command:     string;
   cwd:         string;
+  /** Requested broker secrets the agent is not scoped to. Present only when non-empty. */
+  secrets_denied?:  string[];
+  /** Requested broker secrets absent from the broker. Present only when non-empty. */
+  secrets_missing?: string[];
 }
 
 export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
@@ -123,73 +113,23 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   }
   checkFsBoundary(cwd);
 
-  // ── NC Broker secret injection (spec v3 §8.4) ──────────────────────────
-  // If the agent passed `secrets`, scope-check each one and resolve values
-  // before the shell runs. Resolved values are added to the child env and
-  // stripped from stdout/stderr after the command exits.
-  const brokerEnv: Record<string, string> = {};
-  if (opts.secrets && opts.secrets.length > 0) {
-    const agentName = lookupAgentNameForBroker(opts.agentId);
-    if (!agentName) {
-      const reason = 'broker_secrets_require_named_agent';
-      logAudit('exec_denied', 'exec', undefined, { tool: 'bash_run', reason, agentId: opts.agentId });
-      return {
-        ok: false, exit_code: null, signal: null,
-        stdout: '',
-        stderr: `Refused: bash_run with secrets[] requires an agent with a name registered in the broker.`,
-        duration_ms: 0, truncated: false, command, cwd,
-      };
-    }
-    for (const name of opts.secrets) {
-      if (!resolveScope(agentName, name)) {
-        brokerAuditLog({
-          event: 'exec', agent: agentName, session_id: opts.agentId ?? 'unknown',
-          secrets_requested: opts.secrets, purpose: opts.purpose ?? 'bash_run',
-          outcome: 'denied', detail: `denied_secret=${name}`,
-        });
-        return {
-          ok: false, exit_code: null, signal: null,
-          stdout: '',
-          stderr: `Refused: scope_denied for ${name} (agent=${agentName}).`,
-          duration_ms: 0, truncated: false, command, cwd,
-        };
-      }
-      try {
-        const v = await getStorage().getValue(name);
-        if (v === null) {
-          brokerAuditLog({
-            event: 'exec', agent: agentName, session_id: opts.agentId ?? 'unknown',
-            secrets_requested: opts.secrets, purpose: opts.purpose ?? 'bash_run',
-            outcome: 'error', detail: `not_found=${name}`,
-          });
-          return {
-            ok: false, exit_code: null, signal: null,
-            stdout: '', stderr: `Refused: secret_not_found: ${name}`,
-            duration_ms: 0, truncated: false, command, cwd,
-          };
-        }
-        brokerEnv[name] = v;
-      } catch (err) {
-        return {
-          ok: false, exit_code: null, signal: null,
-          stdout: '', stderr: `Refused: secret_fetch_failed: ${(err as Error).message}`,
-          duration_ms: 0, truncated: false, command, cwd,
-        };
-      }
-    }
-    brokerAuditLog({
-      event: 'exec', agent: agentName, session_id: opts.agentId ?? 'unknown',
-      secrets_requested: opts.secrets, purpose: opts.purpose ?? 'bash_run',
-      outcome: 'ok', detail: 'bash_run injecting ' + opts.secrets.length + ' secret(s)',
-    });
-  }
+  // Resolve any declared broker secrets, scoped to the calling agent, and
+  // merge them onto the scrubbed base env. `sub.resolved` is the name→value
+  // map used to scrub those values back out of the child's output.
+  const sub = await buildSubprocessEnv(
+    opts.agentId ?? null,
+    opts.secrets,
+    opts.purpose?.trim() || 'bash_run',
+    buildChildEnv(),
+  );
+  const secretsMeta: Pick<BashRunResult, 'secrets_denied' | 'secrets_missing'> = {};
+  if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
+  if (sub.missing.length) secretsMeta.secrets_missing = sub.missing;
 
   return new Promise<BashRunResult>(resolve => {
-    const childEnv = buildChildEnv();
-    for (const [k, v] of Object.entries(brokerEnv)) childEnv[k] = v;
     const child = spawn('bash', ['-lc', command], {
       cwd,
-      env: childEnv,
+      env: sub.env,
     });
 
     let stdout = '';
@@ -215,37 +155,25 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
       logAudit('exec_run', 'exec', undefined, { tool: 'bash_run', command: command.slice(0, 200), error: err.message, duration_ms, agentId: opts.agentId });
+      // `error` can fire after output was buffered (e.g. a failed kill of an
+      // already-running child), so this path is scrubbed too. It cannot be
+      // unit-tested without mocking `spawn`, which the test strategy avoids.
       resolve({
         ok: false, exit_code: null, signal: null,
-        stdout, stderr: stderr + '\n' + err.message,
+        stdout: scrubOutput(stdout, sub.resolved).scrubbed,
+        stderr: scrubOutput(stderr + '\n' + err.message, sub.resolved).scrubbed,
         duration_ms, truncated, command, cwd,
+        ...secretsMeta,
       });
     });
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
-      let outText = stdout;
-      let errText = stderr;
-      if (Object.keys(brokerEnv).length > 0) {
-        const ss = scrubOutput(outText, brokerEnv);
-        const se = scrubOutput(errText, brokerEnv);
-        if (ss.triggered || se.triggered) {
-          brokerAuditLog({
-            event: 'scrub_triggered',
-            agent: lookupAgentNameForBroker(opts.agentId) ?? 'bash_run',
-            session_id: opts.agentId ?? 'unknown',
-            secrets_requested: opts.secrets,
-            purpose: opts.purpose ?? 'bash_run',
-            outcome: 'ok',
-            detail: 'bash_run leaked a secret to stdout/stderr',
-          });
-        }
-        outText = ss.scrubbed;
-        errText = se.scrubbed;
-      }
-      const cappedOut = capBytes(outText, Math.floor(limit / 2));
-      const cappedErr = capBytes(errText, Math.floor(limit / 2));
+      // Scrub secret values BEFORE capping so a value split by truncation
+      // cannot survive the redaction pass.
+      const cappedOut = capBytes(scrubOutput(stdout, sub.resolved).scrubbed, Math.floor(limit / 2));
+      const cappedErr = capBytes(scrubOutput(stderr, sub.resolved).scrubbed, Math.floor(limit / 2));
       const result: BashRunResult = {
         ok:          code === 0,
         exit_code:   code,
@@ -256,11 +184,11 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
         truncated:   truncated || cappedOut.truncated || cappedErr.truncated,
         command,
         cwd,
+        ...secretsMeta,
       };
       logAudit('exec_run', 'exec', undefined, {
         tool: 'bash_run', command: command.slice(0, 200), cwd, exit_code: code, signal,
         duration_ms, truncated: result.truncated, agentId: opts.agentId,
-        broker_secrets: opts.secrets,
       });
       resolve(result);
     });
