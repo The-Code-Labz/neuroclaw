@@ -23,7 +23,7 @@ export async function buildSecretsBlock(agentId: string | null): Promise<string>
 
   const shown = metas.slice(0, MAX_ROWS);
   const rows = shown.map((m) => {
-    const note = m.notes?.trim() ? ` — ${m.notes.trim()}` : '';
+    const note = m.notes.trim() ? ` — ${m.notes.trim()}` : '';
     return `- ${m.name} (${m.service}/${m.type})${note}`;
   });
 
