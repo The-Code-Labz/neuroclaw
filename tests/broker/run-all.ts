@@ -31,7 +31,7 @@ import {
 import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
 import type { SecretStorage } from '../../src/broker/storage';
-import { resolveCredentialForName } from '../../src/broker/agentSecrets';
+import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
 
 let passed = 0;
 let failed = 0;
@@ -438,6 +438,52 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
         { service: 'N8N', type: 'KEY' }, 'test');
       assert.equal(r.outcome, 'ok');
       if (r.outcome === 'ok') assert.equal(r.name, 'SHARED_N8N_KEY');
+    });
+  });
+
+  await suite('agentSecrets — resolveByNameForName', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('resolves an in-scope name that exists', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok' }));
+      const r = await resolveByNameForName('Liese', 'LIESE', 'SHARED_GH_TOKEN', 'test');
+      assert.equal(r.outcome, 'ok');
+      if (r.outcome === 'ok') assert.equal(r.value, 'tok');
+    });
+
+    await it('denies a name scoped to a different agent — without fetching it', async () => {
+      let fetched = false;
+      const spyStorage: SecretStorage = {
+        async list() { return []; },
+        async getValue() { fetched = true; return 'should-not-be-read'; },
+        async create() {}, async update() {}, async delete() {}, async rotate() {},
+      };
+      setStorage(spyStorage);
+      const r = await resolveByNameForName('Liese', 'LIESE', 'ORACLE_GH_TOKEN', 'test');
+      assert.equal(r.outcome, 'denied');
+      if (r.outcome === 'denied') assert.equal(r.name, 'ORACLE_GH_TOKEN');
+      assert.equal(fetched, false); // denied path must not call getValue
+    });
+
+    await it('returns missing for an in-scope name that does not exist', async () => {
+      setStorage(fakeStorage({}));
+      const r = await resolveByNameForName('Liese', 'LIESE', 'SHARED_GH_TOKEN', 'test');
+      assert.equal(r.outcome, 'missing');
+      if (r.outcome === 'missing') assert.deepEqual(r.attempted, ['SHARED_GH_TOKEN']);
+    });
+
+    await it('returns missing for a malformed name', async () => {
+      setStorage(fakeStorage({}));
+      const r = await resolveByNameForName('Liese', 'LIESE', 'not-a-valid-name', 'test');
+      assert.equal(r.outcome, 'missing');
     });
   });
 

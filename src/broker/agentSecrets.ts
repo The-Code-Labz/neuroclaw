@@ -168,3 +168,44 @@ export async function resolveCredentialForName(
   auditUse(agentName, null, undefined, purpose, 'error', `missing: ${candidates.join(',')}`);
   return { outcome: 'missing', attempted: candidates };
 }
+
+/**
+ * Resolve an explicit broker secret name, scoped to the named agent.
+ *
+ * Used by the subprocess adapter (bash_run's secrets[]). Unlike
+ * resolveCredentialForName, the name is arbitrary, so this CAN return
+ * `denied`. The scope check happens before any storage read — a denied
+ * name's value is never fetched.
+ */
+export async function resolveByNameForName(
+  agentName: string | null,
+  prefix: string | null,
+  name: string,
+  purpose: string,
+): Promise<ResolveOutcome> {
+  const parsed = parseName(name);
+  if (!parsed) {
+    auditUse(agentName, null, name, purpose, 'error', 'invalid name shape');
+    return { outcome: 'missing', attempted: [name] };
+  }
+  if (!inScope(prefix, parsed.scope)) {
+    auditUse(agentName, null, name, purpose, 'denied', 'scope denied');
+    return { outcome: 'denied', name };
+  }
+  let value: string | null;
+  try {
+    value = await getStorage().getValue(name);
+  } catch (err) {
+    logger.warn('broker: storage unavailable during resolveByName', {
+      secret: name, err: (err as Error).message,
+    });
+    auditUse(agentName, null, name, purpose, 'error', 'storage unavailable');
+    return { outcome: 'missing', attempted: [name] };
+  }
+  if (value === null) {
+    auditUse(agentName, null, name, purpose, 'error', 'not found');
+    return { outcome: 'missing', attempted: [name] };
+  }
+  auditUse(agentName, null, name, purpose, 'ok', 'resolved from broker');
+  return { outcome: 'ok', name, value, source: 'broker' };
+}
