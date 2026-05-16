@@ -126,24 +126,30 @@ mapping existing rows by external_id then title:
 New sessions are stamped correctly at creation, so bloat from this point forward
 is always classified.
 
+The backfill is a **one-time best-effort heuristic**, not correctness-critical:
+it pattern-matches the same mutable titles, so any already-renamed chat falls to
+`unknown` (protected) — the intended, safe outcome. Correctness comes from
+creation-time stamping, never from the backfill.
+
 ### Stamping at creation
 
-`createSession()` in `db.ts` gains a `source` parameter. Every call site passes
-its origin. Known call sites to update (the implementation plan confirms the
-full list):
+`createSession()` in `db.ts` — currently `(agentId, title?)` — gains a `source`
+parameter. **15 call sites across 9 files** were confirmed; all must pass an
+explicit `source`:
 
-- dashboard chat creation (`dashboard/routes.ts`) → `dashboard`
-- CLI session (`index.ts`) → `cli`
-- agent-to-agent comms (`tools/registry.ts`, `dashboard/routes.ts`) → `comms`
-- spawned agents (`system/spawner.ts`, `system/background-tasks.ts`) → `spawn`
-- multi-agent steps (`agent/alfred.ts`) → `step`
-- sub-agent task runs (`system/background-tasks.ts`) → `agent_task`
-- sentinel (`system/sentinel.ts`) → `sentinel`
-- cron (`system/cron-scheduler.ts`) → `cron`
-- voice (`integrations/discord-voice.ts`, Gemini Live) → `voice`
-- Discord / room integrations → `discord` / `room`
+- `dashboard/terminal-ws.ts` → `terminal`
+- `dashboard/routes.ts` (×3) → `dashboard` / `comms` (per route)
+- `cli-code.ts`, `index.ts` → `cli`
+- `agent/alfred.ts` (×2) → `step` (orchestration) / per caller
+- `system/sentinel.ts` (×3) → `sentinel`
+- `system/cron-scheduler.ts` → `cron`
+- `system/job-worker.ts` → `agent_task`
+- `tools/registry.ts` (×3) → `comms` / `spawn` (per tool)
 
-A call site that cannot determine its origin passes `unknown` (safe default).
+The implementation plan maps each of the 15 sites to its exact `source`. Any
+call site that genuinely cannot determine its origin passes `unknown` — the
+safe, protected default. `createSession()` itself defaults `source` to
+`unknown` when the argument is omitted, so an un-updated call site fails safe.
 
 ## 2. Cleanup bot redesign (`src/system/session-cleanup.ts`)
 
@@ -174,9 +180,13 @@ For each eligible session, in order:
 
 1. Call `archiveSessionMemories(sessionId)` (shared engine, §4). It is a cheap
    no-op if the session is already archived and unchanged.
-2. If archiving **succeeded** → delete the session (existing
-   `deleteSessionWithRelated()` logic: delete messages/notes, nullify preserved
-   FKs, delete session row).
+2. If archiving **succeeded** → delete the session via the **existing**
+   `deleteSessionWithRelated()` (already defined in `session-cleanup.ts`,
+   lines ~146–181: deletes `messages` / `comms_notes` / `agent_user_messages` /
+   `approvals`; nullifies preserved FKs in `memory_index` / `memories` /
+   `runs` / `tasks` / `hive_mind` / `agent_messages` / analytics; deletes the
+   session row). This function is **reused unchanged** — only the *selection*
+   logic above is rewritten.
 3. If archiving **failed** and `H > 54` → delete anyway, emit a loud
    `logger.warn` and a `cleanup_force_deleted_unarchived` hive event.
 4. If archiving **failed** and `H <= 54` → skip; retry next hourly pass.
@@ -215,7 +225,10 @@ memories are archived, regardless of session type or transcript length.
 - Covers **all** session types, Discord and dashboard included. The Curator
   **only archives; it never deletes.**
 - For each session, calls `archiveSessionMemories()` with a concurrency limit
-  (`CURATOR_CONCURRENCY`, default 3).
+  (`CURATOR_CONCURRENCY`, default 3), and processes at most
+  `CURATOR_MAX_SESSIONS_PER_RUN` sessions per sweep (default 100). Overflow is
+  carried to the next night by the incremental selection above, so the first
+  sweep against a large backlog cannot stampede the LLM.
 - Emits hive events `memory_sweep_started` / `memory_sweep_completed` (counts:
   sessions processed, memories extracted, failures).
 - Registered as a background agent following the existing Herald / Task
@@ -234,20 +247,29 @@ One reusable engine used by both the Curator and cleanup.
 1. Load the session. If `archived_at` is set and
    `archived_message_count >= message_count` and not `opts.force` →
    return `{ skipped: true }`.
-2. Acquire a per-session in-memory lock (prevents the Curator and cleanup from
-   double-extracting the same session concurrently).
-3. Build the full transcript:
-   - `messages` (role, content, created_at) ordered by `created_at`.
-   - For `source='comms'`, also include `agent_messages` (from_name, to_name,
-     content, response) — the actual agent-to-agent payload.
+2. Acquire a per-session in-memory lock — a `Map<sessionId, Promise>` in the
+   archiver module — preventing the Curator and cleanup (same Node process) from
+   double-extracting one session concurrently. The lock is process-local: a
+   restart mid-archive simply leaves `archived_at` unstamped, so the session is
+   re-archived on the next sweep (no corruption, no partial-state recovery).
+3. Build the full transcript from the `messages` table (role, content,
+   created_at) ordered by `created_at`. This is uniform across **all** session
+   types — verified that comms-session content lives entirely in `messages`
+   (96/96 rows); `agent_messages.session_id` is populated for only ~1/32 comms
+   sessions and is **not** used as a transcript source.
 4. **Chunk** the transcript into `CURATOR_CHUNK_CHARS` (default 40000) windows
    with `CURATOR_CHUNK_OVERLAP` (default 2000) overlap. **No truncation** — this
    is the explicit fix for the Dream Cycle's 64k cutoff.
 5. Run the existing memory extractor (`memory-extractor.ts → extract()`) on each
    chunk; collect candidate memories.
-6. Dedup (reuse `memory-pipeline.ts` Jaccard-within-7-days logic), index via
-   `memory-service.ts → indexMemory()`, mirror to NeuroVault — **bypassing the
-   per-session / per-hour vault caps** (the "regardless of length" requirement).
+6. Dedup (reuse `memory-pipeline.ts` Jaccard-within-7-days logic) and index via
+   `memory-service.ts → indexMemory()`. For NeuroVault mirroring, the vault-write
+   currently sits behind the private `vaultMirrorAllowed()` cap check inside
+   `memory-pipeline.ts`. **Refactor:** extract the vault-mirror write into a
+   shared exported helper — `mirrorMemoryToVault(memory, { bypassCaps })`.
+   `ingestExchange()` calls it with caps enforced (unchanged behaviour); the
+   archiver calls it with `bypassCaps: true`, satisfying the "regardless of
+   length" requirement without duplicating mirror logic.
 7. Stamp `archived_at = now`, `archived_message_count = message_count` **only if
    every chunk processed without throwing**. A partial failure leaves
    `archived_at` unchanged so the session is retried next run.
@@ -267,6 +289,7 @@ New environment variables:
 | `CURATOR_CHUNK_CHARS` | `40000` | Transcript chunk size. |
 | `CURATOR_CHUNK_OVERLAP` | `2000` | Overlap between chunks. |
 | `CURATOR_CONCURRENCY` | `3` | Parallel session archives per sweep. |
+| `CURATOR_MAX_SESSIONS_PER_RUN` | `100` | Hard cap on sessions archived per nightly sweep; the remainder are carried to the next night (incremental). Prevents a pathological first run against the whole history. |
 | `CLEANUP_COMMS_MIN_HOURS` | `24` | Minimum idle hours before a bloat session is deletable. |
 | `CLEANUP_HARD_CAP_HOURS` | `54` | Force-delete age, even if not ended / not archived. |
 | `CLEANUP_MAX_EXTRACT_PER_RUN` | `25` | Cap on fresh extractions per cleanup pass. |
@@ -300,6 +323,20 @@ No test suite exists; `npx tsc --noEmit` is the correctness gate. Additionally:
 `memory_sweep_started`, `memory_sweep_completed`, `session_archived`,
 `cleanup_force_deleted_unarchived`.
 
+## Implementation sequencing
+
+Two safe deploy units:
+
+1. **Foundation (atomic):** schema migration + backfill (`db.ts`), config
+   getters (`config.ts`), and `source` stamping at all 15 call sites. Once this
+   deploys, every new session is classified correctly and the backfill has run —
+   even before the cleanup rewrite lands.
+2. **Behaviour:** `session-archiver.ts`, the `mirrorMemoryToVault()` refactor,
+   the `session-cleanup.ts` rewrite, `curator.ts`, scheduler registration in
+   `server.ts`, and docs.
+
+`npx tsc --noEmit` must pass after each unit.
+
 ## Summary of files touched
 
 | File | Change |
@@ -308,6 +345,7 @@ No test suite exists; `npx tsc --noEmit` is the correctness gate. Additionally:
 | `src/system/session-cleanup.ts` | `source`-based selection, extract-then-delete, 24h/54h rule |
 | `src/system/curator.ts` | **new** — nightly sweep bot + scheduler + status |
 | `src/memory/session-archiver.ts` | **new** — shared `archiveSessionMemories()` engine |
+| `src/memory/memory-pipeline.ts` | extract `mirrorMemoryToVault()` shared helper with a `bypassCaps` flag |
 | `src/config.ts` | new getters for Curator / cleanup knobs |
 | `src/dashboard/server.ts` | register `startCuratorScheduler()` |
 | various `createSession()` call sites | pass `source` |
