@@ -175,6 +175,13 @@ Copy `.env.example` → `.env`:
 | `LANGFUSE_SECRET_KEY` | — | Langfuse secret key (enables tracing when set with public key) |
 | `LANGFUSE_PUBLIC_KEY` | — | Langfuse public key |
 | `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Custom Langfuse host URL |
+| `CURATOR_ENABLED` | `true` | Enable the nightly Curator memory-archiving sweep |
+| `CURATOR_RUN_TIME` | `02:00` | Curator nightly run time (24h, before the Dream Cycle) |
+| `CURATOR_CONCURRENCY` | `3` | Sessions archived in parallel per sweep |
+| `CURATOR_MAX_SESSIONS_PER_RUN` | `100` | Hard cap on sessions per nightly sweep; overflow carried to next night |
+| `CLEANUP_COMMS_MIN_HOURS` | `24` | Minimum idle hours before a bloat session is deletable |
+| `CLEANUP_HARD_CAP_HOURS` | `54` | Force-delete age for bloat sessions, even if not ended |
+| `CLEANUP_MAX_EXTRACT_PER_RUN` | `25` | Cap on fresh memory extractions per hourly cleanup pass |
 
 ## SQLite Schema
 
