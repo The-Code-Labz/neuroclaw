@@ -38,7 +38,7 @@ import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } f
 import { registerStream, clearStream, stopStream } from '../system/stream-control';
 import { startHeartbeat } from '../agent/heartbeat';
 import { agentBus, type AgentEvent } from '../system/event-bus';
-import { markTurnDone } from '../agent/turn-state';
+import { markTurnDone, startTurn, clearTurn } from '../agent/turn-state';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
 import { broadcastIntroduction } from '../system/herald';
@@ -4014,6 +4014,12 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       // heartbeat module auto-clears once the turn is marked done/paused/
       // stopped, and writes to runs.last_heartbeat_at on every tick so the
       // stale-run sweep can detect a dead process.
+      //
+      // Register the per-session turn-state FIRST: the heartbeat tick reads it
+      // via getTurnState(), and without an entry the tick bails before
+      // updateRunHeartbeat() — last_heartbeat_at stays null and the stale-run
+      // sweeper false-drops every run older than AGENT_RUN_STALE_MS.
+      startTurn({ sessionId, runId, agentId: agent.id });
       const heartbeatStop = startHeartbeat(sessionId, runId, (e) => {
         if (clientGone) return;
         try {
@@ -4027,7 +4033,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
         await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
         await stream.writeSSE({ data: JSON.stringify({ type: 'run', runId }) });
-      } catch { markGone(); heartbeatStop(); return; }
+      } catch { markGone(); heartbeatStop(); clearTurn(sessionId); return; }
 
       await sessionQueueManager.enqueue(sessionId, async () => {
         // v3.2: even if client disconnected while we were queued, the agent
@@ -4141,6 +4147,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         // canonical record is runs.partial_output / runs.final_output.
         void finalText;
         heartbeatStop();
+        clearTurn(sessionId);
         if (toolRelay) clearRelayDispatch(sessionId);
         // New session? Kick off a best-effort auto-title after the first exchange.
         if (!body.sessionId) {
