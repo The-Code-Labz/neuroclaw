@@ -741,6 +741,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     extId,
     agentId,
     `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
+    'discord',
   );
 
   // Pull image attachments off the Discord message. We only forward what
@@ -974,6 +975,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       extId,
       agentId,
       `Discord #${interaction.channelId ?? 'dm'} (${interaction.user.username ?? interaction.user.id})`,
+      'discord',
     );
     dispatchSlash(`/${interaction.commandName}`, {
       sessionId,

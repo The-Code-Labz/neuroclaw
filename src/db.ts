@@ -1931,14 +1931,14 @@ export function createSession(agentId: string, title?: string, source: string = 
  * persistent session — avoids the "new session on every restart" bug that occurs
  * when session IDs are cached only in memory.
  */
-export function getOrCreateSessionByExternalId(externalId: string, agentId: string, title?: string): string {
+export function getOrCreateSessionByExternalId(externalId: string, agentId: string, title?: string, source: string = 'unknown'): string {
   const db = getDb();
   const existing = db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(externalId) as { id: string } | undefined;
   if (existing) return existing.id;
   const id = randomUUID();
   db.prepare(`
-    INSERT INTO sessions (id, title, agent_id, external_id) VALUES (?, ?, ?, ?)
-  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId);
+    INSERT INTO sessions (id, title, agent_id, external_id, source) VALUES (?, ?, ?, ?, ?)
+  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId, source);
   return id;
 }
 
