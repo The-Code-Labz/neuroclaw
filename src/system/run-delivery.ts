@@ -95,11 +95,25 @@ export async function deliverRun(runId: string): Promise<void> {
   }
 }
 
-/** Subscribe to run:terminal so finished runs are delivered immediately. */
+/**
+ * Subscribe to run:terminal so finished runs are delivered immediately.
+ *
+ * endRun can fire run:terminal twice for one run — e.g. chatStream/orchestrate
+ * ends it with status='error', then the /api/chat catch-all ends it again. The
+ * `delivered` flag alone is not enough to dedupe those: both deliverRun calls
+ * pass the `delivered === 0` guard before either commits (the await on
+ * postToChannel sits between read and write), which double-posts to Discord.
+ * The in-flight set collapses concurrent emits for the same run into a single
+ * delivery; the retry sweeper remains the backstop for anything left pending.
+ */
 export function startRunDelivery(): void {
+  const inFlight = new Set<string>();
   runEvents.on('run:terminal', (e: RunTerminalEvent) => {
-    deliverRun(e.runId).catch(err =>
-      logger.warn('run-delivery: deliverRun threw', { runId: e.runId, err: String(err) }));
+    if (inFlight.has(e.runId)) return; // duplicate emit for a run already being delivered
+    inFlight.add(e.runId);
+    deliverRun(e.runId)
+      .catch(err => logger.warn('run-delivery: deliverRun threw', { runId: e.runId, err: String(err) }))
+      .finally(() => inFlight.delete(e.runId));
   });
   logger.info('run-delivery: subscribed to run:terminal');
 }

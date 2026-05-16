@@ -2257,19 +2257,19 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   params.push(runId);
   try {
     getDb().prepare(`UPDATE runs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    // Notify delivery subscribers once the terminal state is committed.
+    // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
+    // Emitted inside the try so a failed UPDATE never fires a stale event.
+    const finalStatus = patch.status ?? 'done';
+    if (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped') {
+      try {
+        runEvents.emit('run:terminal', { runId, status: finalStatus } as RunTerminalEvent);
+      } catch {
+        // Event emission must never crash the chat path.
+      }
+    }
   } catch (err) {
     logger.warn('endRun: update failed', { runId, error: (err as Error).message });
-  }
-
-  // Notify delivery subscribers when the run reaches a terminal state.
-  // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
-  const finalStatus = patch.status ?? 'done';
-  if (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped') {
-    try {
-      runEvents.emit('run:terminal', { runId, status: finalStatus } as RunTerminalEvent);
-    } catch {
-      // Event emission must never crash the chat path.
-    }
   }
 }
 
