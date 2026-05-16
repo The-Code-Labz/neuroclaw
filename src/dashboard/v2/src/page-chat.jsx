@@ -1,5 +1,29 @@
 /* Chat page - command center (live-wired to /api/chat SSE) */
 
+// Map raw /api/sessions/:id/messages rows into chat message objects.
+function mapSessionRows(rows) {
+  const agentsById = Object.fromEntries(
+    (window.NC_DATA.AGENTS || []).map(a => [(a._raw?.id || a.id), a.name]));
+  return (rows || []).map(r => {
+    const fallbackName = (r.agent_id && agentsById[r.agent_id])
+      || (r.agent_id ? r.agent_id.slice(0, 8) : 'agent');
+    return {
+      kind:  r.role === 'user' ? 'user' : r.role === 'assistant' ? 'agent' : 'event',
+      who:   r.role === 'user' ? 'You' : (r.agent_name || fallbackName),
+      agent: r.role === 'user' ? null : (r.agent_name || fallbackName),
+      model: r.model || '',
+      provider: '',
+      mem:   0,
+      t:     r.created_at
+        ? new Date(r.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })
+        : '',
+      body:  r.content || '',
+      tone:  'cyan',
+      text:  r.role === 'system' ? (r.content || '') : '',
+    };
+  });
+}
+
 const Chat = () => {
   const { AGENTS, SESSIONS } = window.NC_DATA;
   // Don't auto-select SESSIONS[0] on mount — early renders can see stale/seed
@@ -30,6 +54,10 @@ const Chat = () => {
   const liveRef = React.useRef(null);
   const abortRef = React.useRef(null);
   const scrollRef = React.useRef(null);
+  // Sticky-bottom behaviour: follow the stream while the user is parked at the
+  // bottom, but bail out the moment they scroll up to read history so we don't
+  // yank them back mid-read. Re-engages once they scroll back near the bottom.
+  const stickToBottomRef = React.useRef(true);
   // Audio: mic-to-transcript and speaker playback. The MediaRecorder ref keeps
   // a handle to the in-flight recorder so the same button can stop it; chunks
   // accumulate until stop, then we POST the full Blob to /api/audio/transcribe.
@@ -162,53 +190,105 @@ const Chat = () => {
     window.NC_API.get('/api/commands').then(setBuiltinCmds).catch(() => {});
   }, []);
 
-  // Load session messages whenever the active session changes.
+  // Load session messages whenever the active session changes; if the session
+  // has a still-running (detached) generation, re-attach by polling the run.
   React.useEffect(() => {
     if (!activeSession) { setMessages([]); return; }
-    // Skip the DB reload when this session was just created by send() — the
-    // streaming bubbles are already in state and we must not overwrite them.
     if (skipSessionReloadRef.current === activeSession) {
       skipSessionReloadRef.current = null;
       return;
     }
     let cancelled = false;
+    let pollTimer = null;
     setError(null);
+
     window.NC_API.get('/api/sessions/' + activeSession + '/messages')
       .then(rows => {
         if (cancelled) return;
-        const agentsById = Object.fromEntries((window.NC_DATA.AGENTS || []).map(a => [(a._raw?.id || a.id), a.name]));
-        const mapped = (rows || []).map(r => {
-          // Prefer the JOINed agent_name from the API; fall back to the live
-          // AGENTS map; only fall back to the raw id when the agent has been
-          // deleted. This stops "@<uuid>" from appearing on tab-switch reloads.
-          const fallbackName = (r.agent_id && agentsById[r.agent_id]) || (r.agent_id ? r.agent_id.slice(0, 8) : 'agent');
-          return {
-            kind:  r.role === 'user' ? 'user' : r.role === 'assistant' ? 'agent' : 'event',
-            who:   r.role === 'user' ? 'You' : (r.agent_name || fallbackName),
-            agent: r.role === 'user' ? null : (r.agent_name || fallbackName),
-            model: r.model || '',
-            provider: '',
-            mem:   0,
-            t:     r.created_at ? new Date(r.created_at).toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }) : '',
-            body:  r.content || '',
-            tone:  'cyan',
-            text:  r.role === 'system' ? (r.content || '') : '',
-          };
-        });
-        setMessages(mapped);
+        setMessages(mapSessionRows(rows));
         setRoute(null); setTools([]); setSpawned([]);
-        // Default the agent picker to whoever last responded in this session.
         const lastAssistantRow = [...(rows || [])].reverse().find(r => r.role === 'assistant');
         if (lastAssistantRow?.agent_id) setActiveAgent(lastAssistantRow.agent_id);
+        // Is there a background run still going for this session?
+        return window.NC_API.get('/api/runs?session=' + activeSession + '&limit=1');
+      })
+      .then(runs => {
+        if (cancelled || !runs) return;
+        const run = (runs || [])[0];
+        if (!run || !['running', 'detached', 'paused'].includes(run.status)) return;
+
+        // Re-attach: append a live "still working" bubble and poll the run.
+        let bubbleIdx = -1;
+        setMessages(m => {
+          bubbleIdx = m.length;
+          return [...m, {
+            kind: 'agent', agent: run.agent_name || 'agent', model: '', provider: '', mem: 0,
+            t: new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }),
+            body: run.partial_output || '', streaming: true,
+            activity: run.current_activity || 'working in the background',
+            activityLog: [{ label: 'reconnecting to background run…', done: false }],
+          }];
+        });
+
+        let delay = 3000;
+        const poll = async () => {
+          if (cancelled) return;
+          let data;
+          try {
+            data = await window.NC_API.get('/api/runs/' + run.id);
+          } catch {
+            pollTimer = setTimeout(poll, 5000);
+            return;
+          }
+          if (cancelled) return;
+          const r = data && data.run;
+          if (!r) return;
+          if (['running', 'detached', 'paused'].includes(r.status)) {
+            setMessages(m => m.map((msg, i) => i === bubbleIdx ? {
+              ...msg,
+              body: r.partial_output || msg.body,
+              activity: r.current_activity || msg.activity,
+            } : msg));
+            delay = Math.min(delay + 1000, 10000); // 3s, backing off toward 10s
+            pollTimer = setTimeout(poll, delay);
+          } else {
+            // Terminal — reload canonical history (the finished message or the
+            // interrupted notice is now persisted).
+            window.NC_API.get('/api/sessions/' + activeSession + '/messages')
+              .then(rows2 => { if (!cancelled) setMessages(mapSessionRows(rows2)); })
+              .catch(() => {});
+          }
+        };
+        pollTimer = setTimeout(poll, delay);
       })
       .catch(err => { if (!cancelled) setError(err.message); });
-    return () => { cancelled = true; };
+
+    return () => { cancelled = true; if (pollTimer) clearTimeout(pollTimer); };
   }, [activeSession]);
 
-  // Auto-scroll to bottom on new messages.
+  // Auto-scroll to bottom while the user is sticky at the bottom. Keyed on
+  // `messages` (not just length) so streamed token updates — which mutate the
+  // live bubble's body in-place without growing the array — also re-pin. Prior
+  // version only fired on length/streaming changes, so a long streaming reply
+  // would grow past the viewport and the view appeared to "stop" scrolling.
   React.useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [messages.length, streaming]);
+    const el = scrollRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages, streaming]);
+
+  // Track whether the user is parked at the bottom. We tolerate a small slack
+  // (40px) so a tiny scroll wiggle from the browser doesn't disable follow.
+  React.useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      stickToBottomRef.current = distanceFromBottom < 40;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
 
   // Auto-resize textarea as draft content grows.
   React.useEffect(() => {
@@ -228,7 +308,18 @@ const Chat = () => {
   });
 
   const MAX_TEXT_SIZE = 100 * 1024;
-  const TEXT_EXTS_CHAT = ['.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.xml', '.py', '.js', '.ts', '.html', '.css', '.sh', '.sql'];
+  // Plain-text formats — inlined into the message body as fenced blocks. Note:
+  // .html is intentionally NOT in this list anymore; HTML now flows through
+  // the document attachment path so MCP parsers like docuflow can structure
+  // it, instead of being shoved into the prompt verbatim.
+  const TEXT_EXTS_CHAT = ['.txt', '.md', '.csv', '.json', '.yaml', '.yml', '.xml', '.py', '.js', '.ts', '.css', '.sh', '.sql'];
+  // Binary / structured documents — sent to the backend as base64 and held in
+  // the per-session attachment registry. Agents retrieve them via the
+  // `get_attachment` tool and forward to docuflow (or any other parser MCP).
+  const DOC_EXTS_CHAT = ['.pdf', '.docx', '.epub', '.html', '.htm', '.xhtml'];
+  // Hard cap on attachment size (decoded). Mirrors backend MAX_BYTES_PER_SES
+  // so the user gets immediate feedback instead of a server-side rejection.
+  const MAX_DOC_BYTES = 50 * 1024 * 1024;
 
   const fileToText = (f) => new Promise((resolve, reject) => {
     const r = new FileReader();
@@ -241,19 +332,45 @@ const Chat = () => {
     r.readAsText(f);
   });
 
-  const isTextFile = (f) => TEXT_EXTS_CHAT.some(ext => f.name.toLowerCase().endsWith(ext));
-  const isBinaryDoc = (f) => f.name.toLowerCase().endsWith('.pdf') || f.name.toLowerCase().endsWith('.docx');
+  // Read a File as raw base64 (no data: prefix). Used for the document
+  // attachment path so the backend can register bytes verbatim.
+  const fileToBase64 = (f) => new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const result = r.result || '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(f);
+  });
+
+  const isTextFile  = (f) => TEXT_EXTS_CHAT.some(ext => f.name.toLowerCase().endsWith(ext));
+  const isBinaryDoc = (f) => DOC_EXTS_CHAT.some(ext => f.name.toLowerCase().endsWith(ext));
 
   const onPickFiles = async (filesLike) => {
     for (const f of [...filesLike]) {
       if (f.type.startsWith('image/')) {
         const dataUrl = await fileToDataUrl(f);
         setPendingImages(p => [...p, { name: f.name, dataUrl }]);
+      } else if (isBinaryDoc(f)) {
+        // Order matters: check binary-doc before text. We want .html to flow
+        // through the parser path, not be inlined as raw markup.
+        if (f.size > MAX_DOC_BYTES) {
+          setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// ${f.name} exceeds ${Math.round(MAX_DOC_BYTES / 1024 / 1024)} MB limit` }]);
+          continue;
+        }
+        try {
+          const base64 = await fileToBase64(f);
+          setPendingDocs(p => [...p, { name: f.name, base64, mime: f.type || null, size: f.size, kind: 'binary' }]);
+        } catch (err) {
+          setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// failed to read ${f.name}: ${err.message || err}` }]);
+        }
       } else if (isTextFile(f)) {
         const text = await fileToText(f);
-        setPendingDocs(p => [...p, { name: f.name, text }]);
-      } else if (isBinaryDoc(f)) {
-        setPendingDocs(p => [...p, { name: f.name, text: null }]);
+        setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
+      } else {
+        setMessages(m => [...m, { kind: 'event', tone: 'warn', text: `// unsupported file type: ${f.name}` }]);
       }
     }
   };
@@ -307,12 +424,23 @@ const Chat = () => {
     if ((!text && pendingImages.length === 0 && pendingDocs.length === 0) || streaming) return;
     const attachments = pendingImages.map(p => ({ url: p.dataUrl, name: p.name }));
 
-    // Build doc prefix — text files are inlined as fenced blocks; binary files get a placeholder.
+    // Split pending docs:
+    //   text-mode  → inline as fenced blocks in the message (cheap, fits well
+    //                in the prompt for source files / notes).
+    //   binary-mode → send as base64 in the `documents[]` field; backend
+    //                registers them in the per-session attachment registry
+    //                and tells the agent how to retrieve them via the
+    //                `get_attachment` tool. The bytes never enter the user
+    //                message — they reach MCP parsers (docuflow, etc.) on
+    //                demand.
     let docPrefix = '';
+    const documents = [];
     for (const d of pendingDocs) {
-      docPrefix += d.text !== null
-        ? `[file: ${d.name}]\n\`\`\`\n${d.text}\n\`\`\`\n\n`
-        : `[file: ${d.name} — binary content not extracted]\n\n`;
+      if (d.kind === 'text' && d.text != null) {
+        docPrefix += `[file: ${d.name}]\n\`\`\`\n${d.text}\n\`\`\`\n\n`;
+      } else if (d.kind === 'binary' && d.base64) {
+        documents.push({ name: d.name, data: d.base64, mime_type: d.mime || undefined });
+      }
     }
 
     setDraft('');
@@ -329,7 +457,13 @@ const Chat = () => {
     const userMsg = {
       kind: 'user', who: 'You',
       t: new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true }),
-      body: text || (attachments.length > 0 ? `[${attachments.length} image${attachments.length === 1 ? '' : 's'}]` : pendingDocs.length > 0 ? '[file attached]' : ''),
+      body: text || (attachments.length > 0
+        ? `[${attachments.length} image${attachments.length === 1 ? '' : 's'}]`
+        : documents.length > 0
+          ? `[${documents.length} document${documents.length === 1 ? '' : 's'} attached]`
+          : pendingDocs.length > 0
+            ? '[file attached]'
+            : ''),
       attachments,
       docs: pendingDocs.map(d => d.name),
       slashSkill,
@@ -369,6 +503,142 @@ const Chat = () => {
       setMessages(m => [...m, { kind: 'event', tone, text }]);
     };
 
+    // v3.2: per-stream state captured so resume() can pick up where we left off.
+    let currentSessionId = activeSession;
+    let currentRunId = null;
+    let terminal = false;        // set by done/error/paused — suppresses auto-resume
+    let activityLine = null;      // last 'thinking' / 'tool: …' label for status line
+
+    // SSE event dispatch — shared between the initial POST and any resume GET.
+    // Returns 'done' when a terminal event was seen, 'gone' when the stream
+    // closed without a terminal event (candidate for resume).
+    const handleEvent = (evt) => {
+      if (evt.type === 'session') {
+        currentSessionId = evt.sessionId;
+        if (!activeSession) {
+          // Tell the useEffect to skip the DB reload — streaming bubbles
+          // are already in state and must not be overwritten mid-stream.
+          skipSessionReloadRef.current = evt.sessionId;
+          setActiveSession(evt.sessionId);
+        }
+      } else if (evt.type === 'run') {
+        // v3.2: route emits the runId up-front so resume can target the
+        // exact row even if a later turn starts.
+        currentRunId = evt.runId;
+      } else if (evt.type === 'agent') {
+        assistantAgent = evt.name;
+        updateLive();
+        pushLog('processing');
+      } else if (evt.type === 'route') {
+        setRoute({ winner: evt.winner || evt.agentName, confidence: evt.confidence, reason: evt.reason });
+        pushEvent('blue', `Routed to ${evt.winner || evt.agentName} · confidence ${(evt.confidence || 0).toFixed(2)}`);
+        pushLog('routed → @' + (evt.winner || evt.agentName), true);
+      } else if (evt.type === 'chunk') {
+        assistantBuffer += evt.content;
+        updateLive();
+      } else if (evt.type === 'replay') {
+        // v3.2: resume payload — accumulated partial_output we missed while
+        // disconnected. Treat exactly like streamed chunks.
+        assistantBuffer += evt.content;
+        updateLive();
+        pushLog('reconnected', true);
+      } else if (evt.type === 'heartbeat') {
+        // v3.2: structured status line replaces the silent ':' keepalive.
+        const sec = Math.round((evt.elapsedMs || 0) / 1000);
+        activityLine = `working… turn ${evt.turn || 0} · ${evt.currentActivity || 'thinking'} · ${sec}s`;
+        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, activity: activityLine } : msg));
+      } else if (evt.type === 'tool_start') {
+        pushLog('tool · ' + evt.tool);
+      } else if (evt.type === 'tool_done') {
+        pushLog('tool · ' + evt.tool, true);
+      } else if (evt.type === 'spawn' || evt.type === 'spawn_started') {
+        setSpawned(s => [...s, evt.agentName]);
+        pushEvent('violet', `Temp agent spawned: ${evt.agentName}`);
+      } else if (evt.type === 'spawn_chunk') {
+        // Suppress per-token noise.
+      } else if (evt.type === 'spawn_done') {
+        pushEvent('violet', `${evt.agentName} finished`);
+      } else if (evt.type === 'spawn_eval') {
+        pushEvent(evt.shouldSpawn ? 'violet' : 'amber', `Spawn ${evt.shouldSpawn ? 'approved' : 'denied'}: ${evt.task} — ${evt.reason}`);
+      } else if (evt.type === 'plan') {
+        pushEvent('cyan', `Decomposed into ${evt.steps?.length || 0} steps`);
+        pushLog('planned · ' + (evt.steps?.length || 0) + ' steps', true);
+      } else if (evt.type === 'step_start') {
+        pushEvent('cyan', `Step ${evt.stepIndex + 1}: ${evt.agentName} · ${evt.task}`);
+        pushLog('step ' + (evt.stepIndex + 1) + ' · @' + evt.agentName);
+      } else if (evt.type === 'agent_message') {
+        pushEvent('blue', `${evt.fromName} → ${evt.toName}: "${(evt.preview || '').slice(0, 80)}"`);
+      } else if (evt.type === 'agent_task_assigned') {
+        pushEvent('blue', `${evt.fromName} assigned T-${(evt.taskId || '').slice(0, 6)}: ${evt.title}`);
+      } else if (evt.type === 'agent_image') {
+        // Agent sent an inline image via send_image_to_user. Append it to the
+        // live bubble so it renders immediately; the markdown tag the LLM will
+        // emit afterwards is the persistence path on reload.
+        const img = { url: evt.url, alt: evt.alt || '', caption: evt.caption || '' };
+        setMessages(m => m.map((msg, i) => i === liveRef.current
+          ? { ...msg, agentImages: [...(msg.agentImages || []), img] }
+          : msg));
+        pushLog('image · ' + (evt.alt || 'sent'), true);
+      } else if (evt.type === 'tool') {
+        setTools(t => [...t, { name: evt.name, input: evt.input, ms: evt.ms, status: evt.status }]);
+        pushLog('tool · ' + evt.name, true);
+      } else if (evt.type === 'done') {
+        terminal = true;
+        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+      } else if (evt.type === 'paused') {
+        terminal = true;
+        pushEvent('amber', `Paused at soft cap — send another message to continue.`);
+        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+      } else if (evt.type === 'error') {
+        terminal = true;
+        setError(evt.message);
+        pushEvent('amber', 'Error: ' + evt.message);
+        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+      }
+    };
+
+    // Drain an SSE response body. Resolves when the stream naturally ends.
+    const consumeSSE = async (body) => {
+      const reader = body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const chunk = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const line = chunk.split('\n').find(l => l.startsWith('data: '));
+          if (!line) continue;
+          let evt;
+          try { evt = JSON.parse(line.slice(6)); } catch { continue; }
+          handleEvent(evt);
+        }
+      }
+    };
+
+    // v3.2: try to re-attach to an in-flight run after the primary stream drops.
+    // Returns true iff a resumable run was found AND we consumed its stream.
+    const attemptResume = async () => {
+      if (!currentSessionId) return false;
+      try {
+        const ctrl2 = new AbortController();
+        abortRef.current = ctrl2;
+        const rr = await fetch(`/api/chat/resume/${currentSessionId}`, {
+          credentials: 'same-origin',
+          signal: ctrl2.signal,
+        });
+        if (rr.status === 404) return false;
+        if (!rr.body) return false;
+        await consumeSSE(rr.body);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     try {
       const ctrl = new AbortController();
       abortRef.current = ctrl;
@@ -382,77 +652,34 @@ const Chat = () => {
           sessionId: activeSession,
           agentId: activeAgent,
           ...(attachments.length > 0 ? { attachments } : {}),
+          ...(documents.length > 0 ? { documents } : {}),
         }),
       });
       if (!r.body) throw new Error('no SSE stream');
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        // SSE: each event is "data: {...}\n\n"
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) !== -1) {
-          const chunk = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          const line = chunk.split('\n').find(l => l.startsWith('data: '));
-          if (!line) continue;
-          let evt;
-          try { evt = JSON.parse(line.slice(6)); } catch { continue; }
-          if (evt.type === 'session') {
-            if (!activeSession) {
-              // Tell the useEffect to skip the DB reload — streaming bubbles
-              // are already in state and must not be overwritten mid-stream.
-              skipSessionReloadRef.current = evt.sessionId;
-              setActiveSession(evt.sessionId);
-            }
-          } else if (evt.type === 'agent') {
-            assistantAgent = evt.name;
-            updateLive();
-            pushLog('processing');
-          } else if (evt.type === 'route') {
-            setRoute({ winner: evt.winner || evt.agentName, confidence: evt.confidence, reason: evt.reason });
-            pushEvent('blue', `Routed to ${evt.winner || evt.agentName} · confidence ${(evt.confidence || 0).toFixed(2)}`);
-            pushLog('routed → @' + (evt.winner || evt.agentName), true);
-          } else if (evt.type === 'chunk') {
-            assistantBuffer += evt.content;
-            updateLive();
-          } else if (evt.type === 'spawn' || evt.type === 'spawn_started') {
-            setSpawned(s => [...s, evt.agentName]);
-            pushEvent('violet', `Temp agent spawned: ${evt.agentName}`);
-          } else if (evt.type === 'spawn_chunk') {
-            // Suppress per-token noise; could render in a side panel if needed.
-          } else if (evt.type === 'spawn_done') {
-            pushEvent('violet', `${evt.agentName} finished`);
-          } else if (evt.type === 'spawn_eval') {
-            pushEvent(evt.shouldSpawn ? 'violet' : 'amber', `Spawn ${evt.shouldSpawn ? 'approved' : 'denied'}: ${evt.task} — ${evt.reason}`);
-          } else if (evt.type === 'plan') {
-            pushEvent('cyan', `Decomposed into ${evt.steps?.length || 0} steps`);
-            pushLog('planned · ' + (evt.steps?.length || 0) + ' steps', true);
-          } else if (evt.type === 'step_start') {
-            pushEvent('cyan', `Step ${evt.stepIndex + 1}: ${evt.agentName} · ${evt.task}`);
-            pushLog('step ' + (evt.stepIndex + 1) + ' · @' + evt.agentName);
-          } else if (evt.type === 'agent_message') {
-            pushEvent('blue', `${evt.fromName} → ${evt.toName}: "${(evt.preview || '').slice(0, 80)}"`);
-          } else if (evt.type === 'agent_task_assigned') {
-            pushEvent('blue', `${evt.fromName} assigned T-${(evt.taskId || '').slice(0, 6)}: ${evt.title}`);
-          } else if (evt.type === 'tool') {
-            setTools(t => [...t, { name: evt.name, input: evt.input, ms: evt.ms, status: evt.status }]);
-            pushLog('tool · ' + evt.name, true);
-          } else if (evt.type === 'done') {
-            // mark live message non-streaming
-            setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false } : msg));
-          } else if (evt.type === 'error') {
-            setError(evt.message);
-            pushEvent('amber', 'Error: ' + evt.message);
-          }
+      await consumeSSE(r.body);
+
+      // v3.2: stream ended without a terminal event — try to resume.
+      if (!terminal && currentSessionId) {
+        const resumed = await attemptResume();
+        if (!resumed) {
+          // Truly gone with no resumable state — just clean up the bubble.
+          setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
         }
       }
     } catch (err) {
-      if (err.name !== 'AbortError') setError(err.message);
-      setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false } : msg));
+      if (err.name === 'AbortError') {
+        // User-initiated stop; do nothing further.
+        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+      } else if (!terminal) {
+        // v3.2: connection error — try resume before surfacing as failure.
+        const resumed = await attemptResume();
+        if (!resumed) {
+          setError(err.message);
+          setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+        }
+      } else {
+        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+      }
     } finally {
       abortRef.current = null;
       setStreaming(false);
@@ -609,9 +836,43 @@ const Chat = () => {
                       ))}
                     </div>
                   )}
-                  <div style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--text-soft)', lineHeight: 1.6, whiteSpace: 'pre-wrap' }}>
-                    {m.body}{m.streaming && <span className="blink neonc">▌</span>}
-                  </div>
+                  {(m.agentImages?.length || 0) > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+                      {m.agentImages.map((img, ii) => (
+                        <div key={ii} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                          <a href={img.url} target="_blank" rel="noreferrer">
+                            <img
+                              src={img.url}
+                              alt={img.alt || 'image'}
+                              style={{ maxWidth: '100%', maxHeight: 480, borderRadius: 6, border: '1px solid var(--line)', display: 'block' }}
+                            />
+                          </a>
+                          {img.caption && (
+                            <div style={{ fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--text-soft)', opacity: 0.75 }}>{img.caption}</div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div
+                    className="nc-md"
+                    style={{ fontFamily: 'var(--mono)', fontSize: 12, color: 'var(--text-soft)', lineHeight: 1.6, wordBreak: 'break-word' }}
+                    ref={el => {
+                      if (!el) return;
+                      if (m.body && window.marked) {
+                        el.innerHTML = window.marked.parse(m.body) +
+                          (m.streaming ? '<span class="blink neonc">▌</span>' : '');
+                      } else {
+                        el.textContent = m.body || '';
+                        if (m.streaming) {
+                          const cur = document.createElement('span');
+                          cur.className = 'blink neonc';
+                          cur.textContent = '▌';
+                          el.appendChild(cur);
+                        }
+                      }
+                    }}
+                  />
                 </div>
               </div>
             );
@@ -702,7 +963,13 @@ const Chat = () => {
                   pendingImages.length > 0
                     ? `${pendingImages.length} image${pendingImages.length === 1 ? '' : 's'} attached — add a message or press Enter to send`
                     : pendingDocs.length > 0
-                    ? 'Files attached — add a message or press Enter to send'
+                    ? (() => {
+                        const bin = pendingDocs.filter(d => d.kind === 'binary').length;
+                        const txt = pendingDocs.length - bin;
+                        if (bin > 0 && txt === 0) return `${bin} document${bin === 1 ? '' : 's'} queued for docuflow — add a question or press Enter to send`;
+                        if (txt > 0 && bin === 0) return `${txt} text file${txt === 1 ? '' : 's'} ready to inline — add a message or press Enter to send`;
+                        return `${bin + txt} file${bin + txt === 1 ? '' : 's'} attached — add a message or press Enter to send`;
+                      })()
                     : 'Send command — / for commands & skills, @ for agents. Paste images for vision. Shift+Enter for newline.'
                 }
                 disabled={streaming}
@@ -715,7 +982,7 @@ const Chat = () => {
                 }}
               />
             </div>
-            <input ref={fileInputRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.html,.css,.sh,.sql,.pdf,.docx" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
+            <input ref={fileInputRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.css,.sh,.sql,.pdf,.docx,.epub,.html,.htm,.xhtml" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
             <button className="nc-btn ghost" onClick={() => fileInputRef.current?.click()} disabled={streaming} title="Attach image" style={{ padding: '4px 8px', fontSize: 11 }}>📎</button>
             <button className="nc-btn ghost" onClick={toggleRecording} disabled={streaming || transcribing}
                     title={recording ? 'Stop recording' : transcribing ? 'Transcribing…' : 'Voice input'}
