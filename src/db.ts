@@ -1908,11 +1908,17 @@ export interface MessageRecord {
   created_at: string;
 }
 
-export function createSession(agentId: string, title?: string): string {
+/**
+ * Create a session. `source` is the immutable origin classification used by
+ * session cleanup — pass one of: comms, spawn, step, sentinel, cron,
+ * agent_task, dashboard, cli, terminal, voice, discord, room. Omitting it
+ * defaults to 'unknown', which cleanup treats as protected (fail-safe).
+ */
+export function createSession(agentId: string, title?: string, source: string = 'unknown'): string {
   const id = randomUUID();
   getDb().prepare(`
-    INSERT INTO sessions (id, title, agent_id) VALUES (?, ?, ?)
-  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId);
+    INSERT INTO sessions (id, title, agent_id, source) VALUES (?, ?, ?, ?)
+  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, source);
   return id;
 }
 
