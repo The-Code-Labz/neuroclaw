@@ -14,8 +14,9 @@
 import { getDb } from '../db';
 import { logHive } from '../system/hive-mind';
 import { logger } from '../utils/logger';
+import { config } from '../config';
 import { extract, type ExtractInput } from './memory-extractor';
-import { indexMemory } from './memory-service';
+import { indexMemory, attachMemoryGraph } from './memory-service';
 import { initialSalience } from './memory-scorer';
 import { mirrorMemoryToVault, isDuplicateMemory } from './memory-pipeline';
 
@@ -96,6 +97,12 @@ async function doArchive(sessionId: string, opts: { force?: boolean }): Promise<
 
   const inputs = buildExchangeInputs(session, messages);
 
+  // No assistant turns → nothing to extract. Still stamp so cleanup can proceed.
+  if (inputs.length === 0) {
+    stampArchived(sessionId, session.message_count);
+    return { ok: true, skipped: false, extracted: 0, exchanges: 0 };
+  }
+
   let extracted = 0;
   let failed = false;
 
@@ -115,6 +122,23 @@ async function doArchive(sessionId: string, opts: { force?: boolean }): Promise<
         agent_id:   input.agent_id ?? null,
         session_id: sessionId,
       });
+
+      // Graph-lite: attach entities + relationships extracted alongside the memory.
+      // Mirrors ingestExchange() logic — best-effort, must not affect failed flag.
+      if (config.memoryGraph.enabled && (memory.entities?.length || memory.relationships?.length)) {
+        try {
+          attachMemoryGraph({
+            memoryId:      row.id,
+            entities:      memory.entities,
+            relationships: memory.relationships,
+          });
+        } catch (err) {
+          logger.warn('session-archiver: graph attach failed', {
+            sessionId, error: (err as Error).message,
+          });
+        }
+      }
+
       await mirrorMemoryToVault(
         {
           memory,
