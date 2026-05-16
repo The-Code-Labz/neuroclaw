@@ -1915,6 +1915,23 @@ export function registerApiRoutes(app: Hono<any>): void {
         },
         avatar:      cfgVal('bg_agent_avatar_task_archivist'),
       },
+      {
+        key:         'curator',
+        name:        'Curator',
+        description: 'Nightly memory backstop — archives memories from every session not yet fully captured, with no length truncation',
+        enabled:     true,
+        lastRunAt:   (() => {
+          const row = db.prepare("SELECT created_at FROM hive_mind WHERE action = 'memory_sweep_completed' ORDER BY created_at DESC LIMIT 1").get() as { created_at: string } | undefined;
+          return row?.created_at ?? null;
+        })(),
+        nextRunAt:   null,
+        intervalSec: null,
+        keyStat:     {
+          label: 'sessions archived (lifetime)',
+          value: (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE archived_at IS NOT NULL").get() as { n: number } | undefined)?.n ?? 0,
+        },
+        avatar:      cfgVal('bg_agent_avatar_curator'),
+      },
     ];
 
     return c.json(agents);
@@ -1922,7 +1939,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.patch('/api/bg-agents/:key/avatar', async (c) => {
     const key = c.req.param('key');
-    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup'];
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup', 'curator'];
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
@@ -1955,14 +1972,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json(getSessionStats());
   });
 
-  app.post('/api/session-cleanup/run', (c) => {
+  app.post('/api/session-cleanup/run', async (c) => {
     try {
-      const result = cleanupStaleSessions();
+      const result = await cleanupStaleSessions();
       return c.json({
         ok: true,
         deleted: result.deleted,
         messagesDeleted: result.messagesDeleted,
-        memoriesDeleted: result.memoriesDeleted,
+        forced: result.forced,
+        archived: result.archived,
       });
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
@@ -3436,7 +3454,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         const transcript: string[] = [];
         for (const { recipient, record } of records) {
           try {
-            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`);
+            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`, 'comms');
             // Build extra context from prior replies in this broadcast so the
             // current agent can see and react to what others already said.
             const priorContext = transcript.length
@@ -3532,7 +3550,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     (async () => {
       try {
         const { chatStream } = await import('../agent/alfred');
-        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`);
+        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`, 'comms');
         let response = '';
         await chatStream(
           message,
@@ -3841,7 +3859,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const resolved = await resolveAgent(rawMessage || (documents.length > 0 ? '(document)' : '(image)'), body.agentId);
     const { agent } = resolved;
     let { message } = resolved;
-    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat');
+    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat', 'dashboard');
     const systemPrompt = agent.system_prompt ?? 'You are a helpful AI assistant.';
 
     // ── Register document attachments in the per-session registry ──────────

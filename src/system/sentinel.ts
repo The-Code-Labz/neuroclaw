@@ -125,7 +125,7 @@ function findStaleTasks(): StaleTask[] {
 
 async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: SentinelTaskState): Promise<void> {
   const sentinelAgent = getSentinelAgent();
-  const sessionId = createSession(agent.id, `[sentinel] check-in: ${task.title.slice(0, 50)}`);
+  const sessionId = createSession(agent.id, `[sentinel] check-in: ${task.title.slice(0, 50)}`, 'sentinel');
 
   const minutesStale = Math.round((Date.now() - new Date(task.updated_at).getTime()) / 60_000);
   const priorContext = state.agent_response
@@ -220,7 +220,7 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   let newAgentId: string = candidates[0].id;
 
   if (alfred) {
-    const sessionId = createSession(alfred.id, `[sentinel] reassign: ${task.title.slice(0, 50)}`);
+    const sessionId = createSession(alfred.id, `[sentinel] reassign: ${task.title.slice(0, 50)}`, 'sentinel');
     const candidateList = candidates
       .map(a => `- ${a.name} (${a.role}): ${a.description ?? 'no description'}`)
       .join('\n');
@@ -258,7 +258,7 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   getDb().prepare(`UPDATE tasks SET agent_id = ?, updated_at = datetime('now') WHERE id = ?`).run(newAgentId, task.id);
 
   // Onboard the new agent with full context
-  const onboardSessionId = createSession(newAgentId, `[sentinel] reassigned: ${task.title.slice(0, 50)}`);
+  const onboardSessionId = createSession(newAgentId, `[sentinel] reassigned: ${task.title.slice(0, 50)}`, 'sentinel');
   const onboardMsg =
     `[Sentinel — Task Assigned to You]\n\n` +
     `Task: ${task.title}\n` +

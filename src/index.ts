@@ -25,7 +25,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const sessionId = createSession(alfred.id, `CLI Session ${new Date().toLocaleString()}`);
+  const sessionId = createSession(alfred.id, `CLI Session ${new Date().toLocaleString()}`, 'cli');
   logAudit('session_started', 'session', sessionId);
   logger.info(`Session started: ${sessionId}`);
   syncSkillExports({ refresh: true })

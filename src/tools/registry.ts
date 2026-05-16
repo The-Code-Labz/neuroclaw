@@ -121,9 +121,10 @@ async function runAgentTurn(
   recipient: AgentRecord,
   sessionLabel: string,
   runId?: string | null,
+  source: string = 'unknown',
 ): Promise<{ sessionId: string; response: string }> {
   const { chatStream } = await import('../agent/alfred');
-  const sessId = createSession(recipient.id, sessionLabel);
+  const sessId = createSession(recipient.id, sessionLabel, source);
   let response = '';
   await chatStream(
     message,
@@ -168,7 +169,7 @@ export const registry: ToolDef[] = [
 
       const agentId   = targetAgent?.id ?? null;
       const sysPrompt = targetAgent?.system_prompt ?? 'You are a helpful AI assistant.';
-      const sessionId = args.session_id ?? createSession(agentId ?? '', 'mcp-external');
+      const sessionId = args.session_id ?? createSession(agentId ?? '', 'mcp-external', 'unknown');
 
       let response = '';
       await chatStream(
@@ -271,7 +272,7 @@ export const registry: ToolDef[] = [
       logHive('agent_message_sent', `registry: ${senderName} → ${recipient.name}: "${args.message.slice(0, 60)}"`, sender?.id, { toAgentId: recipient.id, preview: args.message.slice(0, 80) });
 
       try {
-        const { sessionId, response } = await runAgentTurn(fullMessage, recipient, `Comms: ${senderName} → ${recipient.name}`, ctx.runId);
+        const { sessionId, response } = await runAgentTurn(fullMessage, recipient, `Comms: ${senderName} → ${recipient.name}`, ctx.runId, 'comms');
         if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded');
         return { ok: true, from: recipient.name, response, sessionId };
       } catch (err) {
@@ -466,7 +467,7 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         updateTask(task.id, { status: 'doing' });
         try {
           const taskMsg = args.description ? `${args.title}\n\n${args.description}` : args.title;
-          const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId);
+          const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId, 'agent_task');
           updateAgentMessageResponse(task.id, response);
           updateTask(task.id, { status: 'review' });
           return { ok: true, task_id: task.id, assigned_to: recipient.name, status: 'review', result: response };
@@ -540,7 +541,7 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
       // Background-execute the task if provided (matches the OpenAI path)
       if (args.taskDescription) {
         const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const spawnSessionId = createSession(spawned.id, `Spawn: ${spawned.name}`);
+        const spawnSessionId = createSession(spawned.id, `Spawn: ${spawned.name}`, 'spawn');
         createBackgroundTask(taskId, spawned.id, spawned.name, spawnSessionId);
         await ctx.onMeta?.({ type: 'spawn_started', agentName: spawned.name, taskId });
 

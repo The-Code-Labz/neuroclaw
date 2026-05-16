@@ -1316,7 +1316,7 @@ export async function orchestrateMultiAgent(
   if (!alfred) throw new Error('Alfred not found');
 
   const allAgents   = getAllAgents();
-  const sessionId   = sessionIdIn ?? createSession(alfredId, rawMessage.slice(0, 60));
+  const sessionId   = sessionIdIn ?? createSession(alfredId, rawMessage.slice(0, 60), 'unknown');
 
   // v2.0: open a run that ties together the decompose decision, every step, the
   // merge, and final output. Inner chatStream calls inherit this id so every
@@ -1408,7 +1408,7 @@ export async function orchestrateMultiAgent(
       const stepAgent = getAgentByName(step.agent) ?? alfred;
       await onMeta?.({ type: 'step_start', stepIndex: globalIdx, task: step.task, agentName: stepAgent.name });
 
-      const stepSess = createSession(stepAgent.id, `Step ${globalIdx + 1}: ${step.task.slice(0, 50)}`);
+      const stepSess = createSession(stepAgent.id, `Step ${globalIdx + 1}: ${step.task.slice(0, 50)}`, 'step');
       if (parentTaskId) {
         try {
           await createTask(step.task.slice(0, 80), {

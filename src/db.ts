@@ -801,9 +801,42 @@ function runMigrations(database: Database.Database): void {
   'CREATE INDEX IF NOT EXISTS idx_skill_inv_name ON skill_invocations(skill_name)',
   'CREATE INDEX IF NOT EXISTS idx_skill_inv_when ON skill_invocations(injected_at)',
   'CREATE INDEX IF NOT EXISTS idx_skill_inv_agent ON skill_invocations(agent_id, skill_name)',
+
+  // v3.x: session source classification (immutable origin, set at creation)
+  // + memory-archive progress tracking for the Curator / cleanup.
+  'ALTER TABLE sessions ADD COLUMN source TEXT',
+  'ALTER TABLE sessions ADD COLUMN archived_at TEXT',
+  'ALTER TABLE sessions ADD COLUMN archived_message_count INTEGER DEFAULT 0',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
+  }
+
+  // v3.x: one-time backfill of sessions.source from legacy title/external_id
+  // patterns. Best-effort heuristic only — correctness comes from creation-time
+  // stamping. Anything unmatched → 'unknown', which cleanup treats as protected.
+  try {
+    database.prepare(`
+      UPDATE sessions SET source = CASE
+        WHEN external_id LIKE 'discord::%'   THEN 'discord'
+        WHEN external_id = 'room::neuroroom' THEN 'room'
+        WHEN title LIKE 'Comms:%'            THEN 'comms'
+        WHEN title = 'Dashboard Chat'        THEN 'dashboard'
+        WHEN title LIKE 'Spawn:%'            THEN 'spawn'
+        WHEN title LIKE 'Step %:%'           THEN 'step'
+        WHEN title LIKE '[sentinel]%'        THEN 'sentinel'
+        WHEN title LIKE 'cron-%'             THEN 'cron'
+        WHEN title LIKE 'Voice%'             THEN 'voice'
+        WHEN title = 'Terminal'              THEN 'terminal'
+        WHEN title LIKE 'CLI Session%'       THEN 'cli'
+        WHEN title LIKE 'Code CLI%'          THEN 'cli'
+        WHEN title LIKE 'Task:%'             THEN 'agent_task'
+        ELSE 'unknown'
+      END
+      WHERE source IS NULL
+    `).run();
+  } catch (err) {
+    logger.warn('migration: session source backfill failed', { error: (err as Error).message });
   }
 
   try {
@@ -1875,11 +1908,17 @@ export interface MessageRecord {
   created_at: string;
 }
 
-export function createSession(agentId: string, title?: string): string {
+/**
+ * Create a session. `source` is the immutable origin classification used by
+ * session cleanup — pass one of: comms, spawn, step, sentinel, cron,
+ * agent_task, dashboard, cli, terminal, voice, discord, room. Omitting it
+ * defaults to 'unknown', which cleanup treats as protected (fail-safe).
+ */
+export function createSession(agentId: string, title?: string, source: string = 'unknown'): string {
   const id = randomUUID();
   getDb().prepare(`
-    INSERT INTO sessions (id, title, agent_id) VALUES (?, ?, ?)
-  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId);
+    INSERT INTO sessions (id, title, agent_id, source) VALUES (?, ?, ?, ?)
+  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, source);
   return id;
 }
 
@@ -1892,14 +1931,14 @@ export function createSession(agentId: string, title?: string): string {
  * persistent session — avoids the "new session on every restart" bug that occurs
  * when session IDs are cached only in memory.
  */
-export function getOrCreateSessionByExternalId(externalId: string, agentId: string, title?: string): string {
+export function getOrCreateSessionByExternalId(externalId: string, agentId: string, title?: string, source: string = 'unknown'): string {
   const db = getDb();
   const existing = db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(externalId) as { id: string } | undefined;
   if (existing) return existing.id;
   const id = randomUUID();
   db.prepare(`
-    INSERT INTO sessions (id, title, agent_id, external_id) VALUES (?, ?, ?, ?)
-  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId);
+    INSERT INTO sessions (id, title, agent_id, external_id, source) VALUES (?, ?, ?, ?, ?)
+  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId, source);
   return id;
 }
 

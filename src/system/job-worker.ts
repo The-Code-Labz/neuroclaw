@@ -93,7 +93,7 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
   const agent = getAgentById(payload.agentId);
   if (!agent) throw new Error(`agent_task: agent ${payload.agentId} not found`);
 
-  const sessionId = createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`);
+  const sessionId = createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`, 'agent_task');
   updateTask(payload.taskId, { status: 'doing' });
 
   const userMessage = payload.taskDescription
