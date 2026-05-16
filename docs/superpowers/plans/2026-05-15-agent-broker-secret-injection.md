@@ -103,7 +103,7 @@ export interface SecretMeta {
   name: string;
   scope: string;
   service: string;
-  type: string;
+  type: SecretType;
   notes: string;
   tags: string[];
 }
@@ -763,7 +763,7 @@ export async function listAccessibleForName(prefix: string | null): Promise<Secr
       name: sec.name,
       scope: parsed.scope,
       service: parsed.service,
-      type: parsed.type,
+      type: parsed.type as SecretType,
       notes: sec.notes,
       tags: sec.tags,
     });
