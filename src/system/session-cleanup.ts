@@ -148,7 +148,7 @@ export async function cleanupStaleSessions(opts: { dryRun?: boolean } = {}): Pro
       try {
         const r = await archiveSessionMemories(row.id);
         archiveOk = r.ok;
-        if (!r.skipped) { freshExtracts++; archived++; }
+        if (!r.skipped) { freshExtracts++; if (r.ok) archived++; }
       } catch (err) {
         archiveOk = false;
         logger.warn('cleanup: archive threw', { sessionId: row.id, error: (err as Error).message });
@@ -157,6 +157,7 @@ export async function cleanupStaleSessions(opts: { dryRun?: boolean } = {}): Pro
 
     if (!archiveOk && verdict !== 'force') continue;   // retry next pass
 
+    if (verdict === 'force') forced++;
     if (!archiveOk && verdict === 'force') {
       logger.warn('cleanup: FORCE-DELETING session past hard cap with FAILED memory extraction', {
         sessionId: row.id, source: row.source, idleHours: Math.round(row.idle_hours),
@@ -167,7 +168,6 @@ export async function cleanupStaleSessions(opts: { dryRun?: boolean } = {}): Pro
           undefined,
           { session_id: row.id, source: row.source, idle_hours: Math.round(row.idle_hours) });
       } catch { /* best-effort */ }
-      forced++;
     }
 
     try {
@@ -176,7 +176,7 @@ export async function cleanupStaleSessions(opts: { dryRun?: boolean } = {}): Pro
       deleted++;
       logAudit('session_cleaned_up', 'session', row.id, {
         title: row.title, source: row.source, idle_hours: Math.round(row.idle_hours),
-        messages_deleted: md, forced: verdict === 'force' && !archiveOk,
+        messages_deleted: md, forced: verdict === 'force',
       });
     } catch (err) {
       logger.error('cleanup: failed to delete session', {
@@ -225,6 +225,7 @@ export function getSessionStats(): {
 // ── Scheduler ─────────────────────────────────────────────────────────────────
 
 let cleanupTimer: NodeJS.Timeout | null = null;
+let cleanupRunning = false;
 let lastRunAt: string | null = null;
 let lifetimeSessionsCleaned = 0;
 let lifetimeMessagesCleaned = 0;
@@ -275,24 +276,31 @@ export function startSessionCleanupScheduler(): void {
 
   // Helper to run cleanup and update stats
   const runCleanup = async (): Promise<void> => {
-    const result = await cleanupStaleSessions();
-    lastRunAt = new Date().toISOString();
-    lifetimeSessionsCleaned += result.deleted;
-    lifetimeMessagesCleaned += result.messagesDeleted;
-
+    if (cleanupRunning) {
+      logger.warn('cleanup: previous run still in progress — skipping this tick');
+      return;
+    }
+    cleanupRunning = true;
     try {
-      const db = getDb();
-      db.prepare(`
-        INSERT INTO config_items (key, value, description, updated_at)
-        VALUES ('session_cleanup_last_run', ?, 'Last session cleanup run timestamp', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-      `).run(lastRunAt);
-    } catch { /* ignore */ }
-
-    if (result.deleted > 0) {
-      logger.info(`cleanup: pruned ${result.deleted} stale session(s)`, {
-        messagesDeleted: result.messagesDeleted, forced: result.forced, archived: result.archived,
-      });
+      const result = await cleanupStaleSessions();
+      lastRunAt = new Date().toISOString();
+      lifetimeSessionsCleaned += result.deleted;
+      lifetimeMessagesCleaned += result.messagesDeleted;
+      try {
+        const db = getDb();
+        db.prepare(`
+          INSERT INTO config_items (key, value, description, updated_at)
+          VALUES ('session_cleanup_last_run', ?, 'Last session cleanup run timestamp', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(lastRunAt);
+      } catch { /* ignore */ }
+      if (result.deleted > 0) {
+        logger.info(`cleanup: pruned ${result.deleted} stale session(s)`, {
+          messagesDeleted: result.messagesDeleted, forced: result.forced, archived: result.archived,
+        });
+      }
+    } finally {
+      cleanupRunning = false;
     }
   };
 
