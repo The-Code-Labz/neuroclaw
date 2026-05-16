@@ -57,6 +57,7 @@ import {
   createBackgroundTask, completeBackgroundTask, failBackgroundTask, taskEvents,
 } from '../system/background-tasks';
 import { bashRun, fsRead, fsWrite, fsList, fsSearch } from '../system/exec-tools';
+import { listAccessible } from '../broker/agentSecrets';
 import { browserlessRequest } from '../system/browser';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
@@ -635,6 +636,20 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
       }),
   },
   {
+    // Ungated by design — discovery is available to every agent. Secret NAMES
+    // (never values) are not sensitive, and listAccessible() scopes per-agent.
+    name:        'secrets_list',
+    description: 'List the broker secrets you are scoped to — names and metadata only, never values. To use one, pass its name in the `secrets` argument of bash_run or run_skill_script; credential-aware tools resolve them for you automatically. You never see or handle the secret value. Optionally filter by service.',
+    schema:      S.secretsListSchema,
+    shape:       S.secretsListShape,
+    handler: async (args, ctx) => {
+      const metas = await listAccessible(ctx.agentId ?? null);
+      const service = args.service?.trim().toUpperCase();
+      const filtered = service ? metas.filter((m) => m.service === service) : metas;
+      return { count: filtered.length, secrets: filtered };
+    },
+  },
+  {
     name:        'fs_read',
     description: 'Read the contents of a file on the host. Output is byte-capped; truncated if too large.',
     schema:      S.fsReadSchema,
@@ -1197,6 +1212,8 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         cwd:        args.cwd,
         timeout_ms: args.timeout_ms,
         agentId:    ctx.agentId ?? null,
+        secrets:    args.secrets,
+        purpose:    args.purpose,
       });
       logHive('skill_script_run', `registry: Skill "${args.skill_name}" ran ${args.script} (exit ${result.exit_code}, ${result.duration_ms}ms)`, ctx.agentId ?? undefined, { skill: args.skill_name, script: args.script, exit_code: result.exit_code, duration_ms: result.duration_ms, ok: result.ok });
       return result;

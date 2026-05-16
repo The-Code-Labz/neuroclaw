@@ -17,6 +17,7 @@ import {
 import { ingestExchangeAsync } from '../memory/memory-pipeline';
 import { prewarmAgentAsync } from '../system/heartbeat';
 import { buildMemoryContextBlock } from '../memory/memory-tools';
+import { buildSecretsBlock } from './secretsBlock';
 import { renderSkillsForAgent } from '../skills/telemetry';
 import { pickModel } from '../system/model-triage';
 import { logSpend } from '../system/model-spend';
@@ -394,6 +395,10 @@ async function chatStreamOpenAI(
   if (memoryBlock && history[0] && typeof history[0].content === 'string') {
     history[0] = { role: 'system', content: history[0].content + memoryBlock };
   }
+  const secretsBlock = await buildSecretsBlock(agentId ?? null);
+  if (secretsBlock && history[0] && typeof history[0].content === 'string') {
+    history[0] = { role: 'system', content: history[0].content + secretsBlock };
+  }
 
   // Per-turn extra context (Discord ids, future channel-specific hints, etc.).
   // Appended LAST so it always wins — agents see this verbatim regardless of
@@ -645,6 +650,8 @@ async function chatStreamAnthropic(
   // Pre-inject relevant long-term memories.
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
+  const secretsBlock = await buildSecretsBlock(agentId ?? null);
+  if (secretsBlock) activeSystemPrompt += secretsBlock;
 
   const model = resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6';
   const lf     = getLangfuse();
@@ -990,6 +997,8 @@ async function chatStreamClaudeCli(
   // backend, which never sees our custom memory tools.
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
+  const secretsBlock = await buildSecretsBlock(agentId ?? null);
+  if (secretsBlock) activeSystemPrompt += secretsBlock;
 
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
@@ -1131,6 +1140,8 @@ async function chatStreamCodexCli(
   if (skillsBlock) activeSystemPrompt += skillsBlock;
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock) activeSystemPrompt += memoryBlock;
+  const secretsBlock = await buildSecretsBlock(agentId ?? null);
+  if (secretsBlock) activeSystemPrompt += secretsBlock;
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 

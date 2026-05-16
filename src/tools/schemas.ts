@@ -121,12 +121,10 @@ export const bashRunShape = {
   command:    z.string().describe('Full shell command (bash -lc).'),
   cwd:        z.string().optional(),
   timeout_ms: z.number().int().optional(),
-  // NC Broker (spec v3 §8.4): optional list of secret names to inject as env
-  // vars for the duration of the child process. Values are scrubbed from
-  // stdout/stderr before return. Agent must be in scope for every requested
-  // secret or the call is denied before the shell runs.
-  secrets:    z.array(z.string()).optional().describe('Broker secret names to inject as env vars (e.g. ["ORACLE_GITHUB_PAT"]).'),
-  purpose:    z.string().optional().describe('Why these secrets are needed (audit trail).'),
+  secrets:    z.array(z.string()).optional()
+    .describe('Broker secret names to inject as environment variables for this command, scoped to you. Values are placed directly into the child process and never shown to you; command output is scrubbed of them.'),
+  purpose:    z.string().optional()
+    .describe('Short reason the secrets are needed — recorded in the broker audit log.'),
 };
 export const bashRunSchema = z.object(bashRunShape);
 
@@ -149,6 +147,12 @@ export const fsSearchShape = {
   max_results: z.number().int().optional(),
 };
 export const fsSearchSchema = z.object(fsSearchShape);
+
+export const secretsListShape = {
+  service: z.string().optional()
+    .describe('Optional service filter, e.g. "N8N" or "GH" — matched case-insensitively.'),
+};
+export const secretsListSchema = z.object(secretsListShape);
 
 // ── Discord channel setup (agent self-setup, OpenClaw-style) ───────────────
 
@@ -307,6 +311,10 @@ export const runSkillScriptShape = {
   stdin:      z.string().optional().describe('Optional input piped to the script\'s stdin (capped at 1 MB).'),
   cwd:        z.string().optional().describe('Working directory for the script. Defaults to the script\'s folder.'),
   timeout_ms: z.number().int().optional().describe('Hard timeout in ms. Capped at 2× EXEC_TIMEOUT_MS.'),
+  secrets:    z.array(z.string()).optional()
+    .describe('Broker secret names to inject as environment variables for this script, scoped to you. Values are placed directly into the child process and never shown to you; script output is scrubbed of them.'),
+  purpose:    z.string().optional()
+    .describe('Short reason the secrets are needed — recorded in the broker audit log.'),
 };
 export const runSkillScriptSchema = z.object(runSkillScriptShape);
 
