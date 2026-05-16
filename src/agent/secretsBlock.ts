@@ -34,7 +34,7 @@ export async function buildSecretsBlock(agentId: string | null): Promise<string>
     block += `\n…and ${metas.length - MAX_ROWS} more — call the \`secrets_list\` tool to see them all.`;
   }
   block +=
-    '\nTo use one in a shell command, pass its name in `bash_run`\'s `secrets` argument; ' +
+    '\nTo use one, pass its name in the `secrets` argument of `bash_run` or `run_skill_script`; ' +
     'credential-aware tools resolve them automatically. You never see or handle the value.';
   return block;
 }

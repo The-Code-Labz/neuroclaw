@@ -635,8 +635,10 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
       }),
   },
   {
+    // Ungated by design — discovery is available to every agent. Secret NAMES
+    // (never values) are not sensitive, and listAccessible() scopes per-agent.
     name:        'secrets_list',
-    description: 'List the broker secrets you are scoped to — names and metadata only, never values. To use one in a shell command, pass its name in bash_run\'s `secrets` argument; credential-aware tools resolve them for you automatically. You never see or handle the secret value. Optionally filter by service.',
+    description: 'List the broker secrets you are scoped to — names and metadata only, never values. To use one, pass its name in the `secrets` argument of bash_run or run_skill_script; credential-aware tools resolve them for you automatically. You never see or handle the secret value. Optionally filter by service.',
     schema:      S.secretsListSchema,
     shape:       S.secretsListShape,
     handler: async (args, ctx) => {
