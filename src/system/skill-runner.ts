@@ -12,6 +12,8 @@ import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logAudit } from '../db';
+import { buildSubprocessEnv } from '../broker/subprocessSecrets';
+import { scrubOutput } from '../broker/scrubber';
 
 const SCRUB_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
@@ -68,6 +70,10 @@ export interface RunSkillScriptOpts {
   cwd?:        string;
   timeout_ms?: number;
   agentId?:    string | null;
+  /** Broker secret names to inject as env vars for this script, scoped to the agent. */
+  secrets?:    string[];
+  /** Reason the secrets are needed — recorded in the broker audit log. */
+  purpose?:    string;
 }
 
 export interface RunSkillScriptResult {
@@ -79,6 +85,10 @@ export interface RunSkillScriptResult {
   duration_ms: number;
   truncated:   boolean;
   interpreter: string;
+  /** Requested broker secrets the agent is not scoped to. Present only when non-empty. */
+  secrets_denied?:  string[];
+  /** Requested broker secrets absent from the broker. Present only when non-empty. */
+  secrets_missing?: string[];
 }
 
 const STDIN_MAX_BYTES = 1024 * 1024;   // 1 MB cap on piped stdin
@@ -99,10 +109,23 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
     };
   }
 
+  // Resolve any declared broker secrets, scoped to the calling agent, and
+  // merge them onto the scrubbed base env. `sub.resolved` is the name→value
+  // map used to scrub those values back out of the script's output.
+  const sub = await buildSubprocessEnv(
+    opts.agentId ?? null,
+    opts.secrets,
+    opts.purpose?.trim() || `skill:${opts.skillName}`,
+    buildChildEnv({ NEUROCLAW_SKILL: opts.skillName }),
+  );
+  const secretsMeta: Pick<RunSkillScriptResult, 'secrets_denied' | 'secrets_missing'> = {};
+  if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
+  if (sub.missing.length) secretsMeta.secrets_missing = sub.missing;
+
   return new Promise<RunSkillScriptResult>(resolve => {
     const child = spawn(command, args, {
       cwd,
-      env: buildChildEnv({ NEUROCLAW_SKILL: opts.skillName }),
+      env: sub.env,
       // No shell — args go straight through. Prevents argument-injection
       // even if a downstream caller eventually passes user-controlled args.
       shell: false,
@@ -143,16 +166,18 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
       });
       resolve({
         ok: false, exit_code: null, signal: null,
-        stdout, stderr: stderr + '\n' + err.message,
+        stdout: scrubOutput(stdout, sub.resolved).scrubbed,
+        stderr: scrubOutput(stderr + '\n' + err.message, sub.resolved).scrubbed,
         duration_ms, truncated, interpreter: command,
+        ...secretsMeta,
       });
     });
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
-      const cappedOut = capBytes(stdout, Math.floor(limit / 2));
-      const cappedErr = capBytes(stderr, Math.floor(limit / 2));
+      const cappedOut = capBytes(scrubOutput(stdout, sub.resolved).scrubbed, Math.floor(limit / 2));
+      const cappedErr = capBytes(scrubOutput(stderr, sub.resolved).scrubbed, Math.floor(limit / 2));
       logAudit('skill_script_run', 'skill', undefined, {
         skill: opts.skillName, script: path.basename(opts.scriptPath),
         interpreter: command, exit_code: code, signal, duration_ms,
@@ -171,6 +196,7 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
         duration_ms,
         truncated:   truncated || cappedOut.truncated || cappedErr.truncated,
         interpreter: command,
+        ...secretsMeta,
       });
     });
   });
