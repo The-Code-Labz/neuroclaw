@@ -73,6 +73,9 @@ const CANVAS_CSP = [
   "img-src data: https:",
   "script-src 'unsafe-inline'",
   "connect-src 'none'",
+  // NOTE: frame-ancestors is ignored when this CSP is delivered via <meta>
+  // (header-only directive). Kept here so CANVAS_CSP stays byte-identical to
+  // the /file route's HTTP-header CSP. iframe sandbox is the real frame guard.
   "frame-ancestors 'self'",
 ].join('; ');
 
@@ -513,6 +516,7 @@ const Canvas = () => {
     setTodos([]);
     setCritique(null);
     setArtifact(null);
+    setExpanded(false);
     setStatus('discovery');
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -610,6 +614,7 @@ const Canvas = () => {
       setArtifact(last || null);
       setCritique(last?.critique || null);
       setTodos([]);
+      setExpanded(false);
       setStatus(p.status);
       setErrors([]);
     } catch (e) {
@@ -624,7 +629,7 @@ const Canvas = () => {
         method: 'DELETE', credentials: 'same-origin',
       });
       if (project?.id === id) {
-        setProject(null); setArtifact(null); setCritique(null); setTodos([]);
+        setProject(null); setArtifact(null); setCritique(null); setTodos([]); setExpanded(false);
       }
       loadProjects();
     } catch { /* noop */ }
