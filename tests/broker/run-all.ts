@@ -34,7 +34,7 @@ import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
 import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
-import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
+import { buildSubprocessEnv, buildAgentScopedEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
 import { runSkillScript } from '../../src/system/skill-runner';
 import { bashRunSchema, secretsListSchema, runSkillScriptSchema } from '../../src/tools/schemas';
@@ -867,6 +867,39 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const r = runSkillScriptSchema.parse({ skill_name: 'demo', script: 'go.sh' });
       assert.equal(r.secrets, undefined);
       assert.equal(r.purpose, undefined);
+    });
+  });
+
+  await suite('subprocessSecrets — buildAgentScopedEnv', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('merges every SHARED/NEUROCLAW secret onto the base env for a null agent', async () => {
+      setStorage(fakeStorage({
+        SHARED_GH_TOKEN: 'gh', NEUROCLAW_DEMO_KEY: 'demo', LIESE_N8N_KEY: 'liese',
+      }));
+      const r = await buildAgentScopedEnv(null, 'codex-cli', { PATH: '/usr/bin' });
+      assert.equal(r.env.PATH, '/usr/bin');
+      assert.equal(r.env.SHARED_GH_TOKEN, 'gh');
+      assert.equal(r.env.NEUROCLAW_DEMO_KEY, 'demo');
+      assert.equal(r.env.LIESE_N8N_KEY, undefined);      // not in scope for a null agent
+      assert.deepEqual(
+        Object.keys(r.resolved).sort(), ['NEUROCLAW_DEMO_KEY', 'SHARED_GH_TOKEN']);
+    });
+
+    await it('returns the base env untouched when the agent has no scoped secrets', async () => {
+      setStorage(fakeStorage({}));
+      const base = { PATH: '/usr/bin' };
+      const r = await buildAgentScopedEnv(null, 'codex-cli', base);
+      assert.equal(r.env, base);                          // same reference — no-op fast path
+      assert.deepEqual(r.resolved, {});
     });
   });
 

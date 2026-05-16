@@ -11,7 +11,7 @@
  *
  * See docs/superpowers/specs/2026-05-15-agent-broker-secret-injection-design.md
  */
-import { resolveEnvBundle } from './agentSecrets';
+import { resolveEnvBundle, listAccessible } from './agentSecrets';
 
 export interface SubprocessSecrets {
   /** Base env merged with resolved secret values — pass straight to spawn({ env }). */
@@ -47,4 +47,20 @@ export async function buildSubprocessEnv(
     denied: bundle.denied,
     missing: bundle.missing,
   };
+}
+
+/**
+ * Resolve EVERY broker secret the agent is scoped to and merge the values onto
+ * `baseEnv`. For a subprocess consumer whose whole turn is the child process
+ * (a CLI-backed agent) — it receives its full broker identity as environment,
+ * rather than naming individual secrets per call. `resolved` is the name→value
+ * map for output scrubbing. An agent scoped to nothing is the no-op fast path.
+ */
+export async function buildAgentScopedEnv(
+  agentId: string | null,
+  purpose: string,
+  baseEnv: Record<string, string | undefined>,
+): Promise<SubprocessSecrets> {
+  const metas = await listAccessible(agentId);
+  return buildSubprocessEnv(agentId, metas.map((m) => m.name), purpose, baseEnv);
 }
