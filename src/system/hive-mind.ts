@@ -110,7 +110,9 @@ export type HiveAction =
   | 'mcp_rotation_applied'
   | 'mcp_rotation_failed'
   | 'session_archived'
-  | 'cleanup_force_deleted_unarchived';
+  | 'cleanup_force_deleted_unarchived'
+  | 'memory_sweep_started'
+  | 'memory_sweep_completed';
 
 export interface HiveEvent {
   id:         string;
