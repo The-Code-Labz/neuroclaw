@@ -87,6 +87,36 @@ function withCspMeta(html) {
   return `<head>${meta}</head>${s}`;
 }
 
+// ─── Activity-log mapping ────────────────────────────────────────────────
+// The // ACTIVITY strip is event-level (one line per SSE event); the
+// neuroclaw.log lines from engine.ts are phase-level. The two timelines
+// differ on purpose — do not "reconcile" them.
+function activityLineFor(evt) {
+  const p = evt.payload || {};
+  switch (evt.type) {
+    case 'project.start':       return { kind: 'info', text: 'project started' };
+    case 'discovery.form.show': return { kind: 'step', text: 'discovery' };
+    case 'direction.form.show': return { kind: 'step', text: 'direction options loaded' };
+    case 'todo.update': {
+      const list = Array.isArray(p) ? p : [];
+      const done = list.filter((t) => t.status === 'completed').length;
+      return { kind: 'step', text: `plan · ${done}/${list.length} steps done` };
+    }
+    case 'tool.call':
+      if (p.ok !== undefined) {
+        return p.ok
+          ? { kind: 'ok',    text: `✓ ${p.name} · ${p.ms != null ? p.ms : 0}ms` }
+          : { kind: 'error', text: `✗ ${p.name} failed` };
+      }
+      return { kind: 'step', text: `▶ ${p.name}${p.args && p.args.model ? ' · model=' + p.args.model : ''}` };
+    case 'artifact.emit':    return { kind: 'ok',    text: 'artifact emitted' };
+    case 'critique.result':  return { kind: 'ok',    text: 'critique scored' };
+    case 'project.complete': return { kind: 'ok',    text: 'complete' };
+    case 'error':            return { kind: 'error', text: '✗ ' + (p.message || 'unknown error') };
+    default: return null;
+  }
+}
+
 // ─── Brief / Discovery / Direction (left panel) ──────────────────────────
 const BriefPanel = ({ form, setForm, onSubmit, busy }) => (
   <div className="nc-panel glow" style={{ padding: 14 }}>
@@ -477,6 +507,44 @@ const CanvasFooter = () => (
   </div>
 );
 
+// ─── Activity log (collapsible strip) ────────────────────────────────────
+const ActivityLog = ({ entries, open, onToggle }) => {
+  const bottomRef = React.useRef(null);
+  React.useEffect(() => {
+    if (open && bottomRef.current) bottomRef.current.scrollIntoView({ behavior: 'smooth' });
+  }, [entries, open]);
+  const colorOf = (k) => k === 'error' ? 'var(--danger)' : k === 'ok' ? 'var(--neon-2)' : 'var(--text-soft)';
+  return (
+    <div className="nc-panel" style={{ marginTop: 12, padding: 0, overflow: 'hidden' }}>
+      <div onClick={onToggle} style={{
+        cursor: 'pointer', padding: '8px 12px', display: 'flex',
+        justifyContent: 'space-between', alignItems: 'center',
+        borderBottom: open ? '1px solid var(--line-soft)' : 0,
+      }}>
+        <span className="label-tiny" style={{ color: 'var(--neon)' }}>// ACTIVITY · {entries.length} events</span>
+        <span className="mono muted" style={{ fontSize: 11 }}>{open ? '▾' : '▸'}</span>
+      </div>
+      {open && (
+        <div style={{ background: 'rgba(0,4,12,0.7)', padding: '8px 12px', maxHeight: 220, overflow: 'auto' }}>
+          {entries.length === 0 && (
+            <div className="mono muted" style={{ fontSize: 11 }}>// no activity yet</div>
+          )}
+          {entries.map((e, i) => (
+            <div key={i} className="mono" style={{
+              display: 'grid', gridTemplateColumns: '70px 1fr', gap: 10,
+              fontSize: 11, lineHeight: 1.5, padding: '2px 0',
+            }}>
+              <span className="muted">{e.t}</span>
+              <span style={{ color: colorOf(e.kind), wordBreak: 'break-word' }}>{e.text}</span>
+            </div>
+          ))}
+          <div ref={bottomRef} />
+        </div>
+      )}
+    </div>
+  );
+};
+
 // ─── Main page ───────────────────────────────────────────────────────────
 const Canvas = () => {
   const [form, setForm] = React.useState({ brief: '', surface: 'web', audience: 'Investors', tone: 'Cinematic', scale: 'single' });
@@ -495,6 +563,14 @@ const Canvas = () => {
   const [projects, setProjects] = React.useState([]);
   const [expanded, setExpanded] = React.useState(false);
   const closeExpanded = React.useCallback(() => setExpanded(false), []);
+  const [activity, setActivity] = React.useState([]);
+  const [activityOpen, setActivityOpen] = React.useState(false);
+  const pushActivity = React.useCallback((evt) => {
+    const line = activityLineFor(evt);
+    if (!line) return;
+    const t = new Date().toLocaleTimeString('en-US', { hour12: false });
+    setActivity((a) => [...a, { t, kind: line.kind, text: line.text }]);
+  }, []);
   const abortRef = React.useRef(null);
 
   const loadProjects = React.useCallback(async () => {
@@ -518,6 +594,8 @@ const Canvas = () => {
     setArtifact(null);
     setExpanded(false);
     setStatus('discovery');
+    setActivity([]);
+    setActivityOpen(true);
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     try {
@@ -530,6 +608,7 @@ const Canvas = () => {
         direction: activeDirection || undefined,
         projectId: project?.id,
       }, (evt) => {
+        pushActivity(evt);
         switch (evt.type) {
           case 'project.start':
             setProject(p => p || { id: evt.payload.projectId, artifacts: [], brief: { brief: form.brief }, status: 'building' });
@@ -570,15 +649,17 @@ const Canvas = () => {
       }
     }
     setBusy(false);
-  }, [busy, form, activeDirection, project, loadProjects]);
+  }, [busy, form, activeDirection, project, loadProjects, pushActivity]);
 
   const onIterate = React.useCallback(async (instruction) => {
     if (!artifact || iterBusy) return;
     setIterBusy(true);
     setChatLog(l => [...l, { role: 'user', text: instruction }]);
+    setActivityOpen(true);
     const ctrl = new AbortController();
     try {
       await streamCanvasPOST('/api/canvas/iterate', { artifactId: artifact.id, instruction }, (evt) => {
+        pushActivity(evt);
         if (evt.type === 'artifact.emit') {
           setArtifact(evt.payload);
           setCritique(null);
@@ -592,7 +673,7 @@ const Canvas = () => {
     }
     setIterBusy(false);
     loadProjects();
-  }, [artifact, iterBusy, loadProjects]);
+  }, [artifact, iterBusy, loadProjects, pushActivity]);
 
   const onMultiCritique = React.useCallback(async () => {
     if (!artifact || multiBusy) return;
@@ -684,6 +765,8 @@ const Canvas = () => {
           </div>
         </div>
       </div>
+
+      <ActivityLog entries={activity} open={activityOpen} onToggle={() => setActivityOpen((o) => !o)} />
 
       <CanvasFooter />
 
