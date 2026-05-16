@@ -118,7 +118,7 @@ async function _runAgentMessage(job: CronJob, runId: string): Promise<string> {
   const { createSession, getAgentById } = await import('../db');
 
   const agent     = getAgentById(cfg.agentId);
-  const sessionId = cfg.sessionId ?? createSession('cron-' + job.id.slice(0, 8));
+  const sessionId = cfg.sessionId ?? createSession('cron-' + job.id.slice(0, 8), undefined, 'cron');
   const sysPrompt = agent?.system_prompt ?? 'You are a helpful AI assistant.';
 
   let fullReply = '';

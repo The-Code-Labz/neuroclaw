@@ -90,7 +90,7 @@ async function main(): Promise<void> {
     'When writing files, prefer targeted edits over full rewrites.',
   ].join('\n');
 
-  const sessionId = isRemote ? '' : createSession(alfred!.id, `Code CLI \u2014 ${CWD}`);
+  const sessionId = isRemote ? '' : createSession(alfred!.id, `Code CLI \u2014 ${CWD}`, 'cli');
   if (!isRemote) logAudit('session_started', 'session', sessionId);
 
   // ── TUI init ───────────────────────────────────────────────────────────────

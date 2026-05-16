@@ -3436,7 +3436,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         const transcript: string[] = [];
         for (const { recipient, record } of records) {
           try {
-            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`);
+            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`, 'comms');
             // Build extra context from prior replies in this broadcast so the
             // current agent can see and react to what others already said.
             const priorContext = transcript.length
@@ -3532,7 +3532,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     (async () => {
       try {
         const { chatStream } = await import('../agent/alfred');
-        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`);
+        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`, 'comms');
         let response = '';
         await chatStream(
           message,
@@ -3841,7 +3841,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const resolved = await resolveAgent(rawMessage || (documents.length > 0 ? '(document)' : '(image)'), body.agentId);
     const { agent } = resolved;
     let { message } = resolved;
-    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat');
+    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat', 'dashboard');
     const systemPrompt = agent.system_prompt ?? 'You are a helpful AI assistant.';
 
     // ── Register document attachments in the per-session registry ──────────
