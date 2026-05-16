@@ -104,6 +104,10 @@ export const bashRunShape = {
   command:    z.string().describe('Full shell command (bash -lc).'),
   cwd:        z.string().optional(),
   timeout_ms: z.number().int().optional(),
+  secrets:    z.array(z.string()).optional()
+    .describe('Broker secret names to inject as environment variables for this command, scoped to you. Values are placed directly into the child process and never shown to you; command output is scrubbed of them.'),
+  purpose:    z.string().optional()
+    .describe('Short reason the secrets are needed — recorded in the broker audit log.'),
 };
 export const bashRunSchema = z.object(bashRunShape);
 

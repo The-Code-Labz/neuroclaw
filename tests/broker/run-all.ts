@@ -36,6 +36,7 @@ import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
 import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
+import { bashRunSchema } from '../../src/tools/schemas';
 
 let passed = 0;
 let failed = 0;
@@ -730,6 +731,22 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.equal(r.stdout.trim(), 'plain');
       assert.equal(r.secrets_denied, undefined);
       assert.equal(r.secrets_missing, undefined);
+    });
+  });
+
+  await suite('bash_run schema — secrets & purpose', async () => {
+    await it('accepts secrets and purpose', () => {
+      const r = bashRunSchema.parse({
+        command: 'echo hi', secrets: ['SHARED_GH_TOKEN'], purpose: 'deploy',
+      });
+      assert.deepEqual(r.secrets, ['SHARED_GH_TOKEN']);
+      assert.equal(r.purpose, 'deploy');
+    });
+
+    await it('secrets and purpose are optional', () => {
+      const r = bashRunSchema.parse({ command: 'echo hi' });
+      assert.equal(r.secrets, undefined);
+      assert.equal(r.purpose, undefined);
     });
   });
 
