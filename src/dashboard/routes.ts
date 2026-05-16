@@ -3960,10 +3960,17 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     // output, detach-on-disconnect, heartbeat). orchestrate / chatStream reuse
     // this id instead of opening their own row.
     const runId = startRun({
-      origin:            agent.name === 'Alfred' ? 'dashboard' : 'dashboard',
+      origin:            body.discord ? 'discord' : 'dashboard',
       sessionId,
       initiatingAgentId: agent.id,
       userMessage:       message,
+      deliveryTarget:    body.discord ? {
+        botId:     body.discord.bot_id,
+        channelId: body.discord.channel_id,
+        messageId: body.discord.message_id,
+        userId:    body.discord.author_id,
+        guildId:   body.discord.guild_id,
+      } : undefined,
     });
 
     return streamSSE(c, async (stream) => {
