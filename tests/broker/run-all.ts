@@ -25,6 +25,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { loadManifest, findManifestForEntrypoint } from '../../src/mcp/secretManifest';
+import {
+  CredentialDeniedError, CredentialMissingError,
+} from '../../src/broker/agentSecrets';
 
 let passed = 0;
 let failed = 0;
@@ -318,6 +321,25 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const sig = 't=NOT_A_NUMBER;abc';
       const m = sig.match(/^t\s*=\s*\d+\s*;\s*([0-9a-fA-F]+)\s*$/);
       assert.equal(m, null);
+    });
+  });
+
+  await suite('agentSecrets — types & errors', async () => {
+    await it('CredentialDeniedError carries name/agent/purpose', () => {
+      const e = new CredentialDeniedError('LIESE_N8N_KEY', 'agent-1', 'create_n8n_workflow');
+      assert.equal(e.name, 'CredentialDeniedError');
+      assert.equal(e.secretName, 'LIESE_N8N_KEY');
+      assert.equal(e.agentId, 'agent-1');
+      assert.equal(e.purpose, 'create_n8n_workflow');
+      assert.ok(e instanceof Error);
+    });
+
+    await it('CredentialMissingError carries attempted/agent/purpose', () => {
+      const e = new CredentialMissingError(['SHARED_N8N_KEY'], null, 'list_n8n_workflows');
+      assert.equal(e.name, 'CredentialMissingError');
+      assert.deepEqual(e.attempted, ['SHARED_N8N_KEY']);
+      assert.equal(e.agentId, null);
+      assert.ok(e instanceof Error);
     });
   });
 
