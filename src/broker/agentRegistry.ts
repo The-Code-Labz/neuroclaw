@@ -15,6 +15,19 @@ import { normalizeAgentPrefix } from './nameParser';
 
 const SUPERVISOR_IDENTITY = 'nc-supervisor';
 
+/**
+ * Derive a canonical prefix from an agent's display name. Pure — no DB.
+ * Returns null when the derivation is empty, reserved, or not a valid
+ * upper-snake identifier (such an agent simply gets SHARED_/NEUROCLAW_ scope).
+ */
+export function deriveCanonicalPrefix(agentName: string): string | null {
+  const derived = normalizeAgentPrefix(agentName);
+  if (!derived) return null;
+  if (derived === 'SHARED' || derived === 'NEUROCLAW') return null;
+  if (!/^[A-Z][A-Z0-9_]*$/.test(derived)) return null;
+  return derived;
+}
+
 export function getCanonicalPrefix(agentName: string): string | null {
   if (agentName === SUPERVISOR_IDENTITY) return null;
   const db = getDb();

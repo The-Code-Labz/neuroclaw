@@ -28,6 +28,7 @@ import { loadManifest, findManifestForEntrypoint } from '../../src/mcp/secretMan
 import {
   CredentialDeniedError, CredentialMissingError,
 } from '../../src/broker/agentSecrets';
+import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 
 let passed = 0;
 let failed = 0;
@@ -341,6 +342,21 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.equal(e.agentId, null);
       assert.equal(e.purpose, 'list_n8n_workflows');
       assert.ok(e instanceof Error);
+    });
+  });
+
+  await suite('agentRegistry — prefix derivation', async () => {
+    await it('derives an upper-snake prefix from an agent name', () => {
+      assert.equal(deriveCanonicalPrefix('Liese'), 'LIESE');
+      assert.equal(deriveCanonicalPrefix('Cassandra Cain'), 'CASSANDRA_CAIN');
+      assert.equal(deriveCanonicalPrefix('F.R.I.D.A.Y'), 'FRIDAY');
+    });
+
+    await it('returns null for reserved or empty derivations', () => {
+      assert.equal(deriveCanonicalPrefix('shared'), null);
+      assert.equal(deriveCanonicalPrefix('NeuroClaw'), null);
+      assert.equal(deriveCanonicalPrefix(''), null);
+      assert.equal(deriveCanonicalPrefix('123'), null);
     });
   });
 
