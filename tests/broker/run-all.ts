@@ -35,6 +35,7 @@ import { setStorage } from '../../src/broker/storage';
 import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
 import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
+import { bashRun } from '../../src/system/exec-tools';
 
 let passed = 0;
 let failed = 0;
@@ -654,6 +655,81 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.deepEqual(r.missing, ['SHARED_GONE_KEY']);
       assert.equal(r.env.ORACLE_GH_TOKEN, undefined);
       assert.equal(r.env.SHARED_GONE_KEY, undefined);
+    });
+  });
+
+  await suite('bash_run — broker secret injection', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('injects a resolved secret into the child env and scrubs it from stdout', async () => {
+      setStorage(fakeStorage({ SHARED_DEMO_TOKEN: 's3cr3t-value-xyz' }));
+      const r = await bashRun({
+        command: 'echo "out=$SHARED_DEMO_TOKEN"',
+        cwd: process.cwd(),
+        secrets: ['SHARED_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.equal(r.ok, true);
+      // the value was injected (echo expanded it) but is scrubbed in the result
+      assert.equal(r.stdout.trim(), 'out=***SHARED_DEMO_TOKEN***');
+      assert.ok(!r.stdout.includes('s3cr3t-value-xyz'));
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.secrets_missing, undefined);
+    });
+
+    await it('scrubs an injected secret from stderr as well', async () => {
+      setStorage(fakeStorage({ SHARED_DEMO_TOKEN: 's3cr3t-value-xyz' }));
+      const r = await bashRun({
+        command: 'echo "err=$SHARED_DEMO_TOKEN" 1>&2',
+        cwd: process.cwd(),
+        secrets: ['SHARED_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.equal(r.stderr.trim(), 'err=***SHARED_DEMO_TOKEN***');
+      assert.ok(!r.stderr.includes('s3cr3t-value-xyz'));
+    });
+
+    await it('reports a scope-denied secret and does not inject it', async () => {
+      setStorage(fakeStorage({ ORACLE_DEMO_TOKEN: 'should-never-be-read' }));
+      const r = await bashRun({
+        command: 'echo "v=[$ORACLE_DEMO_TOKEN]"',
+        cwd: process.cwd(),
+        secrets: ['ORACLE_DEMO_TOKEN'],
+        purpose: 'test',
+      });
+      assert.deepEqual(r.secrets_denied, ['ORACLE_DEMO_TOKEN']);
+      assert.equal(r.secrets_missing, undefined);
+      assert.equal(r.stdout.trim(), 'v=[]');   // env var unset → empty expansion
+    });
+
+    await it('reports a missing secret', async () => {
+      setStorage(fakeStorage({}));
+      const r = await bashRun({
+        command: 'echo hi',
+        cwd: process.cwd(),
+        secrets: ['SHARED_ABSENT_TOKEN'],
+        purpose: 'test',
+      });
+      assert.deepEqual(r.secrets_missing, ['SHARED_ABSENT_TOKEN']);
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.stdout.trim(), 'hi');
+    });
+
+    await it('no secrets requested — behaves exactly as before', async () => {
+      setStorage(fakeStorage({}));
+      const r = await bashRun({ command: 'echo plain', cwd: process.cwd() });
+      assert.equal(r.ok, true);
+      assert.equal(r.stdout.trim(), 'plain');
+      assert.equal(r.secrets_denied, undefined);
+      assert.equal(r.secrets_missing, undefined);
     });
   });
 

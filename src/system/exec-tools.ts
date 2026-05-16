@@ -5,6 +5,8 @@ import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logAudit } from '../db';
+import { buildSubprocessEnv } from '../broker/subprocessSecrets';
+import { scrubOutput } from '../broker/scrubber';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
 // with a hard-deny denylist for catastrophic commands. All calls are audited.
@@ -66,6 +68,10 @@ export interface BashRunOpts {
   cwd?:        string;
   timeout_ms?: number;
   agentId?:    string;
+  /** Broker secret names to inject as env vars for this command, scoped to the agent. */
+  secrets?:    string[];
+  /** Reason the secrets are needed — recorded in the broker audit log. */
+  purpose?:    string;
 }
 
 export interface BashRunResult {
@@ -78,6 +84,10 @@ export interface BashRunResult {
   truncated:   boolean;
   command:     string;
   cwd:         string;
+  /** Requested broker secrets the agent is not scoped to. Present only when non-empty. */
+  secrets_denied?:  string[];
+  /** Requested broker secrets absent from the broker. Present only when non-empty. */
+  secrets_missing?: string[];
 }
 
 export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
@@ -98,10 +108,23 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   }
   checkFsBoundary(cwd);
 
+  // Resolve any declared broker secrets, scoped to the calling agent, and
+  // merge them onto the scrubbed base env. `sub.resolved` is the name→value
+  // map used to scrub those values back out of the child's output.
+  const sub = await buildSubprocessEnv(
+    opts.agentId ?? null,
+    opts.secrets,
+    opts.purpose?.trim() || 'bash_run',
+    buildChildEnv(),
+  );
+  const secretsMeta: Pick<BashRunResult, 'secrets_denied' | 'secrets_missing'> = {};
+  if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
+  if (sub.missing.length) secretsMeta.secrets_missing = sub.missing;
+
   return new Promise<BashRunResult>(resolve => {
     const child = spawn('bash', ['-lc', command], {
       cwd,
-      env: buildChildEnv(),
+      env: sub.env,
     });
 
     let stdout = '';
@@ -129,16 +152,20 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
       logAudit('exec_run', 'exec', undefined, { tool: 'bash_run', command: command.slice(0, 200), error: err.message, duration_ms, agentId: opts.agentId });
       resolve({
         ok: false, exit_code: null, signal: null,
-        stdout, stderr: stderr + '\n' + err.message,
+        stdout: scrubOutput(stdout, sub.resolved).scrubbed,
+        stderr: scrubOutput(stderr + '\n' + err.message, sub.resolved).scrubbed,
         duration_ms, truncated, command, cwd,
+        ...secretsMeta,
       });
     });
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
-      const cappedOut = capBytes(stdout, Math.floor(limit / 2));
-      const cappedErr = capBytes(stderr, Math.floor(limit / 2));
+      // Scrub secret values BEFORE capping so a value split by truncation
+      // cannot survive the redaction pass.
+      const cappedOut = capBytes(scrubOutput(stdout, sub.resolved).scrubbed, Math.floor(limit / 2));
+      const cappedErr = capBytes(scrubOutput(stderr, sub.resolved).scrubbed, Math.floor(limit / 2));
       const result: BashRunResult = {
         ok:          code === 0,
         exit_code:   code,
@@ -149,6 +176,7 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
         truncated:   truncated || cappedOut.truncated || cappedErr.truncated,
         command,
         cwd,
+        ...secretsMeta,
       };
       logAudit('exec_run', 'exec', undefined, {
         tool: 'bash_run', command: command.slice(0, 200), cwd, exit_code: code, signal,
