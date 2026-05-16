@@ -108,7 +108,8 @@ export type HiveAction =
   | 'mcp_spawned'
   | 'mcp_exited'
   | 'mcp_rotation_applied'
-  | 'mcp_rotation_failed';
+  | 'mcp_rotation_failed'
+  | 'session_archived';
 
 export interface HiveEvent {
   id:         string;
