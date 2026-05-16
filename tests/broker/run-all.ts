@@ -34,6 +34,7 @@ import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
 import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
+import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
 
 let passed = 0;
 let failed = 0;
@@ -607,6 +608,52 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
     await it('listAccessibleForName returns [] on storage error', async () => {
       setStorage(throwingStorage());
       assert.deepEqual(await listAccessibleForName('LIESE'), []);
+    });
+  });
+
+  await suite('subprocessSecrets — buildSubprocessEnv', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('empty / undefined names is a no-op fast path', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok' }));
+      const base = { PATH: '/usr/bin' };
+      const r = await buildSubprocessEnv(null, [], 'test', base);
+      assert.equal(r.env, base);                 // same reference — untouched
+      assert.deepEqual(r.resolved, {});
+      assert.deepEqual(r.denied, []);
+      assert.deepEqual(r.missing, []);
+      const r2 = await buildSubprocessEnv(null, undefined, 'test', base);
+      assert.equal(r2.env, base);
+    });
+
+    await it('merges a resolved SHARED secret onto the base env', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok-value' }));
+      const r = await buildSubprocessEnv(
+        null, ['SHARED_GH_TOKEN'], 'test', { PATH: '/usr/bin' });
+      assert.equal(r.env.PATH, '/usr/bin');
+      assert.equal(r.env.SHARED_GH_TOKEN, 'tok-value');
+      assert.deepEqual(r.resolved, { SHARED_GH_TOKEN: 'tok-value' });
+      assert.deepEqual(r.denied, []);
+      assert.deepEqual(r.missing, []);
+    });
+
+    await it('reports denied and missing names without injecting them', async () => {
+      setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok' }));
+      const r = await buildSubprocessEnv(
+        null, ['SHARED_GH_TOKEN', 'ORACLE_GH_TOKEN', 'SHARED_GONE_KEY'], 'test', {});
+      assert.deepEqual(r.resolved, { SHARED_GH_TOKEN: 'tok' });
+      assert.deepEqual(r.denied, ['ORACLE_GH_TOKEN']);
+      assert.deepEqual(r.missing, ['SHARED_GONE_KEY']);
+      assert.equal(r.env.ORACLE_GH_TOKEN, undefined);
+      assert.equal(r.env.SHARED_GONE_KEY, undefined);
     });
   });
 
