@@ -26,7 +26,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { loadManifest, findManifestForEntrypoint } from '../../src/mcp/secretManifest';
 import {
-  CredentialDeniedError, CredentialMissingError,
+  CredentialDeniedError, CredentialMissingError, agentNameForBroker,
 } from '../../src/broker/agentSecrets';
 import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 
@@ -357,6 +357,17 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.equal(deriveCanonicalPrefix('NeuroClaw'), null);
       assert.equal(deriveCanonicalPrefix(''), null);
       assert.equal(deriveCanonicalPrefix('123'), null);
+    });
+  });
+
+  await suite('agentSecrets — agentNameForBroker', async () => {
+    await it('returns null for null/empty agentId', () => {
+      assert.equal(agentNameForBroker(null), null);
+      assert.equal(agentNameForBroker(''), null);
+    });
+
+    await it('returns null for an unknown agentId', () => {
+      assert.equal(agentNameForBroker('00000000-0000-0000-0000-000000000000'), null);
     });
   });
 

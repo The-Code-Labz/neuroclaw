@@ -8,6 +8,12 @@
  * See docs/superpowers/specs/2026-05-15-agent-broker-secret-injection-design.md
  */
 import type { SecretType } from './nameParser';
+import { getStorage } from './storage';
+import { parseName, normalizeAgentPrefix } from './nameParser';
+import { auditLog } from './audit';
+import { getCanonicalPrefix } from './agentRegistry';
+import { getAgentById } from '../db';
+import { logger } from '../utils/logger';
 
 export interface SecretSpec {
   service: string;
@@ -60,4 +66,49 @@ export class CredentialMissingError extends Error {
     super(`credential_missing: ${attempted.join(', ')} (agent=${agentId ?? 'none'}, purpose=${purpose})`);
     this.name = 'CredentialMissingError';
   }
+}
+
+/**
+ * Map an internal agent id to the canonical agent name the broker scopes by.
+ * Returns null for a null/undefined/unknown id, and never throws. A null
+ * result means resolution is limited to SHARED_* / NEUROCLAW_* — no
+ * <PREFIX>_* access.
+ */
+export function agentNameForBroker(agentId: string | null): string | null {
+  if (!agentId) return null;
+  try {
+    const row = getAgentById(agentId);
+    if (!row) {
+      logger.warn('broker: secret resolution for unknown agentId', { agentId });
+      return null;
+    }
+    return row.name;
+  } catch {
+    return null;
+  }
+}
+
+/** Inline scope check — DB-free. Mirrors scopeResolver minus the prefix lookup. */
+function inScope(prefix: string | null, scope: string): boolean {
+  return scope === 'SHARED' || scope === 'NEUROCLAW' || (prefix !== null && scope === prefix);
+}
+
+/** Write a broker audit row for a resolution attempt. */
+function auditUse(
+  agentName: string | null,
+  agentId: string | null,
+  secretName: string | undefined,
+  purpose: string,
+  outcome: 'ok' | 'denied' | 'error',
+  detail: string,
+): void {
+  auditLog({
+    event: 'use',
+    agent: agentName ?? 'unknown',
+    session_id: agentId ?? 'unknown',
+    secret_name: secretName,
+    purpose,
+    outcome,
+    detail,
+  });
 }
