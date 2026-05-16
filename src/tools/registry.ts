@@ -57,6 +57,7 @@ import {
   createBackgroundTask, completeBackgroundTask, failBackgroundTask, taskEvents,
 } from '../system/background-tasks';
 import { bashRun, fsRead, fsWrite, fsList, fsSearch } from '../system/exec-tools';
+import { listAccessible } from '../broker/agentSecrets';
 import { browserlessRequest } from '../system/browser';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
@@ -632,6 +633,18 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         secrets:    args.secrets,
         purpose:    args.purpose,
       }),
+  },
+  {
+    name:        'secrets_list',
+    description: 'List the broker secrets you are scoped to — names and metadata only, never values. To use one in a shell command, pass its name in bash_run\'s `secrets` argument; credential-aware tools resolve them for you automatically. You never see or handle the secret value. Optionally filter by service.',
+    schema:      S.secretsListSchema,
+    shape:       S.secretsListShape,
+    handler: async (args, ctx) => {
+      const metas = await listAccessible(ctx.agentId ?? null);
+      const service = args.service?.trim().toUpperCase();
+      const filtered = service ? metas.filter((m) => m.service === service) : metas;
+      return { count: filtered.length, secrets: filtered };
+    },
   },
   {
     name:        'fs_read',

@@ -36,7 +36,7 @@ import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
 import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
-import { bashRunSchema } from '../../src/tools/schemas';
+import { bashRunSchema, secretsListSchema } from '../../src/tools/schemas';
 
 let passed = 0;
 let failed = 0;
@@ -747,6 +747,18 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const r = bashRunSchema.parse({ command: 'echo hi' });
       assert.equal(r.secrets, undefined);
       assert.equal(r.purpose, undefined);
+    });
+  });
+
+  await suite('secrets_list schema', async () => {
+    await it('accepts an optional service filter', () => {
+      const r = secretsListSchema.parse({ service: 'N8N' });
+      assert.equal(r.service, 'N8N');
+    });
+
+    await it('service is optional', () => {
+      const r = secretsListSchema.parse({});
+      assert.equal(r.service, undefined);
     });
   });
 

@@ -131,6 +131,12 @@ export const fsSearchShape = {
 };
 export const fsSearchSchema = z.object(fsSearchShape);
 
+export const secretsListShape = {
+  service: z.string().optional()
+    .describe('Optional service filter, e.g. "N8N" or "GH" — matched case-insensitively.'),
+};
+export const secretsListSchema = z.object(secretsListShape);
+
 // ── Discord channel setup (agent self-setup, OpenClaw-style) ───────────────
 
 export const discordRegisterBotShape = {
