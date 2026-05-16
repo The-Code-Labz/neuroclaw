@@ -37,6 +37,7 @@ import { resolveCredentialForName, resolveByNameForName } from '../../src/broker
 import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
 import { bashRunSchema, secretsListSchema } from '../../src/tools/schemas';
+import { buildSecretsBlock } from '../../src/agent/secretsBlock';
 
 let passed = 0;
 let failed = 0;
@@ -759,6 +760,44 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
     await it('service is optional', () => {
       const r = secretsListSchema.parse({});
       assert.equal(r.service, undefined);
+    });
+  });
+
+  await suite('secretsBlock — buildSecretsBlock', async () => {
+    const fakeStorage = (names: string[]): SecretStorage => ({
+      async list() {
+        return names.map((name) => ({
+          name, tags: [], notes: `notes for ${name}`, createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue() { return null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('returns an empty string when the agent has no scoped secrets', async () => {
+      setStorage(fakeStorage([]));
+      assert.equal(await buildSecretsBlock(null), '');
+    });
+
+    await it('renders each scoped secret name with service/type and notes', async () => {
+      setStorage(fakeStorage(['SHARED_N8N_KEY', 'SHARED_GH_TOKEN']));
+      const block = await buildSecretsBlock(null);
+      assert.ok(block.includes('SHARED_N8N_KEY'));
+      assert.ok(block.includes('(N8N/KEY)'));
+      assert.ok(block.includes('SHARED_GH_TOKEN'));
+      assert.ok(block.includes('(GH/TOKEN)'));
+      assert.ok(block.includes('notes for SHARED_N8N_KEY'));
+      assert.ok(block.toLowerCase().includes('bash_run'));
+      assert.ok(block.toLowerCase().includes('never'));
+    });
+
+    await it('caps the list at 30 entries with an overflow line', async () => {
+      const many = Array.from({ length: 42 }, (_, i) => `SHARED_SVC${i}_KEY`);
+      setStorage(fakeStorage(many));
+      const block = await buildSecretsBlock(null);
+      assert.equal(block.split('\n').filter((l) => l.startsWith('- ')).length, 30);
+      assert.ok(block.includes('12 more'));
+      assert.ok(block.includes('secrets_list'));
     });
   });
 
