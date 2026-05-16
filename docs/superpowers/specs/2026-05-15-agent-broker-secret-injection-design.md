@@ -403,3 +403,8 @@ auto-derivation prerequisite lands with Step 1.
 - **Skill subprocess surface.** The exact skill-execution entry point that
   spawns subprocesses must be located during planning; if skills never spawn
   their own processes, the skill-script adapter work drops out.
+- **No broker circuit breaker in v1.** On sustained storage unavailability
+  every tool call re-probes independently, with no backoff — under
+  concurrent agent load this multiplies probe attempts against the storage
+  layer. A simple in-memory `lastFailedAt` gate with a ~5s cooldown would
+  mitigate it; deferred to v2.
