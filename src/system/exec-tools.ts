@@ -70,7 +70,10 @@ export interface BashRunOpts {
   agentId?:    string;
   /** Broker secret names to inject as env vars for this command, scoped to the agent. */
   secrets?:    string[];
-  /** Reason the secrets are needed — recorded in the broker audit log. */
+  /**
+   * Reason the secrets are needed — recorded in the broker audit log.
+   * A blank or whitespace-only value is normalised to `'bash_run'`.
+   */
   purpose?:    string;
 }
 
@@ -150,6 +153,9 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
       logAudit('exec_run', 'exec', undefined, { tool: 'bash_run', command: command.slice(0, 200), error: err.message, duration_ms, agentId: opts.agentId });
+      // `error` can fire after output was buffered (e.g. a failed kill of an
+      // already-running child), so this path is scrubbed too. It cannot be
+      // unit-tested without mocking `spawn`, which the test strategy avoids.
       resolve({
         ok: false, exit_code: null, signal: null,
         stdout: scrubOutput(stdout, sub.resolved).scrubbed,
