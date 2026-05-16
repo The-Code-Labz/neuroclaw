@@ -1013,14 +1013,18 @@ function runMigrations(database: Database.Database): void {
           last_heartbeat_at   TEXT,
           partial_output      TEXT,
           turn_number         INTEGER NOT NULL DEFAULT 0,
-          detached_at         TEXT
+          detached_at         TEXT,
+          delivery_target     TEXT,
+          delivered           INTEGER NOT NULL DEFAULT 0,
+          notify_attempts     INTEGER NOT NULL DEFAULT 0
         );
         INSERT INTO runs_v2
           SELECT id, session_id, parent_run_id, origin, initiating_agent_id,
                  user_message, final_output, status, is_multi_agent, step_count,
                  total_input_tokens, total_output_tokens, duration_ms, error_text,
                  started_at, ended_at,
-                 current_activity, last_heartbeat_at, partial_output, turn_number, detached_at
+                 current_activity, last_heartbeat_at, partial_output, turn_number, detached_at,
+                 delivery_target, delivered, notify_attempts
           FROM runs;
         DROP TABLE runs;
         ALTER TABLE runs_v2 RENAME TO runs;
