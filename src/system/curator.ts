@@ -20,7 +20,7 @@ export interface SweepResult {
   sessionsProcessed: number;
   memoriesExtracted: number;
   failures:          number;
-  pending:           number; // sessions left for the next sweep (over the cap)
+  pending:           number; // dirty sessions not reached this run — carried to the next sweep
 }
 
 let timer: NodeJS.Timeout | null = null;
@@ -42,16 +42,21 @@ export async function runMemorySweep(): Promise<SweepResult> {
     const db = getDb();
     const max = config.curator.maxSessionsPerRun;
 
-    // Fetch max+1 to detect overflow. Oldest-updated first.
-    const rows = db.prepare(`
+    // Count all dirty sessions first, then fetch only this run's batch. Oldest-updated first.
+    const dirtyClause = 'archived_at IS NULL OR message_count > archived_message_count';
+    const totalDirty = (db.prepare(
+      `SELECT COUNT(*) AS n FROM sessions WHERE ${dirtyClause}`
+    ).get() as { n: number }).n;
+
+    const batch = db.prepare(`
       SELECT id FROM sessions
-      WHERE archived_at IS NULL OR message_count > archived_message_count
+      WHERE ${dirtyClause}
       ORDER BY updated_at ASC
       LIMIT ?
-    `).all(max + 1) as Array<{ id: string }>;
+    `).all(max) as Array<{ id: string }>;
 
-    result.pending = Math.max(0, rows.length - max);
-    const batch = rows.slice(0, max);
+    // Sessions that were dirty but didn't fit in this batch — carried to the next sweep.
+    result.pending = Math.max(0, totalDirty - batch.length);
 
     try {
       logHive('memory_sweep_started', `curator: sweeping ${batch.length} session(s)`, undefined,
@@ -66,6 +71,7 @@ export async function runMemorySweep(): Promise<SweepResult> {
         const i = idx++;
         try {
           const r = await archiveSessionMemories(batch[i].id);
+          if (r.skipped) continue;   // archived elsewhere or session gone — not work, not failure
           result.sessionsProcessed++;
           result.memoriesExtracted += r.extracted;
           if (!r.ok) result.failures++;
