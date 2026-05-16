@@ -16,7 +16,7 @@ import {
   initTokenKey, mintAgentToken, verifyAgentToken, AuthError,
   _resetJtiCacheForTests, isTokenKeyInitialised, jtiCacheSize,
 } from '../../src/broker/agentToken';
-import { scrubOutput } from '../../src/broker/scrubber';
+import { scrubOutput, createStreamScrubber } from '../../src/broker/scrubber';
 import {
   parseName, normalizeAgentPrefix, isValidUpperSnake,
   isAllowedType, buildName, globMatch,
@@ -900,6 +900,40 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const r = await buildAgentScopedEnv(null, 'codex-cli', base);
       assert.equal(r.env, base);                          // same reference — no-op fast path
       assert.deepEqual(r.resolved, {});
+    });
+  });
+
+  await suite('scrubber — createStreamScrubber', async () => {
+    await it('scrubs a secret value contained within a single chunk', () => {
+      const s = createStreamScrubber({ SHARED_TOK: 's3cr3t-value' });
+      const out = s.push('before s3cr3t-value after') + s.flush();
+      assert.ok(out.includes('***SHARED_TOK***'));
+      assert.ok(!out.includes('s3cr3t-value'));
+      assert.equal(out, 'before ***SHARED_TOK*** after');
+    });
+
+    await it('scrubs a secret value split across two chunks', () => {
+      const s = createStreamScrubber({ SHARED_TOK: 's3cr3t-value' });
+      let out = s.push('start s3cr');     // first half of the secret
+      out += s.push('3t-value end');      // second half arrives next chunk
+      out += s.flush();
+      assert.ok(!out.includes('s3cr3t-value'), 'raw secret must not survive a split');
+      assert.ok(out.includes('***SHARED_TOK***'));
+      assert.equal(out, 'start ***SHARED_TOK*** end');
+    });
+
+    await it('passes output through unchanged when there are no secrets', () => {
+      const s = createStreamScrubber({});
+      assert.equal(s.push('hello '), 'hello ');
+      assert.equal(s.push('world'), 'world');
+      assert.equal(s.flush(), '');
+    });
+
+    await it('flush emits the held-back tail', () => {
+      const s = createStreamScrubber({ SHARED_TOK: 'abc' });
+      const emitted = s.push('xy');       // shorter than the holdback — all retained
+      assert.equal(emitted, '');
+      assert.equal(s.flush(), 'xy');
     });
   });
 
