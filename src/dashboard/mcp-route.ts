@@ -92,7 +92,7 @@ export async function handleMcpRequest(c: C): Promise<Response> {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     await (transport as any).handleRequest(req, res, body);
   } catch (err) {
-    logger.error('MCP HTTP: handleRequest failed', { err: (err as Error).message });
+    logger.error('mcp-route: handleRequest failed', { err: (err as Error).message });
     if (!res.headersSent) {
       res.statusCode = 500;
       res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32603, message: (err as Error).message } }));

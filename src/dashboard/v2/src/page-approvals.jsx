@@ -23,7 +23,8 @@ const Approvals = () => {
     load();
     let es;
     try {
-      es = new EventSource('/api/approvals/stream');
+      const token = new URLSearchParams(location.search).get('token') || '';
+      es = new EventSource(`/api/approvals/stream${token ? '?token=' + token : ''}`);
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data);

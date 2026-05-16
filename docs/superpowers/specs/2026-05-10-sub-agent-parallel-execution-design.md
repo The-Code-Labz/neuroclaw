@@ -38,7 +38,7 @@ Background Promise:
   → on complete: updates task record + logs to Hive Mind + emits SSE
 ```
 
-**Depth limit:** Sub-agents do not receive the `run_subtask` tool. No recursive chains (depth = 1 max).
+**Depth limit:** Sub-agents do not receive the `run_subtask` tool. No recursive chains (depth = 1 max). The runner passes `spawnDepth: 1` into the tool context when building the sub-agent's tool list; `registry.ts` suppresses `run_subtask` when `toolCtx.spawnDepth >= 1`.
 
 ---
 

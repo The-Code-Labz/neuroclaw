@@ -634,7 +634,7 @@ const AgentActivityPanel = () => {
     setLoading(true);
     try {
       const rows = await window.NC_API.get('/api/hive?limit=100');
-      setEntries((Array.isArray(rows) ? rows : []).map(mapRow).reverse());
+      setEntries((Array.isArray(rows) ? rows : []).map(mapRow));
     } catch { /* ignore */ }
     finally { setLoading(false); }
   }, []);
@@ -642,10 +642,10 @@ const AgentActivityPanel = () => {
   // Initial load
   React.useEffect(() => { fetchHive(); }, [fetchHive]);
 
-  // Auto-scroll to bottom when live
+  // Auto-scroll to top when live (newest entries are at top)
   React.useEffect(() => {
     if (!paused && scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+      scrollRef.current.scrollTop = 0;
     }
   }, [entries.length, paused]);
 
@@ -663,7 +663,7 @@ const AgentActivityPanel = () => {
             bufRef.current.push(entry);
             setBufLen(bufRef.current.length);
           } else {
-            setEntries(prev => [...prev.slice(-300), entry]);
+            setEntries(prev => [entry, ...prev.slice(0, 300)]);
           }
         } catch { /* ignore */ }
       };
@@ -678,7 +678,7 @@ const AgentActivityPanel = () => {
     pausedRef.current = next;
     setPaused(next);
     if (!next && bufRef.current.length > 0) {
-      setEntries(prev => [...prev, ...bufRef.current].slice(-300));
+      setEntries(prev => [...bufRef.current, ...prev].slice(0, 300));
       bufRef.current = [];
       setBufLen(0);
     }

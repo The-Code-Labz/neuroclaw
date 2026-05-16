@@ -53,7 +53,7 @@ function safeCount(db: ReturnType<typeof getDb>, sql: string): number {
   try {
     return (db.prepare(sql).get() as { count: number })?.count ?? 0;
   } catch (err) {
-    logger.warn('Analytics query failed', { sql, err: err instanceof Error ? err.message : err });
+    logger.warn('analytics: query failed', { sql, err: err instanceof Error ? err.message : err });
     return 0;
   }
 }
@@ -62,7 +62,7 @@ function safeSum(db: ReturnType<typeof getDb>, sql: string): number {
   try {
     return (db.prepare(sql).get() as { total: number })?.total ?? 0;
   } catch (err) {
-    logger.warn('Analytics query failed', { sql, err: err instanceof Error ? err.message : err });
+    logger.warn('analytics: query failed', { sql, err: err instanceof Error ? err.message : err });
     return 0;
   }
 }
@@ -71,7 +71,7 @@ function safeAll<T>(db: ReturnType<typeof getDb>, sql: string): T[] {
   try {
     return db.prepare(sql).all() as T[];
   } catch (err) {
-    logger.warn('Analytics query failed', { sql, err: err instanceof Error ? err.message : err });
+    logger.warn('analytics: query failed', { sql, err: err instanceof Error ? err.message : err });
     return [];
   }
 }
@@ -295,7 +295,7 @@ export function getTopTools(limit = 10): Array<{ tool: string; count: number }> 
   const db = getDb();
   return safeAll(db, `
     SELECT 
-      COALESCE(json_extract(data, '$.tool'), json_extract(data, '$.toolName'), 'unknown') as tool,
+      COALESCE(json_extract(metadata, '$.tool'), json_extract(metadata, '$.toolName'), 'unknown') as tool,
       COUNT(*) as count
     FROM hive_mind 
     WHERE action = 'tool_call'

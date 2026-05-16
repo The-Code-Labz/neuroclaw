@@ -418,4 +418,16 @@ export const config = {
       criticalMin: parseInt(process.env.TASK_HEALTH_CRITICAL_MIN ?? '480', 10),
     };
   },
+  get n8n() {
+    return {
+      baseUrl: process.env.N8N_BASE_URL?.trim() || 'http://localhost:5678',
+      apiKey:  process.env.N8N_API_KEY?.trim()  || '',
+    };
+  },
+  get kestra() {
+    return {
+      baseUrl: process.env.KESTRA_BASE_URL?.trim() || 'http://localhost:8080',
+      apiKey:  process.env.KESTRA_API_KEY?.trim()  || '',
+    };
+  },
 };

@@ -82,7 +82,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
   try {
     const resp = await getClient().chat.completions.create({
       model:           config.voidai.model,
-      max_tokens:      800,
+      max_tokens:      3000,
       temperature:     0.1,
       response_format: { type: 'json_object' },
       messages: [
@@ -92,7 +92,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
     });
     raw = resp.choices[0]?.message?.content ?? '';
   } catch (err) {
-    logger.warn('holdout-reviewer: LLM call failed (fail-open)', {
+    logger.warn('holdout: LLM call failed (fail-open)', {
       taskId: task.id,
       error:  (err as Error).message,
     });
@@ -103,7 +103,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
   try {
     parsed = JSON.parse(raw);
   } catch {
-    logger.warn('holdout-reviewer: JSON parse failed (fail-open)', { taskId: task.id, raw });
+    logger.warn('holdout: JSON parse failed (fail-open)', { taskId: task.id, raw });
     return failOpen();
   }
 
@@ -126,12 +126,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
         .map(i => `- [${i.severity}] ${i.location || '(unspecified)'}: ${i.problem}\n  Fix: ${i.fix}`)
         .join('\n');
 
-  logHive(
-    passed ? 'review_passed' : 'review_failed',
-    `Holdout review for task "${task.title}": ${passed ? 'PASSED' : `FAILED (${verdict.severity})`}`,
-    undefined,
-    { taskId: task.id, passed, severity: verdict.severity, issues: verdict.issues.length },
-  );
+  logHive(passed ? 'review_passed' : 'review_failed', `holdout: Holdout review for task "${task.title}": ${passed ? 'PASSED' : `FAILED (${verdict.severity})`}`, undefined, { taskId: task.id, passed, severity: verdict.severity, issues: verdict.issues.length });
 
   return { passed, verdicts: [verdict], blocking, feedback };
 }

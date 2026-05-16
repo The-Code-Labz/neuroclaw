@@ -26,6 +26,7 @@ import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
 import { startStaleRunSweeper } from '../system/stale-run-sweeper';
+import { startRunDelivery } from '../system/run-delivery';
 import { startLogAnalyzer } from '../system/log-analyzer';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
@@ -365,6 +366,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startDreamScheduler();
   startHeartbeatScheduler();
   startSentinel();
+  startRunDelivery();      // v3.x: deliver finished background runs to their origin surface
   startStaleRunSweeper();  // v3.2: flip mid-flight runs to 'dropped' if heartbeat goes silent
   startLogAnalyzer();
   startTaskHealthMonitor();

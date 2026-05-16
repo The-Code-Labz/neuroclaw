@@ -32,14 +32,14 @@ function syncConfigToDb(): void {
       stmt.run(val, key);
     }
   } catch (err) {
-    logger.warn('Failed to sync config to DB after reload', err);
+    logger.warn('config-watcher: failed to sync config to DB after reload', err);
   }
 }
 
 export function startConfigWatcher(): void {
   // Singleton guard — prevent duplicate timers if called multiple times
   if (watcherTimer) {
-    logger.warn('Config watcher already running — skipping duplicate start');
+    logger.warn('config-watcher: already running — skipping duplicate start');
     return;
   }
 
@@ -69,13 +69,13 @@ export function startConfigWatcher(): void {
     }
   }, 2000);
 
-  logger.info('Config watcher started (polling .env every 2 s)');
+  logger.info('config-watcher: started (polling .env every 2 s)');
 }
 
 export function stopConfigWatcher(): void {
   if (watcherTimer) {
     clearInterval(watcherTimer);
     watcherTimer = null;
-    logger.info('Config watcher stopped');
+    logger.info('config-watcher: stopped');
   }
 }

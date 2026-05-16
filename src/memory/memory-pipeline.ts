@@ -85,11 +85,11 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
     return { ok: false, reason: 'extractor_error' };
   }
   if (!extracted) {
-    try { logHive('memory_skipped', `extractor skipped (${input.source})`, input.agent_id ?? undefined, { source: input.source }); } catch { /* best-effort */ }
+    try { logHive('memory_skipped', `memory-pipeline: extractor skipped (${input.source})`, input.agent_id ?? undefined, { source: input.source }); } catch { /* best-effort */ }
     return { ok: false, reason: 'not_memorable' };
   }
   if (isDuplicate(extracted, input.agent_id)) {
-    try { logHive('memory_skipped', `duplicate within 7d: ${extracted.title}`, input.agent_id ?? undefined, { reason: 'duplicate', title: extracted.title }); } catch { /* best-effort */ }
+    try { logHive('memory_skipped', `memory-pipeline: duplicate within 7d: ${extracted.title}`, input.agent_id ?? undefined, { reason: 'duplicate', title: extracted.title }); } catch { /* best-effort */ }
     return { ok: false, reason: 'duplicate' };
   }
 
@@ -124,7 +124,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
         relationships: extracted.relationships,
       });
       if (counts.entities > 0 || counts.relationships > 0) {
-        try { logHive('memory_graph_attached', `${counts.entities} entities, ${counts.relationships} rels`, input.agent_id ?? undefined, { memory_id: row.id, entities: counts.entities, relationships: counts.relationships }); } catch { /* best-effort */ }
+        try { logHive('memory_graph_attached', `memory-pipeline: ${counts.entities} entities, ${counts.relationships} rels`, input.agent_id ?? undefined, { memory_id: row.id, entities: counts.entities, relationships: counts.relationships }); } catch { /* best-effort */ }
       }
     } catch (err) {
       logger.warn('memory-pipeline: graph attach failed', { memory_id: row.id, error: (err as Error).message });
@@ -135,10 +135,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
   const allowed = vaultMirrorAllowed(input.session_id ?? null);
   if (!allowed.ok) {
     try {
-      logHive('memory_capped',
-        `vault mirror skipped: ${allowed.reason} cap (${allowed.current}/${allowed.limit})`,
-        input.agent_id ?? undefined,
-        { reason: allowed.reason, current: allowed.current, limit: allowed.limit, memory_id: row.id });
+      logHive('memory_capped', `memory-pipeline: vault mirror skipped: ${allowed.reason} cap (${allowed.current}/${allowed.limit})`, input.agent_id ?? undefined, { reason: allowed.reason, current: allowed.current, limit: allowed.limit, memory_id: row.id });
     } catch { /* best-effort */ }
     return { ok: true, memory_id: row.id, capped: allowed };
   }
@@ -164,15 +161,15 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
         sessionId: input.session_id ?? undefined,
       });
       attachVaultNote(row.id, ref.note_id, ref.note_id);
-      try { logHive('memory_extracted', `${extracted.type}: ${extracted.title}`, input.agent_id ?? undefined, { memory_id: row.id, vault_path: ref.note_id, importance: extracted.importance }); } catch { /* best-effort */ }
+      try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title}`, input.agent_id ?? undefined, { memory_id: row.id, vault_path: ref.note_id, importance: extracted.importance }); } catch { /* best-effort */ }
       return { ok: true, memory_id: row.id, vault_path: ref.note_id };
     } catch (err) {
       logger.warn('memory-pipeline: vault mirror failed', { error: (err as Error).message });
-      try { logHive('memory_extracted', `${extracted.type}: ${extracted.title} (vault mirror failed)`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance, vault_error: (err as Error).message }); } catch { /* best-effort */ }
+      try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title} (vault mirror failed)`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance, vault_error: (err as Error).message }); } catch { /* best-effort */ }
       return { ok: true, memory_id: row.id, reason: 'vault_mirror_failed' };
     }
   } else {
-    try { logHive('memory_extracted', `${extracted.type}: ${extracted.title} (local-only, MCP disabled)`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance }); } catch { /* best-effort */ }
+    try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title} (local-only, MCP disabled)`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance }); } catch { /* best-effort */ }
     return { ok: true, memory_id: row.id };
   }
 }

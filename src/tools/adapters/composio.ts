@@ -15,10 +15,18 @@ import { getComposioMcp, parseAgentToolkits, type ComposioMcpEndpoint } from '..
 import { listTools as mcpListTools, callTool as mcpCallTool } from '../../mcp/mcp-client';
 import type { ToolContext } from '../context';
 
-// Per-agent endpoint cache for the duration of a chat turn. Wire this off the
-// ToolContext.agentId — alfred re-enters this on every iteration, so the
-// session reuse is implicit through the underlying composio.create() cache.
+// Per-agent endpoint cache for the duration of a chat turn.
 const endpointCache = new Map<string, ComposioMcpEndpoint>();
+
+// Turn-scoped tool list cache — keyed by "agentId::sessionId".
+// Populated by buildComposioOpenAiTools at the top of each chat turn.
+// isComposioTool reads from this cache to avoid re-fetching on every
+// tool-loop iteration inside the same turn.
+const toolListCache = new Map<string, ChatCompletionTool[]>();
+
+function turnKey(ctx: ToolContext): string {
+  return `${ctx.agentId ?? ''}::${ctx.sessionId ?? ''}`;
+}
 
 function shouldUseComposio(ctx: ToolContext): boolean {
   if (!config.composio.enabled || !ctx.agentId) return false;
@@ -43,18 +51,24 @@ async function getEndpoint(ctx: ToolContext): Promise<ComposioMcpEndpoint | null
 /**
  * Returns the Composio tool surface as OpenAI ChatCompletionTool[]. Empty
  * when Composio is disabled, the agent isn't opted-in, or the session
- * couldn't be minted.
+ * couldn't be minted. Caps the list at config.composio.maxToolsPerAgent and
+ * caches the result for the remainder of this chat turn so isComposioTool
+ * can look up names without re-fetching.
  */
 export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCompletionTool[]> {
   const endpoint = await getEndpoint(ctx);
   if (!endpoint) return [];
 
+  const key = turnKey(ctx);
+  // Always refresh at turn start (this function is called once per turn).
+  toolListCache.delete(key);
+
   try {
-    const tools = await mcpListTools(endpoint.url, endpoint.headers);
+    const maxTools = config.composio.maxToolsPerAgent;
+    const rawTools = (await mcpListTools(endpoint.url, endpoint.headers)).slice(0, maxTools);
     // Composio tool names are already namespace-prefixed (e.g. GITHUB_CREATE_ISSUE)
-    // so collisions with our registry are unlikely. We still keep them visually
-    // distinct in the tool list for debugging.
-    return tools.map(t => ({
+    // so collisions with our registry are unlikely.
+    const tools: ChatCompletionTool[] = rawTools.map(t => ({
       type: 'function' as const,
       function: {
         name:        t.name,
@@ -63,6 +77,9 @@ export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCo
         parameters:  (t.inputSchema as any) ?? { type: 'object', properties: {} },
       },
     }));
+    toolListCache.set(key, tools);
+    logger.debug('Composio tools loaded', { agentId: ctx.agentId, count: tools.length, max: maxTools });
+    return tools;
   } catch (err) {
     logger.warn('Composio listTools failed', { agentId: ctx.agentId, err: (err as Error).message });
     return [];
@@ -71,13 +88,15 @@ export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCo
 
 /**
  * True when the named tool was sourced from Composio for this agent's session.
- * Used by alfred's tool-call dispatch to decide between registry and Composio.
+ * Reads from the turn-scoped cache populated by buildComposioOpenAiTools to
+ * avoid a redundant MCP round-trip on every tool-loop iteration.
  */
 export async function isComposioTool(name: string, ctx: ToolContext): Promise<boolean> {
   if (!shouldUseComposio(ctx)) return false;
-  // We rely on the upstream listTools cache rather than pattern-matching the
-  // name, because Composio's tool slugs change as toolkits evolve. mcp-client.ts
-  // caches the connection so this is cheap.
+  const key = turnKey(ctx);
+  const cached = toolListCache.get(key);
+  if (cached) return cached.some(t => t.function.name === name);
+  // Cache miss — fetch fresh (fallback; should not happen if buildComposioOpenAiTools ran first).
   const endpoint = ctx.agentId ? endpointCache.get(ctx.agentId) ?? await getEndpoint(ctx) : null;
   if (!endpoint) return false;
   try {

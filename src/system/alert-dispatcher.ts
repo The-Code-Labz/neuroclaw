@@ -111,7 +111,7 @@ export async function sendAlert(alert: Alert): Promise<void> {
   // 1. Always log to hive_mind
   logHive(
     'alert_sent',
-    alert.title,
+    `alert-dispatcher: ${alert.title}`,
     undefined,
     { severity: alert.severity, source: alert.source, body: alert.body.slice(0, 500) },
   );

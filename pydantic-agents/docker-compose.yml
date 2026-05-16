@@ -1,0 +1,143 @@
+# Pydantic-AI MCP agents — one container per agent.
+#
+# Goals:
+#   - persistent across host reboots (`restart: unless-stopped`)
+#   - isolated (own container, own filesystem, own venv) so a crash/upgrade
+#     of one agent cannot interfere with the others
+#   - ports published only on host loopback (NeuroClaw on the host keeps
+#     using http://localhost:71xx/mcp — no config change)
+#
+# Usage:
+#   docker compose build
+#   docker compose up -d
+#   docker compose logs -f deep-research
+#   docker compose restart image-agent
+
+x-base: &base
+  build:
+    context: .
+    dockerfile: docker/Dockerfile.base
+  image: pydantic-agents/base:latest
+  env_file:
+    - .env
+  environment:
+    HOST: 0.0.0.0
+  restart: unless-stopped
+  networks:
+    - agents
+  # Healthcheck: FastMCP's HTTP transport returns 406 to a bare GET /mcp (it
+  # wants an MCP-formatted POST). Any HTTP response = process alive.
+  healthcheck:
+    test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:$${PORT}/mcp || exit 1"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 20s
+
+services:
+  deep-research:
+    <<: *base
+    container_name: pa-deep-research
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: deep_research.agent
+      PORT: 7100
+    ports:
+      - "127.0.0.1:7100:7100"
+
+  web-research:
+    <<: *base
+    container_name: pa-web-research
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: web_research.agent
+      PORT: 7101
+    ports:
+      - "127.0.0.1:7101:7101"
+
+  reviewer-council:
+    <<: *base
+    container_name: pa-reviewer-council
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: reviewer_council.agent
+      PORT: 7102
+    ports:
+      - "127.0.0.1:7102:7102"
+
+  notebooklm:
+    <<: *base
+    container_name: pa-notebooklm
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: notebooklm.agent
+      PORT: 7103
+      # Point the agent at the bind-mounted CLI binary.
+      NOTEBOOKLM_BIN: /opt/notebooklm/bin/notebooklm
+    ports:
+      - "127.0.0.1:7103:7103"
+    volumes:
+      # Host install of the notebooklm CLI (read-only) — keeps a single source
+      # of truth for the binary + its venv.
+      - /root/.notebooklm-venv:/opt/notebooklm:ro
+      # Persistent CLI state (auth/cookies/context). Mounted rw so the agent
+      # can refresh tokens.
+      - /root/.notebooklm:/root/.notebooklm
+
+  github-agent:
+    <<: *base
+    container_name: pa-github-agent
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: github_agent.agent
+      PORT: 7104
+    ports:
+      - "127.0.0.1:7104:7104"
+
+  crawl4ai:
+    container_name: pa-crawl4ai
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.crawl4ai
+    image: pydantic-agents/crawl4ai:latest
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: crawl4ai_agent.agent
+      PORT: 7105
+    restart: unless-stopped
+    networks:
+      - agents
+    ports:
+      - "127.0.0.1:7105:7105"
+    # Chromium needs more shm than the docker default 64M.
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:7105/mcp || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  image-agent:
+    <<: *base
+    container_name: pa-image-agent
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: image_agent.agent
+      PORT: 7106
+      # Persist generated images to a named volume mounted inside the container.
+      IMAGE_AGENT_OUTPUT_DIR: /data/outputs
+    ports:
+      - "127.0.0.1:7106:7106"
+    volumes:
+      - image-agent-outputs:/data/outputs
+
+networks:
+  agents:
+    driver: bridge
+
+volumes:
+  image-agent-outputs:
+    name: pa-image-agent-outputs

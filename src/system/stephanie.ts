@@ -14,6 +14,7 @@ interface StephanieThresholds {
   overloadPct: number;
   idleDays: number;
   alfredDominancePct: number;
+  cooldownHours: number;
 }
 
 function cfgGet(key: string): string | undefined {
@@ -33,9 +34,9 @@ function cfgSet(key: string, value: string): void {
 function getThresholds(): StephanieThresholds {
   try {
     const raw = cfgGet(CFG_THRESHOLDS);
-    if (raw) return { overloadPct: 40, idleDays: 3, alfredDominancePct: 50, ...JSON.parse(raw) as Partial<StephanieThresholds> };
+    if (raw) return { overloadPct: 40, idleDays: 3, alfredDominancePct: 50, cooldownHours: 6, ...JSON.parse(raw) as Partial<StephanieThresholds> };
   } catch { /* use defaults */ }
-  return { overloadPct: 40, idleDays: 3, alfredDominancePct: 50 };
+  return { overloadPct: 40, idleDays: 3, alfredDominancePct: 50, cooldownHours: 6 };
 }
 
 export function runStephanieAnalysis(): void {
@@ -55,16 +56,6 @@ export function runStephanieAnalysis(): void {
     const msgsByAgent: Record<string, number> = {};
     for (const r of msgRows) msgsByAgent[r.agent_id] = r.cnt;
 
-    // Message volume per agent, last 7d (idle detection)
-    const msg7dRows = db.prepare(`
-      SELECT agent_id, COUNT(*) AS cnt
-      FROM messages
-      WHERE created_at > datetime('now', '-7 days') AND agent_id IS NOT NULL
-      GROUP BY agent_id
-    `).all() as { agent_id: string; cnt: number }[];
-    const msgs7dByAgent: Record<string, number> = {};
-    for (const r of msg7dRows) msgs7dByAgent[r.agent_id] = r.cnt;
-
     // Active task counts per agent
     const taskRows = db.prepare(`
       SELECT agent_id, COUNT(*) AS cnt
@@ -77,21 +68,23 @@ export function runStephanieAnalysis(): void {
 
     // Active non-temp agents
     const agents = db.prepare(`
-      SELECT id, name, role, capabilities
+      SELECT id, name, role, capabilities, created_at
       FROM agents
       WHERE status = 'active' AND temporary = 0
-    `).all() as { id: string; name: string; role: string; capabilities: string }[];
+    `).all() as { id: string; name: string; role: string; capabilities: string; created_at: string }[];
 
-    // De-dup: skip if an unread alert of this type+agent already exists
-    const existing = listAnalystAlerts({ unreadOnly: true, limit: 200 });
-    const hasAlert = (type: AnalystAlert['type'], agentId: string | null): boolean =>
-      existing.some(a => a.type === type && a.agent_id === (agentId ?? null));
+    // Recent alerts for cooldown enforcement
+    const allAlerts = listAnalystAlerts({ limit: 500 });
+    const cooldownCutoff = new Date(Date.now() - thresholds.cooldownHours * 60 * 60 * 1000).toISOString();
+    const hasRecentAlert = (type: AnalystAlert['type'], agentId: string | null): boolean =>
+      allAlerts.some(a => a.type === type && a.agent_id === (agentId ?? null) && a.created_at > cooldownCutoff);
 
-    // Overload check
+    // Overload check — only evaluate agents with meaningful activity (min 5 msgs OR 3 active tasks in 24h)
     if (totalMsgs > 5) {
       for (const r of msgRows) {
+        if (r.cnt < 5) continue; // skip agents with trivial message counts
         const pct = Math.round((r.cnt / totalMsgs) * 100);
-        if (pct >= thresholds.overloadPct && !hasAlert('overload', r.agent_id)) {
+        if (pct >= thresholds.overloadPct && !hasRecentAlert('overload', r.agent_id)) {
           const name = agents.find(a => a.id === r.agent_id)?.name ?? r.agent_id;
           createAnalystAlert({
             type: 'overload',
@@ -104,18 +97,31 @@ export function runStephanieAnalysis(): void {
       }
     }
 
-    // Idle check (skip orchestrators)
+    // Idle check — use configurable idleDays, skip orchestrators and brand-new agents
+    const idleDays = thresholds.idleDays;
+    const msgIdleRows = db.prepare(`
+      SELECT agent_id, COUNT(*) AS cnt
+      FROM messages
+      WHERE created_at > datetime('now', '-${idleDays} days') AND agent_id IS NOT NULL
+      GROUP BY agent_id
+    `).all() as { agent_id: string; cnt: number }[];
+    const msgsIdleByAgent: Record<string, number> = {};
+    for (const r of msgIdleRows) msgsIdleByAgent[r.agent_id] = r.cnt;
+
     for (const agent of agents) {
       if (agent.role === 'orchestrator') continue;
-      const msgs7d = msgs7dByAgent[agent.id] ?? 0;
+      // Skip agents created less than 24 hours ago
+      const ageHours = (Date.now() - new Date(agent.created_at).getTime()) / (1000 * 60 * 60);
+      if (ageHours < 24) continue;
+      const msgsIdle = msgsIdleByAgent[agent.id] ?? 0;
       const active = tasksByAgent[agent.id] ?? 0;
-      if (msgs7d === 0 && active === 0 && !hasAlert('idle', agent.id)) {
+      if (msgsIdle === 0 && active === 0 && !hasRecentAlert('idle', agent.id)) {
         createAnalystAlert({
           type: 'idle',
           agent_id: agent.id,
           severity: 'info',
-          message: `${agent.name} has had no messages or active tasks in the last 7 days. Consider reviewing their scope or deactivating if unused.`,
-          metadata: JSON.stringify({ msgs7d, activeTasks: active }),
+          message: `${agent.name} has had no messages or active tasks in the last ${idleDays} days. Consider reviewing their scope or deactivating if unused.`,
+          metadata: JSON.stringify({ idleDays, msgsIdle, activeTasks: active }),
         });
       }
     }
@@ -124,9 +130,7 @@ export function runStephanieAnalysis(): void {
     const alfred = agents.find(a => a.role === 'orchestrator');
     if (alfred && totalMsgs > 10) {
       const alfredPct = Math.round(((msgsByAgent[alfred.id] ?? 0) / totalMsgs) * 100);
-      if (alfredPct >= thresholds.alfredDominancePct && !hasAlert('recommend_spawn', alfred.id)) {
-        // Store alfred.id so the dashboard can display which agent the alert concerns
-        // and so de-dup correctly matches this specific alert on re-runs.
+      if (alfredPct >= thresholds.alfredDominancePct && !hasRecentAlert('recommend_spawn', alfred.id)) {
         createAnalystAlert({
           type: 'recommend_spawn',
           agent_id: alfred.id,
@@ -140,11 +144,11 @@ export function runStephanieAnalysis(): void {
     const now = new Date().toISOString();
     cfgSet(CFG_LAST_RUN, now);
     cfgSet(CFG_NEXT_RUN, new Date(Date.now() + INTERVAL_MS).toISOString());
-    logHive('analyst_run_ok', 'Stephanie analysis cycle complete', undefined, {});
+    logHive('analyst_run_ok', 'stephanie: Stephanie analysis cycle complete', undefined, {});
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     logger.error('Stephanie analysis failed', { err: msg });
-    logHive('analyst_error', `Stephanie analysis failed: ${msg}`, undefined, {});
+    logHive('analyst_error', `stephanie: Stephanie analysis failed: ${msg}`, undefined, {});
   }
 }
 

@@ -9,6 +9,12 @@
 // Per-agent identity: each NeuroClaw agent has its own `composio_user_id`
 // column. That lets one agent post to YOUR Discord and another agent post to
 // a team Discord, etc. Shared user_ids are also fine.
+//
+// Connection management is enforced by `src/composio/connection-policy.ts`.
+// When an agent's session needs OAuth to a new toolkit, Composio fires our
+// `callbackUrl` (configured below). The dashboard's
+// /api/composio/connect/callback route receives the new account, stamps the
+// owner, and applies the tier policy (auto-share / per-agent / blocked).
 
 import { Composio } from '@composio/core';
 import { config } from '../config';
@@ -51,6 +57,116 @@ function cacheKey(userId: string, toolkits: string[] | null): string {
 }
 
 /**
+ * Derive the public-facing dashboard URL used for the Composio OAuth callback.
+ * Order of precedence:
+ *   1. COMPOSIO_CALLBACK_URL  — explicit override (highest priority)
+ *   2. DASHBOARD_PUBLIC_URL   — the dashboard's public origin
+ *   3. http://localhost:<DASHBOARD_PORT>  — local fallback (dev only)
+ *
+ * Returns the absolute callback URL Composio will hit after a user finishes
+ * authorizing a new connected account. Trailing slashes are stripped.
+ */
+function buildCallbackUrl(): string | null {
+  const explicit = process.env.COMPOSIO_CALLBACK_URL?.trim();
+  if (explicit) return explicit.replace(/\/+$/, '');
+
+  // config.dashboard.publicUrl already prefers DASHBOARD_PUBLIC_URL and
+  // falls back to http://localhost:<DASHBOARD_PORT>. Production deployments
+  // MUST set DASHBOARD_PUBLIC_URL or Composio's OAuth provider redirect
+  // won't be able to reach this callback from the public internet (the
+  // session/tools still work; only the post-OAuth account-stamping hook is
+  // skipped).
+  const base = config.dashboard.publicUrl;
+  if (!base) return null;
+  return `${base.replace(/\/+$/, '')}/api/composio/connect/callback`;
+}
+
+interface DiscoveredAccount {
+  toolkit: string;
+  id:      string;
+  /** The Composio user_id this account actually belongs to. */
+  ownerUserId: string | null;
+}
+
+/**
+ * Discover the connected accounts this user has authorized. Used when an
+ * agent has no explicit toolkit allowlist — we still want to scope the
+ * session to the apps the user is actually authorized on, AND wire each
+ * toolkit to a specific connected-account id so executions don't get the
+ * "No active connection found for toolkit" error.
+ *
+ * Returns an empty array if the user has no connections (in which case the
+ * caller should fall back to "all toolkits" and rely on COMPOSIO_SEARCH_TOOLS).
+ */
+async function discoverUserAccounts(userId: string): Promise<DiscoveredAccount[]> {
+  try {
+    const client = getClient();
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await (client.connectedAccounts as any).list({ userIds: [userId] });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const items: any[] = Array.isArray(result) ? result : (result.items ?? result.data ?? []);
+    const accounts: DiscoveredAccount[] = [];
+    const seen = new Set<string>();
+    for (const a of items) {
+      const slug = String(a.toolkit?.slug ?? a.toolkit ?? a.appName ?? '').toLowerCase().trim();
+      const status = String(a.status ?? a.state ?? '').toUpperCase();
+      const id = String(a.id ?? a.connected_account_id ?? '').trim();
+      const owner = String(a.userId ?? a.user_id ?? a.entityId ?? a.entity_id ?? '').trim() || null;
+      if (!slug || !id) continue;
+      if (status && status !== 'ACTIVE' && status !== 'INITIATED') continue;
+      // First-seen wins per toolkit (most-recent first if API returns sorted).
+      if (seen.has(slug)) continue;
+      seen.add(slug);
+      accounts.push({ toolkit: slug, id, ownerUserId: owner });
+    }
+    return accounts;
+  } catch (err) {
+    logger.warn('Composio: failed to discover user accounts', { userId, err: (err as Error).message });
+    return [];
+  }
+}
+
+/**
+ * For an agent's explicit toolkit allowlist, find any SHARED-tier-1
+ * connected accounts so the agent can use them without authoring its own
+ * OAuth flow.
+ *
+ * IMPORTANT: Composio's tool router validates that every `ca_xxx` passed in
+ * `connectedAccounts` belongs to the session's `userId`. If we wire in a
+ * shared account that belongs to a *different* composio user, the entire
+ * session mint fails with `ToolRouterV2_InvalidConnectedAccountIds`.
+ *
+ * So this function now returns the *owner* alongside each shared account.
+ * The mint path will only wire in shared accounts where the owner matches
+ * the session userId — for the cross-user "auto-share" case, the agent has
+ * to either (a) be given its own connection, or (b) rely on the dashboard
+ * to provision one under its userId.
+ */
+async function discoverSharedAccountsForToolkits(toolkits: string[]): Promise<DiscoveredAccount[]> {
+  if (toolkits.length === 0) return [];
+  try {
+    // Late-load to avoid a circular import at module top-level.
+    const { listAccountsWithMeta } = await import('./connection-policy');
+    const all = await listAccountsWithMeta();
+    const wanted = new Set(toolkits.map(t => t.toLowerCase().trim()));
+    const result: DiscoveredAccount[] = [];
+    const seen = new Set<string>();
+    for (const a of all) {
+      if (!a.shared) continue;
+      if (a.status !== 'ACTIVE') continue;
+      if (!wanted.has(a.toolkit)) continue;
+      if (seen.has(a.toolkit)) continue;
+      seen.add(a.toolkit);
+      result.push({ toolkit: a.toolkit, id: a.id, ownerUserId: a.owner ?? null });
+    }
+    return result;
+  } catch (err) {
+    logger.warn('Composio: failed to discover shared accounts', { err: (err as Error).message });
+    return [];
+  }
+}
+
+/**
  * Get (or mint + cache) a Composio MCP endpoint for the given user identity.
  * Returns the URL + headers that can be passed to ANY MCP client.
  *
@@ -74,16 +190,151 @@ export async function getComposioMcp(
   const mint = (async (): Promise<ComposioMcpEndpoint> => {
     try {
       const client = getClient();
-      // The tool router session is what backs hosted MCP. Pass toolkit filter
-      // when the agent's composio_toolkits column is non-null.
-      // manageConnections=false: the SDK defaults this to true, which injects
-      // OAuth initiation tools into the MCP server. Alfred then calls those tools
-      // and creates new connected accounts instead of using existing ones.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const cfg: any = { manageConnections: false };
-      if (toolkits && toolkits.length > 0) cfg.toolkits = toolkits;
 
-      const session = await client.create(userId, cfg);
+      // Resolve which toolkits the session should be scoped to, AND which
+      // connected-account id to use per toolkit.
+      //
+      // Why both:
+      // 1) `toolkits` controls which tools get loaded into the MCP surface.
+      //    Without a positive filter, the Tool Router defaults to a minimal
+      //    meta-tool-only session and the actual app tools never appear.
+      // 2) `connectedAccounts` controls which authorized account executes
+      //    each tool call. Without it, executions fail with
+      //    "No active connection found for toolkit(s) '<slug>' in this session"
+      //    even though the user clearly HAS a connection — the session just
+      //    isn't wired to it.
+      //
+      // CRITICAL CONSTRAINT (learned from Raphtalia/Notion outage):
+      // Every `ca_xxx` in `connectedAccounts` MUST belong to the session's
+      // `userId`. Passing a shared account that belongs to a different
+      // composio user causes `ToolRouterV2_InvalidConnectedAccountIds` and
+      // the entire session mint fails — taking down ALL toolkits, not just
+      // the bad one. So we now filter by ownership before wiring anything
+      // in, and we always preserve the toolkit allowlist regardless of
+      // whether we found a usable account binding.
+      const ownAccounts = await discoverUserAccounts(userId);
+      const ownByToolkit = new Map<string, string>(ownAccounts.map(a => [a.toolkit, a.id]));
+
+      // Requested toolkits = what the caller asked for, OR (if unspecified)
+      // everything this user has a connection to.
+      const requestedToolkits: string[] = (toolkits && toolkits.length > 0)
+        ? toolkits.slice()
+        : ownAccounts.map(a => a.toolkit);
+
+      // Build the connected-accounts binding, but ONLY include accounts
+      // whose owner matches the session userId. The shared-account fallback
+      // is allowed only when the shared account is already owned by this
+      // userId (e.g. a shared pool where the same composio user is wearing
+      // multiple agent hats).
+      const missing = requestedToolkits.filter(tk => !ownByToolkit.has(tk));
+      const sharedCandidates = missing.length > 0
+        ? await discoverSharedAccountsForToolkits(missing)
+        : [];
+      const sharedByToolkit = new Map<string, string>();
+      const sharedSkipped: Array<{ toolkit: string; owner: string | null }> = [];
+      for (const s of sharedCandidates) {
+        if (s.ownerUserId && s.ownerUserId !== userId) {
+          // Composio will reject this binding with
+          // ToolRouterV2_InvalidConnectedAccountIds — skip it. The toolkit
+          // stays in the allowlist; the agent will get a clean
+          // "no active connection" at execute time and can use
+          // COMPOSIO_MANAGE_CONNECTIONS to authorize its own account.
+          sharedSkipped.push({ toolkit: s.toolkit, owner: s.ownerUserId });
+          continue;
+        }
+        sharedByToolkit.set(s.toolkit, s.id);
+      }
+
+      const connectedAccountsCfg: Record<string, string[]> = {};
+      for (const tk of requestedToolkits) {
+        const accountId = ownByToolkit.get(tk) ?? sharedByToolkit.get(tk);
+        if (accountId) connectedAccountsCfg[tk] = [accountId];
+      }
+
+      // The toolkit allowlist is preserved AS REQUESTED, even when we have
+      // no connected-account binding for some entries. This is the fix for
+      // the "Session Restriction] Toolkit 'X' is not allowed for this
+      // session" failure: previously, when no account was found we'd let
+      // the toolkit silently drop out, and Composio's session would refuse
+      // any subsequent operation against it. Now the toolkit is allowed,
+      // just unconnected — and `COMPOSIO_MANAGE_CONNECTIONS` works
+      // normally to authorize a new account.
+      const scopedToolkits = requestedToolkits.slice();
+
+      // The tool router session is what backs hosted MCP.
+      //
+      // manageConnections — re-enabled (was previously hard-off). This puts
+      // OAuth-initiation meta tools back in the agent's MCP surface so an
+      // agent that genuinely needs a connection it doesn't have can request
+      // one. The callbackUrl points at our /api/composio/connect/callback
+      // endpoint so we can stamp the owner / apply tier policy / dedupe
+      // against existing connections. Without manage-connections, the only
+      // way to ever add a new account is through the dashboard, which we
+      // also still support.
+      //
+      // workbench.enable=false: we already have our own sandbox/exec story.
+      // Disabling cuts ~3 noise tools from every session.
+      //
+      // preload.tools='all' (SDK 0.10.0+): instead of the agent having to
+      // call COMPOSIO_SEARCH_TOOLS → COMPOSIO_MULTI_EXECUTE_TOOL for every
+      // operation, the actual toolkit tools (e.g. GOOGLESHEETS_SEARCH_SPREADSHEETS)
+      // get loaded directly into MCP tools/list. Agents can name them directly.
+      // Requires a positive toolkit filter, which we already enforce above.
+      const callbackUrl = buildCallbackUrl();
+      const buildCfg = (cAccounts: Record<string, string[]>) => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const cfg: any = {
+          manageConnections: callbackUrl
+            ? { enable: true, callbackUrl, waitForConnections: false }
+            : { enable: true, waitForConnections: false },
+          workbench:         { enable: false },
+        };
+        if (scopedToolkits.length > 0) {
+          cfg.toolkits = scopedToolkits;
+          cfg.preload  = { tools: 'all' };
+        }
+        if (Object.keys(cAccounts).length > 0) {
+          cfg.connectedAccounts = cAccounts;
+        }
+        return cfg;
+      };
+
+      // First attempt: with whatever bindings we believe are valid.
+      let session: unknown;
+      let appliedAccounts = connectedAccountsCfg;
+      try {
+        session = await client.create(userId, buildCfg(connectedAccountsCfg));
+      } catch (err) {
+        const msg = (err as Error).message || '';
+        // Self-heal: if Composio rejected one or more `ca_xxx` IDs as not
+        // belonging to this user, parse them out, drop those bindings, and
+        // retry once. This prevents one bad binding (e.g. a stale shared
+        // account whose owner got renamed) from taking down the whole
+        // session for unrelated toolkits.
+        if (msg.includes('ToolRouterV2_InvalidConnectedAccountIds') || msg.includes('Could not find connected account')) {
+          const badIds = Array.from(new Set(
+            (msg.match(/ca_[A-Za-z0-9_-]+/g) ?? []),
+          ));
+          if (badIds.length === 0) throw err;
+          const trimmed: Record<string, string[]> = {};
+          const dropped: string[] = [];
+          for (const [tk, ids] of Object.entries(connectedAccountsCfg)) {
+            const keep = ids.filter(id => !badIds.includes(id));
+            if (keep.length > 0) trimmed[tk] = keep;
+            else dropped.push(tk);
+          }
+          logger.warn('Composio: invalid connected-account binding(s), retrying without them', {
+            userId,
+            badIds,
+            droppedToolkits: dropped,
+          });
+          session = await client.create(userId, buildCfg(trimmed));
+          appliedAccounts = trimmed;
+        } else {
+          throw err;
+        }
+      }
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const mcp = (session as any).mcp;
       if (!mcp?.url || !mcp?.headers) {
@@ -93,11 +344,23 @@ export async function getComposioMcp(
       const endpoint: CachedSession = {
         url:       String(mcp.url),
         headers:   mcp.headers as Record<string, string>,
-        toolkits,
+        toolkits:  scopedToolkits.length > 0 ? scopedToolkits : null,
         expiresAt: Date.now() + config.composio.sessionTtlSec * 1000,
       };
       sessions.set(key, endpoint);
-      logger.info('Composio session created', { userId, toolkits, mcpUrl: endpoint.url });
+      logger.info('Composio session created', {
+        userId,
+        toolkitsRequested: toolkits,
+        toolkitsApplied:   scopedToolkits.length > 0 ? scopedToolkits : '(all)',
+        ownAccounts:       Array.from(ownByToolkit.keys()),
+        sharedAccounts:    Array.from(sharedByToolkit.keys()),
+        sharedSkipped:     sharedSkipped.length > 0 ? sharedSkipped : undefined,
+        connectedAccounts: Object.keys(appliedAccounts),
+        toolkitsWithoutBinding: scopedToolkits.filter(tk => !appliedAccounts[tk]),
+        preload:           scopedToolkits.length > 0 ? 'all' : 'none',
+        manageConnections: !!callbackUrl ? 'enabled (with callback)' : 'enabled (no callback URL set)',
+        mcpUrl:            endpoint.url,
+      });
       return endpoint;
     } finally {
       inflight.delete(key);
@@ -163,4 +426,36 @@ export function parseAgentToolkits(raw: string | null | undefined): string[] | n
   } catch {
     return null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Connection-management stubs
+// ---------------------------------------------------------------------------
+//
+// The dashboard's Composio connections page calls these three functions to
+// delete an account, list available auth configs, and start an OAuth flow.
+// The page isn't wired into the nav yet — these stubs exist so the dashboard
+// routes type-check and return an honest 501-style error if anyone hits them
+// before the real SDK calls are implemented.
+//
+// When you're ready to wire the page in:
+//   - deleteConnectedAccount → composio.connectedAccounts.delete(id)
+//   - listAuthConfigs        → composio.authConfigs.list()
+//   - initiateConnection     → composio.connectedAccounts.initiate(...)
+// ---------------------------------------------------------------------------
+
+const NOT_IMPLEMENTED = 'composio connection-management not implemented yet';
+
+export async function deleteConnectedAccount(_id: string): Promise<void> {
+  throw new Error(NOT_IMPLEMENTED);
+}
+
+export async function listAuthConfigs(): Promise<Array<{ id: string; name: string; toolkit: string }>> {
+  throw new Error(NOT_IMPLEMENTED);
+}
+
+export async function initiateConnection(
+  _opts: { userId: string; authConfigId: string }
+): Promise<{ redirectUrl: string; accountId: string }> {
+  throw new Error(NOT_IMPLEMENTED);
 }

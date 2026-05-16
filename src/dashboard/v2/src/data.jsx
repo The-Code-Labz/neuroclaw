@@ -4,6 +4,7 @@ const NAV = [
     { id: 'overview', label: 'Overview', icon: 'overview' },
     { id: 'chat',     label: 'Chat',     icon: 'chat' },
     { id: 'agents',   label: 'Agents',   icon: 'agents' },
+    { id: 'canvas',   label: 'Canvas',   icon: 'canvas' },
     { id: 'neurolab', label: 'NeuroLab', icon: 'para' },
     { id: 'tasks',    label: 'Tasks',    icon: 'tasks' },
     { id: 'sessions', label: 'Sessions', icon: 'sessions' },
@@ -32,6 +33,7 @@ const NAV = [
     { id: 'logs',     label: 'Logs',       icon: 'logs' },
     { id: 'approvals',label: 'Approvals',  icon: 'shield' },
     { id: 'settings', label: 'Settings',   icon: 'settings' },
+    { id: 'secrets',  label: 'Secrets',    icon: 'key' },
     { id: 'docs',     label: 'Docs',       icon: 'docs' },
   ]},
 ];

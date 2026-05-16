@@ -49,13 +49,8 @@ async function autoAssign(title: string, description?: string): Promise<string |
   const decision = await classifyRoute(query, candidates);
   if (!decision) return undefined;
 
-  logHive(
-    'task_created',
-    `Task "${title}" auto-assigned to ${decision.agent.name} (${Math.round(decision.confidence * 100)}%) — ${decision.reason}`,
-    decision.agent.id,
-    { title, confidence: decision.confidence },
-  );
-  logger.info('Task auto-assigned', { title, agent: decision.agent.name, confidence: decision.confidence });
+  logHive('task_created', `task-mgr: Task "${title}" auto-assigned to ${decision.agent.name} (${Math.round(decision.confidence * 100)}%) — ${decision.reason}`, decision.agent.id, { title, confidence: decision.confidence });
+  logger.info('task-mgr: auto-assigned', { title, agent: decision.agent.name, confidence: decision.confidence });
   return decision.agent.id;
 }
 
@@ -127,7 +122,7 @@ export async function createTask(
   );
   logAudit('task_created', 'task', id, { title, agentId: resolvedAgentId, projectId });
   if (!opts.agentId && resolvedAgentId) {
-    logHive('task_created', `Task "${title}" created and auto-assigned`, resolvedAgentId, { taskId: id });
+    logHive('task_created', `task-mgr: Task "${title}" created and auto-assigned`, resolvedAgentId, { taskId: id });
   }
   return db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as AppTask;
 }
@@ -187,7 +182,7 @@ export function updateTask(
   getDb().prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE id = ?`).run(...params);
   logAudit('task_updated', 'task', id, fields);
   if (fields.status) {
-    logHive('task_updated', `Task status → ${fields.status}`, undefined, { taskId: id, status: fields.status });
+    logHive('task_updated', `task-mgr: Task status → ${fields.status}`, undefined, { taskId: id, status: fields.status });
   }
 
   if (fields.status === 'review') {
@@ -201,7 +196,7 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
   try {
     verdict = await runHoldoutReview(task);
   } catch (err) {
-    logger.warn('holdout-reviewer: unexpected error (fail-open)', { taskId: id, err: String(err) });
+    logger.warn('task-mgr: holdout-reviewer unexpected error (fail-open)', { taskId: id, err: String(err) });
     updateTask(id, { status: 'done' });
     return;
   }
@@ -254,7 +249,7 @@ export function getTasks(
  *  can be restored or referenced by historical audit log entries. */
 export function archiveTask(id: string, archivedBy?: string | null): void {
   updateTask(id, { archived: true, archived_by: archivedBy ?? null });
-  logHive('task_updated', `Task archived`, undefined, { taskId: id, archived: true });
+  logHive('task_updated', `task-mgr: Task archived`, undefined, { taskId: id, archived: true });
 }
 
 // TODO [task queue workers]: When status → 'doing', push to BullMQ/Redis for async execution

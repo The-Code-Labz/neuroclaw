@@ -18,9 +18,9 @@ export function getLangfuse(): Langfuse | null {
         flushInterval: 5000,
         release:       'neuroclaw-v1',
       });
-      logger.info('Langfuse connected', { host: cfg.host });
+      logger.info('langfuse: connected', { host: cfg.host });
     } catch (err) {
-      logger.warn('Langfuse init failed', { err });
+      logger.warn('langfuse: init failed', { err });
       return null;
     }
   }

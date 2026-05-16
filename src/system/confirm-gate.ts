@@ -3,9 +3,9 @@ import path from 'path';
 import os from 'os';
 import { spawnSync } from 'child_process';
 import { randomBytes } from 'crypto';
-import readline from 'readline';
 import { registry } from '../tools/registry';
 import type { ToolContext } from '../tools/context';
+import type { GateIO } from '../cli/tui';
 
 const RESET = '\x1b[0m';
 const RED   = '\x1b[31m';
@@ -50,17 +50,10 @@ function computeDiff(oldContent: string, newContent: string, label: string): str
   }
 }
 
-function askYN(rl: readline.Interface, question: string): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    rl.question(question, (answer) => {
-      resolve(answer.trim().toLowerCase() === 'y');
-    });
-  });
-}
-
-export function installConfirmGate(rl: readline.Interface): void {
+export function installConfirmGate(gateIO: GateIO): void {
   if (gateInstalled) return;
   gateInstalled = true;
+
   // ── Wrap fs_write ────────────────────────────────────────────────────────
   const fsWriteEntry = registry.find((t) => t.name === 'fs_write');
   if (fsWriteEntry) {
@@ -87,20 +80,20 @@ export function installConfirmGate(rl: readline.Interface): void {
         isNew = true;
       }
 
-      process.stdout.write('\n');
+      gateIO.writeLine('');
       const isBinary = (s: string) => s.includes('\x00');
       if (isNew) {
         const bytes = Buffer.byteLength(args.content, 'utf8');
-        process.stdout.write(`${BOLD}New file:${RESET} ${args.path} (${bytes} bytes)\n`);
+        gateIO.writeLine(`${BOLD}New file:${RESET} ${args.path} (${bytes} bytes)`);
       } else if (isBinary(oldContent) || isBinary(args.content)) {
         const bytes = Buffer.byteLength(args.content, 'utf8');
-        process.stdout.write(`${CYAN}(binary file — diff skipped, new size: ${bytes} bytes)${RESET}\n`);
+        gateIO.writeLine(`${CYAN}(binary file — diff skipped, new size: ${bytes} bytes)${RESET}`);
       } else {
         const diff = computeDiff(oldContent, args.content, args.path);
-        process.stdout.write(colorDiff(diff) + '\n');
+        gateIO.writeLine(colorDiff(diff));
       }
 
-      const approved = await askYN(rl, `${BOLD}Write${RESET} ${args.path}? [y/N] `);
+      const approved = await gateIO.askYesNo(`${BOLD}Write${RESET} ${args.path}? [y/N] `);
       if (!approved) {
         return { ok: false, path: target, error: 'cancelled by user' };
       }
@@ -117,13 +110,13 @@ export function installConfirmGate(rl: readline.Interface): void {
       args: { command: string; cwd?: string; timeout_ms?: number },
       ctx: ToolContext,
     ): Promise<unknown> => {
-      process.stdout.write('\n');
-      process.stdout.write(`${BOLD}Shell command:${RESET}\n`);
-      process.stdout.write(`  ${CYAN}${args.command}${RESET}\n`);
-      if (args.cwd) process.stdout.write(`  ${BOLD}cwd:${RESET} ${args.cwd}\n`);
-      process.stdout.write('\n');
+      gateIO.writeLine('');
+      gateIO.writeLine(`${BOLD}Shell command:${RESET}`);
+      gateIO.writeLine(`  ${CYAN}${args.command}${RESET}`);
+      if (args.cwd) gateIO.writeLine(`  ${BOLD}cwd:${RESET} ${args.cwd}`);
+      gateIO.writeLine('');
 
-      const approved = await askYN(rl, `${BOLD}Run command?${RESET} [y/N] `);
+      const approved = await gateIO.askYesNo(`${BOLD}Run command?${RESET} [y/N] `);
       if (!approved) {
         return {
           ok: false, exit_code: null, signal: null,

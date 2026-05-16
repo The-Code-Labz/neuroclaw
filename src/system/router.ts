@@ -60,12 +60,12 @@ export async function classifyRoute(
 
     const matched = candidates.find(a => a.name.toLowerCase() === (parsed.agentName ?? '').toLowerCase());
     if (!matched) {
-      logger.debug('Router: agent name not in candidates', { agentName: parsed.agentName });
+      logger.debug('router: agent name not in candidates', { agentName: parsed.agentName });
       return null;
     }
 
     if (parsed.confidence < config.routing.minConfidence) {
-      logger.debug('Router: confidence below threshold', { confidence: parsed.confidence, threshold: config.routing.minConfidence });
+      logger.debug('router: confidence below threshold', { confidence: parsed.confidence, threshold: config.routing.minConfidence });
       return null;
     }
 
@@ -86,7 +86,7 @@ export async function classifyRoute(
       lf.flushAsync().catch(() => {});
     }
 
-    logger.info('Router: classified', { to: matched.name, confidence: parsed.confidence, reason: parsed.reason });
+    logger.info('router: classified', { to: matched.name, confidence: parsed.confidence, reason: parsed.reason });
     return { agent: matched, confidence: parsed.confidence, reason: parsed.reason };
   } catch (err) {
     // Log failure to Langfuse
@@ -103,7 +103,7 @@ export async function classifyRoute(
       });
       lf.flushAsync().catch(() => {});
     }
-    logger.warn('Router: classification failed, falling back to Alfred', err instanceof Error ? err.message : err);
+    logger.warn('router: classification failed, falling back to Alfred', err instanceof Error ? err.message : err);
     return null;
   }
 }

@@ -1,6 +1,7 @@
 import { config } from '../config';
 import { callTool, listTools, type McpToolDefinition } from '../mcp/mcp-client';
 import { logger } from '../utils/logger';
+import { scrubForMemory } from '../broker/memoryScrub';
 
 // The live NeuroVault MCP is an Obsidian-style file-tree vault. Tools take
 // `vault_id` (UUID) + `path`. We translate the spec's note-DB shape into that
@@ -88,7 +89,7 @@ export async function resolveVaultId(nameOrId?: string): Promise<string> {
   const fallbackName = config.mcp.neurovaultDefaultVault || 'neuroclaw';
   const fallback = vaults.find(v => v.name.toLowerCase() === fallbackName.toLowerCase());
   if (fallback) {
-    logger.warn(`Vault: '${target}' not found, falling back to '${fallback.name}'`);
+    logger.warn(`vault: '${target}' not found, falling back to '${fallback.name}'`);
     return fallback.id;
   }
   throw new Error(`Vault: cannot resolve '${target}' or default '${fallbackName}'`);
@@ -268,6 +269,8 @@ export async function vaultReadNote(input: VaultReadInput): Promise<unknown> {
 export async function vaultCreateNote(input: VaultNoteCreate): Promise<VaultNoteRef> {
   const url = ensureEnabled();
   const vault_id = await resolveVaultId(input.vault);
+  // Broker scrubber pass — keep secret values out of NeuroVault writes.
+  input = { ...input, content: await scrubForMemory(input.content, { agent: input.agent, sessionId: input.sessionId }) };
   const basePath = input.path ?? defaultPathFor(input.type, input.title, { agent: input.agent, session: input.sessionId });
   // Try the canonical path first. If create_file errors with a file-exists-style
   // collision, retry once with a 4-char hash suffix as a final safety net.
@@ -279,14 +282,14 @@ export async function vaultCreateNote(input: VaultNoteCreate): Promise<VaultNote
     const msg = (err as Error).message;
     if (/exists?|already|conflict|duplicate/i.test(msg)) {
       const retryPath = basePath.replace(/\.md$/, '--' + shortHash(input.title, input.agent ?? '', input.sessionId ?? '') + '.md');
-      logger.warn('Vault: path collision; retrying with hash suffix', { from: basePath, to: retryPath });
+      logger.warn('vault: path collision; retrying with hash suffix', { from: basePath, to: retryPath });
       result = await callTool(url, 'create_file', { vault_id, path: retryPath, content: input.content });
       path = retryPath;
     } else {
       throw err;
     }
   }
-  logger.info('Vault: note created', { vault_id, path, type: input.type, agent: input.agent });
+  logger.info('vault: note created', { vault_id, path, type: input.type, agent: input.agent });
   return { note_id: path, vault_id, raw: result };
 }
 
@@ -294,12 +297,13 @@ export async function vaultUpsertNote(input: VaultNoteCreate): Promise<VaultNote
   const url = ensureEnabled();
   const vault_id = await resolveVaultId(input.vault);
   const path = input.path ?? defaultPathFor(input.type, input.title, { agent: input.agent, session: input.sessionId });
+  const scrubbedContent = await scrubForMemory(input.content, { agent: input.agent, sessionId: input.sessionId });
   const result = await callTool(url, 'upsert_file', {
     vault_id,
     path,
-    content: input.content,
+    content: scrubbedContent,
   });
-  logger.info('Vault: note upserted', { vault_id, path, type: input.type });
+  logger.info('vault: note upserted', { vault_id, path, type: input.type });
   return { note_id: path, vault_id, raw: result };
 }
 
@@ -308,17 +312,22 @@ export async function vaultUpdateNote(input: VaultNoteUpdate): Promise<VaultNote
   const vault_id = await resolveVaultId(input.vault);
   const path = input.note_id;
   let raw: unknown = null;
+  // Broker scrubber pass — applied to whichever update field is set.
+  const ctx = { sessionId: undefined as string | undefined };
   if (typeof input.updates.content === 'string') {
-    raw = await callTool(url, 'upsert_file', { vault_id, path, content: input.updates.content });
+    const c = await scrubForMemory(input.updates.content, ctx);
+    raw = await callTool(url, 'upsert_file', { vault_id, path, content: c });
   }
   if (typeof input.updates.append === 'string') {
-    raw = await callTool(url, 'append_file', { vault_id, path, content: input.updates.append });
+    const c = await scrubForMemory(input.updates.append, ctx);
+    raw = await callTool(url, 'append_file', { vault_id, path, content: c });
   }
   if (typeof input.updates.prepend === 'string') {
-    raw = await callTool(url, 'prepend_file', { vault_id, path, content: input.updates.prepend });
+    const c = await scrubForMemory(input.updates.prepend, ctx);
+    raw = await callTool(url, 'prepend_file', { vault_id, path, content: c });
   }
   if (raw === null) throw new Error('vaultUpdateNote: provide updates.content/append/prepend');
-  logger.info('Vault: note updated', { vault_id, path });
+  logger.info('vault: note updated', { vault_id, path });
   return { note_id: path, vault_id, raw };
 }
 
@@ -350,7 +359,7 @@ export async function vaultDeleteFile(input: { vault?: string; path: string }): 
   const url = ensureEnabled();
   const vault_id = await resolveVaultId(input.vault);
   const result = await callTool(url, 'delete_file', { vault_id, path: input.path });
-  logger.info('Vault: file deleted', { vault_id, path: input.path });
+  logger.info('vault: file deleted', { vault_id, path: input.path });
   return result;
 }
 

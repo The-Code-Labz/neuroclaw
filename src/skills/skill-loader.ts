@@ -291,8 +291,35 @@ export function getSkill(name: string): SkillRecord | null {
 /**
  * Build a markdown block to append to an agent's system prompt. Returns ''
  * when no skills are passed or none of them are loadable.
+ *
+ * Minimum-Effective-Dose (MED) tier shaping — `opts.tier` controls how much
+ * scaffolding wraps each skill body:
+ *
+ *   • 'pinned' | 'auto' | 'high' | undefined → no scaffolding. Frontier models
+ *     (Opus, Sonnet 4.5, GPT-5, Gemini 2.5 Pro, …) read raw skill bodies and
+ *     route on their own. Anything extra is noise that crowds reasoning.
+ *
+ *   • 'mid' → light routing hint: each skill gets a one-line "**Use when:**"
+ *     header derived from its description. Helps mid-tier models (Sonnet 3.5,
+ *     GPT-4.1, Haiku 3.5) pick the right skill without over-constraining.
+ *
+ *   • 'low' → explicit routing scaffolding: prepends a one-paragraph router
+ *     instruction telling the model to match user intent against the
+ *     **Triggers** list and follow the matched skill's steps verbatim. Designed
+ *     for Haiku / 4o-mini / local 8B models that need hand-holding.
+ *
+ * Backward-compatible: callers passing only `names` get the legacy (frontier)
+ * behavior unchanged.
  */
-export function buildSkillsBlock(names: string[] | null | undefined): string {
+export interface BuildSkillsBlockOptions {
+  /** Agent's model tier. See module docstring for behavior per tier. */
+  tier?: 'pinned' | 'auto' | 'low' | 'mid' | 'high' | string | null | undefined;
+}
+
+export function buildSkillsBlock(
+  names: string[] | null | undefined,
+  opts: BuildSkillsBlockOptions = {},
+): string {
   if (!names || names.length === 0) return '';
   const found: SkillRecord[] = [];
   const missing: string[] = [];
@@ -302,11 +329,36 @@ export function buildSkillsBlock(names: string[] | null | undefined): string {
   }
   if (found.length === 0 && missing.length === 0) return '';
 
+  // Normalize tier. Anything we don't recognize is treated as frontier — we'd
+  // rather be invisible than wrong.
+  const tier = (opts.tier ?? 'pinned').toString().toLowerCase();
+  const lowTier = tier === 'low';
+  const midTier = tier === 'mid';
+
   const lines: string[] = ['', '---', '## Active skills'];
+
+  // Low-tier router preamble. One short paragraph — anything longer becomes
+  // noise that small models start narrating instead of acting on.
+  if (lowTier && found.length > 0) {
+    lines.push('');
+    lines.push(
+      '> **Skill router:** before answering, scan the **Triggers** of each skill below. ' +
+      'If the user\'s request matches one, follow that skill\'s steps verbatim. ' +
+      'If two skills could match, pick the one with the more specific trigger. ' +
+      'If none match, answer normally without invoking a skill.',
+    );
+  }
+
   for (const s of found) {
     lines.push('');
     lines.push(`### Skill: ${s.name}`);
-    if (s.description) lines.push(`_${s.description}_`);
+    // Mid/low tiers get a "Use when" line above the italic description so the
+    // router signal is visually distinct from the descriptive text.
+    if ((midTier || lowTier) && s.description) {
+      lines.push(`**Use when:** ${s.description}`);
+    } else if (s.description) {
+      lines.push(`_${s.description}_`);
+    }
     if (s.triggers.length) lines.push(`**Triggers:** ${s.triggers.join(', ')}`);
     if (s.tools.length)    lines.push(`**Allowed tools:** ${s.tools.join(', ')}`);
     if (s.scripts.length)  lines.push(`**Scripts:** ${s.scripts.join(', ')} — call via \`run_skill_script(skill_name="${s.name}", script="<filename>", args=[...])\`.`);
@@ -550,6 +602,26 @@ export function resolveEffectiveSkillNames(declared: string[]): string[] {
   const out = [...declared];
   for (const n of getAlwaysOnSkillNames()) {
     if (!set.has(n)) { set.add(n); out.push(n); }
+  }
+  return out;
+}
+
+/** Same as resolveEffectiveSkillNames, but also returns whether each name came
+ *  from the agent's declared list or was forced in via always_on. The caller
+ *  uses this to write accurate per-injection telemetry. */
+export interface EffectiveSkill {
+  name:   string;
+  source: 'declared' | 'always_on';
+}
+
+export function resolveEffectiveSkillsDetailed(declared: string[]): EffectiveSkill[] {
+  const declaredSet = new Set(declared);
+  const out: EffectiveSkill[] = declared.map(n => ({ name: n, source: 'declared' as const }));
+  for (const n of getAlwaysOnSkillNames()) {
+    if (!declaredSet.has(n)) {
+      declaredSet.add(n);
+      out.push({ name: n, source: 'always_on' as const });
+    }
   }
   return out;
 }

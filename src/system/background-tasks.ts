@@ -39,7 +39,7 @@ export function createBackgroundTask(
     startedAt: new Date(),
   };
   tasks.set(id, task);
-  logger.info('Background task started', { taskId: id, agentName });
+  logger.info('bg-tasks: task started', { taskId: id, agentName });
   return task;
 }
 
@@ -55,14 +55,14 @@ export function completeBackgroundTask(
   task.result = result;
   task.completedAt = new Date();
   
-  logger.info('Background task completed', { taskId, agentName: task.agentName, chars: result.length });
+  logger.info('bg-tasks: task completed', { taskId, agentName: task.agentName, chars: result.length });
 
   // Auto-deactivate temp agent after task completion
   if (deactivateAgentAfter) {
     const deactivateResult = deactivateAgent(task.agentId);
     if (deactivateResult.ok) {
-      logHive('agent_deactivated', `Temp agent "${task.agentName}" auto-deactivated after task completion`, task.agentId);
-      logger.info('Temp agent deactivated after task', { agentId: task.agentId, agentName: task.agentName });
+      logHive('agent_deactivated', `bg-tasks: Temp agent "${task.agentName}" auto-deactivated after task completion`, task.agentId);
+      logger.info('bg-tasks: temp agent deactivated after task', { agentId: task.agentId, agentName: task.agentName });
     }
   }
 
@@ -78,11 +78,11 @@ export function failBackgroundTask(taskId: string, error: string): void {
   task.error = error;
   task.completedAt = new Date();
   
-  logger.error('Background task failed', { taskId, agentName: task.agentName, error });
+  logger.error('bg-tasks: task failed', { taskId, agentName: task.agentName, error });
 
   // Still deactivate on failure
   deactivateAgent(task.agentId);
-  logHive('agent_deactivated', `Temp agent "${task.agentName}" deactivated after task failure`, task.agentId);
+  logHive('agent_deactivated', `bg-tasks: Temp agent "${task.agentName}" deactivated after task failure`, task.agentId);
 
   taskEvents.emit('task_failed', task);
 }

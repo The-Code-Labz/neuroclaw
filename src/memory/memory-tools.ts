@@ -8,7 +8,7 @@ import {
   indexMemory, attachVaultNote, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
 import { initialSalience, clamp01 } from './memory-scorer';
-import { retrieve, type CategorizedRetrieval, type RetrievalHit } from './memory-retriever';
+import { retrieve, type CategorizedRetrieval } from './memory-retriever';
 import {
   vaultSearch, vaultCreateNote, formatVaultNoteContent, type VaultNoteSpec,
 } from './vault-client';
@@ -194,33 +194,20 @@ export async function buildMemoryContextBlock(opts: {
   }
   if (result.total === 0) return '';
 
-  // Filter by relevance score. High-importance memories bypass the threshold
-  // so critical stored facts are never silently dropped even when they aren't
-  // semantically close to the current query.
-  const minScore = config.memory.preinjectMinScore;
-  const passes = (h: RetrievalHit) => h.score >= minScore || (h.raw?.importance ?? 0) >= 0.9;
-
-  const procedures  = result.procedures.filter(passes);
-  const insights    = result.insights.filter(passes);
-  const preferences = result.preferences.filter(passes);
-  const memory      = result.memory.filter(passes);
-
-  if (procedures.length + insights.length + preferences.length + memory.length === 0) return '';
-
   const lines: string[] = ['', '---', '## Relevant long-term memory'];
-  const groups: { label: string; arr: RetrievalHit[] }[] = [
-    { label: 'Procedures',  arr: procedures  },
-    { label: 'Insights',    arr: insights    },
-    { label: 'Preferences', arr: preferences },
-    { label: 'Other',       arr: memory      },
+  const groupBy: { label: string; key: keyof typeof result }[] = [
+    { label: 'Procedures',  key: 'procedures' },
+    { label: 'Insights',    key: 'insights' },
+    { label: 'Preferences', key: 'preferences' },
+    { label: 'Other',       key: 'memory' },
   ];
-  for (const g of groups) {
-    if (g.arr.length === 0) continue;
+  for (const g of groupBy) {
+    const arr = (result[g.key] as Array<{ title: string; summary: string; vault_path?: string | null }> | undefined) ?? [];
+    if (arr.length === 0) continue;
     lines.push('');
     lines.push(`### ${g.label}`);
-    for (const h of g.arr) {
-      const where = h.vault_path ? ` _(${h.vault_path})_` : '';
-      lines.push(`- **${h.title}** — ${(h.summary || '').slice(0, 240)}${where}`);
+    for (const h of arr) {
+      lines.push(`- **${h.title}** — ${(h.summary || '').slice(0, 160)}`);
     }
   }
   lines.push('');

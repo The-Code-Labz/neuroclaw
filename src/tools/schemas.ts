@@ -55,6 +55,23 @@ export const notifyUserShape = {
 };
 export const notifyUserSchema = z.object(notifyUserShape);
 
+// Send an inline image to the user as part of the current chat reply.
+// Either a base64 blob OR a remote URL — never both. The image is displayed
+// inline in the current agent bubble in both dashboard chat surfaces.
+export const sendImageToUserShape = {
+  base64:    z.string().optional()
+                       .describe('Raw base64-encoded image bytes (no data: prefix). Use when you produced the image yourself (e.g. from browserless_screenshot). Provide either this OR url, not both.'),
+  url:       z.string().url().optional()
+                       .describe('Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide either this OR base64, not both.'),
+  mime_type: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']).optional()
+                       .describe('MIME type. Required when passing base64. Determines the saved file extension. Defaults to image/png.'),
+  alt:       z.string().optional()
+                       .describe('Short description of the image (used as alt text and rendered as a caption in the markdown image tag). Strongly recommended for accessibility.'),
+  caption:   z.string().optional()
+                       .describe('Optional caption text shown below the image. Plain text — keep it short.'),
+};
+export const sendImageToUserSchema = z.object(sendImageToUserShape);
+
 export const assignTaskShape = {
   to:          z.string().describe('Agent name to assign the task to.'),
   title:       z.string(),
@@ -104,6 +121,12 @@ export const bashRunShape = {
   command:    z.string().describe('Full shell command (bash -lc).'),
   cwd:        z.string().optional(),
   timeout_ms: z.number().int().optional(),
+  // NC Broker (spec v3 §8.4): optional list of secret names to inject as env
+  // vars for the duration of the child process. Values are scrubbed from
+  // stdout/stderr before return. Agent must be in scope for every requested
+  // secret or the call is denied before the shell runs.
+  secrets:    z.array(z.string()).optional().describe('Broker secret names to inject as env vars (e.g. ["ORACLE_GITHUB_PAT"]).'),
+  purpose:    z.string().optional().describe('Why these secrets are needed (audit trail).'),
 };
 export const bashRunSchema = z.object(bashRunShape);
 
@@ -360,8 +383,8 @@ export const browserlessRunJsSchema = z.object(browserlessRunJsShape);
 export const scheduleJobShape = {
   name:                    z.string().describe('Human-readable job name'),
   schedule:                z.string().optional().describe('Cron expression e.g. "0 9 * * *". Omit for inbound-webhook-only jobs.'),
-  job_type:                z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow']).describe('Type of job to run'),
-  config:                  z.string().describe('JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}'),
+  job_type:                z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow', 'kestra_flow']).describe('Type of job to run'),
+  config:                  z.string().describe('JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}. kestra_flow: {namespace,flowId,inputs?,baseUrl?,apiKey?}'),
   description:             z.string().optional().describe('Optional human-readable description'),
   on_complete_webhook_url: z.string().optional().describe('URL to POST to after each successful run'),
   enable_inbound:          z.boolean().optional().describe('Generate an inbound webhook slug so external services can trigger this job'),
@@ -369,7 +392,7 @@ export const scheduleJobShape = {
 export const scheduleJobSchema = z.object(scheduleJobShape);
 
 export const listJobsShape = {
-  type:    z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow']).optional().describe('Filter by job type'),
+  type:    z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow', 'kestra_flow']).optional().describe('Filter by job type'),
   enabled: z.boolean().optional().describe('Filter by enabled status'),
 };
 export const listJobsSchema = z.object(listJobsShape);
@@ -421,3 +444,11 @@ export const getErrorTimelineShape = {
           .describe('How many hours back (default 24). Returns one bucket per hour.'),
 };
 export const getErrorTimelineSchema = z.object(getErrorTimelineShape);
+
+export const getAttachmentShape = {
+  id: z.string().describe('The attachment_id surfaced in the system context block. NOT the filename — the UUID after "attachment_id:".'),
+};
+export const getAttachmentSchema = z.object(getAttachmentShape);
+
+export const listAttachmentsShape = {};
+export const listAttachmentsSchema = z.object(listAttachmentsShape);

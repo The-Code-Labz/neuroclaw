@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { config } from './config';
 import { logger } from './utils/logger';
 import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
+import { runEvents, type RunTerminalEvent } from './system/event-bus';
 
 let db: Database.Database | null = null;
 
@@ -1012,14 +1013,18 @@ function runMigrations(database: Database.Database): void {
           last_heartbeat_at   TEXT,
           partial_output      TEXT,
           turn_number         INTEGER NOT NULL DEFAULT 0,
-          detached_at         TEXT
+          detached_at         TEXT,
+          delivery_target     TEXT,
+          delivered           INTEGER NOT NULL DEFAULT 0,
+          notify_attempts     INTEGER NOT NULL DEFAULT 0
         );
         INSERT INTO runs_v2
           SELECT id, session_id, parent_run_id, origin, initiating_agent_id,
                  user_message, final_output, status, is_multi_agent, step_count,
                  total_input_tokens, total_output_tokens, duration_ms, error_text,
                  started_at, ended_at,
-                 current_activity, last_heartbeat_at, partial_output, turn_number, detached_at
+                 current_activity, last_heartbeat_at, partial_output, turn_number, detached_at,
+                 delivery_target, delivered, notify_attempts
           FROM runs;
         DROP TABLE runs;
         ALTER TABLE runs_v2 RENAME TO runs;
@@ -2252,6 +2257,17 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   params.push(runId);
   try {
     getDb().prepare(`UPDATE runs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    // Notify delivery subscribers once the terminal state is committed.
+    // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
+    // Emitted inside the try so a failed UPDATE never fires a stale event.
+    const finalStatus = patch.status ?? 'done';
+    if (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped') {
+      try {
+        runEvents.emit('run:terminal', { runId, status: finalStatus } as RunTerminalEvent);
+      } catch {
+        // Event emission must never crash the chat path.
+      }
+    }
   } catch (err) {
     logger.warn('endRun: update failed', { runId, error: (err as Error).message });
   }

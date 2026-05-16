@@ -56,7 +56,7 @@ export interface BackupInfo {
 function ensureBackupDir(dir: string): void {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
-    logger.info('Created backup directory', { dir });
+    logger.info('db-backup: created backup dir', { dir });
   }
 }
 
@@ -90,7 +90,7 @@ export function performBackup(config: Partial<BackupConfig> = {}): BackupResult 
     const stats = fs.statSync(filepath);
     const durationMs = Date.now() - startTime;
 
-    logger.info('Database backup completed', {
+    logger.info('db-backup: completed', {
       filename,
       sizeBytes: stats.size,
       sizeMB: (stats.size / 1024 / 1024).toFixed(2),
@@ -115,7 +115,7 @@ export function performBackup(config: Partial<BackupConfig> = {}): BackupResult 
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    logger.error('Database backup failed', { error: errorMsg });
+    logger.error('db-backup: failed', { error: errorMsg });
     return {
       ok: false,
       error: errorMsg,
@@ -141,7 +141,7 @@ function pruneOldBackups(backupDir: string, retentionCount: number): void {
       const toDelete = files.slice(retentionCount);
       for (const file of toDelete) {
         fs.unlinkSync(file.path);
-        logger.info('Pruned old backup', { filename: file.name });
+        logger.info('db-backup: pruned old backup', { filename: file.name });
       }
       logAudit('db_backups_pruned', 'system', undefined, {
         deleted: toDelete.map(f => f.name),
@@ -149,7 +149,7 @@ function pruneOldBackups(backupDir: string, retentionCount: number): void {
       });
     }
   } catch (err) {
-    logger.warn('Failed to prune old backups', {
+    logger.warn('db-backup: failed to prune old backups', {
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -207,7 +207,7 @@ export function restoreBackup(backupFilename: string, config: Partial<BackupConf
     // Note: The database connection should be closed before this
     fs.copyFileSync(backupPath, DB_PATH);
 
-    logger.info('Database restored from backup', { from: backupFilename });
+    logger.info('db-backup: restored from backup', { from: backupFilename });
     logAudit('db_backup_restored', 'system', backupFilename, {
       preRestoreBackup: preRestoreBackup.filename,
     });
@@ -219,7 +219,7 @@ export function restoreBackup(backupFilename: string, config: Partial<BackupConf
     };
   } catch (err) {
     const errorMsg = err instanceof Error ? err.message : String(err);
-    logger.error('Database restore failed', { error: errorMsg, backup: backupFilename });
+    logger.error('db-backup: restore failed', { error: errorMsg, backup: backupFilename });
     return { ok: false, error: errorMsg };
   }
 }
@@ -270,7 +270,7 @@ export function startBackupScheduler(config: Partial<BackupConfig> = {}): void {
   const cfg = { ...DEFAULT_CONFIG, ...config };
 
   if (backupTimer) {
-    logger.warn('Backup scheduler already running — skipping duplicate start');
+    logger.warn('db-backup: scheduler already running — skipping duplicate start');
     return;
   }
 
@@ -278,7 +278,7 @@ export function startBackupScheduler(config: Partial<BackupConfig> = {}): void {
   if (cfg.backupOnStartup) {
     const result = performBackup(cfg);
     if (result.ok) {
-      logger.info('Startup backup completed', { filename: result.filename });
+      logger.info('db-backup: startup backup completed', { filename: result.filename });
     }
   }
 
@@ -288,7 +288,7 @@ export function startBackupScheduler(config: Partial<BackupConfig> = {}): void {
     performBackup(cfg);
   }, intervalMs);
 
-  logger.info('Database backup scheduler started', {
+  logger.info('db-backup: scheduler started', {
     intervalHours: cfg.intervalHours,
     retentionCount: cfg.retentionCount,
     backupDir: cfg.backupDir,
@@ -302,6 +302,6 @@ export function stopBackupScheduler(): void {
   if (backupTimer) {
     clearInterval(backupTimer);
     backupTimer = null;
-    logger.info('Backup scheduler stopped');
+    logger.info('db-backup: scheduler stopped');
   }
 }

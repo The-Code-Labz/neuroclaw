@@ -160,13 +160,13 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
   const transcript = msgs
     .map(m => `[${m.role}${m.agent_id ? ' · ' + m.agent_id.slice(0, 8) : ''}] ${m.content}`)
     .join('\n\n')
-    .slice(0, 16000);
+    .slice(0, 64000);
 
   const model = config.dream.model ?? config.memory.extractModel ?? config.voidai.model;
   try {
     const resp = await getClient().chat.completions.create({
       model,
-      max_tokens:      1200,
+      max_tokens:      4000,
       temperature:     0.2,
       response_format: { type: 'json_object' },
       messages: [
@@ -320,7 +320,7 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
   try {
     const resp = await getClient().chat.completions.create({
       model,
-      max_tokens:      900,
+      max_tokens:      3000,
       temperature:     0.3,
       response_format: { type: 'json_object' },
       messages: [
@@ -405,7 +405,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     errors,
   };
 
-  try { logHive('dream_cycle_start', `Dream cycle started (lookback ${config.dream.lookbackHours}h)`); } catch { /* best-effort */ }
+  try { logHive('dream_cycle_start', `dream: Dream cycle started (lookback ${config.dream.lookbackHours}h)`); } catch { /* best-effort */ }
   logger.info('dream-cycle: starting', { lookbackHours: config.dream.lookbackHours });
 
   try {
@@ -457,7 +457,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
         errors.push(`procedure write "${p.title}": ${(err as Error).message}`);
       }
     }
-    if (createdCount > 0) try { logHive('procedures_created', `${createdCount} procedure(s) extracted`, undefined, { count: createdCount }); } catch { /* best-effort */ }
+    if (createdCount > 0) try { logHive('procedures_created', `dream: ${createdCount} procedure(s) extracted`, undefined, { count: createdCount }); } catch { /* best-effort */ }
 
     let insightCreatedCount = 0;
     for (const i of aggInsights) {
@@ -481,7 +481,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
       }
     }
     if (createdCount + insightCreatedCount > 0) {
-      try { logHive('memories_created', `${createdCount + insightCreatedCount} memories created from analysis`, undefined, { procedures: createdCount, insights: insightCreatedCount }); } catch { /* best-effort */ }
+      try { logHive('memories_created', `dream: ${createdCount + insightCreatedCount} memories created from analysis`, undefined, { procedures: createdCount, insights: insightCreatedCount }); } catch { /* best-effort */ }
     }
 
     // Re-fetch memories after the writes so transform/dedupe see the new rows.
@@ -490,18 +490,18 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     // ── Step 3: transformation ─────────────────────────────────────
     const trans = transform(refreshed);
     result.output.memoriesPromoted = trans.promoted;
-    if (trans.promoted > 0) try { logHive('memories_promoted', `${trans.promoted} memories promoted (episodic → semantic/procedural)`, undefined, trans); } catch { /* best-effort */ }
+    if (trans.promoted > 0) try { logHive('memories_promoted', `dream: ${trans.promoted} memories promoted (episodic → semantic/procedural)`, undefined, trans); } catch { /* best-effort */ }
 
     // ── Step 4: dedupe ─────────────────────────────────────────────
     const refreshedAfterTransform = listMemoryIndex({ limit: 1000 });
     const dedup = dedupe(refreshedAfterTransform);
     result.output.memoriesMerged = dedup.merged;
-    if (dedup.merged > 0) try { logHive('memories_merged', `${dedup.merged} duplicate memories merged (semantic Jaccard)`, undefined, dedup); } catch { /* best-effort */ }
+    if (dedup.merged > 0) try { logHive('memories_merged', `dream: ${dedup.merged} duplicate memories merged (semantic Jaccard)`, undefined, dedup); } catch { /* best-effort */ }
 
     // ── Step 5: prune ──────────────────────────────────────────────
     const pr = prune();
     result.output.memoriesPruned = pr.pruned;
-    if (pr.pruned > 0) try { logHive('memories_pruned', `${pr.pruned} stale low-importance local memories pruned`, undefined, pr); } catch { /* best-effort */ }
+    if (pr.pruned > 0) try { logHive('memories_pruned', `dream: ${pr.pruned} stale low-importance local memories pruned`, undefined, pr); } catch { /* best-effort */ }
 
     // ── Step 6: next-day plan ──────────────────────────────────────
     const openTasks = bundle.tasks.filter(t => t.status === 'todo' || t.status === 'doing').map(t => t.title);
@@ -526,7 +526,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
         if (w.ok) {
           result.output.plansCreated = 1;
           if (w.vault_path) result.vaultPaths.plan = w.vault_path;
-          try { logHive('plan_created', `Next-day plan: ${plan.title}`, undefined, { vault_path: w.vault_path, priorities: plan.priorities.length, tasks: plan.tasks.length }); } catch { /* best-effort */ }
+          try { logHive('plan_created', `dream: Next-day plan: ${plan.title}`, undefined, { vault_path: w.vault_path, priorities: plan.priorities.length, tasks: plan.tasks.length }); } catch { /* best-effort */ }
         }
       } catch (err) {
         errors.push(`plan write: ${(err as Error).message}`);
@@ -553,7 +553,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     // ── Step 8: completion log ─────────────────────────────────────
     result.completedAt = new Date().toISOString();
     result.durationMs  = Date.now() - tStart;
-    try { logHive('dream_cycle_complete', `Dream cycle complete (${result.durationMs}ms)`, undefined, result); } catch { /* best-effort */ }
+    try { logHive('dream_cycle_complete', `dream: Dream cycle complete (${result.durationMs}ms)`, undefined, result); } catch { /* best-effort */ }
     logger.info('dream-cycle: complete', {
       durationMs:        result.durationMs,
       sessionsAnalyzed:  result.scope.sessionsAnalyzed,
@@ -571,7 +571,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     result.completedAt = new Date().toISOString();
     result.durationMs  = Date.now() - tStart;
     errors.push((err as Error).message);
-    try { logHive('dream_cycle_failed', `Dream cycle failed: ${(err as Error).message}`); } catch { /* best-effort */ }
+    try { logHive('dream_cycle_failed', `dream: Dream cycle failed: ${(err as Error).message}`); } catch { /* best-effort */ }
     logger.error('dream-cycle: failed', { error: (err as Error).message });
     return result;
   } finally {
@@ -611,7 +611,7 @@ function scheduleNext(): void {
 
 export function startDreamScheduler(): void {
   if (!config.dream.enabled) {
-    logger.info('Dream cycle: disabled (DREAM_ENABLED=false)');
+    logger.info('dream: disabled (DREAM_ENABLED=false)');
     return;
   }
   scheduleNext();

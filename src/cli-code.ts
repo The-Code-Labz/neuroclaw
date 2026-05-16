@@ -9,7 +9,6 @@ const CWD = process.cwd();
 process.env.EXEC_ROOT       = CWD;
 process.env.EXEC_DEFAULT_CWD = CWD;
 
-import readline from 'readline';
 import { chatStream } from './agent/alfred';
 import {
   createSession, getAgentByName, getAllAgents, logAudit,
@@ -23,9 +22,21 @@ import { installConfirmGate } from './system/confirm-gate';
 import {
   chatRemote, listAgentsRemote, checkRemoteConnection,
 } from './cli-code-remote';
+import { Tui, installGlobalHandlers } from './cli/tui';
 
 async function main(): Promise<void> {
   setCliMode(true);
+  installGlobalHandlers(logger);
+
+  // Subcommand dispatch — `nclaw doctor [...]` runs the diagnostic suite and
+  // exits without spinning up the chat TUI. Keep this above any TUI / agent
+  // initialisation so the doctor can run on systems where Alfred is missing
+  // or VOIDAI_API_KEY isn't set.
+  if (process.argv[2] === 'doctor') {
+    const { cli: doctorCli } = await import('./doctor');
+    const code = await doctorCli(process.argv.slice(3));
+    process.exit(code);
+  }
 
   const remoteUrl   = process.env.NEUROCLAW_URL?.trim();
   const remoteToken = process.env.NEUROCLAW_TOKEN?.trim();
@@ -39,25 +50,25 @@ async function main(): Promise<void> {
   const RESET_CLR = '\x1b[0m';
 
   const printBanner = (agentName: string, remote?: string): void => {
-    console.log('');
-    console.log(`  ${BOLD}${CYAN}nclaw${RESET_CLR}  ${DIM}·  code agent${RESET_CLR}`);
-    console.log('');
-    console.log(`  ${DIM}Working in:${RESET_CLR}  ${CWD}`);
-    if (remote) console.log(`  ${DIM}Remote:${RESET_CLR}      ${remote}`);
-    console.log(`  ${DIM}Agent:${RESET_CLR}       ${GREEN}${agentName}${RESET_CLR}`);
-    console.log('');
-    console.log(`  ${DIM}Type a task · /agent to switch · Ctrl+C to exit${RESET_CLR}`);
-    console.log('');
+    tui.writeOutput('');
+    tui.writeOutput(`  ${BOLD}${CYAN}nclaw${RESET_CLR}  ${DIM}\u00b7  code agent${RESET_CLR}`);
+    tui.writeOutput('');
+    tui.writeOutput(`  ${DIM}Working in:${RESET_CLR}  ${CWD}`);
+    if (remote) tui.writeOutput(`  ${DIM}Remote:${RESET_CLR}      ${remote}`);
+    tui.writeOutput(`  ${DIM}Agent:${RESET_CLR}       ${GREEN}${agentName}${RESET_CLR}`);
+    tui.writeOutput('');
+    tui.writeOutput(`  ${DIM}Type a task \u00b7 /agent to switch \u00b7 Ctrl+C to exit${RESET_CLR}`);
+    tui.writeOutput('');
   };
 
   if (!isRemote && !config.voidai.apiKey) {
-    logger.error('VOIDAI_API_KEY is not set. Copy .env.example → .env and add your key.');
+    logger.error('VOIDAI_API_KEY is not set. Copy .env.example \u2192 .env and add your key.');
     process.exit(1);
   }
 
   const alfred = isRemote ? null : getAgentByName('Alfred');
   if (!isRemote && !alfred) {
-    logger.error('Alfred agent not found — schema seed may have failed.');
+    logger.error('Alfred agent not found \u2014 schema seed may have failed.');
     process.exit(1);
   }
   if (!isRemote && alfred && !alfred.exec_enabled) {
@@ -69,9 +80,9 @@ async function main(): Promise<void> {
 
   const tree = scanTree(CWD);
   const extraSystemContext = [
-    '```',
+    '\u0060\u0060\u0060',
     tree,
-    '```',
+    '\u0060\u0060\u0060',
     '',
     'You are operating as a coding agent. The user is working in the directory shown above.',
     'Use fs_read, fs_write, fs_list, fs_search, and bash_run to complete their coding tasks.',
@@ -79,187 +90,184 @@ async function main(): Promise<void> {
     'When writing files, prefer targeted edits over full rewrites.',
   ].join('\n');
 
-  const sessionId = isRemote ? '' : createSession(alfred!.id, `Code CLI — ${CWD}`);
+  const sessionId = isRemote ? '' : createSession(alfred!.id, `Code CLI \u2014 ${CWD}`);
   if (!isRemote) logAudit('session_started', 'session', sessionId);
 
+  // ── TUI init ───────────────────────────────────────────────────────────────
+  const tui = new Tui(process.stdin, process.stdout);
+
   if (isRemote) {
-    process.stdout.write('  Connecting to server...');
+    tui.writeOutput('  Connecting to server...', { color: DIM });
     try {
       await checkRemoteConnection(remoteUrl!, remoteToken!);
-      process.stdout.write(' ok\n\n');
+      tui.writeOutput(' ok');
     } catch (e) {
-      process.stdout.write('\n');
-      console.error(`  ${(e as Error).message}`);
+      tui.writeOutput('', { color: RESET_CLR });
+      tui.writeOutput(`  ${(e as Error).message}`, { color: '\x1b[31m' });
       process.exit(1);
     }
   }
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-
-  if (!isRemote) installConfirmGate(rl);
+  // Install confirm gate using TUI's IO abstraction so prompts don't fight the chat UI.
+  const gateIO = tui.createGateIO();
+  if (!isRemote) installConfirmGate(gateIO);
 
   printBanner(currentAgent.name, isRemote ? remoteUrl : undefined);
 
-  const prompt = (): void => {
-    rl.question(`${DIM}›${RESET_CLR} `, (input) => {
-      const message = input.trim();
-      if (!message) { prompt(); return; }
+  // ── Conversation loop ────────────────────────────────────────────────────
+  tui.onSubmit(async (message) => {
+    if (!message) return;
 
-      if (message === '/agent') {
-        if (isRemote) {
-          process.stdout.write('  Loading agents...\n');
-          listAgentsRemote(remoteUrl!, remoteToken!)
-            .then((remoteAgents) => {
-              const active = remoteAgents.filter(a => a.status === 'active');
-              if (active.length === 0) {
-                console.log('  No active agents found.');
-                prompt();
-                return;
-              }
-              console.log('');
-              active.forEach((a, i) => {
-                const marker = a.id === currentAgent.id ? `${GREEN}▶${RESET_CLR}` : ' ';
-                console.log(`  ${marker} ${i + 1}. ${a.name}  ${DIM}(${a.role})${RESET_CLR}`);
-              });
-              console.log('');
-              rl.question(`  Select [1-${active.length}]: `, (ans) => {
-                const idx = parseInt(ans.trim(), 10) - 1;
-                if (idx >= 0 && idx < active.length) {
-                  currentAgent = active[idx];
-                  console.log(`\n  Switched to: ${GREEN}${currentAgent.name}${RESET_CLR}\n`);
-                } else {
-                  console.log('  Cancelled.\n');
-                }
-                prompt();
-              });
-            })
-            .catch((e: unknown) => {
-              const msg = e instanceof Error ? e.message : String(e);
-              if (msg === 'INVALID_TOKEN') {
-                console.error('  Invalid NEUROCLAW_TOKEN.');
-              } else {
-                console.error(`  Failed to fetch agents: ${msg}`);
-              }
-              prompt();
-            });
-          return;
+    // Echo what the user typed so the transcript reads like a conversation.
+    tui.echoUserMessage(message);
+
+    // ── /agent switch ──────────────────────────────────────────────────────
+    if (message === '/agent') {
+      tui.setStatus('thinking', 'listing agents...');
+      if (isRemote) {
+        try {
+          const remoteAgents = await listAgentsRemote(remoteUrl!, remoteToken!);
+          const active = remoteAgents.filter(a => a.status === 'active');
+          if (active.length === 0) {
+            tui.writeOutput('  No active agents found.');
+            return;
+          }
+          tui.writeOutput('');
+          active.forEach((a, i) => {
+            const marker = a.id === currentAgent.id ? `${GREEN}\u25b6${RESET_CLR}` : ' ';
+            tui.writeOutput(`  ${marker} ${i + 1}. ${a.name}  ${DIM}(${a.role})${RESET_CLR}`);
+          });
+          tui.writeOutput('');
+          const ans = await gateIO.askInput(`  Select [1-${active.length}]: `);
+          const idx = parseInt(ans.trim(), 10) - 1;
+          if (idx >= 0 && idx < active.length) {
+            currentAgent = active[idx];
+            tui.writeOutput(`\n  Switched to: ${GREEN}${currentAgent.name}${RESET_CLR}\n`);
+          } else {
+            tui.writeOutput('  Cancelled.\n');
+          }
+        } catch (e: unknown) {
+          const msg = e instanceof Error ? e.message : String(e);
+          if (msg === 'INVALID_TOKEN') {
+            tui.writeOutput('  Invalid NEUROCLAW_TOKEN.', { color: '\x1b[31m' });
+          } else {
+            tui.writeOutput(`  Failed to fetch agents: ${msg}`, { color: '\x1b[31m' });
+          }
         }
-
+      } else {
         const agents = getAllAgents().filter(a => a.status === 'active' && !a.temporary);
         if (agents.length === 0) {
-          console.log('  No active agents found.');
-          prompt();
+          tui.writeOutput('  No active agents found.');
           return;
         }
-        console.log('');
+        tui.writeOutput('');
         agents.forEach((a, i) => {
-          const marker = a.id === currentAgent.id ? `${GREEN}▶${RESET_CLR}` : ' ';
-          console.log(`  ${marker} ${i + 1}. ${a.name}  ${DIM}(${a.role})${RESET_CLR}`);
+          const marker = a.id === currentAgent.id ? `${GREEN}\u25b6${RESET_CLR}` : ' ';
+          tui.writeOutput(`  ${marker} ${i + 1}. ${a.name}  ${DIM}(${a.role})${RESET_CLR}`);
         });
-        console.log('');
-        rl.question(`  Select [1-${agents.length}]: `, (ans) => {
-          const idx = parseInt(ans.trim(), 10) - 1;
-          if (idx >= 0 && idx < agents.length) {
-            currentAgent = agents[idx];
-            console.log(`\n  Switched to: ${GREEN}${currentAgent.name}${RESET_CLR}\n`);
-          } else {
-            console.log('  Cancelled.\n');
-          }
-          prompt();
-        });
-        return;
+        tui.writeOutput('');
+        const ans = await gateIO.askInput(`  Select [1-${agents.length}]: `);
+        const idx = parseInt(ans.trim(), 10) - 1;
+        if (idx >= 0 && idx < agents.length) {
+          currentAgent = agents[idx];
+          tui.writeOutput(`\n  Switched to: ${GREEN}${currentAgent.name}${RESET_CLR}\n`);
+        } else {
+          tui.writeOutput('  Cancelled.\n');
+        }
       }
+      tui.setStatus('idle');
+      return;
+    }
 
-      dispatchSlash(message, {
+    // ── Slash commands ───────────────────────────────────────────────────
+    let slashHandled = false;
+    try {
+      slashHandled = await dispatchSlash(message, {
         sessionId,
         surface: 'cli',
-        reply: (text) => console.log(text),
-      })
-        .then((slashHandled) => {
-          if (slashHandled) { prompt(); return; }
+        reply: (text) => tui.writeOutput(text),
+      });
+    } catch { /* ignore */ }
+    if (slashHandled) return;
 
-          if (isRemote) {
-            process.stdout.write(`\n${GREEN}${currentAgent.name}${RESET_CLR} › `);
-            let finalText = '';
+    // ── Chat ─────────────────────────────────────────────────────────────
+    if (isRemote) {
+      tui.setStatus('thinking');
+      tui.beginAssistantStream(currentAgent.name, GREEN);
+      let finalText = '';
 
-            chatRemote({
-              url:       remoteUrl!,
-              token:     remoteToken!,
-              message,
-              sessionId: remoteSessionId,
-              agentId:   currentAgent.id || undefined,
-              context:   extraSystemContext,
-              onChunk:   (chunk) => { finalText += chunk; process.stdout.write(chunk); },
-              onSession: (sid)   => { remoteSessionId = sid; },
-            })
-              .then(() => {
-                process.stdout.write('\n\n');
-                prompt();
-              })
-              .catch((err: unknown) => {
-                const msg = err instanceof Error ? err.message : String(err);
-                process.stdout.write('\n\n');
-                if (msg === 'INVALID_TOKEN') {
-                  console.error('  Invalid NEUROCLAW_TOKEN.');
-                } else {
-                  console.error(`  Error: ${msg}`);
-                }
-                prompt();
-              });
+      try {
+        await chatRemote({
+          url:       remoteUrl!,
+          token:     remoteToken!,
+          message,
+          sessionId: remoteSessionId,
+          agentId:   currentAgent.id || undefined,
+          context:   extraSystemContext,
+          onChunk:   (chunk) => { finalText += chunk; tui.writeStreamChunk(chunk); },
+          onSession: (sid)   => { remoteSessionId = sid; },
+        });
+        tui.endAssistantStream();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        tui.endAssistantStream();
+        if (msg === 'INVALID_TOKEN') {
+          tui.writeOutput('  Invalid NEUROCLAW_TOKEN.', { color: '\x1b[31m' });
+        } else {
+          tui.writeOutput(`  Error: ${msg}`, { color: '\x1b[31m' });
+        }
+      } finally {
+        tui.setStatus('idle');
+      }
+    } else {
+      const runId = startRun({
+        origin:            'code_cli',
+        sessionId,
+        initiatingAgentId: currentAgent.id,
+        userMessage:       message,
+      });
 
-          } else {
-            const runId = startRun({
-              origin:            'code_cli',
-              sessionId,
-              initiatingAgentId: currentAgent.id,
-              userMessage:       message,
-            });
+      tui.setStatus('thinking');
+      tui.beginAssistantStream(currentAgent.name, GREEN);
+      let finalText = '';
 
-            process.stdout.write(`\n${GREEN}${currentAgent.name}${RESET_CLR} › `);
-            let finalText = '';
-
-            chatStream(
-              message,
-              sessionId,
-              (chunk) => { finalText += chunk; process.stdout.write(chunk); },
-              currentAgent.system_prompt ?? '',
-              currentAgent.id,
-              undefined,
-              undefined,
-              extraSystemContext,
-              runId,
-            )
-              .then(() => {
-                endRun(runId, { status: 'done', final_output: finalText });
-                process.stdout.write('\n\n');
-                prompt();
-              })
-              .catch((err: unknown) => {
-                const msg = err instanceof Error ? err.message : String(err);
-                endRun(runId, { status: 'error', error_text: msg });
-                process.stdout.write('\n\n');
-                if (/api.?key/i.test(msg)) {
-                  console.error('  Invalid API key — check VOIDAI_API_KEY in .env');
-                } else if (msg.includes('500')) {
-                  console.error('  VoidAI returned HTTP 500 — check API key or IP bans.');
-                } else {
-                  console.error(`  Error: ${msg}`);
-                }
-                prompt();
-              });
-          }
-        })
-        .catch(() => prompt());
-    });
-  };
-
-  rl.on('close', () => {
-    if (!isRemote) logAudit('session_ended', 'session', sessionId);
-    console.log('\n  Goodbye.');
-    process.exit(0);
+      try {
+        await chatStream(
+          message,
+          sessionId,
+          (chunk) => { finalText += chunk; tui.writeStreamChunk(chunk); },
+          currentAgent.system_prompt ?? '',
+          currentAgent.id,
+          undefined,
+          undefined,
+          extraSystemContext,
+          runId,
+        );
+        endRun(runId, { status: 'done', final_output: finalText });
+        tui.endAssistantStream();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        endRun(runId, { status: 'error', error_text: msg });
+        tui.endAssistantStream();
+        if (/api.?key/i.test(msg)) {
+          tui.writeOutput('  Invalid API key \u2014 check VOIDAI_API_KEY in .env', { color: '\x1b[31m' });
+        } else if (msg.includes('500')) {
+          tui.writeOutput('  VoidAI returned HTTP 500 \u2014 check API key or IP bans.', { color: '\x1b[31m' });
+        } else {
+          tui.writeOutput(`  Error: ${msg}`, { color: '\x1b[31m' });
+        }
+      } finally {
+        tui.setStatus('idle');
+      }
+    }
   });
 
-  prompt();
+  tui.onClose(() => {
+    if (!isRemote) logAudit('session_ended', 'session', sessionId);
+    tui.writeOutput('\n  Goodbye.', { color: DIM });
+  });
+
+  tui.start('›');
 }
 
 main().catch((err) => {

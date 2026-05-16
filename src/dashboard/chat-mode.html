@@ -101,6 +101,11 @@ html,body{height:100%;background:var(--bg-dark);color:var(--text);font-family:va
 .cm-md th{background:rgba(217,123,94,.1);color:var(--accent)}
 .cm-md blockquote{border-left:3px solid var(--accent);padding-left:10px;color:var(--text-muted);margin:6px 0;font-style:italic}
 .cm-md a{color:var(--accent-2);text-decoration:underline}
+.cm-md img{max-width:100%;max-height:480px;border-radius:6px;border:1px solid var(--border-input);display:block;margin:6px 0}
+.cm-agent-imgs{display:flex;flex-direction:column;gap:6px;margin:6px 0 8px}
+.cm-agent-img-wrap{display:flex;flex-direction:column;gap:2px}
+.cm-agent-img{max-width:100%;max-height:480px;border-radius:6px;border:1px solid var(--border-input);display:block}
+.cm-agent-img-cap{font-family:var(--mono);font-size:10px;color:var(--text-muted);opacity:.85}
 .copy-btn{position:absolute;top:6px;right:8px;background:rgba(255,240,210,.08);border:1px solid rgba(255,240,210,.15);border-radius:4px;color:var(--text-dim);font-size:10px;padding:2px 7px;cursor:pointer;font-family:var(--display)}
 .copy-btn:hover{background:rgba(255,240,210,.14);color:var(--text-muted)}
 /* Cursor */
@@ -321,6 +326,9 @@ const ChatMode = () => {
   const fileRef      = useRef(null);
   const skipRef      = useRef(null);
   const taRef        = useRef(null);
+  // Sticky-bottom: follow stream while user is at the bottom, release when
+  // they scroll up to read history. See page-chat.jsx for the same pattern.
+  const stickRef     = useRef(true);
 
   // ── Bootstrap ───────────────────────────────────────────────────────────
   useEffect(() => {
@@ -370,9 +378,26 @@ const ChatMode = () => {
   }, [activeSession]);
 
   // ── Auto-scroll ──────────────────────────────────────────────────────────
+  // Keyed on `messages` (not just length) so streamed token updates re-pin to
+  // bottom. Respects the stickRef so the user can scroll up without being
+  // dragged back. Without this, a long streaming reply would grow past the
+  // viewport and look like the stream had stopped.
   useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [messages.length, streaming]);
+    const el = scrollRef.current;
+    if (!el) return;
+    if (stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [messages, streaming]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const onScroll = () => {
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      stickRef.current = distanceFromBottom < 40;
+    };
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => el.removeEventListener('scroll', onScroll);
+  }, []);
 
   // ── Auto-resize textarea ─────────────────────────────────────────────────
   useEffect(() => {
@@ -571,6 +596,16 @@ const ChatMode = () => {
             setSessions(s => s.some(x => x.id === evt.sessionId) ? s : [{ id: evt.sessionId, title: 'New chat', last: 'just now' }, ...s]);
           } else if (evt.type === 'agent') { agentName = evt.name; updateLive(); log('processing'); }
           else if (evt.type === 'chunk') { buf += evt.content; updateLive(); }
+          else if (evt.type === 'agent_image') {
+            // Live agent-sent image — append to live bubble so it shows
+            // immediately. Persistence comes from the markdown ![]() tag in
+            // the message body on reload.
+            const img = { url: evt.url, alt: evt.alt || '', caption: evt.caption || '' };
+            setMessages(m => m.map((msg, i) => i === liveRef.current
+              ? { ...msg, agentImages: [...(msg.agentImages || []), img] }
+              : msg));
+            log('image · ' + (evt.alt || 'sent'), true);
+          }
           else if (evt.type === 'tool') { log(`tool · ${evt.name}`, true); }
           else if (evt.type === 'done') {
             setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false } : msg));
@@ -701,6 +736,18 @@ const ChatMode = () => {
                         <div key={ei} className={'cm-act-row'+(e.done?'':' live')}>
                           <span className={e.done?'':'cm-spin'}>{e.done?'✓':'◌'}</span>
                           <span>{e.label}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {(m.agentImages?.length||0)>0&&(
+                    <div className="cm-agent-imgs">
+                      {m.agentImages.map((img,ii)=>(
+                        <div key={ii} className="cm-agent-img-wrap">
+                          <a href={img.url} target="_blank" rel="noreferrer">
+                            <img src={img.url} alt={img.alt||'image'} className="cm-agent-img"/>
+                          </a>
+                          {img.caption&&<div className="cm-agent-img-cap">{img.caption}</div>}
                         </div>
                       ))}
                     </div>

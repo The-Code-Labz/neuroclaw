@@ -20,7 +20,7 @@ export function expireTemporaryAgents(): number {
   for (const agent of expired) {
     stmt.run(agent.id);
     logAudit('agent_expired', 'agent', agent.id, { name: agent.name, expires_at: agent.expires_at });
-    logHive('agent_expired', `Temporary agent "${agent.name}" expired and was deactivated`, agent.id, { expires_at: agent.expires_at });
+    logHive('agent_expired', `cleanup: Temporary agent "${agent.name}" expired and was deactivated`, agent.id, { expires_at: agent.expires_at });
     logger.info('cleanup: temp agent expired', { name: agent.name, id: agent.id });
   }
 

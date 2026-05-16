@@ -362,7 +362,7 @@ export function updateEnvVariables(
       const backupPath = getEnvBackupPath();
       fs.writeFileSync(backupPath, content);
       result.backupPath = backupPath;
-      logger.info(`Created .env backup at ${backupPath}`);
+      logger.info('env-mgr: created .env backup at ' + backupPath);
     }
 
     // Track which keys we've updated
@@ -429,7 +429,7 @@ export function updateEnvVariables(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     result.errors.push(`Failed to write .env: ${msg}`);
-    logger.error('Failed to update .env', err);
+    logger.error('env-mgr: failed to update .env', err);
   }
 
   return result;
@@ -506,7 +506,7 @@ export function deleteEnvVariable(key: string, backup: boolean = true): EnvUpdat
     
     result.success = true;
     result.updated.push(key);
-    logger.info(`Deleted env variable: ${key}`);
+    logger.info(`env-mgr: deleted env variable: ${key}`);
     
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

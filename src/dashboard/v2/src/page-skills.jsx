@@ -9,6 +9,19 @@ const Skills = () => {
   const [scriptDraft, setScriptDraft] = React.useState({}); // skill name → { filename, content }
   const [err, setErr] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
+  // Telemetry (Pillar 3 of MED skill plan) — passive, hint-only. Read once on
+  // mount; we don't poll because the data only matters when an author is
+  // looking at the catalog, not in real time.
+  const [telemetry, setTelemetry] = React.useState({});    // skill name → { fire_count, last_fired_at, by_tier }
+
+  React.useEffect(() => {
+    let cancelled = false;
+    fetch('/api/skills/telemetry', { credentials: 'same-origin' })
+      .then(r => r.ok ? r.json() : { byName: {} })
+      .then(j => { if (!cancelled) setTelemetry(j.byName || {}); })
+      .catch(() => { /* telemetry is best-effort; UI still works without it */ });
+    return () => { cancelled = true; };
+  }, []);
 
   const refresh = () => window.NC_LIVE?.refresh?.();
 
@@ -204,6 +217,30 @@ const Skills = () => {
               {s.description && (
                 <div className="muted mono" style={{ fontSize: 11, marginTop: 4 }}>{s.description}</div>
               )}
+              {/* Telemetry line — Pillar 3. Passive. Shows fire count + last
+                  used, or nothing if the skill has never fired. We render this
+                  BEFORE the file path so it's eye-level with the description. */}
+              {(() => {
+                const t = telemetry[s.name];
+                if (!t || !t.fire_count) {
+                  return (
+                    <div className="muted mono" style={{ fontSize: 10, marginTop: 4, opacity: 0.5 }}>
+                      never fired
+                    </div>
+                  );
+                }
+                const last = relativeTimeFromNow(t.last_fired_at);
+                const tierBits = Object.entries(t.by_tier || {})
+                  .filter(([k]) => k && k !== 'unknown')
+                  .map(([k, n]) => `${k}:${n}`).join(' · ');
+                return (
+                  <div className="muted mono" style={{ fontSize: 10, marginTop: 4 }}>
+                    <span className="neonc">{t.fire_count}</span> injection{t.fire_count === 1 ? '' : 's'}
+                    {' · last ' + last}
+                    {tierBits ? ` · ${tierBits}` : ''}
+                  </div>
+                );
+              })()}
               <div className="muted mono" style={{ fontSize: 9, marginTop: 3, opacity: 0.6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {s.path}
               </div>
@@ -269,6 +306,22 @@ const Skills = () => {
   );
 };
 
+// Compact relative-time formatter for the skill telemetry line. Goes from
+// "just now" → "Nm ago" → "Nh ago" → "Nd ago". No deps, no Intl, no surprises.
+const relativeTimeFromNow = (iso) => {
+  if (!iso) return 'never';
+  const then = Date.parse(iso);
+  if (!Number.isFinite(then)) return 'unknown';
+  const seconds = Math.max(0, Math.round((Date.now() - then) / 1000));
+  if (seconds < 60)    return `${seconds}s ago`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60)    return `${minutes}m ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48)      return `${hours}h ago`;
+  const days = Math.round(hours / 24);
+  return `${days}d ago`;
+};
+
 // Best-effort frontmatter `name:` extractor — runs client-side so the user can
 // see what the upload will be named before submitting.
 const sniffFrontmatterName = (md) => {
@@ -306,6 +359,40 @@ const installHints = {
 };
 
 const SkillEditor = ({ editing, setEditing, submit, cancel, busy }) => {
+  // Collision check (Pillar 4) — only meaningful for the "new" and "edit" modes
+  // where the user is authoring a SKILL.md description. Other modes (install,
+  // upload, fromScript) bypass it because there's no description-being-typed
+  // input surface for them. We debounce 400ms because typing fast shouldn't
+  // hammer the endpoint, and we never block submission on the result — it's
+  // pure information.
+  const [collisions, setCollisions] = React.useState([]);
+  const wantsCollisionCheck = editing.mode === 'new' || editing.mode === 'edit';
+  React.useEffect(() => {
+    if (!wantsCollisionCheck) { setCollisions([]); return; }
+    const desc = (editing.description || '').trim();
+    if (desc.length < 8) { setCollisions([]); return; }
+    const handle = setTimeout(async () => {
+      try {
+        const r = await fetch('/api/skills/check-collision', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            name:        editing.name || undefined,    // exclude self in edit mode
+            description: desc,
+            threshold:   0.5,
+            limit:       3,
+          }),
+        });
+        if (!r.ok) { setCollisions([]); return; }
+        const j = await r.json();
+        setCollisions(Array.isArray(j.hits) ? j.hits : []);
+      } catch {
+        setCollisions([]);  // network hiccups silently degrade
+      }
+    }, 400);
+    return () => clearTimeout(handle);
+  }, [editing.description, editing.name, wantsCollisionCheck]);
+
   if (editing.mode === 'install') {
     const runInstall = async () => {
       setEditing({ ...editing, running: true, output: `// running: ${editing.kind} ${editing.spec}\n` });
@@ -471,6 +558,21 @@ const SkillEditor = ({ editing, setEditing, submit, cancel, busy }) => {
       <div className="field" style={{ marginBottom: 10 }}>
         <label>Description</label>
         <input className="nc-input" value={editing.description} onChange={e => setEditing({ ...editing, description: e.target.value })} placeholder="What this skill does (one line)"/>
+        {/* Collision hint — Pillar 4. Hint-only; nothing is blocked. Surfaces
+            existing skills whose descriptions look similar to what's being typed,
+            so the author can decide whether to merge or sharpen. */}
+        {collisions.length > 0 && (
+          <div className="mono" style={{ fontSize: 10, marginTop: 6, padding: '6px 8px', background: 'var(--bg-2)', borderLeft: '2px solid var(--warning, #d4a017)', borderRadius: 2 }}>
+            <div className="muted" style={{ marginBottom: 3 }}>// description overlaps with existing skill{collisions.length === 1 ? '' : 's'} — sharpen, merge, or ignore:</div>
+            {collisions.map(h => (
+              <div key={h.name} style={{ display: 'flex', gap: 8 }}>
+                <code className="neonc" style={{ fontSize: 10 }}>/{h.name}</code>
+                <span className="muted" style={{ fontSize: 10 }}>({Math.round(h.similarity * 100)}%)</span>
+                <span className="muted" style={{ fontSize: 10, opacity: 0.7, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{h.description}</span>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
         <div className="field">

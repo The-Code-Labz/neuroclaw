@@ -6,7 +6,7 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
-export type SubAgentProvider = 'codex' | 'claude-cli' | 'voidai' | 'ollama';
+export type SubAgentProvider = 'codex' | 'claude-cli' | 'voidai' | 'ollama' | 'gemini-api';
 export type SubAgentComplexity = 'simple' | 'complex' | 'frontier';
 
 export interface SubAgentTriage {
@@ -18,6 +18,7 @@ export interface SubAgentTriage {
 // Pass 1 — task type keywords
 const CODE_KEYWORDS      = ['implement', 'code', 'write', 'fix', 'refactor', 'build', 'script', 'function', 'debug'];
 const REASONING_KEYWORDS = ['analyze', 'research', 'summarize', 'explain', 'review', 'compare', 'plan', 'investigate'];
+const GEMINI_KEYWORDS    = ['gemini', 'vision', 'multimodal', 'image analysis', 'visual'];
 
 // Pass 2 — complexity keywords
 const SIMPLE_KEYWORDS   = ['quick', 'brief', 'check', 'lookup', 'list', 'short'];
@@ -46,6 +47,7 @@ const MODEL_MATRIX: Record<SubAgentProvider, Record<SubAgentComplexity, string>>
   'claude-cli': { simple: 'claude-haiku-4-5', complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4' },
   voidai:       { simple: 'gpt-4.1',      complex: 'gpt-5.4',         frontier: 'gpt-5.5'           },
   ollama:       { simple: 'kimi-k2:6',    complex: 'kimi-k2:6',       frontier: 'kimi-k2:6'         },
+  'gemini-api': { simple: 'gemini-2.5-flash', complex: 'gemini-2.5-pro', frontier: 'gemini-2.5-pro' },
 };
 
 export function triageSubAgentModel(
@@ -57,8 +59,11 @@ export function triageSubAgentModel(
   const reasoningScore = score(taskText, REASONING_KEYWORDS);
 
   let provider: SubAgentProvider;
+  const geminiScore = score(taskText, GEMINI_KEYWORDS);
   if (taskText.toLowerCase().includes('kimi') || taskText.toLowerCase().includes('ollama')) {
     provider = 'ollama';
+  } else if (geminiScore > 0 && config.geminiApi.apiKey) {
+    provider = 'gemini-api';
   } else if (codeScore > reasoningScore) {
     provider = 'codex';
   } else if (reasoningScore > 0) {

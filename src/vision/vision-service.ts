@@ -50,9 +50,10 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     // route through the Anthropic SDK instead — left as a v1.8 enhancement.
     const resp = await getOpenAi().chat.completions.create({
       model,
-      // 800 tokens was too tight for text-heavy screenshots (Discord/IDE/web UIs);
-      // 2000 lines up with the post-call slice cap so we don't truncate mid-sentence.
-      max_tokens: 2000,
+      // 6000 tokens lets the model emit exhaustive descriptions for
+      // text-heavy screenshots (Discord/IDE/web UIs) before the post-call
+      // slice cap (VISION_MAX_DESCRIPTION_CHARS) cuts off any overflow.
+      max_tokens: 6000,
       temperature: 0.2,
       messages: [
         { role: 'system', content: config.vision.prompt },
@@ -113,6 +114,12 @@ export function modelSupportsVision(provider: string | null | undefined, model: 
   // preprocess; users can override per-agent with vision_mode='native'.
   if (p === 'codex') return false;
   if (p === 'gemini') return false;
+
+  // Gemini API (OpenAI-compatible endpoint) supports native vision for
+  // compatible models via image_url blocks.
+  if (p === 'gemini-api') {
+    return /^gemini-(1\.5|2|2\.5|3)/.test(m);
+  }
 
   return false;
 }
