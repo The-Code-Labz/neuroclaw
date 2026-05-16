@@ -1209,6 +1209,8 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         cwd:        args.cwd,
         timeout_ms: args.timeout_ms,
         agentId:    ctx.agentId ?? null,
+        secrets:    args.secrets,
+        purpose:    args.purpose,
       });
       logHive('skill_script_run', `registry: Skill "${args.skill_name}" ran ${args.script} (exit ${result.exit_code}, ${result.duration_ms}ms)`, ctx.agentId ?? undefined, { skill: args.skill_name, script: args.script, exit_code: result.exit_code, duration_ms: result.duration_ms, ok: result.ok });
       return result;

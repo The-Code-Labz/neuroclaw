@@ -37,7 +37,7 @@ import { resolveCredentialForName, resolveByNameForName } from '../../src/broker
 import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
 import { runSkillScript } from '../../src/system/skill-runner';
-import { bashRunSchema, secretsListSchema } from '../../src/tools/schemas';
+import { bashRunSchema, secretsListSchema, runSkillScriptSchema } from '../../src/tools/schemas';
 import { buildSecretsBlock } from '../../src/agent/secretsBlock';
 
 let passed = 0;
@@ -850,6 +850,23 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.equal(r.ok, true);
       assert.equal(r.secrets_denied, undefined);
       assert.equal(r.secrets_missing, undefined);
+    });
+  });
+
+  await suite('run_skill_script schema — secrets & purpose', async () => {
+    await it('accepts secrets and purpose', () => {
+      const r = runSkillScriptSchema.parse({
+        skill_name: 'demo', script: 'go.sh',
+        secrets: ['SHARED_GH_TOKEN'], purpose: 'deploy',
+      });
+      assert.deepEqual(r.secrets, ['SHARED_GH_TOKEN']);
+      assert.equal(r.purpose, 'deploy');
+    });
+
+    await it('secrets and purpose are optional', () => {
+      const r = runSkillScriptSchema.parse({ skill_name: 'demo', script: 'go.sh' });
+      assert.equal(r.secrets, undefined);
+      assert.equal(r.purpose, undefined);
     });
   });
 

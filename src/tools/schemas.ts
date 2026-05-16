@@ -294,6 +294,10 @@ export const runSkillScriptShape = {
   stdin:      z.string().optional().describe('Optional input piped to the script\'s stdin (capped at 1 MB).'),
   cwd:        z.string().optional().describe('Working directory for the script. Defaults to the script\'s folder.'),
   timeout_ms: z.number().int().optional().describe('Hard timeout in ms. Capped at 2× EXEC_TIMEOUT_MS.'),
+  secrets:    z.array(z.string()).optional()
+    .describe('Broker secret names to inject as environment variables for this script, scoped to you. Values are placed directly into the child process and never shown to you; script output is scrubbed of them.'),
+  purpose:    z.string().optional()
+    .describe('Short reason the secrets are needed — recorded in the broker audit log.'),
 };
 export const runSkillScriptSchema = z.object(runSkillScriptShape);
 
