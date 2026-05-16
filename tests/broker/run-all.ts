@@ -27,6 +27,7 @@ import os from 'node:os';
 import { loadManifest, findManifestForEntrypoint } from '../../src/mcp/secretManifest';
 import {
   CredentialDeniedError, CredentialMissingError, agentNameForBroker,
+  listAccessibleForName, resolveEnvBundleForName,
 } from '../../src/broker/agentSecrets';
 import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
@@ -484,6 +485,46 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       setStorage(fakeStorage({}));
       const r = await resolveByNameForName('Liese', 'LIESE', 'not-a-valid-name', 'test');
       assert.equal(r.outcome, 'missing');
+    });
+  });
+
+  await suite('agentSecrets — listAccessible & envBundle', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: ['secret'], notes: `notes for ${name}`,
+          createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('listAccessibleForName returns only in-scope entries, no value field', async () => {
+      setStorage(fakeStorage({
+        SHARED_N8N_KEY: 'a', LIESE_GH_TOKEN: 'b', ORACLE_GH_TOKEN: 'c',
+      }));
+      const rows = await listAccessibleForName('LIESE');
+      const names = rows.map((r) => r.name).sort();
+      assert.deepEqual(names, ['LIESE_GH_TOKEN', 'SHARED_N8N_KEY']);
+      for (const row of rows) {
+        assert.equal((row as Record<string, unknown>).value, undefined);
+      }
+    });
+
+    await it('listAccessibleForName with null prefix sees only SHARED/NEUROCLAW', async () => {
+      setStorage(fakeStorage({ SHARED_N8N_KEY: 'a', LIESE_GH_TOKEN: 'b' }));
+      const rows = await listAccessibleForName(null);
+      assert.deepEqual(rows.map((r) => r.name), ['SHARED_N8N_KEY']);
+    });
+
+    await it('resolveEnvBundleForName splits ok / denied / missing', async () => {
+      setStorage(fakeStorage({ SHARED_N8N_KEY: 'a' }));
+      const r = await resolveEnvBundleForName('Liese', 'LIESE',
+        ['SHARED_N8N_KEY', 'ORACLE_GH_TOKEN', 'SHARED_GONE_KEY'], 'test');
+      assert.deepEqual(r.env, { SHARED_N8N_KEY: 'a' });
+      assert.deepEqual(r.denied, ['ORACLE_GH_TOKEN']);
+      assert.deepEqual(r.missing, ['SHARED_GONE_KEY']);
     });
   });
 

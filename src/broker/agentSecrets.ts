@@ -209,3 +209,56 @@ export async function resolveByNameForName(
   auditUse(agentName, null, name, purpose, 'ok', 'resolved from broker');
   return { outcome: 'ok', name, value, source: 'broker' };
 }
+
+/**
+ * List the secrets a given prefix is scoped to — metadata only, never values.
+ * Powers the secrets_list tool and the prompt awareness block (Phase 4).
+ */
+export async function listAccessibleForName(prefix: string | null): Promise<SecretMeta[]> {
+  let all;
+  try {
+    all = await getStorage().list();
+  } catch (err) {
+    logger.warn('broker: storage unavailable during listAccessible', {
+      err: (err as Error).message,
+    });
+    return [];
+  }
+  const out: SecretMeta[] = [];
+  for (const sec of all) {
+    const parsed = parseName(sec.name);
+    if (!parsed) continue;
+    if (!inScope(prefix, parsed.scope)) continue;
+    out.push({
+      name: sec.name,
+      scope: parsed.scope,
+      service: parsed.service,
+      type: parsed.type as SecretType,
+      notes: sec.notes,
+      tags: sec.tags,
+    });
+  }
+  return out;
+}
+
+/**
+ * Batch-resolve explicit names into an env map for subprocess injection.
+ * Denied and missing names are reported separately, never injected.
+ */
+export async function resolveEnvBundleForName(
+  agentName: string | null,
+  prefix: string | null,
+  names: string[],
+  purpose: string,
+): Promise<EnvBundleResult> {
+  const env: Record<string, string> = {};
+  const denied: string[] = [];
+  const missing: string[] = [];
+  for (const name of names) {
+    const r = await resolveByNameForName(agentName, prefix, name, purpose);
+    if (r.outcome === 'ok' || r.outcome === 'fallback') env[name] = r.value;
+    else if (r.outcome === 'denied') denied.push(name);
+    else missing.push(name);
+  }
+  return { env, denied, missing };
+}
