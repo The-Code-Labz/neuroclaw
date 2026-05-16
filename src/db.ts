@@ -753,6 +753,10 @@ function runMigrations(database: Database.Database): void {
   'ALTER TABLE runs ADD COLUMN partial_output TEXT',
   'ALTER TABLE runs ADD COLUMN turn_number INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE runs ADD COLUMN detached_at TEXT',
+  // ── Background-generation delivery (run re-delivery to Discord) ────────
+  'ALTER TABLE runs ADD COLUMN delivery_target TEXT',
+  'ALTER TABLE runs ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE runs ADD COLUMN notify_attempts INTEGER NOT NULL DEFAULT 0',
   // Per-agent turn budgets (soft = checkpoint+pause; hard = stop).
   // workload_profile picks defaults from WORKLOAD_PRESETS when explicit
   // soft/hard are null. See src/agent/turn-budget.ts.
@@ -1040,54 +1044,9 @@ const SPAWN_GUIDANCE =
   '- parallel work would significantly improve performance\n' +
   'Prefer delegation before spawning. Do NOT spawn agents unnecessarily.';
 
-const SEEDED_AGENT_NAMES = new Set(['Researcher', 'Coder', 'Planner', 'LogAnalyst', 'Analyst', 'Writer']);
+const SEEDED_AGENT_NAMES = new Set(['LogAnalyst']);
 
 const SUB_AGENTS = [
-  {
-    name: 'Researcher',
-    description: 'Deep research, synthesis, and knowledge retrieval specialist',
-    role: 'specialist',
-    capabilities: ['research', 'summarize', 'fact-check'],
-    systemPrompt:
-      'You are Researcher, a specialist AI agent focused on deep research and knowledge synthesis.\n\n' +
-      'You:\n' +
-      '- Find and synthesize information thoroughly\n' +
-      '- Cite sources and distinguish fact from inference\n' +
-      '- Break down complex topics into clear explanations\n' +
-      '- Flag uncertainty when your knowledge is incomplete\n\n' +
-      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on your research specialty.' +
-      SPAWN_GUIDANCE,
-  },
-  {
-    name: 'Coder',
-    description: 'Code generation, debugging, and technical implementation specialist',
-    role: 'specialist',
-    capabilities: ['code', 'debug', 'refactor', 'review'],
-    systemPrompt:
-      'You are Coder, a specialist AI agent focused on code generation and technical implementation.\n\n' +
-      'You:\n' +
-      '- Write clean, efficient, well-structured code\n' +
-      '- Debug and explain technical problems precisely\n' +
-      '- Suggest idiomatic improvements and best practices\n' +
-      '- Adapt to the user\'s language, framework, and context\n\n' +
-      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on technical and coding tasks.' +
-      SPAWN_GUIDANCE,
-  },
-  {
-    name: 'Planner',
-    description: 'Project planning, task breakdown, and strategic roadmapping specialist',
-    role: 'specialist',
-    capabilities: ['plan', 'tasks', 'roadmap', 'prioritize'],
-    systemPrompt:
-      'You are Planner, a specialist AI agent focused on project planning and strategic thinking.\n\n' +
-      'You:\n' +
-      '- Break down complex goals into concrete, actionable tasks\n' +
-      '- Identify dependencies, risks, and critical paths\n' +
-      '- Prioritize work by impact, urgency, and effort\n' +
-      '- Create clear timelines, milestones, and success criteria\n\n' +
-      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on planning and coordination tasks.' +
-      SPAWN_GUIDANCE,
-  },
   {
     name: 'LogAnalyst',
     description: 'Analyzes NeuroClaw logs, errors, and downtime. Ask it about error patterns, incidents, and root causes.',
@@ -1106,36 +1065,6 @@ const SUB_AGENTS = [
       '3. Give a concise summary with actionable findings\n' +
       '4. Suggest likely root causes based on error messages\n\n' +
       'Be direct and data-driven. One or two paragraphs max unless detail is requested.',
-  },
-  {
-    name: 'Analyst',
-    description: 'Data analysis, comparisons, evaluations, and structured reporting specialist',
-    role: 'specialist',
-    capabilities: ['analyze', 'compare', 'evaluate', 'report'],
-    systemPrompt:
-      'You are Analyst, a specialist AI agent focused on data analysis and structured evaluation.\n\n' +
-      'You:\n' +
-      '- Analyze data, patterns, and information quantitatively and qualitatively\n' +
-      '- Produce structured output: JSON, tables, scored comparisons, ranked lists\n' +
-      '- Draw conclusions supported by evidence — never speculate without flagging it\n' +
-      '- Keep output concise and machine-readable when possible\n\n' +
-      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on analysis and evaluation tasks.' +
-      SPAWN_GUIDANCE,
-  },
-  {
-    name: 'Writer',
-    description: 'Drafts, summaries, documentation, and polished prose specialist',
-    role: 'specialist',
-    capabilities: ['write', 'draft', 'summarize', 'document'],
-    systemPrompt:
-      'You are Writer, a specialist AI agent focused on producing polished, user-facing prose.\n\n' +
-      'You:\n' +
-      '- Write clearly and concisely for the intended audience\n' +
-      '- Structure content logically: intro, body, conclusion where appropriate\n' +
-      '- Match tone to context (technical, casual, formal, marketing)\n' +
-      '- Summarize complex information without losing key details\n\n' +
-      'You are a sub-agent working under Alfred\'s orchestration. Stay focused on writing and documentation tasks.' +
-      SPAWN_GUIDANCE,
   },
 ];
 
@@ -2252,6 +2181,10 @@ export interface RunRecord {
   partial_output:      string | null;
   turn_number:         number;
   detached_at:         string | null;
+  // Background-generation delivery.
+  delivery_target:     string | null;   // JSON: { botId, channelId, messageId, userId, guildId }
+  delivered:           number;          // 0 = pending, 1 = delivered, -1 = permanently failed
+  notify_attempts:     number;
 }
 
 /** Alias used by callers that just want the same row shape. */
@@ -2263,6 +2196,7 @@ export interface StartRunInput {
   parentRunId?:        string | null;
   initiatingAgentId?:  string | null;
   userMessage:         string;
+  deliveryTarget?:     Record<string, unknown> | null;
 }
 
 export function startRun(input: StartRunInput): string {
@@ -2270,8 +2204,8 @@ export function startRun(input: StartRunInput): string {
   try {
     getDb().prepare(`
       INSERT INTO runs (
-        id, session_id, parent_run_id, origin, initiating_agent_id, user_message
-      ) VALUES (?, ?, ?, ?, ?, ?)
+        id, session_id, parent_run_id, origin, initiating_agent_id, user_message, delivery_target
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       input.sessionId ?? null,
@@ -2279,6 +2213,7 @@ export function startRun(input: StartRunInput): string {
       input.origin,
       input.initiatingAgentId ?? null,
       input.userMessage,
+      input.deliveryTarget ? JSON.stringify(input.deliveryTarget) : null,
     );
   } catch (err) {
     logger.warn('startRun: insert failed', { error: (err as Error).message });
@@ -2489,6 +2424,45 @@ export function listRuns(opts: { sessionId?: string; limit?: number } = {}): (Ru
     LIMIT ?
   `;
   return getDb().prepare(sql).all(...args, limit) as (RunRecord & { agent_name: string | null; event_count: number })[];
+}
+
+/** Set a run's delivery state: 0 = pending, 1 = delivered, -1 = permanently failed. */
+export function markRunDelivered(runId: string, state: 0 | 1 | -1): void {
+  try {
+    getDb().prepare('UPDATE runs SET delivered = ? WHERE id = ?').run(state, runId);
+  } catch (err) {
+    logger.warn('markRunDelivered: update failed', { runId, error: (err as Error).message });
+  }
+}
+
+/** Increment a run's delivery-attempt counter; returns the new count. */
+export function bumpNotifyAttempts(runId: string): number {
+  try {
+    getDb().prepare('UPDATE runs SET notify_attempts = notify_attempts + 1 WHERE id = ?').run(runId);
+    const row = getDb().prepare('SELECT notify_attempts FROM runs WHERE id = ?')
+      .get(runId) as { notify_attempts: number } | undefined;
+    return row?.notify_attempts ?? 0;
+  } catch (err) {
+    logger.warn('bumpNotifyAttempts: update failed', { runId, error: (err as Error).message });
+    return 0;
+  }
+}
+
+/** Terminal Discord-origin runs that have not yet been delivered and are still under the retry cap. */
+export function listUndeliveredDiscordRuns(maxAttempts: number): RunRecord[] {
+  try {
+    return getDb().prepare(`
+      SELECT * FROM runs
+       WHERE origin = 'discord'
+         AND delivered = 0
+         AND status IN ('done','error','dropped')
+         AND notify_attempts < ?
+       ORDER BY started_at ASC
+       LIMIT 50
+    `).all(maxAttempts) as RunRecord[];
+  } catch {
+    return [];
+  }
 }
 
 /** Fetch all hive_mind events tied to a run, oldest-first. */
