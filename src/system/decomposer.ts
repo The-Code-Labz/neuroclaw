@@ -56,7 +56,7 @@ export async function decomposeTask(
   const start = Date.now();
 
   try {
-    const model = config.voidai.model;
+    const model = config.voidai.decomposerModel ?? config.voidai.model;
     const messages = [
       { role: 'system' as const, content: systemPrompt },
       { role: 'user'   as const, content: userPrompt   },
@@ -91,14 +91,14 @@ export async function decomposeTask(
       lf.flushAsync().catch(() => {});
     }
 
-    logger.info('Task decomposed', { isComplex: parsed.isComplex, steps: parsed.steps?.length, reason: parsed.reason });
+    logger.info('decomposer: task decomposed', { isComplex: parsed.isComplex, steps: parsed.steps?.length, reason: parsed.reason });
     return {
       isComplex: !!parsed.isComplex,
       steps:     Array.isArray(parsed.steps) ? parsed.steps : [],
       reason:    parsed.reason ?? '',
     };
   } catch (err) {
-    logger.warn('Decomposition failed, treating as simple task', err instanceof Error ? err.message : err);
+    logger.warn('decomposer: failed, treating as simple task', err instanceof Error ? err.message : err);
     return { isComplex: false, steps: [], reason: 'Decomposition failed' };
   }
 }
@@ -108,7 +108,7 @@ export async function mergeResults(
   stepResults: Array<{ task: string; agent: string; result: string }>,
 ): Promise<string> {
   const resultsText = stepResults.map((s, i) =>
-    `## Step ${i + 1} — ${s.agent}\nTask: ${s.task}\n\nResult:\n${s.result.slice(0, 2000)}`,
+    `## Step ${i + 1} — ${s.agent}\nTask: ${s.task}\n\nResult:\n${s.result.slice(0, 6000)}`,
   ).join('\n\n---\n\n');
 
   const systemPrompt =
@@ -136,7 +136,7 @@ export async function mergeResults(
       model,
       messages,
       stream:     false,
-      max_tokens: 2000,
+      max_tokens: 8000,
     });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -157,10 +157,10 @@ export async function mergeResults(
       lf.flushAsync().catch(() => {});
     }
 
-    logger.info('Results merged', { steps: stepResults.length, chars: merged.length });
+    logger.info('decomposer: results merged', { steps: stepResults.length, chars: merged.length });
     return merged;
   } catch (err) {
-    logger.warn('Result merging failed, concatenating', err instanceof Error ? err.message : err);
+    logger.warn('decomposer: merge failed, concatenating', err instanceof Error ? err.message : err);
     return stepResults.map(s => `**${s.agent}:**\n${s.result}`).join('\n\n---\n\n');
   }
 }
@@ -208,14 +208,14 @@ export async function evaluateSpawn(
 
     const benefit     = parsed.expectedBenefit ?? 0;
     const shouldSpawn = !!parsed.shouldSpawn && benefit >= threshold;
-    logger.info('Spawn evaluated', { shouldSpawn, benefit, threshold, reason: parsed.reason });
+    logger.info('decomposer: spawn evaluated', { shouldSpawn, benefit, threshold, reason: parsed.reason });
     return {
       shouldSpawn,
       reason:          parsed.reason ?? '',
       expectedBenefit: benefit,
     };
   } catch (err) {
-    logger.warn('Spawn evaluation failed, defaulting to no spawn', err instanceof Error ? err.message : err);
+    logger.warn('decomposer: eval failed, defaulting to no spawn', err instanceof Error ? err.message : err);
     return { shouldSpawn: false, reason: 'Evaluation failed', expectedBenefit: 0 };
   }
 }

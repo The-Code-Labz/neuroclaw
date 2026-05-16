@@ -94,6 +94,14 @@ function updateState(taskId: string, patch: Partial<Omit<SentinelTaskState, 'id'
   ).run(...values, taskId);
 }
 
+function taskWasActedOn(taskId: string, beforeUpdatedAt: string): boolean {
+  const row = getDb().prepare('SELECT status, updated_at FROM tasks WHERE id = ?').get(taskId) as { status: string; updated_at: string } | undefined;
+  if (!row) return false;
+  if (row.status !== 'doing') return true;
+  if (row.updated_at !== beforeUpdatedAt) return true;
+  return false;
+}
+
 // ── Stale task finder ─────────────────────────────────────────────────────────
 
 interface StaleTask {
@@ -130,11 +138,15 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     (task.description ? `Description: ${task.description}\n` : '') +
     `Status: doing for ${minutesStale} minute(s) without progress` +
     priorContext +
-    `\nPlease provide a brief status update:\n` +
-    `1. What have you accomplished so far?\n` +
-    `2. What are you currently working on?\n` +
-    `3. Is anything blocking you?`;
+    `\nYou MUST update the task via \`mcp__archon__manage_task("update", task_id="${task.id}", status=<status>, notes=<notes>)\` BEFORE you reply.\n` +
+    `Choose one:\n` +
+    `\`doing\`     — still in progress.\n` +
+    `\`review\`    — work is complete and ready for review.\n` +
+    `\`blocked\`   — cannot proceed (explain blocker in notes).\n` +
+    `\`done\`      — fully completed.\n\n` +
+    `After the status update, briefly summarize progress.`;
 
+  const preCheckUpdatedAt = task.updated_at;
   let reply = '';
   try {
     await chatStream(
@@ -155,6 +167,19 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     return;
   }
 
+  // Verify the agent actually acted
+  const acted = taskWasActedOn(task.id, preCheckUpdatedAt);
+  if (acted) {
+    updateState(task.id, {
+      escalation_level: 0,
+      reminders_sent:   0,
+      last_check_in_at: new Date().toISOString(),
+      agent_response:   reply.slice(0, 2000),
+    });
+    logger.info('sentinel: agent acted on check-in — resetting escalation', { taskId: task.id, agentName: agent.name });
+    return;
+  }
+
   updateState(task.id, {
     escalation_level:  1,
     reminders_sent:    state.reminders_sent + 1,
@@ -165,12 +190,7 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
   lifetimeAlerts++;
   cfgSet(CFG_ALERTS, String(lifetimeAlerts));
 
-  logHive(
-    'sentinel_check_in',
-    `Sentinel checked in with ${agent.name} about stalled task "${task.title}"`,
-    sentinelAgent?.id,
-    { taskId: task.id, agentId: agent.id, minutesStale, replyLen: reply.length },
-  );
+  logHive('sentinel_check_in', `sentinel: Sentinel checked in with ${agent.name} about stalled task "${task.title}"`, sentinelAgent?.id, { taskId: task.id, agentId: agent.id, minutesStale, replyLen: reply.length });
 
   logger.info('sentinel: check-in complete', { taskId: task.id, agentName: agent.name, replyLen: reply.length });
   sendAlert({
@@ -244,8 +264,14 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
     `Task: ${task.title}\n` +
     (task.description ? `Description: ${task.description}\n` : '') +
     `\nThe previous agent was stalled. Their last response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
-    `Please pick up where they left off and make progress on this task. ` +
-    `Reply with your plan for completing it.`;
+    `You are now assigned to this task. Start working on it immediately.\n` +
+    `You have access to all tools — read files, run commands, write code, etc.\n` +
+    `Update the task status via \`mcp__archon__manage_task("update", task_id="${task.id}", status="doing")\` as you begin.\n` +
+    `If you finish or hit a blocker, update the status to "review" or "blocked".\n\n` +
+    `Do not just describe a plan — take action now.`;
+
+  const preReassignUpdatedAt = getDb().prepare('SELECT updated_at FROM tasks WHERE id = ?').get(task.id) as { updated_at: string } | undefined;
+  const preReassignTimestamp = preReassignUpdatedAt?.updated_at ?? task.updated_at;
 
   let onboardReply = '';
   try {
@@ -255,6 +281,18 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   const freshState = getState(task.id);
   if (!freshState || freshState.escalation_level !== state.escalation_level) {
     logger.warn('sentinel: state changed during LLM call, skipping update', { taskId: task.id });
+    return;
+  }
+
+  const acted = taskWasActedOn(task.id, preReassignTimestamp);
+  if (acted) {
+    updateState(task.id, {
+      escalation_level:       0,
+      reassigned_to_agent_id: newAgentId,
+      agent_response:         onboardReply.slice(0, 2000),
+      last_check_in_at:       new Date().toISOString(),
+    });
+    logger.info('sentinel: new agent acted on reassignment — resetting escalation', { taskId: task.id, agentName: newAgent.name });
     return;
   }
 
@@ -268,12 +306,7 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   lifetimeReassigns++;
   cfgSet(CFG_REASSIGNS, String(lifetimeReassigns));
 
-  logHive(
-    'sentinel_reassign',
-    `Sentinel reassigned "${task.title}" from previous agent to ${newAgent.name}`,
-    sentinelAgent?.id,
-    { taskId: task.id, newAgentId, newAgentName: newAgent.name, onboardReplyLen: onboardReply.length },
-  );
+  logHive('sentinel_reassign', `sentinel: Sentinel reassigned "${task.title}" from previous agent to ${newAgent.name}`, sentinelAgent?.id, { taskId: task.id, newAgentId, newAgentName: newAgent.name, onboardReplyLen: onboardReply.length });
 
   logger.info('sentinel: task reassigned', { taskId: task.id, newAgentName: newAgent.name });
   sendAlert({
@@ -301,12 +334,7 @@ async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<v
   lifetimeBlocked++;
   cfgSet(CFG_BLOCKED, String(lifetimeBlocked));
 
-  logHive(
-    'sentinel_blocked',
-    `Task "${task.title}" is fully blocked — Sentinel escalating to Alfred for user notification`,
-    sentinelAgent?.id,
-    { taskId: task.id, reason },
-  );
+  logHive('sentinel_blocked', `sentinel: Task "${task.title}" is fully blocked — Sentinel escalating to Alfred for user notification`, sentinelAgent?.id, { taskId: task.id, reason });
 
   await sendAlert({
     severity: 'critical',
@@ -342,12 +370,7 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
       try {
         updateTask(task.id, { status: 'todo', agent_id: null });
         getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
-        logHive(
-          'orphaned_doing_task_requeued',
-          `Sentinel reset task "${task.title}" to todo — agent ${agentId} is inactive/deleted`,
-          undefined,
-          { taskId: task.id, previousAgentId: agentId, source: 'sentinel' },
-        );
+        logHive('orphaned_doing_task_requeued', `sentinel: Sentinel reset task "${task.title}" to todo — agent ${agentId} is inactive/deleted`, undefined, { taskId: task.id, previousAgentId: agentId, source: 'sentinel' });
         logger.info('sentinel: orphaned task reset to todo', { taskId: task.id, agentId });
       } catch (err) {
         logger.warn('sentinel: failed to reset orphaned task', { taskId: task.id, error: (err as Error).message });

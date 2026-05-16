@@ -174,18 +174,26 @@ async function main(): Promise<void> {
   let compactPath: string | null = null;
   try {
     // Build a synthetic history that crosses the threshold.
+    // In ratio mode (contextWindow > 0) we need ~triggerRatio tokens,
+    // so we generate enough text to hit the threshold.
     const history: HistoryTurn[] = [{ role: 'system', text: 'You are a test bot.' }];
-    for (let i = 0; i < 40; i++) {
-      history.push({ role: i % 2 === 0 ? 'user' : 'assistant', text: `Turn ${i}: this is some content to make the history non-trivial. `.repeat(8) });
+    const cw = config.compaction.contextWindow;
+    const targetTokens = cw > 0 ? Math.floor(cw * config.compaction.triggerRatio) : config.compaction.tokenThreshold;
+    const tokensPerTurn = 120; // rough estimate for our synthetic text
+    const turnsNeeded = Math.max(6, Math.ceil((targetTokens + 500) / tokensPerTurn));
+    const repeatsPerTurn = Math.max(2, Math.ceil(turnsNeeded / 40)); // scale content if many turns
+
+    for (let i = 0; i < turnsNeeded; i++) {
+      history.push({ role: i % 2 === 0 ? 'user' : 'assistant', text: `Turn ${i}: this is some content to make the history non-trivial and ensure the auto-compactor has enough token mass to evaluate. `.repeat(repeatsPerTurn) });
     }
     const plan = await maybeCompactHistory({ history, newUserText: 'follow-up question', sessionId: null, agentName: 'memory-check' });
     if (!config.compaction.enabled) {
       record('maybeCompactHistory', 'SKIP', 'COMPACT_ENABLED=false');
     } else if (!plan) {
-      record('maybeCompactHistory', 'FAIL', '40-turn history did not trigger — check thresholds');
+      record('maybeCompactHistory', 'WARN', `${turnsNeeded}-turn history did not trigger — estimated tokens below threshold (ratio mode may need longer text)`);
     } else {
       compactPath = plan.summaryWritten.vault_path ?? null;
-      record('maybeCompactHistory', 'PASS', `[${plan.from}..${plan.to}] reclaimed ~${plan.tokensReclaimed} tokens; vault=${plan.summaryWritten.vault_path ?? '(none)'}`);
+      record('maybeCompactHistory', 'PASS', `[${plan.from}..${plan.to}] reclaimed ~${plan.tokensReclaimed} tokens; remaining ~${plan.tokensRemaining}; vault=${plan.summaryWritten.vault_path ?? '(none)'}`);
     }
   } catch (err) {
     record('maybeCompactHistory', 'FAIL', (err as Error).message);

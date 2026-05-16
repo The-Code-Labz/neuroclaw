@@ -1,6 +1,7 @@
 import { getDb, logAudit } from '../db';
 import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
+import { getGeminiClient } from '../agent/gemini-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
@@ -9,7 +10,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'openrouter'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'ollama'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -136,11 +137,13 @@ export function classifyTier(modelId: string): ModelTier {
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
-  if (provider === 'voidai')     return refreshVoidAi();
-  if (provider === 'anthropic')  return refreshAnthropic();
-  if (provider === 'codex')      return refreshCodex();
-  if (provider === 'gemini')     return refreshGemini();
-  if (provider === 'openrouter') return refreshOpenRouter();
+  if (provider === 'voidai')      return refreshVoidAi();
+  if (provider === 'anthropic')   return refreshAnthropic();
+  if (provider === 'codex')       return refreshCodex();
+  if (provider === 'gemini')      return refreshGemini();
+  if (provider === 'gemini-api')  return refreshGeminiApi();
+  if (provider === 'openrouter')  return refreshOpenRouter();
+  if (provider === 'ollama')      return refreshOllama();
   return { added: 0, updated: 0, missing: 0 };
 }
 
@@ -192,22 +195,38 @@ async function refreshCodex(): Promise<{ added: number; updated: number; missing
     'gpt-5.4-mini',
     'gpt-5.2',
   ];
-  return upsertSeen('codex', ids);
+  return upsertSeen('codex', ids, true);
 }
 
 async function refreshGemini(): Promise<{ added: number; updated: number; missing: number }> {
-  // Gemini CLI exposes model selection through CLI flags rather than a stable
-  // local list endpoint. Seed common CLI-capable models so tier routing and
-  // dashboard pickers can work without calling Google APIs.
+  // Gemini CLI uses Google account / subscription auth — no API key is involved
+  // and there is no list endpoint reachable without one. Seed from a known list.
+  // Cost is always $0 for this path (subscriptionProvider = true).
   const ids = [
-    'gemini-3.1-pro-preview',
-    'gemini-3-flash-preview',
-    'gemini-3.1-flash-lite-preview',
     'gemini-2.5-pro',
     'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite',
+    'gemini-1.5-pro',
+    'gemini-1.5-flash',
   ];
-  return upsertSeen('gemini', ids);
+  return upsertSeen('gemini', ids, true);
+}
+
+async function refreshGeminiApi(): Promise<{ added: number; updated: number; missing: number }> {
+  // Google's Gemini API exposes an OpenAI-compatible /v1/models endpoint.
+  let modelIds: string[] = [];
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getGeminiClient().models.list();
+    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '').replace(/^models\//, '')).filter(Boolean);
+  } catch (err) {
+    logger.warn('model-catalog: Gemini API /v1/models failed', { error: (err as Error).message });
+    return { added: 0, updated: 0, missing: 0 };
+  }
+  return upsertSeen('gemini-api', modelIds);
 }
 
 async function refreshOpenRouter(): Promise<{ added: number; updated: number; missing: number }> {
@@ -263,7 +282,30 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
   return upsertSeen('openrouter', modelIds);
 }
 
-function upsertSeen(provider: string, modelIds: string[]): { added: number; updated: number; missing: number } {
+async function refreshOllama(): Promise<{ added: number; updated: number; missing: number }> {
+  if (!config.ollama.enabled) return { added: 0, updated: 0, missing: 0 };
+  try {
+    const res = await fetch(`${config.ollama.baseURL}/models`, {
+      headers: { Authorization: 'Bearer ollama' },
+      signal:  AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      logger.warn('model-catalog: Ollama /v1/models failed', { status: res.status });
+      return { added: 0, updated: 0, missing: 0 };
+    }
+    const data = await res.json() as { data?: Array<{ id: string }> };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const modelIds = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.name ?? '')).filter(Boolean);
+    return upsertSeen('ollama', modelIds, true);
+  } catch (err) {
+    logger.warn('model-catalog: Ollama refresh failed', { error: (err as Error).message });
+    return { added: 0, updated: 0, missing: 0 };
+  }
+}
+
+// subscriptionProvider: true means the provider is billed via a flat subscription
+// (Gemini CLI, Codex CLI, Claude CLI) — tokens are tracked but cost is always $0.
+function upsertSeen(provider: string, modelIds: string[], subscriptionProvider = false): { added: number; updated: number; missing: number } {
   const db = getDb();
   const now = new Date().toISOString();
   const seen = new Set(modelIds);
@@ -285,7 +327,7 @@ function upsertSeen(provider: string, modelIds: string[]): { added: number; upda
   for (const modelId of modelIds) {
     const id = `${provider}:${modelId}`;
     const tier = classifyTier(modelId);
-    const price = priceFor(modelId, tier);
+    const price = subscriptionProvider ? { input: 0, output: 0 } : priceFor(modelId, tier);
     const before = db.prepare('SELECT id FROM model_catalog WHERE id = ?').get(id);
     insert.run(id, provider, modelId, tier, now, price.input, price.output);
     if (before) updated++; else added++;
@@ -386,7 +428,8 @@ export function stopCatalogRefresh(): void {
 
 async function runAll(): Promise<void> {
   for (const provider of MODEL_PROVIDERS) {
-    if (provider === 'voidai' && !config.voidai.apiKey) continue;
+    if (provider === 'voidai'  && !config.voidai.apiKey)   continue;
+    if (provider === 'ollama'  && !config.ollama.enabled)   continue;
     try {
       await refreshCatalog(provider);
     } catch (err) {

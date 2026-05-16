@@ -165,10 +165,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   try {
     const resp = await getClient().chat.completions.create({
       model,
-      // Bumped from 600 to 1200 in v1.7 — the extractor now also returns
-      // up to 8 entities + 6 relationships. The original 600-token cap
-      // truncated the JSON mid-string and `JSON.parse` failed silently.
-      max_tokens: 1200,
+      max_tokens: 4000,
       temperature: 0.2,
       response_format: { type: 'json_object' },
       messages: [
@@ -244,19 +241,14 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   };
 
   try {
-    logHive(
-      'archivist_extracted',
-      `Archivist extracted "${memory.title}" (${memory.type}, importance ${memory.importance.toFixed(2)})`,
-      input.agent_id ?? undefined,
-      {
+    logHive('archivist_extracted', `memory-extractor: Archivist extracted "${memory.title}" (${memory.type}, importance ${memory.importance.toFixed(2)})`, input.agent_id ?? undefined, {
         type:       memory.type,
         importance: memory.importance,
         confidence: memory.confidence,
         tags:       memory.tags,
         session_id: input.session_id ?? null,
         agent_name: input.agent_name ?? null,
-      },
-    );
+      });
   } catch { /* never let hive logging crash extraction */ }
 
   return memory;

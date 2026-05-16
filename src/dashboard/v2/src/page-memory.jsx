@@ -20,8 +20,6 @@ const MemoryImport = () => {
   const [activeId, setActiveId] = React.useState(null);
   const esRef = React.useRef(null);
 
-  const TOKEN = new URLSearchParams(location.search).get('token');
-
   const loadPast = async () => {
     try { setPast((await window.NC_API.get('/api/memory/imports')) || []); } catch { /* non-fatal */ }
   };
@@ -40,14 +38,18 @@ const MemoryImport = () => {
 
     let importId;
     try {
-      const res  = await fetch(`/api/memory/import?token=${TOKEN}`, { method: 'POST', body: form });
+      const tok = window.NC_API.token;
+      const tq  = tok ? `?token=${tok}` : '';
+      const res  = await fetch(`/api/memory/import${tq}`, { method: 'POST', body: form, credentials: 'same-origin' });
       const json = await res.json();
       if (!res.ok) { setError(json.error || 'Upload failed'); setStatus('failed'); loadPast(); return; }
       importId = json.importId;
       setActiveId(importId);
     } catch (e) { setError(String(e)); setStatus('failed'); loadPast(); return; }
 
-    const es = new EventSource(`/api/memory/import/watch/${importId}?token=${TOKEN}`);
+    const tok = window.NC_API.token;
+    const tq  = tok ? `?token=${tok}` : '';
+    const es = new EventSource(`/api/memory/import/watch/${importId}${tq}`);
     esRef.current = es;
 
     es.addEventListener('progress', (e) => {

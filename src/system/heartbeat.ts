@@ -17,8 +17,10 @@ import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
 import { getDb, getAllAgents, logAnalytics, type AgentRecord } from '../db';
 import { getClient as getOpenAi } from '../agent/openai-client';
+import { getOllamaClient } from '../agent/ollama-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
+import { getGeminiClient } from '../agent/gemini-client';
 
 export type HeartbeatStatus = 'ok' | 'fail' | 'skipped' | 'never';
 
@@ -44,6 +46,24 @@ async function pingViaOpenAi(model: string): Promise<{ ok: true } | { ok: false;
       }),
       HEARTBEAT_TIMEOUT_MS,
       `openai ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
+async function pingViaOllama(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getOllamaClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `ollama ping (${model})`,
     );
     return { ok: true };
   } catch (err) {
@@ -96,6 +116,24 @@ async function pingViaOpenRouter(model: string): Promise<{ ok: true } | { ok: fa
   }
 }
 
+async function pingViaGemini(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getGeminiClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `gemini-api ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+    
 // ── Single agent heartbeat ──────────────────────────────────────────────────
 
 // Cached cheap-model picks per provider. The heartbeat's purpose is connection
@@ -105,6 +143,7 @@ async function pingViaOpenRouter(model: string): Promise<{ ok: true } | { ok: fa
 let cachedCheapVoidaiModel: string | null = null;
 let cachedCheapAnthropicModel: string | null = null;
 let cachedCheapOpenRouterModel: string | null = null;
+let cachedCheapOllamaModel: string | null = null;
 const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
 const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK   = 'claude-haiku-4-5-20251001';
 const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-4o-mini';
@@ -148,7 +187,7 @@ function firstAvailable(provider: string, candidates: string[]): string | null {
 function pickCheapModel(provider: string): string {
   // HEARTBEAT_MODEL is a VoidAI/OpenAI override — don't apply it to providers
   // with their own model routing (OpenRouter has its own preferred-model list).
-  if (config.heartbeat.model && provider !== 'openrouter') return config.heartbeat.model;
+  if (config.heartbeat.model && provider !== 'openrouter' && provider !== 'ollama') return config.heartbeat.model;
   if (provider === 'anthropic') {
     if (cachedCheapAnthropicModel) return cachedCheapAnthropicModel;
     cachedCheapAnthropicModel = firstAvailable('anthropic', PREFERRED_ANTHROPIC) ?? HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK;
@@ -158,6 +197,17 @@ function pickCheapModel(provider: string): string {
     if (cachedCheapOpenRouterModel) return cachedCheapOpenRouterModel;
     cachedCheapOpenRouterModel = firstAvailable('openrouter', PREFERRED_OPENROUTER) ?? HEARTBEAT_CHEAP_OPENROUTER_FALLBACK;
     return cachedCheapOpenRouterModel;
+  }
+  if (provider === 'ollama') {
+    if (cachedCheapOllamaModel) return cachedCheapOllamaModel;
+    // Pick the first available model from catalog, falling back to configured default.
+    const rows = (() => {
+      try {
+        return getDb().prepare(`SELECT model_id FROM model_catalog WHERE provider = 'ollama' AND is_available = 1 LIMIT 1`).all() as { model_id: string }[];
+      } catch { return []; }
+    })();
+    cachedCheapOllamaModel = rows[0]?.model_id ?? config.ollama.model;
+    return cachedCheapOllamaModel;
   }
   // VoidAI / OpenAI-compatible
   if (cachedCheapVoidaiModel) return cachedCheapVoidaiModel;
@@ -170,9 +220,16 @@ export function clearHeartbeatModelCache(): void {
   cachedCheapVoidaiModel = null;
   cachedCheapAnthropicModel = null;
   cachedCheapOpenRouterModel = null;
+  cachedCheapOllamaModel = null;
 }
 
 function pickModelFor(agent: AgentRecord): string {
+  // When heartbeat-rerouting OpenRouter agents through VoidAI, pick a cheap
+  // VoidAI model so we don't try to send an OpenRouter model ID to the
+  // OpenAI-compatible endpoint (which would 404).
+  if (agent.provider === 'openrouter' && config.heartbeat.openrouterViaVoidai) {
+    return pickCheapModel('voidai');
+  }
   return pickCheapModel(agent.provider ?? 'voidai');
 }
 
@@ -207,10 +264,11 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   if (agent.provider === 'anthropic' && config.claude.backend === 'claude-cli' && config.heartbeat.skipClaudeCli) {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'claude-cli backend (subscription quota)');
   }
-  // Codex CLI agents also use subscription auth — skip heartbeats by default.
+  // Codex CLI agents use subscription auth — skip heartbeats by default.
   if (agent.provider === 'codex' && config.codex.backend === 'cli') {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'codex-cli backend (subscription quota)');
   }
+  // Gemini CLI agents use subscription auth — skip heartbeats by default.
   if (agent.provider === 'gemini') {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'gemini-cli backend (subscription quota)');
   }
@@ -221,11 +279,16 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   let result: { ok: true } | { ok: false; reason: string };
   if (agent.provider === 'anthropic' && config.claude.backend === 'anthropic-api') {
     result = await pingViaAnthropic(model);
-  } else if (agent.provider === 'openrouter') {
+  } else if (agent.provider === 'openrouter' && !config.heartbeat.openrouterViaVoidai) {
     result = await pingViaOpenRouter(model);
+  } else if (agent.provider === 'gemini-api') {
+    result = await pingViaGemini(model);
+  } else if (agent.provider === 'ollama') {
+    result = await pingViaOllama(model);
   } else {
     // OpenAI / VoidAI path (also covers anthropic agents that have somehow
-    // ended up routed through the OpenAI-compatible endpoint).
+    // ended up routed through the OpenAI-compatible endpoint, and OpenRouter
+    // agents when heartbeat rerouting is enabled).
     result = await pingViaOpenAi(model);
   }
 
@@ -258,11 +321,11 @@ function record(agent: AgentRecord, status: HeartbeatStatus, latencyMs: number, 
     // Only log on the threshold-crossing fail. Subsequent failures stay silent
     // until streak ends; saves 100s of noise events on extended outages.
     if (newStreak === FAIL_THRESHOLD) {
-      try { logHive('agent_heartbeat', `${agent.name}: FAIL (${newStreak} consecutive) — ${reason ?? 'unknown'} (${latencyMs}ms)`, agent.id, { status, latencyMs, reason, model, streak: newStreak }); } catch { /* best-effort */ }
+      try { logHive('agent_heartbeat', `heartbeat: ${agent.name}: FAIL (${newStreak} consecutive) — ${reason ?? 'unknown'} (${latencyMs}ms)`, agent.id, { status, latencyMs, reason, model, streak: newStreak }); } catch { /* best-effort */ }
     }
   } else if (status === 'ok') {
     if (prevStreak >= FAIL_THRESHOLD) {
-      try { logHive('agent_heartbeat', `${agent.name}: recovered after ${prevStreak} fails (${latencyMs}ms)`, agent.id, { status, latencyMs, model, prevStreak }); } catch { /* best-effort */ }
+      try { logHive('agent_heartbeat', `heartbeat: ${agent.name}: recovered after ${prevStreak} fails (${latencyMs}ms)`, agent.id, { status, latencyMs, model, prevStreak }); } catch { /* best-effort */ }
     }
     failStreaks.set(agent.id, 0);
   }
@@ -326,14 +389,14 @@ let timer: NodeJS.Timeout | null = null;
 
 export function startHeartbeatScheduler(): void {
   if (!config.heartbeat.enabled) {
-    logger.info('Heartbeat: disabled (HEARTBEAT_ENABLED=false)');
+    logger.info('heartbeat: disabled (HEARTBEAT_ENABLED=false)');
     return;
   }
   const intervalMs = Math.max(15, config.heartbeat.intervalSec) * 1000;
   // Run once at boot (after a short delay so other startup work finishes), then on interval.
   setTimeout(() => { runHeartbeats().catch(() => {}); }, 5_000);
   timer = setInterval(() => { runHeartbeats().catch(() => {}); }, intervalMs);
-  logger.info('Heartbeat: scheduler started', { intervalSec: intervalMs / 1000 });
+  logger.info('heartbeat: scheduler started', { intervalSec: intervalMs / 1000 });
 }
 
 export function stopHeartbeatScheduler(): void {

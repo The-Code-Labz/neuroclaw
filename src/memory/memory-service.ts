@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { getDb, logAudit } from '../db';
+import { scrubForMemory } from '../broker/memoryScrub';
 
 // ── Legacy memories table (kept for the dashboard memory tab) ────────────────
 
@@ -15,11 +16,28 @@ export interface Memory {
 export function saveMemory(content: string, type = 'general', sessionId?: string, importance = 5): Memory {
   const id = randomUUID();
   const db = getDb();
+  // Broker scrubber pass: replace any literal/encoded secret values that
+  // happen to be in `content` before it reaches disk. Fire-and-forget — the
+  // sync API contract is preserved by writing the row first; the scrubber
+  // updates it in-place if it finds anything (rare). For most callers the
+  // content was already scrubbed at exec time, so this is a safety net.
   db.prepare(`
     INSERT INTO memories (id, session_id, content, type, importance)
     VALUES (?, ?, ?, ?, ?)
   `).run(id, sessionId ?? null, content, type, importance);
   logAudit('memory_saved', 'memory', id, { type });
+
+  // Async post-write scrub: if the content contained any secret, rewrite the
+  // row with the scrubbed version. We deliberately don't await this here so
+  // the call site keeps its synchronous shape.
+  scrubForMemory(content, { sessionId })
+    .then((scrubbed) => {
+      if (scrubbed !== content) {
+        db.prepare('UPDATE memories SET content = ? WHERE id = ?').run(scrubbed, id);
+      }
+    })
+    .catch(() => { /* logged inside scrubForMemory */ });
+
   return db.prepare('SELECT * FROM memories WHERE id = ?').get(id) as Memory;
 }
 
@@ -195,7 +213,7 @@ export function attachMemoryGraph(input: AttachGraphInput): { entities: number; 
 
 /** All memories that mention an entity (case-insensitive). Joins back to
  *  memory_index so callers can rank/render alongside other retrieval hits. */
-export function findMemoriesByEntity(name: string, limit = 20): MemoryIndexRow[] {
+export function findMemoriesByEntity(name: string, limit = 50): MemoryIndexRow[] {
   return getDb().prepare(`
     SELECT mi.* FROM memory_index mi
     JOIN memory_entities e ON e.memory_id = mi.id
@@ -265,7 +283,7 @@ function buildFtsQuery(raw: string): string | null {
  * signals so semantically-strong-but-stale memories don't always beat fresher
  * ones. BM25 in SQLite is *negative* (lower = better) so we negate it.
  */
-export function searchMemoryIndex(query: string, limit = 20): MemoryIndexRow[] {
+export function searchMemoryIndex(query: string, limit = 50): MemoryIndexRow[] {
   const ftsExpr = buildFtsQuery(query);
   if (ftsExpr) {
     try {

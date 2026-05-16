@@ -16,6 +16,7 @@ function providerLabel(p) {
     'claude-cli':'Claude CLI',
     codex:       'Codex CLI',
     gemini:      'Gemini CLI',
+    'gemini-api': 'Gemini API',
     openrouter:  'OpenRouter',
     ollama:      'Ollama',
   };
@@ -29,6 +30,7 @@ function providerColor(p) {
     'claude-cli':'#7dd3fc',
     codex:       'var(--violet)',
     gemini:      '#4ade80',
+    'gemini-api': '#4ade80',
     openrouter:  '#fb923c',
     ollama:      '#a78bfa',
   };

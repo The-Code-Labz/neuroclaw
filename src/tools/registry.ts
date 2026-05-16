@@ -1452,7 +1452,7 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
   // ── Automation: cron + webhooks ──────────────────────────────────────────
   {
     name:        'schedule_job',
-    description: 'Create a scheduled automation job. Supports: agent_message (run an agent on a cron), outbound_webhook (POST to a URL), shell_command (run a shell command), n8n_workflow (trigger an n8n workflow). Logs to Hive Mind.',
+    description: 'Create a scheduled automation job. Supports: agent_message (run an agent on a cron), outbound_webhook (POST to a URL), shell_command (run a shell command), n8n_workflow (trigger an n8n workflow), kestra_flow (trigger a Kestra flow). Logs to Hive Mind.',
     schema:      S.scheduleJobSchema,
     shape:       S.scheduleJobShape,
     handler: async (args, ctx) => {
@@ -1640,6 +1640,76 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         description: r.workflow.description ?? '',
         source:      r.source,
       }));
+    },
+  },
+  // ── n8n workflow management ─────────────────────────────────────────────
+  {
+    name:        'create_n8n_workflow',
+    description: 'Create and activate a new n8n workflow from a JSON definition. Returns the created workflow id. Use list_n8n_workflows first to avoid duplicates.',
+    schema: z.object({
+      workflow_json: z.string().describe('Complete n8n workflow JSON as a string — must include name, nodes, and connections fields'),
+      activate:      z.boolean().optional().describe('Activate immediately after creation (default true)'),
+    }),
+    shape: {
+      workflow_json: z.string().describe('Complete n8n workflow JSON as a string — must include name, nodes, and connections fields'),
+      activate:      z.boolean().optional().describe('Activate immediately after creation (default true)'),
+    },
+    handler: async (args, _ctx) => {
+      const { config } = await import('../config');
+      const { baseUrl, apiKey } = config.n8n;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-N8N-API-KEY': apiKey };
+      let workflow: unknown;
+      try { workflow = JSON.parse(args.workflow_json); } catch { return { ok: false, error: 'workflow_json is not valid JSON' }; }
+      const createResp = await fetch(`${baseUrl}/api/v1/workflows`, { method: 'POST', headers, body: JSON.stringify(workflow) });
+      if (!createResp.ok) return { ok: false, error: `n8n create failed: ${createResp.status} ${await createResp.text()}` };
+      const created = await createResp.json() as { id?: string; name?: string };
+      const id = created.id;
+      if (!id) return { ok: false, error: 'n8n did not return a workflow id' };
+      if (args.activate !== false) {
+        const actResp = await fetch(`${baseUrl}/api/v1/workflows/${id}/activate`, { method: 'POST', headers });
+        if (!actResp.ok) return { ok: true, id, activated: false, warning: `created but activation failed: ${actResp.status}` };
+      }
+      return { ok: true, id, name: created.name, activated: args.activate !== false };
+    },
+  },
+  {
+    name:        'list_n8n_workflows',
+    description: 'List all workflows in n8n — returns id, name, active status. Use before creating to avoid duplicates.',
+    schema: z.object({
+      active: z.boolean().optional().describe('Filter to only active or inactive workflows. Omit to return all.'),
+    }),
+    shape: {
+      active: z.boolean().optional().describe('Filter to only active or inactive workflows. Omit to return all.'),
+    },
+    handler: async (args, _ctx) => {
+      const { config } = await import('../config');
+      const { baseUrl, apiKey } = config.n8n;
+      const headers = { 'X-N8N-API-KEY': apiKey };
+      const url = args.active !== undefined
+        ? `${baseUrl}/api/v1/workflows?active=${args.active}`
+        : `${baseUrl}/api/v1/workflows`;
+      const resp = await fetch(url, { headers });
+      if (!resp.ok) return { ok: false, error: `n8n list failed: ${resp.status}` };
+      const data = await resp.json() as { data?: Array<{ id: string; name: string; active: boolean }> };
+      return { ok: true, workflows: (data.data ?? []).map(w => ({ id: w.id, name: w.name, active: w.active })) };
+    },
+  },
+  {
+    name:        'get_n8n_workflow',
+    description: 'Get the full JSON definition of an n8n workflow by id. Useful for inspecting or modifying an existing workflow.',
+    schema: z.object({
+      workflow_id: z.string().describe('n8n workflow id'),
+    }),
+    shape: {
+      workflow_id: z.string().describe('n8n workflow id'),
+    },
+    handler: async (args, _ctx) => {
+      const { config } = await import('../config');
+      const { baseUrl, apiKey } = config.n8n;
+      const headers = { 'X-N8N-API-KEY': apiKey };
+      const resp = await fetch(`${baseUrl}/api/v1/workflows/${args.workflow_id}`, { headers });
+      if (!resp.ok) return { ok: false, error: `n8n get failed: ${resp.status}` };
+      return { ok: true, workflow: await resp.json() };
     },
   },
   {

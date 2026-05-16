@@ -1,0 +1,32 @@
+{
+  "name": "nclaw-docker",
+  "version": "0.1.0",
+  "description": "CLI tool to connect to NeuroClaw agents for Docker Compose deployment generation",
+  "main": "dist/index.js",
+  "bin": {
+    "nclaw-docker": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js"
+  },
+  "keywords": ["cli", "docker", "compose", "ai", "neuroclaw"],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@inquirer/prompts": "^5.0.0",
+    "chalk": "^5.3.0",
+    "commander": "^12.1.0",
+    "conf": "^12.0.0",
+    "ora": "^8.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "tsx": "^4.15.0",
+    "typescript": "^5.4.5"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

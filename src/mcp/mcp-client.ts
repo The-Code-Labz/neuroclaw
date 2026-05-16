@@ -21,6 +21,29 @@ interface CachedConnection {
 
 const connections = new Map<string, Promise<CachedConnection>>();
 
+// FastMCP 3.x uses stateful sessions. If the Python server restarts, its
+// in-memory session table is wiped. The cached Transport still holds the old
+// session ID, so the next RPC returns either:
+//   - {"error":{"message":"Session not found"}}   (explicit)
+//   - JSON-RPC error -32602 "Invalid request parameters"  (FastMCP's actual
+//     response when the SSE transport sends a session_id the server doesn't
+//     recognize — confirmed against docuflow-mcp.neurolearninglabs.com after
+//     the Python service restarts)
+//
+// Both indicate the same root cause: the cached Transport is referencing a
+// dead session. Drop the cached connection and retry once with a fresh handshake.
+function isStaleSession(err: unknown): boolean {
+  // Match by error code first — most reliable across SDK versions.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const code = (err as any)?.code;
+  if (code === -32602 || code === -32600 || code === -32001) return true;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  if (msg.includes('session not found')) return true;
+  if (msg.includes('invalid request parameters')) return true;
+  if (msg.includes('mcp error -32602')) return true;
+  return false;
+}
+
 function resolveTransport(url: string, hint: McpTransport | undefined): 'http' | 'sse' {
   if (hint === 'http' || hint === 'sse') return hint;
   // Auto-detect. n8n exposes MCP at `/mcp/<name>/sse`; the official Python SDK's
@@ -74,15 +97,47 @@ async function connect(serverUrl: string, headers?: Record<string, string>, tran
   return promise;
 }
 
+async function evictAndReconnect(
+  serverUrl: string,
+  headers:   Record<string, string> | undefined,
+  transport: McpTransport | undefined,
+): Promise<CachedConnection> {
+  const key = connectionKey(serverUrl, headers, transport);
+  const stale = connections.get(key);
+  connections.delete(key);
+  // Best-effort: close the dead transport so we don't leak SSE EventSource
+  // handles or HTTP keepalive sockets on every reconnect.
+  if (stale) {
+    stale.then(({ transport: t }) => {
+      try { (t as { close?: () => Promise<void> }).close?.(); } catch { /* ignore */ }
+    }).catch(() => { /* connect failed earlier — nothing to close */ });
+  }
+  logger.info('MCP: evicting stale session, reconnecting', { serverUrl });
+  return connect(serverUrl, headers, transport);
+}
+
 export async function listTools(serverUrl: string, headers?: Record<string, string>, transport?: McpTransport): Promise<McpToolDefinition[]> {
   if (!serverUrl) throw new Error('listTools: serverUrl is required');
   const { client } = await connect(serverUrl, headers, transport);
-  const result = await client.listTools();
-  return (result.tools ?? []).map(t => ({
-    name:        t.name,
-    description: t.description ?? '',
-    inputSchema: t.inputSchema,
-  }));
+  try {
+    const result = await client.listTools();
+    return (result.tools ?? []).map(t => ({
+      name:        t.name,
+      description: t.description ?? '',
+      inputSchema: t.inputSchema,
+    }));
+  } catch (err) {
+    if (isStaleSession(err)) {
+      const { client: fresh } = await evictAndReconnect(serverUrl, headers, transport);
+      const result = await fresh.listTools();
+      return (result.tools ?? []).map(t => ({
+        name:        t.name,
+        description: t.description ?? '',
+        inputSchema: t.inputSchema,
+      }));
+    }
+    throw err;
+  }
 }
 
 export async function callTool(
@@ -94,7 +149,17 @@ export async function callTool(
 ): Promise<unknown> {
   if (!serverUrl) throw new Error('callTool: serverUrl is required');
   const { client } = await connect(serverUrl, headers, transport);
-  const result = await client.callTool({ name: toolName, arguments: input });
+  let result: Awaited<ReturnType<typeof client.callTool>>;
+  try {
+    result = await client.callTool({ name: toolName, arguments: input });
+  } catch (err) {
+    if (isStaleSession(err)) {
+      const { client: fresh } = await evictAndReconnect(serverUrl, headers, transport);
+      result = await fresh.callTool({ name: toolName, arguments: input });
+    } else {
+      throw err;
+    }
+  }
 
   if (result.isError) {
     const text = extractText(result.content);

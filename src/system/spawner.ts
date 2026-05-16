@@ -83,7 +83,7 @@ function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Prom
   
   // Check for duplicate in-flight spawn
   if (!markSpawnInFlight(spawnKey)) {
-    logger.warn('Spawner: duplicate spawn request blocked', { name: req.name, parentAgentId: req.parentAgentId });
+    logger.warn('spawner: duplicate spawn blocked', { name: req.name, parentAgentId: req.parentAgentId });
     return { ok: false, reason: 'Duplicate spawn request in progress' };
   }
 
@@ -108,7 +108,7 @@ function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Prom
   if (spawnDepth > rtCfg.maxDepth) {
     clearSpawnInFlight(spawnKey);
     const reason = `Spawn depth limit reached (depth ${spawnDepth} > ${rtCfg.maxDepth})`;
-    logHive('spawn_denied', reason, req.parentAgentId, { name: req.name, spawnDepth });
+    logHive('spawn_denied', `spawner: ${reason}`, req.parentAgentId, { name: req.name, spawnDepth });
     return { ok: false, reason };
   }
 
@@ -116,14 +116,14 @@ function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Prom
   if (activeCount >= rtCfg.hardLimit) {
     clearSpawnInFlight(spawnKey);
     const reason = `Hard limit: ${activeCount}/${rtCfg.hardLimit} temporary agents already active`;
-    logHive('spawn_denied', reason, req.parentAgentId, { name: req.name, activeCount });
-    logger.warn('Spawner: hard limit reached', { activeCount });
+    logHive('spawn_denied', `spawner: ${reason}`, req.parentAgentId, { name: req.name, activeCount });
+    logger.warn('spawner: hard limit reached', { activeCount });
     return { ok: false, reason };
   }
 
   if (activeCount >= rtCfg.softLimit) {
-    logger.warn('Spawner: soft limit reached', { activeCount, softLimit: rtCfg.softLimit });
-    logHive('spawn_request', `Soft limit warning: ${activeCount}/${rtCfg.softLimit} temp agents active`, req.parentAgentId);
+    logger.warn('spawner: soft limit reached', { activeCount, softLimit: rtCfg.softLimit });
+    logHive('spawn_request', `spawner: Soft limit warning: ${activeCount}/${rtCfg.softLimit} temp agents active`, req.parentAgentId);
   }
 
   const expiresAt = new Date(Date.now() + rtCfg.ttlHours * 3_600_000).toISOString();
@@ -206,7 +206,7 @@ function finalizeSpawn(
     );
 
     if (triage.depthPenalty) {
-      logger.info('Spawner: cascade-depth penalty applied', triage.depthPenalty);
+      logger.info('spawner: cascade-depth penalty applied', triage.depthPenalty);
     }
     logAudit('agent_spawned', 'agent', id, {
       name: req.name, parentAgentId: req.parentAgentId, expiresAt,
@@ -214,13 +214,8 @@ function finalizeSpawn(
       triageScore: triage.decision?.score, triageTier: triage.decision?.tier,
       depthPenalty: triage.depthPenalty, spawnDepth,
     });
-    logHive(
-      'spawn_success',
-      `${parent.name} spawned temporary agent "${req.name}" (depth ${spawnDepth}, expires ${new Date(expiresAt).toLocaleString()})`,
-      req.parentAgentId,
-      { agentId: id, name: req.name, expiresAt, spawnDepth },
-    );
-    logger.info('Agent spawned', { name: req.name, id, parentAgentId: req.parentAgentId, expiresAt });
+    logHive('spawn_success', `spawner: ${parent.name} spawned temporary agent "${req.name}" (depth ${spawnDepth}, expires ${new Date(expiresAt).toLocaleString()})`, req.parentAgentId, { agentId: id, name: req.name, expiresAt, spawnDepth });
+    logger.info('spawner: agent spawned', { name: req.name, id, parentAgentId: req.parentAgentId, expiresAt });
 
     return {
       ok:    true,

@@ -22,7 +22,7 @@ export function startCronScheduler(): void {
       count++;
     }
   }
-  logger.info(`Cron scheduler started — ${count} job(s) registered`);
+  logger.info(`cron: scheduler started — ${count} job(s) registered`);
 }
 
 export function syncJob(id: string): void {
@@ -33,7 +33,7 @@ export function syncJob(id: string): void {
   if (!job || !job.enabled || !job.schedule) return;
 
   if (!cron.validate(job.schedule)) {
-    logger.warn(`Cron job "${job.name}" has invalid schedule: ${job.schedule}`);
+    logger.warn(`cron: job "${job.name}" has invalid schedule: ${job.schedule}`);
     return;
   }
   _register(job);
@@ -60,7 +60,7 @@ async function _execute(jobId: string, triggeredBy: string): Promise<string> {
   const t0  = Date.now();
 
   cronEvents.emit('run_started', { jobId, runId: run.id });
-  logHive('cron_run_started', `Cron job "${job.name}" started (${triggeredBy})`, undefined, {
+  logHive('cron_run_started', `cron: Cron job "${job.name}" started (${triggeredBy})`, undefined, {
     jobId, runId: run.id, type: job.job_type,
   });
 
@@ -74,6 +74,7 @@ async function _execute(jobId: string, triggeredBy: string): Promise<string> {
       case 'outbound_webhook': output = await _runOutboundWebhook(job);      break;
       case 'shell_command':    output = await _runShellCommand(job);         break;
       case 'n8n_workflow':     output = await _runN8nWorkflow(job);          break;
+      case 'kestra_flow':      output = await _runKestraFlow(job);           break;
       default: throw new Error(`Unknown job_type: ${job.job_type}`);
     }
   } catch (err) {
@@ -100,7 +101,7 @@ async function _execute(jobId: string, triggeredBy: string): Promise<string> {
   updateCronJobTimestamps(jobId, new Date().toISOString(), null);
 
   const hiveAction = status === 'success' ? 'cron_run_complete' : 'cron_run_error';
-  logHive(hiveAction, `Cron job "${job.name}" ${status} in ${durationMs}ms`, undefined, {
+  logHive(hiveAction, `cron: Cron job "${job.name}" ${status} in ${durationMs}ms`, undefined, {
     jobId, runId: run.id, durationMs,
   });
   cronEvents.emit('run_done', { jobId, runId: run.id, status, durationMs });
@@ -180,4 +181,39 @@ async function _runN8nWorkflow(job: CronJob): Promise<string> {
     if (s === 'error' || s === 'crashed') throw new Error(`n8n execution ${execId} ended with status: ${s}`);
   }
   throw new Error(`n8n execution ${execId} timed out after 10 minutes`);
+}
+
+async function _runKestraFlow(job: CronJob): Promise<string> {
+  const cfg = JSON.parse(job.config) as {
+    namespace: string; flowId: string; inputs?: unknown; baseUrl?: string; apiKey?: string;
+  };
+  if (!cfg.namespace || !cfg.flowId)
+    throw new Error('kestra_flow job requires namespace and flowId in config');
+
+  const { config } = await import('../config');
+  const baseUrl = (cfg.baseUrl ?? config.kestra.baseUrl).replace(/\/+$/, '');
+  const apiKey  = cfg.apiKey ?? config.kestra.apiKey;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+
+  const triggerResp = await fetch(
+    `${baseUrl}/api/v1/executions/${cfg.namespace}/${cfg.flowId}`,
+    { method: 'POST', headers, body: JSON.stringify(cfg.inputs ?? {}) },
+  );
+  if (!triggerResp.ok) throw new Error(`kestra trigger failed: ${triggerResp.status}`);
+  const execData = await triggerResp.json() as { id?: string };
+  const execId = execData.id;
+  if (!execId) throw new Error('kestra did not return an execution id');
+
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 2000));
+    const statusResp = await fetch(`${baseUrl}/api/v1/executions/${execId}`, { headers });
+    if (!statusResp.ok) continue;
+    const status = (await statusResp.json() as { state?: { current?: string } }).state?.current;
+    if (status === 'SUCCESS' || status === 'WARNING') return `kestra execution ${execId} finished: ${status}`;
+    if (status === 'FAILED' || status === 'KILLED' || status === 'CANCELLED')
+      throw new Error(`kestra execution ${execId} ended with status: ${status}`);
+  }
+  throw new Error(`kestra execution ${execId} timed out after 10 minutes`);
 }

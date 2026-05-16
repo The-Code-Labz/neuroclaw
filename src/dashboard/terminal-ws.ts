@@ -118,5 +118,5 @@ export function attachTerminalWs(server: Server): void {
     ws.on('error', (err) => logger.warn('terminal ws error', { err: err.message }));
   });
 
-  logger.info('Terminal WebSocket handler attached at /api/terminal');
+  logger.info('terminal-ws: handler attached at /api/terminal');
 }

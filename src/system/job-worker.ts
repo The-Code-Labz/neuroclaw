@@ -11,13 +11,13 @@ let workerTimer: NodeJS.Timeout | null = null;
 
 export function startJobWorker(): void {
   const stale = recoverStaleClaims();
-  if (stale > 0) logger.info(`Job worker: recovered ${stale} stale claimed job(s)`);
+  if (stale > 0) logger.info(`job-worker: recovered ${stale} stale claimed job(s)`);
   workerTimer = setInterval(() => {
     _pollOnce().catch((err) => {
-      logger.error('Job worker: unexpected poll error', { error: err instanceof Error ? err.message : String(err) });
+      logger.error('job-worker: unexpected poll error', { error: err instanceof Error ? err.message : String(err) });
     });
   }, 200);
-  logger.info('Job worker started');
+  logger.info('job-worker: started');
 }
 
 export function stopJobWorker(): void {
@@ -31,12 +31,7 @@ async function _pollOnce(): Promise<void> {
   const job = claimNextJob();
   if (!job) return;
 
-  logHive(
-    'job_claimed',
-    `Job worker claimed ${job.type} job (attempt ${job.attempts})`,
-    undefined,
-    { jobId: job.id },
-  );
+  logHive('job_claimed', `job-worker: Job worker claimed ${job.type} job (attempt ${job.attempts})`, undefined, { jobId: job.id });
 
   try {
     let result: string;
@@ -48,14 +43,14 @@ async function _pollOnce(): Promise<void> {
       result = await _runCronJob(JSON.parse(job.payload) as CronRunPayload);
     }
     completeJob(job.id, result);
-    logHive('job_done', `Job ${job.type} completed`, undefined, { jobId: job.id });
+    logHive('job_done', `job-worker: Job ${job.type} completed`, undefined, { jobId: job.id });
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     failJob(job.id, error);
-    logHive('job_failed', `Job ${job.type} failed: ${error.slice(0, 120)}`, undefined, {
+    logHive('job_failed', `job-worker: Job ${job.type} failed: ${error.slice(0, 120)}`, undefined, {
       jobId: job.id, attempt: job.attempts,
     });
-    logger.error('Job worker: job failed', { jobId: job.id, type: job.type, error });
+    logger.error('job-worker: job failed', { jobId: job.id, type: job.type, error });
   }
 }
 
@@ -77,7 +72,7 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
     );
     const task = getTask(payload.taskId);
     if (!task) {
-      logger.warn('Job worker: background task not in memory (post-restart run), skipping SSE emit', {
+      logger.warn('job-worker: background task not in memory (post-restart run), skipping SSE emit', {
         taskId: payload.taskId, agentName: payload.agentName,
       });
     } else {

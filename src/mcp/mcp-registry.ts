@@ -83,11 +83,22 @@ export interface RegistryServerWithTools {
   tools: McpToolCacheEntry[];
 }
 
-/** Synchronous read of every enabled, ready server's cached tools. Hot path
- *  for the runtime adapters — must not do I/O. */
+/** Synchronous read of every enabled server's cached tools. Hot path for the
+ *  runtime adapters — must not do I/O.
+ *
+ *  We deliberately DO NOT gate on `status === 'ready'`. The probe can fail
+ *  transiently (stale FastMCP session, brief network blip, slow remote) and
+ *  flip the row to `status === 'error'` even when the cached tool list is
+ *  still accurate and `callRegisteredTool` would succeed (the call path has
+ *  its own retry-on-stale-session in mcp-client.ts). Hiding tools from the
+ *  agent in that window causes a worse failure mode than letting the call
+ *  through: the agent decides the tool "isn't available" and falls back to
+ *  hallucinating an answer. Exposing the tools and surfacing the real error
+ *  on call is the honest path — and a successful call will repair the status
+ *  via the next probe tick. */
 export function getEnabledServersWithTools(): RegistryServerWithTools[] {
-  return listMcpServers(false)
-    .filter(r => r.status === 'ready' && r.tools_count > 0)
+  return listMcpServers(false)             // already filters enabled = 1
+    .filter(r => r.tools_count > 0)         // only servers that have a cached tool list
     .map(r => ({ row: r, tools: parseMcpToolsCache(r.tools_cached) }))
     .filter(x => x.tools.length > 0);
 }

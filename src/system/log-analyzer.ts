@@ -227,12 +227,12 @@ function runAnalysis(): void {
     detectProviderFailures(since);
     setLastRunAt(new Date().toISOString());
   } catch (err) {
-    logger.warn('log-analyzer: analysis run failed', { err: err instanceof Error ? err.message : err });
+    logger.warn('log-analyzer: run failed', { err: err instanceof Error ? err.message : err });
   }
 }
 
 export function startLogAnalyzer(): void {
   runAnalysis();
   setInterval(runAnalysis, RUN_INTERVAL_MS);
-  logger.info('log-analyzer: started (5-minute interval)');
+  logger.info('log-analyzer: started (5-min interval)');
 }

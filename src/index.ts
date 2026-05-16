@@ -1,29 +1,27 @@
 import 'dotenv/config';
-import * as readline from 'readline';
 import { chat } from './agent/alfred';
 import { createSession, getAgentByName, logAudit } from './db';
 import { sessionQueueManager } from './system/session-queue-manager';
-import { logger } from './utils/logger';
+import { logger, setCliMode } from './utils/logger';
 import { config } from './config';
 import { syncSkillExports } from './skills/exporters';
 import { dispatchSlash } from './system/slash-registry';
 import './workflows/slash'; // registers /workflow slash command
 import { startLogAnalyzer } from './system/log-analyzer';
-
-// TODO [Discord bot]: Replace readline with Discord.js client — import { Client, GatewayIntentBits } from 'discord.js'
-// TODO [HTTP API]: Expose chat() over Express/Fastify routes for external clients
-// TODO [MCP bridge]: Mount an MCP server for IDE extension integration
-// TODO [LiveKit]: Connect to a LiveKit voice room and route audio through Alfred
+import { Tui, installGlobalHandlers } from './cli/tui';
 
 async function main(): Promise<void> {
+  setCliMode(true);
+  installGlobalHandlers(logger);
+
   if (!config.voidai.apiKey) {
-    logger.error('VOIDAI_API_KEY is not set. Copy .env.example → .env and add your key.');
+    logger.error('VOIDAI_API_KEY is not set. Copy .env.example \u2192 .env and add your key.');
     process.exit(1);
   }
 
   const alfred = getAgentByName('A.S.A.G.I') ?? getAgentByName('Alfred');
   if (!alfred) {
-    logger.error('No default agent found in DB — schema seed may have failed.');
+    logger.error('No default agent found in DB \u2014 schema seed may have failed.');
     process.exit(1);
   }
 
@@ -34,48 +32,66 @@ async function main(): Promise<void> {
     .catch((err: unknown) => logger.warn('skill export sync failed on CLI startup', { err: (err as Error).message }));
   startLogAnalyzer();
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  // ── TUI init ─────────────────────────────────────────────────────────────
+  const tui = new Tui(process.stdin, process.stdout);
 
-  console.log('\n╔══════════════════════════╗');
-  console.log('║ NeuroClaw — A.S.A.G.I CLI║');
-  console.log('╚══════════════════════════╝');
-  console.log('Type your message. Ctrl+C to exit.\n');
+  const DIM   = '\x1b[2m';
+  const CYAN  = '\x1b[36m';
+  const GREEN = '\x1b[32m';
+  const RESET = '\x1b[0m';
+  const BOLD  = '\x1b[1m';
 
-  const prompt = (): void => {
-    rl.question('You: ', (input) => {
-      const message = input.trim();
-      if (!message) { prompt(); return; }
+  tui.writeOutput('');
+  tui.writeOutput(`  ${BOLD}${CYAN}nclaw${RESET}  ${DIM}\u00b7  general agent${RESET}`);
+  tui.writeOutput('');
+  tui.writeOutput(`  ${DIM}Agent:${RESET}  ${GREEN}${alfred.name}${RESET}`);
+  tui.writeOutput(`  ${DIM}Type your message \u00b7 Ctrl+C to exit${RESET}`);
+  tui.writeOutput('');
 
-      dispatchSlash(message, {
+  tui.onSubmit(async (message) => {
+    if (!message) return;
+
+    // Echo user prompt
+    tui.echoUserMessage(message);
+
+    let slashHandled = false;
+    try {
+      slashHandled = await dispatchSlash(message, {
         sessionId,
         surface: 'cli',
-        reply: (text) => console.log(text),
-      }).then((slashHandled) => {
-        if (slashHandled) { prompt(); return; }
-        sessionQueueManager.enqueue(sessionId, () => chat(message, sessionId))
-          .then(() => prompt())
-          .catch((err: unknown) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (/api.?key/i.test(msg)) {
-              logger.error('Invalid API key — check VOIDAI_API_KEY in .env');
-            } else if (msg.includes('500')) {
-              logger.error('VoidAI returned HTTP 500. Verify your API key or check for IP bans.');
-            } else {
-              logger.error('Chat error', err);
-            }
-            prompt();
-          });
-      }).catch(() => prompt());
-    });
-  };
+        reply: (text) => tui.writeOutput(text),
+      });
+    } catch { /* ignore */ }
+    if (slashHandled) return;
 
-  rl.on('close', () => {
-    logAudit('session_ended', 'session', sessionId);
-    logger.info('Session ended. Goodbye.');
-    process.exit(0);
+    tui.setStatus('thinking');
+    tui.beginAssistantStream(alfred.name, GREEN);
+    try {
+      await sessionQueueManager.enqueue(sessionId, () => chat(message, sessionId, (chunk) => {
+        tui.writeStreamChunk(chunk);
+      }));
+      tui.endAssistantStream();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      tui.endAssistantStream();
+      if (/api.?key/i.test(msg)) {
+        tui.writeOutput('  Invalid API key \u2014 check VOIDAI_API_KEY in .env', { color: '\x1b[31m' });
+      } else if (msg.includes('500')) {
+        tui.writeOutput('  VoidAI returned HTTP 500. Verify your API key or check for IP bans.', { color: '\x1b[31m' });
+      } else {
+        tui.writeOutput(`  Chat error: ${msg}`, { color: '\x1b[31m' });
+      }
+    } finally {
+      tui.setStatus('idle');
+    }
   });
 
-  prompt();
+  tui.onClose(() => {
+    logAudit('session_ended', 'session', sessionId);
+    tui.writeOutput('\n  Session ended. Goodbye.', { color: DIM });
+  });
+
+  tui.start('›');
 }
 
 main().catch((err) => {

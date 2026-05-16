@@ -67,13 +67,29 @@ export async function dispatchOpenAiTool(
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+function stripPropertiesRecursive(properties: Record<string, any>): Record<string, any> {
+  return Object.fromEntries(
+    Object.entries(properties).map(([k, v]) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const prop = { ...(v as Record<string, any>) };
+      delete prop.description;
+      if (prop.properties && typeof prop.properties === 'object') {
+        prop.properties = stripPropertiesRecursive(prop.properties);
+      }
+      return [k, prop];
+    })
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 function stripSchemaMeta(schema: any): any {
-  if (schema && typeof schema === 'object') {
-    const copy = { ...schema };
-    delete copy.$schema;
-    delete copy.$ref;
-    delete copy.definitions;
-    return copy;
+  if (!schema || typeof schema !== 'object') return schema;
+  const copy = { ...schema };
+  delete copy.$schema;
+  delete copy.$ref;
+  delete copy.definitions;
+  if (copy.properties && typeof copy.properties === 'object') {
+    copy.properties = stripPropertiesRecursive(copy.properties);
   }
-  return schema;
+  return copy;
 }

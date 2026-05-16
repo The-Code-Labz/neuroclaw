@@ -112,12 +112,14 @@ function mapAgent(a) {
   try { caps = JSON.parse(a.capabilities || '[]'); } catch { caps = []; }
   const provider = a.provider === 'anthropic'
     ? (a.model_tier && a.model_tier !== 'pinned' ? 'Claude (auto)' : 'Anthropic')
-    : a.provider === 'codex'
+      : a.provider === 'codex'
       ? 'Codex CLI'
       : a.provider === 'gemini'
         ? 'Gemini CLI'
-        : a.provider === 'openrouter'
-          ? 'OpenRouter'
+        : a.provider === 'gemini-api'
+          ? 'Gemini API'
+          : a.provider === 'openrouter'
+            ? 'OpenRouter'
       : a.provider === 'mcp'
         ? 'MCP-backed'
         : 'VoidAI';
@@ -511,12 +513,23 @@ async function refreshAll() {
   // ── LOGS (audit log + hive trace events → terminal viewer) ──
   {
     const TRACE_SRCS = { agent_thought: 'agent-thought', tool_call: 'tool-call', tool_result: 'tool-result', agent_response: 'agent-response' };
+    const AUDIT_SRCS = {
+      agent_expired: 'cleanup', session_cleaned_up: 'session-cleanup', analytics_pruned: 'session-cleanup',
+      task_created: 'task-mgr', task_updated: 'task-mgr',
+      db_backup_created: 'db-backup', db_backups_pruned: 'db-backup', db_backup_restored: 'db-backup',
+      agent_spawned: 'spawner', skill_install_command: 'dashboard',
+      memory_saved: 'memory', memory_indexed: 'memory',
+      model_catalog_refresh: 'model-catalog', model_price_override: 'model-catalog', model_tier_override: 'model-catalog',
+      skill_script_run: 'skill-runner',
+      exec_denied: 'exec', exec_run: 'exec',
+      session_started: 'session', session_ended: 'session',
+    };
     const auditLogs = Array.isArray(r.logs) ? r.logs.slice(0, 80).map(l => ({
       t:   toLA(l.created_at),
       lvl: (l.action || '').toUpperCase().includes('DENY') ? 'WARN'
          : (l.action || '').toUpperCase().includes('ERROR') ? 'ERROR'
          : 'INFO',
-      src: l.entity_type || 'audit',
+      src: AUDIT_SRCS[l.action] || l.entity_type || 'audit',
       msg: l.action + (l.details ? ' ' + l.details : ''),
     })) : window.NC_DATA.LOGS || [];
     const traceLogs = Array.isArray(r.hive) ? r.hive
@@ -601,6 +614,7 @@ async function refreshAll() {
       'claude-cli':'#7dd3fc',
       codex:       'var(--violet)',
       gemini:      '#4ade80',
+      'gemini-api': '#4ade80',
       openrouter:  '#fb923c',
       ollama:      '#a78bfa',
     };
@@ -610,6 +624,7 @@ async function refreshAll() {
       'claude-cli':'Claude CLI',
       codex:       'Codex CLI',
       gemini:      'Gemini CLI',
+      'gemini-api': 'Gemini API',
       openrouter:  'OpenRouter',
       ollama:      'Ollama',
     };

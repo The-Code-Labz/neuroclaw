@@ -91,9 +91,29 @@ function pcmToWav(pcm: Buffer, sampleRate = 48000, channels = 2, bitDepth = 16):
   return Buffer.concat([header, pcm]);
 }
 
+// Flush complete sentences from the accumulation buffer, calling onSentence for each.
+// Returns the remaining (incomplete) tail of the buffer.
+function flushSentences(buf: string, onSentence: (s: string) => void): string {
+  // Match sentence-ending punctuation (optionally followed by closing quote/paren) + whitespace
+  let rest = buf;
+  let match: RegExpExecArray | null;
+  const re = /[.!?]["')\]]*\s+/g;
+  let lastIdx = 0;
+  while ((match = re.exec(rest)) !== null) {
+    const sentence = rest.slice(lastIdx, match.index + match[0].length).trim();
+    if (sentence) onSentence(sentence);
+    lastIdx = match.index + match[0].length;
+  }
+  return rest.slice(lastIdx);
+}
+
 // Minimal SSE chat client — mirrors discord-bot.ts streamChatResponse without
-// creating a circular import. Reads chunk events and returns the full reply.
-async function callChatApi(message: string, agentId: string, sessionId: string): Promise<string> {
+// creating a circular import. Reads chunk events, calls onSentence for each
+// complete sentence as tokens arrive, and returns the full reply when done.
+async function callChatApi(
+  message: string, agentId: string, sessionId: string,
+  onSentence?: (sentence: string) => void,
+): Promise<string> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
   const voiceTimeoutMs = parseInt(process.env.DISCORD_STREAM_TIMEOUT_MS ?? '300000', 10);
@@ -111,6 +131,7 @@ async function callChatApi(message: string, agentId: string, sessionId: string):
     if (!res.ok || !res.body) throw new Error(`chat API returned ${res.status}`);
 
     let reply = '';
+    let sentenceBuf = '';
     const reader  = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
@@ -131,8 +152,14 @@ async function callChatApi(message: string, agentId: string, sessionId: string):
         if (raw === '[DONE]') continue;
         try {
           const ev = JSON.parse(raw) as { type?: string; content?: string; message?: string; error?: string };
-          if (ev.type === 'chunk') reply += ev.content ?? '';
-          else if (ev.type === 'done') {
+          if (ev.type === 'chunk') {
+            const token = ev.content ?? '';
+            reply += token;
+            if (onSentence) {
+              sentenceBuf += token;
+              sentenceBuf = flushSentences(sentenceBuf, onSentence);
+            }
+          } else if (ev.type === 'done') {
             finished = true;
             break outer;
           } else if (ev.type === 'error') {
@@ -143,6 +170,9 @@ async function callChatApi(message: string, agentId: string, sessionId: string):
     }
 
     try { await reader.cancel(); } catch { /* best-effort */ }
+
+    // Flush any trailing text that didn't end with sentence-ending punctuation
+    if (onSentence && sentenceBuf.trim()) onSentence(sentenceBuf.trim());
 
     if (reply.trim()) return reply.trim();
     if (streamError) throw new Error(streamError);
@@ -305,47 +335,73 @@ class VoiceSession {
     const externalId = `discord-voice::${this.botId}::${this.guildId}::${userId}`;
     const sessionId  = getOrCreateSessionByExternalId(externalId, this.agentId, `Voice ${userId}`);
 
-    // 3. Chat
+    // 3. Resolve voice config once so all per-sentence TTS calls use the same settings.
+    const agent = getAgentById(this.agentId);
+    const voice = agent ? resolveAgentVoice(agent) : { provider: 'voidai' as const, voiceId: '' };
+    let sentenceCount = 0;
+
+    // onSentence: called for each complete sentence as Alfred's tokens arrive.
+    // Each sentence is synthesized immediately and chained onto this.playQueue
+    // so sentences play in order without waiting for the full reply.
+    const onSentence = (sentence: string): void => {
+      sentenceCount++;
+      const prev = this.playQueue;
+      this.playQueue = prev.then(async () => {
+        const ttsResult = await synthesize({
+          text: sentence, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus',
+        }).catch((err: Error) => {
+          logger.warn('discord-voice: TTS failed for sentence', { botId: this.botId, err: err.message });
+          return null;
+        });
+        if (!ttsResult) return;
+        const resource = createAudioResource(Readable.from(ttsResult.buffer));
+        this.player.play(resource);
+        await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
+      }).catch((err: Error) => {
+        logger.warn('discord-voice: sentence playback error', { botId: this.botId, err: err.message });
+      });
+    };
+
+    // 4. Chat — streams sentences to onSentence as tokens arrive.
     let reply: string;
     try {
-      reply = await callChatApi(text, this.agentId, sessionId);
+      reply = await callChatApi(text, this.agentId, sessionId, onSentence);
     } catch (err) {
       logger.warn('discord-voice: chat API failed', { botId: this.botId, userId, err: (err as Error).message });
       return;
     }
     if (!reply) return;
 
-    // 4. TTS — also serialised through the global audio queue.
-    const ttsResult = await queueAudio(async () => {
-      const agent = getAgentById(this.agentId);
-      const voice = agent ? resolveAgentVoice(agent) : { provider: 'voidai' as const, voiceId: '' };
-      return synthesize({ text: reply, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus' });
-    }).catch((err: Error) => {
-      logger.warn('discord-voice: TTS failed, falling back to text', { botId: this.botId, userId, err: err.message });
-      return null;
-    });
-
-    if (!ttsResult) { await this.sendTextFallback(reply); return; }
-
-    const prev = this.playQueue;
-    // Each utterance is isolated: if playback or the text fallback throw, the
-    // error is caught here so the chain stays alive for the next utterance.
-    // Without this, a single sendTextFallback failure would block all future
-    // voice replies in the session.
-    this.playQueue = prev.then(async () => {
-      try {
-        const resource = createAudioResource(Readable.from(ttsResult.buffer));
-        this.player.play(resource);
-        await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
-      } catch (err) {
-        logger.warn('discord-voice: playback failed, falling back to text', { botId: this.botId, userId, err: (err as Error).message });
-        try { await this.sendTextFallback(reply); } catch (fbErr) {
-          logger.warn('discord-voice: text fallback also failed', { botId: this.botId, err: (fbErr as Error).message });
+    // 5. If no sentences were emitted (reply had no sentence-ending punctuation),
+    //    fall back to synthesizing the full reply at once.
+    if (sentenceCount === 0) {
+      const ttsResult = await synthesize({
+        text: reply, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus',
+      }).catch((err: Error) => {
+        logger.warn('discord-voice: TTS failed, falling back to text', { botId: this.botId, userId, err: err.message });
+        return null;
+      });
+      if (!ttsResult) { await this.sendTextFallback(reply); return; }
+      // Chain onto play queue so it doesn't overlap with a concurrent utterance.
+      const prev = this.playQueue;
+      // Each utterance is isolated: if playback or the text fallback throw, the
+      // error is caught here so the chain stays alive for the next utterance.
+      this.playQueue = prev.then(async () => {
+        try {
+          const resource = createAudioResource(Readable.from(ttsResult.buffer));
+          this.player.play(resource);
+          await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
+        } catch (err) {
+          logger.warn('discord-voice: playback failed, falling back to text', { botId: this.botId, userId, err: (err as Error).message });
+          try { await this.sendTextFallback(reply); } catch (fbErr) {
+            logger.warn('discord-voice: text fallback also failed', { botId: this.botId, err: (fbErr as Error).message });
+          }
         }
-      }
-    }).catch((err: Error) => {
-      logger.warn('discord-voice: utterance chain error (skipping)', { botId: this.botId, err: err.message });
-    });
+      }).catch((err: Error) => {
+        logger.warn('discord-voice: utterance chain error (skipping)', { botId: this.botId, err: err.message });
+      });
+    }
+
     await this.playQueue;
   }
 

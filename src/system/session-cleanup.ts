@@ -199,7 +199,7 @@ export function cleanupStaleSessions(config: Partial<CleanupConfig> = {}): {
   }
 
   if (cfg.dryRun) {
-    logger.info('Session cleanup dry run', {
+    logger.info('cleanup: session dry run', {
       wouldDelete: staleSessions.length,
       sessions: staleSessions.map(s => ({ id: s.id, title: s.title, daysIdle: s.days_idle })),
     });
@@ -230,7 +230,7 @@ export function cleanupStaleSessions(config: Partial<CleanupConfig> = {}): {
         memories_deleted: memoriesDeleted,
       });
     } catch (err) {
-      logger.error('Failed to delete session during cleanup', {
+      logger.error('cleanup: failed to delete session', {
         sessionId: session.id,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -238,7 +238,7 @@ export function cleanupStaleSessions(config: Partial<CleanupConfig> = {}): {
   }
 
   if (deletedIds.length > 0) {
-    logHive('sessions_cleaned_up', `Cleaned up ${deletedIds.length} stale session(s)`, undefined, {
+    logHive('sessions_cleaned_up', `session-cleanup: Cleaned up ${deletedIds.length} stale session(s)`, undefined, {
       count: deletedIds.length,
       messages_deleted: totalMessages,
       memories_deleted: totalMemories,
@@ -351,7 +351,7 @@ export function getSessionCleanupStatus(): SessionCleanupStatus {
  */
 export function startSessionCleanupScheduler(config: Partial<CleanupConfig> = {}): void {
   if (cleanupTimer) {
-    logger.warn('Session cleanup scheduler already running — skipping duplicate start');
+    logger.warn('cleanup: scheduler already running — skipping duplicate start');
     return;
   }
 
@@ -373,7 +373,7 @@ export function startSessionCleanupScheduler(config: Partial<CleanupConfig> = {}
     } catch { /* ignore */ }
 
     if (result.deleted > 0) {
-      logger.info(`Cleaned up ${result.deleted} stale session(s)`, {
+      logger.info(`cleanup: pruned ${result.deleted} stale session(s)`, {
         messagesDeleted: result.messagesDeleted,
         memoriesDeleted: result.memoriesDeleted,
       });
@@ -386,7 +386,7 @@ export function startSessionCleanupScheduler(config: Partial<CleanupConfig> = {}
   // Run every hour
   cleanupTimer = setInterval(runCleanup, 60 * 60 * 1000);
 
-  logger.info('Session cleanup scheduler started (every 1 hour)', {
+  logger.info('cleanup: session scheduler started (every 1 hour)', {
     config: { ...DEFAULT_CONFIG, ...config },
   });
 }
@@ -398,7 +398,7 @@ export function stopSessionCleanupScheduler(): void {
   if (cleanupTimer) {
     clearInterval(cleanupTimer);
     cleanupTimer = null;
-    logger.info('Session cleanup scheduler stopped');
+    logger.info('cleanup: session scheduler stopped');
   }
 }
 
@@ -438,13 +438,13 @@ export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDelete
     };
     
     if (result.analyticsDeleted > 0 || result.spendDeleted > 0) {
-      logger.info('Pruned old analytics/spend data', result);
+      logger.info('cleanup: pruned old analytics/spend data', result);
       logAudit('analytics_pruned', 'system', undefined, result);
     }
     
     return result;
   } catch (err) {
-    logger.warn('Failed to prune analytics data', { error: err instanceof Error ? err.message : String(err) });
+    logger.warn('cleanup: failed to prune analytics data', { error: err instanceof Error ? err.message : String(err) });
     return { analyticsDeleted: 0, spendDeleted: 0 };
   }
 }
@@ -461,7 +461,7 @@ export function startAnalyticsRetentionCleanup(): void {
   // Run daily
   analyticsCleanupTimer = setInterval(pruneOldAnalyticsData, 24 * 60 * 60 * 1000);
   
-  logger.info('Analytics retention cleanup started', {
+  logger.info('cleanup: analytics retention started', {
     analyticsRetentionDays: ANALYTICS_RETENTION_DAYS,
     spendRetentionDays: SPEND_RETENTION_DAYS,
   });

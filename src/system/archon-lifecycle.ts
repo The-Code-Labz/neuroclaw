@@ -33,14 +33,7 @@ export async function onTaskStart(
         task_id: taskId,
         status:  'doing',
       });
-      logHive(
-        'archon_task_started',
-        `Archon task ${taskId} marked doing`,
-        agentId || undefined,
-        { taskId },
-        undefined,
-        sessionId,
-      );
+      logHive('archon_task_started', `archon: Archon task ${taskId} marked doing`, agentId || undefined, { taskId }, undefined, sessionId);
     } catch (err) {
       logger.warn('archon-lifecycle: onTaskStart failed', {
         taskId,
@@ -67,14 +60,7 @@ export async function onTaskComplete(
         task_id: taskId,
         status:  'review',
       });
-      logHive(
-        'archon_task_reviewed',
-        `Archon task ${taskId} marked review`,
-        agentId || undefined,
-        { taskId },
-        undefined,
-        sessionId,
-      );
+      logHive('archon_task_reviewed', `archon: Archon task ${taskId} marked review`, agentId || undefined, { taskId }, undefined, sessionId);
     } catch (err) {
       logger.warn('archon-lifecycle: onTaskComplete failed', {
         taskId,

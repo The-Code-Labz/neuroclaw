@@ -43,12 +43,7 @@ async function recoverOrphanedTasks(): Promise<void> {
   for (const task of orphaned) {
     try {
       updateTask(task.id, { status: 'todo', agent_id: null });
-      logHive(
-        'orphaned_doing_task_requeued',
-        `Task "${task.title}" reset to todo — agent ${task.previous_agent_id} is inactive/deleted`,
-        undefined,
-        { taskId: task.id, previousAgentId: task.previous_agent_id, source: 'watchdog' },
-      );
+      logHive('orphaned_doing_task_requeued', `task-watchdog: Task "${task.title}" reset to todo — agent ${task.previous_agent_id} is inactive/deleted`, undefined, { taskId: task.id, previousAgentId: task.previous_agent_id, source: 'watchdog' });
       logger.info(`task-watchdog: orphaned task "${task.title}" (${task.id}) reset — previous agent ${task.previous_agent_id}`);
     } catch (err) {
       logger.warn(`task-watchdog: failed to reset orphaned task ${task.id}`, { error: (err as Error).message });
@@ -87,7 +82,7 @@ async function recoverStuckTasks(): Promise<void> {
         failure_count: newFailureCount,
         last_error:    'Stuck: exceeded recovery limit after 3 attempts',
       });
-      logHive('task_recovered', `Task "${task.title}" marked failed after ${newFailureCount} stuck recoveries`, undefined, {
+      logHive('task_recovered', `task-watchdog: Task "${task.title}" marked failed after ${newFailureCount} stuck recoveries`, undefined, {
         taskId: task.id, action: 'failed', failureCount: newFailureCount,
       });
       logger.warn(`task-watchdog: task "${task.title}" (${task.id}) marked failed — exceeded recovery limit`);
@@ -115,12 +110,12 @@ async function recoverStuckTasks(): Promise<void> {
         taskTitle:       task.title,
         taskDescription: task.description ?? '',
       });
-      logHive('task_recovered', `Task "${task.title}" recovered and re-enqueued for ${agentName}`, agentId, {
+      logHive('task_recovered', `task-watchdog: Task "${task.title}" recovered and re-enqueued for ${agentName}`, agentId, {
         taskId: task.id, action: 're-enqueued', failureCount: newFailureCount,
       });
       logger.info(`task-watchdog: re-enqueued "${task.title}" for agent ${agentName}`);
     } else {
-      logHive('task_recovered', `Task "${task.title}" reset to todo (no agent resolved)`, undefined, {
+      logHive('task_recovered', `task-watchdog: Task "${task.title}" reset to todo (no agent resolved)`, undefined, {
         taskId: task.id, action: 'reset-only', failureCount: newFailureCount, assignee: task.assignee,
       });
       logger.info(`task-watchdog: reset "${task.title}" to todo — no agent resolved from assignee="${task.assignee}"`);
