@@ -566,7 +566,7 @@ async function liveEditLoop(
     const isTimeout = err instanceof Error &&
       (err.name === 'AbortError' || (err as Error).message === 'This operation was aborted');
     const errText = isTimeout
-      ? `*(response timed out — the request is still processing on the server; try again in a moment)*`
+      ? `*(⏳ still working on this — I'll post the answer here when it's done)*`
       : `*(chat error: ${(err as Error).message.slice(0, 200)})*`;
     await activeMsg.edit({ content: errText }).catch(() => {});
     throw err;
@@ -838,7 +838,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     // For the fallback path (activeMsg null), post a new error reply.
     if (!activeMsg && msg.channel.isSendable()) {
       const label = isTimeout
-        ? `*(response timed out after ${STREAM_TIMEOUT_MS / 1000}s — the request is still processing on the server; try again in a moment)*`
+        ? `*(⏳ still working on this — I'll post the answer here when it's done)*`
         : `*(chat error: ${errMsg.slice(0, 200)})*`;
       await msg.reply(label);
     }
@@ -1194,6 +1194,57 @@ export async function sendToChannel(
       return { ok: false, error: `channel ${channelId} not found or not text-based` };
     }
     await (channel as import('discord.js').TextChannel).send({ content: text });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
+/**
+ * Post a message to a Discord channel out-of-band (not in direct reply to a
+ * live turn) — used by run-delivery to deliver a finished background run.
+ * Splits on Discord's length limit; the first chunk carries an @mention of the
+ * original author, and that prefix is reserved from the first chunk's budget.
+ * Returns { ok: false, error } instead of throwing.
+ */
+export async function postToChannel(
+  botId: string | undefined,
+  channelId: string,
+  text: string,
+  opts?: { replyToMessageId?: string; mentionUserId?: string },
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    let bot: RunningBot | undefined;
+    if (botId) bot = running.get(botId);
+    if (!bot) {
+      for (const b of running.values()) {
+        if (b.client.isReady()) { bot = b; break; }
+      }
+    }
+    if (!bot || !bot.client.isReady()) {
+      return { ok: false, error: 'no ready Discord bot available' };
+    }
+    const channel = await bot.client.channels.fetch(channelId);
+    if (!channel || !channel.isTextBased()) {
+      return { ok: false, error: `channel ${channelId} not found or not text-based` };
+    }
+    const tc = channel as import('discord.js').TextChannel;
+    const mention = opts?.mentionUserId ? `<@${opts.mentionUserId}> ` : '';
+    // Reserve the mention prefix from the first chunk so it never overflows.
+    const chunks = chunkForDiscord(text, 1990 - mention.length);
+    for (let i = 0; i < chunks.length; i++) {
+      const content = i === 0 ? mention + chunks[i] : chunks[i];
+      if (i === 0 && opts?.replyToMessageId) {
+        try {
+          const ref = await tc.messages.fetch(opts.replyToMessageId);
+          await ref.reply(content);
+          continue;
+        } catch {
+          // Original message gone — fall through to a plain channel send.
+        }
+      }
+      await tc.send({ content });
+    }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
