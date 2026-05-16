@@ -34,6 +34,7 @@ import { startJobWorker } from '../system/job-worker';
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
+import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
 
@@ -373,6 +374,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startStephanieScheduler();
   startCronScheduler();
   startTaskArchivist();
+  startCurator();
   const stuck = recoverStuckDoingTasks();
   if (stuck > 0) logger.info(`startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
   const orphans = recoverOrphanAgentTasks();

@@ -1915,6 +1915,23 @@ export function registerApiRoutes(app: Hono<any>): void {
         },
         avatar:      cfgVal('bg_agent_avatar_task_archivist'),
       },
+      {
+        key:         'curator',
+        name:        'Curator',
+        description: 'Nightly memory backstop — archives memories from every session not yet fully captured, with no length truncation',
+        enabled:     true,
+        lastRunAt:   (() => {
+          const row = db.prepare("SELECT created_at FROM hive_mind WHERE action = 'memory_sweep_completed' ORDER BY created_at DESC LIMIT 1").get() as { created_at: string } | undefined;
+          return row?.created_at ?? null;
+        })(),
+        nextRunAt:   null,
+        intervalSec: null,
+        keyStat:     {
+          label: 'sessions archived (lifetime)',
+          value: (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE archived_at IS NOT NULL").get() as { n: number } | undefined)?.n ?? 0,
+        },
+        avatar:      cfgVal('bg_agent_avatar_curator'),
+      },
     ];
 
     return c.json(agents);
@@ -1922,7 +1939,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.patch('/api/bg-agents/:key/avatar', async (c) => {
     const key = c.req.param('key');
-    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup'];
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup', 'curator'];
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
