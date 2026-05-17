@@ -77,15 +77,19 @@ export function scrubOutput(output: string, secrets: Record<string, string>): Sc
 export interface StreamScrubber {
   /** Feed a chunk; returns the safe-to-emit portion (may be ''). */
   push(chunk: string): string;
-  /** Call once when the stream ends; returns the scrubbed remainder. */
+  /**
+   * Call once when the stream ends; returns the scrubbed remainder.
+   * MUST be called — omitting it silently discards the held-back tail
+   * (up to 3x the longest secret value length), truncating the output.
+   */
   flush(): string;
 }
 
 export function createStreamScrubber(secrets: Record<string, string>): StreamScrubber {
   const values = Object.values(secrets).filter(Boolean);
   // Hold back enough trailing text to contain any secret straddling a chunk
-  // boundary. 3x the longest value is a safe ceiling across the encodings
-  // scrubOutput handles (hex = 2x, base64 ≈ 1.34x, url-encoding ≤ 3x).
+  // boundary, in any encoding scrubOutput handles. Per raw length L:
+  // hex = 2L, base64 ≈ ⌈4L/3⌉, url-encoding ≤ 3L — so 3L covers all three.
   const holdback = values.length === 0
     ? 0
     : Math.max(...values.map((v) => v.length)) * 3;

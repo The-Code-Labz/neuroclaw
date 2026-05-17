@@ -935,6 +935,15 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       assert.equal(emitted, '');
       assert.equal(s.flush(), 'xy');
     });
+
+    await it('scrubs a hex-encoded secret split across two chunks', () => {
+      const value = 'ab';                 // hex encoding is '6162' (4 chars)
+      const s = createStreamScrubber({ SHARED_TOK: value });
+      let out = s.push('prefix_61');       // first half of the hex form
+      out += s.push('62_suffix');          // second half arrives next chunk
+      out += s.flush();
+      assert.ok(!out.includes('6162'), 'hex-encoded secret must not survive a split');
+    });
   });
 
   // ── Result summary ──────────────────────────────────────────────────────
