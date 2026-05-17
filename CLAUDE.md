@@ -160,6 +160,9 @@ Copy `.env.example` → `.env`:
 | `VOIDAI_API_KEY` | — | Required |
 | `VOIDAI_BASE_URL` | `https://api.voidai.app/v1` | OpenAI-compatible endpoint |
 | `VOIDAI_MODEL` | `gpt-5.1` | Default model for all agents |
+| `VENICE_API_KEY` | — | Enables the Venice provider; OpenAI-compatible |
+| `VENICE_BASE_URL` | `https://api.venice.ai/api/v1` | Venice API base URL |
+| `VENICE_MODEL` | `zai-org-glm-5` | Default model for Venice agents |
 | `DASHBOARD_PORT` | `3141` | |
 | `DASHBOARD_TOKEN` | `change-me` | Protects all dashboard routes |
 | `DB_PATH` | `./neuroclaw.db` | SQLite file path |
