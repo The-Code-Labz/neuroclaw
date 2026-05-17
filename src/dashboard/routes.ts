@@ -420,6 +420,11 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = config.openrouter.model || model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = configured ? config.openrouter.baseURL : 'OPENROUTER_API_KEY not set';
+    } else if (provider === 'venice') {
+      configured = config.venice.enabled;
+      model = config.venice.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = configured ? config.venice.baseURL : 'VENICE_API_KEY not set';
     } else if (provider === 'ollama') {
       configured = true;
       model = config.ollama.model || model;
@@ -1004,9 +1009,11 @@ export function registerApiRoutes(app: Hono<any>): void {
         ? config.gemini.model
         : provider === 'openrouter'
           ? config.openrouter.model
-          : provider === 'ollama'
-            ? config.ollama.model
-            : config.voidai.model;
+          : provider === 'venice'
+            ? config.venice.model
+            : provider === 'ollama'
+              ? config.ollama.model
+              : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),
