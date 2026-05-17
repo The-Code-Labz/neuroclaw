@@ -8,6 +8,8 @@ import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 import { getClient } from './openai-client';
 import { getOllamaClient } from './ollama-client';
+import { getVeniceClient } from './venice-client';
+import { getOpenRouterClient } from './openrouter-client';
 import { getAnthropicClient } from './anthropic-client';
 import {
   streamClaudeCliChat,
@@ -193,8 +195,8 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
  *   - model_tier === 'low'|'mid'|'high'  → cheapest available in that tier
  * Returns the agent's pinned model as a final fallback.
  */
-function resolveAgentModel(agent: AgentRecord | undefined, taskText: string, providerHint?: string): string {
-  const fallback = agent?.model ?? config.voidai.model;
+function resolveAgentModel(agent: AgentRecord | undefined, taskText: string, providerHint?: string, defaultModel?: string): string {
+  const fallback = agent?.model ?? defaultModel ?? config.voidai.model;
   if (!agent) return fallback;
   const tier = agent.model_tier ?? 'pinned';
   if (tier === 'pinned') return fallback;
@@ -206,6 +208,30 @@ function resolveAgentModel(agent: AgentRecord | undefined, taskText: string, pro
     pinnedModel: fallback,
   });
   return result.model ?? fallback;
+}
+
+interface ProviderClientResolution {
+  client:       ReturnType<typeof getClient>;
+  key:          string;
+  label:        string;
+  defaultModel: string;
+}
+
+// Maps an agent's provider to its OpenAI-compatible client. anthropic / codex /
+// mcp are handled by dedicated branches in chatStream() and never reach here;
+// everything else (voidai, gemini, gemini-api, etc.) uses the VoidAI client by
+// default — preserving prior behavior.
+function resolveProviderClient(provider: string | null | undefined): ProviderClientResolution {
+  switch (provider) {
+    case 'venice':
+      return { client: getVeniceClient(),     key: 'venice',     label: 'Venice',     defaultModel: config.venice.model };
+    case 'openrouter':
+      return { client: getOpenRouterClient(), key: 'openrouter', label: 'OpenRouter', defaultModel: config.openrouter.model };
+    case 'ollama':
+      return { client: getOllamaClient(),     key: 'ollama',     label: 'Ollama',     defaultModel: config.ollama.model };
+    default:
+      return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
+  }
 }
 
 function buildMemorySection(): string {
@@ -421,32 +447,38 @@ async function chatStreamOpenAI(
     const genStart = Date.now();
     // Estimate input tokens from history
     const inputTokens = history.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
-    const isOllama = agentRecord?.provider === 'ollama';
-    const providerHint = isOllama ? 'ollama' : 'voidai';
+    const resolver = resolveProviderClient(agentRecord?.provider);
+    const providerHint = resolver.key;
     const generation = trace?.generation({
       name:      `completion-${iteration}`,
-      model:     isOllama ? (agentRecord?.model ?? config.ollama.model) : config.voidai.model,
+      model:     agentRecord?.model ?? resolver.defaultModel,
       input:     history,
       startTime: new Date(genStart),
       metadata:  { inputTokens, iteration },
     });
 
-    const resolvedModel = resolveAgentModel(agentRecord, userMessage, providerHint);
-    const llmClient = isOllama ? getOllamaClient() : getClient();
+    const resolvedModel = resolveAgentModel(agentRecord, userMessage, providerHint, resolver.defaultModel);
+    const llmClient = resolver.client;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let stream: any;
     try {
-      stream = await llmClient.chat.completions.create({
+      const createParams: Record<string, unknown> = {
         model:           resolvedModel,
         messages:        history,
         stream:          true,
         stream_options:  { include_usage: true },
         max_tokens:      maxTokensForModel(resolvedModel),
         ...(tools.length > 0 ? { tools } : {}),
-      });
+      };
+      if (resolver.key === 'venice') {
+        // Venice prepends its own system prompt by default; suppress it so it
+        // does not clobber NeuroClaw's dynamically-rebuilt system prompt.
+        createParams.venice_parameters = { include_venice_system_prompt: false };
+      }
+      stream = await llmClient.chat.completions.create(createParams as any);
     } catch (llmErr) {
       const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
-      const providerLabel = isOllama ? 'Ollama' : 'VoidAI';
+      const providerLabel = resolver.label;
       const summary = `${providerLabel} error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
       logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
       logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
@@ -546,7 +578,7 @@ async function chatStreamOpenAI(
       logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId, outputTokens }, sessionId);
       logger.debug('Agent responded', { agentId, chars: textAccum.length });
       logSpend({
-        provider:      'voidai',
+        provider:      providerHint,
         model_id:      resolvedModel,
         input_tokens:  realInputTokens  ?? inputTokens,
         output_tokens: realOutputTokens ?? outputTokens,
