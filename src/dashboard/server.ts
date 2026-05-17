@@ -361,21 +361,23 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   
   attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`dashboard: MCP HTTP  → http://localhost:${info.port}/mcp`);
-  // Resolve broker-managed API keys (background VoidAI key, Venice key) before
-  // any background clients start. initBrokerStorage is idempotent; the resolves
-  // are fire-and-forget but complete well before the first heartbeat (which has
-  // its own 5 s boot delay).
+  // Resolve broker-managed API keys (background VoidAI key, Venice key) BEFORE
+  // the model-catalog refresh. refreshVenice() reads config.venice.enabled,
+  // which depends on the broker-injected VENICE_API_KEY — so startCatalogRefresh()
+  // is chained after key resolution rather than racing it. The .finally()
+  // guarantees the catalog still refreshes if the broker chain fails, so a
+  // broker hiccup never blocks catalog refresh for the other providers.
   initBrokerStorage()
     .then(() => resolveBgApiKeyFromBroker())
     .then(() => resolveVeniceApiKeyFromBroker())
-    .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }));
+    .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
+    .finally(() => startCatalogRefresh());
 
   startConfigWatcher();
   startCleanupScheduler();
   startSessionCleanupScheduler();
   startAnalyticsRetentionCleanup(); // Prune old analytics/spend data (90/180 days)
   startBackupScheduler(); // Auto-backup database daily, keep last 7
-  startCatalogRefresh();
   seedDefaultAreas();
   startDreamScheduler();
   startHeartbeatScheduler();
