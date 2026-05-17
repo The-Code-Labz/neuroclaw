@@ -66,9 +66,10 @@ row written without a turn to consume it is never seen.
         ┌───────────────────────────┘  the agent's NEXT chatStream() turn
         ▼
   formatAndDrainInbox(agentId)
-    • fetch pending agent_messages for this agent
+    • fetch up to 25 oldest pending agent_messages for this agent
     • format an "📬 inbox" block
-    • mark them all status = 'delivered'
+    • mark that batch status = 'delivered' (FIFO; any older surplus
+      waits for the next turn)
         │
         ▼
   appended to the turn's dynamic system prompt (next to buildTeamSection)
@@ -81,58 +82,76 @@ A small focused module. One public function:
 ### `formatAndDrainInbox(agentId: string): string`
 
 1. If `!config.agentInbox.enabled` → return `''`.
-2. `pending = getPendingAgentMessages(agentId)` — all pending rows for the
-   agent, oldest-first.
+2. `pending = getPendingAgentMessages(agentId, INBOX_DRAIN_MAX)` — the **oldest**
+   pending rows for the agent, capped at `INBOX_DRAIN_MAX` (25). FIFO.
 3. If empty → return `''`.
-4. `markAgentMessagesDelivered(pending.map(m => m.id))` — drain **all** of them
-   to `delivered`, so the inbox never accumulates unboundedly.
-5. Format the **most recent `INBOX_DISPLAY_MAX` (15)** of them into a block:
+4. `markAgentMessagesDelivered(pending.map(m => m.id))` — drain exactly the rows
+   being surfaced this turn. Anything beyond the cap stays `pending` and is
+   surfaced on the agent's **next** turn — **FIFO: nothing is ever silently
+   dropped, and no message can be starved by newer arrivals.**
+5. Format them into a block:
 
    ```
    \n\n---
    📬 Messages received while you were away (informational — no reply required):
    - From Herald (2h ago): New team member: Rias Gremory — Role: assistant — ...
-   - From <name> (<relative time> ago): <content, truncated to ~240 chars>
+   - From <name> (<relative time>): <content, truncated to ~240 chars>
    ```
 
-   If more than 15 were pending, only the 15 most recent are shown (the rest
-   are still marked `delivered`; the prompt roster covers their awareness).
 6. Return the block string. Wrapped in `try/catch` — any failure returns `''`
    and never breaks the turn (same best-effort discipline as `logHive`).
 
-Constants: `INBOX_DISPLAY_MAX = 15`, per-message content truncation `240` chars.
-A private `relativeTime(iso)` helper renders "2h ago" / "3d ago" style strings.
+A backlog larger than 25 simply drains over consecutive turns, oldest-first —
+bounded per turn, with zero data loss.
+
+Constants: `INBOX_DRAIN_MAX = 25` (messages surfaced + drained per turn),
+per-message content truncation `240` chars. A private `relativeTime(iso)`
+helper renders "2h ago" / "3d ago" from the UTC ISO `created_at`; it is a plain
+epoch-millisecond delta (`Date.now() - Date.parse(iso)`), so timezone is
+irrelevant.
 
 ## Component 2 — DB helpers in `src/db.ts`
 
 Added next to the existing `createAgentMessage` / `updateAgentMessageResponse`:
 
-- `getPendingAgentMessages(agentId: string): AgentMessageRecord[]`
+- `getPendingAgentMessages(agentId: string, limit: number): AgentMessageRecord[]`
   — `SELECT * FROM agent_messages WHERE to_agent_id = ? AND status = 'pending'
-  ORDER BY created_at ASC`.
+  ORDER BY created_at ASC LIMIT ?`.
 - `markAgentMessagesDelivered(ids: string[]): void`
   — `UPDATE agent_messages SET status = 'delivered',
   updated_at = strftime(...) WHERE id IN (...)`. No-op on an empty array.
+  Always called with at most `INBOX_DRAIN_MAX` (25) ids, so the `IN (...)`
+  clause stays far under SQLite's ~999 bound-variable limit — no batching
+  needed.
 
-## Component 3 — injection in `chatStream()` (`src/agent/alfred.ts`)
+## Component 3 — injection in the provider paths (`src/agent/alfred.ts`)
 
-`chatStream()` rebuilds the dynamic system prompt every turn and appends
-`buildTeamSection()`. The inbox block is appended in the same place:
+`alfred.ts` has **four** provider code paths, each of which builds its own
+`activeSystemPrompt` by appending `buildTeamSection()`:
+
+- `chatStreamOpenAI`
+- `chatStreamClaudeCli`
+- `chatStreamCodexCli`
+- `chatStreamAnthropic` (dispatches to `chatStreamClaudeCli`)
+
+The inbox block is appended right where each builds its dynamic prompt:
 
 ```ts
-const inbox = formatAndDrainInbox(agentRecord.id);
-const activeSystemPrompt =
-  (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(...) + inbox;
+const inbox = formatAndDrainInbox(agentId);
+const activeSystemPrompt = systemPrompt + buildTeamSection(...) + inbox;
 ```
 
-- `chatStream()` has **two provider code paths** (the OpenAI-compatible path and
-  the other local path). The inbox must be injected in **both**, exactly where
-  each builds its dynamic system prompt.
+- The inbox must be injected at **every leaf provider path that builds the
+  final prompt**. The implementation plan enumerates the four paths and pins
+  the exact injection line in each. If one path delegates to another
+  (`chatStreamAnthropic` → `chatStreamClaudeCli`), inject only in the **leaf**
+  so a single turn drains exactly once. (A redundant second call is harmless —
+  it returns `''` since the rows are already drained — but leaf injection keeps
+  it clean.)
+- `formatAndDrainInbox` takes the **agent id**; each path passes whatever it
+  has resolved (the agent record's `id`, or the id string directly).
 - The inbox block is **not cached** (unlike `buildTeamSection`'s
   `teamSectionCache`) — it is fetched fresh each turn because it drains.
-- `formatAndDrainInbox` is called **exactly once per turn** — fetch the string
-  once, reuse it; never call it twice within one turn (it would drain to empty
-  on the second call).
 - It runs for every local LLM agent turn, including Alfred. Alfred is excluded
   from Herald broadcasts but the inbox is general and drains whatever is pending
   for whichever agent is taking the turn.
@@ -152,9 +171,17 @@ Fix: every synchronous-delivery site marks its `agent_messages` row
 genuinely async writes (Herald, and any future async sender) remain `pending`,
 so the inbox surfaces exactly the messages that had no turn of their own.
 `message_agent`'s later `updateAgentMessageResponse(..., 'responded')` is
-unchanged — the row goes `pending → delivered → responded`. The implementation
-plan enumerates every such site (`message_agent` for certain; the
-task-assignment caller of `runAgentTurn` must be checked).
+unchanged — the row goes `pending → delivered → responded`.
+
+Sites, confirmed against the codebase:
+- **`message_agent`** — a sync-delivery site (creates an `agent_messages` row,
+  then runs the recipient via `runAgentTurn`). It **must** mark the row
+  `delivered` on creation.
+- **`assign_task_to_agent` / the task-assignment caller of `runAgentTurn`** —
+  **confirmed NOT a concern.** It writes to the `tasks` table via `createTask`,
+  not `agent_messages`, so it produces no inbox row at all.
+
+The implementation plan re-verifies and pins the exact `message_agent` edit.
 
 ## Configuration
 
@@ -173,9 +200,14 @@ Documented in `.env.example` and the `CLAUDE.md` env-vars table.
 `broadcastIntroduction()` in `src/system/herald.ts` needs **no functional
 change** — it already inserts the `agent_messages` rows correctly; the inbox is
 what makes those writes real. The only tweak is honesty in its logging: the
-`logHive('agent_introduced', ...)` summary and the `logger.info` line should
-read as "queued intro to N agent inbox(es)" rather than implying N agents
-received it synchronously.
+human-readable summary of the `logHive('agent_introduced', ...)` call and the
+`logger.info` line should read as "queued intro to N agent inbox(es)" rather
+than implying N agents received it synchronously.
+
+The hive **action string `'agent_introduced'` is kept unchanged** — the
+dashboard background-agents roster queries `hive_mind WHERE action =
+'agent_introduced'` for Herald's `lastRunAt`, so renaming it would break that
+panel. Only the summary text changes.
 
 ## Interaction with existing code
 
