@@ -360,7 +360,7 @@ export function updateEnvVariables(
     // Create backup if requested
     if (backup && content) {
       const backupPath = getEnvBackupPath();
-      fs.writeFileSync(backupPath, content);
+      fs.writeFileSync(backupPath, content, { mode: 0o600 });
       result.backupPath = backupPath;
       logger.info('env-mgr: created .env backup at ' + backupPath);
     }
@@ -411,7 +411,7 @@ export function updateEnvVariables(
     }
 
     // Write updated content
-    fs.writeFileSync(envPath, newLines.join('\n'));
+    fs.writeFileSync(envPath, newLines.join('\n'), { mode: 0o600 });
     
     // Reload dotenv to update process.env
     dotenv.config({ path: envPath, override: true });
@@ -469,7 +469,7 @@ export function deleteEnvVariable(key: string, backup: boolean = true): EnvUpdat
     // Create backup
     if (backup) {
       const backupPath = getEnvBackupPath();
-      fs.writeFileSync(backupPath, content);
+      fs.writeFileSync(backupPath, content, { mode: 0o600 });
       result.backupPath = backupPath;
     }
 

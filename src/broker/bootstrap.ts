@@ -45,6 +45,9 @@ export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'i
   try {
     const { InfisicalAdapter } = await import('./storage-infisical');
     const siteUrl = process.env.NC_BROKER_INFISICAL_SITE_URL ?? 'http://127.0.0.1:8222';
+    if (siteUrl.startsWith('http://') && !/^http:\/\/(127\.|localhost|::1|\[::1\])/.test(siteUrl)) {
+      logger.warn('broker: NC_BROKER_INFISICAL_SITE_URL uses plain http:// for a non-loopback host — use https:// in production', { siteUrl });
+    }
     const clientId = (process.env.NC_BROKER_INFISICAL_CLIENT_ID ?? '').trim();
     const clientSecret = (process.env.NC_BROKER_INFISICAL_CLIENT_SECRET ?? '').trim();
     const projectId = (process.env.NC_BROKER_INFISICAL_PROJECT_ID ?? '').trim();
