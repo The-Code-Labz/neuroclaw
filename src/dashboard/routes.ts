@@ -300,6 +300,7 @@ function providerName(provider: string): string {
   if (provider === 'gemini') return 'Gemini CLI';
   if (provider === 'gemini-api') return 'Gemini API';
   if (provider === 'openrouter') return 'OpenRouter';
+  if (provider === 'venice') return 'Venice';
   if (provider === 'ollama') return 'Ollama';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
@@ -312,6 +313,7 @@ function providerBackend(provider: string): string {
   if (provider === 'gemini') return 'gemini-cli';
   if (provider === 'gemini-api') return 'gemini-api';
   if (provider === 'openrouter') return 'openai-compatible';
+  if (provider === 'venice') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
