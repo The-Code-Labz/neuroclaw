@@ -22,7 +22,7 @@ import { getAgentById } from '../db';
 import { getComposioMcp, parseAgentToolkits } from '../composio/client';
 import { ensureCodexMcpRegistered, syncComposioInCodexConfig } from '../system/codex-config-writer';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
-import { createStreamScrubber } from '../broker/scrubber';
+import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 
 export class CodexCliAuthError    extends Error { constructor(m='codex login required (run `codex login`)') { super(m); this.name='CodexCliAuthError'; } }
 export class CodexCliRateLimitError extends Error { constructor(m='codex rate limit')                       { super(m); this.name='CodexCliRateLimitError'; } }
@@ -294,9 +294,12 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
         return JSON.stringify(e).slice(0, 400);
       };
       const eventErr = stdoutErrorEvent ? extractMessage(stdoutErrorEvent) : '';
-      const combined = [stderrTrimmed, eventErr, lastEvent ? `(last event: ${lastEvent})` : ''].filter(Boolean).join(' | ');
+      const rawCombined = [stderrTrimmed, eventErr, lastEvent ? `(last event: ${lastEvent})` : ''].filter(Boolean).join(' | ');
+      // Scrub broker secret values out of the error text before it is thrown
+      // or logged — codex stderr/error events can echo an injected value.
+      const combined = scrubOutput(rawCombined, sub.resolved).scrubbed;
       const summary = combined || `(no stderr or error event; check ~/.codex logs)`;
-      logger.error('codex exec exited non-zero', { exitCode: child.exitCode, stderr: stderrTrimmed.slice(0, 1000), stdoutErrorEvent, lastEvent, model: opts.model });
+      logger.error('codex exec exited non-zero', { exitCode: child.exitCode, error: combined.slice(0, 1000), lastEvent, model: opts.model });
       if (/auth|login|credentials|expired/i.test(combined)) throw new CodexCliAuthError(summary.slice(0, 400));
       if (/rate.?limit|429|quota/i.test(combined))           throw new CodexCliRateLimitError(summary.slice(0, 400));
       throw new Error(`codex exec failed (${child.exitCode}): ${summary.slice(0, 800)}`);
