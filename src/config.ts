@@ -127,6 +127,11 @@ export const config = {
       maxSessionsPerRun: Math.max(1, parseInt(process.env.CURATOR_MAX_SESSIONS_PER_RUN ?? '100', 10)),
     };
   },
+  get agentInbox() {
+    return {
+      enabled: (process.env.AGENT_INBOX_ENABLED ?? 'true').toLowerCase() !== 'false',
+    };
+  },
   get cleanup() {
     return {
       commsMinHours:    parseInt(process.env.CLEANUP_COMMS_MIN_HOURS ?? '24', 10),
