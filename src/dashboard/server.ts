@@ -37,7 +37,7 @@ import { startTaskArchivist } from '../system/task-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
-import { initBrokerStorage, resolveBgApiKeyFromBroker } from '../broker/bootstrap';
+import { initBrokerStorage, resolveBgApiKeyFromBroker, resolveVeniceApiKeyFromBroker } from '../broker/bootstrap';
 
 // Track server start time for uptime analytics
 const SERVER_START_TIME = Date.now();
@@ -361,12 +361,14 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   
   attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`dashboard: MCP HTTP  → http://localhost:${info.port}/mcp`);
-  // Resolve broker-managed background API key before any background clients start.
-  // initBrokerStorage is idempotent; the resolve is fire-and-forget but completes
-  // well before the first heartbeat (which has its own 5 s boot delay).
+  // Resolve broker-managed API keys (background VoidAI key, Venice key) before
+  // any background clients start. initBrokerStorage is idempotent; the resolves
+  // are fire-and-forget but complete well before the first heartbeat (which has
+  // its own 5 s boot delay).
   initBrokerStorage()
     .then(() => resolveBgApiKeyFromBroker())
-    .catch((err: unknown) => logger.warn('broker: bg key resolution failed at startup', { err: (err as Error).message }));
+    .then(() => resolveVeniceApiKeyFromBroker())
+    .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }));
 
   startConfigWatcher();
   startCleanupScheduler();

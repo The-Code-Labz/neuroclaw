@@ -132,6 +132,34 @@ export async function resolveBgApiKeyFromBroker(): Promise<void> {
   logger.debug('broker: VOIDAI_BG_API_KEY not found in broker; bg calls will share the primary key');
 }
 
+/**
+ * Resolve the Venice API key from the broker at startup.
+ *
+ * Looks for `SHARED_VENICE_API_KEY` (then `NEUROCLAW_VENICE_API_KEY`) in broker
+ * storage and injects the value into `process.env.VENICE_API_KEY` so the lazy
+ * `getVeniceClient()` and the `config.venice` getters pick it up on first use.
+ * No-ops if `VENICE_API_KEY` is already set in .env (env wins — don't clobber)
+ * or if neither secret is present. Must be called after `initBrokerStorage()`.
+ */
+export async function resolveVeniceApiKeyFromBroker(): Promise<void> {
+  if (process.env.VENICE_API_KEY?.trim()) return; // already set in .env — don't clobber
+
+  const candidates = ['SHARED_VENICE_API_KEY', 'NEUROCLAW_VENICE_API_KEY'];
+  for (const name of candidates) {
+    try {
+      const val = await getStorage().getValue(name);
+      if (val?.trim()) {
+        process.env.VENICE_API_KEY = val.trim();
+        logger.info(`broker: resolved Venice API key from ${name}`);
+        return;
+      }
+    } catch (err) {
+      logger.warn('broker: error reading Venice API key candidate', { name, err: (err as Error).message });
+    }
+  }
+  logger.debug('broker: VENICE_API_KEY not found in broker; Venice stays disabled unless set in .env');
+}
+
 export function initBrokerHmacKey(): { source: 'env' | 'file' | 'generated' } {
   if (isTokenKeyInitialised()) return { source: 'env' };
 
