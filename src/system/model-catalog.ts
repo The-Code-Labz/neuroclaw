@@ -1,6 +1,7 @@
 import { getDb, logAudit } from '../db';
 import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
+import { getVeniceClient } from '../agent/venice-client';
 import { getGeminiClient } from '../agent/gemini-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -10,7 +11,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'ollama'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'venice', 'ollama'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -143,6 +144,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'gemini')      return refreshGemini();
   if (provider === 'gemini-api')  return refreshGeminiApi();
   if (provider === 'openrouter')  return refreshOpenRouter();
+  if (provider === 'venice')      return refreshVenice();
   if (provider === 'ollama')      return refreshOllama();
   return { added: 0, updated: 0, missing: 0 };
 }
@@ -280,6 +282,32 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
   }
 
   return upsertSeen('openrouter', modelIds);
+}
+
+async function refreshVenice(): Promise<{ added: number; updated: number; missing: number }> {
+  // Venice is OpenAI-compatible — /v1/models is the standard list endpoint.
+  // When no key is configured, seed a short fallback list so the provider is
+  // not empty in the UI. This branch returns before any network call, so
+  // runAll() can call refreshVenice() unconditionally (cheap).
+  if (!config.venice.enabled) {
+    const fallbackIds = ['zai-org-glm-5', 'kimi-k2-5', 'qwen3-vl-235b-a22b', 'venice-uncensored'];
+    return upsertSeen('venice', fallbackIds);
+  }
+  let modelIds: string[] = [];
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getVeniceClient().models.list();
+    const rawData = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
+    // Venice tags each model with a `type`; keep text/LLM models only.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const textModels = rawData.filter((m: any) => m && (!m.type || m.type === 'text'));
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    modelIds = textModels.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
+  } catch (err) {
+    logger.warn('model-catalog: Venice /v1/models failed', { error: (err as Error).message });
+    return upsertSeen('venice', ['zai-org-glm-5', 'kimi-k2-5', 'qwen3-vl-235b-a22b', 'venice-uncensored']);
+  }
+  return upsertSeen('venice', modelIds);
 }
 
 async function refreshOllama(): Promise<{ added: number; updated: number; missing: number }> {
