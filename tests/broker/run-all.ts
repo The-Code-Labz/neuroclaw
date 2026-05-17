@@ -16,7 +16,7 @@ import {
   initTokenKey, mintAgentToken, verifyAgentToken, AuthError,
   _resetJtiCacheForTests, isTokenKeyInitialised, jtiCacheSize,
 } from '../../src/broker/agentToken';
-import { scrubOutput } from '../../src/broker/scrubber';
+import { scrubOutput, createStreamScrubber } from '../../src/broker/scrubber';
 import {
   parseName, normalizeAgentPrefix, isValidUpperSnake,
   isAllowedType, buildName, globMatch,
@@ -34,7 +34,7 @@ import { deriveCanonicalPrefix } from '../../src/broker/agentRegistry';
 import { setStorage } from '../../src/broker/storage';
 import type { SecretStorage } from '../../src/broker/storage';
 import { resolveCredentialForName, resolveByNameForName } from '../../src/broker/agentSecrets';
-import { buildSubprocessEnv } from '../../src/broker/subprocessSecrets';
+import { buildSubprocessEnv, buildAgentScopedEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
 import { runSkillScript } from '../../src/system/skill-runner';
 import { bashRunSchema, secretsListSchema, runSkillScriptSchema } from '../../src/tools/schemas';
@@ -867,6 +867,82 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const r = runSkillScriptSchema.parse({ skill_name: 'demo', script: 'go.sh' });
       assert.equal(r.secrets, undefined);
       assert.equal(r.purpose, undefined);
+    });
+  });
+
+  await suite('subprocessSecrets — buildAgentScopedEnv', async () => {
+    const fakeStorage = (secrets: Record<string, string>): SecretStorage => ({
+      async list() {
+        return Object.keys(secrets).map((name) => ({
+          name, tags: [], notes: '', createdAt: '', updatedAt: '',
+        }));
+      },
+      async getValue(name) { return name in secrets ? secrets[name] : null; },
+      async create() {}, async update() {}, async delete() {}, async rotate() {},
+    });
+
+    await it('merges every SHARED/NEUROCLAW secret onto the base env for a null agent', async () => {
+      setStorage(fakeStorage({
+        SHARED_GH_TOKEN: 'gh', NEUROCLAW_DEMO_KEY: 'demo', LIESE_N8N_KEY: 'liese',
+      }));
+      const r = await buildAgentScopedEnv(null, 'codex-cli', { PATH: '/usr/bin' });
+      assert.equal(r.env.PATH, '/usr/bin');
+      assert.equal(r.env.SHARED_GH_TOKEN, 'gh');
+      assert.equal(r.env.NEUROCLAW_DEMO_KEY, 'demo');
+      assert.equal(r.env.LIESE_N8N_KEY, undefined);      // not in scope for a null agent
+      assert.deepEqual(
+        Object.keys(r.resolved).sort(), ['NEUROCLAW_DEMO_KEY', 'SHARED_GH_TOKEN']);
+    });
+
+    await it('returns the base env untouched when the agent has no scoped secrets', async () => {
+      setStorage(fakeStorage({}));
+      const base = { PATH: '/usr/bin' };
+      const r = await buildAgentScopedEnv(null, 'codex-cli', base);
+      assert.equal(r.env, base);                          // same reference — no-op fast path
+      assert.deepEqual(r.resolved, {});
+    });
+  });
+
+  await suite('scrubber — createStreamScrubber', async () => {
+    await it('scrubs a secret value contained within a single chunk', () => {
+      const s = createStreamScrubber({ SHARED_TOK: 's3cr3t-value' });
+      const out = s.push('before s3cr3t-value after') + s.flush();
+      assert.ok(out.includes('***SHARED_TOK***'));
+      assert.ok(!out.includes('s3cr3t-value'));
+      assert.equal(out, 'before ***SHARED_TOK*** after');
+    });
+
+    await it('scrubs a secret value split across two chunks', () => {
+      const s = createStreamScrubber({ SHARED_TOK: 's3cr3t-value' });
+      let out = s.push('start s3cr');     // first half of the secret
+      out += s.push('3t-value end');      // second half arrives next chunk
+      out += s.flush();
+      assert.ok(!out.includes('s3cr3t-value'), 'raw secret must not survive a split');
+      assert.ok(out.includes('***SHARED_TOK***'));
+      assert.equal(out, 'start ***SHARED_TOK*** end');
+    });
+
+    await it('passes output through unchanged when there are no secrets', () => {
+      const s = createStreamScrubber({});
+      assert.equal(s.push('hello '), 'hello ');
+      assert.equal(s.push('world'), 'world');
+      assert.equal(s.flush(), '');
+    });
+
+    await it('flush emits the held-back tail', () => {
+      const s = createStreamScrubber({ SHARED_TOK: 'abc' });
+      const emitted = s.push('xy');       // shorter than the holdback — all retained
+      assert.equal(emitted, '');
+      assert.equal(s.flush(), 'xy');
+    });
+
+    await it('scrubs a hex-encoded secret split across two chunks', () => {
+      const value = 'ab';                 // hex encoding is '6162' (4 chars)
+      const s = createStreamScrubber({ SHARED_TOK: value });
+      let out = s.push('prefix_61');       // first half of the hex form
+      out += s.push('62_suffix');          // second half arrives next chunk
+      out += s.flush();
+      assert.ok(!out.includes('6162'), 'hex-encoded secret must not survive a split');
     });
   });
 

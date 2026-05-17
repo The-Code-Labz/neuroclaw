@@ -8,6 +8,8 @@ import { createNeuroclawMcpServer } from '../mcp/neuroclaw-mcp-server';
 import { getComposioMcp, parseAgentToolkits } from '../composio/client';
 import { config as appConfig } from '../config';
 import { getAgentById } from '../db';
+import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
+import { createStreamScrubber } from '../broker/scrubber';
 
 function resolveCliBinary(): string | undefined {
   const cmd = config.claude.cliCommand;
@@ -188,6 +190,10 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     const allowedTools = hasMcpServers
       ? Object.keys(mcpServers).map(k => `mcp__${k}__*`)
       : undefined;
+    // Inject the agent's full scoped broker secret set into the Claude Agent
+    // SDK child env, and prepare a scrubber for the streamed deltas.
+    const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
+    const scrubber = createStreamScrubber(sub.resolved);
     const iter = query({
       prompt: opts.prompt,
       options: {
@@ -197,7 +203,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         maxTurns:                  opts.maxTurns ?? config.claude.maxTurns,
         tools,
         includePartialMessages:    true,
-        env:                       buildChildEnv(),
+        env:                       sub.env,
         abortController:           abort,
         settingSources:            [],
         ...(hasMcpServers ? { mcpServers } : {}),
@@ -208,7 +214,10 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
 
     for await (const msg of iter as AsyncIterable<SDKMessage>) {
       const chunk = extractTextChunk(msg);
-      if (chunk) yield chunk;
+      if (chunk) {
+        const safe = scrubber.push(chunk);
+        if (safe) yield safe;
+      }
 
       // Terminal result message — extract real usage + cost.
       if (msg.type === 'result' && opts.onUsage) {
@@ -224,6 +233,8 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       const err = detectError(msg);
       if (err) throw err;
     }
+    const tail = scrubber.flush();
+    if (tail) yield tail;
   } finally {
     clearTimeout(timer);
   }

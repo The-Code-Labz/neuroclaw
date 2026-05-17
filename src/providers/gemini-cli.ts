@@ -12,6 +12,8 @@ import { logger } from '../utils/logger';
 import { getAgentById } from '../db';
 import { getComposioMcp, parseAgentToolkits } from '../composio/client';
 import { ensureGeminiMcpRegistered, syncComposioInGeminiConfig } from '../system/gemini-config-writer';
+import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
+import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 
 export class GeminiCliAuthError extends Error {
   constructor(message = 'gemini login required (run `gemini` to authenticate)') {
@@ -167,7 +169,11 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
     ? `[SYSTEM]\n${opts.systemPrompt}\n[/SYSTEM]\n\n${opts.prompt}`
     : opts.prompt;
 
-  const child: ChildProcess = spawn(cmd, args, { cwd: opts.cwd ?? process.cwd(), env: process.env });
+  // Inject the agent's full scoped broker secret set into the gemini subprocess
+  // env, and prepare a scrubber to redact those values from streamed output.
+  const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'gemini-cli', process.env);
+  const scrubber = createStreamScrubber(sub.resolved);
+  const child: ChildProcess = spawn(cmd, args, { cwd: opts.cwd ?? process.cwd(), env: sub.env });
   const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, config.gemini.timeoutMs);
 
   let buf = '';
@@ -210,7 +216,8 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
           const chunk = extractText(evt);
           if (chunk) {
             textEmitted = true;
-            yield chunk;
+            const safe = scrubber.push(chunk);
+            if (safe) yield safe;
           }
         } else if (evt.type === 'result') {
           const chunk = extractText(evt);
@@ -239,7 +246,8 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
           const chunk = extractText(evt);
           if (chunk) {
             textEmitted = true;
-            yield chunk;
+            const safe = scrubber.push(chunk);
+            if (safe) yield safe;
           }
         } else if (evt.type === 'result') {
           const chunk = extractText(evt);
@@ -254,17 +262,25 @@ async function* runQuery(opts: GeminiCliOptions): AsyncGenerator<string, void, v
 
     await new Promise<void>(resolve => child.on('close', () => resolve()));
     if (child.exitCode !== 0 && child.exitCode !== null) {
-      const combined = [stderrAccum.trim(), extractMessage(stdoutErrorEvent), lastEvent ? `(last event: ${lastEvent})` : '']
+      const rawCombined = [stderrAccum.trim(), extractMessage(stdoutErrorEvent), lastEvent ? `(last event: ${lastEvent})` : '']
         .filter(Boolean)
         .join(' | ');
+      // Scrub broker secret values out of the error text before it is thrown
+      // or logged — gemini stderr/error events can echo an injected value.
+      const combined = scrubOutput(rawCombined, sub.resolved).scrubbed;
       const summary = combined || '(no stderr or error event)';
-      logger.error('gemini headless exited non-zero', { exitCode: child.exitCode, stderr: stderrAccum.slice(0, 1000), stdoutErrorEvent, lastEvent, model: opts.model });
+      logger.error('gemini headless exited non-zero', { exitCode: child.exitCode, error: combined.slice(0, 1000), lastEvent, model: opts.model });
       if (/auth|login|credentials|oauth|api key/i.test(combined)) throw new GeminiCliAuthError(summary.slice(0, 400));
       if (/rate.?limit|429|quota/i.test(combined))                throw new GeminiCliRateLimitError(summary.slice(0, 400));
       throw new Error(`gemini failed (${child.exitCode}): ${summary.slice(0, 800)}`);
     }
 
-    if (!textEmitted && finalResponse) yield finalResponse;
+    if (!textEmitted && finalResponse) {
+      const safe = scrubber.push(finalResponse);
+      if (safe) yield safe;
+    }
+    const tail = scrubber.flush();
+    if (tail) yield tail;
   } finally {
     clearTimeout(timer);
   }

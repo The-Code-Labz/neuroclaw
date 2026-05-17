@@ -21,6 +21,8 @@ import { logger } from '../utils/logger';
 import { getAgentById } from '../db';
 import { getComposioMcp, parseAgentToolkits } from '../composio/client';
 import { ensureCodexMcpRegistered, syncComposioInCodexConfig } from '../system/codex-config-writer';
+import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
+import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 
 export class CodexCliAuthError    extends Error { constructor(m='codex login required (run `codex login`)') { super(m); this.name='CodexCliAuthError'; } }
 export class CodexCliRateLimitError extends Error { constructor(m='codex rate limit')                       { super(m); this.name='CodexCliRateLimitError'; } }
@@ -198,7 +200,11 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
   // Pass via stdin so we don't blow the command-line length limit.
   args.push('-');
 
-  const child: ChildProcess = spawn(cmd, args, { env: buildChildEnv() });
+  // Inject the agent's full scoped broker secret set into the codex subprocess
+  // env, and prepare a scrubber to redact those values from streamed output.
+  const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'codex-cli', buildChildEnv());
+  const scrubber = createStreamScrubber(sub.resolved);
+  const child: ChildProcess = spawn(cmd, args, { env: sub.env });
   const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, config.codex.timeoutMs);
 
   // Write the prompt and close stdin.
@@ -235,14 +241,18 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
         if (evt.type === 'item.completed' && evt.item) {
           const it = evt.item;
           if (it.type === 'agent_message' && typeof it.text === 'string' && it.text) {
-            yield it.text;
+            const safe = scrubber.push(it.text);
+            if (safe) yield safe;
           }
           // Other item types: tool_call, sandbox_exec, code_change. Surfaced
           // as visible chunks for now so the user sees what the agent did.
           else if (typeof it.title === 'string' || typeof it.text === 'string') {
             const label = it.type ? `[${it.type}] ` : '';
             const content = String(it.title ?? it.text ?? '');
-            if (content) yield `\n${label}${content}\n`;
+            if (content) {
+              const safe = scrubber.push(`\n${label}${content}\n`);
+              if (safe) yield safe;
+            }
           }
         } else if (evt.type === 'turn.completed' && evt.usage && opts.onUsage) {
           opts.onUsage({
@@ -256,6 +266,9 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
         }
       }
     }
+
+    const tail = scrubber.flush();
+    if (tail) yield tail;
 
     // Wait for child to actually close so we can read exit code.
     await new Promise<void>(resolve => child.on('close', () => resolve()));
@@ -281,9 +294,12 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
         return JSON.stringify(e).slice(0, 400);
       };
       const eventErr = stdoutErrorEvent ? extractMessage(stdoutErrorEvent) : '';
-      const combined = [stderrTrimmed, eventErr, lastEvent ? `(last event: ${lastEvent})` : ''].filter(Boolean).join(' | ');
+      const rawCombined = [stderrTrimmed, eventErr, lastEvent ? `(last event: ${lastEvent})` : ''].filter(Boolean).join(' | ');
+      // Scrub broker secret values out of the error text before it is thrown
+      // or logged — codex stderr/error events can echo an injected value.
+      const combined = scrubOutput(rawCombined, sub.resolved).scrubbed;
       const summary = combined || `(no stderr or error event; check ~/.codex logs)`;
-      logger.error('codex exec exited non-zero', { exitCode: child.exitCode, stderr: stderrTrimmed.slice(0, 1000), stdoutErrorEvent, lastEvent, model: opts.model });
+      logger.error('codex exec exited non-zero', { exitCode: child.exitCode, error: combined.slice(0, 1000), lastEvent, model: opts.model });
       if (/auth|login|credentials|expired/i.test(combined)) throw new CodexCliAuthError(summary.slice(0, 400));
       if (/rate.?limit|429|quota/i.test(combined))           throw new CodexCliRateLimitError(summary.slice(0, 400));
       throw new Error(`codex exec failed (${child.exitCode}): ${summary.slice(0, 800)}`);

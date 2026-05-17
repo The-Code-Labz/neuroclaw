@@ -67,3 +67,51 @@ export function scrubOutput(output: string, secrets: Record<string, string>): Sc
 
   return { scrubbed: result, triggered };
 }
+
+/**
+ * Stateful, chunk-boundary-safe wrapper around `scrubOutput` for streamed
+ * output. A secret value split across two stream chunks would slip past a
+ * naive per-chunk scrub; this holds back a tail long enough to catch any
+ * secret (in any supported encoding) that straddles a boundary.
+ */
+export interface StreamScrubber {
+  /** Feed a chunk; returns the safe-to-emit portion (may be ''). */
+  push(chunk: string): string;
+  /**
+   * Call once when the stream ends; returns the scrubbed remainder.
+   * MUST be called — omitting it silently discards the held-back tail
+   * (up to 3x the longest secret value length), truncating the output.
+   */
+  flush(): string;
+}
+
+export function createStreamScrubber(secrets: Record<string, string>): StreamScrubber {
+  const values = Object.values(secrets).filter(Boolean);
+  // Hold back enough trailing text to contain any secret straddling a chunk
+  // boundary, in any encoding scrubOutput handles. Per raw length L:
+  // hex = 2L, base64 ≈ ⌈4L/3⌉, url-encoding ≤ 3L — so 3L covers all three.
+  const holdback = values.length === 0
+    ? 0
+    : Math.max(...values.map((v) => v.length)) * 3;
+  let buffer = '';
+
+  return {
+    push(chunk: string): string {
+      if (holdback === 0) return chunk;            // no secrets — passthrough
+      buffer += chunk;
+      const scrubbed = scrubOutput(buffer, secrets).scrubbed;
+      if (scrubbed.length <= holdback) {           // not enough yet — retain all
+        buffer = scrubbed;
+        return '';
+      }
+      const emit = scrubbed.slice(0, scrubbed.length - holdback);
+      buffer = scrubbed.slice(scrubbed.length - holdback);
+      return emit;
+    },
+    flush(): string {
+      const out = holdback === 0 ? buffer : scrubOutput(buffer, secrets).scrubbed;
+      buffer = '';
+      return out;
+    },
+  };
+}
