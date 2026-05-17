@@ -37,6 +37,7 @@ import { startTaskArchivist } from '../system/task-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
+import { initBrokerStorage, resolveBgApiKeyFromBroker } from '../broker/bootstrap';
 
 // Track server start time for uptime analytics
 const SERVER_START_TIME = Date.now();
@@ -345,6 +346,9 @@ app.all('/mcp', handleMcpRequest);
 app.get('/', (c) => c.redirect(`/dashboard?token=${config.dashboard.token}`));
 
 const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
+  if (!process.env.DASHBOARD_TOKEN || config.dashboard.token === 'change-me') {
+    logger.warn('dashboard: DASHBOARD_TOKEN is unset or default ("change-me") — set a strong token in .env before exposing this server');
+  }
   logger.info(`dashboard: listening → http://localhost:${info.port}/dashboard?token=${config.dashboard.token}`);
   
   // Track server startup in analytics
@@ -357,6 +361,13 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   
   attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`dashboard: MCP HTTP  → http://localhost:${info.port}/mcp`);
+  // Resolve broker-managed background API key before any background clients start.
+  // initBrokerStorage is idempotent; the resolve is fire-and-forget but completes
+  // well before the first heartbeat (which has its own 5 s boot delay).
+  initBrokerStorage()
+    .then(() => resolveBgApiKeyFromBroker())
+    .catch((err: unknown) => logger.warn('broker: bg key resolution failed at startup', { err: (err as Error).message }));
+
   startConfigWatcher();
   startCleanupScheduler();
   startSessionCleanupScheduler();

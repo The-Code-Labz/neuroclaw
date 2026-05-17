@@ -14,7 +14,7 @@ import fs from 'fs';
 import path from 'path';
 import { logger } from '../utils/logger';
 import { initTokenKey, isTokenKeyInitialised } from './agentToken';
-import { setStorage } from './storage';
+import { setStorage, getStorage } from './storage';
 
 const ENV_KEY = 'NC_BROKER_HMAC_KEY';
 const KEY_FILE = path.resolve(process.cwd(), '.nc-broker-hmac-key');
@@ -79,14 +79,54 @@ export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'i
     _storageBackend = 'infisical';
     return { backend: 'infisical' };
   } catch (err) {
+    // Fail closed — do NOT silently fall back to env-manager when the operator
+    // explicitly requested Infisical. Falling back would silently expose whatever
+    // secrets happen to be in .env to all broker consumers.
     logger.error(
-      'broker: NC_BROKER_STORAGE=infisical but adapter failed to mount; ' +
-        'falling back to env-manager',
+      'broker: NC_BROKER_STORAGE=infisical but adapter failed to mount — ' +
+        'broker storage is CLOSED until server restarts with a working Infisical config',
       { err: (err as Error).message },
     );
-    _storageBackend = 'env-manager';
-    return { backend: 'env-manager' };
+    const errMsg = `Infisical adapter failed: ${(err as Error).message}`;
+    setStorage({
+      list:   () => Promise.reject(new Error(errMsg)),
+      getValue: () => Promise.reject(new Error(errMsg)),
+      create: () => Promise.reject(new Error(errMsg)),
+      update: () => Promise.reject(new Error(errMsg)),
+      delete: () => Promise.reject(new Error(errMsg)),
+      rotate: () => Promise.reject(new Error(errMsg)),
+    });
+    _storageBackend = 'infisical';
+    return { backend: 'infisical' };
   }
+}
+
+/**
+ * Resolve the background VoidAI API key from the broker at startup.
+ *
+ * Looks for `SHARED_VOIDAI_BG_KEY` (then `NEUROCLAW_VOIDAI_BG_KEY`) in broker
+ * storage and injects the value into `process.env.VOIDAI_BG_API_KEY` so the
+ * lazy `getBgClient()` picks it up on first call. No-ops if neither secret is
+ * present (falls back to VOIDAI_BG_API_KEY from .env, or ultimately to the
+ * primary key). Must be called after `initBrokerStorage()`.
+ */
+export async function resolveBgApiKeyFromBroker(): Promise<void> {
+  if (process.env.VOIDAI_BG_API_KEY?.trim()) return; // already set in .env — don't clobber
+
+  const candidates = ['SHARED_VOIDAI_BG_KEY', 'NEUROCLAW_VOIDAI_BG_KEY'];
+  for (const name of candidates) {
+    try {
+      const val = await getStorage().getValue(name);
+      if (val?.trim()) {
+        process.env.VOIDAI_BG_API_KEY = val.trim();
+        logger.info(`broker: resolved VOIDAI background API key from ${name}`);
+        return;
+      }
+    } catch (err) {
+      logger.warn('broker: error reading bg API key candidate', { name, err: (err as Error).message });
+    }
+  }
+  logger.debug('broker: VOIDAI_BG_API_KEY not found in broker; bg calls will share the primary key');
 }
 
 export function initBrokerHmacKey(): { source: 'env' | 'file' | 'generated' } {

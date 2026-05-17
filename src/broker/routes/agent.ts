@@ -19,6 +19,22 @@ import { parseName, globMatch } from '../nameParser';
 import { getStorage } from '../storage';
 import { scrubOutput } from '../scrubber';
 
+// Keys that must never be inherited by broker-spawned child processes.
+// The broker's /exec route sees the full parent env (HMAC key, dashboard
+// token, Infisical credentials) — strip them all before handing off.
+const BROKER_EXEC_SCRUB_KEYS = [
+  'NC_BROKER_HMAC_KEY', 'NC_AGENT_TOKEN',
+  'DASHBOARD_TOKEN', 'VOIDAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
+  'LANGFUSE_SECRET_KEY', 'LANGFUSE_PUBLIC_KEY',
+  'NC_BROKER_INFISICAL_CLIENT_SECRET', 'NC_BROKER_INFISICAL_CLIENT_ID',
+];
+
+function buildBrokerExecEnv(injected: Record<string, string>): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const k of BROKER_EXEC_SCRUB_KEYS) delete env[k];
+  return { ...env, ...injected };
+}
+
 const SUPERVISOR_IDENTITY = 'nc-supervisor';
 
 export function buildAgentRoutes(): Hono {
@@ -153,7 +169,7 @@ export function buildAgentRoutes(): Hono {
     const start = Date.now();
     return new Promise<Response>((resolve) => {
       const child = spawn('bash', ['-c', command], {
-        env: { ...process.env, ...injected },
+        env: buildBrokerExecEnv(injected),
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
