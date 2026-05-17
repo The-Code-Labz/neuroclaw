@@ -59,6 +59,7 @@ export function buildAdminRoutes(): Hono {
     const name = String(body.name ?? '').trim();
     const purpose = String(body.purpose ?? 'dashboard reveal').trim();
     if (!name) return c.json({ error: 'name_required' }, 400);
+    if (!parseName(name)) return c.json({ error: 'invalid_name' }, 400);
 
     const value = await getStorage().getValue(name);
     if (value === null) {
@@ -98,6 +99,7 @@ export function buildAdminRoutes(): Hono {
     const body = await readBody(c);
     const name = String(body.name ?? '').trim();
     if (!name) return c.json({ error: 'name_required' }, 400);
+    if (!parseName(name)) return c.json({ error: 'invalid_name' }, 400);
 
     const updates: { value?: string; tags?: string[]; notes?: string } = {};
     if (typeof body.value === 'string') updates.value = body.value;
@@ -119,6 +121,7 @@ export function buildAdminRoutes(): Hono {
     const body = await readBody(c);
     const name = String(body.name ?? '').trim();
     if (!name) return c.json({ error: 'name_required' }, 400);
+    if (!parseName(name)) return c.json({ error: 'invalid_name' }, 400);
 
     try {
       await getStorage().delete(name);

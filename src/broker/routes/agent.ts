@@ -175,12 +175,21 @@ export function buildAgentRoutes(): Hono {
 
       let stdout = '';
       let stderr = '';
+      let outputTruncated = false;
+      const OUTPUT_CAP = 200_000; // bytes — matches config.exec.outputMaxBytes default
       const killer = setTimeout(() => {
         try { child.kill('SIGKILL'); } catch { /* gone */ }
       }, timeoutMs);
 
-      child.stdout?.on('data', (d) => { stdout += d.toString('utf8'); });
-      child.stderr?.on('data', (d) => { stderr += d.toString('utf8'); });
+      const appendOutput = (which: 'out' | 'err', data: string): void => {
+        if (which === 'out') stdout += data; else stderr += data;
+        if (!outputTruncated && Buffer.byteLength(stdout, 'utf8') + Buffer.byteLength(stderr, 'utf8') > OUTPUT_CAP) {
+          outputTruncated = true;
+          try { child.kill('SIGTERM'); } catch { /* gone */ }
+        }
+      };
+      child.stdout?.on('data', (d) => appendOutput('out', d.toString('utf8')));
+      child.stderr?.on('data', (d) => appendOutput('err', d.toString('utf8')));
 
       child.on('close', (code) => {
         clearTimeout(killer);
@@ -198,11 +207,12 @@ export function buildAgentRoutes(): Hono {
         auditLog({
           event: 'exec', agent: agentName, session_id: sessionId,
           secrets_requested: secrets, purpose, outcome: 'ok',
-          detail: `exit=${code} duration_ms=${durationMs}`,
+          detail: `exit=${code} duration_ms=${durationMs} truncated=${outputTruncated}`,
         });
         resolve(c.json({
           exit_code: code ?? -1,
-          stdout: ss.scrubbed, stderr: se.scrubbed, duration_ms: durationMs,
+          stdout: ss.scrubbed, stderr: se.scrubbed,
+          duration_ms: durationMs, truncated: outputTruncated,
         }));
       });
 
@@ -233,6 +243,7 @@ export function buildAgentRoutes(): Hono {
     const targetMcp = (body.target_mcp ?? '').trim();
     const secrets = Array.isArray(body.secrets) ? body.secrets : [];
     if (!targetMcp || secrets.length === 0) return c.json({ error: 'invalid_request' }, 400);
+    if (secrets.length > 50) return c.json({ error: 'too_many_secrets', max: 50 }, 400);
 
     auditLog({
       event: 'inject_call', agent: agentName, session_id: sessionId,
