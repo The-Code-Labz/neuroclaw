@@ -4144,6 +4144,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
                 message, sessionId, writeChunk,
                 systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, runId, signal,
               );
+              try { endRun(runId, { status: 'done', final_output: finalText }); } catch { /* best-effort */ }
             }
             if (!clientGone) {
               try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch { /* closed */ }
@@ -4808,6 +4809,13 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     return streamSSE(c, async (stream) => {
       let clientGone = false;
       c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      // Keepalive: the canvas LLM call produces a multi-minute silent gap.
+      // Proxied SSE connections (Cloudflare / QUIC) idle-time-out and reset
+      // mid-stream — a comment heartbeat keeps the connection alive. Clients
+      // ignore ':'-prefixed lines.
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
       try {
         for await (const evt of generate({
           brief:     body.brief,
@@ -4825,6 +4833,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         try {
           await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
         } catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
       }
       try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
     });
@@ -4839,6 +4849,11 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     return streamSSE(c, async (stream) => {
       let clientGone = false;
       c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      // Keepalive — see /api/canvas/generate above. The iterate LLM call has
+      // the same multi-minute silent gap that trips proxied-SSE idle timeouts.
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
       try {
         for await (const evt of iterate(body.artifactId, body.instruction)) {
           if (clientGone) break;
@@ -4849,6 +4864,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         try {
           await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
         } catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
       }
       try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
     });
