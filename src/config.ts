@@ -256,6 +256,14 @@ export const config = {
       enabled: !!(process.env.OPENROUTER_API_KEY?.trim()),
     };
   },
+  get venice() {
+    return {
+      apiKey:  process.env.VENICE_API_KEY?.trim() ?? '',
+      baseURL: process.env.VENICE_BASE_URL?.trim() || 'https://api.venice.ai/api/v1',
+      model:   process.env.VENICE_MODEL?.trim()   || 'zai-org-glm-5',
+      enabled: !!(process.env.VENICE_API_KEY?.trim()),
+    };
+  },
   get subAgent() {
     return {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
