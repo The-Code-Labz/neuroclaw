@@ -30,10 +30,10 @@ export function broadcastIntroduction(newAgent: AgentRecord): void {
 
   logHive(
     'agent_introduced',
-    `herald: Introduced "${newAgent.name}" to ${ids.length} agent(s)`,
+    `herald: Queued intro for "${newAgent.name}" to ${ids.length} agent inbox(es)`,
     newAgent.id,
-    { newAgentId: newAgent.id, recipientCount: ids.length },
+    { newAgentId: newAgent.id, inboxCount: ids.length },
   );
 
-  logger.info('herald: broadcast complete', { newAgent: newAgent.name, recipients: ids.length });
+  logger.info('herald: intro queued to agent inboxes', { newAgent: newAgent.name, inboxes: ids.length });
 }

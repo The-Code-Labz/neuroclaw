@@ -182,6 +182,7 @@ Copy `.env.example` → `.env`:
 | `CLEANUP_COMMS_MIN_HOURS` | `24` | Minimum idle hours before a bloat session is deletable |
 | `CLEANUP_HARD_CAP_HOURS` | `54` | Force-delete age for bloat sessions, even if not ended |
 | `CLEANUP_MAX_EXTRACT_PER_RUN` | `25` | Cap on fresh memory extractions per hourly cleanup pass |
+| `AGENT_INBOX_ENABLED` | `true` | Drain pending agent_messages into an agent's next turn (Herald intros + async messages) |
 
 ## SQLite Schema
 
