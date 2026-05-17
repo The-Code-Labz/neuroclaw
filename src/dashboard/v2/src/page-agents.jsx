@@ -401,18 +401,20 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
               <a href="#" onClick={(e) => { e.preventDefault(); refreshCatalog(); }} style={{ color: 'var(--neon-2)' }}>↻ refresh</a>
             </span>
           </label>
-          {provider === 'openrouter' ? (
+          {(provider === 'openrouter' || provider === 'venice') ? (
             <>
               <input
                 className="nc-input"
-                placeholder="e.g. anthropic/claude-sonnet-4, openai/gpt-4o, openai/gpt-oss-120b:free"
+                placeholder={provider === 'venice'
+                  ? 'e.g. zai-org-glm-5, kimi-k2-5, qwen3-vl-235b-a22b, venice-uncensored'
+                  : 'e.g. anthropic/claude-sonnet-4, openai/gpt-4o, openai/gpt-oss-120b:free'}
                 value={model}
                 onChange={e => setModel(e.target.value)}
                 style={{ width: '100%', marginBottom: 6 }}
               />
               <select className="nc-select" value="" onChange={e => e.target.value && setModel(e.target.value)} style={{ width: '100%' }}>
                 <option value="">— or pick from catalog ({activeCatalog.length} models) —</option>
-                {/* Free models first */}
+                {/* Free models first (OpenRouter only — Venice catalog rows carry no _isFree) */}
                 {(() => {
                   const freeModels = activeCatalog.filter(m => m._isFree);
                   if (!freeModels.length) return null;
@@ -424,7 +426,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                   return <optgroup key={t} label={t.toUpperCase() + ' · ' + inTier.length}>{inTier.map(m => <option key={m.model_id} value={m.model_id}>{m.model_id}</option>)}</optgroup>;
                 })}
               </select>
-              <div className="mono" style={{ color: 'var(--muted)', fontSize: 10, marginTop: 4 }}>// format: provider/model-name · free models end with :free (see openrouter.ai/models)</div>
+              <div className="mono" style={{ color: 'var(--muted)', fontSize: 10, marginTop: 4 }}>
+                {provider === 'venice'
+                  ? '// any Venice model id works — pick from the catalog above or see venice.ai/models'
+                  : '// format: provider/model-name · free models end with :free (see openrouter.ai/models)'}
+              </div>
             </>
           ) : (
             <select className="nc-select" value={model} onChange={e => setModel(e.target.value)} style={{ width: '100%' }}>
