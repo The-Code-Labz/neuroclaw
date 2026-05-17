@@ -44,6 +44,7 @@ import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
 import { buildComposioOpenAiTools, dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
+import { formatAndDrainInbox } from './agent-inbox';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -374,6 +375,9 @@ async function chatStreamOpenAI(
     const base = agentRecord.system_prompt ?? systemPrompt;
     history[0] = { role: 'system', content: base + buildTeamSection(agentRecord.id, allAgents) };
   }
+  if (agentRecord) {
+    history[0].content += formatAndDrainInbox(agentRecord.id);
+  }
 
   // Append agent's declared skills (manual selection, no auto-routing).
   // Tier-shaped: frontier-tier agents get raw skill bodies, low-tier agents
@@ -636,6 +640,7 @@ async function chatStreamAnthropic(
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
+  if (agentRecord) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
 
   // Append declared skills before pre-injecting memory. Tier-shaped — frontier
   // models get raw bodies, weaker models get explicit routing scaffolding.
@@ -983,6 +988,7 @@ async function chatStreamClaudeCli(
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
+  if (agentRecord) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
 
   // Append declared skills (tier-shaped — see skills/telemetry.ts).
   const skillsBlock = renderSkillsForAgent({
@@ -1131,6 +1137,7 @@ async function chatStreamCodexCli(
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
+  if (agentRecord) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
   const skillsBlock = renderSkillsForAgent({
     agentSkills: agentRecord?.skills,
     agentId,
