@@ -126,28 +126,29 @@ Added next to the existing `createAgentMessage` / `updateAgentMessageResponse`:
 
 ## Component 3 — injection in the provider paths (`src/agent/alfred.ts`)
 
-`alfred.ts` has **four** provider code paths, each of which builds its own
-`activeSystemPrompt` by appending `buildTeamSection()`:
+`alfred.ts` has **three leaf provider paths** that build their own
+`activeSystemPrompt` by appending `buildTeamSection()` — the inbox is injected
+in each:
 
 - `chatStreamOpenAI`
 - `chatStreamClaudeCli`
 - `chatStreamCodexCli`
-- `chatStreamAnthropic` (dispatches to `chatStreamClaudeCli`)
 
-The inbox block is appended right where each builds its dynamic prompt:
+`chatStreamAnthropic` is a **pass-through** — it dispatches to
+`chatStreamClaudeCli` and does **not** build its own prompt. It must **not** be
+touched; `chatStreamClaudeCli` already covers that route.
+
+The inbox block is appended right where each leaf builds its dynamic prompt:
 
 ```ts
 const inbox = formatAndDrainInbox(agentId);
 const activeSystemPrompt = systemPrompt + buildTeamSection(...) + inbox;
 ```
 
-- The inbox must be injected at **every leaf provider path that builds the
-  final prompt**. The implementation plan enumerates the four paths and pins
-  the exact injection line in each. If one path delegates to another
-  (`chatStreamAnthropic` → `chatStreamClaudeCli`), inject only in the **leaf**
-  so a single turn drains exactly once. (A redundant second call is harmless —
-  it returns `''` since the rows are already drained — but leaf injection keeps
-  it clean.)
+- Inject at each of the **three leaf paths** above; the implementation plan
+  pins the exact injection line in each. Skip `chatStreamAnthropic` — touching
+  it would double-drain (a redundant drain returns `''` so it is harmless, but
+  skipping the pass-through keeps it clean).
 - `formatAndDrainInbox` takes the **agent id**; each path passes whatever it
   has resolved (the agent record's `id`, or the id string directly).
 - The inbox block is **not cached** (unlike `buildTeamSection`'s
@@ -235,7 +236,7 @@ panel. Only the summary text changes.
 |---|---|
 | `src/agent/agent-inbox.ts` | **new** — `formatAndDrainInbox()` |
 | `src/db.ts` | `getPendingAgentMessages()`, `markAgentMessagesDelivered()` |
-| `src/agent/alfred.ts` | inject the inbox block in `chatStream()` (both provider paths) |
+| `src/agent/alfred.ts` | inject the inbox block in the three leaf provider paths (`chatStreamOpenAI` / `chatStreamClaudeCli` / `chatStreamCodexCli`) |
 | `src/tools/registry.ts` | sync-delivery sites mark their `agent_messages` row `delivered` on creation (Component 4) |
 | `src/config.ts` | `config.agentInbox` getter |
 | `src/system/herald.ts` | honest log wording |
