@@ -2586,6 +2586,33 @@ export function updateAgentMessageResponse(
   `).run(response, status, taskId ?? null, id);
 }
 
+/**
+ * Pending (undelivered) agent messages addressed to an agent, oldest first.
+ * Used by the agent inbox to surface async messages into the agent's next turn.
+ */
+export function getPendingAgentMessages(agentId: string, limit: number): AgentMessageRecord[] {
+  return getDb().prepare(`
+    SELECT * FROM agent_messages
+    WHERE to_agent_id = ? AND status = 'pending'
+    ORDER BY created_at ASC
+    LIMIT ?
+  `).all(agentId, limit) as AgentMessageRecord[];
+}
+
+/**
+ * Flip a batch of agent messages to 'delivered'. Called by the inbox when it
+ * surfaces messages into an agent turn. No-op on an empty array.
+ */
+export function markAgentMessagesDelivered(ids: string[]): void {
+  if (ids.length === 0) return;
+  const placeholders = ids.map(() => '?').join(',');
+  getDb().prepare(`
+    UPDATE agent_messages
+    SET status = 'delivered', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+    WHERE id IN (${placeholders})
+  `).run(...ids);
+}
+
 export function getAgentMessages(limit = 100): AgentMessageRecord[] {
   return getDb()
     .prepare('SELECT * FROM agent_messages ORDER BY created_at DESC LIMIT ?')
