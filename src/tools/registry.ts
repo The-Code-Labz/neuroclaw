@@ -27,7 +27,7 @@ import { vaultGetContextPack, vaultLogHandoff, vaultCreateCheckpoint } from '../
 import {
   getAllAgents, getAgentByName, getAgentById, getDb,
   createSession, saveMessage,
-  createAgentMessage, updateAgentMessageResponse,
+  createAgentMessage, updateAgentMessageResponse, markAgentMessagesDelivered,
   createAgentUserMessage,
   listDiscordBots, listDiscordRoutes,
   createDiscordBot, updateDiscordBot, deleteDiscordBot,
@@ -268,6 +268,10 @@ export const registry: ToolDef[] = [
       const msgRecord = sender
         ? createAgentMessage(sender.id, sender.name, recipient.id, recipient.name, args.message, ctx.sessionId ?? undefined)
         : null;
+
+      // Synchronous delivery — mark delivered now so the recipient's own turn
+      // does not also surface this message via its inbox (double-surfacing).
+      if (msgRecord) markAgentMessagesDelivered([msgRecord.id]);
 
       await ctx.onMeta?.({ type: 'agent_message', fromName: senderName, toName: recipient.name, preview: args.message.slice(0, 80) });
       logHive('agent_message_sent', `registry: ${senderName} → ${recipient.name}: "${args.message.slice(0, 60)}"`, sender?.id, { toAgentId: recipient.id, preview: args.message.slice(0, 80) });
