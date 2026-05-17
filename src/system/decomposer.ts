@@ -1,4 +1,4 @@
-import { getClient } from '../agent/openai-client';
+import { getBgClient as getClient } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
@@ -22,6 +22,20 @@ export interface SpawnEvaluation {
   expectedBenefit: number;
 }
 
+// 30s dedup cache — same message + same active team skips a redundant LLM call
+const DECOMPOSE_CACHE_TTL_MS = 30_000;
+interface DecomposeCacheEntry { result: DecompositionResult; expiresAt: number; }
+const decomposeCache = new Map<string, DecomposeCacheEntry>();
+
+function decomposeCacheKey(message: string, agents: AgentRecord[]): string {
+  return agents.map(a => a.id).sort().join(',') + '\x00' + message;
+}
+
+function pruneDecomposeCache(): void {
+  const now = Date.now();
+  for (const [k, v] of decomposeCache) if (v.expiresAt <= now) decomposeCache.delete(k);
+}
+
 export async function decomposeTask(
   message: string,
   agents: AgentRecord[],
@@ -29,6 +43,14 @@ export async function decomposeTask(
   const eligible = agents.filter(a => a.status === 'active' && !a.temporary);
   if (eligible.length === 0) {
     return { isComplex: false, steps: [], reason: 'No agents available' };
+  }
+
+  pruneDecomposeCache();
+  const cacheKey = decomposeCacheKey(message, eligible);
+  const cached = decomposeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    logger.debug('decomposer: cache hit', { isComplex: cached.result.isComplex });
+    return cached.result;
   }
 
   const agentList = eligible.map(a => {
@@ -92,11 +114,13 @@ export async function decomposeTask(
     }
 
     logger.info('decomposer: task decomposed', { isComplex: parsed.isComplex, steps: parsed.steps?.length, reason: parsed.reason });
-    return {
+    const result: DecompositionResult = {
       isComplex: !!parsed.isComplex,
       steps:     Array.isArray(parsed.steps) ? parsed.steps : [],
       reason:    parsed.reason ?? '',
     };
+    decomposeCache.set(cacheKey, { result, expiresAt: Date.now() + DECOMPOSE_CACHE_TTL_MS });
+    return result;
   } catch (err) {
     logger.warn('decomposer: failed, treating as simple task', err instanceof Error ? err.message : err);
     return { isComplex: false, steps: [], reason: 'Decomposition failed' };
@@ -126,7 +150,7 @@ export async function mergeResults(
   const start = Date.now();
 
   try {
-    const model    = config.voidai.model;
+    const model    = config.voidai.decomposerModel ?? config.voidai.model;
     const messages = [
       { role: 'system' as const, content: systemPrompt },
       { role: 'user'   as const, content: userPrompt   },
@@ -191,7 +215,7 @@ export async function evaluateSpawn(
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const response = await getClient().chat.completions.create({
-      model:    config.voidai.model,
+      model:    config.voidai.decomposerModel ?? config.voidai.model,
       messages: [
         { role: 'system' as const, content: systemPrompt },
         { role: 'user'   as const, content: userPrompt   },
