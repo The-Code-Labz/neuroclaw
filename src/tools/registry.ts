@@ -188,7 +188,7 @@ export const registry: ToolDef[] = [
   {
     name:            'search_memory',
     externalSurface: true,
-    description: 'Search across memory_index + NeuroVault (and ResearchLM/InsightsLM if configured). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
+    description: 'Search across memory_index + NeuroVault (and ResearchLM if configured). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
     schema:      S.searchMemorySchema,
     shape:       S.searchMemoryShape,
     gate:        gateMcp,
@@ -1677,8 +1677,8 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
       activate:      z.boolean().optional().describe('Activate immediately after creation (default true)'),
     },
     handler: async (args, _ctx) => {
-      const { config } = await import('../config');
-      const { baseUrl, apiKey } = config.n8n;
+      const { resolveN8nConfig } = await import('../broker/bootstrap');
+      const { baseUrl, apiKey } = await resolveN8nConfig();
       const headers: Record<string, string> = { 'Content-Type': 'application/json', 'X-N8N-API-KEY': apiKey };
       let workflow: unknown;
       try { workflow = JSON.parse(args.workflow_json); } catch { return { ok: false, error: 'workflow_json is not valid JSON' }; }
@@ -1704,8 +1704,8 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
       active: z.boolean().optional().describe('Filter to only active or inactive workflows. Omit to return all.'),
     },
     handler: async (args, _ctx) => {
-      const { config } = await import('../config');
-      const { baseUrl, apiKey } = config.n8n;
+      const { resolveN8nConfig } = await import('../broker/bootstrap');
+      const { baseUrl, apiKey } = await resolveN8nConfig();
       const headers = { 'X-N8N-API-KEY': apiKey };
       const url = args.active !== undefined
         ? `${baseUrl}/api/v1/workflows?active=${args.active}`
@@ -1726,8 +1726,8 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
       workflow_id: z.string().describe('n8n workflow id'),
     },
     handler: async (args, _ctx) => {
-      const { config } = await import('../config');
-      const { baseUrl, apiKey } = config.n8n;
+      const { resolveN8nConfig } = await import('../broker/bootstrap');
+      const { baseUrl, apiKey } = await resolveN8nConfig();
       const headers = { 'X-N8N-API-KEY': apiKey };
       const resp = await fetch(`${baseUrl}/api/v1/workflows/${args.workflow_id}`, { headers });
       if (!resp.ok) return { ok: false, error: `n8n get failed: ${resp.status}` };
@@ -1811,23 +1811,32 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
   // ── chat attachments (PDF / DOCX / EPUB / HTML uploads) ──────────────────
   {
     name:        'get_attachment',
-    description: 'Retrieve a document the user uploaded in this chat session as base64. Use this when the system context lists "attachment_id: …" entries. Forward the returned base64 to a parser MCP tool (e.g. mcp__docuflow__parse_pdf_base64 or mcp__docuflow__parse_document_base64) to extract text/markdown. Do NOT echo the base64 back to the user — it is binary content meant for tool input only.',
+    description: 'Retrieve a document the user uploaded in this chat session. Returns base64 + disk_path (if available). For SMALL files: forward base64 to mcp__docuflow__parse_document_base64. For LARGE files (>= 1 MB): use bash_run to POST the disk_path directly to the docuflow REST API — do NOT use base64 for large files as it will be truncated. Do NOT echo the raw base64 back to the user.',
     schema:      S.getAttachmentSchema,
     shape:       S.getAttachmentShape,
     handler: async (args, ctx) => {
       const { getAttachment } = await import('../system/attachment-registry');
+      const LARGE_THRESHOLD = parseInt(process.env.DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES ?? String(1 * 1024 * 1024), 10);
       const rec = getAttachment(args.id);
       if (!rec) return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
       if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
         return { ok: false, error: 'attachment belongs to a different session' };
       }
+      const isLarge = rec.size >= LARGE_THRESHOLD;
       return {
-        ok:     true,
-        id:     rec.id,
-        name:   rec.name,
-        mime:   rec.mime,
-        size:   rec.size,
-        base64: rec.base64,
+        ok:        true,
+        id:        rec.id,
+        name:      rec.name,
+        mime:      rec.mime,
+        size:      rec.size,
+        isLarge,
+        disk_path: rec.diskPath ?? null,
+        // For large files, base64 will be truncated — use disk_path + REST API instead.
+        // For small files, base64 is safe to forward to MCP tools.
+        base64:    isLarge ? null : rec.base64,
+        _hint:     isLarge
+          ? `File is >= ${Math.round(LARGE_THRESHOLD / 1024)} KB — use bash_run to POST disk_path to ${process.env.DOCUFLOW_API_URL ?? 'https://docuflow-api.neurolearninglabs.com'}/parse instead of base64`
+          : 'Forward base64 to mcp__docuflow__parse_document_base64',
       };
     },
   },
