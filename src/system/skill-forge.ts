@@ -42,7 +42,7 @@ function isNovel(description: string): boolean {
 
 interface GeneratedSkill { name: string; description: string; body: string }
 
-async function generate(context: string, sessionId: string, agentId?: string): Promise<void> {
+async function generate(context: string, sessionId: string, agentId?: string): Promise<boolean> {
   const model = config.voidai.decomposerModel ?? config.voidai.model;
   let parsed: GeneratedSkill;
   try {
@@ -68,14 +68,14 @@ async function generate(context: string, sessionId: string, agentId?: string): P
   } catch (err) {
     logHive('skill_forge_failed', 'skill-forge: LLM or parse error', agentId,
       { reason: String(err), sessionId });
-    return;
+    return false;
   }
 
-  if (!parsed.name?.trim() || !parsed.body?.trim()) return;
+  if (!parsed.name?.trim() || !parsed.body?.trim()) return false;
 
   if (!isNovel(parsed.description)) {
     logger.debug('skill-forge: not novel, skipping', { name: parsed.name });
-    return;
+    return false;
   }
 
   try {
@@ -92,12 +92,14 @@ async function generate(context: string, sessionId: string, agentId?: string): P
     logHive('skill_authored', `skill-forge: authored "${parsed.name}"`, agentId,
       { skill_name: parsed.name, sessionId });
     logger.info('skill-forge: skill authored', { name: parsed.name });
+    return true;
   } catch (err) {
     const msg = String(err);
     if (!msg.includes('already exists')) {
       logHive('skill_forge_failed', `skill-forge: createSkill failed: ${msg}`, agentId,
         { reason: msg, sessionId });
     }
+    return false;
   }
 }
 
@@ -109,15 +111,17 @@ export async function evaluate(input: SkillForgeInput): Promise<void> {
 }
 
 export async function generateFromMemory(memory: MemoryIndexRow): Promise<void> {
-  const context =
-    `Recurring procedural memory:\nTitle: ${memory.title}\n${memory.summary ?? ''}`;
-  await generate(
-    context,
-    memory.session_id ?? 'dream-cycle',
-    memory.agent_id ?? undefined,
-  );
-  logHive('skill_promoted_from_memory',
-    `skill-forge: promoted procedural memory "${memory.title}"`,
-    memory.agent_id ?? undefined,
-    { memory_id: memory.id });
+  try {
+    const authored = await generate(
+      `Recurring procedural memory:\nTitle: ${memory.title}\n${memory.summary ?? ''}`,
+      memory.session_id ?? 'dream-cycle',
+      memory.agent_id ?? undefined,
+    );
+    if (authored) {
+      logHive('skill_promoted_from_memory',
+        `skill-forge: promoted procedural memory "${memory.title}"`,
+        memory.agent_id ?? undefined,
+        { memory_id: memory.id });
+    }
+  } catch { /* never throw into Dream Cycle */ }
 }
