@@ -1,0 +1,123 @@
+import { getClient } from '../agent/openai-client';
+import { config } from '../config';
+import { logger } from '../utils/logger';
+import { logHive } from './hive-mind';
+import { listSkills, createSkill } from '../skills/skill-loader';
+import type { MemoryIndexRow } from '../memory/memory-service';
+
+export interface SkillForgeInput {
+  sessionId:     string;
+  agentId?:      string;
+  userText:      string;
+  assistantText: string;
+  toolCallCount: number;
+}
+
+const COMPLEXITY_TOOL_THRESHOLD = 3;
+const COMPLEXITY_CHAR_THRESHOLD = 1600; // ≈400 tokens at ~4 chars/token
+
+function tokenize(text: string): Set<string> {
+  return new Set(text.toLowerCase().match(/\b\w{3,}\b/g) ?? []);
+}
+
+function keywordOverlap(a: string, b: string): number {
+  const ta = tokenize(a);
+  const tb = tokenize(b);
+  if (ta.size === 0 || tb.size === 0) return 0;
+  let shared = 0;
+  for (const t of ta) if (tb.has(t)) shared++;
+  return shared / Math.min(ta.size, tb.size);
+}
+
+function isComplex(input: SkillForgeInput): boolean {
+  return (
+    input.toolCallCount >= COMPLEXITY_TOOL_THRESHOLD ||
+    input.assistantText.length >= COMPLEXITY_CHAR_THRESHOLD
+  );
+}
+
+function isNovel(description: string): boolean {
+  return !listSkills().some(s => keywordOverlap(s.description, description) > 0.6);
+}
+
+interface GeneratedSkill { name: string; description: string; body: string }
+
+async function generate(context: string, sessionId: string, agentId?: string): Promise<void> {
+  const model = config.voidai.decomposerModel ?? config.voidai.model;
+  let parsed: GeneratedSkill;
+  try {
+    const resp = await getClient().chat.completions.create({
+      model,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You generate reusable skill documentation from conversation excerpts. ' +
+            'Output JSON with keys: ' +
+            'name (kebab-case slug ≤40 chars), ' +
+            'description (one sentence ≤120 chars), ' +
+            'body (step-by-step procedure ≤400 words, no task-specific names or values). ' +
+            'Return {"name":"","description":"","body":""} if the content is not worth a skill.',
+        },
+        { role: 'user', content: context },
+      ],
+      temperature: 0.3,
+    });
+    parsed = JSON.parse(resp.choices[0]?.message?.content ?? '{}') as GeneratedSkill;
+  } catch (err) {
+    logHive('llm_error', 'skill-forge: LLM or parse error', agentId,
+      { reason: String(err), sessionId });
+    return;
+  }
+
+  if (!parsed.name?.trim() || !parsed.body?.trim()) return;
+
+  if (!isNovel(parsed.description)) {
+    logger.debug('skill-forge: not novel, skipping', { name: parsed.name });
+    return;
+  }
+
+  try {
+    createSkill({
+      name:        parsed.name,
+      description: parsed.description,
+      body:        parsed.body,
+      triggers:    [],
+      tools:       [],
+      scripts:     [],
+      always_on:   false,
+      authoredBy:  agentId,
+    });
+    logHive('skill_created', `skill-forge: authored "${parsed.name}"`, agentId,
+      { skill_name: parsed.name, sessionId });
+    logger.info('skill-forge: skill authored', { name: parsed.name });
+  } catch (err) {
+    const msg = String(err);
+    if (!msg.includes('already exists')) {
+      logHive('tool_error', `skill-forge: createSkill failed: ${msg}`, agentId,
+        { reason: msg, sessionId });
+    }
+  }
+}
+
+export async function evaluate(input: SkillForgeInput): Promise<void> {
+  if (!isComplex(input)) return;
+  const context =
+    `User: ${input.userText.slice(0, 800)}\n\nAssistant: ${input.assistantText.slice(0, 2000)}`;
+  await generate(context, input.sessionId, input.agentId);
+}
+
+export async function generateFromMemory(memory: MemoryIndexRow): Promise<void> {
+  const context =
+    `Recurring procedural memory:\nTitle: ${memory.title}\n${memory.summary ?? ''}`;
+  await generate(
+    context,
+    memory.session_id ?? 'dream-cycle',
+    memory.agent_id ?? undefined,
+  );
+  logHive('memories_promoted',
+    `skill-forge: promoted procedural memory "${memory.title}"`,
+    memory.agent_id ?? undefined,
+    { memory_id: memory.id });
+}
