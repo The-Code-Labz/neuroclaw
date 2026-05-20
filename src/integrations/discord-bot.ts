@@ -594,22 +594,16 @@ async function liveEditLoop(
       const onProgress = (e: AgentEvent) => {
         if (e.sessionId !== sessionId) return;
 
-        // Terminal signal — deliverRun handles the final post; get out of the way.
-        if (e.type === 'thought_end' && (e.signal === 'done' || e.signal === 'stopped')) {
-          unsub();
-          return;
-        }
-
-        // Only update on meaningful activity changes (tool start).
+        // Only update on heartbeat ticks; tool_start/thought_end aren't emitted on agentBus.
         // Throttle drops burst events silently — intentional: Discord's rate limit
         // is 5 edits/sec per channel; at 10-s intervals we are well within budget
         // even with multiple concurrent sessions.
-        if (e.type !== 'tool_start') return;
+        if (e.type !== 'heartbeat') return;
         const now = Date.now();
         if (now - lastEdit < THROTTLE_MS) return;
         lastEdit = now;
 
-        const label = `*(⏳ Working on it… [${e.tool}])*`;
+        const label = `*(⏳ Working on it… [${e.currentActivity}])*`;
 
         activeMsg.edit({ content: label }).catch(() => { unsub(); });
       };
