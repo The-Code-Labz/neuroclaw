@@ -3409,7 +3409,7 @@ export function recoverStuckDoingTasks(): number {
   const db = getDb();
   const result = db.prepare(`
     UPDATE tasks
-    SET status = 'todo', updated_at = datetime('now')
+    SET status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
     WHERE status = 'doing'
       AND agent_id IS NOT NULL
       AND archived = 0

@@ -151,7 +151,7 @@ export function updateTask(
     max_retries?:        number;
   },
 ): void {
-  const sets: string[] = ["updated_at = datetime('now')"];
+  const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const params: unknown[] = [];
 
   if (fields.status         !== undefined) { sets.push('status = ?');         params.push(fields.status); }

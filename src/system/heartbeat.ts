@@ -8,9 +8,11 @@
 // Provider rules:
 //   - VoidAI / OpenAI agents → ping via OpenAI client. Cheap (~6 in / 1 out).
 //   - Anthropic-API agents   → ping via Anthropic SDK. Cheap.
+//   - Venice agents          → ping via Venice client (OpenAI-compatible).
 //   - Claude-CLI agents      → SKIPPED by default (would burn subscription
 //                              quota every interval). Set HEARTBEAT_SKIP_CLAUDE_CLI=false to override.
 //   - Codex/Gemini CLI agents → skipped by default for subscription quota.
+//   - Kilo/Kimi/Opencode CLI  → skipped (subscription-based CLIs, like codex).
 
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -21,6 +23,7 @@ import { getOllamaClient } from '../agent/ollama-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { getGeminiClient } from '../agent/gemini-client';
+import { getVeniceClient } from '../agent/venice-client';
 
 export type HeartbeatStatus = 'ok' | 'fail' | 'skipped' | 'never';
 
@@ -116,6 +119,24 @@ async function pingViaOpenRouter(model: string): Promise<{ ok: true } | { ok: fa
   }
 }
 
+async function pingViaVenice(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getVeniceClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `venice ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 async function pingViaGemini(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
     await withTimeout(
@@ -140,13 +161,15 @@ async function pingViaGemini(model: string): Promise<{ ok: true } | { ok: false;
 // warmth, not "does this agent's exact model still respond" — using each
 // agent's pinned model causes 30+ second pings on heavyweight models. Use the
 // cheapest available low-tier model in the same provider's catalog instead.
-let cachedCheapVoidaiModel: string | null = null;
-let cachedCheapAnthropicModel: string | null = null;
-let cachedCheapOpenRouterModel: string | null = null;
-let cachedCheapOllamaModel: string | null = null;
+let cachedCheapVoidaiModel:      string | null = null;
+let cachedCheapAnthropicModel:   string | null = null;
+let cachedCheapOpenRouterModel:  string | null = null;
+let cachedCheapOllamaModel:      string | null = null;
+let cachedCheapVeniceModel:      string | null = null;
 const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
 const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK   = 'claude-haiku-4-5-20251001';
 const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-4o-mini';
+const HEARTBEAT_CHEAP_VENICE_FALLBACK      = 'zai-org-glm-5';
 
 // Preferred picks per provider, by reliability + cost. We pick the first one
 // that's actually in the live catalog. For VoidAI, Anthropic-namespaced models
@@ -169,6 +192,11 @@ const PREFERRED_OPENROUTER = [
   'anthropic/claude-3-haiku',
   'google/gemini-flash-1.5',
   'meta-llama/llama-3.1-8b-instruct',
+];
+const PREFERRED_VENICE = [
+  'zai-org-glm-5',
+  'kimi-k2-5',
+  'venice-uncensored',
 ];
 
 function firstAvailable(provider: string, candidates: string[]): string | null {
@@ -221,6 +249,7 @@ export function clearHeartbeatModelCache(): void {
   cachedCheapAnthropicModel = null;
   cachedCheapOpenRouterModel = null;
   cachedCheapOllamaModel = null;
+  cachedCheapVeniceModel = null;
 }
 
 function pickModelFor(agent: AgentRecord): string {
@@ -229,6 +258,12 @@ function pickModelFor(agent: AgentRecord): string {
   // OpenAI-compatible endpoint (which would 404).
   if (agent.provider === 'openrouter' && config.heartbeat.openrouterViaVoidai) {
     return pickCheapModel('voidai');
+  }
+  // Venice has its own client — use Venice model cache, not VoidAI.
+  if (agent.provider === 'venice') {
+    if (cachedCheapVeniceModel) return cachedCheapVeniceModel;
+    cachedCheapVeniceModel = firstAvailable('venice', PREFERRED_VENICE) ?? HEARTBEAT_CHEAP_VENICE_FALLBACK;
+    return cachedCheapVeniceModel;
   }
   return pickCheapModel(agent.provider ?? 'voidai');
 }
@@ -272,6 +307,10 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   if (agent.provider === 'gemini') {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'gemini-cli backend (subscription quota)');
   }
+  // Kilo / Kimi / Opencode CLI agents use subscription auth — skip like codex.
+  if (agent.provider === 'kilo' || agent.provider === 'kimi' || agent.provider === 'opencode') {
+    return record(agent, 'skipped', Date.now() - t0, undefined, `${agent.provider}-cli backend (subscription quota)`);
+  }
 
   const model = pickModelFor(agent);
 
@@ -279,6 +318,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   let result: { ok: true } | { ok: false; reason: string };
   if (agent.provider === 'anthropic' && config.claude.backend === 'anthropic-api') {
     result = await pingViaAnthropic(model);
+  } else if (agent.provider === 'venice') {
+    result = await pingViaVenice(model);
   } else if (agent.provider === 'openrouter' && !config.heartbeat.openrouterViaVoidai) {
     result = await pingViaOpenRouter(model);
   } else if (agent.provider === 'gemini-api') {
@@ -286,9 +327,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
   } else {
-    // OpenAI / VoidAI path (also covers anthropic agents that have somehow
-    // ended up routed through the OpenAI-compatible endpoint, and OpenRouter
-    // agents when heartbeat rerouting is enabled).
+    // OpenAI / VoidAI path (also covers anthropic agents routed through the
+    // OpenAI-compatible endpoint, and OpenRouter when rerouting is enabled).
     result = await pingViaOpenAi(model);
   }
 

@@ -185,9 +185,10 @@ export const config = {
     return {
       enabled:     (process.env.HEARTBEAT_ENABLED ?? 'true').toLowerCase() !== 'false',
       intervalSec: parseInt(process.env.HEARTBEAT_INTERVAL_SEC ?? '60', 10),
-      // Heartbeat model is a fixed cheap default unless overridden. gpt-4.1
-      // is reliably available on VoidAI and snappy enough for sub-second pings.
-      model:       process.env.HEARTBEAT_MODEL?.trim() || 'gpt-4.1',
+      // Heartbeat model override. When unset, pickCheapModel() selects the
+      // first available model from PREFERRED_VOIDAI (catalog-aware). Set
+      // HEARTBEAT_MODEL to pin a specific model (e.g. gpt-4o-mini).
+      model:       process.env.HEARTBEAT_MODEL?.trim() || undefined,
       // Skip Claude CLI agents — pinging would burn subscription quota every interval.
       skipClaudeCli: (process.env.HEARTBEAT_SKIP_CLAUDE_CLI ?? 'true').toLowerCase() !== 'false',
       // Route OpenRouter-provider heartbeats through the VoidAI (OpenAI-compatible)
@@ -267,6 +268,15 @@ export const config = {
       baseURL: process.env.VENICE_BASE_URL?.trim() || 'https://api.venice.ai/api/v1',
       model:   process.env.VENICE_MODEL?.trim()   || 'zai-org-glm-5',
       enabled: !!(process.env.VENICE_API_KEY?.trim()),
+    };
+  },
+  get hermes() {
+    return {
+      cliCommand:        process.env.HERMES_CLI_COMMAND?.trim()        || 'hermes',
+      model:             process.env.HERMES_MODEL?.trim()              || 'grok-4.3',
+      inferenceProvider: process.env.HERMES_INFERENCE_PROVIDER?.trim() || 'xai-oauth',
+      timeoutMs:         parseInt(process.env.HERMES_TIMEOUT_MS         ?? '900000', 10),
+      concurrencyLimit:  parseInt(process.env.HERMES_CONCURRENCY_LIMIT  ?? '1',      10),
     };
   },
   get subAgent() {

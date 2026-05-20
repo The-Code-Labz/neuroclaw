@@ -435,17 +435,16 @@ const Secrets = () => {
           </div>
 
           {/* Value */}
-          <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 10, alignItems: 'center', marginBottom: 10 }}>
-            <span className="mono muted" style={{ fontSize: 10 }}>VALUE</span>
-            <input
+          <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 10, alignItems: 'flex-start', marginBottom: 10 }}>
+            <span className="mono muted" style={{ fontSize: 10, paddingTop: 8 }}>VALUE</span>
+            <textarea
               className="nc-input"
-              placeholder="sk-…"
+              placeholder="sk-… (paste multiline values like SSH keys here)"
               value={newVal}
               onChange={(e) => setNewVal(e.target.value)}
-              type="password"
               autoComplete="off"
-              style={{ fontSize: 12 }}
-              onKeyDown={(e) => { if (e.key === 'Enter') addSecret(); }}
+              rows={3}
+              style={{ fontSize: 12, resize: 'vertical', fontFamily: 'var(--mono)', whiteSpace: 'pre' }}
             />
           </div>
 
@@ -692,17 +691,17 @@ const SecretRow = ({
 
       <div style={{ minWidth: 0 }}>
         {isEditing ? (
-          <input
+          <textarea
             className="nc-input"
             value={editDraft}
             onChange={(e) => onEditDraftChange(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') onCancelEdit();
-              if (e.key === 'Enter')  onSaveEdit();
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) onSaveEdit();
             }}
             autoFocus
-            style={{ width: '100%', fontSize: 11 }}
-            type="text"
+            rows={3}
+            style={{ width: '100%', fontSize: 11, resize: 'vertical', fontFamily: 'var(--mono)', whiteSpace: 'pre' }}
           />
         ) : (
           <code className="mono" style={{

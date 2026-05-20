@@ -23,7 +23,7 @@ import { sendAlert } from './alert-dispatcher';
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const INTERVAL_MS    = parseInt(process.env.SENTINEL_INTERVAL_SEC  ?? '60',  10) * 1000;
-const STALE_MINUTES  = parseInt(process.env.SENTINEL_STALE_MINUTES ?? '3',   10);
+const STALE_MINUTES  = parseInt(process.env.SENTINEL_STALE_MINUTES ?? '15',  10);
 const SENTINEL_MODEL = process.env.SENTINEL_MODEL?.trim()
   || process.env.HEARTBEAT_MODEL?.trim()
   || 'gpt-4o-mini';
@@ -113,12 +113,11 @@ interface StaleTask {
 }
 
 function findStaleTasks(): StaleTask[] {
-  const threshold = new Date(Date.now() - STALE_MINUTES * 60_000).toISOString();
   return getDb().prepare(`
     SELECT id, title, description, agent_id, updated_at FROM tasks
     WHERE status = 'doing'
-      AND updated_at < ?
-  `).all(threshold) as StaleTask[];
+      AND datetime(updated_at) < datetime('now', ?)
+  `).all(`-${STALE_MINUTES} minutes`) as StaleTask[];
 }
 
 // ── Escalation steps ──────────────────────────────────────────────────────────
@@ -231,9 +230,15 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
       (task.description ? `Description: ${task.description}\n` : '') +
       `Prior agent response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
       `The assigned agent has been stalled and unresponsive. ` +
-      `Please pick the best agent from this list to take over:\n\n` +
+      `Pick the best specialist from this list to take over:\n\n` +
       candidateList +
-      `\n\nRespond with ONLY the agent's exact name, nothing else.`;
+      `\n\nRouting guidance (use as a starting signal, not a hard rule):\n` +
+      `- Infrastructure, Docker, containers, deployment → prefer infra-specialist agents\n` +
+      `- Code, debugging, implementation, refactoring → prefer coding-specialist agents\n` +
+      `- API design, integrations, webhooks → prefer API/integration agents\n` +
+      `- Research, analysis, intel gathering → prefer research-specialist agents\n` +
+      `- UI, frontend, design → prefer frontend agents\n\n` +
+      `Respond with ONLY the agent's exact name, nothing else.`;
 
     let reply = '';
     try {
@@ -255,7 +260,7 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   if (!newAgent) return;
 
   // Reassign the task
-  getDb().prepare(`UPDATE tasks SET agent_id = ?, updated_at = datetime('now') WHERE id = ?`).run(newAgentId, task.id);
+  getDb().prepare(`UPDATE tasks SET agent_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(newAgentId, task.id);
 
   // Onboard the new agent with full context
   const onboardSessionId = createSession(newAgentId, `[sentinel] reassigned: ${task.title.slice(0, 50)}`, 'sentinel');

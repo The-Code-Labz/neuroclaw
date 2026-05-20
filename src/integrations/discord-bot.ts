@@ -40,6 +40,7 @@ import {
   getOrCreateSessionByExternalId,
   getDiscordBotSkills,
   logAnalytics,
+  markRunDelivered,
   type DiscordBotRow,
 } from '../db';
 import { transcribe } from '../audio/transcribe';
@@ -373,6 +374,7 @@ function chunkForDiscord(text: string, max: number): string[] {
 interface ChatStreamResult {
   reply:     string;
   sessionId: string | null;       // captured from the SSE `session` event so we can stick it for next turn
+  runId:     string | null;       // captured from the SSE `run` event so we can mark delivered after live edit
 }
 
 export interface DiscordTurnContext {
@@ -441,6 +443,7 @@ async function streamChatResponse(
     let buf = '';
     let assembled = '';
     let capturedSessionId: string | null = null;
+    let capturedRunId:     string | null = null;
     let finished = false;          // got a `done` event — stop reading and return what we have
     let streamError: string | null = null;
 
@@ -454,7 +457,7 @@ async function streamChatResponse(
         buf = buf.slice(nl + 2);
         const dataLine = event.split('\n').find(l => l.startsWith('data: '));
         if (!dataLine) continue;
-        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string };
+        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string };
         try {
           evt = JSON.parse(dataLine.slice(6));
         } catch {
@@ -463,6 +466,8 @@ async function streamChatResponse(
         }
         if (evt.type === 'session' && typeof evt.sessionId === 'string') {
           capturedSessionId = evt.sessionId;
+        } else if (evt.type === 'run' && typeof evt.runId === 'string') {
+          capturedRunId = evt.runId;
         } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
           assembled += evt.content;
           onChunk?.(evt.content);
@@ -483,12 +488,12 @@ async function streamChatResponse(
     // Cancel the underlying network read so the server stops streaming.
     try { await reader.cancel(); } catch { /* best-effort */ }
 
-    if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId };
+    if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId };
     // Empty assembled + we saw an error → that's the actual failure to surface.
     if (streamError) throw new Error(streamError);
     // Empty assembled + no error + no `done` → the server hung up early.
     if (!finished) throw new Error('chat stream closed without a response');
-    return { reply: '', sessionId: capturedSessionId };
+    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -620,6 +625,14 @@ async function liveEditLoop(
   // Empty buffer happens when the stream ends exactly at a split boundary.
   const finalContent = liveBuffer || '​';  // ​ = zero-width space
   await activeMsg.edit({ content: finalContent }).catch(() => {});
+
+  // Live delivery is complete. Mark the run delivered so deliverRun bails when
+  // endRun fires run:terminal moments later — preventing a duplicate Discord post.
+  // Also shuts down Bug #2: if the sweeper false-drops this run before endRun
+  // runs, runDeliveryRetrySweep's deliverRun call will see delivered=1 and bail.
+  if (result.runId) {
+    try { markRunDelivered(result.runId, 1); } catch { /* best-effort */ }
+  }
 
   return result;
 }
@@ -853,7 +866,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
-  let result: ChatStreamResult = { reply: '', sessionId: null };
+  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null };
   try {
     if (activeMsg) {
       // Live streaming path — tokens appear in Discord as they arrive.

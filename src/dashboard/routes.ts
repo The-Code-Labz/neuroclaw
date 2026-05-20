@@ -10,7 +10,7 @@ import {
   getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
   listAreas, createArea, updateArea, deleteArea, setAgentArea,
   listProjects, getProject, createProject, updateProject, archiveProject, deleteProjectHard,
-  startRun, endRun, getRun, listRuns, getRunHiveEvents,
+  startRun, endRun, getRun, listRuns, getRunHiveEvents, markRunDelivered,
   appendPartialOutput, detachRun, findResumableRun,
   createApproval, getApproval, resolveApproval, listApprovals,
   getSpawnConfig, setSpawnConfig,
@@ -4153,6 +4153,13 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
                 message, sessionId, writeChunk,
                 systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, runId, signal,
               );
+              // Pre-mark delivered for dashboard runs only. For Discord-origin runs
+              // deliverRun must see delivered=0 so it can post the result —
+              // especially for background runs where liveEditLoop already timed out
+              // and markRunDelivered was never called from the client side.
+              if (!body.discord) {
+                try { markRunDelivered(runId, 1); } catch { /* best-effort */ }
+              }
               try { endRun(runId, { status: 'done', final_output: finalText }); } catch { /* best-effort */ }
             }
             if (!clientGone) {
