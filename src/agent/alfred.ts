@@ -653,6 +653,7 @@ async function chatStreamAnthropic(
   onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  suppressUserMessage?: boolean,
 ): Promise<void> {
   if (config.claude.backend === 'claude-cli') {
     // Subscription auth path. No silent fallback to anthropic-api on failure.
@@ -670,7 +671,7 @@ async function chatStreamAnthropic(
   const _agentRecordForCompaction = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId);
   history.push({ role: 'user', content: userMessage });
-  saveMessage(sessionId, 'user', userMessage);
+  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
