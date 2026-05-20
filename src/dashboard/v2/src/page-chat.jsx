@@ -873,6 +873,16 @@ const Chat = () => {
                       }
                     }}
                   />
+                  {m.streaming && (m.activity || '').trim() && (
+                    <div style={{
+                      fontFamily: 'var(--mono)', fontSize: 10,
+                      color: 'var(--neon)', opacity: 0.7,
+                      marginTop: 4, display: 'flex', alignItems: 'center', gap: 6,
+                    }}>
+                      <span style={{ display: 'inline-block', animation: 'spin 0.8s linear infinite' }}>◌</span>
+                      <span>{m.activity}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             );
