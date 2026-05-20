@@ -11,6 +11,7 @@ export function getRoomSessionId(): string {
     ROOM_SESSION_EXTERNAL_ID,
     orchestrator?.id ?? agents[0]?.id ?? 'unknown',
     'Neuro Room',
+    'room',
   );
 }
 

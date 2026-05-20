@@ -21,7 +21,24 @@ import type {
   DiscoveryForm, TodoItem,
 } from './types';
 
-const DEFAULT_MODEL = process.env.CANVAS_MODEL || config.voidai.model || 'gpt-4o-mini';
+/**
+ * Resolve the model for canvas generation, evaluated per-call so dashboard
+ * edits to the Asia agent take effect without a restart:
+ *   CANVAS_MODEL env  >  the registered "Asia" agent's model  >  VOIDAI_MODEL.
+ * Canvas is "Asia's design studio" but runs as a standalone engine (not an
+ * agent), so it does not inherit Asia's model automatically — this bridges it.
+ */
+function canvasModel(): string {
+  if (process.env.CANVAS_MODEL) return process.env.CANVAS_MODEL;
+  try {
+    // Lazy require — db.ts participates in import cycles (see logger.ts).
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getAgentByName } = require('../../db') as typeof import('../../db');
+    const asia = getAgentByName('Asia');
+    if (asia?.model) return asia.model;
+  } catch { /* DB not ready / unavailable — fall through to default */ }
+  return config.voidai.model || 'gpt-4o-mini';
+}
 
 const DISCOVERY_FORM: DiscoveryForm = {
   surfaces: [
@@ -115,7 +132,7 @@ async function callModelForHtml(brief: DesignBrief, direction: Direction): Promi
   const sys = systemPromptFor(brief, direction);
   const client = getClient();
   const r = await client.chat.completions.create({
-    model:       DEFAULT_MODEL,
+    model:       canvasModel(),
     temperature: 0.65,
     max_tokens:  16000,
     messages: [
@@ -151,7 +168,7 @@ async function callModelForCritique(html: string, brief: DesignBrief, persona: '
 
   const client = getClient();
   const r = await client.chat.completions.create({
-    model:       DEFAULT_MODEL,
+    model:       canvasModel(),
     temperature: 0.2,
     max_tokens:  1200,
     messages: [
@@ -251,13 +268,13 @@ export async function* generate(
 
   yield {
     type:    'tool.call',
-    payload: { name: 'llm.complete', args: { direction: direction.id, model: DEFAULT_MODEL } },
+    payload: { name: 'llm.complete', args: { direction: direction.id, model: canvasModel() } },
   };
 
   // Phase 4: actually generate.
   let html = '';
   const t0 = Date.now();
-  logger.info(`canvas/generate: llm.complete start — model=${DEFAULT_MODEL}`);
+  logger.info(`canvas/generate: llm.complete start — model=${canvasModel()}`);
   try {
     html = await callModelForHtml(brief, direction);
   } catch (err) {
@@ -375,7 +392,7 @@ export async function* iterate(
   try {
     const client = getClient();
     const r = await client.chat.completions.create({
-      model:       DEFAULT_MODEL,
+      model:       canvasModel(),
       temperature: 0.55,
       max_tokens:  16000,
       messages: [

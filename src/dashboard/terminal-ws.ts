@@ -77,7 +77,7 @@ export function attachTerminalWs(server: Server): void {
       return;
     }
 
-    const sessionId = sessionParam ?? createSession(agent.id, 'Terminal');
+    const sessionId = sessionParam ?? createSession(agent.id, 'Terminal', 'terminal');
     safeSend(ws, { type: 'session',  sessionId });
     safeSend(ws, { type: 'agent', agentId: agent.id, agentName: agent.name });
 

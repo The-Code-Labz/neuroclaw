@@ -53,7 +53,7 @@ function readMeta(): MetaFile {
 
 function writeMeta(meta: MetaFile): void {
   try {
-    fs.writeFileSync(META_PATH, JSON.stringify(meta, null, 2));
+    fs.writeFileSync(META_PATH, JSON.stringify(meta, null, 2), { mode: 0o600 });
   } catch (err) {
     logger.error('broker-storage: failed to write meta sidecar', { err: (err as Error).message });
   }

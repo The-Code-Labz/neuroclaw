@@ -109,10 +109,20 @@ export class InfisicalAdapter implements SecretStorage {
         secretName: name,
         viewSecretValue: true,
       });
+      if (sec?.secretValue == null) {
+        logger.warn('broker(infisical): getSecret returned without a value', {
+          name, env: this.opts.environment, path: this.opts.secretPath,
+          secKeys: sec ? Object.keys(sec as object) : null,
+        });
+      }
       return sec?.secretValue ?? null;
     } catch (err) {
       const msg = (err as Error).message ?? '';
-      if (/not.?found|404/i.test(msg)) return null;
+      const treatedAsNotFound = /not.?found|404/i.test(msg);
+      logger.warn('broker(infisical): getSecret threw', {
+        name, env: this.opts.environment, treatedAsNotFound, msg,
+      });
+      if (treatedAsNotFound) return null;
       throw err;
     }
   }

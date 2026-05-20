@@ -34,8 +34,10 @@ import { startJobWorker } from '../system/job-worker';
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
+import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
+import { initBrokerStorage, resolveBgApiKeyFromBroker, resolveVeniceApiKeyFromBroker } from '../broker/bootstrap';
 
 // Track server start time for uptime analytics
 const SERVER_START_TIME = Date.now();
@@ -344,6 +346,9 @@ app.all('/mcp', handleMcpRequest);
 app.get('/', (c) => c.redirect(`/dashboard?token=${config.dashboard.token}`));
 
 const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
+  if (!process.env.DASHBOARD_TOKEN || config.dashboard.token === 'change-me') {
+    logger.warn('dashboard: DASHBOARD_TOKEN is unset or default ("change-me") — set a strong token in .env before exposing this server');
+  }
   logger.info(`dashboard: listening → http://localhost:${info.port}/dashboard?token=${config.dashboard.token}`);
   
   // Track server startup in analytics
@@ -356,12 +361,23 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   
   attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`dashboard: MCP HTTP  → http://localhost:${info.port}/mcp`);
+  // Resolve broker-managed API keys (background VoidAI key, Venice key) BEFORE
+  // the model-catalog refresh. refreshVenice() reads config.venice.enabled,
+  // which depends on the broker-injected VENICE_API_KEY — so startCatalogRefresh()
+  // is chained after key resolution rather than racing it. The .finally()
+  // guarantees the catalog still refreshes if the broker chain fails, so a
+  // broker hiccup never blocks catalog refresh for the other providers.
+  initBrokerStorage()
+    .then(() => resolveBgApiKeyFromBroker())
+    .then(() => resolveVeniceApiKeyFromBroker())
+    .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
+    .finally(() => startCatalogRefresh());
+
   startConfigWatcher();
   startCleanupScheduler();
   startSessionCleanupScheduler();
   startAnalyticsRetentionCleanup(); // Prune old analytics/spend data (90/180 days)
   startBackupScheduler(); // Auto-backup database daily, keep last 7
-  startCatalogRefresh();
   seedDefaultAreas();
   startDreamScheduler();
   startHeartbeatScheduler();
@@ -373,6 +389,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startStephanieScheduler();
   startCronScheduler();
   startTaskArchivist();
+  startCurator();
   const stuck = recoverStuckDoingTasks();
   if (stuck > 0) logger.info(`startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
   const orphans = recoverOrphanAgentTasks();

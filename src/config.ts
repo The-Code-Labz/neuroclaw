@@ -119,6 +119,26 @@ export const config = {
       importConcurrency:   Math.max(1, parseInt(process.env.MEMORY_IMPORT_CONCURRENCY ?? '6', 10)),
     };
   },
+  get curator() {
+    return {
+      enabled:           (process.env.CURATOR_ENABLED ?? 'true').toLowerCase() !== 'false',
+      runTime:           process.env.CURATOR_RUN_TIME?.trim() || '02:00',
+      concurrency:       Math.max(1, parseInt(process.env.CURATOR_CONCURRENCY ?? '3', 10)),
+      maxSessionsPerRun: Math.max(1, parseInt(process.env.CURATOR_MAX_SESSIONS_PER_RUN ?? '100', 10)),
+    };
+  },
+  get agentInbox() {
+    return {
+      enabled: (process.env.AGENT_INBOX_ENABLED ?? 'true').toLowerCase() !== 'false',
+    };
+  },
+  get cleanup() {
+    return {
+      commsMinHours:    parseInt(process.env.CLEANUP_COMMS_MIN_HOURS ?? '24', 10),
+      hardCapHours:     parseInt(process.env.CLEANUP_HARD_CAP_HOURS ?? '54', 10),
+      maxExtractPerRun: Math.max(0, parseInt(process.env.CLEANUP_MAX_EXTRACT_PER_RUN ?? '25', 10)),
+    };
+  },
   get triage() {
     return {
       llmEnabled:   (process.env.TRIAGE_LLM_ENABLED ?? 'true').toLowerCase() !== 'false',
@@ -239,6 +259,14 @@ export const config = {
       baseURL: process.env.OPENROUTER_BASE_URL?.trim() || 'https://openrouter.ai/api/v1',
       model:   process.env.OPENROUTER_MODEL?.trim() || 'anthropic/claude-sonnet-4',
       enabled: !!(process.env.OPENROUTER_API_KEY?.trim()),
+    };
+  },
+  get venice() {
+    return {
+      apiKey:  process.env.VENICE_API_KEY?.trim() ?? '',
+      baseURL: process.env.VENICE_BASE_URL?.trim() || 'https://api.venice.ai/api/v1',
+      model:   process.env.VENICE_MODEL?.trim()   || 'zai-org-glm-5',
+      enabled: !!(process.env.VENICE_API_KEY?.trim()),
     };
   },
   get subAgent() {

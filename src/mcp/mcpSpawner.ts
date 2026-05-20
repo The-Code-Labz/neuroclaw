@@ -103,8 +103,19 @@ export async function spawnMcp(spec: SpawnSpec): Promise<LiveMcp> {
   if (cmd.length === 0) throw new Error('mcp-spawn: command must have at least one arg');
 
   const cwd = spec.cwd ?? path.dirname(entrypointAbs);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(spec.extraEnv ?? {}), ...injected };
-  delete env.NC_AGENT_TOKEN;
+
+  // Build a clean child env: scrub broker/dashboard internals then layer on
+  // operator-supplied extraEnv and broker-resolved secrets. NC_AGENT_TOKEN is
+  // the supervisor's identity token — MCPs must not inherit it.
+  const MCP_SCRUB_KEYS = [
+    'NC_BROKER_HMAC_KEY', 'NC_AGENT_TOKEN',
+    'DASHBOARD_TOKEN', 'VOIDAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
+    'LANGFUSE_SECRET_KEY', 'LANGFUSE_PUBLIC_KEY',
+    'NC_BROKER_INFISICAL_CLIENT_SECRET', 'NC_BROKER_INFISICAL_CLIENT_ID',
+  ];
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of MCP_SCRUB_KEYS) delete env[k];
+  Object.assign(env, spec.extraEnv ?? {}, injected);
 
   const child = spawn(cmd[0], cmd.slice(1), {
     cwd, env, stdio: ['pipe', 'pipe', 'pipe'],

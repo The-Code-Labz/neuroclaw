@@ -168,7 +168,6 @@ export function buildPublicWebhookRoute(): Hono {
         signatureLikeHeaders,
         signatureSamples,
         allHeaderNames: Object.keys(allHeaders).slice(0, 50),
-        bodyPreview: raw.slice(0, 300),
         bodyLength: raw.length,
       });
       return c.json({

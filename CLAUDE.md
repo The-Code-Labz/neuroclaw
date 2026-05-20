@@ -160,6 +160,9 @@ Copy `.env.example` → `.env`:
 | `VOIDAI_API_KEY` | — | Required |
 | `VOIDAI_BASE_URL` | `https://api.voidai.app/v1` | OpenAI-compatible endpoint |
 | `VOIDAI_MODEL` | `gpt-5.1` | Default model for all agents |
+| `VENICE_API_KEY` | — | Enables the Venice provider; OpenAI-compatible |
+| `VENICE_BASE_URL` | `https://api.venice.ai/api/v1` | Venice API base URL |
+| `VENICE_MODEL` | `zai-org-glm-5` | Default model for Venice agents |
 | `DASHBOARD_PORT` | `3141` | |
 | `DASHBOARD_TOKEN` | `change-me` | Protects all dashboard routes |
 | `DB_PATH` | `./neuroclaw.db` | SQLite file path |
@@ -175,6 +178,14 @@ Copy `.env.example` → `.env`:
 | `LANGFUSE_SECRET_KEY` | — | Langfuse secret key (enables tracing when set with public key) |
 | `LANGFUSE_PUBLIC_KEY` | — | Langfuse public key |
 | `LANGFUSE_HOST` | `https://cloud.langfuse.com` | Custom Langfuse host URL |
+| `CURATOR_ENABLED` | `true` | Enable the nightly Curator memory-archiving sweep |
+| `CURATOR_RUN_TIME` | `02:00` | Curator nightly run time (24h, before the Dream Cycle) |
+| `CURATOR_CONCURRENCY` | `3` | Sessions archived in parallel per sweep |
+| `CURATOR_MAX_SESSIONS_PER_RUN` | `100` | Hard cap on sessions per nightly sweep; overflow carried to next night |
+| `CLEANUP_COMMS_MIN_HOURS` | `24` | Minimum idle hours before a bloat session is deletable |
+| `CLEANUP_HARD_CAP_HOURS` | `54` | Force-delete age for bloat sessions, even if not ended |
+| `CLEANUP_MAX_EXTRACT_PER_RUN` | `25` | Cap on fresh memory extractions per hourly cleanup pass |
+| `AGENT_INBOX_ENABLED` | `true` | Drain pending agent_messages into an agent's next turn (Herald intros + async messages) |
 
 ## SQLite Schema
 

@@ -300,6 +300,7 @@ function providerName(provider: string): string {
   if (provider === 'gemini') return 'Gemini CLI';
   if (provider === 'gemini-api') return 'Gemini API';
   if (provider === 'openrouter') return 'OpenRouter';
+  if (provider === 'venice') return 'Venice';
   if (provider === 'ollama') return 'Ollama';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
@@ -312,6 +313,7 @@ function providerBackend(provider: string): string {
   if (provider === 'gemini') return 'gemini-cli';
   if (provider === 'gemini-api') return 'gemini-api';
   if (provider === 'openrouter') return 'openai-compatible';
+  if (provider === 'venice') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
@@ -418,6 +420,11 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = config.openrouter.model || model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = configured ? config.openrouter.baseURL : 'OPENROUTER_API_KEY not set';
+    } else if (provider === 'venice') {
+      configured = config.venice.enabled;
+      model = config.venice.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = configured ? config.venice.baseURL : 'VENICE_API_KEY not set';
     } else if (provider === 'ollama') {
       configured = true;
       model = config.ollama.model || model;
@@ -1002,9 +1009,11 @@ export function registerApiRoutes(app: Hono<any>): void {
         ? config.gemini.model
         : provider === 'openrouter'
           ? config.openrouter.model
-          : provider === 'ollama'
-            ? config.ollama.model
-            : config.voidai.model;
+          : provider === 'venice'
+            ? config.venice.model
+            : provider === 'ollama'
+              ? config.ollama.model
+              : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),
@@ -1915,6 +1924,23 @@ export function registerApiRoutes(app: Hono<any>): void {
         },
         avatar:      cfgVal('bg_agent_avatar_task_archivist'),
       },
+      {
+        key:         'curator',
+        name:        'Curator',
+        description: 'Nightly memory backstop — archives memories from every session not yet fully captured, with no length truncation',
+        enabled:     true,
+        lastRunAt:   (() => {
+          const row = db.prepare("SELECT created_at FROM hive_mind WHERE action = 'memory_sweep_completed' ORDER BY created_at DESC LIMIT 1").get() as { created_at: string } | undefined;
+          return row?.created_at ?? null;
+        })(),
+        nextRunAt:   null,
+        intervalSec: null,
+        keyStat:     {
+          label: 'sessions archived (lifetime)',
+          value: (db.prepare("SELECT COUNT(*) AS n FROM sessions WHERE archived_at IS NOT NULL").get() as { n: number } | undefined)?.n ?? 0,
+        },
+        avatar:      cfgVal('bg_agent_avatar_curator'),
+      },
     ];
 
     return c.json(agents);
@@ -1922,7 +1948,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.patch('/api/bg-agents/:key/avatar', async (c) => {
     const key = c.req.param('key');
-    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup'];
+    const validKeys = ['sentinel', 'heartbeat', 'dream', 'config_watcher', 'cleanup', 'model_catalog', 'stephanie', 'session_cleanup', 'db_backup', 'curator'];
     if (!validKeys.includes(key)) return c.json({ error: 'unknown agent key' }, 400);
 
     let body: { avatar?: string };
@@ -1955,14 +1981,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json(getSessionStats());
   });
 
-  app.post('/api/session-cleanup/run', (c) => {
+  app.post('/api/session-cleanup/run', async (c) => {
     try {
-      const result = cleanupStaleSessions();
+      const result = await cleanupStaleSessions();
       return c.json({
         ok: true,
         deleted: result.deleted,
         messagesDeleted: result.messagesDeleted,
-        memoriesDeleted: result.memoriesDeleted,
+        forced: result.forced,
+        archived: result.archived,
       });
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
@@ -3436,7 +3463,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         const transcript: string[] = [];
         for (const { recipient, record } of records) {
           try {
-            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`);
+            const sessId = createSession(recipient.id, `Comms: User → @all → ${recipient.name}`, 'comms');
             // Build extra context from prior replies in this broadcast so the
             // current agent can see and react to what others already said.
             const priorContext = transcript.length
@@ -3532,7 +3559,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     (async () => {
       try {
         const { chatStream } = await import('../agent/alfred');
-        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`);
+        const sessId = createSession(recipient.id, `Comms: User → ${recipient.name}`, 'comms');
         let response = '';
         await chatStream(
           message,
@@ -3841,7 +3868,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const resolved = await resolveAgent(rawMessage || (documents.length > 0 ? '(document)' : '(image)'), body.agentId);
     const { agent } = resolved;
     let { message } = resolved;
-    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat');
+    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat', 'dashboard');
     const systemPrompt = agent.system_prompt ?? 'You are a helpful AI assistant.';
 
     // ── Register document attachments in the per-session registry ──────────
@@ -4126,6 +4153,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
                 message, sessionId, writeChunk,
                 systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, runId, signal,
               );
+              try { endRun(runId, { status: 'done', final_output: finalText }); } catch { /* best-effort */ }
             }
             if (!clientGone) {
               try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch { /* closed */ }
@@ -4790,6 +4818,13 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     return streamSSE(c, async (stream) => {
       let clientGone = false;
       c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      // Keepalive: the canvas LLM call produces a multi-minute silent gap.
+      // Proxied SSE connections (Cloudflare / QUIC) idle-time-out and reset
+      // mid-stream — a comment heartbeat keeps the connection alive. Clients
+      // ignore ':'-prefixed lines.
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
       try {
         for await (const evt of generate({
           brief:     body.brief,
@@ -4807,6 +4842,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         try {
           await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
         } catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
       }
       try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
     });
@@ -4821,6 +4858,11 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     return streamSSE(c, async (stream) => {
       let clientGone = false;
       c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      // Keepalive — see /api/canvas/generate above. The iterate LLM call has
+      // the same multi-minute silent gap that trips proxied-SSE idle timeouts.
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
       try {
         for await (const evt of iterate(body.artifactId, body.instruction)) {
           if (clientGone) break;
@@ -4831,6 +4873,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         try {
           await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
         } catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
       }
       try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
     });

@@ -94,7 +94,7 @@ export function mintAgentToken(agentName: string, sessionId: string, ttlSec = 30
     agt: agentName,
     sid: sessionId,
     exp: Math.floor(Date.now() / 1000) + ttlSec,
-    jti: randomBytes(4).toString('hex'),
+    jti: randomBytes(16).toString('hex'),
   };
 
   const b64Payload = Buffer.from(JSON.stringify(payload)).toString('base64url');

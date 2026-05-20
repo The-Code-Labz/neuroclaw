@@ -11,9 +11,14 @@
 // Instead we keep an in-memory map keyed by a generated attachment_id. The
 // dashboard `/api/chat` route registers attachments at request entry, threads
 // a compact descriptor (id, name, mime, size) into the agent's system context,
-// and tells the agent how to retrieve the base64 by calling the internal
-// `get_attachment` tool. From there the agent can forward the base64 verbatim
-// into `mcp__docuflow__parse_pdf_base64` (or any other base64-capable parser).
+// and tells the agent how to retrieve the bytes.
+//
+// For SMALL files (< LARGE_FILE_THRESHOLD):
+//   get_attachment → base64 → mcp__docuflow__parse_document_base64
+//
+// For LARGE files (>= LARGE_FILE_THRESHOLD):
+//   get_attachment returns disk_path → agent POSTs directly to docuflow REST
+//   API via bash_run (curl). No base64 truncation risk.
 //
 // Entries TTL out after RETENTION_MS to keep memory bounded — long enough to
 // survive multi-turn tool dances but short enough not to leak. We also cap
@@ -32,6 +37,7 @@ import { logger } from '../utils/logger';
 //   - debugging: inspect the bytes the agent actually saw
 //   - surviving process restarts / the 30-min in-memory TTL for forensics
 //   - external tools (search, indexing) reaching the same files
+//   - large-file direct REST API uploads (bypasses base64 truncation)
 // Not on the read path — `getAttachment()` still serves from memory. Disk is
 // a write-side mirror, fire-and-forget, never blocks registration.
 const DISK_MIRROR_ENABLED = process.env.ATTACHMENT_DISK_MIRROR === '1'
@@ -40,26 +46,38 @@ const DISK_MIRROR_DIR = process.env.ATTACHMENT_DISK_DIR
   ? path.resolve(process.env.ATTACHMENT_DISK_DIR)
   : path.resolve(process.cwd(), 'uploads', 'docs');
 
+// Files at or above this size bypass the base64 MCP route and are sent
+// directly to the docuflow REST API from the agent via curl/bash_run.
+// Default: 1 MB. Override via DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES.
+const LARGE_FILE_THRESHOLD = parseInt(
+  process.env.DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES ?? String(1 * 1024 * 1024), 10,
+);
+
+// Docuflow REST API URL — used in the system context block for large files.
+const DOCUFLOW_API_URL = process.env.DOCUFLOW_API_URL ?? 'https://docuflow-api.neurolearninglabs.com';
+
 function safeFilename(name: string): string {
   // Strip path separators + control chars; keep dots, dashes, underscores.
   // Don't lowercase — preserves original casing in the on-disk artifact.
   return name.replace(/[/\\\u0000-\u001f]/g, '_').slice(0, 200) || 'unnamed';
 }
 
-async function mirrorToDisk(rec: AttachmentRecord): Promise<void> {
-  if (!DISK_MIRROR_ENABLED) return;
+async function mirrorToDisk(rec: AttachmentRecord): Promise<string | null> {
+  if (!DISK_MIRROR_ENABLED) return null;
   try {
     const dir = path.join(DISK_MIRROR_DIR, rec.sessionId);
     await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, `${rec.id}__${safeFilename(rec.name)}`);
     await fs.writeFile(file, Buffer.from(rec.base64, 'base64'));
     logger.debug('attachment-registry: mirrored to disk', { id: rec.id, file });
+    return file;
   } catch (err) {
     // Disk mirror is best-effort — never fail the request because the FS is
     // full / readonly / etc. The in-memory record is still the canonical one.
     logger.warn('attachment-registry: disk mirror failed', {
       id: rec.id, sessionId: rec.sessionId, error: (err as Error).message,
     });
+    return null;
   }
 }
 
@@ -71,13 +89,16 @@ export interface AttachmentRecord {
   size:      number;       // bytes (decoded)
   base64:    string;       // raw base64, no data-URI prefix
   createdAt: number;
+  diskPath?: string;       // set when disk mirror is enabled — absolute path on host
 }
 
 export interface AttachmentDescriptor {
-  id:    string;
-  name:  string;
-  mime:  string;
-  size:  number;
+  id:       string;
+  name:     string;
+  mime:     string;
+  size:     number;
+  diskPath?: string;       // present when disk mirror is enabled
+  isLarge:  boolean;       // true when size >= LARGE_FILE_THRESHOLD
 }
 
 const RETENTION_MS      = 30 * 60 * 1000;      // 30 minutes
@@ -189,14 +210,12 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
   // Validate base64 cheaply — strict enough to reject obvious garbage without
   // round-tripping the whole buffer.
   if (!/^[A-Za-z0-9+/=\s]+$/.test(base64) || base64.length < 4) {
-    return { ok: false, error: 'data is not valid base64' };
+    return { ok: false, error: 'data does not look like valid base64' };
   }
 
-  // Decode to measure real byte size. We keep both the base64 string (for
-  // outbound MCP calls) and use the buffer length for accounting.
   let size: number;
   try {
-    size = Buffer.from(base64, 'base64').byteLength;
+    size = Buffer.byteLength(Buffer.from(base64.replace(/\s+/g, ''), 'base64'));
   } catch (err) {
     return { ok: false, error: `base64 decode failed: ${(err as Error).message}` };
   }
@@ -229,12 +248,24 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
 
   logger.debug('attachment-registry: registered', {
     id, sessionId: input.sessionId, name: input.name, mime, size,
+    isLarge: size >= LARGE_FILE_THRESHOLD,
   });
 
-  // Optional disk mirror — fire-and-forget, never blocks the request.
-  void mirrorToDisk(rec);
+  // Optional disk mirror — fire-and-forget, stores path back on the record.
+  void mirrorToDisk(rec).then(diskPath => {
+    if (diskPath) rec.diskPath = diskPath;
+  });
 
-  return { ok: true, descriptor: { id, name: input.name, mime, size } };
+  return {
+    ok: true,
+    descriptor: {
+      id,
+      name:     input.name,
+      mime,
+      size,
+      isLarge:  size >= LARGE_FILE_THRESHOLD,
+    },
+  };
 }
 
 /** Look up an attachment by id. Returns the full record (including base64). */
@@ -251,7 +282,14 @@ export function listAttachments(sessionId: string): AttachmentDescriptor[] {
   const out: AttachmentDescriptor[] = [];
   for (const id of set) {
     const rec = store.get(id);
-    if (rec) out.push({ id: rec.id, name: rec.name, mime: rec.mime, size: rec.size });
+    if (rec) out.push({
+      id:       rec.id,
+      name:     rec.name,
+      mime:     rec.mime,
+      size:     rec.size,
+      diskPath: rec.diskPath,
+      isLarge:  rec.size >= LARGE_FILE_THRESHOLD,
+    });
   }
   return out;
 }
@@ -265,17 +303,69 @@ export function clearSessionAttachments(sessionId: string): void {
 }
 
 /** Build the system-context block injected into the agent's prompt when
- *  attachments are present. The block tells the agent exactly which tool to
- *  call to retrieve bytes, and which downstream MCP parser to use — with the
- *  exact argument names so the agent doesn't guess and pass the wrong field. */
+ *  attachments are present. Routes small files through MCP base64 and large
+ *  files through the docuflow REST API directly via bash_run. */
 export function buildAttachmentContextBlock(descriptors: AttachmentDescriptor[]): string {
   if (descriptors.length === 0) return '';
-  const lines = descriptors.map(d =>
-    `  - attachment_id: ${d.id}  name: "${d.name}"  mime: ${d.mime}  size: ${d.size} bytes`
-  );
-  // Pick the first attachment as the canonical example so the agent has a
-  // copy-pasteable id in front of it.
-  const first = descriptors[0];
+
+  const lines = descriptors.map(d => {
+    const sizeKb = Math.round(d.size / 1024);
+    const tag = d.isLarge ? '  ⚠ LARGE FILE — use REST API route below' : '';
+    return `  - attachment_id: ${d.id}  name: "${d.name}"  mime: ${d.mime}  size: ${d.size} bytes (${sizeKb} KB)${tag}`;
+  });
+
+  const first       = descriptors[0];
+  const hasLarge    = descriptors.some(d => d.isLarge);
+  const hasSmall    = descriptors.some(d => !d.isLarge);
+  const thresholdKb = Math.round(LARGE_FILE_THRESHOLD / 1024);
+
+  const smallSection = hasSmall ? `
+### Small files (< ${thresholdKb} KB) — MCP base64 route
+
+Step 1 — Pull the base64 bytes from the registry:
+
+    get_attachment({ id: "<attachment_id>" })
+    → returns { ok: true, id, name, mime, size, base64: "<long string>" }
+
+Step 2 — Forward to docuflow MCP:
+
+    mcp__docuflow__parse_document_base64({
+      content_base64: "<the base64 from step 1>",
+      filename: "<name from step 1>"
+    })
+
+    Common parameter mistakes that will fail:
+      ✗ \`base64\`        → use \`content_base64\`
+      ✗ \`data\`          → use \`content_base64\`
+      ✗ \`file\` / \`bytes\` → use \`content_base64\`
+      ✗ \`name\`          → use \`filename\`` : '';
+
+  const largeSection = hasLarge ? `
+### Large files (>= ${thresholdKb} KB) — REST API route (no base64, no truncation)
+
+Do NOT call get_attachment for these — base64 will be truncated in transit.
+Instead POST the file directly to the docuflow REST API using bash_run:
+
+    bash_run({
+      command: "curl -s -X POST ${DOCUFLOW_API_URL}/parse -F 'file=@<disk_path>' | python3 -c \\"import json,sys; d=json.load(sys.stdin); print(d['title']); print(d['stats'])\\""
+    })
+
+    Where <disk_path> is the attachment's disk_path from get_attachment (only
+    available when ATTACHMENT_DISK_MIRROR=1). If disk_path is null, fall back
+    to the base64 route and warn the user about possible truncation.
+
+Full parse (title + markdown + chunks + stats):
+
+    bash_run({
+      command: "curl -s -X POST ${DOCUFLOW_API_URL}/parse -F 'file=@<disk_path>'"
+    })
+
+Raw text only (faster, no chunking):
+
+    bash_run({
+      command: "curl -s -X POST ${DOCUFLOW_API_URL}/extract -F 'file=@<disk_path>'"
+    })` : '';
+
   return `
 
 ---
@@ -284,34 +374,13 @@ The user has uploaded ${descriptors.length} document${descriptors.length === 1 ?
 ${lines.join('\n')}
 
 ## How to parse these documents
-
-Step 1 — Pull the base64 bytes from the registry:
-
-    get_attachment({ id: "${first.id}" })
-    → returns { ok: true, id, name, mime, size, base64: "<long string>" }
-
-Step 2 — Forward the base64 to docuflow. The parameter names matter — use them verbatim:
-
-    mcp__docuflow__parse_document_base64({
-      content_base64: "<the base64 from step 1>",
-      filename: "${first.name}"
-    })
-
-    Aliases (identical signature, kept for PDFs specifically):
-      mcp__docuflow__parse_pdf_base64({ content_base64, filename })
-
-    Common parameter-name mistakes that will fail:
-      ✗ \`base64\`        → use \`content_base64\`
-      ✗ \`data\`          → use \`content_base64\`
-      ✗ \`file\` / \`bytes\` → use \`content_base64\`
-      ✗ \`name\`          → use \`filename\`
-
-Step 3 — docuflow returns { title, markdown, chunks[], sections[], stats }. The \`markdown\` field is the structured extraction you should read; \`chunks\` and \`sections\` are RAG-ready.
+${smallSection}${largeSection}
 
 ## Rules
 
-- Do NOT claim the file is unavailable, that you can only infer from the filename, or that you "couldn't access" it. The bytes ARE reachable via \`get_attachment\` — verify with \`list_attachments\` if you doubt the id.
+- Do NOT claim the file is unavailable, that you can only infer from the filename, or that you "couldn't access" it.
 - Do NOT echo the raw base64 back to the user or into chat — it's binary intended for tool input only.
+- For large files, ALWAYS use the REST API route via bash_run — do not attempt base64 for files >= ${thresholdKb} KB.
 - If \`get_attachment\` returns \`ok: false\`, surface the actual error (likely "no attachment with id …" or "expired (30 min TTL)").
-- If \`mcp__docuflow__parse_document_base64\` errors, retry ONCE with \`parse_pdf_base64\` for PDFs. If it still fails, report the docuflow error verbatim — don't fall back to guessing the document's contents from its filename.`;
+- If \`mcp__docuflow__parse_document_base64\` errors, retry ONCE with \`parse_pdf_base64\` for PDFs. If it still fails, report the error verbatim.`;
 }

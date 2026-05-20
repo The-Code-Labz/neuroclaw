@@ -89,6 +89,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [geminiApiModels,  setGeminiApiModels] = React.useState([]);
   const [openrouterModels,setOpenrouterModels]= React.useState([]);
   const [ollamaModels,    setOllamaModels]    = React.useState([]);
+  const [veniceModels,    setVeniceModels]    = React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -121,12 +122,13 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, g, ga, oCatalog, oLive, olLive] = await Promise.all([
+      const [v, a, c, g, ga, ve, oCatalog, oLive, olLive] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
         window.NC_API.get('/api/models?provider=gemini').catch(() => []),
         window.NC_API.get('/api/models?provider=gemini-api').catch(() => []),
+        window.NC_API.get('/api/models?provider=venice').catch(() => []),
         window.NC_API.get('/api/models?provider=openrouter').catch(() => []),
         // Also fetch live OpenRouter models directly from their API
         window.NC_API.get('/api/openrouter/models').catch(() => ({ models: [] })),
@@ -137,7 +139,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setCodexModels(Array.isArray(c) ? c : []);
       setGeminiModels(Array.isArray(g) ? g : []);
       setGeminiApiModels(Array.isArray(ga) ? ga : []);
-      
+      setVeniceModels(Array.isArray(ve) ? ve : []);
+
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
       if (liveModels.length > 0) {
@@ -247,6 +250,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                       : provider === 'gemini'      ? 'gemini'
                       : provider === 'gemini-api'    ? 'gemini-api'
                       : provider === 'openrouter'  ? 'openrouter'
+                      : provider === 'venice'      ? 'venice'
                       :                              'voidai';
     setModelsLoading(true);
     try {
@@ -261,6 +265,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'gemini'      ? geminiModels
                             : provider === 'gemini-api'    ? geminiApiModels
                             : provider === 'openrouter'  ? openrouterModels
+                            : provider === 'venice'      ? veniceModels
                             : provider === 'ollama'      ? ollamaModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
@@ -268,6 +273,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'gemini'      ? 'Gemini CLI'
                             : provider === 'gemini-api'    ? 'Gemini API'
                             : provider === 'openrouter'  ? 'OpenRouter'
+                            : provider === 'venice'      ? 'Venice'
                             : provider === 'ollama'      ? 'Ollama'
                             :                              'VoidAI';
 
@@ -383,7 +389,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="gemini-api">Gemini API</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama (Local)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="gemini-api">Gemini API</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
@@ -395,18 +401,20 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
               <a href="#" onClick={(e) => { e.preventDefault(); refreshCatalog(); }} style={{ color: 'var(--neon-2)' }}>↻ refresh</a>
             </span>
           </label>
-          {provider === 'openrouter' ? (
+          {(provider === 'openrouter' || provider === 'venice') ? (
             <>
               <input
                 className="nc-input"
-                placeholder="e.g. anthropic/claude-sonnet-4, openai/gpt-4o, openai/gpt-oss-120b:free"
+                placeholder={provider === 'venice'
+                  ? 'e.g. zai-org-glm-5, kimi-k2-5, qwen3-vl-235b-a22b, venice-uncensored'
+                  : 'e.g. anthropic/claude-sonnet-4, openai/gpt-4o, openai/gpt-oss-120b:free'}
                 value={model}
                 onChange={e => setModel(e.target.value)}
                 style={{ width: '100%', marginBottom: 6 }}
               />
               <select className="nc-select" value="" onChange={e => e.target.value && setModel(e.target.value)} style={{ width: '100%' }}>
                 <option value="">— or pick from catalog ({activeCatalog.length} models) —</option>
-                {/* Free models first */}
+                {/* Free models first (OpenRouter only — Venice catalog rows carry no _isFree) */}
                 {(() => {
                   const freeModels = activeCatalog.filter(m => m._isFree);
                   if (!freeModels.length) return null;
@@ -418,7 +426,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                   return <optgroup key={t} label={t.toUpperCase() + ' · ' + inTier.length}>{inTier.map(m => <option key={m.model_id} value={m.model_id}>{m.model_id}</option>)}</optgroup>;
                 })}
               </select>
-              <div className="mono" style={{ color: 'var(--muted)', fontSize: 10, marginTop: 4 }}>// format: provider/model-name · free models end with :free (see openrouter.ai/models)</div>
+              <div className="mono" style={{ color: 'var(--muted)', fontSize: 10, marginTop: 4 }}>
+                {provider === 'venice'
+                  ? '// any Venice model id works — pick from the catalog above or see venice.ai/models'
+                  : '// format: provider/model-name · free models end with :free (see openrouter.ai/models)'}
+              </div>
             </>
           ) : (
             <select className="nc-select" value={model} onChange={e => setModel(e.target.value)} style={{ width: '100%' }}>

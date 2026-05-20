@@ -121,7 +121,7 @@ function cmdMintToken(args) {
     agt: agentName,
     sid,
     exp: Math.floor(Date.now() / 1000) + ttl,
-    jti: crypto.randomBytes(4).toString('hex'),
+    jti: crypto.randomBytes(16).toString('hex'),
   };
   const b64Payload = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', keyBuf).update(b64Payload).digest('base64url');
