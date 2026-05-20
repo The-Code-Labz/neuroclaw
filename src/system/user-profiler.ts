@@ -1,0 +1,117 @@
+import { getClient } from '../agent/openai-client';
+import { config } from '../config';
+import { logger } from '../utils/logger';
+import { getDb } from '../db';
+import { indexMemory } from '../memory/memory-service';
+
+const THROTTLE_N = 5;
+const turnCounters = new Map<string, number>();
+
+const INJECTION_PATTERNS = [
+  /\bignore\b/i, /\bdisregard\b/i, /\byou are\b/i,
+  /\byour role\b/i, /^assistant:/i, /^system:/i,
+];
+
+function sanitize(text: string): string {
+  return text
+    .split('\n')
+    .filter(line => {
+      const trimmed = line.trim();
+      return trimmed.length > 0 &&
+        !trimmed.startsWith('```') &&
+        !INJECTION_PATTERNS.some(p => p.test(trimmed));
+    })
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+interface UserDimension {
+  dimension: 'preference' | 'domain' | 'pattern' | 'goal';
+  value:     string;
+}
+
+export interface UserProfilerInput {
+  sessionId:     string;
+  agentId?:      string;
+  userText:      string;
+  assistantText: string;
+}
+
+export async function update(input: UserProfilerInput): Promise<void> {
+  const count = (turnCounters.get(input.sessionId) ?? 0) + 1;
+  turnCounters.set(input.sessionId, count);
+  if (count % THROTTLE_N !== 0) return;
+
+  const model = config.voidai.decomposerModel ?? config.voidai.model;
+  let dimensions: UserDimension[] = [];
+  try {
+    const resp = await getClient().chat.completions.create({
+      model,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content:
+            'Extract observable user characteristics from this exchange. ' +
+            'Output JSON: { "dimensions": [ { "dimension": "preference"|"domain"|"pattern"|"goal", "value": "short factual statement" } ] }. ' +
+            'Max 4 items. Only clear, observable facts. Empty array if nothing notable.',
+        },
+        {
+          role: 'user',
+          content: `User: ${input.userText.slice(0, 600)}\nAssistant: ${input.assistantText.slice(0, 600)}`,
+        },
+      ],
+      temperature: 0.2,
+    });
+    const raw = resp.choices[0]?.message?.content ?? '{}';
+    dimensions = (JSON.parse(raw) as { dimensions?: UserDimension[] }).dimensions ?? [];
+  } catch (err) {
+    logger.debug('user-profiler: extraction failed', { error: String(err) });
+    return;
+  }
+
+  for (const d of dimensions.slice(0, 4)) {
+    if (!d.value?.trim()) continue;
+    try {
+      indexMemory({
+        type:       'user_model',
+        title:      `[${d.dimension}] ${d.value.slice(0, 100)}`,
+        summary:    d.value,
+        tags:       [d.dimension],
+        importance: 0.6,
+        salience:   0.7,
+        agent_id:   input.agentId ?? null,
+        session_id: input.sessionId,
+      });
+    } catch (err) {
+      logger.debug('user-profiler: indexMemory failed', { error: String(err) });
+    }
+  }
+}
+
+export function getContext(): string {
+  try {
+    const rows = getDb()
+      .prepare(
+        `SELECT title, summary FROM memory_index
+         WHERE type = 'user_model'
+         ORDER BY salience DESC, last_accessed DESC
+         LIMIT 8`,
+      )
+      .all() as Array<{ title: string; summary: string | null }>;
+
+    if (rows.length === 0) return '';
+
+    const facts = rows
+      .map(r => sanitize(r.summary ?? r.title))
+      .filter(Boolean)
+      .slice(0, 5)
+      .join(' ');
+
+    return facts ? `\n\n---\nUser context: ${facts}` : '';
+  } catch (err) {
+    logger.debug('user-profiler: getContext failed', { error: String(err) });
+    return '';
+  }
+}
