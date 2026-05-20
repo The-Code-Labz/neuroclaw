@@ -394,8 +394,10 @@ async function chatStreamOpenAI(
   } else {
     history.push({ role: 'user', content: userMessage });
   }
-  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
-  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
@@ -610,7 +612,7 @@ async function chatStreamOpenAI(
         session_id:    sessionId,
       });
       bumpRunTokens(activeRunId, realInputTokens ?? inputTokens, realOutputTokens ?? outputTokens);
-      ingestExchangeAsync({
+      if (!suppressUserMessage) ingestExchangeAsync({
         source:         'chat',
         agent_id:       agentId,
         agent_name:     agentRecord?.name,
@@ -671,8 +673,10 @@ async function chatStreamAnthropic(
   const _agentRecordForCompaction = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId);
   history.push({ role: 'user', content: userMessage });
-  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
-  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
@@ -851,7 +855,7 @@ async function chatStreamAnthropic(
         session_id:    sessionId,
       });
       bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(inputText), realOutputTokens ?? outputTokens);
-      ingestExchangeAsync({
+      if (!suppressUserMessage) ingestExchangeAsync({
         source:         'chat',
         agent_id:       agentId,
         agent_name:     agentRecord?.name,
@@ -1032,8 +1036,10 @@ async function chatStreamClaudeCli(
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
-  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
-  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
 
   const allAgents = getAllAgents();
   let activeSystemPrompt = systemPrompt;
@@ -1145,7 +1151,7 @@ async function chatStreamClaudeCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  ingestExchangeAsync({
+  if (!suppressUserMessage) ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
     agent_name:     agentRecord?.name,
@@ -1182,8 +1188,10 @@ async function chatStreamCodexCli(
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
-  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
-  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
 
   const allAgents = getAllAgents();
   let activeSystemPrompt = systemPrompt;
@@ -1268,7 +1276,7 @@ async function chatStreamCodexCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  ingestExchangeAsync({
+  if (!suppressUserMessage) ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
     agent_name:     agentRecord?.name,
