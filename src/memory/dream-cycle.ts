@@ -31,6 +31,7 @@ import {
 } from './memory-service';
 import { writeVaultNoteTool } from './memory-tools';
 import { initialSalience, clamp01 } from './memory-scorer';
+import * as SkillForge from '../system/skill-forge';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -225,6 +226,9 @@ function transform(memories: MemoryIndexRow[]): TransformStats {
     const head = group[0];
     const newSalience = clamp01((head.salience ?? 0) + 0.1 * group.length);
     upd.run(newType, newSalience, head.id);
+    if (newType === 'procedural') {
+      SkillForge.generateFromMemory(head).catch(() => {});
+    }
     promoted++;
     // Mark the rest as merged-into (we keep them but raise salience too — they still happened)
     const bump = db.prepare('UPDATE memory_index SET salience = MIN(1.0, COALESCE(salience, 0) + 0.05) WHERE id = ?');
