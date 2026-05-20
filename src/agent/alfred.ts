@@ -48,6 +48,8 @@ import { buildComposioOpenAiTools, dispatchComposioTool, isComposioTool } from '
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
 import { formatAndDrainInbox } from './agent-inbox';
+import * as SkillForge from '../system/skill-forge';
+import { update as updateUserProfile, getContext as getUserContext } from '../system/user-profiler';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -186,8 +188,9 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     RUN_SUBTASK_GUIDANCE +
     buildMemorySection()
   );
-  orchSectionCache = { hash, content };
-  return content;
+  const withUserCtx = content + getUserContext();
+  orchSectionCache = { hash, content: withUserCtx };
+  return withUserCtx;
 }
 
 /**
@@ -452,6 +455,7 @@ async function chatStreamOpenAI(
 
   const MAX_TOOL_ITERATIONS = 20;
   let iteration = 0;
+  let totalToolCalls = 0;
   let continueLoop = true;
 
   const lf = getLangfuse();
@@ -551,6 +555,7 @@ async function chatStreamOpenAI(
     }
 
     if (finishReason === 'tool_calls' && Object.keys(toolAcc).length > 0) {
+      totalToolCalls += Object.keys(toolAcc).length;
       generation?.end({ output: '[tool_calls]' });
 
       const toolCalls = Object.values(toolAcc).map(tc => ({
@@ -642,6 +647,23 @@ async function chatStreamOpenAI(
 
   // Non-blocking flush — don't await in hot path
   lf?.flushAsync().catch(() => {});
+  const lastMsg = history.filter(m => m.role === 'assistant').pop();
+  const finalText = typeof lastMsg?.content === 'string' ? lastMsg.content : '';
+  if (finalText) {
+    SkillForge.evaluate({
+      sessionId,
+      agentId,
+      userText:      userMessage,
+      assistantText: finalText,
+      toolCallCount: totalToolCalls,
+    }).catch(() => {});
+    updateUserProfile({
+      sessionId,
+      agentId,
+      userText:      userMessage,
+      assistantText: finalText,
+    }).catch(() => {});
+  }
 }
 
 // ── Anthropic streaming ───────────────────────────────────────────────────────
