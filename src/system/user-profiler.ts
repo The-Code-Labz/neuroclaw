@@ -5,6 +5,7 @@ import { getDb } from '../db';
 import { indexMemory } from '../memory/memory-service';
 
 const THROTTLE_N = 5;
+const VALID_DIMENSIONS = new Set(['preference', 'domain', 'pattern', 'goal']);
 const turnCounters = new Map<string, number>();
 
 const INJECTION_PATTERNS = [
@@ -74,6 +75,7 @@ export async function update(input: UserProfilerInput): Promise<void> {
 
     for (const d of dimensions.slice(0, 4)) {
       if (!d.value?.trim()) continue;
+      if (!VALID_DIMENSIONS.has(d.dimension)) continue;
       try {
         indexMemory({
           type:       'user_model',
