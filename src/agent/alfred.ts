@@ -657,7 +657,7 @@ async function chatStreamAnthropic(
 ): Promise<void> {
   if (config.claude.backend === 'claude-cli') {
     // Subscription auth path. No silent fallback to anthropic-api on failure.
-    return chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
   }
 
   const ownsRun = !runId;
@@ -1020,6 +1020,7 @@ async function chatStreamClaudeCli(
   _onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  suppressUserMessage?: boolean,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1031,7 +1032,7 @@ async function chatStreamClaudeCli(
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
-  saveMessage(sessionId, 'user', userMessage);
+  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const allAgents = getAllAgents();
@@ -1168,6 +1169,7 @@ async function chatStreamCodexCli(
   _onMeta?: (e: MetaEvent) => void | Promise<void>,
   extraSystemContext?: string,
   runId?: string,
+  suppressUserMessage?: boolean,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1180,7 +1182,7 @@ async function chatStreamCodexCli(
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
-  saveMessage(sessionId, 'user', userMessage);
+  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const allAgents = getAllAgents();
