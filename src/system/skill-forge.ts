@@ -66,7 +66,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
     });
     parsed = JSON.parse(resp.choices[0]?.message?.content ?? '{}') as GeneratedSkill;
   } catch (err) {
-    logHive('llm_error', 'skill-forge: LLM or parse error', agentId,
+    logHive('skill_forge_failed', 'skill-forge: LLM or parse error', agentId,
       { reason: String(err), sessionId });
     return;
   }
@@ -89,13 +89,13 @@ async function generate(context: string, sessionId: string, agentId?: string): P
       always_on:   false,
       authoredBy:  agentId,
     });
-    logHive('skill_created', `skill-forge: authored "${parsed.name}"`, agentId,
+    logHive('skill_authored', `skill-forge: authored "${parsed.name}"`, agentId,
       { skill_name: parsed.name, sessionId });
     logger.info('skill-forge: skill authored', { name: parsed.name });
   } catch (err) {
     const msg = String(err);
     if (!msg.includes('already exists')) {
-      logHive('tool_error', `skill-forge: createSkill failed: ${msg}`, agentId,
+      logHive('skill_forge_failed', `skill-forge: createSkill failed: ${msg}`, agentId,
         { reason: msg, sessionId });
     }
   }
@@ -116,7 +116,7 @@ export async function generateFromMemory(memory: MemoryIndexRow): Promise<void> 
     memory.session_id ?? 'dream-cycle',
     memory.agent_id ?? undefined,
   );
-  logHive('memories_promoted',
+  logHive('skill_promoted_from_memory',
     `skill-forge: promoted procedural memory "${memory.title}"`,
     memory.agent_id ?? undefined,
     { memory_id: memory.id });
