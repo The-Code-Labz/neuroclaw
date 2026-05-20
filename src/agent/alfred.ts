@@ -1314,6 +1314,7 @@ export async function chatStream(
   extraSystemContext?: string,
   runId?: string,
   signal?: AbortSignal,
+  suppressUserMessage?: boolean,
 ): Promise<void> {
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   // Pre-warm fire-and-forget: if this agent's last heartbeat is stale (or
@@ -1327,13 +1328,13 @@ export async function chatStream(
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on anthropic path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
   }
   if (agentRecord?.provider === 'codex') {
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
+    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
   }
   if (agentRecord?.provider === 'mcp') {
     if (attachments && attachments.length > 0) {
@@ -1343,7 +1344,7 @@ export async function chatStream(
     // local system prompt; their behavior is fully owned by the remote process.
     return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId, signal);
   }
-  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId);
+  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage);
 }
 
 // ── Parallel step execution helpers ──────────────────────────────────────────
