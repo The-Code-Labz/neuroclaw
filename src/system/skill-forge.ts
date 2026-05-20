@@ -26,7 +26,8 @@ function keywordOverlap(a: string, b: string): number {
   if (ta.size === 0 || tb.size === 0) return 0;
   let shared = 0;
   for (const t of ta) if (tb.has(t)) shared++;
-  return shared / Math.min(ta.size, tb.size);
+  const union = ta.size + tb.size - shared;
+  return union === 0 ? 0 : shared / union;
 }
 
 function isComplex(input: SkillForgeInput): boolean {
@@ -44,7 +45,7 @@ interface GeneratedSkill { name: string; description: string; body: string }
 
 async function generate(context: string, sessionId: string, agentId?: string): Promise<boolean> {
   const model = config.voidai.decomposerModel ?? config.voidai.model;
-  let parsed: GeneratedSkill;
+  let raw: string;
   try {
     const resp = await getClient().chat.completions.create({
       model,
@@ -64,14 +65,23 @@ async function generate(context: string, sessionId: string, agentId?: string): P
       ],
       temperature: 0.3,
     });
-    parsed = JSON.parse(resp.choices[0]?.message?.content ?? '{}') as GeneratedSkill;
+    raw = resp.choices[0]?.message?.content ?? '{}';
   } catch (err) {
-    logHive('skill_forge_failed', 'skill-forge: LLM or parse error', agentId,
-      { reason: String(err), sessionId });
+    logHive('skill_forge_failed', 'skill-forge: LLM API error', agentId,
+      { reason: String(err), sessionId, errorType: 'api' });
     return false;
   }
 
-  if (!parsed.name?.trim() || !parsed.body?.trim()) return false;
+  let parsed: GeneratedSkill;
+  try {
+    parsed = JSON.parse(raw) as GeneratedSkill;
+  } catch (err) {
+    logHive('skill_forge_failed', 'skill-forge: JSON parse error', agentId,
+      { reason: String(err), sessionId, errorType: 'parse', raw: raw.slice(0, 200) });
+    return false;
+  }
+
+  if (!parsed.name?.trim() || !parsed.body?.trim() || !parsed.description?.trim()) return false;
 
   if (!isNovel(parsed.description)) {
     logger.debug('skill-forge: not novel, skipping', { name: parsed.name });
@@ -123,5 +133,7 @@ export async function generateFromMemory(memory: MemoryIndexRow): Promise<void> 
         memory.agent_id ?? undefined,
         { memory_id: memory.id });
     }
-  } catch { /* never throw into Dream Cycle */ }
+  } catch (err) {
+    logger.debug('skill-forge: generateFromMemory swallowed error', { reason: String(err) });
+  }
 }
