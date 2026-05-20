@@ -168,29 +168,28 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     a => a.status === 'active' && a.name !== 'Alfred' && !a.temporary,
   );
   const hash = PROMPT_VERSION + ':' + specialists.map(a => `${a.id}:${a.name}`).join(',');
-  if (orchSectionCache.hash === hash) return orchSectionCache.content;
+  if (orchSectionCache.hash !== hash) {
+    const agentLines = specialists.length > 0
+      ? specialists.map(a => `- @${a.name} — ${a.description ?? a.role}`).join('\n')
+      : '(none currently active)';
 
-  const agentLines = specialists.length > 0
-    ? specialists.map(a => `- @${a.name} — ${a.description ?? a.role}`).join('\n')
-    : '(none currently active)';
-
-  const content = (
-    'You are Alfred, a strategic AI butler and orchestrator.\n\n' +
-    'You:\n' +
-    '- Understand intent and route requests to the right specialist\n' +
-    '- Respond clearly and think like a manager\n' +
-    '- Assign tasks to agents best suited for them\n\n' +
-    'Available agents (users can address them with @Name):\n' +
-    agentLines +
-    '\n\nWhen a request needs a specialist, USE `message_agent` or `assign_task_to_agent` to involve them directly. Do NOT tell the user to do it themselves.' +
-    AGENT_COMMS_GUIDANCE +
-    SPAWN_GUIDANCE_TEXT +
-    RUN_SUBTASK_GUIDANCE +
-    buildMemorySection()
-  );
-  const withUserCtx = content + getUserContext();
-  orchSectionCache = { hash, content: withUserCtx };
-  return withUserCtx;
+    const content = (
+      'You are Alfred, a strategic AI butler and orchestrator.\n\n' +
+      'You:\n' +
+      '- Understand intent and route requests to the right specialist\n' +
+      '- Respond clearly and think like a manager\n' +
+      '- Assign tasks to agents best suited for them\n\n' +
+      'Available agents (users can address them with @Name):\n' +
+      agentLines +
+      '\n\nWhen a request needs a specialist, USE `message_agent` or `assign_task_to_agent` to involve them directly. Do NOT tell the user to do it themselves.' +
+      AGENT_COMMS_GUIDANCE +
+      SPAWN_GUIDANCE_TEXT +
+      RUN_SUBTASK_GUIDANCE +
+      buildMemorySection()
+    );
+    orchSectionCache = { hash, content };
+  }
+  return orchSectionCache.content + getUserContext();
 }
 
 /**
