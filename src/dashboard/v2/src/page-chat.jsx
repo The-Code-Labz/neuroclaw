@@ -873,7 +873,7 @@ const Chat = () => {
                       }
                     }}
                   />
-                  {m.streaming && (m.activity || '').trim() && (
+                  {m.streaming && (m.activity || '').trim() && !(m.body === '' && (m.activityLog?.length ?? 0) > 0) && (
                     <div style={{
                       fontFamily: 'var(--mono)', fontSize: 10,
                       color: 'var(--neon)', opacity: 0.7,
