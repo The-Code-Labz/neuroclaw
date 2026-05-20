@@ -47,6 +47,7 @@ import { synthesize, resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { listSkills } from '../skills/skill-loader';
+import { agentBus, type AgentEvent } from '../system/event-bus';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -569,6 +570,53 @@ async function liveEditLoop(
       ? `*(⏳ still working on this — I'll post the answer here when it's done)*`
       : `*(chat error: ${(err as Error).message.slice(0, 200)})*`;
     await activeMsg.edit({ content: errText }).catch(() => {});
+
+    // When it's a timeout (not an error), subscribe to agentBus and edit the
+    // placeholder on meaningful activity changes. deliverRun still handles the
+    // final post — we just keep the message from looking dead in between.
+    if (isTimeout && sessionId) {
+      const THROTTLE_MS = 10_000;      // one Discord edit per 10 s max
+      const MAX_WAIT_MS = 30 * 60_000; // safety unsubscribe — handles crash paths where run_terminal never fires
+      let lastEdit      = Date.now();
+      let unsubscribed  = false;
+
+      const unsub = () => {
+        if (unsubscribed) return;
+        unsubscribed = true;
+        agentBus.off('agent', onProgress);
+        clearTimeout(safetyTimer);
+      };
+
+      // Safety: unsubscribe after 30 min regardless. Handles runs that crash
+      // before emitting run_terminal (agentBus is in-memory; no cross-process risk).
+      const safetyTimer = setTimeout(unsub, MAX_WAIT_MS);
+
+      const onProgress = (e: AgentEvent) => {
+        if (e.sessionId !== sessionId) return;
+
+        // Terminal signal — deliverRun handles the final post; get out of the way.
+        if (e.type === 'thought_end' && (e.signal === 'done' || e.signal === 'stopped')) {
+          unsub();
+          return;
+        }
+
+        // Only update on meaningful activity changes (tool start).
+        // Throttle drops burst events silently — intentional: Discord's rate limit
+        // is 5 edits/sec per channel; at 10-s intervals we are well within budget
+        // even with multiple concurrent sessions.
+        if (e.type !== 'tool_start') return;
+        const now = Date.now();
+        if (now - lastEdit < THROTTLE_MS) return;
+        lastEdit = now;
+
+        const label = `*(⏳ Working on it… [${e.tool}])*`;
+
+        activeMsg.edit({ content: label }).catch(() => { unsub(); });
+      };
+
+      agentBus.on('agent', onProgress);
+    }
+
     throw err;
   }
 
