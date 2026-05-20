@@ -10,6 +10,7 @@ import { getClient } from './openai-client';
 import { getOllamaClient } from './ollama-client';
 import { getVeniceClient } from './venice-client';
 import { getOpenRouterClient } from './openrouter-client';
+import { getHermesProxyClient } from './hermes-proxy-client';
 import { getAnthropicClient } from './anthropic-client';
 import {
   streamClaudeCliChat,
@@ -230,6 +231,8 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getOpenRouterClient(), key: 'openrouter', label: 'OpenRouter', defaultModel: config.openrouter.model };
     case 'ollama':
       return { client: getOllamaClient(),     key: 'ollama',     label: 'Ollama',     defaultModel: config.ollama.model };
+    case 'hermes':
+      return { client: getHermesProxyClient(), key: 'hermes', label: 'Hermes/Grok', defaultModel: config.hermes.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
@@ -360,6 +363,7 @@ async function chatStreamOpenAI(
   attachments?: ChatImageAttachment[],
   extraSystemContext?: string,
   runId?: string,
+  suppressUserMessage?: boolean,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -374,6 +378,13 @@ async function chatStreamOpenAI(
   // Native multi-modal: when attachments are present, build a content array
   // with text + image_url blocks instead of a plain string. Saved-message
   // log still uses the text body (vision URLs aren't useful in transcripts).
+  // Drop any trailing orphaned user messages left by a prior failed turn.
+  // A failed API call saves to DB and pushes to in-memory history but never
+  // appends an assistant reply, so repeated retries stack up consecutive user
+  // messages that every provider rejects as invalid.
+  while (history.length > 1 && history[history.length - 1].role === 'user') {
+    history.pop();
+  }
   if (attachments && attachments.length > 0) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const content: any[] = [];
@@ -383,7 +394,7 @@ async function chatStreamOpenAI(
   } else {
     history.push({ role: 'user', content: userMessage });
   }
-  saveMessage(sessionId, 'user', userMessage);
+  if (!suppressUserMessage) saveMessage(sessionId, 'user', userMessage);
   logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
@@ -1267,130 +1278,6 @@ async function chatStreamCodexCli(
   }
 }
 
-// ── Hermes CLI streaming (xAI Grok via SuperGrok/X subscription OAuth) ───────
-
-async function chatStreamHermesCli(
-  userMessage: string,
-  sessionId: string,
-  onChunk: (chunk: string) => void | Promise<void>,
-  systemPrompt: string,
-  agentId?: string,
-  _onMeta?: (e: MetaEvent) => void | Promise<void>,
-  extraSystemContext?: string,
-  runId?: string,
-): Promise<void> {
-  const ownsRun = !runId;
-  const activeRunId = runId ?? startRun({
-    origin:            'chat',
-    sessionId,
-    initiatingAgentId: agentId,
-    userMessage,
-  });
-  const { streamHermesCliChat, HermesCliAuthError, HermesCliRateLimitError, HermesCliSubscriptionError } = await import('../providers/hermes-cli');
-  const history = getOrCreateAnthropicHistory(sessionId, agentId);
-  const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
-  saveMessage(sessionId, 'user', userMessage);
-  logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
-
-  const allAgents = getAllAgents();
-  let activeSystemPrompt = systemPrompt;
-  if (agentRecord?.name === 'Alfred') {
-    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
-  } else if (agentRecord) {
-    activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
-  }
-  if (agentRecord) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
-  const skillsBlock = renderSkillsForAgent({
-    agentSkills: agentRecord?.skills,
-    agentId,
-    sessionId,
-    tier:        agentRecord?.model_tier,
-  });
-  if (skillsBlock) activeSystemPrompt += skillsBlock;
-  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
-  if (memoryBlock) activeSystemPrompt += memoryBlock;
-  const secretsBlock = await buildSecretsBlock(agentId ?? null);
-  if (secretsBlock) activeSystemPrompt += secretsBlock;
-  if (extraSystemContext) activeSystemPrompt += extraSystemContext;
-
-  const priorHistoryText = flattenAnthropicHistoryAsText(history);
-  const finalSystemPrompt = priorHistoryText
-    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
-    : activeSystemPrompt;
-
-  const model = agentRecord?.model || config.hermes.model;
-  const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
-  const generation = trace?.generation({
-    name: 'hermes-cli-completion',
-    model,
-    input: { systemPrompt: finalSystemPrompt, prompt: userMessage },
-    startTime: new Date(),
-  });
-
-  let textAccum = '';
-  let realInputTokens:  number | null = null;
-  let realOutputTokens: number | null = null;
-
-  try {
-    for await (const chunk of streamHermesCliChat({
-      prompt:       userMessage,
-      systemPrompt: finalSystemPrompt,
-      model,
-      agentId,
-      sessionId,
-      runId:    activeRunId,
-      onUsage: (u) => {
-        if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
-        if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
-      },
-    })) {
-      await onChunk(chunk);
-      textAccum += chunk;
-    }
-  } catch (err) {
-    generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-    if (err instanceof HermesCliSubscriptionError) {
-      logger.error('Hermes xai-oauth forbidden — check SuperGrok/X Premium+ subscription tier (issue #26847)', { agentId });
-    } else if (err instanceof HermesCliAuthError) {
-      logger.error('Hermes xai-oauth auth failed — run: hermes auth add xai-oauth');
-    } else if (err instanceof HermesCliRateLimitError) {
-      logger.warn('Hermes xai-oauth rate-limited');
-    }
-    if (ownsRun) {
-      endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
-    }
-    throw err;
-  }
-
-  history.push({ role: 'user',      content: userMessage });
-  history.push({ role: 'assistant', content: textAccum });
-  saveMessage(sessionId, 'assistant', textAccum, agentId);
-  logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
-  generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
-  trace?.update({ output: textAccum });
-  logSpend({
-    provider:      'hermes',
-    model_id:      model,
-    input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
-    output_tokens: realOutputTokens ?? estimateTokens(textAccum),
-    agent_id:      agentId ?? null,
-    session_id:    sessionId,
-  });
-  bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  ingestExchangeAsync({
-    source:         'chat',
-    agent_id:       agentId,
-    agent_name:     agentRecord?.name,
-    session_id:     sessionId,
-    user_text:      userMessage,
-    assistant_text: textAccum,
-  });
-  if (ownsRun) {
-    endRun(activeRunId, { status: 'done', final_output: textAccum });
-  }
-}
-
 // ── Public chatStream dispatcher ─────────────────────────────────────────────
 
 /** Image attachment forwarded into the chat path when the resolved vision
@@ -1444,12 +1331,6 @@ export async function chatStream(
       logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
     return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
-  }
-  if (agentRecord?.provider === 'hermes') {
-    if (attachments && attachments.length > 0) {
-      logger.warn('chatStream: native attachments dropped on hermes path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
-    }
-    return chatStreamHermesCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId);
   }
   if (agentRecord?.provider === 'mcp') {
     if (attachments && attachments.length > 0) {
