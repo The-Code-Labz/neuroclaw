@@ -629,25 +629,25 @@ async function chatStreamOpenAI(
     }
   }
 
+  // Shared: computed once, reused by trace, endRun, and SkillForge below
+  const lastMsg = history.filter(m => m.role === 'assistant').pop();
+  const finalText = typeof lastMsg?.content === 'string' ? lastMsg.content : '';
+
   // Finalize trace with output
   if (trace) {
-    const lastAssistant = history.filter(m => m.role === 'assistant').pop();
     trace.update({
-      output: typeof lastAssistant?.content === 'string' ? lastAssistant.content : undefined,
+      output: finalText || undefined,
       metadata: { iterations: iteration },
     });
   }
 
   if (ownsRun) {
-    const lastAssistant = history.filter(m => m.role === 'assistant').pop();
-    const finalText = typeof lastAssistant?.content === 'string' ? lastAssistant.content : null;
-    endRun(activeRunId, { status: 'done', final_output: finalText });
+    endRun(activeRunId, { status: 'done', final_output: finalText || null });
   }
 
   // Non-blocking flush — don't await in hot path
   lf?.flushAsync().catch(() => {});
-  const lastMsg = history.filter(m => m.role === 'assistant').pop();
-  const finalText = typeof lastMsg?.content === 'string' ? lastMsg.content : '';
+
   if (finalText) {
     SkillForge.evaluate({
       sessionId,

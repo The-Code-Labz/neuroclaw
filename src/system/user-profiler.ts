@@ -6,6 +6,10 @@ import { indexMemory } from '../memory/memory-service';
 
 const THROTTLE_N = 5;
 const VALID_DIMENSIONS = new Set(['preference', 'domain', 'pattern', 'goal']);
+
+let contextCache: string = '';
+let contextCacheAt: number = 0;
+const CONTEXT_CACHE_TTL_MS = 2000;
 const turnCounters = new Map<string, number>();
 
 const INJECTION_PATTERNS = [
@@ -97,6 +101,8 @@ export async function update(input: UserProfilerInput): Promise<void> {
 }
 
 export function getContext(): string {
+  const now = Date.now();
+  if (now - contextCacheAt < CONTEXT_CACHE_TTL_MS) return contextCache;
   try {
     const rows = getDb()
       .prepare(
@@ -107,15 +113,15 @@ export function getContext(): string {
       )
       .all() as Array<{ title: string; summary: string | null }>;
 
-    if (rows.length === 0) return '';
-
     const facts = rows
       .map(r => sanitize(r.summary ?? r.title))
       .filter(Boolean)
       .slice(0, 5)
       .join('. ');
 
-    return facts ? `\n\n---\nUser context: ${facts}` : '';
+    contextCache = facts ? `\n\n---\nUser context: ${facts}` : '';
+    contextCacheAt = now;
+    return contextCache;
   } catch (err) {
     logger.debug('user-profiler: getContext failed', { error: String(err) });
     return '';
