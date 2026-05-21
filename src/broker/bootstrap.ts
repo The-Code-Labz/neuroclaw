@@ -160,6 +160,34 @@ export async function resolveVeniceApiKeyFromBroker(): Promise<void> {
   logger.debug('broker: VENICE_API_KEY not found in broker; Venice stays disabled unless set in .env');
 }
 
+/**
+ * Resolve the Kimi Code API key from the broker at startup.
+ *
+ * Looks for `SHARED_KIMI_API_KEY` (then `NEUROCLAW_KIMI_API_KEY`) in broker
+ * storage and injects the value into `process.env.KIMI_API_KEY` so the lazy
+ * `getKimiApiClient()` and the `config.kimiApi` getters pick it up on first use.
+ * No-ops if `KIMI_API_KEY` is already set in .env (env wins — don't clobber)
+ * or if neither secret is present. Must be called after `initBrokerStorage()`.
+ */
+export async function resolveKimiApiKeyFromBroker(): Promise<void> {
+  if (process.env.KIMI_API_KEY?.trim()) return; // already set in .env — don't clobber
+
+  const candidates = ['SHARED_KIMI_API_KEY', 'NEUROCLAW_KIMI_API_KEY'];
+  for (const name of candidates) {
+    try {
+      const val = await getStorage().getValue(name);
+      if (val?.trim()) {
+        process.env.KIMI_API_KEY = val.trim();
+        logger.info(`broker: resolved Kimi API key from ${name}`);
+        return;
+      }
+    } catch (err) {
+      logger.warn('broker: error reading Kimi API key candidate', { name, err: (err as Error).message });
+    }
+  }
+  logger.debug('broker: KIMI_API_KEY not found in broker; Kimi Code API stays disabled unless set in .env');
+}
+
 export async function resolveN8nConfig(): Promise<{ baseUrl: string; apiKey: string }> {
   if (!process.env.N8N_API_KEY?.trim()) {
     const candidates = ['N8N_API_KEY', 'SHARED_N8N_API_KEY'];

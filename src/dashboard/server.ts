@@ -38,7 +38,7 @@ import { startTaskArchivist } from '../system/task-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
-import { initBrokerStorage, resolveBgApiKeyFromBroker, resolveVeniceApiKeyFromBroker } from '../broker/bootstrap';
+import { initBrokerStorage, resolveBgApiKeyFromBroker, resolveVeniceApiKeyFromBroker, resolveKimiApiKeyFromBroker } from '../broker/bootstrap';
 
 // Track server start time for uptime analytics
 const SERVER_START_TIME = Date.now();
@@ -385,6 +385,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   initBrokerStorage()
     .then(() => resolveBgApiKeyFromBroker())
     .then(() => resolveVeniceApiKeyFromBroker())
+    .then(() => resolveKimiApiKeyFromBroker())
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
     .finally(() => startCatalogRefresh());
 
