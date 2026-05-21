@@ -66,7 +66,12 @@ async def _launch_context(headless: bool = True) -> tuple[Playwright, BrowserCon
     )
     for page in context.pages:
         await stealth_async(page)
-    context.on("page", lambda p: asyncio.ensure_future(stealth_async(p)))
+    async def _patch_page(p: Page) -> None:
+        try:
+            await stealth_async(p)
+        except Exception:
+            pass
+    context.on("page", lambda p: asyncio.ensure_future(_patch_page(p)))
     return pw, context
 
 
@@ -103,10 +108,10 @@ async def _wait_for_image(page: Page) -> str:
 
     async def _poll() -> str:
         while True:
-            # Check for content-policy refusal
+            # Check for content-policy refusal across all paragraphs
             try:
-                el = await page.query_selector('[data-message-author-role="assistant"] p')
-                if el:
+                els = await page.query_selector_all('[data-message-author-role="assistant"] p')
+                for el in els:
                     text = await el.inner_text()
                     if text and any(w in text.lower() for w in
                                     ("i can't", "i'm unable", "i cannot", "i'm not able")):
