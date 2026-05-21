@@ -460,3 +460,16 @@ export const getAttachmentSchema = z.object(getAttachmentShape);
 
 export const listAttachmentsShape = {};
 export const listAttachmentsSchema = z.object(listAttachmentsShape);
+
+export const generateImageShape = {
+  prompt:  z.string().describe('What to generate.'),
+  quality: z.enum(['standard', 'hd']).optional()
+             .describe('"standard" uses grok-imagine-image (~5-10s). "hd" uses grok-imagine-image-quality (~10-20s). Defaults to standard.'),
+};
+export const generateImageSchema = z.object(generateImageShape);
+
+export const generateSpeechShape = {
+  text:  z.string().describe('Text to synthesize into speech.'),
+  voice: z.string().optional().describe('xAI voice id override. Omit to use the default configured voice.'),
+};
+export const generateSpeechSchema = z.object(generateSpeechShape);
