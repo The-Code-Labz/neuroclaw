@@ -33,10 +33,15 @@ OUTPUT_DIR  = os.getenv("CHATGPT_IMAGE_OUTPUT_DIR") or os.path.join(_AGENT_DIR, 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(PROFILE_DIR, exist_ok=True)
 
-# Module-level state for the two-step setup flow.
-# chatgpt_setup opens and stores the browser here; chatgpt_setup_complete closes it.
+# Two-step setup flow state
 _setup_playwright: Optional[Playwright] = None
 _setup_context:    Optional[BrowserContext] = None
+
+# Persistent generation context — reused across generate/edit calls so
+# each request continues in the same browser session instead of opening a new chat.
+_gen_playwright: Optional[Playwright] = None
+_gen_context:    Optional[BrowserContext] = None
+_gen_lock = asyncio.Lock()
 
 mcp = FastMCP("chatgpt-image-agent")
 
@@ -76,14 +81,39 @@ async def _launch_context(headless: bool = True) -> tuple[Playwright, BrowserCon
     return pw, context
 
 
+async def _get_gen_context() -> tuple[Playwright, BrowserContext]:
+    """Return the persistent generation context, creating it if necessary.
+    Caller must already hold _gen_lock."""
+    global _gen_playwright, _gen_context
+    if _gen_context is not None:
+        try:
+            _ = _gen_context.pages
+            return _gen_playwright, _gen_context  # type: ignore[return-value]
+        except Exception:
+            _gen_playwright = _gen_context = None
+
+    _gen_playwright, _gen_context = await _launch_context(headless=HEADLESS)
+    return _gen_playwright, _gen_context  # type: ignore[return-value]
+
+
 async def _get_or_open_page(context: BrowserContext) -> Page:
     if context.pages:
         return context.pages[0]
     return await context.new_page()
 
 
-async def _navigate_to_chatgpt(page: Page) -> None:
-    """Navigate to chatgpt.com and wait for the chat input. Raises RuntimeError on session expiry."""
+async def _ensure_chatgpt_ready(page: Page) -> None:
+    """Ensure the page is on ChatGPT with an active textarea. Only navigates (new chat) if needed.
+    Raises RuntimeError('session_expired') if login wall is detected."""
+    current = page.url
+    on_chatgpt = "chatgpt.com" in current and "auth" not in current and "login" not in current
+    if on_chatgpt:
+        try:
+            await page.wait_for_selector("#prompt-textarea:not([disabled])", timeout=10_000)
+            return
+        except Exception:
+            pass
+    # Not on ChatGPT or textarea unavailable — open a fresh chat
     await page.goto("https://chatgpt.com/", wait_until="domcontentloaded")
     if "auth" in page.url or "login" in page.url:
         raise RuntimeError("session_expired")
@@ -102,58 +132,133 @@ async def _submit_prompt(page: Page, text: str) -> None:
     await btn.click()
 
 
-async def _wait_for_image(page: Page) -> str:
-    """Poll for a generated image in the assistant message. Returns URL or 'REFUSAL:<text>'."""
-    primary  = '[data-message-author-role="assistant"] img[src*="oaiusercontent"]'
-    fallback = '[data-message-author-role="assistant"] img[src]'
+_OPENAI_IMAGE_DOMAINS = (
+    "oaiusercontent", "oaidalle", "files.openai.com",
+    "chatgpt.com/backend-api/estuary/content",  # current ChatGPT image CDN
+)
+_IMG_SELECTORS = [
+    'img[src*="estuary/content"]',                              # current ChatGPT
+    '[data-message-author-role="assistant"] img[src*="oaiusercontent"]',  # legacy
+    '[data-message-author-role="assistant"] img[src*="openai"]',
+]
 
-    async def _poll() -> str:
+
+async def _wait_for_and_save_image(page: Page) -> str:
+    """Wait for ChatGPT to produce an image and save it to disk.
+
+    Uses two parallel strategies:
+    - Network interceptor: catches the CDN response as it's fetched (fast path).
+    - DOM poller: scrolls the page every 2s to trigger lazy-loaded images, then
+      manually fetches the src URL if the interceptor missed it (fallback).
+
+    Returns absolute path to saved PNG, or 'REFUSAL:<text>'.
+    """
+    loop = asyncio.get_running_loop()
+    img_future: asyncio.Future[bytes] = loop.create_future()
+    refusal_future: asyncio.Future[str] = loop.create_future()
+
+    async def on_response(response) -> None:
+        if img_future.done():
+            return
+        if not any(d in response.url for d in _OPENAI_IMAGE_DOMAINS):
+            return
+        ct = response.headers.get("content-type", "")
+        if not ct.startswith("image/"):
+            return
+        url = response.url
+        try:
+            # Prefer browser-side fetch so all session state is included
+            byte_list: list = await page.evaluate("""async (url) => {
+                const resp = await fetch(url, {credentials: 'include'});
+                if (!resp.ok) return null;
+                const buf = await resp.arrayBuffer();
+                return Array.from(new Uint8Array(buf));
+            }""", url)
+            if byte_list and not img_future.done():
+                img_future.set_result(bytes(byte_list))
+        except Exception:
+            # Fall back to Playwright's own request buffer
+            try:
+                body = await response.body()
+                if body and not img_future.done():
+                    img_future.set_result(body)
+            except Exception:
+                pass
+
+    page.on("response", on_response)
+
+    async def _poll() -> None:
         while True:
-            # Check for content-policy refusal across all paragraphs
+            # Scroll to bottom so lazy-loaded images enter the viewport and get fetched
+            try:
+                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            except Exception:
+                pass
+
+            # Check for content-policy refusal
             try:
                 els = await page.query_selector_all('[data-message-author-role="assistant"] p')
                 for el in els:
                     text = await el.inner_text()
                     if text and any(w in text.lower() for w in
                                     ("i can't", "i'm unable", "i cannot", "i'm not able")):
-                        return f"REFUSAL:{text}"
+                        if not refusal_future.done():
+                            refusal_future.set_result(text)
+                        return
             except Exception:
                 pass
 
-            # Primary selector: oaiusercontent CDN image
-            try:
-                el = await page.query_selector(primary)
-                if el:
-                    src = await el.get_attribute("src")
-                    if src and "oaiusercontent" in src:
-                        return src
-            except Exception:
-                pass
+            # Fallback: img is in DOM but network interceptor missed it (lazy load).
+            # Use browser-side fetch() so all session cookies/headers are included.
+            if not img_future.done():
+                for selector in _IMG_SELECTORS:
+                    try:
+                        el = await page.query_selector(selector)
+                        if not el:
+                            continue
+                        src = await el.get_attribute("src")
+                        if not src or not src.startswith("http"):
+                            continue
+                        byte_list: list = await page.evaluate("""async (url) => {
+                            const resp = await fetch(url, {credentials: 'include'});
+                            if (!resp.ok) return null;
+                            const ct = resp.headers.get('content-type') || '';
+                            if (!ct.startsWith('image/')) return null;
+                            const buf = await resp.arrayBuffer();
+                            return Array.from(new Uint8Array(buf));
+                        }""", src)
+                        if byte_list:
+                            body = bytes(byte_list)
+                            if not img_future.done():
+                                img_future.set_result(body)
+                            return
+                    except Exception:
+                        pass
 
-            # Fallback: any new img tag in assistant message
-            try:
-                el = await page.query_selector(fallback)
-                if el:
-                    src = await el.get_attribute("src")
-                    if src and src.startswith("http"):
-                        return src
-            except Exception:
-                pass
+            await asyncio.sleep(2)
 
-            await asyncio.sleep(1)
+    poll_task = asyncio.create_task(_poll())
+    try:
+        done, _ = await asyncio.wait(
+            {img_future, refusal_future},
+            timeout=270,
+        )
+    finally:
+        poll_task.cancel()
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
 
-    return await asyncio.wait_for(_poll(), timeout=120)
+    if not done:
+        raise asyncio.TimeoutError()
 
+    if refusal_future in done:
+        return f"REFUSAL:{refusal_future.result()}"
 
-async def _download_image(page: Page, url: str) -> str:
-    """Fetch image URL using session cookies. Returns absolute path to saved PNG."""
-    response = await page.request.get(url)
-    if not response.ok:
-        raise RuntimeError(f"image download failed — {response.status}")
-    body = await response.body()
+    body = img_future.result()
     path = os.path.join(OUTPUT_DIR, f"{uuid.uuid4().hex}.png")
-    with open(path, "wb") as f:
-        f.write(body)
+    Path(path).write_bytes(body)
     return os.path.abspath(path)
 
 
@@ -200,35 +305,28 @@ async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
         return "Error: run chatgpt_setup first"
 
     full_prompt = f"Generate an image: {prompt}{_style_suffix(style)}"
-    pw: Optional[Playwright] = None
-    ctx: Optional[BrowserContext] = None
-    try:
-        pw, ctx = await _launch_context(headless=HEADLESS)
-        page = await _get_or_open_page(ctx)
+    async with _gen_lock:
         try:
-            await _navigate_to_chatgpt(page)
-        except RuntimeError as e:
-            if "session_expired" in str(e):
-                return "Error: session expired — run chatgpt_setup"
-            raise
-        await _submit_prompt(page, full_prompt)
-        try:
-            img_url = await _wait_for_image(page)
-        except asyncio.TimeoutError:
-            return "Error: generation timed out after 120s"
-        if img_url.startswith("REFUSAL:"):
-            return img_url[8:]
-        path = await _download_image(page, img_url)
-        return f"path: {path}\ndescription: {prompt}"
-    except FileNotFoundError:
-        return "Error: run playwright install chromium"
-    except Exception as exc:
-        return f"Error: {exc}"
-    finally:
-        if ctx:
-            await ctx.close()
-        if pw:
-            await pw.stop()
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+            try:
+                await _ensure_chatgpt_ready(page)
+            except RuntimeError as e:
+                if "session_expired" in str(e):
+                    return "Error: session expired — run chatgpt_setup"
+                raise
+            await _submit_prompt(page, full_prompt)
+            try:
+                result = await _wait_for_and_save_image(page)
+            except asyncio.TimeoutError:
+                return "Error: generation timed out after 270s"
+            if result.startswith("REFUSAL:"):
+                return result[8:]
+            return f"path: {result}\ndescription: {prompt}"
+        except FileNotFoundError:
+            return "Error: run playwright install chromium"
+        except Exception as exc:
+            return f"Error: {exc}"
 
 
 @mcp.tool()
@@ -240,55 +338,48 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
     if not _profile_exists():
         return "Error: run chatgpt_setup first"
 
-    pw: Optional[Playwright] = None
-    ctx: Optional[BrowserContext] = None
-    try:
-        pw, ctx = await _launch_context(headless=HEADLESS)
-        page = await _get_or_open_page(ctx)
+    async with _gen_lock:
         try:
-            await _navigate_to_chatgpt(page)
-        except RuntimeError as e:
-            if "session_expired" in str(e):
-                return "Error: session expired — run chatgpt_setup"
-            raise
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+            try:
+                await _ensure_chatgpt_ready(page)
+            except RuntimeError as e:
+                if "session_expired" in str(e):
+                    return "Error: session expired — run chatgpt_setup"
+                raise
 
-        # Upload the source image via the attachment button
-        try:
-            attach_btn = await page.wait_for_selector(
-                '[data-testid="attach-file-button"], button[aria-label*="ttach"]',
-                timeout=5_000,
-            )
-        except Exception:
-            return "Error: could not find attachment button — ChatGPT UI may have changed"
+            # Upload the source image via the attachment button
+            try:
+                attach_btn = await page.wait_for_selector(
+                    '[data-testid="attach-file-button"], button[aria-label*="ttach"]',
+                    timeout=5_000,
+                )
+            except Exception:
+                return "Error: could not find attachment button — ChatGPT UI may have changed"
 
-        tag = await attach_btn.evaluate("el => el.tagName.toLowerCase()")
-        if tag == "input":
-            await attach_btn.set_input_files(image_path)
-        else:
-            await attach_btn.click()
-            file_input = await page.wait_for_selector('input[type="file"]', timeout=5_000)
-            await file_input.set_input_files(image_path)
+            tag = await attach_btn.evaluate("el => el.tagName.toLowerCase()")
+            if tag == "input":
+                await attach_btn.set_input_files(image_path)
+            else:
+                await attach_btn.click()
+                file_input = await page.wait_for_selector('input[type="file"]', timeout=5_000)
+                await file_input.set_input_files(image_path)
 
-        await asyncio.sleep(1)  # allow upload to register before submitting
-        await _submit_prompt(page, prompt)
+            await asyncio.sleep(1)  # allow upload to register before submitting
+            await _submit_prompt(page, prompt)
 
-        try:
-            img_url = await _wait_for_image(page)
-        except asyncio.TimeoutError:
-            return "Error: generation timed out after 120s"
-        if img_url.startswith("REFUSAL:"):
-            return img_url[8:]
-        path = await _download_image(page, img_url)
-        return f"path: {path}\ndescription: {prompt}"
-    except FileNotFoundError:
-        return "Error: run playwright install chromium"
-    except Exception as exc:
-        return f"Error: {exc}"
-    finally:
-        if ctx:
-            await ctx.close()
-        if pw:
-            await pw.stop()
+            try:
+                result = await _wait_for_and_save_image(page)
+            except asyncio.TimeoutError:
+                return "Error: generation timed out after 270s"
+            if result.startswith("REFUSAL:"):
+                return result[8:]
+            return f"path: {result}\ndescription: {prompt}"
+        except FileNotFoundError:
+            return "Error: run playwright install chromium"
+        except Exception as exc:
+            return f"Error: {exc}"
 
 
 @mcp.tool()

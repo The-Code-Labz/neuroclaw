@@ -134,6 +134,37 @@ services:
     volumes:
       - image-agent-outputs:/data/outputs
 
+  gemini-web-agent:
+    container_name: pa-gemini-web-agent
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.gemini-web-agent
+    image: pydantic-agents/gemini-web-agent:latest
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      GEMINI_WEB_AGENT_PORT: 7111
+      GEMINI_HEADLESS: "true"
+      GEMINI_PROFILE_DIR: /data/profile
+      GEMINI_IMAGE_OUTPUT_DIR: /data/outputs/images
+      GEMINI_AUDIO_OUTPUT_DIR: /data/outputs/audio
+    restart: unless-stopped
+    networks:
+      - agents
+    ports:
+      - "127.0.0.1:7111:7111"
+    volumes:
+      - gemini-web-profile:/data/profile
+      - gemini-web-outputs:/data/outputs
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:7111/mcp || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
 networks:
   agents:
     driver: bridge
@@ -141,3 +172,7 @@ networks:
 volumes:
   image-agent-outputs:
     name: pa-image-agent-outputs
+  gemini-web-profile:
+    name: pa-gemini-web-profile
+  gemini-web-outputs:
+    name: pa-gemini-web-outputs
