@@ -93,4 +93,4 @@ docs/specs/**
 /AGENTS.md
 GEMINI.md
 .codex/
-.codex/**
+.codex/**tmp/audio/
