@@ -14,7 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { fetchRetry } from './retry';
 
-export type TtsProvider = 'voidai' | 'elevenlabs';
+export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes';
 
 export interface TtsRequest {
   text:      string;
@@ -49,6 +49,7 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   const format = req.format ?? 'mp3';
 
   if (provider === 'elevenlabs') return synthesizeElevenLabs(truncated, req, format);
+  if (provider === 'hermes')     return synthesizeHermes(truncated, req, format);
   return synthesizeVoidAI(truncated, req, format);
 }
 
@@ -116,6 +117,33 @@ async function synthesizeElevenLabs(
   return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'elevenlabs', voiceId: voice, model };
 }
 
+async function synthesizeHermes(
+  text:   string,
+  req:    TtsRequest,
+  format: NonNullable<TtsRequest['format']>,
+): Promise<TtsResult> {
+  const proxyUrl = config.hermes.proxyUrl;
+  const voice    = req.voiceId || config.audio.hermes.ttsVoice;
+  const model    = req.model   || 'tts-1';
+
+  const res = await fetchRetry(`${proxyUrl}/tts`, {
+    method:  'POST',
+    headers: {
+      'Authorization': 'Bearer hermes-proxy',
+      'Content-Type':  'application/json',
+    },
+    body:      JSON.stringify({ model, voice, input: text }),
+    timeoutMs: 30_000,
+  });
+
+  if (!res.ok) {
+    const detail = await safeReadError(res);
+    throw new Error(`tts (hermes): HTTP ${res.status} ${detail}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'hermes', voiceId: voice, model };
+}
+
 async function safeReadError(res: Response): Promise<string> {
   try {
     const t = (await res.text()).slice(0, 240);
@@ -127,10 +155,15 @@ async function safeReadError(res: Response): Promise<string> {
 
 /** Resolve TTS provider+voice for an agent record, falling back to env defaults. */
 export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voice?: string | null }): { provider: TtsProvider; voiceId: string } {
-  const provider: TtsProvider = agent.tts_provider === 'elevenlabs' ? 'elevenlabs' : 'voidai';
+  const provider: TtsProvider =
+    agent.tts_provider === 'elevenlabs' ? 'elevenlabs'
+    : agent.tts_provider === 'hermes'   ? 'hermes'
+    : 'voidai';
   const voiceId =
     (agent.tts_voice && agent.tts_voice.trim()) ||
-    (provider === 'elevenlabs' ? config.audio.elevenlabs.defaultVoiceId : config.audio.voidai.ttsVoice);
+    (provider === 'elevenlabs' ? config.audio.elevenlabs.defaultVoiceId
+    : provider === 'hermes'    ? config.audio.hermes.ttsVoice
+    : config.audio.voidai.ttsVoice);
   return { provider, voiceId };
 }
 

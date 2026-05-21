@@ -4560,7 +4560,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (!text) return c.json({ error: 'text is required' }, 400);
 
     // Resolve voice config: explicit body fields > agent's stored config > env defaults.
-    let provider: 'voidai' | 'elevenlabs' = body.provider === 'elevenlabs' ? 'elevenlabs' : 'voidai';
+    let provider: 'voidai' | 'elevenlabs' | 'hermes' = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : 'voidai';
     let voiceId = body.voice?.trim() || '';
     if (body.agentId) {
       const agent = getAgentById(body.agentId);
