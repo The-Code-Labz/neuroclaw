@@ -299,6 +299,7 @@ function providerName(provider: string): string {
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
   if (provider === 'gemini') return 'Gemini CLI';
   if (provider === 'gemini-api') return 'Gemini API';
+  if (provider === 'kimi-api') return 'Kimi Code API';
   if (provider === 'openrouter') return 'OpenRouter';
   if (provider === 'venice') return 'Venice';
   if (provider === 'ollama') return 'Ollama';
@@ -312,6 +313,7 @@ function providerBackend(provider: string): string {
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
   if (provider === 'gemini') return 'gemini-cli';
   if (provider === 'gemini-api') return 'gemini-api';
+  if (provider === 'kimi-api') return 'kimi-api';
   if (provider === 'openrouter') return 'openai-compatible';
   if (provider === 'venice') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
@@ -415,6 +417,13 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       detail = config.geminiApi.apiKey.trim()
         ? `api · ${config.geminiApi.model}`
         : 'GEMINI_API_KEY not set';
+    } else if (provider === 'kimi-api') {
+      configured = !!(config.kimiApi.apiKey.trim());
+      model = config.kimiApi.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = config.kimiApi.apiKey.trim()
+        ? `api · ${config.kimiApi.model}`
+        : 'KIMI_API_KEY not set';
     } else if (provider === 'openrouter') {
       configured = config.openrouter.enabled;
       model = config.openrouter.model || model;
@@ -1007,13 +1016,15 @@ export function registerApiRoutes(app: Hono<any>): void {
       ? 'claude-sonnet-4-6'
       : provider === 'gemini'
         ? config.gemini.model
-        : provider === 'openrouter'
-          ? config.openrouter.model
-          : provider === 'venice'
-            ? config.venice.model
-            : provider === 'ollama'
-              ? config.ollama.model
-              : config.voidai.model;
+        : provider === 'kimi-api'
+          ? config.kimiApi.model
+          : provider === 'openrouter'
+            ? config.openrouter.model
+            : provider === 'venice'
+              ? config.venice.model
+              : provider === 'ollama'
+                ? config.ollama.model
+                : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),
