@@ -11,7 +11,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'venice', 'ollama'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -28,6 +28,7 @@ export interface ModelCatalogRow {
   cost_per_1k_input:   number | null;
   cost_per_1k_output:  number | null;
   price_overridden:    number;
+  chat_capable:        number;
 }
 
 // ── Known prices (USD per 1K tokens) ────────────────────────────────────────
@@ -135,6 +136,34 @@ export function classifyTier(modelId: string): ModelTier {
   return 'mid';
 }
 
+// ── Chat-capability filter ────────────────────────────────────────────────────
+// VoidAI (and some other providers) expose non-chat models — TTS, image gen,
+// embeddings, moderation — in their /v1/models list. These must never be picked
+// as a subagent model; triage filters them via the chat_capable column.
+
+const NON_CHAT_PATTERNS = [
+  /\btts\b/i,               // tts-1, tts-1-hd, gpt-4o-mini-tts
+  /-tts$/i,                 // belt-and-suspenders for -tts suffix
+  /\bwhisper\b/i,           // whisper-1 (transcription)
+  /-transcribe$/i,          // gpt-4o-mini-transcribe, gpt-4o-transcribe
+  /text-embedding/i,        // text-embedding-3-small/large
+  /\bembedding/i,           // other embedding model names
+  /\bmoderation\b/i,        // omni-moderation-latest
+  /gpt-image/i,             // gpt-image-1, gpt-image-1.5, gpt-image-2
+  /-image$/i,               // gemini-2.5-flash-image, etc.
+  /-image-preview$/i,       // gemini-3.1-flash-image-preview
+  /^dall-e/i,               // dall-e-2, dall-e-3
+  /^flux-/i,                // flux-kontext-pro, flux-kontext-max
+  /\bmidjourney\b/i,        // midjourney
+  /\brecraft\b/i,           // recraft-v3
+  /\bstable-diffusion\b/i,  // stable-diffusion variants
+];
+
+export function isChatCapable(modelId: string): boolean {
+  for (const p of NON_CHAT_PATTERNS) if (p.test(modelId)) return false;
+  return true;
+}
+
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
@@ -143,6 +172,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'codex')       return refreshCodex();
   if (provider === 'gemini')      return refreshGemini();
   if (provider === 'gemini-api')  return refreshGeminiApi();
+  if (provider === 'kimi-api')    return refreshKimiApi();
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'venice')      return refreshVenice();
   if (provider === 'ollama')      return refreshOllama();
@@ -150,35 +180,22 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
 }
 
 async function refreshVoidAi(): Promise<{ added: number; updated: number; missing: number }> {
-  const db = getDb();
-  let modelIds: string[] = [];
-  try {
-    // VoidAI is OpenAI-compatible — /v1/models is the standard list endpoint.
-    // The OpenAI SDK exposes it as client.models.list().
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result: any = await getClient().models.list();
-    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
-  } catch (err) {
-    logger.warn('model-catalog: VoidAI /v1/models failed', { error: (err as Error).message });
-    return { added: 0, updated: 0, missing: 0 };
-  }
-
-  return upsertSeen('voidai', modelIds);
+  // Curated to the two triage models: gpt-5.5 (high) and gpt-5.4-mini (low).
+  // The live VoidAI /v1/models endpoint includes hundreds of models (TTS, image,
+  // embedding, Gemini variants, etc.) that we do not want in the triage pool.
+  // Hardcoding keeps the pool deterministic and avoids the non-chat pollution
+  // problem entirely for this provider.
+  const ids = ['gpt-5.5', 'gpt-5.4-mini'];
+  return upsertSeen('voidai', ids);
 }
 
 async function refreshAnthropic(): Promise<{ added: number; updated: number; missing: number }> {
-  // Anthropic doesn't expose a public list endpoint as of writing; seed
-  // from the latest known models.
+  // Curated triage pool: haiku (low), sonnet-4-6 (mid), opus-4-7 (high).
+  // Tier layout: haiku matches /-mini|haiku/→low, sonnet→mid (auto), opus→high.
   const ids = [
     'claude-opus-4-7',
-    'claude-opus-4-6',
     'claude-sonnet-4-6',
     'claude-haiku-4-5-20251001',
-    'claude-3-7-sonnet-latest',
-    'claude-3-5-sonnet-latest',
-    'claude-3-5-haiku-latest',
   ];
   return upsertSeen('anthropic', ids);
 }
@@ -191,13 +208,17 @@ async function refreshCodex(): Promise<{ added: number; updated: number; missing
   //   "The '<model>' model is not supported when using Codex with a ChatGPT account."
   // Verified against this account May 2026; matches OpenClaw's
   // isModernCodexModel() allowlist in extensions/codex/provider.ts.
+  //
+  // Tier layout: gpt-5.5 = high, gpt-5.4 = mid (pinned), gpt-5.4-mini = low,
+  // gpt-5.2 = high. gpt-5.4 would otherwise classify as HIGH via /gpt-5/i;
+  // the tierOverride pins it to mid so codex has a full low/mid/high spread.
   const ids = [
     'gpt-5.5',
     'gpt-5.4',
     'gpt-5.4-mini',
     'gpt-5.2',
   ];
-  return upsertSeen('codex', ids, true);
+  return upsertSeen('codex', ids, true, { 'gpt-5.4': 'mid' });
 }
 
 async function refreshGemini(): Promise<{ added: number; updated: number; missing: number }> {
@@ -229,6 +250,12 @@ async function refreshGeminiApi(): Promise<{ added: number; updated: number; mis
     return { added: 0, updated: 0, missing: 0 };
   }
   return upsertSeen('gemini-api', modelIds);
+}
+
+async function refreshKimiApi(): Promise<{ added: number; updated: number; missing: number }> {
+  // Kimi Code API uses a single stable model ID. The /v1/models endpoint may
+  // not be available; seed from the known list so the catalog stays populated.
+  return upsertSeen('kimi-api', ['kimi-for-coding']);
 }
 
 async function refreshOpenRouter(): Promise<{ added: number; updated: number; missing: number }> {
@@ -333,7 +360,14 @@ async function refreshOllama(): Promise<{ added: number; updated: number; missin
 
 // subscriptionProvider: true means the provider is billed via a flat subscription
 // (Gemini CLI, Codex CLI, Claude CLI) — tokens are tracked but cost is always $0.
-function upsertSeen(provider: string, modelIds: string[], subscriptionProvider = false): { added: number; updated: number; missing: number } {
+// tierOverrides: explicit tier pins applied at seed time (tier_overridden=1 is set
+// so auto-classify never clobbers them on subsequent refreshes).
+function upsertSeen(
+  provider: string,
+  modelIds: string[],
+  subscriptionProvider = false,
+  tierOverrides: Record<string, ModelTier> = {},
+): { added: number; updated: number; missing: number } {
   const db = getDb();
   const now = new Date().toISOString();
   const seen = new Set(modelIds);
@@ -342,22 +376,29 @@ function upsertSeen(provider: string, modelIds: string[], subscriptionProvider =
 
   const insert = db.prepare(`
     INSERT INTO model_catalog (id, provider, model_id, tier, tier_overridden, is_available, last_seen_at,
-                               cost_per_1k_input, cost_per_1k_output)
-    VALUES (?, ?, ?, ?, 0, 1, ?, ?, ?)
+                               cost_per_1k_input, cost_per_1k_output, chat_capable)
+    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       is_available       = 1,
       last_seen_at       = excluded.last_seen_at,
       updated_at         = datetime('now'),
       tier               = CASE WHEN tier_overridden = 1 THEN tier ELSE excluded.tier END,
+      tier_overridden    = CASE WHEN tier_overridden = 1 THEN 1
+                                WHEN excluded.tier_overridden = 1 THEN 1
+                                ELSE 0 END,
       cost_per_1k_input  = CASE WHEN price_overridden = 1 THEN cost_per_1k_input  ELSE excluded.cost_per_1k_input  END,
-      cost_per_1k_output = CASE WHEN price_overridden = 1 THEN cost_per_1k_output ELSE excluded.cost_per_1k_output END
+      cost_per_1k_output = CASE WHEN price_overridden = 1 THEN cost_per_1k_output ELSE excluded.cost_per_1k_output END,
+      chat_capable       = excluded.chat_capable
   `);
   for (const modelId of modelIds) {
     const id = `${provider}:${modelId}`;
-    const tier = classifyTier(modelId);
+    const manualTier = tierOverrides[modelId];
+    const tier = manualTier ?? classifyTier(modelId);
+    const tierOverridden = manualTier ? 1 : 0;
     const price = subscriptionProvider ? { input: 0, output: 0 } : priceFor(modelId, tier);
+    const chatCapable = isChatCapable(modelId) ? 1 : 0;
     const before = db.prepare('SELECT id FROM model_catalog WHERE id = ?').get(id);
-    insert.run(id, provider, modelId, tier, now, price.input, price.output);
+    insert.run(id, provider, modelId, tier, tierOverridden, now, price.input, price.output, chatCapable);
     if (before) updated++; else added++;
   }
 
@@ -380,17 +421,19 @@ function upsertSeen(provider: string, modelIds: string[], subscriptionProvider =
 // ── Public read API ─────────────────────────────────────────────────────────
 
 export interface ListCatalogOpts {
-  provider?:     string;
-  tier?:         ModelTier;
+  provider?:           string;
+  tier?:               ModelTier;
   includeUnavailable?: boolean;
+  chatCapable?:        boolean;  // true = only return chat-capable models (triage use)
 }
 
 export function listCatalog(opts: ListCatalogOpts = {}): ModelCatalogRow[] {
   const where: string[] = [];
   const args: unknown[] = [];
-  if (opts.provider) { where.push('provider = ?'); args.push(opts.provider); }
-  if (opts.tier)     { where.push('tier = ?');     args.push(opts.tier); }
+  if (opts.provider)     { where.push('provider = ?'); args.push(opts.provider); }
+  if (opts.tier)         { where.push('tier = ?');     args.push(opts.tier); }
   if (!opts.includeUnavailable) where.push('is_available = 1');
+  if (opts.chatCapable)  where.push('chat_capable = 1');
   const sql = `
     SELECT * FROM model_catalog
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
