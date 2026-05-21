@@ -62,6 +62,8 @@ import { browserlessRequest } from '../system/browser';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
+import { generateImage } from '../image/image-service';
+import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
 
@@ -113,6 +115,13 @@ function gateBrowser(_ctx: ToolContext): GateResult {
   return config.browser.enabled
     ? ALLOW
     : { allowed: false, reason: 'browser tools disabled (set BROWSERLESS_URL and BROWSERLESS_TOKEN in .env)' };
+}
+function gateHermes(ctx: ToolContext): GateResult {
+  const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+  if ((agent?.spawn_depth ?? 0) >= 3) {
+    return { allowed: false, reason: 'hermes media tools not available at spawn depth >= 3' };
+  }
+  return ALLOW;
 }
 
 // Tools that recursively run another agent through alfred.chatStream require
@@ -449,6 +458,41 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         logger.error('send_image_to_user failed', { error: msg });
         return { ok: false, error: msg };
       }
+    },
+  },
+  {
+    name:        'generate_image',
+    description: `Generate an image using xAI Grok Imagine via the Hermes proxy and display it inline in the chat.
+
+Use this tool when:
+- The user asks you to create, draw, generate, or visualize something.
+- A visual would communicate better than text.
+
+quality "standard" (default, ~5-10s): everyday generations. quality "hd" (~10-20s): detailed or high-fidelity requests.
+
+Requires: hermes proxy running (hermes proxy start --provider xai).`,
+    schema: S.generateImageSchema,
+    shape:  S.generateImageShape,
+    gate:   gateHermes,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+
+      let result: { url: string };
+      try {
+        result = await generateImage(prompt, args.quality as 'standard' | 'hd' | undefined);
+      } catch (err) {
+        const msg = (err as Error).message ?? String(err);
+        if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed') || msg.includes('connect ECONNREFUSED')) {
+          return { ok: false, error: 'Hermes proxy not reachable — run: hermes proxy start --provider xai' };
+        }
+        return { ok: false, error: msg.slice(0, 240) };
+      }
+
+      // Delegate display to send_image_to_user, forwarding ctx for SSE delivery and message persistence.
+      const sendTool = registry.find(t => t.name === 'send_image_to_user');
+      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+      return sendTool.handler({ url: result.url, alt: prompt }, ctx);
     },
   },
   {
