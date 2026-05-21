@@ -69,6 +69,8 @@ service-account*.json
 *.log
 logs/
 pydantic-agents/image_agent/outputs/
+pydantic-agents/chatgpt_image_agent/outputs/
+pydantic-agents/chatgpt_image_agent/profile/
 .canvas-projects/
 .DS_Store
 Thumbs.db

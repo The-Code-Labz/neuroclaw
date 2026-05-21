@@ -29,6 +29,7 @@ async function continuationTurn(runId: string): Promise<void> {
   const run = getRun(runId);
   if (!run) return;
   if (run.origin === 'continuation') return;           // loop guard
+  if (run.delivered !== 0) return;                    // already delivered live — skip follow-up
   if (!run.session_id || !run.initiating_agent_id) return;
 
   const agentRecord = getAgentById(run.initiating_agent_id);

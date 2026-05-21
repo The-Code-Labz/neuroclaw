@@ -1417,6 +1417,7 @@ export async function orchestrateMultiAgent(
   extraSystemContext?: string,
   attachments?: ChatImageAttachment[],
   suppressUserMessage = false,
+  onBeforeEndRun?: () => void,
 ): Promise<string> {
   const alfred = getAgentById(alfredId);
   if (!alfred) throw new Error('Alfred not found');
@@ -1469,6 +1470,7 @@ export async function orchestrateMultiAgent(
         runId,
         signal,
       );
+      onBeforeEndRun?.();
       endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });
       return sessionId;
     }
@@ -1645,6 +1647,7 @@ export async function orchestrateMultiAgent(
     saveMessage(sessionId, 'assistant', merged, alfredId);
     logAnalytics('message_sent', { role: 'assistant', length: merged.length, agentId: alfredId, multiAgent: true }, sessionId);
 
+    onBeforeEndRun?.();
     endRun(runId, {
       status:         'done',
       is_multi_agent: true,
@@ -1654,6 +1657,7 @@ export async function orchestrateMultiAgent(
 
     return sessionId;
   } catch (err) {
+    onBeforeEndRun?.();
     endRun(runId, { status: 'error', error_text: (err as Error).message });
     throw err;
   }

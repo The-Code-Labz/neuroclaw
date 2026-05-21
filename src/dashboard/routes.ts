@@ -4147,6 +4147,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
                 // from the filename.
                 extraSystemContext,
                 nativeAttachments,
+                false, // suppressUserMessage
+                !clientGone ? () => { try { markRunDelivered(runId, 1); } catch { /* best-effort */ } } : undefined,
               );
             } else {
               await chatStream(
