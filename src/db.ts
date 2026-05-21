@@ -1290,6 +1290,50 @@ function seedDefaultData(database: Database.Database): void {
       logger.info('Seeded Sonar agent (Perplexity-backed)');
     }
   }
+
+  // VeniceImage — Venice AI image generation (seeded when session token present)
+  if (config.veniceImage.enabled) {
+    const existingVeniceServer = database.prepare(
+      "SELECT id FROM mcp_servers WHERE name = 'venice-image'"
+    ).get() as { id: string } | undefined;
+
+    let veniceServerId: string;
+    if (!existingVeniceServer) {
+      veniceServerId = randomUUID();
+      database.prepare(
+        `INSERT INTO mcp_servers (id, name, url, transport, headers, enabled, status)
+         VALUES (?, ?, ?, ?, ?, 1, 'ok')`
+      ).run(veniceServerId, 'venice-image', config.veniceImage.mcpUrl, 'http', '{}');
+      logger.info('Seeded venice-image MCP server');
+    } else {
+      veniceServerId = existingVeniceServer.id;
+      database.prepare('UPDATE mcp_servers SET url = ? WHERE id = ?')
+        .run(config.veniceImage.mcpUrl, veniceServerId);
+    }
+
+    const veniceImageExists = database.prepare("SELECT id FROM agents WHERE name = 'VeniceImage'").get();
+    if (!veniceImageExists) {
+      database.prepare(`
+        INSERT INTO agents
+          (id, name, description, system_prompt, model, role, capabilities,
+           provider, mcp_server_id, mcp_tool_name, mcp_input_field)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(),
+        'VeniceImage',
+        'Image generation via Venice AI Flux models — text-to-image using your Venice subscription',
+        'You are VeniceImage, an image generation specialist powered by Venice AI. Generate high-quality images from text prompts.',
+        null,
+        'specialist',
+        JSON.stringify(['image-generation', 'flux', 'venice', 'text-to-image']),
+        'mcp',
+        veniceServerId,
+        'venice_image_generate',
+        'prompt',
+      );
+      logger.info('Seeded VeniceImage agent (Venice-backed)');
+    }
+  }
 }
 
 // ── Agent CRUD ───────────────────────────────────────────────────────────────
