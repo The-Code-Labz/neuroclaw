@@ -270,6 +270,12 @@ export const config = {
       enabled: !!(process.env.VENICE_API_KEY?.trim()),
     };
   },
+  get perplexity() {
+    return {
+      mcpUrl:  process.env.PERPLEXITY_MCP_URL?.trim() || 'http://127.0.0.1:7205/sse',
+      enabled: !!(process.env.PERPLEXITY_SESSION_TOKEN?.trim()),
+    };
+  },
   get hermes() {
     return {
       // Local OpenAI-compatible proxy started with: hermes proxy start --provider xai
