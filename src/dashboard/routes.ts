@@ -4153,11 +4153,14 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
                 message, sessionId, writeChunk,
                 systemPrompt, agent.id, onMeta, nativeAttachments, extraSystemContext, runId, signal,
               );
-              // Pre-mark delivered for dashboard runs only. For Discord-origin runs
-              // deliverRun must see delivered=0 so it can post the result —
-              // especially for background runs where liveEditLoop already timed out
-              // and markRunDelivered was never called from the client side.
-              if (!body.discord) {
+              // Pre-mark delivered for any live connection. For Discord-origin runs
+              // that are still streaming (clientGone=false), liveEditLoop is still
+              // active; marking here prevents deliverRun from double-posting when
+              // run:terminal fires below (the race: endRun fires before the discord
+              // bot's reader sees `done` and calls markRunDelivered itself).
+              // For dropped/timed-out Discord connections (clientGone=true), skip
+              // so deliverRun handles background delivery as the backstop.
+              if (!clientGone) {
                 try { markRunDelivered(runId, 1); } catch { /* best-effort */ }
               }
               try { endRun(runId, { status: 'done', final_output: finalText }); } catch { /* best-effort */ }
