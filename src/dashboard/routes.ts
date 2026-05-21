@@ -2943,23 +2943,32 @@ export function registerApiRoutes(app: Hono<any>): void {
     const { reloadDiscordBots } = await import('../integrations/discord-bot');
     const id = c.req.param('id');
     if (!getDiscordBot(id)) return c.json({ ok: false, error: 'bot not found' }, 404);
-    let body: { channel_id?: string; agent?: string; require_mention?: boolean };
+    let body: { channel_id?: string; agent?: string; require_mention?: boolean; auto_reply?: boolean };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ ok: false, error: 'invalid JSON' }, 400); }
     if (!body.channel_id || !body.agent) return c.json({ ok: false, error: 'channel_id and agent are required' }, 400);
     const agent = getAgentById(body.agent) ?? getAgentByName(body.agent);
     if (!agent) return c.json({ ok: false, error: `agent "${body.agent}" not found` }, 404);
-    const route = upsertDiscordRoute(id, body.channel_id.trim(), agent.id, body.require_mention);
+    const route = upsertDiscordRoute(id, body.channel_id.trim(), agent.id, body.require_mention, body.auto_reply);
     reloadDiscordBots().catch(() => { /* fire and forget */ });
     return c.json({ ok: true, route });
   });
 
   app.patch('/api/discord/routes/:id', async (c) => {
-    const { setDiscordRouteRequireMention } = await import('../db');
+    const { setDiscordRouteRequireMention, setDiscordRouteAutoReply } = await import('../db');
     const { reloadDiscordBots } = await import('../integrations/discord-bot');
-    let body: { require_mention?: boolean };
+    let body: { require_mention?: boolean; auto_reply?: boolean };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ ok: false, error: 'invalid JSON' }, 400); }
-    if (typeof body.require_mention !== 'boolean') return c.json({ ok: false, error: 'require_mention must be a boolean' }, 400);
-    setDiscordRouteRequireMention(c.req.param('id'), body.require_mention);
+    if (body.require_mention === undefined && body.auto_reply === undefined) {
+      return c.json({ ok: false, error: 'require_mention or auto_reply is required' }, 400);
+    }
+    if (body.require_mention !== undefined) {
+      if (typeof body.require_mention !== 'boolean') return c.json({ ok: false, error: 'require_mention must be a boolean' }, 400);
+      setDiscordRouteRequireMention(c.req.param('id'), body.require_mention);
+    }
+    if (body.auto_reply !== undefined) {
+      if (typeof body.auto_reply !== 'boolean') return c.json({ ok: false, error: 'auto_reply must be a boolean' }, 400);
+      setDiscordRouteAutoReply(c.req.param('id'), body.auto_reply);
+    }
     reloadDiscordBots().catch(() => { /* fire and forget */ });
     return c.json({ ok: true });
   });
