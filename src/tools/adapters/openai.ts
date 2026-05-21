@@ -67,29 +67,45 @@ export async function dispatchOpenAiTool(
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function stripPropertiesRecursive(properties: Record<string, any>): Record<string, any> {
-  return Object.fromEntries(
-    Object.entries(properties).map(([k, v]) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const prop = { ...(v as Record<string, any>) };
-      delete prop.description;
-      if (prop.properties && typeof prop.properties === 'object') {
-        prop.properties = stripPropertiesRecursive(prop.properties);
-      }
-      return [k, prop];
-    })
-  );
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function sanitizeSchemaNode(node: any): any {
+  if (!node || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map(sanitizeSchemaNode);
+
+  const copy = { ...node };
+
+  // Strip JSON Schema / zod-to-json-schema meta fields that many providers reject.
+  delete copy.$schema;
+  delete copy.$ref;
+  delete copy.definitions;
+  delete copy.title;    // Python pydantic adds title to every field; xAI rejects it
+  delete copy.format;   // xAI does not support format keywords (e.g. "uri", "email")
+  delete copy.default;  // not part of OpenAI tool spec; some providers error on it
+
+  // Remove enum values containing '/' — xAI rejects MIME-type-style enum values
+  // (e.g. ["image/png", "image/jpeg"]). If every value has '/', drop the enum
+  // entirely so the model still receives valid schema.
+  if (Array.isArray(copy.enum)) {
+    const safe = copy.enum.filter((v: unknown) => typeof v !== 'string' || !v.includes('/'));
+    if (safe.length === 0) delete copy.enum;
+    else copy.enum = safe;
+  }
+
+  // Recurse into all child schema locations
+  if (copy.properties && typeof copy.properties === 'object') {
+    copy.properties = Object.fromEntries(
+      Object.entries(copy.properties).map(([k, v]) => [k, sanitizeSchemaNode(v)])
+    );
+  }
+  if (copy.items)                     copy.items = sanitizeSchemaNode(copy.items);
+  if (Array.isArray(copy.anyOf))      copy.anyOf = copy.anyOf.map(sanitizeSchemaNode);
+  if (Array.isArray(copy.oneOf))      copy.oneOf = copy.oneOf.map(sanitizeSchemaNode);
+  if (Array.isArray(copy.allOf))      copy.allOf = copy.allOf.map(sanitizeSchemaNode);
+
+  return copy;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function stripSchemaMeta(schema: any): any {
-  if (!schema || typeof schema !== 'object') return schema;
-  const copy = { ...schema };
-  delete copy.$schema;
-  delete copy.$ref;
-  delete copy.definitions;
-  if (copy.properties && typeof copy.properties === 'object') {
-    copy.properties = stripPropertiesRecursive(copy.properties);
-  }
-  return copy;
+  return sanitizeSchemaNode(schema);
 }

@@ -90,6 +90,12 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [openrouterModels,setOpenrouterModels]= React.useState([]);
   const [ollamaModels,    setOllamaModels]    = React.useState([]);
   const [veniceModels,    setVeniceModels]    = React.useState([]);
+  const [hermesModels,    setHermesModels]    = React.useState([
+    { model_id: 'grok-4.3',                    tier: 'high', provider: 'hermes', is_available: true },
+    { model_id: 'grok-4.20-multi-agent-0309',  tier: 'high', provider: 'hermes', is_available: true },
+    { model_id: 'grok-4.20-0309-reasoning',    tier: 'high', provider: 'hermes', is_available: true },
+    { model_id: 'grok-4.20-0309-non-reasoning',tier: 'mid',  provider: 'hermes', is_available: true },
+  ]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -267,6 +273,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'openrouter'  ? openrouterModels
                             : provider === 'venice'      ? veniceModels
                             : provider === 'ollama'      ? ollamaModels
+                            : provider === 'hermes'      ? hermesModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
                             : provider === 'codex'       ? 'Codex'
@@ -275,6 +282,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'openrouter'  ? 'OpenRouter'
                             : provider === 'venice'      ? 'Venice'
                             : provider === 'ollama'      ? 'Ollama'
+                            : provider === 'hermes'      ? 'Hermes/Grok'
                             :                              'VoidAI';
 
   if (!open) return null;
@@ -389,7 +397,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="gemini-api">Gemini API</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="gemini-api">Gemini API</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

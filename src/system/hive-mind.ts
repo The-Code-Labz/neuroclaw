@@ -61,6 +61,8 @@ export type HiveAction =
   | 'review_failed'
   | 'browser_action'
   | 'tool_call'
+  | 'tool_start'
+  | 'tool_end'
   | 'tool_error'
   | 'llm_error'
   | 'llm_auth_error'

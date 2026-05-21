@@ -1,0 +1,197 @@
+{
+  "bugs": [
+    {
+      "file": "src/ui/InputBar.tsx",
+      "issue": "Undefined variable `isUser` is referenced in the render path (`const prompt = isUser ? '❯ ' : '  ';`). This causes a `ReferenceError` at runtime and crashes the TUI immediately on any render that reaches the input row.",
+      "severity": "critical"
+    },
+    {
+      "file": "src/executor.ts",
+      "issue": "Hard-kill timer race condition: when a `bash_run` process receives SIGTERM at the 120s execFile timeout but takes >5s to exit, the 125s hard-kill timer resolves first with empty stdout/exit_code 137, causing the actual process output to be lost.",
+      "severity": "high"
+    },
+    {
+      "file": "src/remote.ts",
+      "issue": "`postToolResult` ignores HTTP error status codes (e.g., 500). It resolves on `res.on('end')` regardless of `res.statusCode`, so the server may think a tool completed successfully when the POST actually failed.",
+      "severity": "high"
+    },
+    {
+      "file": "src/ui/App.tsx",
+      "issue": "Double-submit race condition: `handleSubmit` checks `if (streaming) return;` against a stale closure variable. Rapid double Enter can open two concurrent SSE streams, corrupting `activeMessage`, `abortRef`, and message state.",
+      "severity": "high"
+    },
+    {
+      "file": "src/permissions.ts",
+      "issue": "`allowAlways` stores only the command head (first whitespace token, e.g., \"git\"). This makes `git status` and `git rm -rf /` indistinguishable in the allowlist, creating a privilege-escalation surface.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/config.ts",
+      "issue": "When `NEUROCLAW_URL` and `NEUROCLAW_TOKEN` env vars are present, `resolveConfig` returns `defaultAgent: null` unconditionally, ignoring any `defaultAgent` saved in `~/.nclaw/config.json`.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/executor.ts",
+      "issue": "`safePath` captures `process.cwd()` at module load time. If the working directory conceptually changes during a session, path traversal checks operate against a stale base directory.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/executor.ts",
+      "issue": "`bash_run` uses `maxBuffer: 10MB`. Commands producing >10MB output (e.g., large `find` or `cat` operations) are silently killed with `ENOBUFS` instead of streaming or truncating gracefully.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/ui/App.tsx",
+      "issue": "`/copy` copies the last `role === 'agent'` message without excluding synthetic system notes (`agentName === 'nclaw'`). This means `/help` or \"Switched to X\" messages can be copied instead of the actual agent response.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/ui/InputBar.tsx",
+      "issue": "Bracketed-paste detection assumes the entire paste sequence arrives in a single `useInput` invocation. If Ink splits `\\x1b[200~...content...\\x1b[201~` across calls, the markers are never stripped and raw escape sequences are inserted into the input buffer.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/ui/markdown.ts",
+      "issue": "`sanitizePartial` counts all `^\u0060\u0060\u0060` occurrences globally. If a partial stream contains an odd number of fence lines (e.g., one inside a string literal), it incorrectly appends a closing fence, corrupting downstream rendering.",
+      "severity": "medium"
+    },
+    {
+      "file": "install.sh",
+      "issue": "The auto-prompt `read -r -p \"Run 'nclaw config' now? [Y/n]\"` blocks indefinitely in non-interactive environments (CI, Docker, piped curl installs) because there is no `[ -t 0 ]` guard.",
+      "severity": "medium"
+    },
+    {
+      "file": "src/remote.ts",
+      "issue": "`res.on('end')` may emit an `interrupted` display event even for clean streams that simply finished before `[DONE]` was parsed, because the 10s processing-wait logic does not distinguish between timeout-abort and natural end-of-stream.",
+      "severity": "low"
+    },
+    {
+      "file": "src/tree.ts",
+      "issue": "`scanTree` uses synchronous `fs.readdirSync` in a recursive walk. On large repositories this blocks the Node event loop, freezing the TUI for multiple seconds on startup.",
+      "severity": "low"
+    },
+    {
+      "file": "src/ui/Footer.tsx",
+      "issue": "Footer content is not width-capped. On terminals narrower than the combined token/cost/model/branch text, the footer overflows and causes Ink layout artifacts (wrapped or truncated rows).",
+      "severity": "low"
+    },
+    {
+      "file": "src/ui/InputBar.tsx",
+      "issue": "`key.delete` (forward-delete key) is handled identically to backspace, deleting the character *before* the cursor instead of the character *at* the cursor.",
+      "severity": "low"
+    },
+    {
+      "file": "src/executor.ts",
+      "issue": "When `execFile` times out, the error `code` is the string `'ETIMEDOUT'`. The `bash_run` result JSON stores this string in `exit_code`, violating the expected numeric schema.",
+      "severity": "low"
+    },
+    {
+      "file": "src/index.tsx",
+      "issue": "`process.on('exit', cleanup)` performs `process.stdout.write(BRACKETED_PASTE_OFF)`. Node.js `exit` event callbacks are not guaranteed to complete I/O, so the terminal may be left in bracketed-paste mode on crash.",
+      "severity": "low"
+    },
+    {
+      "file": "src/commands/registry.ts",
+      "issue": "`copyToClipboard` spawns clipboard tools without a timeout. If `pbcopy`, `wl-copy`, etc., are present but frozen, the CLI hangs indefinitely waiting for `proc.on('exit')`.",
+      "severity": "low"
+    },
+    {
+      "file": "src/commands/match.ts",
+      "issue": "Uses naive substring matching (`cmd.slash.includes(term)`) even though `fuzzysort` is listed as a dependency. The installed fuzzy-sort library is never imported or used, providing inferior suggestion ranking.",
+      "severity": "low"
+    },
+    {
+      "file": "src/config.ts",
+      "issue": "`writeConfig` writes the token to `~/.nclaw/config.json` without setting restrictive file permissions (e.g., `fs.chmod` 0o600), leaving credentials world-readable by default.",
+      "severity": "low"
+    }
+  ],
+  "ux_gaps": [
+    {
+      "area": "scrollback",
+      "issue": "No scrollback or pagination. Once a conversation exceeds terminal height, old messages are pushed off-screen permanently. Claude Code offers a scrollable history buffer with keyboard navigation."
+    },
+    {
+      "area": "history",
+      "issue": "Arrow-key history navigation is advertised in the README and help text but not implemented in InputBar. Up/down arrows are consumed only by slash-command suggestions and agent picker."
+    },
+    {
+      "area": "input",
+      "issue": "Multi-line input is a single wrapped line with `Shift+Enter`. There is no visual textarea, line numbers, or indentation guide. Claude Code provides a true multi-line editor experience."
+    },
+    {
+      "area": "syntax_highlighting",
+      "issue": "Code blocks render via `marked-terminal` with monochrome dim borders. `cli-highlight` is an optional dependency that is never installed by default, so there is zero syntax highlighting."
+    },
+    {
+      "area": "update",
+      "issue": "No built-in version check, update prompt, or `nclaw update` command. Users must manually re-run the curl-to-bash install script to receive fixes."
+    },
+    {
+      "area": "resize",
+      "issue": "No `SIGWINCH` handler. Terminal resize leaves stale border lengths (Welcome.tsx, markdown.ts, Footer.tsx) and can cause line-wrap artifacts because Ink does not auto-reflow."
+    },
+    {
+      "area": "error_recovery",
+      "issue": "Network errors produce a static red banner in InputBar. There is no one-click retry button, exponential backoff, or auto-reconnect. The user must manually type `/retry`."
+    },
+    {
+      "area": "tool_output",
+      "issue": "Tool outputs (e.g., `bash_run`) are buffered entirely and rendered as a single static preview line. Claude Code streams long command output progressively so the user sees results immediately."
+    },
+    {
+      "area": "agent_switching",
+      "issue": "Switching agents (`/agent`) drops the current session context. The new agent starts with a blank session instead of inheriting the conversation state."
+    },
+    {
+      "area": "confirmation",
+      "issue": "Tool confirmation is a modal-like boxed prompt that obscures the conversation. Claude Code renders inline prompts directly adjacent to the tool call line, preserving visual flow."
+    },
+    {
+      "area": "stall_feedback",
+      "issue": "Stall detection shows a spinner + 'taking longer than usual' text. There is no elapsed-time counter, no partial-progress indicator, and no way to cancel just the current tool without killing the whole stream."
+    },
+    {
+      "area": "markdown_tables",
+      "issue": "`marked-terminal` tables do not respect terminal width. Wide tables overflow, causing Ink to wrap or truncate unpredictably."
+    },
+    {
+      "area": "cursor",
+      "issue": "The blinking cursor uses `inverse` text style, which is invisible on terminals where the background matches the foreground inverse color. No fallback block or underline style."
+    },
+    {
+      "area": "context_freshness",
+      "issue": "The file tree context (`scanTree`) is captured once at startup. There is no `/refresh` or `/tree` command to update it after the user creates/deletes files mid-session."
+    },
+    {
+      "area": "copy_feedback",
+      "issue": "`/copy` emits a text system message as feedback. There is no toast, flash, or highlight of the copied text region to confirm the action visually."
+    }
+  ],
+  "missing_features": [
+    "Persistent session history with scrollback / pager (e.g., `less`-style or mouse scroll)",
+    "Persistent cross-session command history written to `~/.nclaw/history`",
+    "Terminal resize handling (`SIGWINCH`) with dynamic layout reflow",
+    "True syntax highlighting for code blocks (ship `cli-highlight` as a real dependency)",
+    "Multi-line input editor with line numbers and visible wrap boundaries",
+    "Auto-update mechanism (`nclaw update` or version-check on startup)",
+    "Streaming / progressive rendering of long tool outputs (bash_run, fs_read)",
+    "Session management commands: list, resume, rename, delete (`/sessions`)",
+    "Conversation branching and message editing (edit a previous turn and resubmit)",
+    "`.nclawignore` or runtime configurable file ignore patterns for tree context",
+    "Inline image rendering support (terminal sixel/iTerm2 image protocols)",
+    "Vim / Emacs keybinding mode toggle for the input bar",
+    "Configurable color theme / high-contrast mode",
+    "Undo / rollback of individual tool executions",
+    "Background command execution with async completion notification",
+    "Context token-usage warning banner when approaching model context limits",
+    "Smart automatic context compaction when context grows large",
+    "Read-only preview mode for `fs_write` / `apply_patch` before committing",
+    "Git diff preview inline before applying file changes",
+    "`@filename` mention syntax to inject specific files into the prompt",
+    "`/compact` manual command to trigger context compaction on demand",
+    "Built-in modal help overlay instead of an inline text dump",
+    "Mouse support for clicking suggestions, scrolling history, or selecting agents",
+    "Agent context carry-over when switching agents via `/agent`"
+  ]
+}

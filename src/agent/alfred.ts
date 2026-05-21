@@ -574,7 +574,7 @@ async function chatStreamOpenAI(
       // Execute each tool and add results
       for (const tc of toolCalls) {
         logger.info('Executing tool call', { name: tc.function.name });
-        logHive('tool_call', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments.slice(0, 200) }, activeRunId);
+        logHive('tool_start', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments.slice(0, 200) }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -587,6 +587,7 @@ async function chatStreamOpenAI(
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
         logToolSpan(trace, tc.function.name, tc.function.arguments, result, Date.now() - toolStart);
+        logHive('tool_end', `Tool end: ${tc.function.name}`, agentId, { tool: tc.function.name, durationMs: Date.now() - toolStart }, activeRunId);
         const truncatedResult = result.length > MAX_TOOL_RESULT_CHARS
           ? result.slice(0, MAX_TOOL_RESULT_CHARS) + '\n[...truncated]'
           : result;
@@ -829,7 +830,7 @@ async function chatStreamAnthropic(
       const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
       for (const [, tb] of toolBlocks) {
         logger.info('Executing tool call (Anthropic)', { name: tb.name });
-        logHive('tool_call', `Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc.slice(0, 200) }, activeRunId);
+        logHive('tool_start', `Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc.slice(0, 200) }, activeRunId);
         const toolStart = Date.now();
         let result: string;
         try {
@@ -842,6 +843,7 @@ async function chatStreamAnthropic(
           result = JSON.stringify({ ok: false, error: toolErrMsg });
         }
         logToolSpan(trace, tb.name, tb.inputAcc, result, Date.now() - toolStart);
+        logHive('tool_end', `Tool end: ${tb.name}`, agentId, { tool: tb.name, durationMs: Date.now() - toolStart }, activeRunId);
         const truncatedResult = result.length > MAX_TOOL_RESULT_CHARS
           ? result.slice(0, MAX_TOOL_RESULT_CHARS) + '\n[...truncated]'
           : result;
@@ -1414,6 +1416,7 @@ export async function orchestrateMultiAgent(
   runIdIn?: string,
   extraSystemContext?: string,
   attachments?: ChatImageAttachment[],
+  suppressUserMessage = false,
 ): Promise<string> {
   const alfred = getAgentById(alfredId);
   if (!alfred) throw new Error('Alfred not found');
@@ -1477,7 +1480,7 @@ export async function orchestrateMultiAgent(
     });
 
     // Save the user message once to the parent session
-    saveMessage(sessionId, 'user', rawMessage);
+    if (!suppressUserMessage) saveMessage(sessionId, 'user', rawMessage);
 
     // v2.0: parent task carries goal ancestry across all step tasks. Each step
     // creates a child task linked back to this parent so the decomposed plan

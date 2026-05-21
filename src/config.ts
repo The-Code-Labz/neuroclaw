@@ -272,11 +272,9 @@ export const config = {
   },
   get hermes() {
     return {
-      cliCommand:        process.env.HERMES_CLI_COMMAND?.trim()        || 'hermes',
-      model:             process.env.HERMES_MODEL?.trim()              || 'grok-4.3',
-      inferenceProvider: process.env.HERMES_INFERENCE_PROVIDER?.trim() || 'xai-oauth',
-      timeoutMs:         parseInt(process.env.HERMES_TIMEOUT_MS         ?? '900000', 10),
-      concurrencyLimit:  parseInt(process.env.HERMES_CONCURRENCY_LIMIT  ?? '1',      10),
+      // Local OpenAI-compatible proxy started with: hermes proxy start --provider xai
+      proxyUrl: process.env.HERMES_PROXY_URL?.trim() || 'http://127.0.0.1:8645/v1',
+      model:    process.env.HERMES_MODEL?.trim()     || 'grok-4.3',
     };
   },
   get subAgent() {
