@@ -25,6 +25,7 @@ import { getAnthropicClient } from '../agent/anthropic-client';
 import { getGeminiClient } from '../agent/gemini-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getVeniceClient } from '../agent/venice-client';
+import OpenAI from 'openai';
 
 export type HeartbeatStatus = 'ok' | 'fail' | 'skipped' | 'never';
 
@@ -174,6 +175,35 @@ async function pingViaKimiApi(model: string): Promise<{ ok: true } | { ok: false
   }
 }
 
+let _pollinationsClient: OpenAI | null = null;
+function getPollinationsClient(): OpenAI {
+  if (!_pollinationsClient) {
+    _pollinationsClient = new OpenAI({
+      apiKey:  config.pollinations.apiKey ?? 'noop',
+      baseURL: config.pollinations.baseURL + '/v1',
+    });
+  }
+  return _pollinationsClient;
+}
+
+async function pingViaPollinations(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getPollinationsClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `pollinations ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 // ── Single agent heartbeat ──────────────────────────────────────────────────
 
 // Cached cheap-model picks per provider. The heartbeat's purpose is connection
@@ -185,6 +215,7 @@ let cachedCheapAnthropicModel:   string | null = null;
 let cachedCheapOpenRouterModel:  string | null = null;
 let cachedCheapOllamaModel:      string | null = null;
 let cachedCheapVeniceModel:      string | null = null;
+let cachedCheapPollinationsModel: string | null = null;
 const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
 const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK   = 'claude-haiku-4-5-20251001';
 const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-4o-mini';
@@ -217,6 +248,14 @@ const PREFERRED_VENICE = [
   'kimi-k2-5',
   'venice-uncensored',
 ];
+const PREFERRED_POLLINATIONS = [
+  'openai-fast',
+  'mistral',
+  'gemini-fast',
+  'llama',
+  'openai',
+];
+const HEARTBEAT_CHEAP_POLLINATIONS_FALLBACK = 'openai-fast';
 
 function firstAvailable(provider: string, candidates: string[]): string | null {
   try {
@@ -256,6 +295,11 @@ function pickCheapModel(provider: string): string {
     cachedCheapOllamaModel = rows[0]?.model_id ?? config.ollama.model;
     return cachedCheapOllamaModel;
   }
+  if (provider === 'pollinations') {
+    if (cachedCheapPollinationsModel) return cachedCheapPollinationsModel;
+    cachedCheapPollinationsModel = firstAvailable('pollinations', PREFERRED_POLLINATIONS) ?? HEARTBEAT_CHEAP_POLLINATIONS_FALLBACK;
+    return cachedCheapPollinationsModel;
+  }
   // VoidAI / OpenAI-compatible
   if (cachedCheapVoidaiModel) return cachedCheapVoidaiModel;
   cachedCheapVoidaiModel = firstAvailable('voidai', PREFERRED_VOIDAI) ?? HEARTBEAT_CHEAP_OPENAI_FALLBACK;
@@ -269,6 +313,7 @@ export function clearHeartbeatModelCache(): void {
   cachedCheapOpenRouterModel = null;
   cachedCheapOllamaModel = null;
   cachedCheapVeniceModel = null;
+  cachedCheapPollinationsModel = null;
 }
 
 function pickModelFor(agent: AgentRecord): string {
