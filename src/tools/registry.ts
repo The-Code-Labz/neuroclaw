@@ -822,7 +822,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       if (!bot) return { ok: false, error: `bot "${args.bot_id}" not found` };
       const agent = getAgentById(args.agent) ?? getAgentByName(args.agent);
       if (!agent) return { ok: false, error: `agent "${args.agent}" not found` };
-      const route = upsertDiscordRoute(args.bot_id, args.channel_id, agent.id, args.require_mention);
+      const route = upsertDiscordRoute(args.bot_id, args.channel_id, agent.id, args.require_mention, args.auto_reply);
       try {
         const { reloadDiscordBots } = await import('../integrations/discord-bot');
         reloadDiscordBots().catch(() => { /* best-effort */ });
@@ -834,6 +834,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         channel:         args.channel_id,
         agent:           agent.name,
         require_mention: !!args.require_mention,
+        auto_reply:      !!args.auto_reply,
       };
     },
   },

@@ -169,6 +169,7 @@ export const discordAddRouteShape = {
   channel_id:      z.string().describe('Discord channel id (right-click channel → Copy ID with Developer Mode on).'),
   agent:           z.string().describe('Agent name or id to handle messages in this channel.'),
   require_mention: z.boolean().optional().describe('When true, override any guild-level auto-reply for this specific channel — bot will only respond to @mentions here, even if the server is otherwise on auto-reply. Useful when multiple bots share a server.'),
+  auto_reply:      z.boolean().optional().describe('When true, bot replies to all messages in this channel without an @mention, regardless of guild-level auto-reply settings. Useful for channels "owned" by a specific agent on a shared server.'),
 };
 export const discordAddRouteSchema = z.object(discordAddRouteShape);
 
