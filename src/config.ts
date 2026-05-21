@@ -282,6 +282,12 @@ export const config = {
       enabled: !!(process.env.PERPLEXITY_SESSION_TOKEN?.trim()),
     };
   },
+  get veniceImage() {
+    return {
+      mcpUrl:  process.env.VENICE_IMAGE_MCP_URL?.trim() || 'http://127.0.0.1:7206',
+      enabled: !!(process.env.VENICE_SESSION_TOKEN?.trim()),
+    };
+  },
   get hermes() {
     return {
       // Local OpenAI-compatible proxy started with: hermes proxy start --provider xai
