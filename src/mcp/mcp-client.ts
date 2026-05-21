@@ -150,12 +150,15 @@ export async function callTool(
   if (!serverUrl) throw new Error('callTool: serverUrl is required');
   const { client } = await connect(serverUrl, headers, transport);
   let result: Awaited<ReturnType<typeof client.callTool>>;
+  // Long-running MCP tools (e.g. browser-based image generation) can exceed
+  // the SDK's default 60s timeout. Use 5 minutes to cover slow generations.
+  const callOpts = { timeout: 300_000 };
   try {
-    result = await client.callTool({ name: toolName, arguments: input });
+    result = await client.callTool({ name: toolName, arguments: input }, undefined, callOpts);
   } catch (err) {
     if (isStaleSession(err)) {
       const { client: fresh } = await evictAndReconnect(serverUrl, headers, transport);
-      result = await fresh.callTool({ name: toolName, arguments: input });
+      result = await fresh.callTool({ name: toolName, arguments: input }, undefined, callOpts);
     } else {
       throw err;
     }
