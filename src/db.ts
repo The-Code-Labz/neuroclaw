@@ -1371,7 +1371,7 @@ export interface DiscordChannelRouteRow {
   bot_id:           string;
   channel_id:       string;
   agent_id:         string;
-  require_mention:  number;       // 0 or 1
+  require_mention:  number;       // 0 or 1; when 1, overrides guild-level auto_reply for this channel
   auto_reply:       number;       // 0 or 1
   created_at:       string;
 }
@@ -1471,7 +1471,7 @@ export function upsertDiscordRoute(
   getDb().prepare(`
     INSERT INTO discord_channel_routes (id, bot_id, channel_id, agent_id, require_mention, auto_reply)
     VALUES (?, ?, ?, ?, ?, ?)
-  `).run(id, botId, channelId, agentId, requireMention ? 1 : 0, autoReply ? 1 : 0);
+  `).run(id, botId, channelId, agentId, requireMention === true ? 1 : 0, autoReply === true ? 1 : 0);
   return getDb().prepare('SELECT * FROM discord_channel_routes WHERE id = ?').get(id) as DiscordChannelRouteRow;
 }
 
