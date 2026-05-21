@@ -168,9 +168,13 @@ export async function callTool(
     const text = extractText(result.content);
     throw new Error(`MCP tool ${toolName} returned error: ${text || JSON.stringify(result)}`);
   }
-  // Prefer parsed JSON when content is a single text block of JSON; else return raw content
+  // Prefer parsed JSON when content is a single text block of JSON; else return raw content.
+  // When image blocks are present, always return the raw array so mcp-backed-agent can process them.
   const text = extractText(result.content);
-  if (text) {
+  const hasImageBlocks = Array.isArray(result.content) &&
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (result.content as Array<any>).some((b: any) => b?.type === 'image');
+  if (text && !hasImageBlocks) {
     try { return JSON.parse(text); } catch { return text; }
   }
   return result.content;

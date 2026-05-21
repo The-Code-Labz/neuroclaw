@@ -130,15 +130,18 @@ async function detectAndServeImages(
   let out = textOut;
 
   // Detection A: "path: /abs/file.ext" from ChatGPT-style MCP agents
-  const pathMatch = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/im.exec(out);
-  if (pathMatch) {
+  const pathRe = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/gim;
+  const allowedRoot = process.cwd();
+  let pathMatch: RegExpExecArray | null;
+  while ((pathMatch = pathRe.exec(out)) !== null) {
     const absPath = pathMatch[1].trim();
     try {
       const resolvedPath = path.resolve(absPath);
-      const allowedRoot  = process.cwd();
-      if (!resolvedPath.startsWith(allowedRoot + path.sep) && !resolvedPath.startsWith(allowedRoot + '/')) {
+      if (!resolvedPath.startsWith(allowedRoot + path.sep)) {
         logger.warn('chatStreamMcp: refusing image path outside project directory', { absPath: resolvedPath });
-      } else if (fs.existsSync(resolvedPath)) {
+        continue;
+      }
+      if (fs.existsSync(resolvedPath)) {
         const ext      = path.extname(resolvedPath).slice(1).toLowerCase() || 'png';
         const filename = `${Date.now()}-${randomUUID()}.${ext}`;
         fs.mkdirSync(uploadDir, { recursive: true });
@@ -149,6 +152,8 @@ async function detectAndServeImages(
         const mime      = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
         await onMeta?.({ type: 'agent_image', fromName: agentName, url: publicUrl, alt, mime });
         out = out.replace(pathMatch[0], `![${alt}](${publicUrl})`);
+        // Reset regex after string mutation so remaining matches are found correctly
+        pathRe.lastIndex = 0;
       }
     } catch (err) {
       logger.warn('chatStreamMcp: image file copy failed', { absPath, error: (err as Error).message });
