@@ -56,7 +56,8 @@ def _profile_exists() -> bool:
 
 async def _launch_context(headless: bool = True) -> tuple[Playwright, BrowserContext]:
     """Launch a persistent Chromium context with stealth patches applied."""
-    from playwright_stealth import stealth_async  # type: ignore[import]
+    from playwright_stealth import Stealth  # type: ignore[import]
+    _stealth = Stealth()
 
     pw = await async_playwright().start()
     context = await pw.chromium.launch_persistent_context(
@@ -65,10 +66,10 @@ async def _launch_context(headless: bool = True) -> tuple[Playwright, BrowserCon
         args=["--no-sandbox", "--disable-setuid-sandbox"],
     )
     for page in context.pages:
-        await stealth_async(page)
+        await _stealth.apply_stealth_async(page)
     async def _patch_page(p: Page) -> None:
         try:
-            await stealth_async(p)
+            await _stealth.apply_stealth_async(p)
         except Exception:
             pass
     context.on("page", lambda p: asyncio.ensure_future(_patch_page(p)))
@@ -283,6 +284,61 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
         return "Error: run playwright install chromium"
     except Exception as exc:
         return f"Error: {exc}"
+    finally:
+        if ctx:
+            await ctx.close()
+        if pw:
+            await pw.stop()
+
+
+@mcp.tool()
+async def chatgpt_import_cookies(cookies_path: str = "/home/neuroclaw-v1/references/chatgpt-cookies/cookies.json") -> str:
+    """Import ChatGPT cookies from a Cookie-Editor JSON export into the session profile.
+    Use this on a VPS instead of chatgpt_setup — export cookies from your local browser,
+    copy the JSON file to the server, then call this tool with the file path."""
+    if not os.path.exists(cookies_path):
+        return f"Error: cookies file not found at {cookies_path}"
+
+    import json as _json
+
+    _same_site_map = {
+        "no_restriction": "None",
+        "lax":            "Lax",
+        "strict":         "Strict",
+        "unspecified":    "Lax",
+    }
+
+    try:
+        raw = _json.loads(Path(cookies_path).read_text())
+    except Exception as exc:
+        return f"Error reading cookies file: {exc}"
+
+    pw: Optional[Playwright] = None
+    ctx: Optional[BrowserContext] = None
+    try:
+        pw, ctx = await _launch_context(headless=True)
+        cookies = []
+        for c in raw:
+            entry: dict = {
+                "name":     c["name"],
+                "value":    c["value"],
+                "domain":   c["domain"],
+                "path":     c.get("path", "/"),
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "secure":   bool(c.get("secure", False)),
+                "sameSite": _same_site_map.get(str(c.get("sameSite", "")).lower(), "Lax"),
+            }
+            exp = c.get("expirationDate")
+            if exp and not c.get("session", False):
+                entry["expires"] = float(exp)
+            cookies.append(entry)
+        await ctx.add_cookies(cookies)
+        await ctx.close()
+        await pw.stop()
+        ctx = pw = None
+        return f"Imported {len(cookies)} cookies into {PROFILE_DIR}. Ready to generate images."
+    except Exception as exc:
+        return f"Error importing cookies: {exc}"
     finally:
         if ctx:
             await ctx.close()
