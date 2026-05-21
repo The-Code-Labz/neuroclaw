@@ -293,14 +293,15 @@ function fenceLanguageFor(filename: string): string {
 // ── State ──────────────────────────────────────────────────────────────────
 
 interface ChannelRoute {
-  agentId:         string;
-  requireMention:  boolean;
+  agentId:        string;
+  requireMention: boolean;
+  autoReply:      boolean;
 }
 
 interface RunningBot {
   client:          Client;
   row:             DiscordBotRow;
-  routes:          Map<string, ChannelRoute>; // channel_id → { agentId, requireMention }
+  routes:          Map<string, ChannelRoute>; // channel_id → { agentId, requireMention, autoReply }
   autoReplyGuilds: Set<string>;                // guild ids where mention is NOT required (subject to per-channel override)
   startedAt:       number;
   unhealthySince:  number | null;              // timestamp when bot last entered an error/disconnect state; null when healthy
@@ -350,7 +351,11 @@ function resolveAgentId(nameOrId: string | null): string | null {
 function loadRoutesForBot(botId: string): Map<string, ChannelRoute> {
   const m = new Map<string, ChannelRoute>();
   for (const r of listDiscordRoutes(botId)) {
-    m.set(r.channel_id, { agentId: r.agent_id, requireMention: !!r.require_mention });
+    m.set(r.channel_id, {
+      agentId:        r.agent_id,
+      requireMention: !!r.require_mention,
+      autoReply:      !!r.auto_reply,
+    });
   }
   return m;
 }
@@ -653,9 +658,10 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   //   - guild is opted in via auto_reply_guilds → bot replies without @mention
   //   - UNLESS this specific channel has a route with require_mention=1
   //     (carve-out for shared servers where multiple bots co-exist)
-  const guildAutoReply = !!msg.guildId && bot.autoReplyGuilds.has(msg.guildId);
-  const channelOverride = channelRoute?.requireMention === true;
-  const autoReply = guildAutoReply && !channelOverride;
+  const guildAutoReply   = !!msg.guildId && bot.autoReplyGuilds.has(msg.guildId);
+  const channelOverride  = channelRoute?.requireMention === true;
+  const channelAutoReply = !!msg.guildId && channelRoute?.autoReply === true;
+  const autoReply        = (guildAutoReply && !channelOverride) || channelAutoReply;
   if (!isDm && !mentioned && !autoReply) return;
 
   // Allowlist (still env-based — applies to all bots; per-bot allowlist is v1.8 polish).
