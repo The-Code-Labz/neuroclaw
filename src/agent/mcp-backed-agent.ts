@@ -78,7 +78,12 @@ export async function chatStreamMcp(
       Object.keys(headers).length > 0 ? headers : undefined,
       (server.transport as 'auto' | 'http' | 'sse' | undefined) ?? 'auto',
     );
-    textOut = extractText(result);
+    textOut = await detectAndServeImages(
+      extractText(result),
+      sessionId,
+      agentRecord.name,
+      onMeta,
+    );
   } catch (e) {
     const detail = (e as Error).message || String(e);
     logger.error('chatStreamMcp: remote call failed', {
@@ -112,6 +117,73 @@ export async function chatStreamMcp(
   if (ownsRun) {
     endRun(activeRunId, { status: 'done', final_output: textOut });
   }
+}
+
+async function detectAndServeImages(
+  textOut: string,
+  sessionId: string,
+  agentName: string,
+  onMeta: ((e: MetaEvent) => void | Promise<void>) | undefined,
+): Promise<string> {
+  const safeSession = (sessionId ?? 'orphan').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  const uploadDir   = path.resolve(process.cwd(), 'uploads', 'chat', safeSession);
+  let out = textOut;
+
+  // Detection A: "path: /abs/file.ext" from ChatGPT-style MCP agents
+  const pathMatch = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/im.exec(out);
+  if (pathMatch) {
+    const absPath = pathMatch[1].trim();
+    try {
+      if (fs.existsSync(absPath)) {
+        const ext      = path.extname(absPath).slice(1).toLowerCase() || 'png';
+        const filename = `${Date.now()}-${randomUUID()}.${ext}`;
+        fs.mkdirSync(uploadDir, { recursive: true });
+        fs.copyFileSync(absPath, path.join(uploadDir, filename));
+        const publicUrl = `/uploads/chat/${safeSession}/${filename}`;
+        const descMatch = /^description:\s*(.+)$/im.exec(out);
+        const alt       = descMatch ? descMatch[1].trim() : 'generated image';
+        const mime      = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+        await onMeta?.({ type: 'agent_image', fromName: agentName, url: publicUrl, alt, mime });
+        out = out.replace(pathMatch[0], `![${alt}](${publicUrl})`);
+      }
+    } catch (err) {
+      logger.warn('chatStreamMcp: image file copy failed', { absPath, error: (err as Error).message });
+    }
+  }
+
+  // Detection B: [image:<mime>:<b64>] sentinel from MCP spec image content blocks
+  const sentinelRe = /\[image:([^:\]]+):([^\]]+)\]/g;
+  const sentinels: Array<{ full: string; mime: string; b64: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = sentinelRe.exec(out)) !== null) {
+    sentinels.push({ full: m[0], mime: m[1], b64: m[2] });
+  }
+  const extMap: Record<string, string> = {
+    'image/png':  'png',
+    'image/jpeg': 'jpg',
+    'image/gif':  'gif',
+    'image/webp': 'webp',
+  };
+  for (const { full, mime, b64 } of sentinels) {
+    const ext = extMap[mime] ?? 'png';
+    try {
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length === 0) {
+        logger.warn('chatStreamMcp: empty base64 image sentinel skipped', { mime });
+        continue;
+      }
+      const filename  = `${Date.now()}-${randomUUID()}.${ext}`;
+      fs.mkdirSync(uploadDir, { recursive: true });
+      fs.writeFileSync(path.join(uploadDir, filename), buf);
+      const publicUrl = `/uploads/chat/${safeSession}/${filename}`;
+      await onMeta?.({ type: 'agent_image', fromName: agentName, url: publicUrl, alt: 'generated image', mime });
+      out = out.replace(full, `![generated image](${publicUrl})`);
+    } catch (err) {
+      logger.warn('chatStreamMcp: image sentinel processing failed', { mime, error: (err as Error).message });
+    }
+  }
+
+  return out;
 }
 
 function extractText(result: unknown): string {
