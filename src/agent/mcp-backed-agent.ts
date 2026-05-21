@@ -5,6 +5,9 @@
 // is intentionally not supported in v1 — the spec calls for waiting on the
 // final result.
 
+import fs from 'fs';
+import path from 'path';
+import { randomUUID } from 'crypto';
 import { getMcpServer, parseMcpHeaders, saveMessage, startRun, endRun, type AgentRecord } from '../db';
 import { callTool } from '../mcp/mcp-client';
 import { logger } from '../utils/logger';
@@ -121,9 +124,15 @@ function extractText(result: unknown): string {
   let body: string;
   if (Array.isArray(r.content)) {
     const parts: string[] = [];
-    for (const c of r.content as Array<{ type?: string; text?: string }>) {
-      if (c.type === 'text' && typeof c.text === 'string') parts.push(c.text);
-      else parts.push(JSON.stringify(c));
+    for (const c of r.content as Array<{ type?: string; text?: string; data?: string; mimeType?: string }>) {
+      if (c.type === 'text' && typeof c.text === 'string') {
+        parts.push(c.text);
+      } else if (c.type === 'image' && typeof c.data === 'string' && typeof c.mimeType === 'string') {
+        // Emit a sentinel — detectAndServeImages() will decode this into an uploaded file.
+        parts.push(`[image:${c.mimeType}:${c.data}]`);
+      } else {
+        parts.push(JSON.stringify(c));
+      }
     }
     body = parts.join('\n').trim();
   } else {
