@@ -496,6 +496,50 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     },
   },
   {
+    name:        'generate_speech',
+    description: `Synthesize text into speech using xAI TTS via the Hermes proxy.
+
+Returns a URL to the generated .mp3 file. The URL is absolute and playable in a browser or Discord client. If DASHBOARD_PUBLIC_URL is not set, the URL defaults to http://localhost:<port> and will only work from the same machine.
+
+Requires: hermes proxy running (hermes proxy start --provider xai).`,
+    schema: S.generateSpeechSchema,
+    shape:  S.generateSpeechShape,
+    gate:   gateHermes,
+    handler: async (args, ctx) => {
+      const text = (args.text ?? '').trim();
+      if (!text) return { ok: false, error: 'text is required' };
+
+      let ttsResult: Awaited<ReturnType<typeof synthesize>>;
+      try {
+        ttsResult = await synthesize({
+          provider: 'hermes',
+          text,
+          voiceId: args.voice?.trim() || undefined,
+        });
+      } catch (err) {
+        const msg = (err as Error).message ?? String(err);
+        if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed') || msg.includes('proxy not reachable')) {
+          return { ok: false, error: 'Hermes proxy not reachable — run: hermes proxy start --provider xai' };
+        }
+        return { ok: false, error: msg.slice(0, 240) };
+      }
+
+      const tmpDir  = path.resolve(process.cwd(), 'tmp', 'audio');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const filename = `${randomUUID()}.mp3`;
+      const absPath  = path.join(tmpDir, filename);
+      try {
+        fs.writeFileSync(absPath, ttsResult.buffer);
+      } catch (err) {
+        return { ok: false, error: `Failed to write audio file: ${(err as Error).message}` };
+      }
+
+      const audioUrl = `${config.dashboard.publicUrl}/api/audio/file/${filename}`;
+      logHive('tool_result', `generate_speech: ${ttsResult.buffer.length}B → ${filename}`, ctx.agentId ?? undefined, { bytes: ttsResult.buffer.length });
+      return { ok: true, audio_url: audioUrl };
+    },
+  },
+  {
     name:        'assign_task_to_agent',
     description: 'Create a task and assign it to a specific agent; optionally execute it immediately.',
     schema:      S.assignTaskSchema,
