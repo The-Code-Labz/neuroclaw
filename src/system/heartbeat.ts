@@ -23,6 +23,7 @@ import { getOllamaClient } from '../agent/ollama-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { getGeminiClient } from '../agent/gemini-client';
+import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getVeniceClient } from '../agent/venice-client';
 
 export type HeartbeatStatus = 'ok' | 'fail' | 'skipped' | 'never';
@@ -154,7 +155,25 @@ async function pingViaGemini(model: string): Promise<{ ok: true } | { ok: false;
     return { ok: false, reason: (err as Error).message };
   }
 }
-    
+
+async function pingViaKimiApi(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getKimiApiClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `kimi-api ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 // ── Single agent heartbeat ──────────────────────────────────────────────────
 
 // Cached cheap-model picks per provider. The heartbeat's purpose is connection
@@ -324,6 +343,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
     result = await pingViaOpenRouter(model);
   } else if (agent.provider === 'gemini-api') {
     result = await pingViaGemini(model);
+  } else if (agent.provider === 'kimi-api') {
+    result = await pingViaKimiApi(model);
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
   } else {
@@ -382,11 +403,31 @@ function record(agent: AgentRecord, status: HeartbeatStatus, latencyMs: number, 
 
 // ── Batch ───────────────────────────────────────────────────────────────────
 
+// Maximum simultaneous pings. Sending 15+ concurrent requests to the same
+// VoidAI endpoint causes tail requests to stall until the 30s hard timeout.
+// 5 slots keeps wall-time low (~2-3 passes × 3s each) without flooding.
+const HEARTBEAT_CONCURRENCY = 5;
+
+async function runWithConcurrency(
+  agents: AgentRecord[],
+  limit: number,
+): Promise<HeartbeatResult[]> {
+  const results: HeartbeatResult[] = new Array(agents.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < agents.length) {
+      const i = idx++;
+      results[i] = await pingAgent(agents[i]).catch((err: unknown) => record(agents[i], 'fail', 0, undefined, (err as Error).message));
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, agents.length) }, worker));
+  return results;
+}
+
 export async function runHeartbeats(): Promise<HeartbeatResult[]> {
   const agents = getAllAgents().filter(a => a.status === 'active' && !a.temporary);
   const startTime = Date.now();
-  // Run in parallel — keeps total wall-time roughly equal to the slowest single ping.
-  const results = await Promise.all(agents.map(a => pingAgent(a).catch(err => record(a, 'fail', 0, undefined, (err as Error).message))));
+  const results = await runWithConcurrency(agents, HEARTBEAT_CONCURRENCY);
   const totalMs = Date.now() - startTime;
   
   // Track heartbeat batch summary in analytics
@@ -414,11 +455,12 @@ export async function runHeartbeats(): Promise<HeartbeatResult[]> {
  */
 export function prewarmAgentAsync(agent: AgentRecord): void {
   if (!config.heartbeat.enabled) return;
-  // Skip if heartbeat just ran (same as scheduler skip rules).
   const intervalMs = config.heartbeat.intervalSec * 1000;
   if (agent.last_heartbeat_at) {
     const age = Date.now() - new Date(agent.last_heartbeat_at).getTime();
-    if (age < 2 * intervalMs) return;
+    // Skip if the last heartbeat was recent AND it succeeded — a recent failed
+    // heartbeat means the connection is cold and should be warmed immediately.
+    if (age < 2 * intervalMs && agent.heartbeat_status !== 'fail') return;
   }
   pingAgent(agent).catch(err => logger.warn('heartbeat: pre-warm failed', { agentId: agent.id, err: (err as Error).message }));
 }
