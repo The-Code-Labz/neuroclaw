@@ -140,13 +140,18 @@ function runSpawnImpl(req: SpawnRequest, asyncPick: boolean): SpawnResult | Prom
   //   3. inherit parent's model
   const triageText = req.taskDescription ?? req.description ?? '';
   const tierForSpawn = req.modelTier ?? 'auto';
+  // Global cross-provider triage for tiered spawns: the task difficulty drives
+  // model selection from the full pool (voidai + anthropic + ollama) rather than
+  // being locked to the parent agent's provider.
+  const useGlobalTriage = tierForSpawn !== 'pinned';
   const triageOpts = {
     text:        triageText,
-    provider:    parent.provider ?? 'voidai',
+    provider:    useGlobalTriage ? undefined : (parent.provider ?? 'voidai'),
     agentTier:   tierForSpawn,
     pinnedModel: parent.model ?? config.voidai.model,
     spawnDepth,
     agentId:     req.parentAgentId,
+    global:      useGlobalTriage,
   };
 
   if (asyncPick) {
@@ -201,7 +206,7 @@ function finalizeSpawn(
       req.parentAgentId,
       req.parentAgentId,
       expiresAt,
-      parent.provider ?? 'openai',
+      triage.resolvedProvider ?? parent.provider ?? 'openai',
       tierForSpawn,
     );
 

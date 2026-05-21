@@ -30,8 +30,8 @@ Respond with ONLY the JSON object — no prose, no code fences.`;
 
 function pickClassifierModel(): string | null {
   if (config.triage.llmModel) return config.triage.llmModel;
-  // Cheapest deterministic low-tier model from the catalog.
-  const lows = listCatalog({ provider: 'voidai', tier: 'low' });
+  // Cheapest deterministic low-tier chat model from the catalog.
+  const lows = listCatalog({ provider: 'voidai', tier: 'low', chatCapable: true });
   if (lows.length === 0) return null;
   return lows[0].model_id;
 }

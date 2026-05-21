@@ -110,36 +110,77 @@ export function classifyComplexity(text: string, opts: { skipCache?: boolean } =
 
 // ── Tier → model resolver ───────────────────────────────────────────────────
 
+// Provider priority for global cross-provider triage. Lower number = preferred first.
+// voidai leads (primary paid API), then anthropic (curated 3-model pool), then
+// codex (ChatGPT subscription), then ollama (local), then everything else.
+const PROVIDER_PRIORITY: Record<string, number> = {
+  voidai:     0,
+  ollama:     1,
+  anthropic:  2,
+  codex:      3,
+  venice:     4,
+  openrouter: 5,
+  'kimi-api': 6,
+  'gemini-api': 7,
+  gemini:     8,
+};
+
+function providerPriority(provider: string): number {
+  return PROVIDER_PRIORITY[provider] ?? 99;
+}
+
 export interface ResolveOpts {
   provider?:  string;
   preferred?: string;     // user-pinned model on the agent (if model_tier='pinned')
+  global?:    boolean;    // search all providers; return resolvedProvider alongside model
+}
+
+export interface ModelResolution {
+  model:            string | null;
+  resolvedProvider: string;
 }
 
 /**
  * Pick a concrete model id for a tier from the live catalog.
- * Strategy: prefer non-overridden auto-classified models in the requested tier;
- * deterministic ordering (alphabetical) so the same task always picks the same
- * model unless catalog changes.
+ *
+ * global=true (or no provider): cross-provider pool — picks the best chat-capable
+ * model in the tier by provider priority (voidai > anthropic > codex > ollama).
+ * The resolved provider is returned so callers (e.g. the spawner) can wire up
+ * the correct API client.
+ *
+ * provider scoped: legacy behaviour — stays within the given provider.
  */
-export function resolveModelForTier(tier: ModelTier, opts: ResolveOpts = {}): string | null {
-  const provider = opts.provider ?? 'voidai';
-  const candidates = listCatalog({ provider, tier });
-  if (candidates.length === 0) {
-    // Fallback: if requested tier is empty, walk down (high → mid → low) then up
-    const order: ModelTier[] = tier === 'high' ? ['high', 'mid', 'low']
-                              : tier === 'mid'  ? ['mid', 'low', 'high']
-                              :                   ['low', 'mid', 'high'];
-    for (const t of order) {
-      const fallback = listCatalog({ provider, tier: t });
-      if (fallback.length > 0) {
-        logger.warn('triage: requested tier empty, using fallback', { requested: tier, used: t, model: fallback[0].model_id });
-        return fallback[0].model_id;
+export function resolveModelForTier(tier: ModelTier, opts: ResolveOpts = {}): ModelResolution {
+  const tierOrder: ModelTier[] = tier === 'high' ? ['high', 'mid', 'low']
+                                : tier === 'mid'  ? ['mid', 'low', 'high']
+                                :                   ['low', 'mid', 'high'];
+
+  if (opts.global || !opts.provider) {
+    // Cross-provider: query all configured providers, sort by priority.
+    for (const t of tierOrder) {
+      const rows = listCatalog({ tier: t, chatCapable: true });
+      if (rows.length > 0) {
+        rows.sort((a, b) => {
+          const diff = providerPriority(a.provider) - providerPriority(b.provider);
+          return diff !== 0 ? diff : a.model_id.localeCompare(b.model_id);
+        });
+        if (t !== tier) logger.warn('triage: tier empty in global pool, using fallback', { requested: tier, used: t, model: rows[0].model_id });
+        return { model: rows[0].model_id, resolvedProvider: rows[0].provider };
       }
     }
-    return opts.preferred ?? null;
+    return { model: opts.preferred ?? null, resolvedProvider: 'voidai' };
   }
-  // Prefer the alphabetically-first; deterministic and stable.
-  return candidates[0].model_id;
+
+  // Provider-scoped resolution.
+  const provider = opts.provider;
+  for (const t of tierOrder) {
+    const rows = listCatalog({ provider, tier: t, chatCapable: true });
+    if (rows.length > 0) {
+      if (t !== tier) logger.warn('triage: requested tier empty, using fallback', { requested: tier, used: t, model: rows[0].model_id, provider });
+      return { model: rows[0].model_id, resolvedProvider: provider };
+    }
+  }
+  return { model: opts.preferred ?? null, resolvedProvider: provider };
 }
 
 // ── Combined entry point ────────────────────────────────────────────────────
@@ -152,6 +193,7 @@ export interface PickModelOpts {
   spawnDepth?: number;    // 0 = top-level agent, 1 = first sub-agent, ...
   sessionId?: string;     // for budget guard
   agentId?:   string;     // for telemetry
+  global?:    boolean;    // cross-provider triage (spawner uses this)
 }
 
 /**
@@ -190,11 +232,12 @@ export function checkBudget(sessionId: string | undefined): BudgetCheck {
 }
 
 export interface PickModelResult {
-  model:           string | null;
-  tier:            ModelTier | 'pinned';
-  triaged:         boolean;       // true when we ran the heuristic classifier
-  decision?:       TriageDecision;
-  depthPenalty?:   { from: ModelTier; to: ModelTier; depth: number };
+  model:             string | null;
+  tier:              ModelTier | 'pinned';
+  triaged:           boolean;       // true when we ran the heuristic classifier
+  decision?:         TriageDecision;
+  depthPenalty?:     { from: ModelTier; to: ModelTier; depth: number };
+  resolvedProvider?: string;        // set when global=true; provider the model belongs to
 }
 
 /**
@@ -216,7 +259,7 @@ export function applyDepthPenalty(tier: ModelTier, spawnDepth: number): { tier: 
 }
 
 export interface PickModelResultExtended extends PickModelResult {
-  llmEscalated?: boolean;
+  llmEscalated?:   boolean;
   budgetDowngrade?: { from: ModelTier; to: ModelTier; reason: string };
 }
 
@@ -245,8 +288,8 @@ export function pickModel(opts: PickModelOpts): PickModelResult {
     }
   }
 
-  const model = resolveModelForTier(tier, { provider: opts.provider, preferred: opts.pinnedModel });
-  return { model, tier, triaged: opts.agentTier === 'auto', decision, depthPenalty };
+  const resolution = resolveModelForTier(tier, { provider: opts.provider, preferred: opts.pinnedModel, global: opts.global });
+  return { model: resolution.model, tier, triaged: opts.agentTier === 'auto', decision, depthPenalty, resolvedProvider: resolution.resolvedProvider };
 }
 
 /**
@@ -300,6 +343,6 @@ export async function pickModelAsync(opts: PickModelOpts): Promise<PickModelResu
     tier = newTier;
   }
 
-  const model = resolveModelForTier(tier, { provider: opts.provider, preferred: opts.pinnedModel });
-  return { model, tier, triaged: true, decision, depthPenalty, llmEscalated, budgetDowngrade };
+  const resolution = resolveModelForTier(tier, { provider: opts.provider, preferred: opts.pinnedModel, global: opts.global });
+  return { model: resolution.model, tier, triaged: true, decision, depthPenalty, llmEscalated, budgetDowngrade, resolvedProvider: resolution.resolvedProvider };
 }

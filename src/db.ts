@@ -808,6 +808,11 @@ function runMigrations(database: Database.Database): void {
   'ALTER TABLE sessions ADD COLUMN source TEXT',
   'ALTER TABLE sessions ADD COLUMN archived_at TEXT',
   'ALTER TABLE sessions ADD COLUMN archived_message_count INTEGER DEFAULT 0',
+
+  // kimi-api provider: chat_capable flag on model_catalog lets triage skip
+  // embedding-only or non-chat models (default 1 = chat-capable so existing
+  // rows stay valid without a data migration).
+  'ALTER TABLE model_catalog ADD COLUMN chat_capable INTEGER NOT NULL DEFAULT 1',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }

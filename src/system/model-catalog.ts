@@ -180,12 +180,11 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
 }
 
 async function refreshVoidAi(): Promise<{ added: number; updated: number; missing: number }> {
-  // Curated to the two triage models: gpt-5.5 (high) and gpt-5.4-mini (low).
-  // The live VoidAI /v1/models endpoint includes hundreds of models (TTS, image,
-  // embedding, Gemini variants, etc.) that we do not want in the triage pool.
-  // Hardcoding keeps the pool deterministic and avoids the non-chat pollution
-  // problem entirely for this provider.
-  const ids = ['gpt-5.5', 'gpt-5.4-mini'];
+  // Curated triage pool. Hardcoded to keep it deterministic and avoid the
+  // non-chat pollution from VoidAI's live /v1/models endpoint.
+  // Tier layout: claude-opus-4-7 = high (default), gpt-5.5 = high (fallback),
+  // gpt-5.4-mini = low.
+  const ids = ['claude-opus-4-7', 'gpt-5.5', 'gpt-5.4-mini'];
   return upsertSeen('voidai', ids);
 }
 
