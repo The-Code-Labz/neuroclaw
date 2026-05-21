@@ -254,6 +254,15 @@ const Channels = () => {
     refresh();
   };
 
+  const toggleRouteAutoReply = async (routeId, current) => {
+    await fetch(`/api/discord/routes/${routeId}`, {
+      method: 'PATCH', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ auto_reply: !current }),
+    });
+    refresh();
+  };
+
   const loadGuilds = React.useCallback(async (botId) => {
     setGuildErr(prev => ({ ...prev, [botId]: null }));
     try {
@@ -480,6 +489,13 @@ const Channels = () => {
                     <input type="checkbox" checked={!!r.require_mention} onChange={() => toggleRouteRequireMention(r.id, !!r.require_mention)} style={{ width: 'auto' }}/>
                     <span className="muted">mention-only</span>
                   </label>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 4, fontSize: 10 }} title="Bot replies to all messages in this channel without an @mention, regardless of guild auto-reply settings.">
+                    <input type="checkbox" checked={!!r.auto_reply} onChange={() => toggleRouteAutoReply(r.id, !!r.auto_reply)} style={{ width: 'auto' }}/>
+                    <span className="muted">auto-reply</span>
+                  </label>
+                  {!!r.auto_reply && !!r.require_mention && (
+                    <span style={{ fontSize: 9, color: 'var(--warning, #f59e0b)' }} title="auto-reply overrides mention-only — bot will respond without @mention">⚠ conflict</span>
+                  )}
                   <button className="nc-btn ghost" style={{ fontSize: 10, color: 'var(--danger)' }} onClick={() => deleteRoute(r.id)}>×</button>
                 </div>
               ))}
