@@ -5,6 +5,7 @@ import dotenv from 'dotenv';
 import { getDb } from '../db';
 import { resetClient } from '../agent/openai-client';
 import { resetAnthropicClient } from '../agent/anthropic-client';
+import { resetKimiApiClient } from '../agent/kimi-api-client';
 import { logger } from '../utils/logger';
 
 // Subscribers (dashboard SSE connections) listen on this emitter
@@ -61,6 +62,7 @@ export function startConfigWatcher(): void {
         syncConfigToDb();
         resetClient();           // force new OpenAI client with updated key
         resetAnthropicClient(); // force new Anthropic client with updated key
+        resetKimiApiClient();   // force new Kimi Code API client with updated key
         configEvents.emit('change');
         logger.info('.env changed — config reloaded and client reset');
       }
