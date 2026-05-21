@@ -658,6 +658,8 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   //   - guild is opted in via auto_reply_guilds → bot replies without @mention
   //   - UNLESS this specific channel has a route with require_mention=1
   //     (carve-out for shared servers where multiple bots co-exist)
+  //   - OR this specific channel has auto_reply=1 → bot replies without @mention
+  //     regardless of guild settings (channel "owns" replies; DMs excluded)
   const guildAutoReply   = !!msg.guildId && bot.autoReplyGuilds.has(msg.guildId);
   const channelOverride  = channelRoute?.requireMention === true;
   const channelAutoReply = !!msg.guildId && channelRoute?.autoReply === true;
