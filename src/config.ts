@@ -292,9 +292,20 @@ export const config = {
   },
   get ollama() {
     return {
-      baseURL: process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434/v1',
-      model:   process.env.OLLAMA_MODEL?.trim()   || 'llama3.2',
-      enabled: true, // no key required; offline server fails at chat time
+      baseURL:      process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434/v1',
+      model:        process.env.OLLAMA_MODEL?.trim()   || 'llama3.2',
+      enabled:      true, // no key required; offline server fails at chat time
+      // Set OLLAMA_TOOLS_ENABLED=false to strip the tools array from requests.
+      // Useful for local models that don't support function calling and fail
+      // with premature close when they receive a tools payload.
+      toolsEnabled: process.env.OLLAMA_TOOLS_ENABLED !== 'false',
+      retryMax:     parseInt(process.env.OLLAMA_RETRY_MAX     ?? '2',    10),
+      retryBaseMs:  parseInt(process.env.OLLAMA_RETRY_BASE_MS ?? '1500', 10),
+      // Ollama defaults to a small context window (2048–4096 tokens). Tool schemas
+      // alone can consume that budget before the model reads the user prompt.
+      // 16384 gives most modern models room for system prompt + tools + history.
+      // Set to 0 to let Ollama use its own default.
+      numCtx:       parseInt(process.env.OLLAMA_NUM_CTX       ?? '16384', 10),
     };
   },
   get claude() {
@@ -481,6 +492,14 @@ export const config = {
       cliCommand:       process.env.KIMI_CLI_COMMAND?.trim()                   || 'kimi',
       timeoutMs:        parseInt(process.env.KIMI_TIMEOUT_MS        ?? '900000', 10),
       concurrencyLimit: parseInt(process.env.KIMI_CONCURRENCY_LIMIT ?? '1',      10),
+    };
+  },
+  get kimiApi() {
+    return {
+      apiKey:  process.env.KIMI_API_KEY?.trim()      ?? '',
+      baseURL: process.env.KIMI_API_BASE_URL?.trim() || 'https://api.kimi.com/coding/v1',
+      model:   process.env.KIMI_API_MODEL?.trim()    || 'kimi-for-coding',
+      enabled: !!(process.env.KIMI_API_KEY?.trim()),
     };
   },
   get opencode() {
