@@ -3878,7 +3878,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // OUT of the message body (which would balloon context and re-stream on
     // every turn) while still making them reachable by MCP parsers like
     // docuflow that accept base64.
-    const documentDescriptors: Array<{ id: string; name: string; mime: string; size: number }> = [];
+    const documentDescriptors: Array<{ id: string; name: string; mime: string; size: number; isLarge: boolean }> = [];
     const documentRegistrationErrors: string[] = [];
     if (documents.length > 0) {
       const { registerAttachment } = await import('../system/attachment-registry');

@@ -1,4 +1,4 @@
-import { getBgClient as getClient } from '../agent/openai-client';
+import { getClient } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';

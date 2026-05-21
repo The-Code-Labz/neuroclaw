@@ -160,6 +160,28 @@ export async function resolveVeniceApiKeyFromBroker(): Promise<void> {
   logger.debug('broker: VENICE_API_KEY not found in broker; Venice stays disabled unless set in .env');
 }
 
+export async function resolveN8nConfig(): Promise<{ baseUrl: string; apiKey: string }> {
+  if (!process.env.N8N_API_KEY?.trim()) {
+    const candidates = ['N8N_API_KEY', 'SHARED_N8N_API_KEY'];
+    for (const name of candidates) {
+      try {
+        const val = await getStorage().getValue(name);
+        if (val?.trim()) {
+          process.env.N8N_API_KEY = val.trim();
+          logger.info(`broker: resolved N8N API key from ${name}`);
+          break;
+        }
+      } catch (err) {
+        logger.warn('broker: error reading N8N API key candidate', { name, err: (err as Error).message });
+      }
+    }
+  }
+  return {
+    baseUrl: process.env.N8N_BASE_URL?.trim() || 'http://localhost:5678',
+    apiKey:  process.env.N8N_API_KEY?.trim()  || '',
+  };
+}
+
 export function initBrokerHmacKey(): { source: 'env' | 'file' | 'generated' } {
   if (isTokenKeyInitialised()) return { source: 'env' };
 

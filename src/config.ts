@@ -469,6 +469,35 @@ export const config = {
       apiKey:  process.env.N8N_API_KEY?.trim()  || '',
     };
   },
+  get kilo() {
+    return {
+      cliCommand:       process.env.KILO_CLI_COMMAND?.trim()                   || 'kilo',
+      timeoutMs:        parseInt(process.env.KILO_TIMEOUT_MS        ?? '900000', 10),
+      concurrencyLimit: parseInt(process.env.KILO_CONCURRENCY_LIMIT ?? '1',      10),
+    };
+  },
+  get kimi() {
+    return {
+      cliCommand:       process.env.KIMI_CLI_COMMAND?.trim()                   || 'kimi',
+      timeoutMs:        parseInt(process.env.KIMI_TIMEOUT_MS        ?? '900000', 10),
+      concurrencyLimit: parseInt(process.env.KIMI_CONCURRENCY_LIMIT ?? '1',      10),
+    };
+  },
+  get opencode() {
+    return {
+      cliCommand:       process.env.OPENCODE_CLI_COMMAND?.trim()                   || 'opencode',
+      timeoutMs:        parseInt(process.env.OPENCODE_TIMEOUT_MS        ?? '900000', 10),
+      concurrencyLimit: parseInt(process.env.OPENCODE_CONCURRENCY_LIMIT ?? '1',      10),
+    };
+  },
+  get litellm() {
+    return {
+      apiKey:  process.env.LITELLM_API_KEY?.trim()  || '',
+      baseURL: process.env.LITELLM_BASE_URL?.trim() || 'http://localhost:4000/v1',
+      model:   process.env.LITELLM_MODEL?.trim()    || 'gpt-4o',
+      enabled: !!(process.env.LITELLM_API_KEY?.trim() || process.env.LITELLM_BASE_URL?.trim()),
+    };
+  },
   get kestra() {
     return {
       baseUrl: process.env.KESTRA_BASE_URL?.trim() || 'http://localhost:8080',
