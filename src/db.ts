@@ -499,6 +499,7 @@ function runMigrations(database: Database.Database): void {
     // specific channels back into mention-only behavior so the bots don't
     // talk over each other.
     'ALTER TABLE discord_channel_routes ADD COLUMN require_mention INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE discord_channel_routes ADD COLUMN auto_reply INTEGER NOT NULL DEFAULT 0',
 
     // v1.7: multi-bot Discord integration. Each row in discord_bots is a
     // separate gateway connection (its own bot token, its own identity).
@@ -1370,7 +1371,8 @@ export interface DiscordChannelRouteRow {
   bot_id:           string;
   channel_id:       string;
   agent_id:         string;
-  require_mention:  number;       // 0 or 1; overrides bot's auto_reply for this channel
+  require_mention:  number;       // 0 or 1
+  auto_reply:       number;       // 0 or 1
   created_at:       string;
 }
 
@@ -1447,26 +1449,38 @@ export function listDiscordRoutes(botId?: string): DiscordChannelRouteRow[] {
   return getDb().prepare('SELECT * FROM discord_channel_routes ORDER BY created_at DESC').all() as DiscordChannelRouteRow[];
 }
 
-export function upsertDiscordRoute(botId: string, channelId: string, agentId: string, requireMention?: boolean): DiscordChannelRouteRow {
-  const existing = getDb().prepare('SELECT * FROM discord_channel_routes WHERE bot_id = ? AND channel_id = ?').get(botId, channelId) as DiscordChannelRouteRow | undefined;
+export function upsertDiscordRoute(
+  botId: string, channelId: string, agentId: string,
+  requireMention?: boolean, autoReply?: boolean,
+): DiscordChannelRouteRow {
+  const existing = getDb().prepare(
+    'SELECT * FROM discord_channel_routes WHERE bot_id = ? AND channel_id = ?'
+  ).get(botId, channelId) as DiscordChannelRouteRow | undefined;
+
   if (existing) {
-    if (requireMention === undefined) {
-      getDb().prepare('UPDATE discord_channel_routes SET agent_id = ? WHERE id = ?').run(agentId, existing.id);
-    } else {
-      getDb().prepare('UPDATE discord_channel_routes SET agent_id = ?, require_mention = ? WHERE id = ?').run(agentId, requireMention ? 1 : 0, existing.id);
-    }
+    const sets: string[] = ['agent_id = ?'];
+    const args: unknown[] = [agentId];
+    if (requireMention !== undefined) { sets.push('require_mention = ?'); args.push(requireMention ? 1 : 0); }
+    if (autoReply !== undefined)      { sets.push('auto_reply = ?');      args.push(autoReply ? 1 : 0); }
+    args.push(existing.id);
+    getDb().prepare(`UPDATE discord_channel_routes SET ${sets.join(', ')} WHERE id = ?`).run(...args);
     return getDb().prepare('SELECT * FROM discord_channel_routes WHERE id = ?').get(existing.id) as DiscordChannelRouteRow;
   }
+
   const id = randomUUID();
   getDb().prepare(`
-    INSERT INTO discord_channel_routes (id, bot_id, channel_id, agent_id, require_mention)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(id, botId, channelId, agentId, requireMention ? 1 : 0);
+    INSERT INTO discord_channel_routes (id, bot_id, channel_id, agent_id, require_mention, auto_reply)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(id, botId, channelId, agentId, requireMention ? 1 : 0, autoReply ? 1 : 0);
   return getDb().prepare('SELECT * FROM discord_channel_routes WHERE id = ?').get(id) as DiscordChannelRouteRow;
 }
 
 export function setDiscordRouteRequireMention(routeId: string, requireMention: boolean): void {
   getDb().prepare('UPDATE discord_channel_routes SET require_mention = ? WHERE id = ?').run(requireMention ? 1 : 0, routeId);
+}
+
+export function setDiscordRouteAutoReply(routeId: string, autoReply: boolean): void {
+  getDb().prepare('UPDATE discord_channel_routes SET auto_reply = ? WHERE id = ?').run(autoReply ? 1 : 0, routeId);
 }
 
 export function deleteDiscordRoute(id: string): void {
