@@ -270,6 +270,12 @@ export const config = {
       enabled: !!(process.env.VENICE_API_KEY?.trim()),
     };
   },
+  get pollinations() {
+    return {
+      apiKey:  process.env.POLLINATIONS_API_KEY?.trim() || undefined,
+      baseUrl: process.env.POLLINATIONS_BASE_URL?.trim() || 'https://gen.pollinations.ai',
+    };
+  },
   get perplexity() {
     return {
       mcpUrl:  process.env.PERPLEXITY_MCP_URL?.trim() || 'http://127.0.0.1:7205/sse',
