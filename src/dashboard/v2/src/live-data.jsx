@@ -118,8 +118,10 @@ function mapAgent(a) {
         ? 'Gemini CLI'
         : a.provider === 'gemini-api'
           ? 'Gemini API'
-          : a.provider === 'openrouter'
-            ? 'OpenRouter'
+          : a.provider === 'kimi-api'
+            ? 'Kimi Code API'
+            : a.provider === 'openrouter'
+              ? 'OpenRouter'
       : a.provider === 'mcp'
         ? 'MCP-backed'
         : 'VoidAI';
@@ -615,6 +617,7 @@ async function refreshAll() {
       codex:       'var(--violet)',
       gemini:      '#4ade80',
       'gemini-api': '#4ade80',
+      'kimi-api':  '#f97316',
       openrouter:  '#fb923c',
       ollama:      '#a78bfa',
     };
@@ -625,6 +628,7 @@ async function refreshAll() {
       codex:       'Codex CLI',
       gemini:      'Gemini CLI',
       'gemini-api': 'Gemini API',
+      'kimi-api':  'Kimi Code API',
       openrouter:  'OpenRouter',
       ollama:      'Ollama',
     };

@@ -17,6 +17,7 @@ function providerLabel(p) {
     codex:       'Codex CLI',
     gemini:      'Gemini CLI',
     'gemini-api': 'Gemini API',
+    'kimi-api':  'Kimi Code API',
     openrouter:  'OpenRouter',
     ollama:      'Ollama',
   };
@@ -31,6 +32,7 @@ function providerColor(p) {
     codex:       'var(--violet)',
     gemini:      '#4ade80',
     'gemini-api': '#4ade80',
+    'kimi-api':  '#f97316',
     openrouter:  '#fb923c',
     ollama:      '#a78bfa',
   };
