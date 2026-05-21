@@ -185,6 +185,60 @@ const Chat = () => {
     }
   };
 
+  // Poll a background run and update the live bubble at bubbleIdx.
+  // Returns a cleanup function. Manages its own cancelled flag and pollTimer.
+  const startBackgroundPoll = (run, bubbleIdx, sessionId) => {
+    let cancelled = false;
+    let pollTimer = null;
+    let delay = 3000;
+
+    const poll = async () => {
+      if (cancelled) return;
+      let data;
+      try {
+        data = await window.NC_API.get('/api/runs/' + run.id);
+      } catch {
+        pollTimer = setTimeout(poll, 5000);
+        return;
+      }
+      if (cancelled) return;
+      const r = data && data.run;
+      if (!r) return;
+      if (['running', 'detached', 'paused'].includes(r.status)) {
+        // Rebuild activityLog from hive_mind events
+        const events = data.events || [];
+        const pending = {};
+        const newLog = [];
+        for (const e of events) {
+          let toolName = null;
+          try { if (e.metadata) toolName = JSON.parse(e.metadata).tool; } catch {}
+          if (e.action === 'tool_start' && toolName) {
+            newLog.push({ label: toolName, done: false });
+            (pending[toolName] = pending[toolName] || []).push(newLog.length - 1);
+          } else if (e.action === 'tool_end' && toolName && pending[toolName]?.length) {
+            newLog[pending[toolName].shift()].done = true;
+          }
+        }
+        setMessages(m => m.map((msg, i) => i === bubbleIdx ? {
+          ...msg,
+          body: r.partial_output || msg.body,
+          activity: r.current_activity || msg.activity,
+          ...(newLog.length > 0 ? { activityLog: newLog } : {}),
+        } : msg));
+        delay = Math.min(delay + 1000, 10000);
+        pollTimer = setTimeout(poll, delay);
+      } else {
+        // Terminal — reload canonical history.
+        window.NC_API.get('/api/sessions/' + sessionId + '/messages')
+          .then(rows2 => { if (!cancelled) setMessages(mapSessionRows(rows2)); })
+          .catch(() => {});
+      }
+    };
+
+    pollTimer = setTimeout(poll, delay);
+    return () => { cancelled = true; if (pollTimer) clearTimeout(pollTimer); };
+  };
+
   // Load built-in slash commands once on mount.
   React.useEffect(() => {
     window.NC_API.get('/api/commands').then(setBuiltinCmds).catch(() => {});
@@ -199,7 +253,6 @@ const Chat = () => {
       return;
     }
     let cancelled = false;
-    let pollTimer = null;
     setError(null);
 
     window.NC_API.get('/api/sessions/' + activeSession + '/messages')
@@ -230,40 +283,15 @@ const Chat = () => {
           }];
         });
 
-        let delay = 3000;
-        const poll = async () => {
-          if (cancelled) return;
-          let data;
-          try {
-            data = await window.NC_API.get('/api/runs/' + run.id);
-          } catch {
-            pollTimer = setTimeout(poll, 5000);
-            return;
-          }
-          if (cancelled) return;
-          const r = data && data.run;
-          if (!r) return;
-          if (['running', 'detached', 'paused'].includes(r.status)) {
-            setMessages(m => m.map((msg, i) => i === bubbleIdx ? {
-              ...msg,
-              body: r.partial_output || msg.body,
-              activity: r.current_activity || msg.activity,
-            } : msg));
-            delay = Math.min(delay + 1000, 10000); // 3s, backing off toward 10s
-            pollTimer = setTimeout(poll, delay);
-          } else {
-            // Terminal — reload canonical history (the finished message or the
-            // interrupted notice is now persisted).
-            window.NC_API.get('/api/sessions/' + activeSession + '/messages')
-              .then(rows2 => { if (!cancelled) setMessages(mapSessionRows(rows2)); })
-              .catch(() => {});
-          }
-        };
-        pollTimer = setTimeout(poll, delay);
+        const pollCleanup = startBackgroundPoll(run, bubbleIdx, activeSession);
+        return pollCleanup;
+      })
+      .then(pollCleanup => {
+        if (cancelled && pollCleanup) pollCleanup();
       })
       .catch(err => { if (!cancelled) setError(err.message); });
 
-    return () => { cancelled = true; if (pollTimer) clearTimeout(pollTimer); };
+    return () => { cancelled = true; };
   }, [activeSession]);
 
   // Auto-scroll to bottom while the user is sticky at the bottom. Keyed on
@@ -662,8 +690,29 @@ const Chat = () => {
       if (!terminal && currentSessionId) {
         const resumed = await attemptResume();
         if (!resumed) {
-          // Truly gone with no resumable state — just clean up the bubble.
-          setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+          // Truly gone with no resumable state — check for a background run to attach.
+          (async () => {
+            let rescuedRun = null;
+            try {
+              const runs = await window.NC_API.get('/api/runs?session=' + currentSessionId + '&limit=1');
+              const candidate = (runs || [])[0];
+              if (candidate && ['running', 'detached', 'paused'].includes(candidate.status)) {
+                rescuedRun = candidate;
+              }
+            } catch {}
+            if (rescuedRun) {
+              const bubbleIdx = liveRef.current;
+              setMessages(m => m.map((msg, i) => i === bubbleIdx ? {
+                ...msg,
+                streaming: true,
+                activity: rescuedRun.current_activity || 'working in the background',
+                activityLog: [{ label: 'reconnecting to background run…', done: false }],
+              } : msg));
+              startBackgroundPoll(rescuedRun, bubbleIdx, currentSessionId);
+            } else {
+              setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+            }
+          })();
         }
       }
     } catch (err) {
@@ -675,7 +724,29 @@ const Chat = () => {
         const resumed = await attemptResume();
         if (!resumed) {
           setError(err.message);
-          setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+          // Check for a background run to attach to before giving up.
+          (async () => {
+            let rescuedRun = null;
+            try {
+              const runs = await window.NC_API.get('/api/runs?session=' + currentSessionId + '&limit=1');
+              const candidate = (runs || [])[0];
+              if (candidate && ['running', 'detached', 'paused'].includes(candidate.status)) {
+                rescuedRun = candidate;
+              }
+            } catch {}
+            if (rescuedRun) {
+              const bubbleIdx = liveRef.current;
+              setMessages(m => m.map((msg, i) => i === bubbleIdx ? {
+                ...msg,
+                streaming: true,
+                activity: rescuedRun.current_activity || 'working in the background',
+                activityLog: [{ label: 'reconnecting to background run…', done: false }],
+              } : msg));
+              startBackgroundPoll(rescuedRun, bubbleIdx, currentSessionId);
+            } else {
+              setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+            }
+          })();
         }
       } else {
         setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
