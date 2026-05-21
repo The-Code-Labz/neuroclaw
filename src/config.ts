@@ -382,6 +382,9 @@ export const config = {
         baseURL: process.env.DEEPGRAM_BASE_URL?.trim() || 'https://api.deepgram.com/v1',
         model:   process.env.DEEPGRAM_MODEL?.trim()   || 'nova-3',
       },
+      hermes: {
+        ttsVoice: process.env.HERMES_TTS_VOICE?.trim() || 'default',
+      },
       // Hard cap on uploaded audio (transcription) and on text length (TTS) to avoid runaway spend.
       maxFileMb:    parseInt(process.env.AUDIO_MAX_MB        ?? '25',   10),
       maxTtsChars:  parseInt(process.env.AUDIO_MAX_TTS_CHARS ?? '4000', 10),
