@@ -336,6 +336,20 @@ app.get('/uploads/*', (c) => {
   return c.body(fs.readFileSync(abs) as unknown as ReadableStream);
 });
 
+// Public audio file serving — no auth token (URLs are UUID-based, unguessable).
+// Must be registered BEFORE registerApiRoutes to stay outside the /api/* auth middleware.
+const AUDIO_TMP_DIR = path.resolve(process.cwd(), 'tmp', 'audio');
+app.get('/api/audio/file/:filename', (c) => {
+  const filename = c.req.param('filename');
+  // Allow only <uuid>.mp3 — reject anything with path separators or unexpected chars.
+  if (!/^[a-zA-Z0-9_-]+\.mp3$/.test(filename)) return c.notFound();
+  const abs = path.join(AUDIO_TMP_DIR, filename);
+  if (!abs.startsWith(AUDIO_TMP_DIR) || !fs.existsSync(abs)) return c.notFound();
+  c.header('Content-Type', 'audio/mpeg');
+  c.header('Cache-Control', 'public, max-age=3600');
+  return c.body(fs.readFileSync(abs) as unknown as ReadableStream);
+});
+
 registerApiRoutes(app);
 
 // Streamable-HTTP MCP endpoint for external runtimes (Codex/Gemini CLI, etc).
