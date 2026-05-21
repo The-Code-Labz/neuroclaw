@@ -11,6 +11,7 @@ import { getOllamaClient } from './ollama-client';
 import { getVeniceClient } from './venice-client';
 import { getOpenRouterClient } from './openrouter-client';
 import { getHermesProxyClient } from './hermes-proxy-client';
+import { getKimiApiClient } from './kimi-api-client';
 import { getAnthropicClient } from './anthropic-client';
 import {
   streamClaudeCliChat,
@@ -235,6 +236,8 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getOllamaClient(),     key: 'ollama',     label: 'Ollama',     defaultModel: config.ollama.model };
     case 'hermes':
       return { client: getHermesProxyClient(), key: 'hermes', label: 'Hermes/Grok', defaultModel: config.hermes.model };
+    case 'kimi-api':
+      return { client: getKimiApiClient(),    key: 'kimi-api',   label: 'Kimi Code',  defaultModel: config.kimiApi.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
@@ -479,76 +482,117 @@ async function chatStreamOpenAI(
 
     const resolvedModel = resolveAgentModel(agentRecord, userMessage, providerHint, resolver.defaultModel);
     const llmClient = resolver.client;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let stream: any;
-    try {
-      const createParams: Record<string, unknown> = {
-        model:           resolvedModel,
-        messages:        history,
-        stream:          true,
-        stream_options:  { include_usage: true },
-        max_tokens:      maxTokensForModel(resolvedModel),
-        ...(tools.length > 0 ? { tools } : {}),
-      };
-      if (resolver.key === 'venice') {
-        // Venice prepends its own system prompt by default; suppress it so it
-        // does not clobber NeuroClaw's dynamically-rebuilt system prompt.
-        createParams.venice_parameters = { include_venice_system_prompt: false };
-      }
-      if (resolver.key === 'ollama') {
-        // Ollama (and many cloud-hosted Ollama instances) don't support the
-        // stream_options.include_usage OpenAI extension — passing it causes the
-        // server to close the stream prematurely ("Premature close"). Also drop
-        // max_tokens since Ollama exposes this as num_predict and the default
-        // value we compute can exceed some model context limits.
-        delete createParams.stream_options;
-        delete createParams.max_tokens;
-      }
-      stream = await llmClient.chat.completions.create(createParams as any);
-    } catch (llmErr) {
-      const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
-      const providerLabel = resolver.label;
-      const summary = `${providerLabel} error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
-      logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
-      logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
-      generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
-      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
-      throw llmErr;
-    }
+    // Per-attempt accumulators — declared outside the retry loop so the
+    // post-loop tool/text processing can read the final values.
     let realInputTokens:  number | null = null;
     let realOutputTokens: number | null = null;
-
     let textAccum = '';
     // Accumulate tool call chunks: index → { id, name, args }
-    const toolAcc: Record<number, { id: string; name: string; args: string }> = {};
+    let toolAcc: Record<number, { id: string; name: string; args: string }> = {};
     let finishReason: string | null = null;
 
-    for await (const chunk of stream) {
-      // Final chunk carries usage when stream_options.include_usage is true.
+    const ollamaMaxRetries = resolver.key === 'ollama' ? config.ollama.retryMax : 0;
+    let ollamaAttempt = 0;
+    let streamDone = false;
+
+    while (!streamDone) {
+      realInputTokens = null; realOutputTokens = null;
+      textAccum = ''; toolAcc = {}; finishReason = null;
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const usage = (chunk as any).usage;
-      if (usage) {
-        if (typeof usage.prompt_tokens === 'number')     realInputTokens  = usage.prompt_tokens;
-        if (typeof usage.completion_tokens === 'number') realOutputTokens = usage.completion_tokens;
+      let stream: any;
+      try {
+        const createParams: Record<string, unknown> = {
+          model:           resolvedModel,
+          messages:        history,
+          stream:          true,
+          stream_options:  { include_usage: true },
+          max_tokens:      maxTokensForModel(resolvedModel),
+          ...(tools.length > 0 ? { tools } : {}),
+        };
+        if (resolver.key === 'venice') {
+          // Venice prepends its own system prompt by default; suppress it so it
+          // does not clobber NeuroClaw's dynamically-rebuilt system prompt.
+          createParams.venice_parameters = { include_venice_system_prompt: false };
+        }
+        if (resolver.key === 'ollama') {
+          // Ollama doesn't support stream_options.include_usage — passing it causes
+          // the server to close the stream prematurely. Drop max_tokens too (Ollama
+          // uses num_predict; our computed value can exceed some model context limits).
+          // Expand num_ctx so system prompt + tool schemas + history fit without
+          // truncation (Ollama defaults to 2048–4096 which starves tool-heavy agents).
+          // Set OLLAMA_TOOLS_ENABLED=false to strip tools for local models that don't
+          // support function calling.
+          delete createParams.stream_options;
+          delete createParams.max_tokens;
+          if (!config.ollama.toolsEnabled) delete createParams.tools;
+          if (config.ollama.numCtx > 0) {
+            createParams.options = { num_ctx: config.ollama.numCtx };
+          }
+        }
+        stream = await llmClient.chat.completions.create(createParams as any);
+      } catch (llmErr) {
+        // Retry transient Ollama server errors (503 capacity, 502 bad gateway)
+        // before surfacing them — cloud endpoints fail under load.
+        if (
+          resolver.key === 'ollama' &&
+          llmErr instanceof OpenAI.InternalServerError &&
+          ollamaAttempt < ollamaMaxRetries
+        ) {
+          ollamaAttempt++;
+          logger.warn('Ollama server error, retrying', { attempt: ollamaAttempt, of: ollamaMaxRetries, status: llmErr.status, model: resolvedModel });
+          await new Promise(r => setTimeout(r, config.ollama.retryBaseMs * (2 ** (ollamaAttempt - 1))));
+          continue;
+        }
+        const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
+        const providerLabel = resolver.label;
+        const summary = `${providerLabel} error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
+        logger.error(summary, { httpStatus, requestId, model: resolvedModel, agentId });
+        logHive(action, summary, agentId, { model: resolvedModel, httpStatus, requestId, error: llmErrMsg }, activeRunId);
+        generation?.end({ output: '[error]', metadata: { error: llmErrMsg, httpStatus } });
+        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: llmErrMsg });
+        throw llmErr;
       }
 
-      const choice = chunk.choices[0];
-      if (choice?.finish_reason) finishReason = choice.finish_reason;
+      try {
+        for await (const chunk of stream) {
+          // Final chunk carries usage when stream_options.include_usage is true.
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const usage = (chunk as any).usage;
+          if (usage) {
+            if (typeof usage.prompt_tokens === 'number')     realInputTokens  = usage.prompt_tokens;
+            if (typeof usage.completion_tokens === 'number') realOutputTokens = usage.completion_tokens;
+          }
 
-      const textDelta = choice?.delta?.content ?? '';
-      if (textDelta) {
-        await onChunk(textDelta);
-        textAccum += textDelta;
-      }
+          const choice = chunk.choices[0];
+          if (choice?.finish_reason) finishReason = choice.finish_reason;
 
-      const toolDeltas = choice?.delta?.tool_calls;
-      if (toolDeltas) {
-        for (const td of toolDeltas) {
-          const idx = td.index ?? 0;
-          if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
-          if (td.id)                toolAcc[idx].id   = td.id;
-          if (td.function?.name)    toolAcc[idx].name  += td.function.name;
-          if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+          const textDelta = choice?.delta?.content ?? '';
+          if (textDelta) {
+            await onChunk(textDelta);
+            textAccum += textDelta;
+          }
+
+          const toolDeltas = choice?.delta?.tool_calls;
+          if (toolDeltas) {
+            for (const td of toolDeltas) {
+              const idx = td.index ?? 0;
+              if (!toolAcc[idx]) toolAcc[idx] = { id: '', name: '', args: '' };
+              if (td.id)                toolAcc[idx].id   = td.id;
+              if (td.function?.name)    toolAcc[idx].name  += td.function.name;
+              if (td.function?.arguments) toolAcc[idx].args += td.function.arguments;
+            }
+          }
+        }
+        streamDone = true;
+      } catch (streamErr) {
+        const msg = streamErr instanceof Error ? streamErr.message : '';
+        if (resolver.key === 'ollama' && msg === 'Premature close' && ollamaAttempt < ollamaMaxRetries) {
+          ollamaAttempt++;
+          logger.warn('Ollama premature close, retrying', { attempt: ollamaAttempt, of: ollamaMaxRetries, model: resolvedModel });
+          await new Promise(r => setTimeout(r, config.ollama.retryBaseMs * (2 ** (ollamaAttempt - 1))));
+        } else {
+          throw streamErr;
         }
       }
     }
