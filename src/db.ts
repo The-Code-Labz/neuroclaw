@@ -1239,6 +1239,51 @@ function seedDefaultData(database: Database.Database): void {
     'Easy project setup wizard for new NeuroClaw deployments', 'planned', null,
     JSON.stringify(['Interactive .env builder', 'One-command install', 'Health checks']),
     5);
+
+  // Sonar — Perplexity-backed research agent (seeded when session token present)
+  if (config.perplexity.enabled) {
+    const existingServer = database.prepare(
+      "SELECT id FROM mcp_servers WHERE name = 'perplexity-web'"
+    ).get() as { id: string } | undefined;
+
+    let serverId: string;
+    if (!existingServer) {
+      serverId = randomUUID();
+      database.prepare(
+        `INSERT INTO mcp_servers (id, name, url, transport, headers, enabled, status)
+         VALUES (?, ?, ?, ?, ?, 1, 'ok')`
+      ).run(serverId, 'perplexity-web', config.perplexity.mcpUrl, 'sse', '{}');
+      logger.info('Seeded perplexity-web MCP server');
+    } else {
+      serverId = existingServer.id;
+      // URL-only update — preserves operator-set headers, transport, enabled flag
+      database.prepare('UPDATE mcp_servers SET url = ? WHERE id = ?')
+        .run(config.perplexity.mcpUrl, serverId);
+    }
+
+    const sonarExists = database.prepare("SELECT id FROM agents WHERE name = 'Sonar'").get();
+    if (!sonarExists) {
+      database.prepare(`
+        INSERT INTO agents
+          (id, name, description, system_prompt, model, role, capabilities,
+           provider, mcp_server_id, mcp_tool_name, mcp_input_field)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(),
+        'Sonar',
+        'Web research via Perplexity — comprehensive answers with citations',
+        'You are Sonar, a research specialist powered by Perplexity. Answer questions with up-to-date web data and cite your sources.',
+        null,
+        'specialist',
+        JSON.stringify(['search', 'research', 'citations', 'web']),
+        'mcp',
+        serverId,
+        'perplexity_ask',
+        'query',
+      );
+      logger.info('Seeded Sonar agent (Perplexity-backed)');
+    }
+  }
 }
 
 // ── Agent CRUD ───────────────────────────────────────────────────────────────
