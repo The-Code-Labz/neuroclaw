@@ -273,7 +273,7 @@ export const config = {
   get pollinations() {
     return {
       apiKey:  process.env.POLLINATIONS_API_KEY?.trim() || undefined,
-      baseUrl: process.env.POLLINATIONS_BASE_URL?.trim() || 'https://gen.pollinations.ai',
+      baseURL: process.env.POLLINATIONS_BASE_URL?.trim() || 'https://gen.pollinations.ai',
     };
   },
   get perplexity() {
