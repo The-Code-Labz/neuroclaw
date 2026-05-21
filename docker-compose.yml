@@ -103,6 +103,27 @@ services:
       retries: 10
       start_period: 60s
 
+  perplexity-mcp:
+    image: node:22-alpine
+    container_name: nc-perplexity-mcp
+    restart: unless-stopped
+    environment:
+      PERPLEXITY_SESSION_TOKEN: ${PERPLEXITY_SESSION_TOKEN:-}
+      PERPLEXITY_CSRF_TOKEN: ${PERPLEXITY_CSRF_TOKEN:-}
+    command: >
+      sh -c "npx -y supergateway@3.4.3 --port 8000 --output-transport sse
+             -- npx -y perplexity-web-api-mcp@0.11.0"
+    ports:
+      - '127.0.0.1:7205:8000'
+    networks:
+      - nc-internal
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8000/sse"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
 volumes:
   infisical_db_data:
 
