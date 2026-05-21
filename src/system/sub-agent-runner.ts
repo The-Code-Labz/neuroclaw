@@ -17,7 +17,6 @@ import { triageSubAgentModel } from './sub-agent-triage';
 import { streamCodexCliChat }   from '../providers/codex-cli';
 import { streamClaudeCliChat }  from '../providers/claude-cli';
 import { getClient }            from '../agent/openai-client';
-import { getOllamaClient }      from '../agent/ollama-client';
 
 export interface RunSubAgentOptions {
   task:             string;
@@ -119,16 +118,8 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
     return result;
   }
 
-  // VoidAI, Gemini API, or Ollama (all OpenAI-compat)
-  let client;
-  if (triage.provider === 'ollama') {
-    client = getOllamaClient();
-  } else if (triage.provider === 'gemini-api') {
-    const { getGeminiClient } = await import('../agent/gemini-client');
-    client = getGeminiClient();
-  } else {
-    client = getClient();
-  }
+  // VoidAI (OpenAI-compat fallback)
+  const client = getClient();
   const messages = [
     { role: 'system' as const, content: systemPrompt },
     ...(ctx ? [{ role: 'user' as const, content: `Context:\n${ctx}` }] : []),

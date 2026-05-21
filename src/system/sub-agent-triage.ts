@@ -1,12 +1,18 @@
 // src/system/sub-agent-triage.ts
 // Keyword-scoring triage: resolves { provider, model, complexity } for a
-// sub-agent task. Three passes: (1) task type → provider, (2) depth signal
-// → complexity tier, (3) matrix lookup → concrete model string.
+// sub-agent task. Three passes: (1) task type → provider family based on
+// model strengths, (2) depth signal → complexity tier, (3) matrix lookup
+// → concrete model string.
+//
+// Provider selection uses model family strengths, not the calling agent's
+// provider — a VoidAI or Hermes agent gets the right specialist:
+//   code tasks    → codex   (GPT-5.x, code-optimized)
+//   reasoning     → claude-cli (Claude family, analytical strength)
+//   general/chat  → voidai  (Claude family via VoidAI, flexible fallback)
 
-import { config } from '../config';
 import { logger } from '../utils/logger';
 
-export type SubAgentProvider = 'codex' | 'claude-cli' | 'voidai' | 'ollama' | 'gemini-api';
+export type SubAgentProvider = 'codex' | 'claude-cli' | 'voidai';
 export type SubAgentComplexity = 'simple' | 'complex' | 'frontier';
 
 export interface SubAgentTriage {
@@ -18,7 +24,6 @@ export interface SubAgentTriage {
 // Pass 1 — task type keywords
 const CODE_KEYWORDS      = ['implement', 'code', 'write', 'fix', 'refactor', 'build', 'script', 'function', 'debug'];
 const REASONING_KEYWORDS = ['analyze', 'research', 'summarize', 'explain', 'review', 'compare', 'plan', 'investigate'];
-const GEMINI_KEYWORDS    = ['gemini', 'vision', 'multimodal', 'image analysis', 'visual'];
 
 // Pass 2 — complexity keywords
 const SIMPLE_KEYWORDS   = ['quick', 'brief', 'check', 'lookup', 'list', 'short'];
@@ -37,34 +42,25 @@ function resolveComplexity(text: string, override?: string): SubAgentComplexity 
   return 'simple';
 }
 
-function preferKimi(): boolean {
-  return config.subAgent.preferKimiFrontier;
-}
-
 // Pass 3 — model matrix
+// claude-cli and voidai both use Claude family models; voidai is the
+// general-purpose fallback when the task doesn't clearly signal code or reasoning.
 const MODEL_MATRIX: Record<SubAgentProvider, Record<SubAgentComplexity, string>> = {
-  codex:        { simple: 'gpt-5.4-mini', complex: 'gpt-5.4',         frontier: 'gpt-5.5'           },
-  'claude-cli': { simple: 'claude-haiku-4-5', complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4' },
-  voidai:       { simple: 'gpt-4.1',      complex: 'gpt-5.4',         frontier: 'gpt-5.5'           },
-  ollama:       { simple: 'kimi-k2:6',    complex: 'kimi-k2:6',       frontier: 'kimi-k2:6'         },
-  'gemini-api': { simple: 'gemini-2.5-flash', complex: 'gemini-2.5-pro', frontier: 'gemini-2.5-pro' },
+  codex:        { simple: 'gpt-5.4-mini',            complex: 'gpt-5.4',            frontier: 'gpt-5.5'             },
+  'claude-cli': { simple: 'claude-haiku-4-5-20251001', complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4-7'     },
+  voidai:       { simple: 'claude-haiku-4-5-20251001', complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4-7'     },
 };
 
 export function triageSubAgentModel(
   taskText: string,
   priorityOverride?: string,
 ): SubAgentTriage {
-  // Pass 1: provider
+  // Pass 1: route to the provider family best suited to the task type.
   const codeScore      = score(taskText, CODE_KEYWORDS);
   const reasoningScore = score(taskText, REASONING_KEYWORDS);
 
   let provider: SubAgentProvider;
-  const geminiScore = score(taskText, GEMINI_KEYWORDS);
-  if (taskText.toLowerCase().includes('kimi') || taskText.toLowerCase().includes('ollama')) {
-    provider = 'ollama';
-  } else if (geminiScore > 0 && config.geminiApi.apiKey) {
-    provider = 'gemini-api';
-  } else if (codeScore > reasoningScore) {
+  if (codeScore > reasoningScore) {
     provider = 'codex';
   } else if (reasoningScore > 0) {
     provider = 'claude-cli';
@@ -74,13 +70,6 @@ export function triageSubAgentModel(
 
   // Pass 2: complexity
   const complexity = resolveComplexity(taskText, priorityOverride);
-
-  // Frontier fallback: prefer Kimi or fall back on unavailability
-  if (complexity === 'frontier' && preferKimi()) {
-    if (provider === 'claude-cli' || provider === 'voidai') {
-      provider = 'ollama';
-    }
-  }
 
   const model = MODEL_MATRIX[provider][complexity];
   logger.debug('sub-agent triage', { provider, model, complexity, codeScore, reasoningScore });
