@@ -31,7 +31,7 @@ PORT      = int(os.getenv("GEMINI_WEB_AGENT_PORT", "7111"))
 HEADLESS  = os.getenv("GEMINI_HEADLESS", "true").lower() != "false"
 
 _AGENT_DIR       = os.path.dirname(os.path.abspath(__file__))
-PROFILE_DIR      = os.getenv("GEMINI_PROFILE_DIR")      or os.path.join(_AGENT_DIR, "profile")
+PROFILE_DIR      = os.getenv("GEMINI_PROFILE_DIR")      or "/root/.config/google-chrome"
 IMAGE_OUTPUT_DIR = os.getenv("GEMINI_IMAGE_OUTPUT_DIR") or os.path.join(_AGENT_DIR, "outputs", "images")
 AUDIO_OUTPUT_DIR = os.getenv("GEMINI_AUDIO_OUTPUT_DIR") or os.path.join(_AGENT_DIR, "outputs", "audio")
 
