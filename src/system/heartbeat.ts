@@ -6,9 +6,10 @@
 // keeps everything hot so the first turn pays the same cost as the tenth.
 //
 // Provider rules:
-//   - VoidAI / OpenAI agents → ping via OpenAI client. Cheap (~6 in / 1 out).
+//   - VoidAI / OpenAI agents → ping via Pollinations AI (free, OpenAI-compatible).
 //   - Anthropic-API agents   → ping via Anthropic SDK. Cheap.
 //   - Venice agents          → ping via Venice client (OpenAI-compatible).
+//   - Kimi-API agents        → ping via Kimi API client.
 //   - Claude-CLI agents      → SKIPPED by default (would burn subscription
 //                              quota every interval). Set HEARTBEAT_SKIP_CLAUDE_CLI=false to override.
 //   - Codex/Gemini CLI agents → skipped by default for subscription quota.
@@ -317,19 +318,20 @@ export function clearHeartbeatModelCache(): void {
 }
 
 function pickModelFor(agent: AgentRecord): string {
-  // When heartbeat-rerouting OpenRouter agents through VoidAI, pick a cheap
-  // VoidAI model so we don't try to send an OpenRouter model ID to the
-  // OpenAI-compatible endpoint (which would 404).
   if (agent.provider === 'openrouter' && config.heartbeat.openrouterViaVoidai) {
     return pickCheapModel('voidai');
   }
-  // Venice has its own client — use Venice model cache, not VoidAI.
   if (agent.provider === 'venice') {
     if (cachedCheapVeniceModel) return cachedCheapVeniceModel;
     cachedCheapVeniceModel = firstAvailable('venice', PREFERRED_VENICE) ?? HEARTBEAT_CHEAP_VENICE_FALLBACK;
     return cachedCheapVeniceModel;
   }
-  return pickCheapModel(agent.provider ?? 'voidai');
+  // Providers with dedicated pickCheapModel branches keep their own model selection.
+  // openai, hermes, and any unknown provider fall to Pollinations.
+  if (agent.provider === 'anthropic' || agent.provider === 'openrouter' || agent.provider === 'ollama') {
+    return pickCheapModel(agent.provider);
+  }
+  return pickCheapModel('pollinations');
 }
 
 // Hard timeout per heartbeat ping so a hanging provider doesn't hold the
@@ -393,9 +395,9 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
   } else {
-    // OpenAI / VoidAI path (also covers anthropic agents routed through the
-    // OpenAI-compatible endpoint, and OpenRouter when rerouting is enabled).
-    result = await pingViaOpenAi(model);
+    // Pollinations path — free OpenAI-compatible endpoint, keeps VoidAI quota
+    // for real agent work. Covers openai/hermes/unknown-provider agents.
+    result = await pingViaPollinations(model);
   }
 
   const latencyMs = Date.now() - t0;
