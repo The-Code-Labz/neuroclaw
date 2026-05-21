@@ -134,11 +134,15 @@ async function detectAndServeImages(
   if (pathMatch) {
     const absPath = pathMatch[1].trim();
     try {
-      if (fs.existsSync(absPath)) {
-        const ext      = path.extname(absPath).slice(1).toLowerCase() || 'png';
+      const resolvedPath = path.resolve(absPath);
+      const allowedRoot  = process.cwd();
+      if (!resolvedPath.startsWith(allowedRoot + path.sep) && !resolvedPath.startsWith(allowedRoot + '/')) {
+        logger.warn('chatStreamMcp: refusing image path outside project directory', { absPath: resolvedPath });
+      } else if (fs.existsSync(resolvedPath)) {
+        const ext      = path.extname(resolvedPath).slice(1).toLowerCase() || 'png';
         const filename = `${Date.now()}-${randomUUID()}.${ext}`;
         fs.mkdirSync(uploadDir, { recursive: true });
-        fs.copyFileSync(absPath, path.join(uploadDir, filename));
+        fs.copyFileSync(resolvedPath, path.join(uploadDir, filename));
         const publicUrl = `/uploads/chat/${safeSession}/${filename}`;
         const descMatch = /^description:\s*(.+)$/im.exec(out);
         const alt       = descMatch ? descMatch[1].trim() : 'generated image';
