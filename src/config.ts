@@ -284,7 +284,7 @@ export const config = {
   },
   get veniceImage() {
     return {
-      mcpUrl:  process.env.VENICE_IMAGE_MCP_URL?.trim() || 'http://127.0.0.1:7206',
+      mcpUrl:  process.env.VENICE_IMAGE_MCP_URL?.trim() || 'http://127.0.0.1:7206/mcp',
       enabled: !!(process.env.VENICE_SESSION_TOKEN?.trim()),
     };
   },
@@ -512,6 +512,14 @@ export const config = {
       baseURL: process.env.KIMI_API_BASE_URL?.trim() || 'https://api.kimi.com/coding/v1',
       model:   process.env.KIMI_API_MODEL?.trim()    || 'kimi-for-coding',
       enabled: !!(process.env.KIMI_API_KEY?.trim()),
+    };
+  },
+  get kimiCloud() {
+    return {
+      apiKey:  process.env.KIMI_CLOUD_API_KEY?.trim()      ?? '',
+      baseURL: process.env.KIMI_CLOUD_BASE_URL?.trim() || 'https://api.moonshot.cn/v1',
+      model:   process.env.KIMI_CLOUD_MODEL?.trim()    || 'moonshot-v1-128k',
+      enabled: !!(process.env.KIMI_CLOUD_API_KEY?.trim()),
     };
   },
   get opencode() {
