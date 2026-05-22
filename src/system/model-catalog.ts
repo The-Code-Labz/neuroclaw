@@ -181,12 +181,22 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
 }
 
 async function refreshVoidAi(): Promise<{ added: number; updated: number; missing: number }> {
-  // Curated triage pool. Hardcoded to keep it deterministic and avoid the
-  // non-chat pollution from VoidAI's live /v1/models endpoint.
-  // Tier layout: claude-opus-4-7 = high (default), gpt-5.5 = high (fallback),
-  // gpt-5.4-mini = low.
-  const ids = ['claude-opus-4-7', 'gpt-5.5', 'gpt-5.4-mini'];
-  return upsertSeen('voidai', ids);
+  let modelIds: string[] = [];
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getClient().models.list();
+    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const allIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean) as string[];
+    // Strip non-chat models (TTS, image-gen, embeddings, moderation) so they
+    // never appear in the agent model picker or triage pool.
+    modelIds = allIds.filter(isChatCapable);
+  } catch (err) {
+    logger.warn('model-catalog: VoidAI /v1/models failed', { error: (err as Error).message });
+    // Fallback so the catalog isn't left empty on a transient error.
+    modelIds = ['claude-opus-4-7', 'gpt-5.5', 'gpt-5.4-mini', 'gpt-4.1-mini', 'gpt-4o-mini'];
+  }
+  return upsertSeen('voidai', modelIds);
 }
 
 async function refreshAnthropic(): Promise<{ added: number; updated: number; missing: number }> {
