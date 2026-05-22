@@ -6,7 +6,7 @@
 // keeps everything hot so the first turn pays the same cost as the tenth.
 //
 // Provider rules:
-//   - VoidAI / OpenAI agents → ping via Pollinations AI (free, OpenAI-compatible).
+//   - VoidAI / OpenAI agents → ping via VoidAI directly (cheap 1-token model).
 //   - Anthropic-API agents   → ping via Anthropic SDK. Cheap.
 //   - Venice agents          → ping via Venice client (OpenAI-compatible).
 //   - Kimi-API agents        → ping via Kimi API client.
@@ -327,11 +327,11 @@ function pickModelFor(agent: AgentRecord): string {
     return cachedCheapVeniceModel;
   }
   // Providers with dedicated pickCheapModel branches keep their own model selection.
-  // openai, hermes, and any unknown provider fall to Pollinations.
   if (agent.provider === 'anthropic' || agent.provider === 'openrouter' || agent.provider === 'ollama') {
     return pickCheapModel(agent.provider);
   }
-  return pickCheapModel('pollinations');
+  // openai, hermes, and any unknown provider ping via VoidAI directly.
+  return pickCheapModel('voidai');
 }
 
 // Hard timeout per heartbeat ping so a hanging provider doesn't hold the
@@ -395,9 +395,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
   } else {
-    // Pollinations path — free OpenAI-compatible endpoint, keeps VoidAI quota
-    // for real agent work. Covers openai/hermes/unknown-provider agents.
-    result = await pingViaPollinations(model);
+    // VoidAI direct ping — covers openai/hermes/unknown-provider agents.
+    result = await pingViaOpenAi(model);
   }
 
   const latencyMs = Date.now() - t0;
