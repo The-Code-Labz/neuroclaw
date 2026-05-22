@@ -1,4 +1,4 @@
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { getDb } from '../db';
@@ -52,7 +52,7 @@ export async function update(input: UserProfilerInput): Promise<void> {
     const model = config.voidai.decomposerModel ?? config.voidai.model;
     let dimensions: UserDimension[] = [];
     try {
-      const resp = await getClient().chat.completions.create({
+      const resp = await getBgClient().chat.completions.create({
         model,
         response_format: { type: 'json_object' },
         messages: [

@@ -20,7 +20,7 @@ import { randomUUID } from 'crypto';
 import path from 'path';
 import { EventEmitter } from 'events';
 import { mintAgentToken } from '../broker/agentToken';
-import { initBrokerHmacKey } from '../broker/bootstrap';
+import { initBrokerHmacKey, handleSecretRotation } from '../broker/bootstrap';
 import {
   loadManifest, findManifestForEntrypoint,
   type McpSecretManifest,
@@ -178,6 +178,11 @@ export async function stopMcp(name: string): Promise<void> {
 }
 
 export async function notifyRotation(rotatedSecret: string): Promise<void> {
+  // Re-inject known env-var-backed secrets (Kimi, Venice, VoidAI bg, etc.)
+  // before handling MCP subprocess restarts. The lazy API clients detect the
+  // updated process.env value on their next call via cached-key comparison.
+  await handleSecretRotation(rotatedSecret);
+
   const affected = [...liveMcps.values()].filter((r) => r.manifest.secrets.includes(rotatedSecret));
   if (affected.length === 0) {
     logger.info('mcp-spawn: rotation event with no live consumers', { secret: rotatedSecret });

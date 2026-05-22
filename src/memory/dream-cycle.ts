@@ -25,7 +25,7 @@ import { config } from '../config';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import {
   indexMemory, listMemoryIndex, attachVaultNote, type MemoryIndexRow,
 } from './memory-service';
@@ -165,7 +165,7 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
 
   const model = config.dream.model ?? config.memory.extractModel ?? config.voidai.model;
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getBgClient().chat.completions.create({
       model,
       max_tokens:      4000,
       temperature:     0.2,
@@ -322,7 +322,7 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
   const model = config.dream.model ?? config.memory.extractModel ?? config.voidai.model;
   const userMsg = JSON.stringify(input, null, 2);
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getBgClient().chat.completions.create({
       model,
       max_tokens:      3000,
       temperature:     0.3,

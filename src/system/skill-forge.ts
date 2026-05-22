@@ -1,4 +1,4 @@
-import { getClient } from '../agent/openai-client';
+import { getSkillForgeClient } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
@@ -44,12 +44,11 @@ function isNovel(description: string): boolean {
 interface GeneratedSkill { name: string; description: string; body: string }
 
 async function generate(context: string, sessionId: string, agentId?: string): Promise<boolean> {
-  const model = config.voidai.decomposerModel ?? config.voidai.model;
+  const model = config.voidai.skillForgeModel;
   let raw: string;
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getSkillForgeClient().chat.completions.create({
       model,
-      response_format: { type: 'json_object' },
       messages: [
         {
           role: 'system',
@@ -65,7 +64,8 @@ async function generate(context: string, sessionId: string, agentId?: string): P
       ],
       temperature: 0.3,
     });
-    raw = resp.choices[0]?.message?.content ?? '{}';
+    raw = (resp.choices[0]?.message?.content ?? '{}')
+      .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
   } catch (err) {
     logHive('skill_forge_failed', 'skill-forge: LLM API error', agentId,
       { reason: String(err), sessionId, errorType: 'api' });

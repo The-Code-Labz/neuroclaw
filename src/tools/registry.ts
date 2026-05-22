@@ -462,7 +462,7 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
   },
   {
     name:        'generate_image',
-    description: `Generate an image using xAI Grok Imagine via the Hermes proxy and display it inline in the chat.
+    description: `Generate an image using xAI Grok Imagine and display it inline in the chat.
 
 Use this tool when:
 - The user asks you to create, draw, generate, or visualize something.
@@ -470,7 +470,7 @@ Use this tool when:
 
 quality "standard" (default, ~5-10s): everyday generations. quality "hd" (~10-20s): detailed or high-fidelity requests.
 
-Requires: hermes proxy running (hermes proxy start --provider xai).`,
+Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KEY env var. No proxy required.`,
     schema: S.generateImageSchema,
     shape:  S.generateImageShape,
     gate:   gateHermes,

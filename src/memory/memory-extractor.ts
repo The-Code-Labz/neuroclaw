@@ -1,4 +1,4 @@
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { combineImportance, clamp01, type ImportanceComponents } from './memory-scorer';
@@ -163,7 +163,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   const model = config.memory.extractModel ?? config.voidai.model;
   let raw: string;
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getBgClient().chat.completions.create({
       model,
       max_tokens: 4000,
       temperature: 0.2,

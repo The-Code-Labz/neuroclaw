@@ -15,6 +15,7 @@ import path from 'path';
 import { logger } from '../utils/logger';
 import { initTokenKey, isTokenKeyInitialised } from './agentToken';
 import { setStorage, getStorage } from './storage';
+import { resetClient } from '../agent/openai-client';
 
 const ENV_KEY = 'NC_BROKER_HMAC_KEY';
 const KEY_FILE = path.resolve(process.cwd(), '.nc-broker-hmac-key');
@@ -105,87 +106,117 @@ export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'i
 }
 
 /**
- * Resolve the background VoidAI API key from the broker at startup.
+ * Central registry of every broker-managed env-var secret.
  *
- * Looks for `SHARED_VOIDAI_BG_KEY` (then `NEUROCLAW_VOIDAI_BG_KEY`) in broker
- * storage and injects the value into `process.env.VOIDAI_BG_API_KEY` so the
- * lazy `getBgClient()` picks it up on first call. No-ops if neither secret is
- * present (falls back to VOIDAI_BG_API_KEY from .env, or ultimately to the
- * primary key). Must be called after `initBrokerStorage()`.
+ * brokerNames: broker secret name candidates tried in order (first non-empty match wins).
+ * envVar:      the process.env key that receives the injected value.
+ *
+ * Startup rule:  env wins — skip if the var is already set in .env.
+ * Rotation rule: always overwrite — the broker is the source of truth after a rotation.
+ *
+ * To add a new secret: append an entry here. resolveAllSecretsFromBroker() and
+ * handleSecretRotation() both use this table — no other changes needed.
  */
-export async function resolveBgApiKeyFromBroker(): Promise<void> {
-  if (process.env.VOIDAI_BG_API_KEY?.trim()) return; // already set in .env — don't clobber
+export interface SecretRegistryEntry {
+  brokerNames: string[];
+  envVar: string;
+}
 
-  const candidates = ['SHARED_VOIDAI_BG_KEY', 'NEUROCLAW_VOIDAI_BG_KEY'];
-  for (const name of candidates) {
-    try {
-      const val = await getStorage().getValue(name);
-      if (val?.trim()) {
-        process.env.VOIDAI_BG_API_KEY = val.trim();
-        logger.info(`broker: resolved VOIDAI background API key from ${name}`);
-        return;
+export const SECRET_REGISTRY: SecretRegistryEntry[] = [
+  // ── Core AI providers ────────────────────────────────────────────────────
+  { brokerNames: ['SHARED_VOIDAI_API_KEY',           'NEUROCLAW_VOIDAI_API_KEY'],           envVar: 'VOIDAI_API_KEY' },
+  { brokerNames: ['SHARED_VOIDAI_BG_KEY',            'NEUROCLAW_VOIDAI_BG_KEY'],            envVar: 'VOIDAI_BG_API_KEY' },
+  { brokerNames: ['SHARED_SKILL_FORGE_API_KEY',     'NEUROCLAW_SKILL_FORGE_API_KEY'],     envVar: 'SKILL_FORGE_API_KEY' },
+  { brokerNames: ['SHARED_ANTHROPIC_API_KEY',        'NEUROCLAW_ANTHROPIC_API_KEY'],        envVar: 'ANTHROPIC_API_KEY' },
+  { brokerNames: ['SHARED_GEMINI_API_KEY',           'NEUROCLAW_GEMINI_API_KEY'],           envVar: 'GEMINI_API_KEY' },
+  { brokerNames: ['SHARED_OPENROUTER_API_KEY',       'NEUROCLAW_OPENROUTER_API_KEY'],       envVar: 'OPENROUTER_API_KEY' },
+  { brokerNames: ['SHARED_VENICE_API_KEY',           'NEUROCLAW_VENICE_API_KEY'],           envVar: 'VENICE_API_KEY' },
+  { brokerNames: ['SHARED_VENICE_SESSION_TOKEN',     'NEUROCLAW_VENICE_SESSION_TOKEN'],     envVar: 'VENICE_SESSION_TOKEN' },
+  { brokerNames: ['SHARED_KIMI_API_KEY',             'NEUROCLAW_KIMI_API_KEY'],             envVar: 'KIMI_API_KEY' },
+  { brokerNames: ['SHARED_XAI_API_KEY',              'NEUROCLAW_XAI_API_KEY'],              envVar: 'XAI_API_KEY' },
+  { brokerNames: ['SHARED_POLLINATIONS_API_KEY',     'NEUROCLAW_POLLINATIONS_API_KEY'],     envVar: 'POLLINATIONS_API_KEY' },
+
+  // ── Observability ────────────────────────────────────────────────────────
+  { brokerNames: ['SHARED_LANGFUSE_SECRET_KEY',      'NEUROCLAW_LANGFUSE_SECRET_KEY'],      envVar: 'LANGFUSE_SECRET_KEY' },
+  { brokerNames: ['SHARED_LANGFUSE_PUBLIC_KEY',      'NEUROCLAW_LANGFUSE_PUBLIC_KEY'],      envVar: 'LANGFUSE_PUBLIC_KEY' },
+
+  // ── Audio / speech ───────────────────────────────────────────────────────
+  { brokerNames: ['SHARED_DEEPGRAM_API_KEY',         'NEUROCLAW_DEEPGRAM_API_KEY'],         envVar: 'DEEPGRAM_API_KEY' },
+  { brokerNames: ['SHARED_ELEVENLABS_API_KEY',       'NEUROCLAW_ELEVENLABS_API_KEY'],       envVar: 'ELEVENLABS_API_KEY' },
+
+  // ── Integrations ─────────────────────────────────────────────────────────
+  { brokerNames: ['SHARED_DISCORD_BOT_TOKEN',        'NEUROCLAW_DISCORD_BOT_TOKEN'],        envVar: 'DISCORD_BOT_TOKEN' },
+  { brokerNames: ['SHARED_BROWSERLESS_TOKEN',        'NEUROCLAW_BROWSERLESS_TOKEN'],        envVar: 'BROWSERLESS_TOKEN' },
+  { brokerNames: ['SHARED_COMPOSIO_API_KEY',         'NEUROCLAW_COMPOSIO_API_KEY'],         envVar: 'COMPOSIO_API_KEY' },
+  { brokerNames: ['SHARED_N8N_API_KEY',              'NEUROCLAW_N8N_API_KEY'],              envVar: 'N8N_API_KEY' },
+  { brokerNames: ['SHARED_KESTRA_API_KEY',           'NEUROCLAW_KESTRA_API_KEY'],           envVar: 'KESTRA_API_KEY' },
+
+  // ── Real-time A/V ─────────────────────────────────────────────────────────
+  { brokerNames: ['SHARED_LIVEKIT_API_KEY',          'NEUROCLAW_LIVEKIT_API_KEY'],          envVar: 'LIVEKIT_API_KEY' },
+  { brokerNames: ['SHARED_LIVEKIT_API_SECRET',       'NEUROCLAW_LIVEKIT_API_SECRET'],       envVar: 'LIVEKIT_API_SECRET' },
+
+  // ── Session tokens (browser auth flows) ──────────────────────────────────
+  { brokerNames: ['SHARED_PERPLEXITY_SESSION_TOKEN', 'NEUROCLAW_PERPLEXITY_SESSION_TOKEN'], envVar: 'PERPLEXITY_SESSION_TOKEN' },
+  { brokerNames: ['SHARED_PERPLEXITY_CSRF_TOKEN',    'NEUROCLAW_PERPLEXITY_CSRF_TOKEN'],    envVar: 'PERPLEXITY_CSRF_TOKEN' },
+
+  // ── Dashboard ────────────────────────────────────────────────────────────
+  { brokerNames: ['SHARED_DASHBOARD_TOKEN',          'NEUROCLAW_DASHBOARD_TOKEN'],          envVar: 'DASHBOARD_TOKEN' },
+];
+
+/**
+ * Resolve all registry secrets from broker at startup.
+ * Skips any entry whose env var is already set in .env (env wins — don't clobber).
+ * Must be called after initBrokerStorage().
+ */
+export async function resolveAllSecretsFromBroker(): Promise<void> {
+  for (const { brokerNames, envVar } of SECRET_REGISTRY) {
+    if (process.env[envVar]?.trim()) continue;
+    for (const name of brokerNames) {
+      try {
+        const val = await getStorage().getValue(name);
+        if (val?.trim()) {
+          process.env[envVar] = val.trim();
+          logger.info(`broker: resolved ${envVar} from ${name}`);
+          break;
+        }
+      } catch (err) {
+        logger.warn(`broker: error reading ${name}`, { err: (err as Error).message });
       }
-    } catch (err) {
-      logger.warn('broker: error reading bg API key candidate', { name, err: (err as Error).message });
     }
   }
-  logger.debug('broker: VOIDAI_BG_API_KEY not found in broker; bg calls will share the primary key');
 }
 
 /**
- * Resolve the Venice API key from the broker at startup.
- *
- * Looks for `SHARED_VENICE_API_KEY` (then `NEUROCLAW_VENICE_API_KEY`) in broker
- * storage and injects the value into `process.env.VENICE_API_KEY` so the lazy
- * `getVeniceClient()` and the `config.venice` getters pick it up on first use.
- * No-ops if `VENICE_API_KEY` is already set in .env (env wins — don't clobber)
- * or if neither secret is present. Must be called after `initBrokerStorage()`.
+ * Re-inject a known env-var-backed secret after a rotation webhook fires.
+ * Always overwrites process.env — broker is the source of truth after rotation.
+ * Resets cached OpenAI clients when VoidAI-backed keys change so the next call
+ * picks up the new key (the OpenAI SDK caches the key at construction time).
+ * Returns true if the secret name was recognised and successfully re-injected.
  */
-export async function resolveVeniceApiKeyFromBroker(): Promise<void> {
-  if (process.env.VENICE_API_KEY?.trim()) return; // already set in .env — don't clobber
 
-  const candidates = ['SHARED_VENICE_API_KEY', 'NEUROCLAW_VENICE_API_KEY'];
-  for (const name of candidates) {
-    try {
-      const val = await getStorage().getValue(name);
-      if (val?.trim()) {
-        process.env.VENICE_API_KEY = val.trim();
-        logger.info(`broker: resolved Venice API key from ${name}`);
-        return;
+// Keys whose rotation must invalidate the cached OpenAI client instances.
+const OPENAI_CLIENT_KEYS = new Set(['VOIDAI_API_KEY', 'VOIDAI_BG_API_KEY', 'SKILL_FORGE_API_KEY']);
+
+export async function handleSecretRotation(secretName: string): Promise<boolean> {
+  const entry = SECRET_REGISTRY.find((e) => e.brokerNames.includes(secretName));
+  if (!entry) return false;
+
+  try {
+    const val = await getStorage().getValue(secretName);
+    if (val?.trim()) {
+      process.env[entry.envVar] = val.trim();
+      logger.info(`broker: rotated ${entry.envVar} from ${secretName}`);
+      if (OPENAI_CLIENT_KEYS.has(entry.envVar)) {
+        resetClient();
+        logger.info('broker: OpenAI client cache cleared after VoidAI key rotation');
       }
-    } catch (err) {
-      logger.warn('broker: error reading Venice API key candidate', { name, err: (err as Error).message });
+      return true;
     }
+    logger.warn(`broker: ${secretName} rotated but value is empty — ${entry.envVar} unchanged`);
+  } catch (err) {
+    logger.warn(`broker: error re-reading ${secretName} during rotation`, { err: (err as Error).message });
   }
-  logger.debug('broker: VENICE_API_KEY not found in broker; Venice stays disabled unless set in .env');
-}
-
-/**
- * Resolve the Kimi Code API key from the broker at startup.
- *
- * Looks for `SHARED_KIMI_API_KEY` (then `NEUROCLAW_KIMI_API_KEY`) in broker
- * storage and injects the value into `process.env.KIMI_API_KEY` so the lazy
- * `getKimiApiClient()` and the `config.kimiApi` getters pick it up on first use.
- * No-ops if `KIMI_API_KEY` is already set in .env (env wins — don't clobber)
- * or if neither secret is present. Must be called after `initBrokerStorage()`.
- */
-export async function resolveKimiApiKeyFromBroker(): Promise<void> {
-  if (process.env.KIMI_API_KEY?.trim()) return; // already set in .env — don't clobber
-
-  const candidates = ['SHARED_KIMI_API_KEY', 'NEUROCLAW_KIMI_API_KEY'];
-  for (const name of candidates) {
-    try {
-      const val = await getStorage().getValue(name);
-      if (val?.trim()) {
-        process.env.KIMI_API_KEY = val.trim();
-        logger.info(`broker: resolved Kimi API key from ${name}`);
-        return;
-      }
-    } catch (err) {
-      logger.warn('broker: error reading Kimi API key candidate', { name, err: (err as Error).message });
-    }
-  }
-  logger.debug('broker: KIMI_API_KEY not found in broker; Kimi Code API stays disabled unless set in .env');
+  return false;
 }
 
 export async function resolveN8nConfig(): Promise<{ baseUrl: string; apiKey: string }> {

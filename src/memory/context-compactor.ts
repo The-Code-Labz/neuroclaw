@@ -10,7 +10,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import { estimateTokens } from '../system/langfuse';
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import { saveSessionSummaryTool } from './memory-tools';
 import { retrieve } from './memory-retriever';
 import { isTurnFinished } from '../agent/turn-state';
@@ -302,7 +302,7 @@ async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
 
   const model = config.compaction.model ?? config.memory.extractModel ?? config.voidai.model;
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getBgClient().chat.completions.create({
       model,
       max_tokens:  2000,
       temperature: 0.2,
@@ -360,7 +360,7 @@ async function extractWorkingState(history: HistoryTurn[], keep: number): Promis
 
   const model = config.compaction.model ?? config.voidai.model;
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getBgClient().chat.completions.create({
       model,
       max_tokens:  300,
       temperature: 0,

@@ -1,6 +1,6 @@
 import type { AppTask } from './task-manager';
 import { AggregateVerdict, IssueSeverity, ReviewerIssue } from './review-council';
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import { getDb } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -80,7 +80,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
 
   let raw: string;
   try {
-    const resp = await getClient().chat.completions.create({
+    const resp = await getBgClient().chat.completions.create({
       model:           config.voidai.model,
       max_tokens:      3000,
       temperature:     0.1,

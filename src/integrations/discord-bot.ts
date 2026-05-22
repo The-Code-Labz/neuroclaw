@@ -377,9 +377,10 @@ function chunkForDiscord(text: string, max: number): string[] {
 }
 
 interface ChatStreamResult {
-  reply:     string;
-  sessionId: string | null;       // captured from the SSE `session` event so we can stick it for next turn
-  runId:     string | null;       // captured from the SSE `run` event so we can mark delivered after live edit
+  reply:       string;
+  sessionId:   string | null;       // captured from the SSE `session` event so we can stick it for next turn
+  runId:       string | null;       // captured from the SSE `run` event so we can mark delivered after live edit
+  agentImages: Array<{ url: string; alt: string; caption: string }>;
 }
 
 export interface DiscordTurnContext {
@@ -449,6 +450,7 @@ async function streamChatResponse(
     let assembled = '';
     let capturedSessionId: string | null = null;
     let capturedRunId:     string | null = null;
+    let capturedImages: Array<{ url: string; alt: string; caption: string }> = [];
     let finished = false;          // got a `done` event — stop reading and return what we have
     let streamError: string | null = null;
 
@@ -462,7 +464,7 @@ async function streamChatResponse(
         buf = buf.slice(nl + 2);
         const dataLine = event.split('\n').find(l => l.startsWith('data: '));
         if (!dataLine) continue;
-        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string };
+        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string };
         try {
           evt = JSON.parse(dataLine.slice(6));
         } catch {
@@ -476,6 +478,8 @@ async function streamChatResponse(
         } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
           assembled += evt.content;
           onChunk?.(evt.content);
+        } else if (evt.type === 'agent_image' && typeof evt.url === 'string') {
+          capturedImages.push({ url: evt.url, alt: evt.alt || '', caption: evt.caption || '' });
         } else if (evt.type === 'done') {
           // Server signals turn complete. We have everything we need; stop reading
           // so any post-turn pipeline events (memory extractor, langfuse flush, etc.)
@@ -493,12 +497,12 @@ async function streamChatResponse(
     // Cancel the underlying network read so the server stops streaming.
     try { await reader.cancel(); } catch { /* best-effort */ }
 
-    if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId };
+    if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
     // Empty assembled + we saw an error → that's the actual failure to surface.
     if (streamError) throw new Error(streamError);
     // Empty assembled + no error + no `done` → the server hung up early.
     if (!finished) throw new Error('chat stream closed without a response');
-    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId };
+    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
   } finally {
     clearTimeout(timeoutId);
   }
@@ -640,6 +644,36 @@ async function liveEditLoop(
   }
 
   return result;
+}
+
+// Fetches each image captured during a chat turn and posts it as a Discord
+// file attachment. Works for both local /uploads/ paths and remote https URLs.
+async function postAgentImages(
+  images: Array<{ url: string; alt: string; caption: string }>,
+  msg:    Message,
+): Promise<void> {
+  if (!images.length) return;
+  const port  = config.dashboard.port;
+  const token = config.dashboard.token;
+  for (const img of images) {
+    try {
+      let fetchUrl = img.url;
+      if (img.url.startsWith('/')) {
+        fetchUrl = `http://127.0.0.1:${port}${img.url}?token=${encodeURIComponent(token)}`;
+      }
+      const res = await fetch(fetchUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const ct  = res.headers.get('content-type') || 'image/png';
+      const ext = ct.includes('jpeg') ? 'jpg' : (ct.split('/')[1] ?? 'png').replace(/;.*/, '');
+      const safeName = (img.alt || 'image').slice(0, 40).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const filename = `${safeName}.${ext}`;
+      const content  = img.caption || undefined;
+      await msg.reply({ content, files: [{ attachment: buf, name: filename }] });
+    } catch (err) {
+      logger.warn('discord-bot: failed to post agent image', { url: img.url, err: (err as Error).message });
+    }
+  }
 }
 
 // ── Per-bot message handler ────────────────────────────────────────────────
@@ -874,7 +908,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
-  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null };
+  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null, agentImages: [] };
   try {
     if (activeMsg) {
       // Live streaming path — tokens appear in Discord as they arrive.
@@ -948,6 +982,9 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
       }
     }
   }
+
+  // Post any inline images the agent generated (e.g. via generate_image / send_image_to_user).
+  await postAgentImages(result.agentImages, msg);
 }
 
 // ── Per-bot lifecycle ──────────────────────────────────────────────────────

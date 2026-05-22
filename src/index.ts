@@ -9,10 +9,17 @@ import { dispatchSlash } from './system/slash-registry';
 import './workflows/slash'; // registers /workflow slash command
 import { startLogAnalyzer } from './system/log-analyzer';
 import { Tui, installGlobalHandlers } from './cli/tui';
+import { initBrokerStorage, resolveAllSecretsFromBroker } from './broker/bootstrap';
 
 async function main(): Promise<void> {
   setCliMode(true);
   installGlobalHandlers(logger);
+
+  // Resolve broker-managed secrets before any config reads so CLI sessions
+  // pick up keys stored in Infisical (same as the dashboard server path).
+  await initBrokerStorage()
+    .then(() => resolveAllSecretsFromBroker())
+    .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }));
 
   if (!config.voidai.apiKey) {
     logger.error('VOIDAI_API_KEY is not set. Copy .env.example \u2192 .env and add your key.');

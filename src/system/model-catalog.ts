@@ -3,6 +3,7 @@ import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getVeniceClient } from '../agent/venice-client';
 import { getGeminiClient } from '../agent/gemini-client';
+import { getKimiApiClient } from '../agent/kimi-api-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
@@ -252,9 +253,19 @@ async function refreshGeminiApi(): Promise<{ added: number; updated: number; mis
 }
 
 async function refreshKimiApi(): Promise<{ added: number; updated: number; missing: number }> {
-  // Kimi Code API uses a single stable model ID. The /v1/models endpoint may
-  // not be available; seed from the known list so the catalog stays populated.
-  return upsertSeen('kimi-api', ['kimi-for-coding']);
+  if (!config.kimiApi.enabled) return { added: 0, updated: 0, missing: 0 };
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getKimiApiClient().models.list();
+    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
+    if (modelIds.length === 0) throw new Error('empty model list');
+    return upsertSeen('kimi-api', modelIds);
+  } catch (err) {
+    logger.warn('model-catalog: Kimi API /v1/models failed', { error: (err as Error).message });
+    return { added: 0, updated: 0, missing: 0 };
+  }
 }
 
 async function refreshOpenRouter(): Promise<{ added: number; updated: number; missing: number }> {

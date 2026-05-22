@@ -9,7 +9,7 @@
 
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 
 /**
  * Embed a string into a Float32 vector. Returns null when:
@@ -28,7 +28,7 @@ export async function embedText(text: string): Promise<{ vector: Float32Array; m
   const model = config.embeddings.model;
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res = await (getClient() as any).embeddings.create({
+    const res = await (getBgClient() as any).embeddings.create({
       model,
       input: trimmed,
     });

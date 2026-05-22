@@ -237,7 +237,7 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
     case 'hermes':
       return { client: getHermesProxyClient(), key: 'hermes', label: 'Hermes/Grok', defaultModel: config.hermes.model };
     case 'kimi-api':
-      return { client: getKimiApiClient(),    key: 'kimi-api',   label: 'Kimi Code',  defaultModel: config.kimiApi.model };
+      return { client: getKimiApiClient(),    key: 'kimi-api',   label: 'Kimi Code',   defaultModel: config.kimiApi.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
@@ -487,6 +487,7 @@ async function chatStreamOpenAI(
     let realInputTokens:  number | null = null;
     let realOutputTokens: number | null = null;
     let textAccum = '';
+    let reasoningAccum = '';
     // Accumulate tool call chunks: index → { id, name, args }
     let toolAcc: Record<number, { id: string; name: string; args: string }> = {};
     let finishReason: string | null = null;
@@ -497,11 +498,26 @@ async function chatStreamOpenAI(
 
     while (!streamDone) {
       realInputTokens = null; realOutputTokens = null;
-      textAccum = ''; toolAcc = {}; finishReason = null;
+      textAccum = ''; reasoningAccum = ''; toolAcc = {}; finishReason = null;
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let stream: any;
       try {
+        // Kimi's thinking-enabled models require reasoning_content on every
+        // assistant message that contains tool_calls. The field must be present
+        // (even as an empty string) — absence causes HTTP 400.  Patch the full
+        // history on every call so stale in-memory or DB-restored messages that
+        // predate this requirement are healed before they reach the wire.
+        if (resolver.key === 'kimi-api') {
+          for (const msg of history) {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const m = msg as any;
+            if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && !('reasoning_content' in m)) {
+              m.reasoning_content = '';
+            }
+          }
+        }
+
         const createParams: Record<string, unknown> = {
           model:           resolvedModel,
           messages:        history,
@@ -573,6 +589,10 @@ async function chatStreamOpenAI(
             textAccum += textDelta;
           }
 
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const reasoningDelta = (choice?.delta as any)?.reasoning_content ?? '';
+          if (reasoningDelta) reasoningAccum += reasoningDelta;
+
           const toolDeltas = choice?.delta?.tool_calls;
           if (toolDeltas) {
             for (const td of toolDeltas) {
@@ -608,10 +628,15 @@ async function chatStreamOpenAI(
       }));
 
       // Add assistant tool-call message to history
+      // Kimi's thinking-enabled models require reasoning_content on every
+      // assistant tool-call message — even an empty string. Omitting the field
+      // entirely causes HTTP 400 "reasoning_content is missing at index N".
+      const isKimiProvider = resolver.key === 'kimi-api';
       const assistantMsg: ChatCompletionAssistantMessageParam = {
         role:       'assistant',
         content:    null,
         tool_calls: toolCalls,
+        ...(reasoningAccum || isKimiProvider ? { reasoning_content: reasoningAccum } as object : {}),
       };
       history.push(assistantMsg);
 

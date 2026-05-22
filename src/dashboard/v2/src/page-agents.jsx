@@ -141,7 +141,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, g, ga, ve, oCatalog, oLive, olLive, km, kl, oc, kma] = await Promise.all([
+      const [v, a, c, g, ga, ve, oCatalog, oLive, olLive, kl, oc, kma] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -152,7 +152,6 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         // Also fetch live OpenRouter models directly from their API
         window.NC_API.get('/api/openrouter/models').catch(() => ({ models: [] })),
         window.NC_API.get('/api/ollama/models').catch(() => ({ ok: false, models: [] })),
-        window.NC_API.get('/api/models?provider=kimi').catch(() => []),
         window.NC_API.get('/api/models?provider=kilo').catch(() => []),
         window.NC_API.get('/api/models?provider=opencode').catch(() => []),
         window.NC_API.get('/api/models?provider=kimi-api').catch(() => []),
@@ -163,7 +162,6 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setGeminiModels(Array.isArray(g) ? g : []);
       setGeminiApiModels(Array.isArray(ga) ? ga : []);
       setVeniceModels(Array.isArray(ve) ? ve : []);
-      if (Array.isArray(km) && km.length > 0) setKimiModels(km);
       if (Array.isArray(kl) && kl.length > 0) setKiloModels(kl);
       if (Array.isArray(oc) && oc.length > 0) setOpencodeModels(oc);
       if (Array.isArray(kma) && kma.length > 0) setKimiApiModels(kma);
@@ -192,6 +190,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         is_available: true,
       }));
       setOllamaModels(olModels);
+      // kimi CLI uses OpenAI API but the kimi cloud models live in Ollama.
+      // Populate the kimi provider picker with the subset of ollama models whose
+      // name contains "kimi", so the user sees what's actually available locally.
+      const kimiOllamaModels = olModels.filter(m => /kimi/i.test(m.model_id)).map(m => ({ ...m, provider: 'kimi' }));
+      if (kimiOllamaModels.length > 0) setKimiModels(kimiOllamaModels);
       if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0) && liveModels.length === 0 && (!oCatalog || oCatalog.length === 0) && olModels.length === 0) {
         setModelsErr('all catalogs empty — try Refresh');
       }
@@ -278,7 +281,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                       : provider === 'gemini-api'    ? 'gemini-api'
                       : provider === 'openrouter'  ? 'openrouter'
                       : provider === 'venice'      ? 'venice'
-                      : provider === 'kimi'        ? 'kimi'
+                      : provider === 'kimi'        ? 'ollama'
                       : provider === 'kimi-api'    ? 'kimi-api'
                       : provider === 'kilo'        ? 'kilo'
                       : provider === 'opencode'    ? 'opencode'

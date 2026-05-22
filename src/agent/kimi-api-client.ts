@@ -27,6 +27,7 @@ export function getKimiApiClient(): OpenAI {
     client = new OpenAI({
       apiKey: key || 'no-key',
       baseURL: url,
+      defaultHeaders: { 'User-Agent': 'claude-code/1.0' },
     });
 
     cachedKey = key;

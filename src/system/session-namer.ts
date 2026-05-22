@@ -1,4 +1,4 @@
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import { getSessionById, getSessionMessages, updateSessionTitle } from '../db';
 import { logger } from '../utils/logger';
 
@@ -54,7 +54,7 @@ Assistant: ${assistantText}
 
 Title:`;
 
-    const openai = getClient();
+    const openai = getBgClient();
     const completion = await openai.chat.completions.create({
       model: TITLE_MODEL,
       messages: [{ role: 'user', content: prompt }],

@@ -1,4 +1,4 @@
-import { getClient } from '../agent/openai-client';
+import { getBgClient } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
@@ -84,7 +84,7 @@ export async function decomposeTask(
       { role: 'user'   as const, content: userPrompt   },
     ];
 
-    const response = await getClient().chat.completions.create({
+    const response = await getBgClient().chat.completions.create({
       model,
       messages,
       temperature: 0,
@@ -156,7 +156,7 @@ export async function mergeResults(
       { role: 'user'   as const, content: userPrompt   },
     ];
 
-    const response = await getClient().chat.completions.create({
+    const response = await getBgClient().chat.completions.create({
       model,
       messages,
       stream:     false,
@@ -214,7 +214,7 @@ export async function evaluateSpawn(
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const response = await getClient().chat.completions.create({
+    const response = await getBgClient().chat.completions.create({
       model:    config.voidai.decomposerModel ?? config.voidai.model,
       messages: [
         { role: 'system' as const, content: systemPrompt },

@@ -11,7 +11,10 @@ export const config = {
       // Optional override model for the task decomposer. Falls back to `model`
       // when unset. Useful for routing decomposition to a cheaper / faster model
       // than the main chat completion model.
-      decomposerModel: process.env.DECOMPOSER_MODEL?.trim() || undefined,
+      bgApiKey:         process.env.VOIDAI_BG_API_KEY?.trim()   || process.env.VOIDAI_API_KEY?.trim()   || '',
+      skillForgeApiKey: process.env.SKILL_FORGE_API_KEY?.trim() || '',
+      decomposerModel:  process.env.DECOMPOSER_MODEL?.trim()   || undefined,
+      skillForgeModel:  process.env.SKILL_FORGE_MODEL?.trim()  || process.env.DECOMPOSER_MODEL?.trim() || 'gpt-4.1-nano',
     };
   },
   get dashboard() {
@@ -512,14 +515,6 @@ export const config = {
       baseURL: process.env.KIMI_API_BASE_URL?.trim() || 'https://api.kimi.com/coding/v1',
       model:   process.env.KIMI_API_MODEL?.trim()    || 'kimi-for-coding',
       enabled: !!(process.env.KIMI_API_KEY?.trim()),
-    };
-  },
-  get kimiCloud() {
-    return {
-      apiKey:  process.env.KIMI_CLOUD_API_KEY?.trim()      ?? '',
-      baseURL: process.env.KIMI_CLOUD_BASE_URL?.trim() || 'https://api.moonshot.cn/v1',
-      model:   process.env.KIMI_CLOUD_MODEL?.trim()    || 'moonshot-v1-128k',
-      enabled: !!(process.env.KIMI_CLOUD_API_KEY?.trim()),
     };
   },
   get opencode() {
