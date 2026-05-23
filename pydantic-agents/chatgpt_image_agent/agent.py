@@ -21,6 +21,11 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
 
+import sys as _sys
+import os as _os
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))))
+from shared.image_delivery import deliver_image
+
 load_dotenv()
 
 PORT       = int(os.getenv("CHATGPT_IMAGE_AGENT_PORT", "7110"))
@@ -322,7 +327,14 @@ async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
                 return "Error: generation timed out after 270s"
             if result.startswith("REFUSAL:"):
                 return result[8:]
-            return f"path: {result}\ndescription: {prompt}"
+            delivery = deliver_image(result)
+            lines = [f"path: {delivery.local_path}"]
+            if delivery.local_url:
+                lines.append(f"local_url: {delivery.local_url}")
+            if delivery.public_url:
+                lines.append(f"public_url: {delivery.public_url}")
+            lines.append(f"description: {prompt}")
+            return "\n".join(lines)
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
@@ -375,7 +387,14 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
                 return "Error: generation timed out after 270s"
             if result.startswith("REFUSAL:"):
                 return result[8:]
-            return f"path: {result}\ndescription: {prompt}"
+            delivery = deliver_image(result)
+            lines = [f"path: {delivery.local_path}"]
+            if delivery.local_url:
+                lines.append(f"local_url: {delivery.local_url}")
+            if delivery.public_url:
+                lines.append(f"public_url: {delivery.public_url}")
+            lines.append(f"description: {prompt}")
+            return "\n".join(lines)
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
