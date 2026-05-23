@@ -117,7 +117,8 @@ export type HiveAction =
   | 'session_archived'
   | 'cleanup_force_deleted_unarchived'
   | 'memory_sweep_started'
-  | 'memory_sweep_completed';
+  | 'memory_sweep_completed'
+  | 'sentinel_reset_agentless';
 
 export interface HiveEvent {
   id:         string;

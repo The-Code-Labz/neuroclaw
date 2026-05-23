@@ -13,10 +13,10 @@ import { logHive }    from './hive-mind';
 import { taskEvents } from './background-tasks';
 import { logger }     from '../utils/logger';
 import { config }     from '../config';
-import { triageSubAgentModel } from './sub-agent-triage';
-import { streamCodexCliChat }   from '../providers/codex-cli';
-import { streamClaudeCliChat }  from '../providers/claude-cli';
-import { getClient }            from '../agent/openai-client';
+import { triageSubAgentModel, getVoidAiFallbackModel } from './sub-agent-triage';
+import { streamCodexCliChat }      from '../providers/codex-cli';
+import { streamClaudeCliChat, ClaudeCliRateLimitError } from '../providers/claude-cli';
+import { getClient }               from '../agent/openai-client';
 
 export interface RunSubAgentOptions {
   task:             string;
@@ -104,23 +104,40 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
   }
 
   if (triage.provider === 'claude-cli') {
-    let result = '';
-    const prompt = ctx ? `Context:\n${ctx}\n\nTask:\n${opts.task}` : opts.task;
-    for await (const chunk of streamClaudeCliChat({
-      prompt,
-      systemPrompt,
-      model:     triage.model,
-      // Sub-agents are lightweight text workers — skip all MCP servers (NeuroClaw
-      // in-process, Composio, user-registered HTTP servers). Inheriting the parent's
-      // agentId causes 230+ tool definitions to be sent to the API, which triggers
-      // invalid_request on Haiku and overflows context on all models.
-      agentId:   null,
-      sessionId: opts.parentSessionId ?? undefined,
-      noMcp:     true,
-    })) {
-      result += chunk;
+    try {
+      let result = '';
+      const prompt = ctx ? `Context:\n${ctx}\n\nTask:\n${opts.task}` : opts.task;
+      for await (const chunk of streamClaudeCliChat({
+        prompt,
+        systemPrompt,
+        model:     triage.model,
+        // Sub-agents are lightweight text workers — skip all MCP servers (NeuroClaw
+        // in-process, Composio, user-registered HTTP servers). Inheriting the parent's
+        // agentId causes 230+ tool definitions to be sent to the API, which triggers
+        // invalid_request on Haiku and overflows context on all models.
+        agentId:   null,
+        sessionId: opts.parentSessionId ?? undefined,
+        noMcp:     true,
+      })) {
+        result += chunk;
+      }
+      return result;
+    } catch (err) {
+      if (err instanceof ClaudeCliRateLimitError) {
+        const fallbackModel = getVoidAiFallbackModel(triage.complexity);
+        logger.warn('sub-agent-runner: claude-cli rate limited, falling back to voidai', { fallbackModel, complexity: triage.complexity });
+        const client = getClient();
+        const messages = [
+          { role: 'system' as const, content: systemPrompt },
+          ...(ctx ? [{ role: 'user' as const, content: `Context:\n${ctx}` }] : []),
+          { role: 'user' as const, content: opts.task },
+        ];
+        const response = await client.chat.completions.create({ model: fallbackModel, messages, stream: false });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return (response as any).choices?.[0]?.message?.content ?? '';
+      }
+      throw err;
     }
-    return result;
   }
 
   // VoidAI (OpenAI-compat fallback)

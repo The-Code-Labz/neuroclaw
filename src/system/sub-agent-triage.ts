@@ -47,9 +47,14 @@ function resolveComplexity(text: string, override?: string): SubAgentComplexity 
 // general-purpose fallback when the task doesn't clearly signal code or reasoning.
 const MODEL_MATRIX: Record<SubAgentProvider, Record<SubAgentComplexity, string>> = {
   codex:        { simple: 'gpt-5.4-mini',            complex: 'gpt-5.4',            frontier: 'gpt-5.5'             },
-  'claude-cli': { simple: 'claude-haiku-4-5-20251001', complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4-7'     },
+  'claude-cli': { simple: 'claude-haiku-4-5',           complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4-7'     },
   voidai:       { simple: 'claude-haiku-4-5-20251001', complex: 'claude-sonnet-4-6', frontier: 'claude-opus-4-7'     },
 };
+
+/** Return the VoidAI model for a given complexity — used as a rate-limit fallback. */
+export function getVoidAiFallbackModel(complexity: SubAgentComplexity): string {
+  return MODEL_MATRIX['voidai'][complexity];
+}
 
 export function triageSubAgentModel(
   taskText: string,

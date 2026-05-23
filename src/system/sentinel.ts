@@ -367,7 +367,14 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
   if (state.escalation_level === 0) {
     const agentId = task.agent_id ?? state.original_agent_id;
     if (!agentId) {
-      logger.debug('sentinel: stale task has no agent, skipping', { taskId: task.id });
+      try {
+        updateTask(task.id, { status: 'todo', agent_id: null });
+        getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
+        logHive('sentinel_reset_agentless', `sentinel: Reset agentless stuck task "${task.title}" to todo`, undefined, { taskId: task.id });
+        logger.info('sentinel: reset agentless stuck task to todo', { taskId: task.id });
+      } catch (err) {
+        logger.warn('sentinel: failed to reset agentless task', { taskId: task.id, error: (err as Error).message });
+      }
       return false;
     }
     const agent = getAgentById(agentId);
