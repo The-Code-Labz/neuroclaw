@@ -101,3 +101,29 @@ def _get_mime(path: str) -> Optional[str]:
         return None
     except OSError:
         return None
+
+
+@mcp.tool()
+async def grok_remember_image(image_path: str, label: str) -> str:
+    """Store an image path under a named label for later retrieval."""
+    try:
+        async with _memory_lock:
+            _memory[label] = image_path
+        return f"Remembered '{label}': {image_path}"
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
+
+
+@mcp.tool()
+async def grok_recall_image(label: str = "") -> str:
+    """Retrieve a stored image path. Omit label to get the last generated image."""
+    try:
+        if label:
+            if label not in _memory:
+                return f"Error: no image remembered as '{label}'"
+            return _memory[label]
+        if _last_image is None:
+            return "Error: no image in memory yet"
+        return _last_image
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"

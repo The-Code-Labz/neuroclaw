@@ -103,3 +103,40 @@ def test_get_mime_empty_file_returns_none(tmp_path):
     f = tmp_path / "empty.png"
     f.write_bytes(b"")
     assert agent_mod._get_mime(str(f)) is None
+
+
+# ── Memory tools ───────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_remember_and_recall_by_label(tmp_path):
+    img_path = str(tmp_path / "logo.png")
+    result = await agent_mod.grok_remember_image(img_path, "logo")
+    assert "Remembered 'logo'" in result
+    recalled = await agent_mod.grok_recall_image("logo")
+    assert recalled == img_path
+
+
+@pytest.mark.asyncio
+async def test_recall_last_image():
+    agent_mod._last_image = "/fake/path/generated.png"
+    result = await agent_mod.grok_recall_image("")
+    assert result == "/fake/path/generated.png"
+
+
+@pytest.mark.asyncio
+async def test_recall_unknown_label():
+    result = await agent_mod.grok_recall_image("nonexistent")
+    assert result == "Error: no image remembered as 'nonexistent'"
+
+
+@pytest.mark.asyncio
+async def test_recall_no_memory_yet():
+    result = await agent_mod.grok_recall_image("")
+    assert result == "Error: no image in memory yet"
+
+
+@pytest.mark.asyncio
+async def test_recall_no_memory_with_label():
+    result = await agent_mod.grok_recall_image("missing")
+    assert result == "Error: no image remembered as 'missing'"
