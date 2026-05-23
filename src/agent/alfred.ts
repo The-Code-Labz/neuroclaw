@@ -438,6 +438,18 @@ async function chatStreamOpenAI(
     history[0] = { role: 'system', content: history[0].content + skillsBlock };
   }
 
+  // For Hermes/Grok agents: inject a compact tool-awareness block so the model
+  // doesn't hallucinate about which tools it has access to. Grok answers meta-
+  // questions about its capabilities from training data rather than inspecting
+  // the tool schema, so we narrate the live tool list explicitly.
+  if (agentRecord?.provider === 'hermes' && tools.length > 0 && history[0] && typeof history[0].content === 'string') {
+    const toolLines = tools
+      .map(t => `- ${t.function.name}: ${(t.function.description ?? '').split('\n')[0].slice(0, 90)}`)
+      .join('\n');
+    const awarenessBlock = `\n\n## Your Available Tools\nYou have access to ALL of the following tools — use them freely. Never tell the user you lack a tool that appears in this list.\n${toolLines}`;
+    history[0] = { role: 'system', content: history[0].content + awarenessBlock };
+  }
+
   // Pre-inject relevant long-term memories into the system prompt.
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
   if (memoryBlock && history[0] && typeof history[0].content === 'string') {
