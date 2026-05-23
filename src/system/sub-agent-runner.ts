@@ -110,8 +110,13 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
       prompt,
       systemPrompt,
       model:     triage.model,
-      agentId:   opts.parentAgentId,
+      // Sub-agents are lightweight text workers — skip all MCP servers (NeuroClaw
+      // in-process, Composio, user-registered HTTP servers). Inheriting the parent's
+      // agentId causes 230+ tool definitions to be sent to the API, which triggers
+      // invalid_request on Haiku and overflows context on all models.
+      agentId:   null,
       sessionId: opts.parentSessionId ?? undefined,
+      noMcp:     true,
     })) {
       result += chunk;
     }

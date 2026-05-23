@@ -58,6 +58,13 @@ export interface ClaudeCliOptions {
    */
   agentId?:      string | null;
   /**
+   * When true, skip mounting all MCP servers (NeuroClaw in-process, Composio,
+   * and user-registered HTTP servers). Use for lightweight sub-agent calls
+   * where 230+ tool definitions would overflow the API request or trigger
+   * invalid_request on smaller models like Haiku.
+   */
+  noMcp?:        boolean;
+  /**
    * Called once when the stream's terminal `result` message is observed.
    * Carries real usage and cost from the Agent SDK.
    */
@@ -143,14 +150,16 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // In-process NeuroClaw MCP server so Claude-CLI agents can call our
     // memory / vault / agent-comms / spawn tools natively. MCP_ENABLED gates
     // this — if MCP is off, the server is omitted and the agent is text-only.
+    // noMcp skips all MCP mounting (used by lightweight sub-agent calls where
+    // 230+ tool definitions would overflow the request or trigger invalid_request).
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const mcpServers: Record<string, any> = {};
-    if (config.mcp.enabled) {
+    if (!opts.noMcp && config.mcp.enabled) {
       mcpServers.neuroclaw = createNeuroclawMcpServer({ agentId: opts.agentId ?? null, sessionId: opts.sessionId ?? null });
     }
     // Composio: per-agent identity + optional toolkit allowlist. Both the
     // global API key AND the agent's composio_enabled flag must be set.
-    if (appConfig.composio.enabled && opts.agentId) {
+    if (!opts.noMcp && appConfig.composio.enabled && opts.agentId) {
       const agent = getAgentById(opts.agentId);
       if (agent?.composio_enabled && agent.composio_user_id) {
         try {
@@ -166,7 +175,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // (it'll surface them as mcp__<server>__<tool> automatically). The same
     // tools also appear synthesized in our unified registry, so the OpenAI
     // and HTTP-MCP runtimes can call them via NeuroClaw's tool dispatch.
-    if (config.mcp.enabled) {
+    if (!opts.noMcp && config.mcp.enabled) {
       try {
         const { getEnabledServersWithTools } = await import('../mcp/mcp-registry');
         const { parseMcpHeaders } = await import('../db');
