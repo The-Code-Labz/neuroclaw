@@ -497,7 +497,25 @@ async function streamChatResponse(
     // Cancel the underlying network read so the server stops streaming.
     try { await reader.cancel(); } catch { /* best-effort */ }
 
-    if (assembled.trim()) return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
+    if (assembled.trim()) {
+      // If the stream ended without a proper `done` event, the response was
+      // cut off — either by an LLM provider error mid-stream (server sent an
+      // `error` event then closed) or by a premature HTTP connection close.
+      // Don't silently return partial content: append a visible notice so the
+      // user knows to retry rather than assuming the response is complete.
+      if (!finished) {
+        const reason = streamError
+          ? streamError.slice(0, 120)
+          : 'connection closed before generation finished';
+        return {
+          reply:     assembled.trim() + `\n\n*(incomplete response — ${reason})*`,
+          sessionId: capturedSessionId,
+          runId:     capturedRunId,
+          agentImages: capturedImages,
+        };
+      }
+      return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
+    }
     // Empty assembled + we saw an error → that's the actual failure to surface.
     if (streamError) throw new Error(streamError);
     // Empty assembled + no error + no `done` → the server hung up early.
@@ -525,45 +543,61 @@ async function liveEditLoop(
   let liveBuffer   = '';
   let lastFlushed  = '';
   let activeMsg    = initialMsg;
-  let isFlushing   = false;
+  let streamDone   = false;
 
-  const flush = async () => {
-    if (isFlushing) return;
-    isFlushing = true;
-    try {
-      if (liveBuffer === lastFlushed) return;
+  // Single flush step — called serially by the loop below so there is never
+  // more than one in-flight Discord edit at a time.
+  const doFlush = async () => {
+    if (liveBuffer === lastFlushed) return;
 
-      if (liveBuffer.length >= 1800) {
-        // Split path — finalize current message and open a new one.
-        // Clamp to 1990 chars; carry remainder into the new message so nothing is lost.
-        // Oversized single SSE chunks (e.g. 3000-char code blocks) are caught here on
-        // the next unblocked tick (≤750ms) — not truly immediate.
-        const content   = liveBuffer.slice(0, 1990);
-        await activeMsg.edit({ content }).catch(() => { /* message deleted or permissions lost */ });
-        try {
-          activeMsg = await userMsg.reply('▌');
-        } catch {
-          // Channel became unsendable mid-stream — keep editing the old message
-          // (already finalized without cursor). Future edits will be best-effort.
-          lastFlushed = content; // mark as flushed so we don't retry the split
-          liveBuffer  = liveBuffer.slice(1990); // re-slice from current value — tokens may have arrived during the awaits above
-          return;
-        }
-        liveBuffer  = liveBuffer.slice(1990); // re-slice from current value — tokens may have arrived during the awaits above
-        lastFlushed = '';   // must reset — avoids a spurious empty-edit on the next tick
-      } else {
-        // Normal path — edit with cursor appended.
-        // Rate limit: 750ms interval ≈ 1.3 edits/sec vs Discord's 5/sec limit.
-        // In channels with multiple active bots, buckets are shared; headroom covers this.
-        await activeMsg.edit({ content: liveBuffer + '▌' }).catch(() => { /* best-effort */ });
-        lastFlushed = liveBuffer;
+    if (liveBuffer.length >= 1800) {
+      // Split path — finalize current message and open a new one.
+      // Find a natural language boundary so we don't slice mid-word.
+      // Priority: paragraph break > line break > word boundary > hard cut.
+      let cut = liveBuffer.lastIndexOf('\n\n', 1990);
+      if (cut < 900) cut = liveBuffer.lastIndexOf('\n', 1990);
+      if (cut < 900) cut = liveBuffer.lastIndexOf(' ', 1990);
+      if (cut < 900) cut = 1990;
+      const content = liveBuffer.slice(0, cut);
+      await activeMsg.edit({ content }).catch(() => { /* message deleted or permissions lost */ });
+      try {
+        activeMsg = await userMsg.reply('▌');
+      } catch {
+        // Channel became unsendable mid-stream — keep editing the old message.
+        lastFlushed = content;
+        liveBuffer  = liveBuffer.slice(cut).trimStart();
+        return;
       }
-    } finally {
-      isFlushing = false;
+      liveBuffer  = liveBuffer.slice(cut).trimStart(); // tokens may have arrived during the awaits above
+      lastFlushed = '';                      // reset — avoids a spurious empty-edit on the next tick
+    } else {
+      // Normal path — edit with cursor appended.
+      // Snapshot liveBuffer BEFORE the await so lastFlushed tracks what was
+      // actually sent, not tokens that arrive during the Discord round-trip.
+      const snapshot = liveBuffer;
+      await activeMsg.edit({ content: snapshot + '▌' }).catch(() => { /* best-effort */ });
+      lastFlushed = snapshot;
     }
   };
 
-  const intervalId = setInterval(() => { flush().catch(() => {}); }, 750);
+  // Flush loop — one edit in flight at a time, serialized with await.
+  //
+  // Why not setInterval + isFlushing?  When Discord rate-limits a message edit,
+  // discord.js blocks the awaiting call for `retry_after` seconds (typically 1–5s).
+  // The old isFlushing guard silently skipped every interval tick during that
+  // backoff window, so the message appeared frozen even though tokens were still
+  // arriving. Replacing the interval with an async loop that awaits each edit
+  // means: we always wait for the current edit to resolve, then wait the
+  // configured gap, then flush whatever accumulated — no silent drops, no races.
+  const FLUSH_INTERVAL_MS = 750; // ~1.3 edits/sec — well within Discord's 5/sec per-route limit
+  const flushLoopDone = (async () => {
+    while (true) {
+      await new Promise<void>(r => setTimeout(r, FLUSH_INTERVAL_MS));
+      await doFlush();
+      // Exit only after the stream is finished AND the buffer is fully flushed.
+      if (streamDone && liveBuffer === lastFlushed) break;
+    }
+  })();
 
   let result: ChatStreamResult;
   try {
@@ -577,7 +611,9 @@ async function liveEditLoop(
       (token) => { liveBuffer += token; },
     );
   } catch (err) {
-    clearInterval(intervalId);
+    // Signal the flush loop to exit on its next iteration (≤750ms).
+    streamDone = true;
+
     const isTimeout = err instanceof Error &&
       (err.name === 'AbortError' || (err as Error).message === 'This operation was aborted');
     const errText = isTimeout
@@ -628,7 +664,12 @@ async function liveEditLoop(
     throw err;
   }
 
-  clearInterval(intervalId);
+  // Signal the flush loop to exit, then wait for it to finish flushing any
+  // tokens that arrived in the final SSE chunk before we do the cursor-strip edit.
+  // This also prevents the old race where clearInterval() left an in-flight
+  // flush() awaiting its discord.js call concurrently with the final edit below.
+  streamDone = true;
+  await flushLoopDone;
 
   // Final edit — strip the cursor. Guard against empty-string edit (Discord rejects it).
   // Empty buffer happens when the stream ends exactly at a split boundary.
