@@ -14,7 +14,7 @@ export async function generateImage(
   prompt: string,
   quality: 'standard' | 'hd' = 'standard',
 ): Promise<ImageResult> {
-  const creds = resolveXaiCredentials();
+  const creds = await resolveXaiCredentials();
   if (!creds) {
     throw new Error(
       'No xAI credentials found. ' +

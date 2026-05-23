@@ -140,3 +140,50 @@ async def test_recall_no_memory_yet():
 async def test_recall_no_memory_with_label():
     result = await agent_mod.grok_recall_image("missing")
     assert result == "Error: no image remembered as 'missing'"
+
+
+# ── Vision helper ──────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_describe_missing_file_raises():
+    client = AsyncMock()
+    with pytest.raises(ValueError, match="image not found"):
+        await agent_mod._describe_image_from_path(client, "/nonexistent/img.png")
+
+
+@pytest.mark.asyncio
+async def test_describe_bad_mime_raises(tmp_path):
+    f = tmp_path / "doc.pdf"
+    f.write_bytes(b"%PDF-1.4" + b"\x00" * 100)
+    client = AsyncMock()
+    with pytest.raises(ValueError, match="unsupported file type"):
+        await agent_mod._describe_image_from_path(client, str(f))
+
+
+@pytest.mark.asyncio
+async def test_describe_success_returns_description(tmp_path):
+    f = tmp_path / "img.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    client = AsyncMock()
+    client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="A blue square on white"))]
+    )
+    result = await agent_mod._describe_image_from_path(client, str(f))
+    assert result == "A blue square on white"
+
+
+@pytest.mark.asyncio
+async def test_describe_calls_grok_43(tmp_path):
+    f = tmp_path / "img.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    client = AsyncMock()
+    client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="description"))]
+    )
+    await agent_mod._describe_image_from_path(client, str(f))
+    call_kwargs = client.chat.completions.create.call_args.kwargs
+    assert call_kwargs["model"] == "grok-4.3"
+    content = call_kwargs["messages"][0]["content"]
+    types = [part["type"] for part in content]
+    assert "text" in types
+    assert "image_url" in types
