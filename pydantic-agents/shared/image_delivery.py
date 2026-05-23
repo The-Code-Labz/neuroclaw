@@ -69,6 +69,7 @@ def _copy_local(result: DeliveryResult, uploads_dir: str, dashboard_url: str) ->
             dest_path = dest_dir / dest_filename
 
         shutil.copy2(str(src), str(dest_path))
+        result.local_path = str(dest_path)
 
         if not dashboard_url:
             logger.warning(
@@ -103,7 +104,7 @@ def _upload_supabase(
         client.storage.from_(bucket).upload(
             filename,
             file_bytes,
-            {"content-type": mime_type},
+            {"content-type": mime_type, "upsert": "true"},
         )
         result.public_url = client.storage.from_(bucket).get_public_url(filename)
     except Exception as exc:
