@@ -43,3 +43,42 @@ _last_image: Optional[str] = None
 _memory_lock = asyncio.Lock()
 
 mcp = FastMCP("grok-image-agent")
+
+
+@dataclass
+class XaiCredentials:
+    bearer: str
+    base_url: str
+
+
+def resolve_xai_credentials() -> Optional[XaiCredentials]:
+    auth_path = Path.home() / ".hermes" / "auth.json"
+    try:
+        store = json.loads(auth_path.read_text())
+        pool = store.get("credential_pool", {}).get("xai-oauth", [])
+        if pool:
+            entry = next(
+                (e for e in pool if e.get("last_status") == "ok" and e.get("access_token")),
+                pool[0],
+            )
+            bearer = str(entry.get("access_token", "")).strip()
+            base_url = (
+                str(entry.get("base_url", "https://api.x.ai/v1")).strip().rstrip("/")
+            )
+            if bearer:
+                return XaiCredentials(bearer=bearer, base_url=base_url)
+    except FileNotFoundError:
+        logger.warning("~/.hermes/auth.json not found, trying XAI_API_KEY")
+    except PermissionError:
+        logger.warning(
+            "Cannot read ~/.hermes/auth.json (permission denied), trying XAI_API_KEY"
+        )
+    except (json.JSONDecodeError, ValueError):
+        logger.warning("~/.hermes/auth.json is malformed, trying XAI_API_KEY")
+
+    key = os.environ.get("XAI_API_KEY", "").strip()
+    if key:
+        logger.warning("Using XAI_API_KEY fallback (Hermes auth not available)")
+        return XaiCredentials(bearer=key, base_url="https://api.x.ai/v1")
+
+    return None

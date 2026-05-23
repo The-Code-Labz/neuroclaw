@@ -24,3 +24,51 @@ def reset_memory():
     yield
     agent_mod._memory.clear()
     agent_mod._last_image = None
+
+
+# ── Credential resolver ────────────────────────────────────────────────────────
+
+
+def test_resolve_from_hermes_auth(tmp_path, monkeypatch):
+    auth = {
+        "credential_pool": {
+            "xai-oauth": [
+                {"last_status": "ok", "access_token": "tok123", "base_url": "https://api.x.ai/v1"}
+            ]
+        }
+    }
+    hermes_dir = tmp_path / ".hermes"
+    hermes_dir.mkdir()
+    (hermes_dir / "auth.json").write_text(json.dumps(auth))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    result = agent_mod.resolve_xai_credentials()
+    assert result is not None
+    assert result.bearer == "tok123"
+    assert result.base_url == "https://api.x.ai/v1"
+
+
+def test_resolve_falls_back_to_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)  # no auth.json
+    monkeypatch.setenv("XAI_API_KEY", "env-key-abc")
+    result = agent_mod.resolve_xai_credentials()
+    assert result is not None
+    assert result.bearer == "env-key-abc"
+    assert result.base_url == "https://api.x.ai/v1"
+
+
+def test_resolve_returns_none_if_nothing(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    result = agent_mod.resolve_xai_credentials()
+    assert result is None
+
+
+def test_resolve_malformed_auth_falls_back(tmp_path, monkeypatch):
+    hermes_dir = tmp_path / ".hermes"
+    hermes_dir.mkdir()
+    (hermes_dir / "auth.json").write_text("not valid json{{{")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XAI_API_KEY", "fallback-key")
+    result = agent_mod.resolve_xai_credentials()
+    assert result is not None
+    assert result.bearer == "fallback-key"
