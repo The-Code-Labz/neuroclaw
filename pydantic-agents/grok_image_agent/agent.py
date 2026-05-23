@@ -82,3 +82,22 @@ def resolve_xai_credentials() -> Optional[XaiCredentials]:
         return XaiCredentials(bearer=key, base_url="https://api.x.ai/v1")
 
     return None
+
+
+_MAGIC: list[tuple[bytes, str]] = [
+    (b"\x89PNG", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+]
+
+
+def _get_mime(path: str) -> Optional[str]:
+    """Return 'image/png' or 'image/jpeg' if the file header matches; None otherwise."""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(8)
+        for magic, mime in _MAGIC:
+            if header.startswith(magic):
+                return mime
+        return None
+    except OSError:
+        return None

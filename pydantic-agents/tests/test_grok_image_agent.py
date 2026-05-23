@@ -72,3 +72,34 @@ def test_resolve_malformed_auth_falls_back(tmp_path, monkeypatch):
     result = agent_mod.resolve_xai_credentials()
     assert result is not None
     assert result.bearer == "fallback-key"
+
+
+# ── MIME detection ─────────────────────────────────────────────────────────────
+
+
+def test_get_mime_png(tmp_path):
+    f = tmp_path / "img.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    assert agent_mod._get_mime(str(f)) == "image/png"
+
+
+def test_get_mime_jpeg(tmp_path):
+    f = tmp_path / "img.jpg"
+    f.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 100)
+    assert agent_mod._get_mime(str(f)) == "image/jpeg"
+
+
+def test_get_mime_pdf_returns_none(tmp_path):
+    f = tmp_path / "doc.pdf"
+    f.write_bytes(b"%PDF-1.4" + b"\x00" * 100)
+    assert agent_mod._get_mime(str(f)) is None
+
+
+def test_get_mime_missing_file_returns_none():
+    assert agent_mod._get_mime("/nonexistent/definitely_not_here.png") is None
+
+
+def test_get_mime_empty_file_returns_none(tmp_path):
+    f = tmp_path / "empty.png"
+    f.write_bytes(b"")
+    assert agent_mod._get_mime(str(f)) is None
