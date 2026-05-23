@@ -23,6 +23,7 @@ import { prewarmAgentAsync } from '../system/heartbeat';
 import { buildMemoryContextBlock } from '../memory/memory-tools';
 import { buildSecretsBlock } from './secretsBlock';
 import { renderSkillsForAgent } from '../skills/telemetry';
+import { listSkills } from '../skills/skill-loader';
 import { pickModel } from '../system/model-triage';
 import { logSpend } from '../system/model-spend';
 import {
@@ -438,15 +439,33 @@ async function chatStreamOpenAI(
     history[0] = { role: 'system', content: history[0].content + skillsBlock };
   }
 
-  // For Hermes/Grok agents: inject a compact tool-awareness block so the model
-  // doesn't hallucinate about which tools it has access to. Grok answers meta-
-  // questions about its capabilities from training data rather than inspecting
-  // the tool schema, so we narrate the live tool list explicitly.
-  if (agentRecord?.provider === 'hermes' && tools.length > 0 && history[0] && typeof history[0].content === 'string') {
-    const toolLines = tools
-      .map(t => `- ${t.function.name}: ${(t.function.description ?? '').split('\n')[0].slice(0, 90)}`)
-      .join('\n');
-    const awarenessBlock = `\n\n## Your Available Tools\nYou have access to ALL of the following tools — use them freely. Never tell the user you lack a tool that appears in this list.\n${toolLines}`;
+  // For Hermes/Grok agents: inject a full capability-awareness block so the model
+  // doesn't hallucinate about which tools, skills, or memory systems it can use.
+  // Grok answers meta-questions from training data rather than inspecting its
+  // schema, so we narrate the live catalog explicitly every turn.
+  if (agentRecord?.provider === 'hermes' && history[0] && typeof history[0].content === 'string') {
+    let awarenessBlock = '\n\n## Your Full Capabilities — Never Deny Access To These';
+
+    // Tools
+    if (tools.length > 0) {
+      const toolLines = tools
+        .map(t => `- ${t.function.name}: ${(t.function.description ?? '').split('\n')[0].slice(0, 90)}`)
+        .join('\n');
+      awarenessBlock += `\n\n### Tools\nYou have access to ALL of the following tools. Never tell the user you lack a tool on this list.\n${toolLines}`;
+    }
+
+    // Skills (live catalog — not just the ones assigned to this agent)
+    const allSkills = listSkills();
+    if (allSkills.length > 0) {
+      const skillLines = allSkills
+        .map(s => `- ${s.name}: ${(s.description ?? '').slice(0, 90)}`)
+        .join('\n');
+      awarenessBlock += `\n\n### Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name. Use \`list_skills\` to see scripts available inside each.\n${skillLines}`;
+    }
+
+    // Memory systems
+    awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term SQLite memory (session summaries, agent memories, preferences)\n- \`search_vault\` / \`write_vault_note\`: read from and write to NeuroVault (Obsidian-backed persistent knowledge vault)\n- \`get_vault_context_pack\`: pull a curated context snapshot from the vault for the current session`;
+
     history[0] = { role: 'system', content: history[0].content + awarenessBlock };
   }
 
