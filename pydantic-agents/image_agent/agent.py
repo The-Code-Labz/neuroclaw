@@ -12,6 +12,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import sys as _sys
+_sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from shared.image_delivery import deliver_image
 import urllib.request
 import uuid
 from dataclasses import dataclass
@@ -150,7 +153,21 @@ async def image_agent(query: str) -> str:
     Include a local file path in the query to edit an existing image."""
     try:
         result = await image_ai_agent.run(query, deps=ImageDeps())
-        return result.output
+        output = result.output
+        # Post-process: insert delivery URLs after the path: line
+        out_lines: list[str] = []
+        for line in output.splitlines():
+            if line.startswith("path: ") and not any(l.startswith("path: ") for l in out_lines):
+                path_val = line[6:].strip()
+                delivery = deliver_image(path_val)
+                out_lines.append(f"path: {delivery.local_path}")
+                if delivery.local_url:
+                    out_lines.append(f"local_url: {delivery.local_url}")
+                if delivery.public_url:
+                    out_lines.append(f"public_url: {delivery.public_url}")
+            else:
+                out_lines.append(line)
+        return "\n".join(out_lines)
     except Exception as exc:
         return f"Error: {exc}"
 
