@@ -1,6 +1,6 @@
 # Image Delivery — Design Spec
 **Date:** 2026-05-23  
-**Status:** Approved
+**Status:** Approved (rev 2 — review fixes applied)
 
 ## Problem
 
@@ -31,11 +31,11 @@ Agent generates image → saves to its own outputs/ dir (unchanged)
          ↓
    deliver_image(abs_path) called
          ↓
-   ┌──────────────────────────────────────────┐
-   │ NEUROCLAW_UPLOADS_DIR set?               │
-   │  yes → copy to {UPLOADS_DIR}/images/     │ → local_url built from NEUROCLAW_DASHBOARD_URL
-   │  no  → skip                              │
-   └──────────────────────────────────────────┘
+   ┌──────────────────────────────────────────────────────┐
+   │ NEUROCLAW_UPLOADS_DIR set?                           │
+   │  yes → copy to {UPLOADS_DIR}/images/ (collision-safe)│ → local_url from NEUROCLAW_DASHBOARD_URL
+   │  no  → skip, log INFO "Image delivery not configured" │
+   └──────────────────────────────────────────────────────┘
          ↓
    ┌──────────────────────────────────────────┐
    │ SUPABASE_URL + SUPABASE_SERVICE_KEY set? │
@@ -45,10 +45,10 @@ Agent generates image → saves to its own outputs/ dir (unchanged)
          ↓
    Return DeliveryResult(local_path, local_url, public_url)
          ↓
-Agent response:
+Agent response (exact format — lines omitted if URL is None):
   path: /abs/path/uuid.png
-  local_url: http://localhost:3141/uploads/images/uuid.png   ← omitted if not configured
-  public_url: https://<proj>.supabase.co/.../uuid.png        ← omitted if not configured
+  local_url: http://localhost:3141/uploads/images/uuid.png
+  public_url: https://<proj>.supabase.co/.../uuid.png
   description: <prompt>
 ```
 
@@ -72,42 +72,83 @@ def deliver_image(source_path: str) -> DeliveryResult:
     ...
 ```
 
+**Not-configured case:**  
+If both `NEUROCLAW_UPLOADS_DIR` and Supabase env vars are absent (common on fresh install), log once at `INFO` level: `"Image delivery not configured — returning file path only"` and return `DeliveryResult(local_path=..., local_url=None, public_url=None)`.
+
 **Local copy logic:**
-- Read `NEUROCLAW_UPLOADS_DIR` from env. If not set, skip.
-- Resolve `{NEUROCLAW_UPLOADS_DIR}/images/`, create if missing.
+- Read `NEUROCLAW_UPLOADS_DIR` from env. If not set, skip entire block.
+- Read `NEUROCLAW_DASHBOARD_URL`. If `NEUROCLAW_UPLOADS_DIR` is set but `NEUROCLAW_DASHBOARD_URL` is absent, log `WARNING: NEUROCLAW_UPLOADS_DIR is set but NEUROCLAW_DASHBOARD_URL is missing — local_url will be None` and proceed with copy but leave `local_url = None`.
+- Resolve dest dir as `{NEUROCLAW_UPLOADS_DIR}/images/`, create with `os.makedirs(..., exist_ok=True)`.
+- **Collision-safe copy**: if `dest/{filename}` already exists, insert a 4-char UUID suffix before the extension (e.g. `abc123_a1b2.png`). Use the collision-safe filename for both the copy and the `local_url`.
 - Copy file using `shutil.copy2` (preserves metadata).
-- Construct `local_url` as `{NEUROCLAW_DASHBOARD_URL}/uploads/images/{filename}`.
+- Construct `local_url` as `{NEUROCLAW_DASHBOARD_URL}/uploads/images/{dest_filename}`.
+
+**MIME type detection:**
+- Before the upload block: `mime_type = mimetypes.guess_type(source_path)[0] or "application/octet-stream"`.
 
 **Supabase upload logic:**
-- Read `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `SUPABASE_IMAGES_BUCKET` (default: `neuroclaw-images`).
-- If any are missing, skip.
-- Import `supabase` package lazily (inside the `if` block) to avoid import error when not installed.
-- Upload with `storage.from_(bucket).upload(filename, file_bytes, {"content-type": mime_type})`.
-- Get public URL with `storage.from_(bucket).get_public_url(filename)`.
+- Read `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `SUPABASE_IMAGES_BUCKET` (default: `neuroclaw-images`). If any required var is missing, skip.
+- Lazy import — inside the conditional block:
+  ```python
+  try:
+      from supabase import create_client
+  except ImportError:
+      logging.warning("supabase package not installed — skipping Supabase upload")
+      return result  # return with whatever local_url was set
+  ```
+- Read file bytes, call `storage.from_(bucket).upload(filename, file_bytes, {"content-type": mime_type})`.
+- Wrap in `try/except Exception as exc` (catches `StorageException` and any network errors). On failure, log `WARNING: Supabase upload failed: {exc}` and set `public_url = None`.
+- On success, get public URL with `storage.from_(bucket).get_public_url(filename)`.
 - Bucket must exist and have a public read policy — setup is manual (see Supabase Setup below).
 
-**Error handling:**
-- Each step (local copy, Supabase upload) is wrapped in `try/except`.
-- Errors are logged as warnings via `logging.warning(...)`.
-- `DeliveryResult` is always returned — URLs are `None` on failure.
+**Error handling summary:**
+- Each step (local copy, Supabase upload) is independently wrapped in `try/except`.
+- Errors are logged as `WARNING` with structured messages.
+- `DeliveryResult` is always returned — URLs are `None` on any failure.
+
+### Agent response format (exact, all three agents)
+
+All three agents currently return a plain-text string in `key: value` format. The updated format adds `local_url` and `public_url` lines **only if they are not None** — lines are omitted entirely, not set to empty string:
+
+```
+path: /abs/path/uuid.png
+local_url: http://localhost:3141/uploads/images/uuid.png
+public_url: https://<proj>.supabase.co/.../uuid.png
+description: <prompt>
+```
+
+Minimum (neither configured):
+```
+path: /abs/path/uuid.png
+description: <prompt>
+```
 
 ### Agent integration (same pattern for all three)
 
 `chatgpt_image_agent/agent.py` — after `Path(path).write_bytes(body)`:
 ```python
 from shared.image_delivery import deliver_image
-result = deliver_image(os.path.abspath(path))
-# build return string including result.local_url and result.public_url if present
+delivery = deliver_image(os.path.abspath(path))
+lines = [f"path: {delivery.local_path}"]
+if delivery.local_url:
+    lines.append(f"local_url: {delivery.local_url}")
+if delivery.public_url:
+    lines.append(f"public_url: {delivery.public_url}")
+lines.append(f"description: {prompt}")
+return "\n".join(lines)
 ```
 
-Same change in `grok_image_agent/agent.py` and `image_agent/agent.py`.
+Same change in `grok_image_agent/agent.py` and `image_agent/agent.py` (with their respective prompt variables).
 
 ### `server.ts` change
 
-Add one line alongside existing mkdir calls:
+Add one line **grouped with** the existing `mkdirSync` calls at lines 326–327 of `server.ts`:
 ```typescript
-fs.mkdirSync(path.join(UPLOADS_DIR, 'images'), { recursive: true });
+fs.mkdirSync(path.join(UPLOADS_DIR, 'avatars'), { recursive: true });
+fs.mkdirSync(path.join(UPLOADS_DIR, 'chat'),    { recursive: true });
+fs.mkdirSync(path.join(UPLOADS_DIR, 'images'),  { recursive: true }); // ← add here
 ```
+`{ recursive: true }` makes ordering irrelevant — the call is safe even if `UPLOADS_DIR` itself doesn't exist yet.
 
 ### `requirements.txt`
 
@@ -125,7 +166,7 @@ All in **`pydantic-agents/.env`** (not the main NeuroClaw `.env`). All optional.
 | Variable | Example | Purpose |
 |---|---|---|
 | `NEUROCLAW_UPLOADS_DIR` | `/home/neuroclaw-v1/uploads` | Host path to NeuroClaw's uploads dir. Only works for host-process agents (`run-all.sh`). Docker container agents skip local copy unless a host-path volume is added. |
-| `NEUROCLAW_DASHBOARD_URL` | `http://localhost:3141` | Base URL for constructing `local_url` in agent responses. |
+| `NEUROCLAW_DASHBOARD_URL` | `http://localhost:3141` | Base URL for constructing `local_url`. Must be set alongside `NEUROCLAW_UPLOADS_DIR` or `local_url` will be `None`. |
 | `SUPABASE_URL` | `https://xyz.supabase.co` | Supabase project URL. |
 | `SUPABASE_SERVICE_KEY` | `eyJ...` | Service role key (write access to Storage). |
 | `SUPABASE_IMAGES_BUCKET` | `neuroclaw-images` | Bucket name. Defaults to `neuroclaw-images` if unset. |
