@@ -325,6 +325,7 @@ app.get('/dashboard-v2/*', (c) => {
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 fs.mkdirSync(path.join(UPLOADS_DIR, 'avatars'), { recursive: true });
 fs.mkdirSync(path.join(UPLOADS_DIR, 'chat'),    { recursive: true });
+fs.mkdirSync(path.join(UPLOADS_DIR, 'images'),  { recursive: true });
 app.get('/uploads/*', (c) => {
   const rel = c.req.path.replace(/^\/uploads\//, '');
   const abs = path.join(UPLOADS_DIR, rel);
