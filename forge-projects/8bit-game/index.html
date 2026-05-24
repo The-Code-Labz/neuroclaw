@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>NEON KNIGHT — 8-Bit Action Platformer</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<div id="crt-overlay">
+  <div class="scanlines"></div>
+  <div class="vignette"></div>
+  <div class="flicker"></div>
+</div>
+
+<div id="game-container">
+  <canvas id="gameCanvas"></canvas>
+
+  <!-- Title Screen -->
+  <div id="title-screen" class="screen active">
+    <div class="logo">
+      <h1>NEON KNIGHT</h1>
+      <p class="subtitle">8-BIT ACTION PLATFORMER</p>
+    </div>
+    <div class="menu">
+      <button class="menu-btn" data-action="start">START GAME</button>
+      <button class="menu-btn" data-action="continue">CONTINUE</button>
+      <button class="menu-btn" data-action="settings">SETTINGS</button>
+      <button class="menu-btn" data-action="credits">CREDITS</button>
+    </div>
+    <div class="highscore">HIGH SCORE: <span id="high-score">0</span></div>
+    <div class="controls-hint">
+      ARROWS / WASD = Move &nbsp;|&nbsp; SPACE / Z = Jump &nbsp;|&nbsp; X = Attack &nbsp;|&nbsp; P = Pause
+    </div>
+  </div>
+
+  <!-- HUD -->
+  <div id="hud" class="screen">
+    <div class="hud-left">
+      <div class="health-bar">
+        <div class="label">HP</div>
+        <div class="bar"><div id="hp-fill"></div></div>
+      </div>
+      <div class="lives">♥ <span id="lives">3</span></div>
+    </div>
+    <div class="hud-center">
+      <div class="level">STAGE <span id="stage">1</span>-<span id="substage">1</span></div>
+      <div class="timer">⏱ <span id="timer">000</span></div>
+    </div>
+    <div class="hud-right">
+      <div class="score">SCORE: <span id="score">0</span></div>
+      <div class="coins">🪙 <span id="coins">0</span></div>
+    </div>
+  </div>
+
+  <!-- Pause Menu -->
+  <div id="pause-screen" class="screen">
+    <h2>PAUSED</h2>
+    <div class="menu">
+      <button class="menu-btn" data-action="resume">RESUME</button>
+      <button class="menu-btn" data-action="restart">RESTART STAGE</button>
+      <button class="menu-btn" data-action="quit">QUIT TO TITLE</button>
+    </div>
+  </div>
+
+  <!-- Game Over -->
+  <div id="gameover-screen" class="screen">
+    <h2 id="go-title">GAME OVER</h2>
+    <p id="go-reason"></p>
+    <div class="stats">
+      <p>SCORE: <span id="go-score">0</span></p>
+      <p>STAGE: <span id="go-stage">1-1</span></p>
+      <p>COINS: <span id="go-coins">0</span></p>
+    </div>
+    <div class="menu">
+      <button class="menu-btn" data-action="retry">TRY AGAIN</button>
+      <button class="menu-btn" data-action="title">TITLE SCREEN</button>
+    </div>
+  </div>
+
+  <!-- Stage Clear -->
+  <div id="clear-screen" class="screen">
+    <h2>STAGE CLEAR!</h2>
+    <div class="stats">
+      <p>TIME BONUS: <span id="clear-time">0</span></p>
+      <p>COINS: <span id="clear-coins">0</span></p>
+      <p>TOTAL: <span id="clear-total">0</span></p>
+    </div>
+    <button class="menu-btn" data-action="next">NEXT STAGE</button>
+  </div>
+
+  <!-- Boss Warning -->
+  <div id="boss-warning" class="screen">
+    <h2>⚠ WARNING ⚠</h2>
+    <p>BOSS APPROACHING</p>
+  </div>
+
+  <!-- Touch Controls -->
+  <div id="touch-controls">
+    <div class="dpad">
+      <button class="touch-btn" id="btn-left">◀</button>
+      <button class="touch-btn" id="btn-right">▶</button>
+    </div>
+    <div class="actions">
+      <button class="touch-btn" id="btn-jump">A</button>
+      <button class="touch-btn" id="btn-attack">B</button>
+    </div>
+  </div>
+</div>
+
+<script src="js/audio.js"></script>
+<script src="js/levels.js"></script>
+<script src="js/entities.js"></script>
+<script src="js/engine.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>

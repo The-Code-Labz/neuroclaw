@@ -1,4 +1,5 @@
 /* App entry */
+import ReactDOM from 'react-dom/client';
 
 // Mobile bottom navigation for PWA experience
 const MobileBottomNav = ({ active, setActive }) => {

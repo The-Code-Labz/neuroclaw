@@ -278,7 +278,19 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection();
+  const taskDirective = `
+
+## Task Management
+
+The dashboard SQLite task store is the single source of truth for all tasks in NeuroClaw.
+
+When creating or updating tasks, use either:
+- \`manage_task()\` — direct dashboard tool
+- \`mcp__archon__manage_task()\` — routes to the same system
+
+Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` or \`mcp__archon__find_tasks()\` first — both return the same data.`;
+
+  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + taskDirective;
   teamSectionCache.set(currentAgentId, { hash, content });
   return content;
 }

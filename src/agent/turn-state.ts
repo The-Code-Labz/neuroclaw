@@ -105,8 +105,18 @@ export function bumpTurn(sessionId: string): void {
 /**
  * Drop the entry entirely. Call from the chatStream / orchestrate `finally`
  * block so a crashed turn doesn't leave a stale "thinking" state behind.
+ *
+ * If `runId` is provided, the entry is only deleted when it still belongs to
+ * this run. This prevents A's cleanup from evicting B's state when two
+ * requests for the same session are queued concurrently — without the guard,
+ * B's heartbeat auto-stops (sees no state → isTurnFinished → true) and run B
+ * gets swept as stale by the stale-run-sweeper even though it's still in-flight.
  */
-export function clearTurn(sessionId: string): void {
+export function clearTurn(sessionId: string, runId?: string): void {
+  if (runId !== undefined) {
+    const s = active.get(sessionId);
+    if (s && s.runId !== runId) return; // another run already registered; leave it alone
+  }
   active.delete(sessionId);
 }
 

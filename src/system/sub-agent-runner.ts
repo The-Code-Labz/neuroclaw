@@ -4,7 +4,7 @@
 // runSubAgentAsync() fires immediately and returns — the caller gets a task ID
 // and the work happens in a detached Promise. Results are written to:
 //   1. The local DB tasks table (status: done/failed, output field)
-//   2. Hive Mind events (subtask_complete / subtask_failed)
+//   2. Hive Mind events (subtask_complete / subtask_failed / subtask_blocked)
 //   3. taskEvents emitter → SSE stream → dashboard
 
 import { randomUUID } from 'crypto';
@@ -18,6 +18,9 @@ import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
 import { streamCodexCliChat }   from '../providers/codex-cli';
 import { streamClaudeCliChat }  from '../providers/claude-cli';
 import { getClient }            from '../agent/openai-client';
+import { isProgressOnlyOutput } from '../utils/progress-only-detector';
+import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
+import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
 
 export interface RunSubAgentOptions {
   task:                  string;
@@ -28,6 +31,7 @@ export interface RunSubAgentOptions {
   priorityOverride?:     string;
   spawnDepth?:           number;           // defaults to 1 for all sub-agent calls
   allowedToolOverrides?: string[];         // tools the parent explicitly permitted
+  notifyPolicy?:         TaskNotifyPolicy; // default: 'done_only'
 }
 
 export interface SubAgentHandle {
@@ -38,10 +42,6 @@ export interface SubAgentHandle {
 
 // ── Provider fallback map (quota-aware routing) ────────────────────────────
 // See specs/sub-agent-quota-fallback.md
-//
-// When a provider returns HTTP 429, the route iterator skips to the next
-// entry in the fallback chain. Process-scoped cache (see deployment note
-// in the spec) — replace with Redis for multi-process installs.
 
 interface SubAgentRoute {
   provider: SubAgentProvider;
@@ -91,10 +91,6 @@ function isQuotaError(err: unknown): boolean {
 }
 
 // ── System prompt sanitizer ────────────────────────────────────────────────
-// Strip tool-use instructions that are only meaningful for top-level agents.
-// Without sanitization, a sub-agent that inherits a persona like
-// "use fs_write to save results" will attempt tool calls that are blocked.
-// See specs/sub-agent-tool-lockdown.md Fix 4.
 
 const SUB_AGENT_TOOL_INSTRUCTION_PATTERNS = [
   /use\s+`?fs_write`?\s+to\b/gi,
@@ -114,7 +110,7 @@ function sanitizeSystemPromptForSubAgent(prompt: string): string {
 }
 
 function truncateContext(text: string): string {
-  const limit = config.subAgent.contextLimitTokens * 4; // rough chars per token
+  const limit = config.subAgent.contextLimitTokens * 4;
   if (text.length <= limit) return text;
   return text.slice(0, limit) + '\n[...truncated]';
 }
@@ -123,27 +119,52 @@ function insertSubAgentTask(taskId: string, opts: RunSubAgentOptions, provider: 
   const db = getDb();
   db.prepare(
     `INSERT OR IGNORE INTO tasks
-      (id, title, description, status, agent_id, session_id, created_at, updated_at)
-     VALUES (?, ?, ?, 'doing', ?, ?, datetime('now'), datetime('now'))`,
+      (id, title, description, status, notify_policy, agent_id, session_id, task_source, created_at, updated_at)
+     VALUES (?, ?, ?, 'doing', ?, ?, ?, 'subtask', datetime('now'), datetime('now'))`,
   ).run(
     taskId,
     opts.task.slice(0, 120),
     opts.task,
+    opts.notifyPolicy ?? 'done_only',
     opts.parentAgentId ?? null,
     opts.parentSessionId ?? null,
   );
 }
 
-function resolveSubAgentTask(taskId: string, output: string): void {
+/**
+ * Write terminal state for a successfully-executed sub-agent task.
+ * terminalOutcome='blocked' means progress-only output (spec: sub-agent-blocked-outcome).
+ * Exported so the detached-task-runtime default implementation can use it.
+ */
+export function resolveSubAgentTask(
+  taskId: string,
+  output: string,
+  terminalOutcome: 'blocked' | null = null,
+): void {
   getDb().prepare(
-    `UPDATE tasks SET status='done', output=?, updated_at=datetime('now') WHERE id=?`,
-  ).run(output, taskId);
+    `UPDATE tasks
+     SET status='done', output=?, terminal_outcome=?, updated_at=datetime('now')
+     WHERE id=?`,
+  ).run(output, terminalOutcome, taskId);
 }
 
-function failSubAgentTask(taskId: string, error: string): void {
+/**
+ * Write terminal failure state for a sub-agent task.
+ * Exported so the detached-task-runtime default implementation can use it.
+ */
+export function failSubAgentTask(taskId: string, error: string): void {
   getDb().prepare(
-    `UPDATE tasks SET status='failed', output=?, updated_at=datetime('now') WHERE id=?`,
+    `UPDATE tasks SET status='failed', output=?, terminal_outcome=NULL, updated_at=datetime('now') WHERE id=?`,
   ).run(JSON.stringify({ error }), taskId);
+}
+
+/**
+ * Cancel a task intentionally (spec: task-status-extension).
+ */
+export function cancelTask(taskId: string, reason: string): void {
+  getDb().prepare(
+    `UPDATE tasks SET status='cancelled', block_reason=?, updated_at=datetime('now') WHERE id=?`,
+  ).run(reason, taskId);
 }
 
 async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: string, systemPrompt: string): Promise<string> {
@@ -169,10 +190,6 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
       prompt,
       systemPrompt,
       model:     route.model,
-      // Sub-agents are lightweight text workers — skip all MCP servers (NeuroClaw
-      // in-process, Composio, user-registered HTTP servers). Inheriting the parent's
-      // agentId causes 230+ tool definitions to be sent to the API, which triggers
-      // invalid_request on Haiku and overflows context on all models.
       agentId:   null,
       sessionId: opts.parentSessionId ?? undefined,
       noMcp:     true,
@@ -182,7 +199,7 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
     return result;
   }
 
-  // voidai / kimi-api / default — OpenAI-compat client
+  // voidai / kimi-api / default
   const client = getClient();
   const messages = [
     { role: 'system' as const, content: systemPrompt },
@@ -201,7 +218,6 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
 async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<typeof triageSubAgentModel>): Promise<string> {
   const ctx = truncateContext(opts.context);
 
-  // Persona lookup
   let rawPrompt = 'You are a focused sub-agent. Complete the assigned task concisely and accurately.';
   if (opts.agentName) {
     try {
@@ -215,10 +231,8 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
     }
   }
 
-  // Sanitize system prompt — strip top-level tool-use instructions.
   const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt);
 
-  // Build route list: primary + fallbacks, skipping quota-exhausted families.
   const primaryRoute: SubAgentRoute = { provider: triage.provider, model: triage.model, family: triage.family };
   const fallbacks = PROVIDER_FALLBACK_MAP[triage.family] ?? [];
   const routes = [primaryRoute, ...fallbacks].filter(r => !isQuotaExhausted(r.family));
@@ -231,39 +245,33 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
 
   for (const route of routes) {
     try {
-      logger.info('sub-agent-runner: attempting route', {
-        family: route.family, model: route.model,
-      });
+      logger.info('sub-agent-runner: attempting route', { family: route.family, model: route.model });
       return await runOnRoute(opts, route, ctx, systemPrompt);
     } catch (err) {
       if (isQuotaError(err)) {
         markQuotaExhausted(route.family);
         const nextFamily = routes[routes.indexOf(route) + 1]?.family ?? 'none';
-        logger.warn('sub-agent-runner: provider fallback', {
-          from: route.family, to: nextFamily, reason: '429 quota exhausted',
-        });
+        logger.warn('sub-agent-runner: provider fallback', { from: route.family, to: nextFamily, reason: '429 quota exhausted' });
         lastError = err;
         continue;
       }
-      throw err; // non-quota errors bubble immediately
+      throw err;
     }
   }
 
-  throw new Error(
-    `sub-agent-runner: all providers quota-exhausted — last error: ${String(lastError)}`
-  );
+  throw new Error(`sub-agent-runner: all providers quota-exhausted — last error: ${String(lastError)}`);
 }
 
 export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
   const taskId = randomUUID();
   const triage = triageSubAgentModel(opts.task, opts.priorityOverride);
+  const policy = opts.notifyPolicy ?? 'done_only';
 
   insertSubAgentTask(taskId, opts, triage.provider, triage.model);
 
   logHive('subtask_started', `sub-agent spawned for: ${opts.task.slice(0, 80)}`, opts.parentAgentId ?? undefined, {
     taskId, provider: triage.provider, model: triage.model, complexity: triage.complexity,
   });
-
   logHive('subtask_triage', `${triage.provider}/${triage.model} (${triage.complexity})`, opts.parentAgentId ?? undefined, {
     taskId, provider: triage.provider, model: triage.model, complexity: triage.complexity,
   });
@@ -272,17 +280,62 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
   (async () => {
     try {
       const result = await executeSubAgent(opts, triage);
-      resolveSubAgentTask(taskId, result);
-      logHive('subtask_complete', `sub-agent done: ${result.slice(0, 120)}`, opts.parentAgentId ?? undefined, {
-        taskId, provider: triage.provider, model: triage.model,
+
+      // Spec 2: progress-only detection — marks blocked instead of done
+      const isBlocked = isProgressOnlyOutput(result);
+
+      if (isBlocked) {
+        logger.warn('sub-agent-runner: output classified as progress-only — marking blocked', {
+          taskId,
+          outputSnippet: result.replace(/\s+/g, ' ').slice(0, 120),
+          provider: triage.provider,
+        });
+      }
+
+      // Spec 6: finalize through detached runtime (default preserves current behavior)
+      getDetachedTaskLifecycleRuntime().finalizeTaskRunByRunId({
+        taskId,
+        runId:  taskId,
+        status: isBlocked ? 'blocked' : 'done',
+        output: result,
       });
-      taskEvents.emit('task_complete', { taskId, result, provider: triage.provider, model: triage.model });
+
+      // Hive + taskEvents
+      if (isBlocked) {
+        logHive('subtask_blocked',
+          `sub-agent blocked (progress-only): ${result.slice(0, 80)}`,
+          opts.parentAgentId ?? undefined,
+          { taskId, provider: triage.provider, model: triage.model },
+        );
+        // Spec 7: honour notifyPolicy — thread it in the event payload
+        if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {
+          taskEvents.emit('task_blocked', { taskId, partialOutput: result, provider: triage.provider, notifyPolicy: policy });
+        }
+      } else {
+        logHive('subtask_complete',
+          `sub-agent done: ${result.slice(0, 120)}`,
+          opts.parentAgentId ?? undefined,
+          { taskId, provider: triage.provider, model: triage.model },
+        );
+        if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {
+          taskEvents.emit('task_complete', { taskId, result, provider: triage.provider, model: triage.model, notifyPolicy: policy });
+        }
+      }
     } catch (err) {
-      const msg = (err as Error).message;
+      const msg        = (err as Error).message;
       const displayMsg = translateClaudeError(err);
-      failSubAgentTask(taskId, msg);
+
+      getDetachedTaskLifecycleRuntime().finalizeTaskRunByRunId({
+        taskId,
+        runId:  taskId,
+        status: 'failed',
+        error:  msg,
+      });
+
       logHive('subtask_failed', `sub-agent failed: ${displayMsg}`, opts.parentAgentId ?? undefined, { taskId, error: displayMsg });
-      taskEvents.emit('task_failed', { taskId, error: displayMsg });
+      if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {
+        taskEvents.emit('task_failed', { taskId, error: displayMsg, provider: triage.provider, notifyPolicy: policy });
+      }
       logger.error('sub-agent-runner: task failed', { taskId, error: displayMsg });
     }
   })().catch(() => { /* already logged above */ });

@@ -66,15 +66,29 @@ function initSchema(database: Database.Database): void {
     );
 
     CREATE TABLE IF NOT EXISTS tasks (
-      id          TEXT PRIMARY KEY,
-      title       TEXT NOT NULL,
-      description TEXT,
-      status      TEXT DEFAULT 'todo' CHECK(status IN ('todo', 'doing', 'review', 'done')),
-      priority    INTEGER DEFAULT 50,
-      session_id  TEXT REFERENCES sessions(id),
-      agent_id    TEXT REFERENCES agents(id),
-      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-      updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      id                  TEXT PRIMARY KEY,
+      title               TEXT NOT NULL,
+      description         TEXT,
+      status              TEXT DEFAULT 'todo'
+                          CHECK(status IN ('todo','doing','review','done','failed','blocked','cancelled')),
+      priority            INTEGER DEFAULT 50,
+      session_id          TEXT REFERENCES sessions(id),
+      agent_id            TEXT REFERENCES agents(id),
+      created_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      -- sub-agent outcome fields (spec: sub-agent-blocked-outcome, task-status-extension)
+      terminal_outcome    TEXT CHECK(terminal_outcome IS NULL OR terminal_outcome = 'blocked'),
+      block_reason        TEXT,
+      output              TEXT,
+      failure_count       INTEGER NOT NULL DEFAULT 0,
+      last_error          TEXT,
+      -- notification policy (spec: task-notify-policy)
+      notify_policy       TEXT NOT NULL DEFAULT 'done_only',
+      -- sweep / stale-detection metadata (spec: task-sweep-grace-periods)
+      child_session_key   TEXT,
+      last_heartbeat_at   INTEGER,
+      recovery_started_at INTEGER,
+      provider            TEXT
     );
 
     CREATE TABLE IF NOT EXISTS memories (
@@ -611,6 +625,19 @@ function runMigrations(database: Database.Database): void {
     'CREATE INDEX IF NOT EXISTS idx_tasks_archived  ON tasks(archived)',
     'CREATE INDEX IF NOT EXISTS idx_tasks_status_order ON tasks(status, task_order ASC)',
 
+    // spec: sub-agent-blocked-outcome — terminal_outcome distinguishes
+    // blocked (progress-only) from usable done results
+    'ALTER TABLE tasks ADD COLUMN terminal_outcome TEXT',
+    // spec: task-status-extension — block_reason for blocked/cancelled tasks
+    'ALTER TABLE tasks ADD COLUMN block_reason TEXT',
+    // spec: task-notify-policy — per-task delivery control
+    "ALTER TABLE tasks ADD COLUMN notify_policy TEXT NOT NULL DEFAULT 'done_only'",
+    // spec: task-sweep-grace-periods — sweep metadata columns
+    'ALTER TABLE tasks ADD COLUMN child_session_key TEXT',
+    'ALTER TABLE tasks ADD COLUMN last_heartbeat_at INTEGER',
+    'ALTER TABLE tasks ADD COLUMN recovery_started_at INTEGER',
+    'ALTER TABLE tasks ADD COLUMN provider TEXT',
+
     // v1.9 (MCP server registry): user-managed remote MCP servers. Each row is
     // a Streamable-HTTP MCP endpoint we periodically probe; cached tool list
     // is exposed to every agent runtime via mcp__<server>__<tool> naming. Runs
@@ -813,6 +840,11 @@ function runMigrations(database: Database.Database): void {
   // embedding-only or non-chat models (default 1 = chat-capable so existing
   // rows stay valid without a data migration).
   'ALTER TABLE model_catalog ADD COLUMN chat_capable INTEGER NOT NULL DEFAULT 1',
+
+  // spec: task-management-overhaul — source tracking + archon ID cross-reference
+  "ALTER TABLE tasks ADD COLUMN task_source TEXT DEFAULT 'dashboard'",
+  'ALTER TABLE tasks ADD COLUMN archon_task_id TEXT DEFAULT NULL',
+  'CREATE INDEX IF NOT EXISTS idx_tasks_archon_id ON tasks(archon_task_id) WHERE archon_task_id IS NOT NULL',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -933,6 +965,17 @@ function runMigrations(database: Database.Database): void {
     `);
   } catch { /* legacy numeric priority might not exist on a fresh DB */ }
 
+  // spec: task-management-overhaul — backfill task_source for pre-migration rows.
+  // Existing 'doing' tasks had task_source=NULL before this migration; Sentinel's
+  // allowlist query would skip them. Stamp them 'dashboard' so they stay monitored.
+  try {
+    database.prepare(
+      "UPDATE tasks SET task_source = 'dashboard' WHERE task_source IS NULL"
+    ).run();
+  } catch (err) {
+    logger.warn('migration: task_source backfill failed', { error: (err as Error).message });
+  }
+
   // v2.x: extend job_queue CHECK to include 'agent_task'.
   // SQLite requires full table recreation to change a CHECK constraint.
   try {
@@ -979,35 +1022,49 @@ function runMigrations(database: Database.Database): void {
     database.pragma('foreign_keys = OFF');
     database.exec(`
       CREATE TABLE tasks_v2 (
-        id             TEXT PRIMARY KEY,
-        title          TEXT NOT NULL,
-        description    TEXT,
-        status         TEXT DEFAULT 'todo' CHECK(status IN ('todo','doing','review','done','failed')),
-        priority       INTEGER DEFAULT 50,
-        session_id     TEXT REFERENCES sessions(id),
-        agent_id       TEXT REFERENCES agents(id),
-        created_at     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-        updated_at     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-        project_id     TEXT REFERENCES projects(id),
-        parent_task_id TEXT REFERENCES tasks_v2(id),
-        assignee       TEXT NOT NULL DEFAULT 'User',
-        task_order     INTEGER NOT NULL DEFAULT 0,
-        feature        TEXT,
-        sources        TEXT DEFAULT '[]',
-        code_examples  TEXT DEFAULT '[]',
-        archived       INTEGER NOT NULL DEFAULT 0,
-        archived_at    TEXT,
-        archived_by    TEXT,
-        priority_level TEXT DEFAULT 'medium',
-        failure_count  INTEGER NOT NULL DEFAULT 0,
-        last_error     TEXT,
-        output         TEXT
+        id                  TEXT PRIMARY KEY,
+        title               TEXT NOT NULL,
+        description         TEXT,
+        status              TEXT DEFAULT 'todo'
+                            CHECK(status IN ('todo','doing','review','done','failed','blocked','cancelled')),
+        priority            INTEGER DEFAULT 50,
+        session_id          TEXT REFERENCES sessions(id),
+        agent_id            TEXT REFERENCES agents(id),
+        created_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        project_id          TEXT REFERENCES projects(id),
+        parent_task_id      TEXT REFERENCES tasks_v2(id),
+        assignee            TEXT NOT NULL DEFAULT 'User',
+        task_order          INTEGER NOT NULL DEFAULT 0,
+        feature             TEXT,
+        sources             TEXT DEFAULT '[]',
+        code_examples       TEXT DEFAULT '[]',
+        archived            INTEGER NOT NULL DEFAULT 0,
+        archived_at         TEXT,
+        archived_by         TEXT,
+        priority_level      TEXT DEFAULT 'medium',
+        failure_count       INTEGER NOT NULL DEFAULT 0,
+        last_error          TEXT,
+        output              TEXT,
+        terminal_outcome    TEXT,
+        block_reason        TEXT,
+        notify_policy       TEXT NOT NULL DEFAULT 'done_only',
+        child_session_key   TEXT,
+        last_heartbeat_at   INTEGER,
+        recovery_started_at INTEGER,
+        provider            TEXT,
+        reviewer_feedback   TEXT NOT NULL DEFAULT '',
+        max_retries         INTEGER NOT NULL DEFAULT 3,
+        task_source         TEXT DEFAULT 'dashboard',
+        archon_task_id      TEXT DEFAULT NULL
       );
       INSERT INTO tasks_v2
         SELECT id, title, description, status, priority, session_id, agent_id,
                created_at, updated_at, project_id, parent_task_id, assignee,
                task_order, feature, sources, code_examples, archived, archived_at,
-               archived_by, priority_level, 0, NULL, NULL
+               archived_by, priority_level, 0, NULL, NULL,
+               NULL, NULL, 'done_only', NULL, NULL, NULL, NULL,
+               '', 3, 'dashboard', NULL
         FROM tasks;
       DROP TABLE tasks;
       ALTER TABLE tasks_v2 RENAME TO tasks;
@@ -1077,6 +1134,81 @@ function runMigrations(database: Database.Database): void {
     }
   } catch (err) {
     logger.warn('runs status-check migration skipped', { err: String(err) });
+  }
+
+  // Tasks: extend status CHECK to include 'blocked' | 'cancelled'.
+  // (spec: task-status-extension — Phase 2 after sub-agent-blocked-outcome lands)
+  // Also adds all new columns from this batch of specs if not yet present.
+  // Only runs when the current tasks table CHECK does not include 'blocked'.
+  try {
+    const tasksRow = database.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'"
+    ).get() as { sql: string } | undefined;
+    if (tasksRow && !tasksRow.sql.includes("'blocked'")) {
+      database.pragma('foreign_keys = OFF');
+      database.exec(`
+        CREATE TABLE tasks_v3 (
+          id                  TEXT PRIMARY KEY,
+          title               TEXT NOT NULL,
+          description         TEXT,
+          status              TEXT DEFAULT 'todo'
+                              CHECK(status IN ('todo','doing','review','done','failed','blocked','cancelled')),
+          priority            INTEGER DEFAULT 50,
+          session_id          TEXT REFERENCES sessions(id),
+          agent_id            TEXT REFERENCES agents(id),
+          created_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+          updated_at          TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+          project_id          TEXT REFERENCES projects(id),
+          parent_task_id      TEXT REFERENCES tasks_v3(id),
+          assignee            TEXT NOT NULL DEFAULT 'User',
+          task_order          INTEGER NOT NULL DEFAULT 0,
+          feature             TEXT,
+          sources             TEXT DEFAULT '[]',
+          code_examples       TEXT DEFAULT '[]',
+          archived            INTEGER NOT NULL DEFAULT 0,
+          archived_at         TEXT,
+          archived_by         TEXT,
+          priority_level      TEXT DEFAULT 'medium',
+          failure_count       INTEGER NOT NULL DEFAULT 0,
+          last_error          TEXT,
+          output              TEXT,
+          terminal_outcome    TEXT,
+          block_reason        TEXT,
+          notify_policy       TEXT NOT NULL DEFAULT 'done_only',
+          child_session_key   TEXT,
+          last_heartbeat_at   INTEGER,
+          recovery_started_at INTEGER,
+          provider            TEXT,
+          reviewer_feedback   TEXT NOT NULL DEFAULT '',
+          max_retries         INTEGER NOT NULL DEFAULT 3,
+          task_source         TEXT DEFAULT 'dashboard',
+          archon_task_id      TEXT DEFAULT NULL
+        );
+        INSERT INTO tasks_v3
+          SELECT
+            id, title, description, status, priority, session_id, agent_id,
+            created_at, updated_at, project_id, parent_task_id, assignee,
+            task_order, feature, sources, code_examples, archived, archived_at,
+            archived_by, priority_level,
+            COALESCE(failure_count, 0), last_error, output,
+            terminal_outcome, block_reason,
+            COALESCE(notify_policy, 'done_only'),
+            child_session_key, last_heartbeat_at, recovery_started_at, provider,
+            COALESCE(reviewer_feedback, ''), COALESCE(max_retries, 3),
+            COALESCE(task_source, 'dashboard'), archon_task_id
+          FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v3 RENAME TO tasks;
+        CREATE INDEX IF NOT EXISTS idx_tasks_project      ON tasks(project_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_parent       ON tasks(parent_task_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_archived     ON tasks(archived);
+        CREATE INDEX IF NOT EXISTS idx_tasks_status_order ON tasks(status, task_order ASC);
+      `);
+      database.pragma('foreign_keys = ON');
+      logger.info('Tasks migration: extended status CHECK to include blocked/cancelled; added sweep metadata columns');
+    }
+  } catch (err) {
+    logger.warn('tasks status-extension migration skipped', { err: String(err) });
   }
 }
 

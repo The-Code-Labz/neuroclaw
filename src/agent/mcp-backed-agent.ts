@@ -129,27 +129,45 @@ async function detectAndServeImages(
   const uploadDir   = path.resolve(process.cwd(), 'uploads', 'chat', safeSession);
   let out = textOut;
 
-  // Detection A: "path: /abs/file.ext" from ChatGPT-style MCP agents
-  const pathRe = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/gim;
+  // Detection A: "path: /abs/file.ext" from ChatGPT-style MCP agents.
+  // If deliver_image already uploaded to Supabase, a "public_url: https://..." line
+  // will be present — prefer that URL directly and skip the local copy.
+  const pathRe      = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/gim;
+  const pubUrlRe    = /^public_url:\s*(\S+)\s*$/im;
+  const localUrlRe  = /^local_url:\s*\S+[ \t]*\n?/gim;
   const allowedRoot = process.cwd();
   let pathMatch: RegExpExecArray | null;
   while ((pathMatch = pathRe.exec(out)) !== null) {
     const absPath = pathMatch[1].trim();
     try {
+      const descMatch = /^description:\s*(.+)$/im.exec(out);
+      const alt       = descMatch ? descMatch[1].trim() : 'generated image';
+      const ext       = path.extname(absPath).slice(1).toLowerCase() || 'png';
+      const mime      = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+
+      // Prefer Supabase public_url when deliver_image has already uploaded it
+      const pubMatch = pubUrlRe.exec(out);
+      if (pubMatch) {
+        const publicUrl = pubMatch[1].trim();
+        await onMeta?.({ type: 'agent_image', fromName: agentName, url: publicUrl, alt, mime });
+        out = out.replace(pathMatch[0], `![${alt}](${publicUrl})`);
+        out = out.replace(pubUrlRe,   '');
+        out = out.replace(localUrlRe, '');
+        pathRe.lastIndex = 0;
+        continue;
+      }
+
+      // Fallback: copy local file into chat uploads dir
       const resolvedPath = path.resolve(absPath);
       if (!resolvedPath.startsWith(allowedRoot + path.sep)) {
         logger.warn('chatStreamMcp: refusing image path outside project directory', { absPath: resolvedPath });
         continue;
       }
       if (fs.existsSync(resolvedPath)) {
-        const ext      = path.extname(resolvedPath).slice(1).toLowerCase() || 'png';
         const filename = `${Date.now()}-${randomUUID()}.${ext}`;
         fs.mkdirSync(uploadDir, { recursive: true });
         fs.copyFileSync(resolvedPath, path.join(uploadDir, filename));
         const publicUrl = `/uploads/chat/${safeSession}/${filename}`;
-        const descMatch = /^description:\s*(.+)$/im.exec(out);
-        const alt       = descMatch ? descMatch[1].trim() : 'generated image';
-        const mime      = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
         await onMeta?.({ type: 'agent_image', fromName: agentName, url: publicUrl, alt, mime });
         out = out.replace(pathMatch[0], `![${alt}](${publicUrl})`);
         // Reset regex after string mutation so remaining matches are found correctly

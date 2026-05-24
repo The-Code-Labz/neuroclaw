@@ -3,20 +3,20 @@
  *
  *     <SCOPE>_<SERVICE>_<TYPE>
  *
- *   - SCOPE   = SHARED | NEUROCLAW | <AGENT_CANONICAL>
+ *   - SCOPE   = SHARED | NEUROCLAW | <AGENT_CANONICAL> | <any UPPER_SNAKE>
  *   - SERVICE = third-party service identifier
- *   - TYPE    = PAT | KEY | TOKEN | SECRET | PASSWORD | URL | CUSTOM
+ *   - TYPE    = PAT | KEY | TOKEN | SECRET | PASSWORD | URL | CUSTOM | <any UPPER_SNAKE>
  *
  * The full name is the access policy — no separate ACL table.
  */
 import type { ParsedSecretName } from './types';
 
-/** Allowed credential types in v1. */
+/** Suggested credential types — not an exhaustive allowlist; any UPPER_SNAKE_CASE is accepted. */
 export const ALLOWED_TYPES = ['PAT', 'KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'URL', 'CUSTOM'] as const;
-export type SecretType = (typeof ALLOWED_TYPES)[number];
+export type SecretType = string;
 
-const TYPE_GROUP = ALLOWED_TYPES.join('|');
-const NAME_RE = new RegExp(`^([A-Z][A-Z0-9_]*?)_([A-Z][A-Z0-9_]*?)_(${TYPE_GROUP})$`);
+// Accepts any UPPER_SNAKE_CASE type suffix (not just the suggested list).
+const NAME_RE = /^([A-Z][A-Z0-9_]*?)_([A-Z][A-Z0-9_]*?)_([A-Z][A-Z0-9_]*)$/;
 
 /** Parse a secret name into `{ scope, service, type }`. Returns null on bad shape. */
 export function parseName(name: string): ParsedSecretName | null {
@@ -40,17 +40,19 @@ export function isValidUpperSnake(input: string): boolean {
   return /^[A-Z][A-Z0-9_]*[A-Z0-9]$|^[A-Z]$/.test(input);
 }
 
+/** Any UPPER_SNAKE_CASE value is a valid type — ALLOWED_TYPES is just the suggested list. */
 export function isAllowedType(input: string): input is SecretType {
-  return (ALLOWED_TYPES as readonly string[]).includes(input);
+  return isValidUpperSnake(input);
 }
 
 /** Compose a `SCOPE_SERVICE_TYPE` name from form fields. Null on bad input. */
 export function buildName(scope: string, service: string, type: string): string | null {
   const normScope = normalizeAgentPrefix(scope);
   const normService = normalizeAgentPrefix(service);
+  const normType = normalizeAgentPrefix(type);
   if (!isValidUpperSnake(normScope) || !isValidUpperSnake(normService)) return null;
-  if (!isAllowedType(type)) return null;
-  return `${normScope}_${normService}_${type}`;
+  if (!isAllowedType(normType)) return null;
+  return `${normScope}_${normService}_${normType}`;
 }
 
 /** Tiny glob (`*`, `?`) — anything fancier is out of scope. */

@@ -42,6 +42,11 @@ const CFG_ALERTS    = 'sentinel_alerts_sent';
 const CFG_REASSIGNS = 'sentinel_reassigns';
 const CFG_BLOCKED   = 'sentinel_blocked_count';
 
+// Grace period: number of check-in intervals before escalating to reassignment.
+const ESCALATION_GRACE_INTERVALS = parseInt(process.env.SENTINEL_GRACE_INTERVALS ?? '2', 10);
+// Max total escalation cycles (check-in → reassign → blocked) before abandoning.
+const MAX_ESCALATIONS = parseInt(process.env.SENTINEL_MAX_ESCALATIONS ?? '3', 10);
+
 // ── DB helpers ────────────────────────────────────────────────────────────────
 
 function cfgGet(key: string): string | undefined {
@@ -125,6 +130,7 @@ function findStaleTasks(): StaleTask[] {
     SELECT id, title, description, agent_id, updated_at FROM tasks
     WHERE status = 'doing'
       AND datetime(updated_at) < datetime('now', ?)
+      AND task_source IN ('dashboard', 'archon')
   `).all(`-${STALE_MINUTES} minutes`) as StaleTask[];
 }
 
@@ -145,11 +151,15 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     (task.description ? `Description: ${task.description}\n` : '') +
     `Status: doing for ${minutesStale} minute(s) without progress` +
     priorContext +
-    `\nYou MUST update the task via \`mcp__archon__manage_task("update", task_id="${task.id}", status=<status>, notes=<notes>)\` BEFORE you reply.\n` +
-    `Choose one:\n` +
+    `\nTask "${task.title}" (ID: ${task.id}) has been flagged as stalled — no update detected for ${minutesStale} minutes.\n\n` +
+    `If you are actively working on this task, update its status NOW using either:\n` +
+    `  - manage_task(action="update", task_id="${task.id}", status="doing")\n` +
+    `  - mcp__archon__manage_task(action="update", task_id="${task.id}", status="doing")\n\n` +
+    `Both tools write to the same system. If you are blocked, set status to "review" and describe the blocker in the description. If the task is complete, set status to "done".\n\n` +
+    `Choose one status:\n` +
     `\`doing\`     — still in progress.\n` +
     `\`review\`    — work is complete and ready for review.\n` +
-    `\`blocked\`   — cannot proceed (explain blocker in notes).\n` +
+    `\`blocked\`   — cannot proceed (explain blocker in description).\n` +
     `\`done\`      — fully completed.\n\n` +
     `After the status update, briefly summarize progress.`;
 
@@ -214,9 +224,13 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     return;
   }
 
+  // Grace period: hold at level 0 until ESCALATION_GRACE_INTERVALS reminders sent.
+  const newReminderCount = state.reminders_sent + 1;
+  const nextLevel = newReminderCount >= ESCALATION_GRACE_INTERVALS ? 1 : 0;
+
   updateState(task.id, {
-    escalation_level:  1,
-    reminders_sent:    state.reminders_sent + 1,
+    escalation_level:  nextLevel,
+    reminders_sent:    newReminderCount,
     last_check_in_at:  new Date().toISOString(),
     agent_response:    reply.slice(0, 2000),
   });
@@ -306,8 +320,10 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
     `\nThe previous agent was stalled. Their last response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
     `You are now assigned to this task. Start working on it immediately.\n` +
     `You have access to all tools — read files, run commands, write code, etc.\n` +
-    `Update the task status via \`mcp__archon__manage_task("update", task_id="${task.id}", status="doing")\` as you begin.\n` +
-    `If you finish or hit a blocker, update the status to "review" or "blocked".\n\n` +
+    `Update the task status as you begin using either:\n` +
+    `  - manage_task(action="update", task_id="${task.id}", status="doing")\n` +
+    `  - mcp__archon__manage_task(action="update", task_id="${task.id}", status="doing")\n\n` +
+    `Both tools write to the same system. If you finish or hit a blocker, update the status to "review" or "blocked".\n\n` +
     `Do not just describe a plan — take action now.`;
 
   const preReassignUpdatedAt = getDb().prepare('SELECT updated_at FROM tasks WHERE id = ?').get(task.id) as { updated_at: string } | undefined;
@@ -395,7 +411,21 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     state = createState(task.id, task.agent_id);
   }
 
-  if (state.escalation_level >= 3) {
+  // Escalation cap — task is truly stuck, mark failed and stop monitoring.
+  if (state.escalation_level >= MAX_ESCALATIONS) {
+    updateTask(task.id, {
+      status:     'failed',
+      last_error: `Sentinel: max escalations (${MAX_ESCALATIONS}) reached with no agent response. Task abandoned.`,
+    });
+    getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
+    logger.warn('sentinel: task abandoned after max escalations', { taskId: task.id, title: task.title });
+    sendAlert({
+      severity: 'critical',
+      source:   'sentinel',
+      title:    `Sentinel abandoned task "${task.title}" after ${MAX_ESCALATIONS} escalations`,
+      body:     `No agent response after ${MAX_ESCALATIONS} full escalation cycles. Task marked failed.`,
+      dedupKey: `sentinel_abandoned_${task.id}`,
+    }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
     return false;
   }
 

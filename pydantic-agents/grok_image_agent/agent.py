@@ -140,6 +140,27 @@ async def _describe_image_from_path(client: AsyncOpenAI, image_path: str) -> str
     return content
 
 
+async def _generate_and_save(client: AsyncOpenAI, prompt: str, quality: str) -> str:
+    """Call grok image generation and save the result to OUTPUT_DIR.
+
+    Returns the absolute path to the saved PNG.
+    Raises ValueError if the API returns no image data.
+    """
+    model = (
+        "grok-imagine-image-quality" if quality == "hd" else "grok-imagine-image"
+    )
+    resp = await client.images.generate(model=model, prompt=prompt, n=1)
+    image_obj = resp.data[0]
+    path = os.path.join(OUTPUT_DIR, f"{uuid.uuid4().hex}.png")
+    if getattr(image_obj, "b64_json", None):
+        Path(path).write_bytes(base64.b64decode(image_obj.b64_json))
+    elif getattr(image_obj, "url", None):
+        await asyncio.to_thread(urllib.request.urlretrieve, image_obj.url, path)
+    else:
+        raise ValueError("No image data in API response")
+    return os.path.abspath(path)
+
+
 @mcp.tool()
 async def grok_remember_image(image_path: str, label: str) -> str:
     """Store an image path under a named label for later retrieval."""

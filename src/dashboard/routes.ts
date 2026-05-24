@@ -4379,9 +4379,26 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         } catch { /* closed */ }
       };
 
+      // Spec 7: task_blocked fires when a sub-agent returned progress-only output.
+      // notifyPolicy is read from the event payload — do NOT query the DB here.
+      // The sub-agent-runner already gates emission via shouldDeliverTaskUpdate, so
+      // any event that arrives here has already passed the policy filter.
+      const onBlocked = async (payload: { taskId: string; partialOutput: string; provider: string; notifyPolicy: string }) => {
+        try {
+          await stream.writeSSE({ data: JSON.stringify({
+            type:          'task_blocked',
+            taskId:        payload.taskId,
+            partialOutput: payload.partialOutput,
+            provider:      payload.provider,
+            notifyPolicy:  payload.notifyPolicy,
+          }) });
+        } catch { /* stream closed */ }
+      };
+
       taskEvents.on('task_complete', onComplete);
       taskEvents.on('task_failed', onFailed);
       taskEvents.on('task_created', onCreated);
+      taskEvents.on('task_blocked', onBlocked);
 
       const pingId = setInterval(async () => {
         try { await stream.writeSSE({ data: JSON.stringify({ type: 'ping' }) }); }
@@ -4393,6 +4410,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           taskEvents.off('task_complete', onComplete);
           taskEvents.off('task_failed', onFailed);
           taskEvents.off('task_created', onCreated);
+          taskEvents.off('task_blocked', onBlocked);
           clearInterval(pingId);
           resolve();
         });

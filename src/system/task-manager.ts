@@ -29,10 +29,13 @@ export interface AppTask {
   archived:       number;             // 0/1
   archived_at:    string | null;
   archived_by:    string | null;
+  output:            string | null;
   failure_count:     number;
   last_error:        string | null;
   reviewer_feedback: string;
   max_retries:       number;
+  task_source:       string;           // 'dashboard' | 'archon' | 'subtask' | 'background'
+  archon_task_id:    string | null;    // cross-reference to Archon/Supabase task ID
   created_at:        string;
   updated_at:        string;
 }
@@ -67,6 +70,9 @@ export interface CreateTaskOptions {
   feature?:         string;
   sources?:         unknown;           // JSON-serialized into `sources`
   code_examples?:   unknown;           // JSON-serialized into `code_examples`
+  task_source?:     string;            // 'dashboard' | 'archon' | 'subtask' | 'background'
+  archon_task_id?:  string;            // cross-reference to Archon/Supabase task ID
+  status?:          TaskStatus;        // initial status (defaults to 'todo')
 }
 
 function priorityLevelFor(score: number, override?: PriorityLevel): PriorityLevel {
@@ -101,9 +107,9 @@ export async function createTask(
     INSERT INTO tasks (
       id, title, description, session_id, agent_id, priority,
       project_id, parent_task_id, assignee, task_order, feature,
-      sources, code_examples, priority_level
+      sources, code_examples, priority_level, status, task_source, archon_task_id
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     title,
@@ -119,6 +125,9 @@ export async function createTask(
     JSON.stringify(opts.sources       ?? []),
     JSON.stringify(opts.code_examples ?? []),
     priorityLevel,
+    opts.status ?? 'todo',
+    opts.task_source ?? 'dashboard',
+    opts.archon_task_id ?? null,
   );
   logAudit('task_created', 'task', id, { title, agentId: resolvedAgentId, projectId });
   if (!opts.agentId && resolvedAgentId) {
@@ -147,8 +156,10 @@ export function updateTask(
     archived_by?:     string | null;
     failure_count?:      number;
     last_error?:         string | null;
+    output?:             string | null;
     reviewer_feedback?:  string;
     max_retries?:        number;
+    archon_task_id?:     string | null;
   },
 ): void {
   const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
@@ -174,8 +185,10 @@ export function updateTask(
   if (fields.archived_by    !== undefined) { sets.push('archived_by = ?');    params.push(fields.archived_by); }
   if (fields.failure_count  !== undefined) { sets.push('failure_count = ?');  params.push(fields.failure_count); }
   if (fields.last_error     !== undefined) { sets.push('last_error = ?');     params.push(fields.last_error); }
+  if (fields.output            !== undefined) { sets.push('output = ?');            params.push(fields.output); }
   if (fields.reviewer_feedback !== undefined) { sets.push('reviewer_feedback = ?'); params.push(fields.reviewer_feedback); }
   if (fields.max_retries       !== undefined) { sets.push('max_retries = ?');       params.push(fields.max_retries); }
+  if (fields.archon_task_id    !== undefined) { sets.push('archon_task_id = ?');    params.push(fields.archon_task_id); }
 
   if (sets.length === 1) return;
   params.push(id);
@@ -250,6 +263,16 @@ export function getTasks(
 export function archiveTask(id: string, archivedBy?: string | null): void {
   updateTask(id, { archived: true, archived_by: archivedBy ?? null });
   logHive('task_updated', `task-mgr: Task archived`, undefined, { taskId: id, archived: true });
+}
+
+/** Look up a single non-archived task by its local SQLite UUID. */
+export function getTaskById(id: string): AppTask | null {
+  return (getDb().prepare('SELECT * FROM tasks WHERE id = ? AND archived = 0').get(id) as AppTask) ?? null;
+}
+
+/** Look up a single non-archived task by its cross-reference archon_task_id. */
+export function getTaskByArchonId(archonId: string): AppTask | null {
+  return (getDb().prepare('SELECT * FROM tasks WHERE archon_task_id = ? AND archived = 0').get(archonId) as AppTask) ?? null;
 }
 
 // TODO [task queue workers]: When status → 'doing', push to BullMQ/Redis for async execution

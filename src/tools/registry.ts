@@ -53,6 +53,7 @@ import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
 import { logHive } from '../system/hive-mind';
 import { runSubAgentAsync } from '../system/sub-agent-runner';
+import { type TaskNotifyPolicy } from '../system/task-notify-policy';
 import {
   createBackgroundTask, completeBackgroundTask, failBackgroundTask, taskEvents,
 } from '../system/background-tasks';
@@ -649,7 +650,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       if (args.taskDescription) {
         const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
         const spawnSessionId = createSession(spawned.id, `Spawn: ${spawned.name}`, 'spawn');
-        createBackgroundTask(taskId, spawned.id, spawned.name, spawnSessionId);
+        await createBackgroundTask(taskId, spawned.id, spawned.name, spawnSessionId, args.taskDescription!);
         await ctx.onMeta?.({ type: 'spawn_started', agentName: spawned.name, taskId });
 
         const { enqueueJob } = await import('../db');
@@ -1841,19 +1842,21 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     name:        'run_subtask',
     description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents.',
     schema: z.object({
-      task:       z.string().describe('What the sub-agent should do — be specific and self-contained'),
-      context:    z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
-      agent_name: z.string().optional().describe('Optional specialist persona name for the sub-agent'),
-      priority:   z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
+      task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
+      context:       z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
+      agent_name:    z.string().optional().describe('Optional specialist persona name for the sub-agent'),
+      priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
+      notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
     }),
     shape: {
-      task:       z.string().describe('What the sub-agent should do — be specific and self-contained'),
-      context:    z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
-      agent_name: z.string().optional().describe('Optional specialist persona name for the sub-agent'),
-      priority:   z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
+      task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
+      context:       z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
+      agent_name:    z.string().optional().describe('Optional specialist persona name for the sub-agent'),
+      priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
+      notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
     },
     gate: gateSubAgent,
-    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string }, ctx: ToolContext) => {
+    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string }, ctx: ToolContext) => {
       const handle = runSubAgentAsync({
         task:             args.task,
         context:          args.context,
@@ -1861,6 +1864,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         parentAgentId:    ctx.agentId,
         parentSessionId:  ctx.sessionId,
         priorityOverride: args.priority,
+        notifyPolicy:     args.notify_policy as TaskNotifyPolicy | undefined,
       });
       return {
         ok:       true,
@@ -1889,8 +1893,8 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       // If that write path ever expands beyond one UPDATE, wrap all statements in
       // BEGIN IMMEDIATE … COMMIT to preserve the invariant.
       const row = getDb().prepare(
-        `SELECT status, output FROM tasks WHERE id = ? AND status IN ('done', 'failed', 'doing')`,
-      ).get(args.task_id) as { status: string; output: string | null } | undefined;
+        `SELECT status, output, terminal_outcome, block_reason FROM tasks WHERE id = ? AND status IN ('done', 'failed', 'doing', 'blocked', 'cancelled')`,
+      ).get(args.task_id) as { status: string; output: string | null; terminal_outcome: string | null; block_reason: string | null } | undefined;
 
       if (!row) return { ok: false, error: 'task not found' };
 
@@ -1906,7 +1910,32 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         try { error = (JSON.parse(error) as { error?: string }).error ?? error; } catch { /* raw string */ }
         return { ok: false, status: 'failed', error };
       }
+      if (row.status === 'blocked') {
+        // Explicit blocked status: sub-agent wrote a block_reason to the row
+        return {
+          ok:             true,
+          status:         'blocked',
+          reason:         row.block_reason ?? 'Sub-agent did not produce usable output',
+          partial_output: row.output ?? '',
+        };
+      }
+      if (row.status === 'cancelled') {
+        return {
+          ok:     true,
+          status: 'cancelled',
+          reason: row.block_reason ?? 'Task was cancelled',
+        };
+      }
       // status === 'done'
+      if (row.terminal_outcome === 'blocked') {
+        // Finished with done status but classified as progress-only output
+        return {
+          ok:             true,
+          status:         'blocked',
+          reason:         'Sub-agent returned progress-only output — no actionable result was produced',
+          partial_output: row.output ?? '',
+        };
+      }
       return { ok: true, status: 'done', result: row.output ?? '' };
     },
   },

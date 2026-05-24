@@ -49,6 +49,7 @@ import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { listSkills } from '../skills/skill-loader';
 import { agentBus, type AgentEvent } from '../system/event-bus';
+import { startPlaceholderMonitor } from '../system/discord-placeholder-monitor';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -417,6 +418,12 @@ async function streamChatResponse(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), STREAM_TIMEOUT_MS);
 
+  // Captured outside the try so the catch wrapper below can attach them to
+  // the AbortError on timeout — liveEditLoop reads err.runId to hand off the
+  // placeholder to startPlaceholderMonitor without losing the run reference.
+  let outerCapturedRunId:     string | null = null;
+  let outerCapturedSessionId: string | null = null;
+
   try {
     const res = await fetch(url, {
       method:  'POST',
@@ -473,8 +480,10 @@ async function streamChatResponse(
         }
         if (evt.type === 'session' && typeof evt.sessionId === 'string') {
           capturedSessionId = evt.sessionId;
+          outerCapturedSessionId = capturedSessionId;
         } else if (evt.type === 'run' && typeof evt.runId === 'string') {
           capturedRunId = evt.runId;
+          outerCapturedRunId = capturedRunId;
         } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
           assembled += evt.content;
           onChunk?.(evt.content);
@@ -521,6 +530,14 @@ async function streamChatResponse(
     // Empty assembled + no error + no `done` → the server hung up early.
     if (!finished) throw new Error('chat stream closed without a response');
     return { reply: '', sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
+  } catch (err) {
+    // Tag the error with captured ids so liveEditLoop can hand off the
+    // placeholder to the timeout-recovery monitor without losing context.
+    if (err && typeof err === 'object') {
+      (err as { runId?: string | null }).runId = outerCapturedRunId;
+      (err as { sessionId?: string | null }).sessionId = outerCapturedSessionId;
+    }
+    throw err;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -599,6 +616,24 @@ async function liveEditLoop(
     }
   })();
 
+  // Fix 2 — pre-timeout soft threshold. At 90s elapsed, if the stream is still
+  // open AND nothing has been flushed yet, drop a durable "still working"
+  // status so the user sees feedback BEFORE the hard abort fires. Doesn't
+  // disturb live streaming if tokens are still arriving — only edits when the
+  // placeholder is still empty (lastFlushed unchanged).
+  const SOFT_THRESHOLD_MS = parseInt(process.env.DISCORD_SOFT_TIMEOUT_MS ?? '90000', 10);
+  const softTimer = setTimeout(() => {
+    // Only edit if we haven't streamed any actual content yet — otherwise we'd
+    // wipe the live token stream. Once the user is seeing tokens flow they
+    // don't need a "still working" notice.
+    if (liveBuffer.length === 0) {
+      activeMsg.edit({
+        content: `*(⏳ Still working on it — I'll post the answer here when done)*`,
+      }).catch(() => { /* best-effort */ });
+    }
+  }, SOFT_THRESHOLD_MS);
+  if (typeof softTimer.unref === 'function') softTimer.unref();
+
   let result: ChatStreamResult;
   try {
     result = await streamChatResponse(
@@ -610,7 +645,9 @@ async function liveEditLoop(
       documents,
       (token) => { liveBuffer += token; },
     );
+    clearTimeout(softTimer);
   } catch (err) {
+    clearTimeout(softTimer);
     // Signal the flush loop to exit on its next iteration (≤750ms).
     streamDone = true;
 
@@ -621,43 +658,54 @@ async function liveEditLoop(
       : `*(chat error: ${(err as Error).message.slice(0, 200)})*`;
     await activeMsg.edit({ content: errText }).catch(() => {});
 
-    // When it's a timeout (not an error), subscribe to agentBus and edit the
-    // placeholder on meaningful activity changes. deliverRun still handles the
-    // final post — we just keep the message from looking dead in between.
-    if (isTimeout && sessionId) {
-      const THROTTLE_MS = 10_000;      // one Discord edit per 10 s max
-      const MAX_WAIT_MS = 30 * 60_000; // safety unsubscribe — handles crash paths where run_terminal never fires
-      let lastEdit      = Date.now();
-      let unsubscribed  = false;
-
+    // Timeout recovery: hand the placeholder off to the background monitor.
+    // The monitor owns heartbeat edits AND the final-answer edit when the
+    // detached run reaches a terminal state — replacing the inline heartbeat
+    // subscription we used to do here. Marking the run delivered=1 after the
+    // edit succeeds prevents deliverRun from posting a duplicate reply.
+    //
+    // We need a runId to hand off. streamChatResponse captures it from the SSE
+    // 'run' event the chat handler emits during agent start. If we aborted
+    // before that event arrived (extremely rare — run is emitted within the
+    // first few ms), we have no runId to monitor and fall back to deliverRun's
+    // new-reply path, which is the prior behavior.
+    const handoffRunId = (err as { runId?: string }).runId
+      ?? (typeof (err as { capturedRunId?: string }).capturedRunId === 'string'
+            ? (err as { capturedRunId?: string }).capturedRunId
+            : undefined);
+    if (isTimeout && sessionId && handoffRunId && handoffRunId.length > 0) {
+      startPlaceholderMonitor({
+        runId:          handoffRunId,
+        sessionId,
+        placeholderMsg: activeMsg,
+        userMsg,
+        botId:          discordCtx.bot_id,
+      });
+    } else if (isTimeout && sessionId) {
+      // No runId captured before abort. Fall back to the legacy heartbeat-only
+      // subscription so the placeholder doesn't look frozen while deliverRun
+      // (which posts a new reply) waits for run:terminal. Bounded by a safety
+      // timer so we never leak a listener on crash paths.
+      const THROTTLE_MS = 10_000;
+      const MAX_WAIT_MS = 30 * 60_000;
+      let lastEdit     = Date.now();
+      let unsubscribed = false;
       const unsub = () => {
         if (unsubscribed) return;
         unsubscribed = true;
         agentBus.off('agent', onProgress);
         clearTimeout(safetyTimer);
       };
-
-      // Safety: unsubscribe after 30 min regardless. Handles runs that crash
-      // before emitting run_terminal (agentBus is in-memory; no cross-process risk).
       const safetyTimer = setTimeout(unsub, MAX_WAIT_MS);
-
       const onProgress = (e: AgentEvent) => {
         if (e.sessionId !== sessionId) return;
-
-        // Only update on heartbeat ticks; tool_start/thought_end aren't emitted on agentBus.
-        // Throttle drops burst events silently — intentional: Discord's rate limit
-        // is 5 edits/sec per channel; at 10-s intervals we are well within budget
-        // even with multiple concurrent sessions.
         if (e.type !== 'heartbeat') return;
         const now = Date.now();
         if (now - lastEdit < THROTTLE_MS) return;
         lastEdit = now;
-
         const label = `*(⏳ Working on it… [${e.currentActivity}])*`;
-
         activeMsg.edit({ content: label }).catch(() => { unsub(); });
       };
-
       agentBus.on('agent', onProgress);
     }
 
@@ -728,7 +776,16 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   const isDm = msg.channel.type === ChannelType.DM;
   const mentioned = bot.client.user ? msg.mentions.has(bot.client.user.id) : false;
-  const channelRoute = bot.routes.get(msg.channelId);
+  // Resolve channel route with thread inheritance: if the message landed in a
+  // thread, the thread's own snowflake won't be in `bot.routes` (threads are
+  // created ad-hoc and aren't registered). Fall back to the parent channel's
+  // route so threads inherit the parent's agent + auto_reply + require_mention
+  // exactly as if the user had posted in the parent. Non-thread channels and
+  // DMs are unaffected.
+  let channelRoute = bot.routes.get(msg.channelId);
+  if (!channelRoute && msg.channel.isThread() && msg.channel.parentId) {
+    channelRoute = bot.routes.get(msg.channel.parentId);
+  }
   // Auto-reply layered logic:
   //   - guild is opted in via auto_reply_guilds → bot replies without @mention
   //   - UNLESS this specific channel has a route with require_mention=1

@@ -137,7 +137,9 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
       agent.system_prompt ?? '',
       payload.agentId,
     );
-    updateTask(payload.taskId, { status: 'done' });
+    // Route through 'review' — applyHoldoutVerdict() fires automatically via
+    // setImmediate in task-manager.ts and will advance to done/todo/failed.
+    updateTask(payload.taskId, { status: 'review', output: response });
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const displayError = translateClaudeError(err);

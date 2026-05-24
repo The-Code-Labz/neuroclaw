@@ -52,10 +52,12 @@ const Secrets = () => {
   const [editDraft, setEditDraft]   = React.useState('');
 
   // ── Add-form state ──────────────────────────────────────────────────────
-  const [scopeKind, setScopeKind]   = React.useState('SHARED'); // SHARED | NEUROCLAW | AGENT
+  const [scopeKind, setScopeKind]   = React.useState('SHARED'); // SHARED | NEUROCLAW | AGENT | CUSTOM
   const [scopeAgent, setScopeAgent] = React.useState('');       // selected agent prefix (UPPER)
+  const [customScope, setCustomScope] = React.useState('');     // free-text custom scope
   const [service, setService]       = React.useState('');
   const [secType, setSecType]       = React.useState('KEY');
+  const [customType, setCustomType] = React.useState('');       // free-text custom type (when secType=CUSTOM)
   const [newVal, setNewVal]         = React.useState('');
   const [newNotes, setNewNotes]     = React.useState('');
   const [resolvedName, setResolvedName] = React.useState('');
@@ -130,7 +132,11 @@ const Secrets = () => {
     let scope = '';
     if (scopeKind === 'SHARED')         scope = 'SHARED';
     else if (scopeKind === 'NEUROCLAW') scope = 'NEUROCLAW';
+    else if (scopeKind === 'CUSTOM')    scope = customScope.toUpperCase().replace(/\s+/g, '_').replace(/\./g, '');
     else                                scope = scopeAgent;
+    const effectiveType = secType === 'CUSTOM'
+      ? (customType.toUpperCase().replace(/\s+/g, '_').replace(/\./g, '') || 'CUSTOM')
+      : secType;
     if (!scope || !service) {
       setResolvedName(''); setResolveErrs([]); setResolveCollision(false);
       return;
@@ -138,7 +144,7 @@ const Secrets = () => {
     (async () => {
       try {
         const r = await window.NC_API.post('/api/broker/admin/name/preview', {
-          scope, service, type: secType,
+          scope, service, type: effectiveType,
         });
         if (cancelled) return;
         setResolvedName(r.name || '');
@@ -149,7 +155,7 @@ const Secrets = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [scopeKind, scopeAgent, service, secType]);
+  }, [scopeKind, scopeAgent, customScope, service, secType, customType]);
 
   // ── Mutations ───────────────────────────────────────────────────────────
   const reveal = async (name) => {
@@ -375,6 +381,7 @@ const Secrets = () => {
                 { v: 'SHARED',    label: 'Shared',  hint: 'every agent' },
                 { v: 'NEUROCLAW', label: 'Project', hint: 'NeuroClaw infra' },
                 { v: 'AGENT',     label: 'Agent',   hint: 'single agent only' },
+                { v: 'CUSTOM',    label: 'Custom',  hint: 'any prefix' },
               ].map((opt) => (
                 <label key={opt.v} className="mono" style={{ fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                   <input type="radio" name="scope-kind" checked={scopeKind === opt.v} onChange={() => setScopeKind(opt.v)} />
@@ -393,11 +400,20 @@ const Secrets = () => {
                   {agentPrefixes.map((p) => <option key={p} value={p}>{p}</option>)}
                 </select>
               )}
+              {scopeKind === 'CUSTOM' && (
+                <input
+                  className="nc-input"
+                  placeholder="LIESE"
+                  value={customScope}
+                  onChange={(e) => setCustomScope(e.target.value.toUpperCase().replace(/\s+/g, '_').replace(/\./g, ''))}
+                  style={{ fontSize: 11, padding: '4px 8px', width: 140 }}
+                />
+              )}
             </div>
           </div>
 
           {/* Service + Type */}
-          <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr 1fr', gap: 10, alignItems: 'center', marginBottom: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr 1fr', gap: 10, alignItems: 'center', marginBottom: secType === 'CUSTOM' ? 4 : 10 }}>
             <span className="mono muted" style={{ fontSize: 10 }}>SERVICE / TYPE</span>
             <input
               className="nc-input"
@@ -409,12 +425,26 @@ const Secrets = () => {
             <select
               className="nc-input"
               value={secType}
-              onChange={(e) => setSecType(e.target.value)}
+              onChange={(e) => { setSecType(e.target.value); if (e.target.value !== 'CUSTOM') setCustomType(''); }}
               style={{ fontSize: 12 }}
             >
               {SECRET_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
             </select>
           </div>
+          {secType === 'CUSTOM' && (
+            <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr 1fr', gap: 10, alignItems: 'center', marginBottom: 10 }}>
+              <span className="mono muted" style={{ fontSize: 10 }}>CUSTOM TYPE</span>
+              <div style={{ gridColumn: '2 / -1' }}>
+                <input
+                  className="nc-input"
+                  placeholder="WEBHOOK"
+                  value={customType}
+                  onChange={(e) => setCustomType(e.target.value.toUpperCase().replace(/\s+/g, '_').replace(/\./g, ''))}
+                  style={{ fontSize: 12, width: '100%' }}
+                />
+              </div>
+            </div>
+          )}
 
           {/* Resolved name preview */}
           <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 10, alignItems: 'center', marginBottom: 10 }}>

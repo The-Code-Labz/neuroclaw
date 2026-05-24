@@ -187,3 +187,47 @@ async def test_describe_calls_grok_43(tmp_path):
     types = [part["type"] for part in content]
     assert "text" in types
     assert "image_url" in types
+
+
+# ── Generation helper ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_generate_saves_b64_to_disk(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 50
+    b64 = base64.b64encode(png_bytes).decode()
+    client = AsyncMock()
+    client.images.generate.return_value = MagicMock(
+        data=[MagicMock(b64_json=b64, url=None)]
+    )
+    saved = await agent_mod._generate_and_save(client, "a blue square", "standard")
+    assert saved.endswith(".png")
+    assert Path(saved).read_bytes() == png_bytes
+    client.images.generate.assert_called_once_with(
+        model="grok-imagine-image", prompt="a blue square", n=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_uses_hd_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 50
+    client = AsyncMock()
+    client.images.generate.return_value = MagicMock(
+        data=[MagicMock(b64_json=base64.b64encode(png_bytes).decode(), url=None)]
+    )
+    await agent_mod._generate_and_save(client, "a prompt", "hd")
+    assert (
+        client.images.generate.call_args.kwargs["model"] == "grok-imagine-image-quality"
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_no_data_raises(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    client = AsyncMock()
+    client.images.generate.return_value = MagicMock(
+        data=[MagicMock(b64_json=None, url=None)]
+    )
+    with pytest.raises(ValueError, match="No image data"):
+        await agent_mod._generate_and_save(client, "prompt", "standard")
