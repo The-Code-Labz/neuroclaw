@@ -2,7 +2,6 @@ import { getDb, logAudit } from '../db';
 import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getVeniceClient } from '../agent/venice-client';
-import { getGeminiClient } from '../agent/gemini-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -12,7 +11,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -171,8 +170,6 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'voidai')      return refreshVoidAi();
   if (provider === 'anthropic')   return refreshAnthropic();
   if (provider === 'codex')       return refreshCodex();
-  if (provider === 'gemini')      return refreshGemini();
-  if (provider === 'gemini-api')  return refreshGeminiApi();
   if (provider === 'kimi-api')    return refreshKimiApi();
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'venice')      return refreshVenice();
@@ -231,36 +228,6 @@ async function refreshCodex(): Promise<{ added: number; updated: number; missing
   return upsertSeen('codex', ids, true, { 'gpt-5.4': 'mid' });
 }
 
-async function refreshGemini(): Promise<{ added: number; updated: number; missing: number }> {
-  // Gemini CLI uses Google account / subscription auth — no API key is involved
-  // and there is no list endpoint reachable without one. Seed from a known list.
-  // Cost is always $0 for this path (subscriptionProvider = true).
-  const ids = [
-    'gemini-2.5-pro',
-    'gemini-2.5-flash',
-    'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
-    'gemini-1.5-pro',
-    'gemini-1.5-flash',
-  ];
-  return upsertSeen('gemini', ids, true);
-}
-
-async function refreshGeminiApi(): Promise<{ added: number; updated: number; missing: number }> {
-  // Google's Gemini API exposes an OpenAI-compatible /v1/models endpoint.
-  let modelIds: string[] = [];
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result: any = await getGeminiClient().models.list();
-    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '').replace(/^models\//, '')).filter(Boolean);
-  } catch (err) {
-    logger.warn('model-catalog: Gemini API /v1/models failed', { error: (err as Error).message });
-    return { added: 0, updated: 0, missing: 0 };
-  }
-  return upsertSeen('gemini-api', modelIds);
-}
 
 async function refreshKimiApi(): Promise<{ added: number; updated: number; missing: number }> {
   if (!config.kimiApi.enabled) return { added: 0, updated: 0, missing: 0 };

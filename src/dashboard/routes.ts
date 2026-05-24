@@ -26,6 +26,7 @@ import { config } from '../config';
 import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap, getHealthSummary, getDowntimeEvents, getUptimeTimeline } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, logger, type ParsedLogLine } from '../utils/logger';
+import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import {
   startImport, cancelImport, importEvents,
@@ -46,7 +47,6 @@ import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/ba
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
-import { getGeminiCliQueueLength, probeGeminiCli } from '../providers/gemini-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
 import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
@@ -297,8 +297,6 @@ function providerName(provider: string): string {
   if (provider === 'voidai') return 'VoidAI';
   if (provider === 'anthropic') return config.claude.backend === 'claude-cli' ? 'Claude CLI' : 'Anthropic API';
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
-  if (provider === 'gemini') return 'Gemini CLI';
-  if (provider === 'gemini-api') return 'Gemini API';
   if (provider === 'kimi-api') return 'Kimi Code API';
   if (provider === 'openrouter') return 'OpenRouter';
   if (provider === 'venice') return 'Venice';
@@ -311,8 +309,6 @@ function providerBackend(provider: string): string {
   if (provider === 'voidai') return 'openai-compatible';
   if (provider === 'anthropic') return config.claude.backend;
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
-  if (provider === 'gemini') return 'gemini-cli';
-  if (provider === 'gemini-api') return 'gemini-api';
   if (provider === 'kimi-api') return 'kimi-api';
   if (provider === 'openrouter') return 'openai-compatible';
   if (provider === 'venice') return 'openai-compatible';
@@ -362,7 +358,6 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
 
   const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
   const codexProbe = await probeCodexCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
-  const geminiProbe = await probeGeminiCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
   const recentClaude429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
 
   const summaries: ProviderSummary[] = Array.from(providerIds).sort((a, b) => {
@@ -404,19 +399,6 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       detail = config.codex.backend === 'cli'
         ? (codexProbe.error ?? config.codex.cliCommand)
         : 'CODEX_BACKEND=api is not wired yet';
-    } else if (provider === 'gemini') {
-      configured = !!geminiProbe.ok;
-      queue = getGeminiCliQueueLength();
-      model = geminiProbe.version ?? config.gemini.model ?? model;
-      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
-      detail = geminiProbe.error ?? config.gemini.cliCommand;
-    } else if (provider === 'gemini-api') {
-      configured = !!(config.geminiApi.apiKey.trim());
-      model = config.geminiApi.model || model;
-      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
-      detail = config.geminiApi.apiKey.trim()
-        ? `api · ${config.geminiApi.model}`
-        : 'GEMINI_API_KEY not set';
     } else if (provider === 'kimi-api') {
       configured = !!(config.kimiApi.apiKey.trim());
       model = config.kimiApi.model || model;
@@ -538,13 +520,11 @@ async function buildCoreStatus() {
     : null;
 
   const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, binaryPath: null, version: null, error: (err as Error).message }));
-  const geminiProbe = await probeGeminiCli().catch(err => ({ ok: false, binaryPath: null, version: null, error: (err as Error).message }));
   const anthropic = getAnthropicAuthStatus();
   const claudeReady = config.claude.backend === 'claude-cli'
     ? claudeProbe.ok
     : !!process.env.ANTHROPIC_API_KEY?.trim();
   const voidaiReady = !!config.voidai.apiKey.trim();
-  const geminiReady = geminiProbe.ok;
 
   const mcpRows = listMcpServers(true);
   const enabledMcp = mcpRows.filter(r => !!r.enabled);
@@ -570,15 +550,15 @@ async function buildCoreStatus() {
 
   const providerState: CoreCheckState = claudeReady && recent429 === 0
     ? 'ok'
-    : claudeReady || voidaiReady || geminiReady
+    : claudeReady || voidaiReady
       ? 'warn'
       : 'fail';
   const providers: CoreCheck = {
     state: providerState,
     label: 'Providers',
-    detail: `${config.claude.backend}${claudeReady ? ' ready' : ' unavailable'} · gemini ${geminiReady ? 'ready' : 'unavailable'} · q${queueLength + getGeminiCliQueueLength()} · ${recent429} throttles`,
-    value: [claudeReady, voidaiReady, geminiReady].filter(Boolean).length,
-    total: 3,
+    detail: `${config.claude.backend}${claudeReady ? ' ready' : ' unavailable'} · q${queueLength} · ${recent429} throttles`,
+    value: [claudeReady, voidaiReady].filter(Boolean).length,
+    total: 2,
   };
 
   const agentState: CoreCheckState = activeAgents === 0
@@ -664,12 +644,6 @@ async function buildCoreStatus() {
         version: claudeProbe.version,
         error: claudeProbe.error,
         anthropic,
-      },
-      gemini: {
-        ready: geminiReady,
-        version: geminiProbe.version,
-        error: geminiProbe.error,
-        queueLength: getGeminiCliQueueLength(),
       },
     },
   };
@@ -777,10 +751,9 @@ export function registerApiRoutes(app: Hono<any>): void {
       })(),
       refreshCatalog('anthropic'),
       refreshCatalog('codex'),
-      refreshCatalog('gemini'),
       config.voidai.apiKey.trim() ? refreshCatalog('voidai') : Promise.resolve({ added: 0, updated: 0, missing: 0 }),
     ]);
-    const labels = ['heartbeat', 'sentinel', 'mcp', 'catalogAnthropic', 'catalogCodex', 'catalogGemini', 'catalogVoidai'];
+    const labels = ['heartbeat', 'sentinel', 'mcp', 'catalogAnthropic', 'catalogCodex', 'catalogVoidai'];
     const actions = Object.fromEntries(results.map((r, i) => [
       labels[i],
       r.status === 'fulfilled'
@@ -812,20 +785,6 @@ export function registerApiRoutes(app: Hono<any>): void {
       anthropicApiKeySet: !!apiKey,
       auth:              getAnthropicAuthStatus(),
       throttled1h:       recent429,
-    });
-  });
-
-  app.get('/api/gemini/status', async (c) => {
-    const probe = await probeGeminiCli();
-    return c.json({
-      cliCommand:       config.gemini.cliCommand,
-      cliBinaryFound:   probe.ok,
-      cliVersion:       probe.version,
-      cliError:         probe.error,
-      model:            config.gemini.model,
-      timeoutMs:        config.gemini.timeoutMs,
-      concurrencyLimit: config.gemini.concurrencyLimit,
-      queueLength:      getGeminiCliQueueLength(),
     });
   });
 
@@ -1014,9 +973,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const provider    = body.provider ?? 'openai';
     const defaultModel = provider === 'anthropic'
       ? 'claude-sonnet-4-6'
-      : provider === 'gemini'
-        ? config.gemini.model
-        : provider === 'kimi-api'
+      : provider === 'kimi-api'
           ? config.kimiApi.model
           : provider === 'openrouter'
             ? config.openrouter.model
@@ -4080,7 +4037,12 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
         await stream.writeSSE({ data: JSON.stringify({ type: 'agent', name: agent.name, agentId: agent.id }) });
         await stream.writeSSE({ data: JSON.stringify({ type: 'run', runId }) });
-      } catch { markGone(); heartbeatStop(); clearTurn(sessionId); return; }
+      } catch {
+        // Client disconnected before we could write the initial SSE frames.
+        // Close the run record so it isn't left in 'running' and swept as stale.
+        try { endRun(runId, { status: 'error', error_text: 'client disconnected before stream started' }); } catch { /* best-effort */ }
+        markGone(); heartbeatStop(); clearTurn(sessionId, runId); return;
+      }
 
       await sessionQueueManager.enqueue(sessionId, async () => {
         // v3.2: even if client disconnected while we were queued, the agent
@@ -4195,19 +4157,22 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const displayMsg = translateClaudeError(err);
           // chatStream / orchestrate already endRun() with status='error' for
           // most paths; if the error path was missed, surface it here.
           try { endRun(runId, { status: 'error', error_text: msg }); } catch {}
           if (!clientGone) {
+            // SSE 'error' goes to the user-facing client — keep raw msg so the
+            // SDK's exact text reaches the dashboard, just like before.
             try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
           }
-          logger.warn('chat: agent loop ended with error', { sessionId, runId, error: msg });
+          logger.warn('chat: agent loop ended with error', { sessionId, runId, error: displayMsg });
         }
         // Silence the unused-var linter on the captured final text — the
         // canonical record is runs.partial_output / runs.final_output.
         void finalText;
         heartbeatStop();
-        clearTurn(sessionId);
+        clearTurn(sessionId, runId);
         if (toolRelay) clearRelayDispatch(sessionId);
         // New session? Kick off a best-effort auto-title after the first exchange.
         if (!body.sessionId) {

@@ -128,7 +128,6 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['SHARED_VOIDAI_BG_KEY',            'NEUROCLAW_VOIDAI_BG_KEY'],            envVar: 'VOIDAI_BG_API_KEY' },
   { brokerNames: ['SHARED_SKILL_FORGE_API_KEY',     'NEUROCLAW_SKILL_FORGE_API_KEY'],     envVar: 'SKILL_FORGE_API_KEY' },
   { brokerNames: ['SHARED_ANTHROPIC_API_KEY',        'NEUROCLAW_ANTHROPIC_API_KEY'],        envVar: 'ANTHROPIC_API_KEY' },
-  { brokerNames: ['SHARED_GEMINI_API_KEY',           'NEUROCLAW_GEMINI_API_KEY'],           envVar: 'GEMINI_API_KEY' },
   { brokerNames: ['SHARED_OPENROUTER_API_KEY',       'NEUROCLAW_OPENROUTER_API_KEY'],       envVar: 'OPENROUTER_API_KEY' },
   { brokerNames: ['SHARED_VENICE_API_KEY',           'NEUROCLAW_VENICE_API_KEY'],           envVar: 'VENICE_API_KEY' },
   { brokerNames: ['SHARED_VENICE_SESSION_TOKEN',     'NEUROCLAW_VENICE_SESSION_TOKEN'],     envVar: 'VENICE_SESSION_TOKEN' },
@@ -148,7 +147,8 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['SHARED_DISCORD_BOT_TOKEN',        'NEUROCLAW_DISCORD_BOT_TOKEN'],        envVar: 'DISCORD_BOT_TOKEN' },
   { brokerNames: ['SHARED_BROWSERLESS_TOKEN',        'NEUROCLAW_BROWSERLESS_TOKEN'],        envVar: 'BROWSERLESS_TOKEN' },
   { brokerNames: ['SHARED_COMPOSIO_API_KEY',         'NEUROCLAW_COMPOSIO_API_KEY'],         envVar: 'COMPOSIO_API_KEY' },
-  { brokerNames: ['SHARED_N8N_API_KEY',              'NEUROCLAW_N8N_API_KEY'],              envVar: 'N8N_API_KEY' },
+  { brokerNames: ['SHARED_N8N_API_KEY',              'NEUROCLAW_N8N_API_KEY',  'LIESE_N8N_API_KEY'],   envVar: 'N8N_API_KEY' },
+  { brokerNames: ['SHARED_N8N_URL',                  'NEUROCLAW_N8N_URL'],                  envVar: 'N8N_BASE_URL' },
   { brokerNames: ['SHARED_KESTRA_API_KEY',           'NEUROCLAW_KESTRA_API_KEY'],           envVar: 'KESTRA_API_KEY' },
 
   // ── Real-time A/V ─────────────────────────────────────────────────────────

@@ -12,7 +12,6 @@ import { logAnalytics, recoverOrphanAgentTasks, recoverStuckDoingTasks } from '.
 import { registerApiRoutes } from './routes';
 import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
-import { ensureGeminiMcpRegistered } from '../system/gemini-config-writer';
 import { syncSkillExports } from '../skills/exporters';
 import { startDiscordNotifier } from '../system/discord-notifier';
 import { startDiscordBotManager } from '../integrations/discord-bot';
@@ -289,9 +288,18 @@ const V2_ROOT = path.resolve(process.cwd(), 'src/dashboard/v2');
 
 app.get('/dashboard', (c) => {
   try {
-    let html = fs.readFileSync(path.join(V2_ROOT, 'NeuroClaw.html'), 'utf-8');
-    // Inject <base> so relative script srcs (src/icons.jsx, etc) resolve under /dashboard/.
-    html = html.replace('<head>', '<head>\n<base href="/dashboard/">');
+    // Prefer the Vite-built production bundle (dist/index.html) when available.
+    // Fall back to the raw JSX + Babel dev version otherwise.
+    const distHtml = path.join(V2_ROOT, 'dist', 'index.html');
+    const devHtml  = path.join(V2_ROOT, 'NeuroClaw.html');
+    const useBuilt = fs.existsSync(distHtml);
+
+    let html = fs.readFileSync(useBuilt ? distHtml : devHtml, 'utf-8');
+    if (!useBuilt) {
+      // Inject <base> so relative script srcs (src/icons.jsx, etc) resolve under /dashboard/.
+      // Not needed for the built version — Vite bakes /dashboard/ base into asset paths.
+      html = html.replace('<head>', '<head>\n<base href="/dashboard/">');
+    }
     // Set a long-lived cookie so PWA launches and cookie-only clients stay auth'd
     c.header('Set-Cookie', `dashboard-token=${config.dashboard.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`);
     return c.html(html);
@@ -300,15 +308,28 @@ app.get('/dashboard', (c) => {
   }
 });
 
-// Static assets for dashboard — JSX files
+// Built dashboard assets (from `npm run build:dashboard`) — served with immutable,
+// long-lived caching. Hashed filenames (e.g. index-abc123.js) guarantee cache-bust
+// on every new build. Registered BEFORE the token-guarded /dashboard route so the
+// browser can fetch assets without needing to re-auth.
+const V2_DIST = path.join(V2_ROOT, 'dist');
+app.use('/dashboard/assets/*', serveStatic({
+  root: path.join(V2_DIST),
+  rewriteRequestPath: (p) => p.replace(/^\/dashboard/, ''),
+  onFound: (_fp, c) => {
+    c.header('Cache-Control', 'public, max-age=31536000, immutable');
+  },
+}));
+
+// Static assets for dashboard — JSX source files (dev fallback, no Vite build)
 app.use('/dashboard/*', serveStatic({
   root: 'src/dashboard/v2',
   rewriteRequestPath: (p) => p.replace(/^\/dashboard/, ''),
   onFound: (filepath, c) => {
     if (filepath.endsWith('.jsx')) {
-      // Disable caching for JSX so browser always picks up our latest edits.
-      c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-      c.header('Pragma',        'no-cache');
+      // 5-minute cache for JSX in dev — eliminates redundant re-downloads on every
+      // refresh while keeping iteration fast. Hard-refresh (Ctrl+Shift+R) bypasses.
+      c.header('Cache-Control', 'public, max-age=300');
       c.header('Content-Type',  'application/javascript; charset=utf-8');
     }
   },
@@ -416,8 +437,6 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   // sessions can discover NeuroClaw tools.
   ensureCodexMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
     .catch((err: unknown) => logger.warn('dashboard: codex MCP registration failed', { err: (err as Error).message }));
-  ensureGeminiMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
-    .catch((err: unknown) => logger.warn('dashboard: gemini MCP registration failed', { err: (err as Error).message }));
   syncSkillExports({ refresh: true })
     .catch((err: unknown) => logger.warn('dashboard: skill export sync failed', { err: (err as Error).message }));
   // Multi-bot Discord manager — reads `discord_bots` table, spawns one

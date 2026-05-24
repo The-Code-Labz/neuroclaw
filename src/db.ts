@@ -1812,15 +1812,11 @@ export function createAgentRecord(
   const provider = opts.provider ?? 'openai';
   const defaultModel = provider === 'anthropic'
     ? 'claude-sonnet-4-6'
-    : provider === 'gemini'
-      ? config.gemini.model
-      : provider === 'gemini-api'
-        ? config.geminiApi.model
-        : provider === 'kimi-api'
-          ? config.kimiApi.model
-          : provider === 'openrouter'
-            ? config.openrouter.model
-            : config.voidai.model;
+    : provider === 'kimi-api'
+      ? config.kimiApi.model
+      : provider === 'openrouter'
+        ? config.openrouter.model
+        : config.voidai.model;
   db.prepare(`
     INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider, exec_enabled, model_tier, skills, mcp_server_id, mcp_tool_name, mcp_input_field)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

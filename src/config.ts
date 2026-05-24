@@ -242,21 +242,6 @@ export const config = {
       sandboxMode:      (process.env.CODEX_SANDBOX_MODE ?? 'read-only').trim(),
     };
   },
-  get gemini() {
-    return {
-      cliCommand:       process.env.GEMINI_CLI_COMMAND?.trim() || 'gemini',
-      model:            process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-pro',
-      timeoutMs:        parseInt(process.env.GEMINI_TIMEOUT_MS ?? '900000', 10),
-      concurrencyLimit: parseInt(process.env.GEMINI_CONCURRENCY_LIMIT ?? '1', 10),
-    };
-  },
-  get geminiApi() {
-    return {
-      apiKey:  process.env.GEMINI_API_KEY?.trim() ?? '',
-      baseURL: process.env.GEMINI_BASE_URL?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai',
-      model:   process.env.GEMINI_API_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-pro',
-    };
-  },
   get openrouter() {
     return {
       apiKey:  process.env.OPENROUTER_API_KEY?.trim() ?? '',
@@ -493,20 +478,6 @@ export const config = {
     return {
       baseUrl: process.env.N8N_BASE_URL?.trim() || 'http://localhost:5678',
       apiKey:  process.env.N8N_API_KEY?.trim()  || '',
-    };
-  },
-  get kilo() {
-    return {
-      cliCommand:       process.env.KILO_CLI_COMMAND?.trim()                   || 'kilo',
-      timeoutMs:        parseInt(process.env.KILO_TIMEOUT_MS        ?? '900000', 10),
-      concurrencyLimit: parseInt(process.env.KILO_CONCURRENCY_LIMIT ?? '1',      10),
-    };
-  },
-  get kimi() {
-    return {
-      cliCommand:       process.env.KIMI_CLI_COMMAND?.trim()                   || 'kimi',
-      timeoutMs:        parseInt(process.env.KIMI_TIMEOUT_MS        ?? '900000', 10),
-      concurrencyLimit: parseInt(process.env.KIMI_CONCURRENCY_LIMIT ?? '1',      10),
     };
   },
   get kimiApi() {

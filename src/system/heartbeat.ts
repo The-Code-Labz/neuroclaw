@@ -12,8 +12,7 @@
 //   - Kimi-API agents        → ping via Kimi API client.
 //   - Claude-CLI agents      → SKIPPED by default (would burn subscription
 //                              quota every interval). Set HEARTBEAT_SKIP_CLAUDE_CLI=false to override.
-//   - Codex/Gemini CLI agents → skipped by default for subscription quota.
-//   - Kilo/Kimi/Opencode CLI  → skipped (subscription-based CLIs, like codex).
+//   - Codex/Opencode CLI agents → skipped by default for subscription quota.
 
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -23,7 +22,6 @@ import { getClient as getOpenAi } from '../agent/openai-client';
 import { getOllamaClient } from '../agent/ollama-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
-import { getGeminiClient } from '../agent/gemini-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getVeniceClient } from '../agent/venice-client';
 import OpenAI from 'openai';
@@ -133,24 +131,6 @@ async function pingViaVenice(model: string): Promise<{ ok: true } | { ok: false;
       }),
       HEARTBEAT_TIMEOUT_MS,
       `venice ping (${model})`,
-    );
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, reason: (err as Error).message };
-  }
-}
-
-async function pingViaGemini(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
-  try {
-    await withTimeout(
-      getGeminiClient().chat.completions.create({
-        model,
-        max_tokens: 1,
-        temperature: 0,
-        messages: [{ role: 'user', content: 'ping' }],
-      }),
-      HEARTBEAT_TIMEOUT_MS,
-      `gemini-api ping (${model})`,
     );
     return { ok: true };
   } catch (err) {
@@ -369,13 +349,9 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   if (agent.provider === 'codex' && config.codex.backend === 'cli') {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'codex-cli backend (subscription quota)');
   }
-  // Gemini CLI agents use subscription auth — skip heartbeats by default.
-  if (agent.provider === 'gemini') {
-    return record(agent, 'skipped', Date.now() - t0, undefined, 'gemini-cli backend (subscription quota)');
-  }
-  // Kilo / Kimi / Opencode CLI agents use subscription auth — skip like codex.
-  if (agent.provider === 'kilo' || agent.provider === 'kimi' || agent.provider === 'opencode') {
-    return record(agent, 'skipped', Date.now() - t0, undefined, `${agent.provider}-cli backend (subscription quota)`);
+  // Opencode CLI agents use subscription auth — skip heartbeats by default.
+  if (agent.provider === 'opencode') {
+    return record(agent, 'skipped', Date.now() - t0, undefined, 'opencode-cli backend (subscription quota)');
   }
 
   const model = pickModelFor(agent);
@@ -388,8 +364,6 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
     result = await pingViaVenice(model);
   } else if (agent.provider === 'openrouter' && !config.heartbeat.openrouterViaVoidai) {
     result = await pingViaOpenRouter(model);
-  } else if (agent.provider === 'gemini-api') {
-    result = await pingViaGemini(model);
   } else if (agent.provider === 'kimi-api') {
     result = await pingViaKimiApi(model);
   } else if (agent.provider === 'ollama') {
