@@ -48,6 +48,7 @@ import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
+import { probeAntigravity, getAntigravityQueueLength } from '../providers/antigravity';
 import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
   MODEL_PROVIDERS, type ModelTier, type ModelProvider,
@@ -297,6 +298,7 @@ function providerName(provider: string): string {
   if (provider === 'voidai') return 'VoidAI';
   if (provider === 'anthropic') return config.claude.backend === 'claude-cli' ? 'Claude CLI' : 'Anthropic API';
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'Codex CLI' : 'Codex API';
+  if (provider === 'antigravity') return 'Antigravity';
   if (provider === 'kimi-api') return 'Kimi Code API';
   if (provider === 'openrouter') return 'OpenRouter';
   if (provider === 'venice') return 'Venice';
@@ -309,6 +311,7 @@ function providerBackend(provider: string): string {
   if (provider === 'voidai') return 'openai-compatible';
   if (provider === 'anthropic') return config.claude.backend;
   if (provider === 'codex') return config.codex.backend === 'cli' ? 'codex-cli' : 'codex-api';
+  if (provider === 'antigravity') return 'Google Unified Gateway';
   if (provider === 'kimi-api') return 'kimi-api';
   if (provider === 'openrouter') return 'openai-compatible';
   if (provider === 'venice') return 'openai-compatible';
@@ -358,6 +361,7 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
 
   const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
   const codexProbe = await probeCodexCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
+  const antigravityProbe = await probeAntigravity().catch(err => ({ ok: false, model: null, error: (err as Error).message }));
   const recentClaude429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
 
   const summaries: ProviderSummary[] = Array.from(providerIds).sort((a, b) => {
@@ -399,6 +403,14 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       detail = config.codex.backend === 'cli'
         ? (codexProbe.error ?? config.codex.cliCommand)
         : 'CODEX_BACKEND=api is not wired yet';
+    } else if (provider === 'antigravity') {
+      configured = !!antigravityProbe.ok;
+      queue      = getAntigravityQueueLength();
+      model      = antigravityProbe.model ?? config.antigravity.model;
+      status     = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail     = antigravityProbe.ok
+        ? `${config.antigravity.apiEndpoint} · ${model}`
+        : (antigravityProbe.error ?? 'run "antigravity auth login"');
     } else if (provider === 'kimi-api') {
       configured = !!(config.kimiApi.apiKey.trim());
       model = config.kimiApi.model || model;
