@@ -72,9 +72,13 @@ Google's Unified Gateway API. Single endpoint, OAuth Bearer auth, Gemini-style r
 - Generate: `POST /v1internal:generateContent`
 - Stream: `POST /v1internal:streamGenerateContent`
 
+> **⚠️ Stability caveat:** `/v1internal` is not a public GA API surface — no SLA, no guaranteed stability. Breaking changes can land without notice. The Antigravity provider should be treated as **experimental** until Google exposes a stable public endpoint. This is equivalent stability to the CLI providers it replaces (which also used internal APIs). `ANTIGRAVITY_API_ENDPOINT` being configurable lets us redirect to a stable endpoint if/when one is published.
+
 ### Auth Flow
 
-NeuroClaw reads cached OAuth tokens written by the Antigravity CLI after `antigravity auth login`. The CLI stores credentials at `~/.config/antigravity/credentials.json` (exact path confirmed at implementation time from CLI source).
+NeuroClaw reads cached OAuth tokens written by the Antigravity CLI after `antigravity auth login`. The CLI stores credentials at `~/.config/antigravity/credentials.json` (path to be confirmed — see Pre-Req below).
+
+> **⚠️ Hard Pre-Req before writing `loadAntigravityCredentials()`:** Confirm the exact credentials file path from the Antigravity CLI binary or its source. Check the `opencode-antigravity-auth` repo (`github.com/NoeFabris/opencode-antigravity-auth`) — it has already solved this and its implementation is the fastest path to a confirmed path. Do not write the auth loader against a guessed path. The entire provider silently fails at startup if this is wrong.
 
 **Token lifecycle:**
 1. **Startup check** — `src/providers/antigravity.ts` reads the credentials file. If absent or malformed, agent heartbeat returns `misconfigured` with message: `"Run 'antigravity auth login' to authenticate"`.
@@ -91,7 +95,9 @@ Responsibilities:
 - `getAntigravityModels()` — returns hardcoded + refreshed model list for catalog
 - `AntigravityAuthError` / `AntigravityRateLimitError` — typed errors for upstream handling
 
-**Request format:** Gemini-style `contents[]` array with `role`/`parts`. Tools serialized via the existing `src/integrations/gemini-tools.ts` converter (already handles `FunctionDeclaration` format — reuse as-is).
+**Request format:** Gemini-style `contents[]` array with `role`/`parts`. Tools serialized via the existing `src/integrations/gemini-tools.ts` converter (`FunctionDeclaration` format).
+
+> **⚠️ Tool format verification required:** The gateway presents a "Gemini-style interface" across all models, which implies it translates `FunctionDeclaration` format internally for Claude/GPT models. Verify this empirically during implementation by sending a tool-use request to a Claude model endpoint. If translation is not transparent, `streamAntigravityChat()` will need model-conditional tool serialization.
 
 **Streaming:** SSE response from `/v1internal:streamGenerateContent`, parsed as JSONL chunks. Same scrubbing pattern as other providers via `createStreamScrubber()`.
 
@@ -174,26 +180,31 @@ Add entry:
 ## 4. Routing + Cross-Cutting Updates
 
 ### `src/agent/alfred.ts`
-- **Remove** routing for: `'gemini'` (CLI), `'kilo'`, `'kimi'` (CLI)
-- **Add** routing for: `'antigravity'` → `streamAntigravityChat()`, `'opencode'` → `streamOpencodeCliChat()`
+The live dispatcher has explicit branches only for `anthropic`, `codex`, and `mcp` — all other providers fall through to `chatStreamOpenAI()`. There are no named cases for `'gemini'`, `'kilo'`, or `'kimi'` to delete.
+
+- **Add** routing for: `'antigravity'` → `streamAntigravityChat()`, `'opencode'` → `streamOpencodeCliChat()` (before the fallthrough)
+- **Add** explicit rejection guard** for deprecated provider strings — if `provider` is `'gemini'`, `'gemini-api'`, `'kilo'`, or `'kimi'` (CLI), throw a typed `DeprecatedProviderError` with message: `"Provider '<name>' has been removed. Re-assign this agent to a supported provider."` This prevents stale DB records from silently routing to OpenAI.
 
 ### `src/system/heartbeat.ts`
-- **Remove** from skip block: `'gemini'`, `'kilo'`, `'kimi'` (CLI)
-- `'opencode'` stays skipped (subscription, no pingable endpoint)
-- `'antigravity'` gets real heartbeat handler
+- **Remove** `'gemini'`, `'kilo'`, `'kimi'` from the subscription-skip block (dead code after provider deletion; leaving them is harmless but misleading)
+- `'opencode'` stays in the skip block (subscription, no pingable endpoint)
+- `'antigravity'` gets a real heartbeat handler (OAuth token + REST ping)
 
 ### `src/system/model-catalog.ts`
-- **Remove** from `MODEL_PROVIDERS`: `'gemini'` (CLI), `'kilo'`, `'kimi'` (CLI entry)
-- **Add**: `'antigravity'`, `'opencode'`
-- **Remove** refresh functions: `refreshGeminiCli()`, `refreshKilo()`, `refreshKimiCli()`
-- **Add** refresh functions: `refreshAntigravity()`, `refreshOpencode()`
+Live `MODEL_PROVIDERS` = `['voidai', 'anthropic', 'codex', 'gemini', 'gemini-api', 'openrouter', 'venice', 'ollama', 'kimi-api']`. Neither `'kilo'` nor `'kimi'` (CLI) are present — no removal needed for those.
+
+- **Remove** from `MODEL_PROVIDERS`: `'gemini'` and `'gemini-api'` only
+- **Add** to `MODEL_PROVIDERS`: `'antigravity'`, `'opencode'`
+- **Remove** refresh functions for: `refreshGeminiCli()`, `refreshGeminiApi()` (both gone)
+- **Add** refresh functions: `refreshAntigravity()` (hardcoded list; gateway has no public `/models` endpoint), `refreshOpencode()` (hardcoded list; subscription-based)
 
 ### `src/system/sentinel.ts`
 Remove any references to `gemini-cli`, `kilo`, `kimi-cli` provider strings.
 
 ### `src/broker/bootstrap.ts`
-- **Remove** entries for: Gemini CLI key, Kilo key, Kimi CLI key
-- **Add** entry for: Antigravity credentials path (not a secret, but a config pointer)
+- **Remove** entries for: `GEMINI_API_KEY` (broker entry becomes orphaned when `gemini-client.ts` is deleted — nothing will consume it), Kilo key, Kimi CLI key
+- **Add** entry for: `ANTIGRAVITY_CREDENTIALS_PATH` (config pointer, not a secret key)
+- Note: `KIMI_API_KEY` broker entry stays — Kimi API is not being removed
 
 ### `src/skills/exporters/gemini.ts` → `src/skills/exporters/antigravity.ts`
 Rename the file. Update target write path from `.gemini/skills/` to `.config/antigravity/skills/`. Update binary availability check from `gemini` → `antigravity`. Update all internal references and imports.
@@ -202,9 +213,23 @@ Rename the file. Update target write path from `.gemini/skills/` to `.config/ant
 
 ## 5. Migration Notes
 
-- **Existing agents with `provider='gemini'`** → manually migrated to `provider='antigravity'` via a one-time DB migration script (single `UPDATE` statement)
-- **Existing agents with `provider='gemini-api'`** → same migration
-- **Existing agents with `provider='kilo'` or `provider='kimi'` (CLI)** → set to `inactive` with a note; user can re-assign to a working provider
+### Rollout Order (sequencing matters)
+
+1. **Deploy code first** — new provider code + rejection guard lands before any DB changes. Stale `'gemini'`/`'kilo'` agents immediately get a `DeprecatedProviderError` instead of silently routing to OpenAI. This is safe and explicit.
+2. **Run DB migration after deploy** — the migration script in `db.ts` (or a standalone script) runs post-deploy:
+   ```sql
+   -- Reassign to antigravity
+   UPDATE agents SET provider = 'antigravity' WHERE provider IN ('gemini', 'gemini-api');
+   -- Deactivate removed providers
+   UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'kimi') AND temporary = 0;
+   ```
+3. **Verify** — confirm no active agents remain with deprecated provider strings.
+
+This order means the window where agents return errors is the gap between step 1 and step 2 — keep that gap as short as possible (run migration immediately after deploy).
+
+### DB Migration Owner
+The migration runs in `db.ts:runMigrations()` alongside existing additive migrations. Since it's a one-time data fixup (not a schema change), it belongs in a separate idempotent function called once from `runMigrations()`: `migrateDeprecatedProviders()`. It checks `SELECT COUNT(*) WHERE provider IN (...)` first and no-ops if the count is already zero.
+
 - **No user action required for voice** — Gemini Live voice continues working unchanged
 
 ---
@@ -225,11 +250,11 @@ Rename the file. Update target write path from `.gemini/skills/` to `.config/ant
 | `src/agent/alfred.ts` | Update routing |
 | `src/system/heartbeat.ts` | Update provider list |
 | `src/system/model-catalog.ts` | Update providers + refresh fns |
-| `src/system/sentinel.ts` | Remove dead provider refs |
+| `src/system/sentinel.ts` | Remove dead provider refs (may be no-op — verify) |
 | `src/broker/bootstrap.ts` | Update secret registry |
 | `src/dashboard/routes.ts` | Add Antigravity + OpenCode probes |
 | `src/config.ts` | Remove old configs, add `config.antigravity` |
 | `.env.example` | Replace removed vars with `ANTIGRAVITY_*` |
 | `src/integrations/discord-voice-gemini.ts` | **No change** — separate auth path |
 | `src/skills/exporters/gemini.ts` | **Rename** → `antigravity.ts`, update path + binary check |
-| `db.ts` | One-time migration: reassign gemini/gemini-api agents |
+| `db.ts` | Add `migrateDeprecatedProviders()` — runs post-deploy, idempotent |
