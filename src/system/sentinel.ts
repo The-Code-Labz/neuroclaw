@@ -18,6 +18,7 @@ import { chatStream } from '../agent/alfred';
 import { logHive } from './hive-mind';
 import { updateTask } from './task-manager';
 import { logger } from '../utils/logger';
+import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { sendAlert } from './alert-dispatcher';
 
 // ── Config ────────────────────────────────────────────────────────────────────
@@ -27,6 +28,13 @@ const STALE_MINUTES  = parseInt(process.env.SENTINEL_STALE_MINUTES ?? '15',  10)
 const SENTINEL_MODEL = process.env.SENTINEL_MODEL?.trim()
   || process.env.HEARTBEAT_MODEL?.trim()
   || 'gpt-4o-mini';
+// When true, Sentinel check-in LLM calls route through VoidAI (OpenAI-compat)
+// instead of the Claude CLI path. This isolates Sentinel from the global
+// Claude concurrency gate and timeout ceiling so live user sessions don't
+// queue behind background check-ins — and so Sentinel itself doesn't get
+// aborted by `config.claude.timeoutMs` during high load.
+// See specs/claude-code-abort-fix.md Fix 2 (Option B).
+const SENTINEL_USE_VOIDAI = process.env.SENTINEL_USE_VOIDAI === 'true';
 
 const CFG_ENABLED   = 'sentinel_enabled';
 const CFG_LAST_RUN  = 'sentinel_last_run';
@@ -148,15 +156,42 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
   const preCheckUpdatedAt = task.updated_at;
   let reply = '';
   try {
-    await chatStream(
-      msg,
-      sessionId,
-      (chunk) => { reply += chunk; },
-      agent.system_prompt ?? `You are ${agent.name}. Respond concisely.`,
-      agent.id,
-    );
+    if (SENTINEL_USE_VOIDAI) {
+      // VoidAI / OpenAI-compat path — no Claude CLI concurrency contention,
+      // no shared timeout. Lightweight non-streamed completion is sufficient
+      // for a check-in: we only need the agent's status update + summary.
+      // The dynamic import avoids pulling openai-client into the sentinel
+      // module graph when the flag is off.
+      const { getClient } = await import('../agent/openai-client');
+      const client = getClient();
+      const resp = await client.chat.completions.create({
+        model:    SENTINEL_MODEL,
+        messages: [
+          { role: 'system', content: agent.system_prompt ?? `You are ${agent.name}. Respond concisely.` },
+          { role: 'user',   content: msg },
+        ],
+        stream: false,
+      });
+      reply = resp.choices?.[0]?.message?.content ?? '';
+    } else {
+      // Existing Claude CLI path — kept for fallback / agents that need the
+      // full toolchain. Routes through claude-cli.ts acquire() and shares the
+      // global Claude concurrency gate. This is the path that produces the
+      // misleading "Claude Code process aborted by user" errors during load.
+      await chatStream(
+        msg,
+        sessionId,
+        (chunk) => { reply += chunk; },
+        agent.system_prompt ?? `You are ${agent.name}. Respond concisely.`,
+        agent.id,
+      );
+    }
   } catch (err) {
-    logger.warn('sentinel: check-in LLM call failed', { taskId: task.id, agentId: agent.id, error: (err as Error).message });
+    logger.warn('sentinel: check-in LLM call failed', {
+      taskId: task.id, agentId: agent.id,
+      provider: SENTINEL_USE_VOIDAI ? 'voidai' : 'claude-cli',
+      error: translateClaudeError(err),
+    });
     reply = '[no response — LLM error]';
   }
 
@@ -551,7 +586,12 @@ export function startSentinel(): void {
     );
   }, INTERVAL_MS);
 
-  logger.info('sentinel: scheduler started', { intervalSec: INTERVAL_MS / 1000, staleMinutes: STALE_MINUTES, model: SENTINEL_MODEL });
+  logger.info('sentinel: scheduler started', {
+    intervalSec:   INTERVAL_MS / 1000,
+    staleMinutes:  STALE_MINUTES,
+    model:         SENTINEL_MODEL,
+    provider:      SENTINEL_USE_VOIDAI ? 'voidai' : 'claude-cli',
+  });
 }
 
 export function stopSentinel(): void {

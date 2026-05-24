@@ -12,6 +12,7 @@ import { getDb }      from '../db';
 import { logHive }    from './hive-mind';
 import { taskEvents } from './background-tasks';
 import { logger }     from '../utils/logger';
+import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, getVoidAiFallbackModel } from './sub-agent-triage';
 import { streamCodexCliChat }      from '../providers/codex-cli';
@@ -181,10 +182,11 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
       taskEvents.emit('task_complete', { taskId, result, provider: triage.provider, model: triage.model });
     } catch (err) {
       const msg = (err as Error).message;
+      const displayMsg = translateClaudeError(err);
       failSubAgentTask(taskId, msg);
-      logHive('subtask_failed', `sub-agent failed: ${msg}`, opts.parentAgentId ?? undefined, { taskId, error: msg });
-      taskEvents.emit('task_failed', { taskId, error: msg });
-      logger.error('sub-agent-runner: task failed', { taskId, error: msg });
+      logHive('subtask_failed', `sub-agent failed: ${displayMsg}`, opts.parentAgentId ?? undefined, { taskId, error: displayMsg });
+      taskEvents.emit('task_failed', { taskId, error: displayMsg });
+      logger.error('sub-agent-runner: task failed', { taskId, error: displayMsg });
     }
   })().catch(() => { /* already logged above */ });
 
