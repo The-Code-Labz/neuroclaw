@@ -22,10 +22,12 @@ import { isTurnFinished } from '../agent/turn-state';
 const MODEL_CTX_WINDOWS: Record<string, number> = {
   // VoidAI / OpenAI
   'gpt-5.1':        1_000_000,
-  'gpt-5.5':          200_000,
-  'gpt-5.4-mini':     128_000,
-  'gpt-5.4':          200_000,
-  'gpt-5.2':          128_000,
+  'gpt-5.5':          272_000,
+  'gpt-5.5-pro':      272_000,
+  'gpt-5.4-mini':     400_000,
+  'gpt-5.4':          272_000,
+  'gpt-5.4-pro':      272_000,
+  'gpt-5.2':          272_000,
   'gpt-5':            200_000,
   'gpt-4.1':          128_000,
   'gpt-4.1-mini':     128_000,
