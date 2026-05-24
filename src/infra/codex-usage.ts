@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { logger } from '../utils/logger';
 
@@ -67,7 +68,7 @@ function resolveSecondaryWindowLabel(params: {
 
 function readCodexAuthToken(): string | null {
   try {
-    const authFile = path.join(process.env.HOME ?? '', '.codex', 'auth.json');
+    const authFile = path.join(os.homedir(), '.codex', 'auth.json');
     if (!fs.existsSync(authFile)) return null;
     const parsed = JSON.parse(fs.readFileSync(authFile, 'utf-8')) as {
       tokens?: string | { access_token?: string } | null;
