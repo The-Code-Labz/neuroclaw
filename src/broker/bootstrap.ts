@@ -133,6 +133,7 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['SHARED_VENICE_SESSION_TOKEN',     'NEUROCLAW_VENICE_SESSION_TOKEN'],     envVar: 'VENICE_SESSION_TOKEN' },
   { brokerNames: ['SHARED_KIMI_API_KEY',             'NEUROCLAW_KIMI_API_KEY'],             envVar: 'KIMI_API_KEY' },
   { brokerNames: ['SHARED_XAI_API_KEY',              'NEUROCLAW_XAI_API_KEY'],              envVar: 'XAI_API_KEY' },
+  { brokerNames: ['SHARED_OPENCODE_CLI_KEY',         'NEUROCLAW_OPENCODE_CLI_KEY'],         envVar: 'OPENCODE_CLI_KEY' },
   { brokerNames: ['SHARED_POLLINATIONS_API_KEY',     'NEUROCLAW_POLLINATIONS_API_KEY'],     envVar: 'POLLINATIONS_API_KEY' },
 
   // ── Observability ────────────────────────────────────────────────────────

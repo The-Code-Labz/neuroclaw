@@ -12,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -173,8 +173,18 @@ async function refreshAntigravity(): Promise<{ added: number; updated: number; m
   return upsertSeen('antigravity', [...ANTIGRAVITY_MODELS], false);
 }
 
+const OPENCODE_MODELS = ['claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'gemini-3-pro', 'o3-mini'] as const;
+
+async function refreshOpencode(): Promise<{ added: number; updated: number; missing: number }> {
+  const { probeOpencodeCli } = await import('../providers/opencode-cli');
+  const probe = await probeOpencodeCli();
+  if (!probe.ok) return { added: 0, updated: 0, missing: OPENCODE_MODELS.length };
+  return upsertSeen('opencode', [...OPENCODE_MODELS], true /* subscription */);
+}
+
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
   if (provider === 'antigravity') return refreshAntigravity();
+  if (provider === 'opencode')    return refreshOpencode();
   if (provider === 'voidai')      return refreshVoidAi();
   if (provider === 'anthropic')   return refreshAnthropic();
   if (provider === 'codex')       return refreshCodex();
