@@ -495,6 +495,17 @@ export const config = {
       concurrencyLimit: parseInt(process.env.OPENCODE_CONCURRENCY_LIMIT ?? '1',      10),
     };
   },
+  get antigravity() {
+    return {
+      credentialsPath:  process.env.ANTIGRAVITY_CREDENTIALS_PATH?.trim() || '',
+      clientId:         process.env.ANTIGRAVITY_CLIENT_ID?.trim() || '',
+      clientSecret:     process.env.ANTIGRAVITY_CLIENT_SECRET?.trim() || '',
+      apiEndpoint:      process.env.ANTIGRAVITY_API_ENDPOINT?.trim() || 'https://cloudcode-pa.googleapis.com',
+      model:            process.env.ANTIGRAVITY_MODEL?.trim() || 'gemini-3-pro-low',
+      timeoutMs:        parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS ?? '900000', 10),
+      concurrencyLimit: parseInt(process.env.ANTIGRAVITY_CONCURRENCY_LIMIT ?? '3', 10),
+    };
+  },
   get litellm() {
     return {
       apiKey:  process.env.LITELLM_API_KEY?.trim()  || '',
