@@ -419,7 +419,7 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
     } else if (provider === 'opencode') {
       configured = !!opencodeProbe.ok;
       queue      = getOpencodeCliQueueLength();
-      model      = opencodeProbe.version ?? model;
+      model      = config.opencode.cliCommand;
       status     = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail     = opencodeProbe.ok ? (opencodeProbe.binaryPath ?? 'opencode') : (opencodeProbe.error ?? 'opencode binary not found');
     } else if (provider === 'kimi-api') {
