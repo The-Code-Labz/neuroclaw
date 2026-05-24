@@ -229,11 +229,17 @@ async function refreshCodex(): Promise<{ added: number; updated: number; missing
   // the tierOverride pins it to mid so codex has a full low/mid/high spread.
   const ids = [
     'gpt-5.5',
+    'gpt-5.5-pro',
     'gpt-5.4',
+    'gpt-5.4-pro',
     'gpt-5.4-mini',
     'gpt-5.2',
   ];
-  return upsertSeen('codex', ids, true, { 'gpt-5.4': 'mid' });
+  return upsertSeen('codex', ids, true, {
+    'gpt-5.4':     'mid',
+    'gpt-5.5-pro': 'high',
+    'gpt-5.4-pro': 'high',
+  });
 }
 
 
