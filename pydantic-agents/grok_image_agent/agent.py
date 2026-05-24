@@ -103,6 +103,43 @@ def _get_mime(path: str) -> Optional[str]:
         return None
 
 
+async def _describe_image_from_path(client: AsyncOpenAI, image_path: str) -> str:
+    """Validate, load, and describe an image via grok-4.3 vision.
+
+    Raises ValueError with a user-friendly message for file/type errors.
+    Lets API exceptions propagate for the caller to handle.
+    """
+    if not os.path.exists(image_path):
+        raise ValueError(f"image not found: {image_path}")
+    mime = _get_mime(image_path)
+    if mime is None:
+        raise ValueError(f"unsupported file type: {image_path}")
+    b64 = base64.b64encode(Path(image_path).read_bytes()).decode()
+    resp = await client.chat.completions.create(
+        model="grok-4.3",
+        messages=[{
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": (
+                        "Describe this image in exhaustive detail: "
+                        "composition, colors, style, subjects, background, lighting, mood."
+                    ),
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                },
+            ],
+        }],
+    )
+    content = resp.choices[0].message.content
+    if not content:
+        raise ValueError("vision model returned empty description")
+    return content
+
+
 @mcp.tool()
 async def grok_remember_image(image_path: str, label: str) -> str:
     """Store an image path under a named label for later retrieval."""
@@ -127,3 +164,7 @@ async def grok_recall_image(label: str = "") -> str:
         return _last_image
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"
+
+if __name__ == "__main__":
+    mcp.run(transport="http", host="127.0.0.1", port=PORT)
+
