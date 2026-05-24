@@ -48,6 +48,7 @@ import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
+import { fetchCodexUsage } from '../infra/codex-usage';
 import { probeAntigravity, getAntigravityQueueLength } from '../providers/antigravity';
 import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
@@ -843,6 +844,15 @@ export function registerApiRoutes(app: Hono<any>): void {
         : { ok: false, error: (result.reason as Error)?.message ?? String(result.reason) },
     ]));
     return c.json({ ok: results.every(r => r.status === 'fulfilled'), refreshed, providers: await buildProviderSummaries() });
+  });
+
+  app.get('/api/providers/codex/usage', async (c) => {
+    try {
+      const snapshot = await fetchCodexUsage();
+      return c.json(snapshot);
+    } catch (err) {
+      return c.json({ ok: false, provider: 'codex', windows: [], error: (err as Error).message }, 500);
+    }
   });
 
   // ── CLI Tools ────────────────────────────────────────────────────────────
