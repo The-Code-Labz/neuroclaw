@@ -24,6 +24,7 @@ import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getVeniceClient } from '../agent/venice-client';
+import { probeAntigravity } from '../providers/antigravity';
 import OpenAI from 'openai';
 
 export type HeartbeatStatus = 'ok' | 'fail' | 'skipped' | 'never';
@@ -366,6 +367,9 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
     result = await pingViaOpenRouter(model);
   } else if (agent.provider === 'kimi-api') {
     result = await pingViaKimiApi(model);
+  } else if (agent.provider === 'antigravity') {
+    const probe = await probeAntigravity();
+    result = probe.ok ? { ok: true } : { ok: false, reason: probe.error ?? 'probe failed' };
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
   } else {

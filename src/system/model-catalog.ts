@@ -3,6 +3,7 @@ import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getVeniceClient } from '../agent/venice-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
+import { probeAntigravity, ANTIGRAVITY_MODELS } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
@@ -11,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -166,7 +167,14 @@ export function isChatCapable(modelId: string): boolean {
 
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
+async function refreshAntigravity(): Promise<{ added: number; updated: number; missing: number }> {
+  const probe = await probeAntigravity();
+  if (!probe.ok) return { added: 0, updated: 0, missing: ANTIGRAVITY_MODELS.length };
+  return upsertSeen('antigravity', [...ANTIGRAVITY_MODELS], false);
+}
+
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
+  if (provider === 'antigravity') return refreshAntigravity();
   if (provider === 'voidai')      return refreshVoidAi();
   if (provider === 'anthropic')   return refreshAnthropic();
   if (provider === 'codex')       return refreshCodex();
