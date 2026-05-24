@@ -225,8 +225,7 @@ interface ProviderClientResolution {
 
 // Maps an agent's provider to its OpenAI-compatible client. anthropic / codex /
 // mcp are handled by dedicated branches in chatStream() and never reach here;
-// everything else (voidai, gemini, gemini-api, etc.) uses the VoidAI client by
-// default — preserving prior behavior.
+// everything else (voidai, openrouter, etc.) uses the VoidAI client by default.
 function resolveProviderClient(provider: string | null | undefined): ProviderClientResolution {
   switch (provider) {
     case 'venice':
@@ -391,6 +390,15 @@ async function chatStreamOpenAI(
   while (history.length > 1 && history[history.length - 1].role === 'user') {
     history.pop();
   }
+  // Drop any orphaned assistant+tool_calls messages that are missing one or
+  // more of their tool-result responses. These arise when a turn is interrupted
+  // after line 672 (history.push(assistantMsg)) but before the tool-execution
+  // loop (lines 675-699) completes all history.push(toolMsg) calls. Every
+  // OpenAI-compatible provider rejects history in this state with HTTP 400:
+  // "assistant message with 'tool_calls' must be followed by tool messages
+  // responding to each 'tool_call_id'". We remove the orphaned assistant
+  // message and any partial results so the next turn starts from a clean state.
+  sanitizeOrphanedToolCallPairs(history);
   if (attachments && attachments.length > 0) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const content: any[] = [];
@@ -1034,6 +1042,47 @@ function anthropicHistoryToTurns(history: Anthropic.Messages.MessageParam[]): Hi
     }
     return { role: m.role as 'user' | 'assistant', text };
   });
+}
+
+/**
+ * Scan history for any assistant+tool_calls message whose tool-result responses
+ * are incomplete (one or more tool_call_ids have no matching `tool` message).
+ * Removes the offending assistant message AND any partial tool results that follow
+ * it so the conversation is clean for the next API call.
+ *
+ * This guards against interrupted turns: the tool loop pushes the assistant
+ * message first (line 672) and then pushes each tool result inside the for loop
+ * (line 699). If the process is interrupted or an unhandled exception escapes
+ * between those two points, history is left in an invalid state that every
+ * OpenAI-compatible provider rejects with HTTP 400.
+ */
+function sanitizeOrphanedToolCallPairs(history: ChatCompletionMessageParam[]): void {
+  let i = 0;
+  while (i < history.length) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const msg = history[i] as any;
+    if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      const expectedIds = new Set<string>(msg.tool_calls.map((tc: any) => tc.id as string));
+      const respondedIds = new Set<string>();
+      let j = i + 1;
+      while (j < history.length && (history[j] as any).role === 'tool') {
+        respondedIds.add((history[j] as any).tool_call_id as string);
+        j++;
+      }
+      const missingIds = [...expectedIds].filter(id => !respondedIds.has(id));
+      if (missingIds.length > 0) {
+        // Remove the orphaned assistant message and any partial tool results.
+        history.splice(i, j - i);
+        logger.warn('sanitizeOrphanedToolCallPairs: removed incomplete tool_calls pair', {
+          missingIds,
+          removedCount: j - i,
+        });
+        // Don't advance i — recheck position i after splice (new message slid in).
+        continue;
+      }
+    }
+    i++;
+  }
 }
 
 /**

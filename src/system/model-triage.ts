@@ -121,8 +121,6 @@ const PROVIDER_PRIORITY: Record<string, number> = {
   venice:     4,
   openrouter: 5,
   'kimi-api': 6,
-  'gemini-api': 7,
-  gemini:     8,
 };
 
 function providerPriority(provider: string): number {
