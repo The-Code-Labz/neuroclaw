@@ -1604,6 +1604,8 @@ async function chatStreamAntigravity(
   }
 }
 
+// ── OpenCode CLI streaming (subscription auth via local `opencode` binary) ───
+
 async function chatStreamOpencodeCli(
   userMessage: string,
   sessionId: string,
