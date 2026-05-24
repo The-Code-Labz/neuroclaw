@@ -8,7 +8,11 @@ let skillForgeClient: OpenAI | null = null;
 // Lazy init — must stay lazy so dotenv loads before we read env vars
 export function getClient(): OpenAI {
   if (!client) {
-    client = new OpenAI({ apiKey: config.voidai.apiKey, baseURL: config.voidai.baseURL });
+    client = new OpenAI({
+      apiKey:      config.voidai.apiKey,
+      baseURL:     config.voidai.baseURL,
+      maxRetries:  0,
+    });
   }
   return client;
 }

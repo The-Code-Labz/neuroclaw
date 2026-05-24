@@ -8,6 +8,25 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { translateClaudeError, isTimeoutAbort } from '../utils/claudeErrorLabel';
 
+async function requeueJobWithoutAttemptIncrement(jobId: string): Promise<void> {
+  const { getDb } = await import('../db');
+  getDb().prepare(
+    `UPDATE jobs
+     SET claimed_by  = NULL,
+         claimed_at  = NULL,
+         status      = 'pending',
+         updated_at  = datetime('now')
+     WHERE id = ?`
+  ).run(jobId);
+  logger.info('job-worker: job requeued for quota fallback (attempts unchanged)', { jobId });
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg    = err instanceof Error ? err.message : String(err);
+  const status = (err as any)?.httpStatus ?? (err as any)?.status;
+  return status === 429 || msg.includes('rate limit') || msg.includes('usage limit') || msg.includes('quota');
+}
+
 let workerTimer: NodeJS.Timeout | null = null;
 
 export function startJobWorker(): void {
@@ -48,6 +67,13 @@ async function _pollOnce(): Promise<void> {
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const displayError = translateClaudeError(err);
+    // 429 quota errors: requeue without burning retry budget.
+    if (isQuotaError(err)) {
+      await requeueJobWithoutAttemptIncrement(job.id);
+      logger.warn('job-worker: quota 429 — requeued without burning retry', { jobId: job.id, type: job.type });
+      logHive('job_quota_requeued', `job-worker: Job ${job.type} requeued (quota 429)`, undefined, { jobId: job.id });
+      return;
+    }
     failJob(job.id, error);
     logHive('job_failed', `job-worker: Job ${job.type} failed: ${displayError.slice(0, 120)}`, undefined, {
       jobId: job.id, attempt: job.attempts,

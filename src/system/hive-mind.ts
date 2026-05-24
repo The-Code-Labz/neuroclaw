@@ -97,6 +97,7 @@ export type HiveAction =
   | 'job_claimed'
   | 'job_done'
   | 'job_failed'
+  | 'job_quota_requeued'
   | 'task_recovered'
   | 'orphaned_doing_task_requeued'
   | 'archon_task_started'

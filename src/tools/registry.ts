@@ -124,6 +124,20 @@ function gateHermes(ctx: ToolContext): GateResult {
   return ALLOW;
 }
 
+// ── Sub-agent tool lockdown gate ──────────────────────────────────────────
+// See specs/sub-agent-tool-lockdown.md Fix 2.
+// Returns true if the tool should be blocked in a sub-agent context.
+// Top-level agents (spawnDepth 0) are never affected.
+export function isToolBlockedForSubAgent(
+  toolName: string,
+  ctx: ToolContext,
+  allowedOverrides?: string[],
+): boolean {
+  if ((ctx.spawnDepth ?? 0) < 1) return false; // top-level — no restriction
+  if (allowedOverrides?.includes(toolName)) return false; // parent explicitly permitted
+  return config.subAgent.blockedTools.includes(toolName);
+}
+
 // Tools that recursively run another agent through alfred.chatStream require
 // dynamic import to avoid the registry → alfred → registry circular dep.
 async function runAgentTurn(

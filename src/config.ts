@@ -283,11 +283,36 @@ export const config = {
       model:    process.env.HERMES_MODEL?.trim()     || 'grok-4.3',
     };
   },
+  get decomposer() {
+    return {
+      // Model for task decomposition. Falls back to the main voidai model when unset.
+      model:          process.env.DECOMPOSER_MODEL?.trim() || undefined,
+      // Token budget for the decomposition LLM call. Hard-coded 350 was too tight
+      // and caused JSON truncation. 900 provides reliable headroom.
+      // See specs/decomposer-json-truncation-fix.md Fix 1.
+      maxTokens:      parseInt(process.env.DECOMPOSER_MAX_TOKENS ?? '900', 10),
+      // Token budget for the second-chance yes/no complexity retry.
+      retryMaxTokens: parseInt(process.env.DECOMPOSER_RETRY_MAX_TOKENS ?? '32', 10),
+    };
+  },
   get subAgent() {
     return {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
       contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '2000', 10),
       maxConcurrent:      parseInt(process.env.SUB_AGENT_MAX_CONCURRENT ?? '20', 10),
+      // Comma-separated tools blocked for sub-agents (spawnDepth >= 1).
+      // fs_read blocked by default — pass via allowedToolOverrides at spawn time if needed.
+      // See specs/sub-agent-tool-lockdown.md Fix 1.
+      blockedTools: (process.env.SUB_AGENT_BLOCKED_TOOLS ?? [
+        'fs_write', 'fs_read', 'fs_list', 'fs_search',
+        'bash_run',
+        'write_vault_note', 'save_session_summary',
+        'manage_task', 'manage_project',
+        'manage_skill', 'manage_skill_script',
+        'discord_register_bot', 'discord_remove_bot',
+        'schedule_job', 'delete_job', 'update_job',
+        'spawn_agent', 'assign_task_to_agent',
+      ].join(',')).split(',').map((s: string) => s.trim()).filter(Boolean),
     };
   },
   get ollama() {

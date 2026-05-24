@@ -5,9 +5,11 @@
 
 import type { ChatCompletionTool } from 'openai/resources';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { visibleTools, findTool } from '../registry';
+import { visibleTools, findTool, isToolBlockedForSubAgent } from '../registry';
 import { getMcpBackedAgentTools, findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
 import type { ToolContext } from '../context';
+import { logger } from '../../utils/logger';
+import { logAnalytics } from '../../db';
 
 export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
   // zodToJsonSchema's generic inference on `z.ZodTypeAny` triggers a deep
@@ -47,6 +49,22 @@ export async function dispatchOpenAiTool(
   if (tool.gate) {
     const g = tool.gate(ctx);
     if (!g.allowed) return JSON.stringify({ error: g.reason ?? 'tool gated' });
+  }
+
+  // Sub-agent tool lockdown — block dangerous tools for spawnDepth >= 1.
+  if (isToolBlockedForSubAgent(name, ctx, ctx.allowedToolOverrides)) {
+    logger.warn('tool-gate: blocked for sub-agent', {
+      tool:       name,
+      spawnDepth: ctx.spawnDepth,
+      agentId:    ctx.agentId,
+    });
+    try {
+      logAnalytics('sub_agent_tool_blocked', { tool: name, spawnDepth: ctx.spawnDepth }, ctx.sessionId ?? undefined);
+    } catch { /* non-critical */ }
+    return JSON.stringify({
+      error: `Tool '${name}' is not available inside a sub-agent. ` +
+             `Return your result as text — the parent agent handles writes and actions.`,
+    });
   }
 
   let parsed: unknown;

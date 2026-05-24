@@ -18,4 +18,8 @@ export interface ToolContext {
   /** Depth of sub-agent nesting. 0 = top-level agent. run_subtask is suppressed
    *  at depth >= 1 to prevent recursive sub-agent chains. */
   spawnDepth?: number;
+  /** Tools the parent agent explicitly permits for this sub-agent run.
+   *  Overrides the blockedTools list in config.subAgent.blockedTools.
+   *  See specs/sub-agent-tool-lockdown.md Fix 5. */
+  allowedToolOverrides?: string[];
 }

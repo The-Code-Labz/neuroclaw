@@ -1,8 +1,78 @@
-import { getBgClient } from '../agent/openai-client';
+import { getClient, getBgClient } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
 import { getLangfuse, estimateTokens } from './langfuse';
+
+// ── Metric stub ────────────────────────────────────────────────────────────
+// Replace with Prometheus/StatsD counters in a follow-up when analytics are wired.
+function incrementMetric(key: string): void {
+  logger.info('metric', { key, ts: Date.now() });
+}
+
+// ── Partial JSON recovery ──────────────────────────────────────────────────
+// See specs/decomposer-json-truncation-fix.md Fix 2.
+
+function tryRecoverPartialDecomposition(raw: string): DecompositionResult | null {
+  // Step 1: extract isComplex from the partial JSON
+  const isComplexMatch = raw.match(/"isComplex"\s*:\s*(true|false)/);
+  if (!isComplexMatch) return null;
+
+  const isComplex = isComplexMatch[1] === 'true';
+
+  // Step 2: attempt to recover steps array (may be truncated)
+  let steps: TaskStep[] = [];
+  try {
+    const stepsMatch = raw.match(/"steps"\s*:\s*(\[[\s\S]*)/);
+    if (stepsMatch) {
+      // Strip trailing incomplete object before closing the array.
+      const repaired = stepsMatch[1]
+        .replace(/,?\s*\{[^}]*$/, '')  // remove trailing incomplete object
+        .replace(/,?\s*$/, ']');       // close the array
+      const parsed = JSON.parse(repaired);
+      if (Array.isArray(parsed)) {
+        steps = parsed;
+      }
+    }
+  } catch {
+    // steps recovery failed — isComplex is still usable
+  }
+
+  // Only return if we have enough to act on
+  if (isComplex && steps.length < 2) {
+    return null; // trigger second-chance retry instead
+  }
+
+  logger.warn('decomposer: parse failure recovered', {
+    isComplex, stepsRecovered: steps.length, rawSnippet: raw.slice(0, 100),
+  });
+  return { isComplex, steps, reason: 'Recovered from truncated JSON' };
+}
+
+// ── Second-chance complexity retry ─────────────────────────────────────────
+// See specs/decomposer-json-truncation-fix.md Fix 3.
+
+async function retryComplexityCheck(userMessage: string): Promise<boolean> {
+  const prompt = `Reply with only "yes" or "no". Is this task complex enough to need multiple specialized agents?\n\nTask: ${userMessage.slice(0, 500)}`;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const retryMaxTokens = (config as any).decomposer?.retryMaxTokens ?? 32;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const model = (config as any).decomposer?.model ?? config.voidai.model;
+  const response = await getClient().chat.completions.create({
+    model,
+    messages: [
+      { role: 'system', content: 'You are a task classifier. Reply only "yes" or "no".' },
+      { role: 'user',   content: prompt },
+    ],
+    temperature: 0,
+    max_tokens:  retryMaxTokens,
+    stream:      false,
+  });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const answer = ((response as any).choices[0]?.message?.content ?? '').trim().toLowerCase();
+  logger.info('decomposer: second-chance complexity check', { answer });
+  return answer.startsWith('yes');
+}
 
 export interface TaskStep {
   task:     string;
@@ -88,14 +158,42 @@ export async function decomposeTask(
       model,
       messages,
       temperature: 0,
-      max_tokens:  350,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      max_tokens:  (config as any).decomposer?.maxTokens ?? 900,
       stream:      false,
     });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const raw     = (response as any).choices[0]?.message?.content?.trim() ?? '';
     const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-    const parsed  = JSON.parse(cleaned) as DecompositionResult;
+    let parsed: DecompositionResult;
+    try {
+      parsed = JSON.parse(cleaned) as DecompositionResult;
+    } catch (parseErr) {
+      // Attempt 1: partial JSON recovery
+      const recovered = tryRecoverPartialDecomposition(cleaned);
+      if (recovered) {
+        incrementMetric('decomposer.parse_failure.recovered');
+        parsed = recovered;
+        // fall through to the success path below
+      } else {
+        // Attempt 2: second-chance yes/no LLM call
+        try {
+          const isComplex = await retryComplexityCheck(message);
+          incrementMetric('decomposer.parse_failure.retry_used');
+          logger.warn('decomposer: second-chance retry used', { answer: isComplex ? 'yes' : 'no', rawSnippet: cleaned.slice(0, 100) });
+          return { isComplex, steps: [], reason: 'Second-chance complexity check' };
+        } catch (retryErr) {
+          incrementMetric('decomposer.parse_failure.unrecoverable');
+          logger.warn('decomposer: unrecoverable parse failure — treating as simple', {
+            parseError: String(parseErr),
+            retryError: String(retryErr),
+            rawSnippet: cleaned.slice(0, 100),
+          });
+          return { isComplex: false, steps: [], reason: 'Decomposition failed — unrecoverable' };
+        }
+      }
+    }
 
     if (lf) {
       lf.generation({
