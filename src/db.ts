@@ -13,6 +13,7 @@ export function getDb(): Database.Database {
     db.pragma('journal_mode = WAL');
     initSchema(db);
     runMigrations(db);
+    migrateDeprecatedProviders(db);
     seedDefaultData(db);
     // Mark any runs that were left mid-flight from a previous process as dropped.
     // 'running' and 'detached' both indicate the agent loop was still active when
@@ -1210,6 +1211,23 @@ function runMigrations(database: Database.Database): void {
   } catch (err) {
     logger.warn('tasks status-extension migration skipped', { err: String(err) });
   }
+}
+
+function migrateDeprecatedProviders(database: Database.Database): void {
+  const stale = (database.prepare(
+    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'kilo', 'kimi')"
+  ).get() as { n: number }).n;
+  if (stale === 0) return;
+
+  database.prepare(
+    "UPDATE agents SET provider = 'antigravity' WHERE provider IN ('gemini', 'gemini-api')"
+  ).run();
+
+  database.prepare(
+    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'kimi') AND status = 'active'"
+  ).run();
+
+  console.log(`[db] migrateDeprecatedProviders: migrated ${stale} agent(s)`);
 }
 
 // ── Seed ────────────────────────────────────────────────────────────────────
