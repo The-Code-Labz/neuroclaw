@@ -42,7 +42,7 @@ Agent calls send_document({ path, caption?, filename? })
 
 | File | Change |
 |------|--------|
-| `src/tools/registry.ts` | New `send_document` tool handler |
+| `src/tools/registry.ts` | New `send_document` tool handler + registration call |
 | `src/tools/schemas.ts` | Tool schema (`send_document` parameters + description) |
 | `src/agent/alfred.ts` | Add `agent_file` to MetaEvent union type |
 | `src/dashboard/routes.ts` | `agent_file` branch in `onMeta`; extend `/uploads/*` for `agent-files/` subdir |
@@ -78,6 +78,8 @@ Agent calls send_document({ path, caption?, filename? })
 7. Return `"File sent: <filename> (<size> bytes)"` to the agent
 
 **Auth:** `exec_enabled` is **not** required — the tool only reads an existing path, never executes.
+
+**Registration:** Registered in `src/tools/registry.ts` alongside the other tools (same pattern as `send_image_to_user`). Available to **all agents** including sub-agents at any spawn depth — document delivery is a pure output operation with no security surface that warrants restricting it. The existing sub-agent tool lockdown only blocks destructive or privileged tools; `send_document` is neither.
 
 **File storage:** `uploads/agent-files/` — UUID-prefixed names make files unguessable. No TTL sweep in scope (matches agent image behavior).
 
