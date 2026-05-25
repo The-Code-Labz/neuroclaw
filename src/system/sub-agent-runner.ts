@@ -99,14 +99,18 @@ const SUB_AGENT_TOOL_INSTRUCTION_PATTERNS = [
   /save\s+(?:the\s+)?(?:file|output|result)\s+(?:to|at)\b/gi,
 ];
 
-function sanitizeSystemPromptForSubAgent(prompt: string): string {
+function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: string[]): string {
+  const bashAllowed = allowedToolOverrides?.includes('bash_run') ?? false;
   let sanitized = prompt;
-  for (const pattern of SUB_AGENT_TOOL_INSTRUCTION_PATTERNS) {
-    sanitized = sanitized.replace(pattern, '[omitted for sub-agent context]');
+  if (!bashAllowed) {
+    for (const pattern of SUB_AGENT_TOOL_INSTRUCTION_PATTERNS) {
+      sanitized = sanitized.replace(pattern, '[omitted for sub-agent context]');
+    }
   }
-  return sanitized +
-    '\n\nNOTE: You are running as a sub-agent. ' +
-    'Return your output as text. Do not attempt to write files or run shell commands.';
+  const note = bashAllowed
+    ? '\n\nNOTE: You are running as a sub-agent. You MAY use bash and git commands to complete this task (e.g. git add, git commit, git push). Return a concise summary of what you did.'
+    : '\n\nNOTE: You are running as a sub-agent. Return your output as text. Do not attempt to write files or run shell commands.';
+  return sanitized + note;
 }
 
 function truncateContext(text: string): string {
@@ -231,7 +235,7 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
     }
   }
 
-  const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt);
+  const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt, opts.allowedToolOverrides);
 
   const primaryRoute: SubAgentRoute = { provider: triage.provider, model: triage.model, family: triage.family };
   const fallbacks = PROVIDER_FALLBACK_MAP[triage.family] ?? [];
