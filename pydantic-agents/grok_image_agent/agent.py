@@ -162,6 +162,47 @@ async def _generate_and_save(client: AsyncOpenAI, prompt: str, quality: str) -> 
 
 
 @mcp.tool()
+async def grok_image_edit(
+    prompt: str, image_path: str, quality: str = "standard"
+) -> str:
+    """Edit an image using a natural-language prompt via Grok vision + image generation.
+
+    quality: 'standard' (default) or 'hd'
+    Returns: 'path: /abs/path/image.png\\ndescription: <prompt>' or 'Error: ...'
+    """
+    try:
+        creds = resolve_xai_credentials()
+        if not creds:
+            return (
+                "Error: no xAI credentials — "
+                "set XAI_API_KEY or run hermes auth add xai-oauth"
+            )
+        client = AsyncOpenAI(api_key=creds.bearer, base_url=creds.base_url)
+
+        try:
+            description = await _describe_image_from_path(client, image_path)
+        except ValueError as e:
+            return f"Error: {e}"
+        except Exception as e:
+            return f"Error: vision step failed: {type(e).__name__}: {e}"
+
+        gen_prompt = f"Image content: {description}. Edit instruction: {prompt}"
+
+        try:
+            saved_path = await _generate_and_save(client, gen_prompt, quality)
+        except Exception as e:
+            return f"Error: generation failed: {type(e).__name__}: {e}"
+
+        async with _memory_lock:
+            global _last_image
+            _last_image = saved_path
+
+        return f"path: {saved_path}\ndescription: {prompt}"
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
+
+
+@mcp.tool()
 async def grok_remember_image(image_path: str, label: str) -> str:
     """Store an image path under a named label for later retrieval."""
     try:

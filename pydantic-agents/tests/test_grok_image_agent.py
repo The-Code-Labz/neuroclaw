@@ -231,3 +231,83 @@ async def test_generate_no_data_raises(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="No image data"):
         await agent_mod._generate_and_save(client, "prompt", "standard")
+
+
+# ── grok_image_edit ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_edit_no_credentials(monkeypatch):
+    monkeypatch.setattr(agent_mod, "resolve_xai_credentials", lambda: None)
+    result = await agent_mod.grok_image_edit("make it red", "/any/path.png")
+    assert result.startswith("Error: no xAI credentials")
+
+
+@pytest.mark.asyncio
+async def test_edit_missing_file(monkeypatch):
+    monkeypatch.setattr(
+        agent_mod,
+        "resolve_xai_credentials",
+        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
+    )
+    with patch("grok_image_agent.agent.AsyncOpenAI"):
+        result = await agent_mod.grok_image_edit("make it red", "/nonexistent/img.png")
+    assert "image not found" in result
+
+
+@pytest.mark.asyncio
+async def test_edit_success_returns_path_and_updates_last(tmp_path, monkeypatch):
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+    src = tmp_path / "source.png"
+    src.write_bytes(png_bytes)
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        agent_mod,
+        "resolve_xai_credentials",
+        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
+    )
+
+    out_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="a png image"))]
+    )
+    mock_client.images.generate.return_value = MagicMock(
+        data=[MagicMock(b64_json=out_b64, url=None)]
+    )
+
+    with patch("grok_image_agent.agent.AsyncOpenAI", return_value=mock_client):
+        result = await agent_mod.grok_image_edit("make it red", str(src))
+
+    assert result.startswith("path:")
+    assert "description: make it red" in result
+    assert agent_mod._last_image is not None
+
+
+@pytest.mark.asyncio
+async def test_edit_generation_prompt_contains_description(tmp_path, monkeypatch):
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+    src = tmp_path / "source.png"
+    src.write_bytes(png_bytes)
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        agent_mod,
+        "resolve_xai_credentials",
+        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
+    )
+
+    out_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
+    mock_client = AsyncMock()
+    mock_client.chat.completions.create.return_value = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="a blue circle on white"))]
+    )
+    mock_client.images.generate.return_value = MagicMock(
+        data=[MagicMock(b64_json=out_b64, url=None)]
+    )
+
+    with patch("grok_image_agent.agent.AsyncOpenAI", return_value=mock_client):
+        await agent_mod.grok_image_edit("add a red border", str(src))
+
+    gen_prompt = mock_client.images.generate.call_args.kwargs["prompt"]
+    assert "a blue circle on white" in gen_prompt
+    assert "add a red border" in gen_prompt
