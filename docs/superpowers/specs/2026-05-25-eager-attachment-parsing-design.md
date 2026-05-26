@@ -68,9 +68,22 @@ POST /api/chat  (with documents[])
 └─ open SSE stream → agent prompt includes pre-parsed text reference
 ```
 
-Parsing is **synchronous before the SSE stream opens** — the client waits ~1-3s, then the agent's first turn already has access to the parsed result. No polling, no race conditions.
+Parsing is **synchronous before the SSE stream opens** — the client waits ~1-3s per document, then the agent's first turn already has access to the parsed results. No polling, no race conditions.
+
+**When multiple documents are uploaded in one turn**, parse them in parallel:
+
+```typescript
+await Promise.allSettled(descriptors.map(d => parseAttachment(d.id)));
+```
+
+Use `Promise.allSettled` (not `Promise.all`) so a single parse failure doesn't abort the others. A sequential loop would multiply latency: 3 documents × up to 30s timeout = up to 90s before the SSE stream opens.
 
 The docuflow HTTP call uses raw bytes via `FormData` + `Blob` — no base64 encoding at any point in this path.
+
+**Timeout:** `parseAttachment()` wraps the fetch in `AbortSignal.timeout(30_000)` (Node 18+). Files that cause docuflow to hang don't stall the request indefinitely.
+
+**Docuflow endpoint configuration:**  
+The env var `DOCUFLOW_API_URL` already exists in `attachment-registry.ts` with default `https://docuflow-api.neurolearninglabs.com`. The parse endpoint is `POST ${DOCUFLOW_API_URL}/parse`. No new env var needed — `parseAttachment()` reads the same constant.
 
 ---
 
@@ -96,6 +109,8 @@ Added to the tool registry alongside the existing `get_attachment`.
   stats:    string,
 }
 ```
+
+> **Size caveat:** The `markdown` field is plain text, not base64, so it avoids the encoding overhead. This fix is effective for the motivating case (a 64 KB DOCX → ~88 KB base64 → truncation; the same file's extracted text is typically 5–20 KB). For very large documents (100+ pages), the parsed markdown itself could approach or exceed the tool-output cap. A `get_attachment_parsed_chunk(id, offset, length)` tool is the correct solution for that case and is explicitly out of scope here.
 
 **Output (parse failed at upload time):**
 ```typescript
@@ -146,10 +161,10 @@ The old base64 / MCP path is preserved in the context block as a fallback. It on
 |---|---|
 | `src/system/attachment-registry.ts` | Add `parsedContent` + `parseError` to `AttachmentRecord`; add `isParsed`/`parseError` to `AttachmentDescriptor`; add `parseAttachment(id): Promise<'ok' \| 'error' \| 'not_found'>` function; update `buildAttachmentContextBlock` |
 | `src/dashboard/routes.ts` | After the `registerAttachment` loop, call `await parseAttachment(descriptor.id)` for each successful registration; pass `isParsed` through to `buildAttachmentContextBlock` |
-| `src/tools/` (get_attachment location) | Add `get_attachment_parsed` tool definition and handler |
+| `src/tools/registry.ts` (line 1967, alongside `get_attachment`) | Add `get_attachment_parsed` tool definition and handler |
 
 **No changes to:**
-- `discord-bot.ts` — Discord fetch + forward path is unchanged
+- `discord-bot.ts` — Discord already forwards document attachments to `/api/chat` as `documents[]` (same path as the dashboard). The `parseAttachment()` call in `routes.ts` applies to both surfaces. No bot-side change is needed.
 - `src/dashboard/v2/src/page-chat.jsx` — frontend is unchanged
 - `alfred.ts` or any agent logic
 - No new npm packages required (uses native `fetch` + `FormData`, available in Node 18+)
