@@ -292,6 +292,10 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
   const rec = store.get(id);
   if (!rec) return 'not_found';
 
+  // Idempotent — if the record was already parsed successfully, don't overwrite it.
+  if (rec.parsedContent) return 'ok';
+
+  const MAX_ERR_LEN = 200;
   // Decode base64 back to raw bytes for the multipart POST.
   const buf = Buffer.from(rec.base64, 'base64');
   const form = new FormData();
@@ -306,7 +310,7 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
 
     if (!res.ok) {
       const text = await res.text().catch(() => `HTTP ${res.status}`);
-      rec.parseError = `docuflow HTTP ${res.status}: ${text.slice(0, 200)}`;
+      rec.parseError = `docuflow HTTP ${res.status}: ${text.slice(0, MAX_ERR_LEN)}`.slice(0, MAX_ERR_LEN);
       logger.warn('attachment-registry: parseAttachment failed', { id, status: res.status, error: rec.parseError });
       return 'error';
     }
@@ -329,7 +333,7 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
     });
     return 'ok';
   } catch (err) {
-    rec.parseError = (err as Error).message.slice(0, 200);
+    rec.parseError = (err as Error).message.slice(0, MAX_ERR_LEN);
     logger.warn('attachment-registry: parseAttachment error', { id, name: rec.name, error: rec.parseError });
     return 'error';
   }
