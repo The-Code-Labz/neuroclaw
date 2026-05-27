@@ -279,6 +279,15 @@ async def grok_recall_image(label: str = "") -> str:
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"
 
+# ── Startup ────────────────────────────────────────────────────────────────────
+
+try:
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+except Exception as _exc:
+    logger.error("Cannot create outputs dir %s: %s", OUTPUT_DIR, _exc)
+    sys.exit(1)
+
+
 if __name__ == "__main__":
     mcp.run(transport="http", host="127.0.0.1", port=PORT)
 
