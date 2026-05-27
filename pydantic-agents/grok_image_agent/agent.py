@@ -202,6 +202,58 @@ async def grok_image_edit(
         return f"Error: {type(e).__name__}: {e}"
 
 
+_ORDINALS = ["First", "Second", "Third", "Fourth", "Fifth"]
+
+
+@mcp.tool()
+async def grok_image_compose(
+    prompt: str, image_paths: list[str], quality: str = "standard"
+) -> str:
+    """Composite or blend multiple images guided by a natural-language prompt.
+
+    image_paths: ordered list of absolute paths (order matters — referenced as
+                 'First image', 'Second image', etc. in the generation prompt).
+    quality: 'standard' (default) or 'hd'
+    Returns: 'path: /abs/path/image.png\\ndescription: <prompt>' or 'Error: ...'
+    """
+    try:
+        creds = resolve_xai_credentials()
+        if not creds:
+            return (
+                "Error: no xAI credentials — "
+                "set XAI_API_KEY or run hermes auth add xai-oauth"
+            )
+        client = AsyncOpenAI(api_key=creds.bearer, base_url=creds.base_url)
+
+        descriptions: list[str] = []
+        for i, path in enumerate(image_paths):
+            try:
+                desc = await _describe_image_from_path(client, path)
+            except ValueError as e:
+                return f"Error: {e}"
+            except Exception as e:
+                return f"Error: vision step failed on image {i + 1}: {type(e).__name__}: {e}"
+            label = _ORDINALS[i] if i < len(_ORDINALS) else f"Image {i + 1}"
+            descriptions.append(f"{label} image: {desc}")
+
+        gen_prompt = (
+            ". ".join(descriptions) + f". Composition instruction: {prompt}"
+        )
+
+        try:
+            saved_path = await _generate_and_save(client, gen_prompt, quality)
+        except Exception as e:
+            return f"Error: generation failed: {type(e).__name__}: {e}"
+
+        async with _memory_lock:
+            global _last_image
+            _last_image = saved_path
+
+        return f"path: {saved_path}\ndescription: {prompt}"
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
+
+
 @mcp.tool()
 async def grok_remember_image(image_path: str, label: str) -> str:
     """Store an image path under a named label for later retrieval."""
