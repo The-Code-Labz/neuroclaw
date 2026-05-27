@@ -22,10 +22,11 @@ function extractBearer(header: string | undefined): string | null {
 /**
  * Derive a stable, opaque external session key for the DB.
  * Never returned to the client — only used internally to look up a session UUID.
+ * Keyed on agentId (not name) so renames don't break session continuity.
  */
-function deriveExtId(token: string, agentId: string, agentName: string, userSuffix?: string): string {
-  const salt   = userSuffix ? `:${userSuffix}` : '';
-  const hash   = createHash('sha256').update(`${token}:${agentId}${salt}`).digest('hex').slice(0, 16);
+function deriveExtId(token: string, agentId: string, userSuffix?: string): string {
+  const salt = userSuffix ? `:${userSuffix}` : '';
+  const hash = createHash('sha256').update(`${token}:${agentId}${salt}`).digest('hex').slice(0, 16);
   return `openai-compat::${agentId}::${hash}`;
 }
 
@@ -64,7 +65,7 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
 
   // ── POST /v1/chat/completions ─────────────────────────────────────────────
   app.post('/v1/chat/completions', async (c) => {
-    // Token already validated by the /v1/* middleware.
+    // Token already validated by the /v1/* middleware — extractBearer cannot return null here.
     const token = extractBearer(c.req.header('authorization'))!;
 
     // ── Parse body ──────────────────────────────────────────────────────────
@@ -93,16 +94,15 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
     }
 
     // ── Message handling ────────────────────────────────────────────────────
-    // System messages → extraSystemContext (appended, not replacing agent's prompt).
-    // Last user message → live input.  Prior turns are ignored — NeuroClaw's DB
-    // is authoritative for session history.
+    // System messages → extraSystemContext (appended, not replacing agent's stored prompt).
+    // Last user message → live input. Prior turns are ignored — NeuroClaw's DB is authoritative.
     const systemParts = messages
       .filter(m => m.role === 'system' && typeof m.content === 'string')
       .map(m => m.content);
 
     const lastUserMsg = [...messages].reverse().find(m => m.role === 'user');
     if (!lastUserMsg) {
-      return oaiErr(c, 400, "Last message must have role 'user'.", 'invalid_request_error', 'invalid_request');
+      return oaiErr(c, 400, "At least one message with role 'user' is required.", 'invalid_request_error', 'invalid_request');
     }
 
     const userMessage        = lastUserMsg.content;
@@ -110,13 +110,13 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
     const systemPrompt       = agentRecord.system_prompt ?? 'You are a helpful AI assistant.';
 
     // ── Session identity ────────────────────────────────────────────────────
-    // getOrCreateSessionByExternalId() resolves a stable DB-backed UUID from
-    // the derived external key.  The extId is NEVER echoed in any response.
-    const extId     = deriveExtId(token, agentRecord.id, agentRecord.name, userSuffix);
-    const sessionId = getOrCreateSessionByExternalId(extId, agentRecord.id, undefined, 'openai-compat');
+    // getOrCreateSessionByExternalId() resolves a stable DB-backed UUID from the
+    // derived external key. The extId is NEVER echoed in any response field.
+    const extId     = deriveExtId(token, agentRecord.id, userSuffix);
+    const sessionId = getOrCreateSessionByExternalId(extId, agentRecord.id, `openai-compat: ${agentRecord.name}`, 'openai-compat');
 
     // ── Dispatch ────────────────────────────────────────────────────────────
-    const completionId = `chatcmpl-${randomUUID()}`;
+    const completionId = `chatcmpl-${randomUUID()}`;  // never the extId
     const created      = Math.floor(Date.now() / 1000);
 
     if (stream) {
@@ -128,7 +128,7 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
           id:      completionId,
           object:  'chat.completion.chunk',
           created,
-          model:   agentRecord.name,
+          model,
           choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }],
         })});
 
@@ -141,7 +141,7 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
                 id:      completionId,
                 object:  'chat.completion.chunk',
                 created,
-                model:   agentRecord.name,
+                model,
                 choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }],
               })});
             },
@@ -153,8 +153,21 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
             undefined,          // runId
             c.req.raw.signal,
           );
-        } catch {
-          // Client may have disconnected — best-effort final chunk
+        } catch (err) {
+          const isAbort = err instanceof Error &&
+            (err.name === 'AbortError' || (err as NodeJS.ErrnoException).code === 'ERR_ABORTED');
+          if (!isAbort) {
+            // Real agent error — emit SSE error event so callers aren't misled by a clean [DONE]
+            try {
+              await sseStream.writeSSE({ data: JSON.stringify({
+                error: {
+                  message: err instanceof Error ? err.message.slice(0, 200) : String(err),
+                  type:    'server_error',
+                  code:    'agent_error',
+                },
+              })});
+            } catch { /* stream already closed */ }
+          }
         }
 
         // Closing chunk — finish_reason
@@ -162,7 +175,7 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
           id:      completionId,
           object:  'chat.completion.chunk',
           created,
-          model:   agentRecord.name,
+          model,
           choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
         })});
 
@@ -186,14 +199,14 @@ export function registerOpenAiCompatRoutes(app: Hono<any>): void {
         c.req.raw.signal,
       );
     } catch (err) {
-      return oaiErr(c, 500, `Agent error: ${(err as Error).message.slice(0, 200)}`, 'server_error', 'agent_error');
+      return oaiErr(c, 500, `Agent error: ${err instanceof Error ? err.message.slice(0, 200) : String(err)}`, 'server_error', 'agent_error');
     }
 
     return c.json({
       id:      completionId,
       object:  'chat.completion',
       created,
-      model:   agentRecord.name,
+      model,
       choices: [{
         index:         0,
         message:       { role: 'assistant', content: fullContent },
