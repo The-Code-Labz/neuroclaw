@@ -376,24 +376,43 @@ export function clearSessionAttachments(sessionId: string): void {
 }
 
 /** Build the system-context block injected into the agent's prompt when
- *  attachments are present. Routes small files through MCP base64 and large
- *  files through the docuflow REST API directly via bash_run. */
+ *  attachments are present.
+ *  - Pre-parsed files (isParsed = true): direct the agent to get_attachment_parsed.
+ *  - Unparsed files (isParsed = false): keep the existing base64 / REST API fallback. */
 export function buildAttachmentContextBlock(descriptors: AttachmentDescriptor[]): string {
   if (descriptors.length === 0) return '';
 
   const lines = descriptors.map(d => {
     const sizeKb = Math.round(d.size / 1024);
-    const tag = d.isLarge ? '  ⚠ LARGE FILE — use REST API route below' : '';
+    let tag = '';
+    if (d.isParsed)          tag = '  ✓ pre-parsed';
+    else if (d.parseError)   tag = `  ⚠ parse failed: ${d.parseError.slice(0, 80)}`;
+    else if (d.isLarge)      tag = '  ⚠ LARGE FILE — use REST API route below';
     return `  - attachment_id: ${d.id}  name: "${d.name}"  mime: ${d.mime}  size: ${d.size} bytes (${sizeKb} KB)${tag}`;
   });
 
-  const first       = descriptors[0];
-  const hasLarge    = descriptors.some(d => d.isLarge);
-  const hasSmall    = descriptors.some(d => !d.isLarge);
+  const hasParsed   = descriptors.some(d => d.isParsed);
+  const hasUnparsed = descriptors.some(d => !d.isParsed);
+  const hasLarge    = descriptors.some(d => !d.isParsed && d.isLarge);
+  const hasSmall    = descriptors.some(d => !d.isParsed && !d.isLarge);
   const thresholdKb = Math.round(LARGE_FILE_THRESHOLD / 1024);
 
+  const parsedSection = hasParsed ? `
+### Pre-parsed documents — use get_attachment_parsed
+
+For each "✓ pre-parsed" document above, call:
+
+    get_attachment_parsed({ id: "<attachment_id>" })
+    → returns { ok: true, id, name, mime, size, title, markdown, stats }
+
+Rules:
+  - Do NOT call get_attachment for pre-parsed files — use get_attachment_parsed.
+  - Use the returned markdown as context to answer the user's question.
+  - If it returns { ok: false, parseError: "..." }, report the error verbatim and fall back to the base64 route.
+  - Do NOT echo the raw markdown back to the user unprompted — use it as input context.` : '';
+
   const smallSection = hasSmall ? `
-### Small files (< ${thresholdKb} KB) — MCP base64 route
+### Small files (< ${thresholdKb} KB) — MCP base64 route (fallback)
 
 Step 1 — Pull the base64 bytes from the registry:
 
@@ -439,6 +458,8 @@ Raw text only (faster, no chunking):
       command: "curl -s -X POST ${DOCUFLOW_API_URL}/extract -F 'file=@<disk_path>'"
     })` : '';
 
+  const fallbackHeader = hasUnparsed ? `\n## Fallback routes (for files that could not be pre-parsed)` : '';
+
   return `
 
 ---
@@ -447,7 +468,7 @@ The user has uploaded ${descriptors.length} document${descriptors.length === 1 ?
 ${lines.join('\n')}
 
 ## How to parse these documents
-${smallSection}${largeSection}
+${parsedSection}${fallbackHeader}${smallSection}${largeSection}
 
 ## Rules
 
