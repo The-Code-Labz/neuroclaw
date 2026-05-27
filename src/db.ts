@@ -870,6 +870,12 @@ function runMigrations(database: Database.Database): void {
   "ALTER TABLE tasks ADD COLUMN task_source TEXT DEFAULT 'dashboard'",
   'ALTER TABLE tasks ADD COLUMN archon_task_id TEXT DEFAULT NULL',
   'CREATE INDEX IF NOT EXISTS idx_tasks_archon_id ON tasks(archon_task_id) WHERE archon_task_id IS NOT NULL',
+
+  // perf: composite indexes for the two most common hot-path queries —
+  //   tasks:     getTasksByAgentId() + status-filter (e.g. active tasks per agent)
+  //   hive_mind: session-scoped event replay (dashboard + curator)
+  'CREATE INDEX IF NOT EXISTS idx_tasks_agent_status   ON tasks(agent_id, status)',
+  'CREATE INDEX IF NOT EXISTS idx_hive_session_action  ON hive_mind(session_id, action)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
