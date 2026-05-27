@@ -219,8 +219,8 @@ export class GeminiLiveVoiceSession {
       } catch { /* discard corrupted packet */ }
     });
 
-    stream.on('end',   () => { this.mixBuffers.delete(userId); });
-    stream.on('error', () => { this.mixBuffers.delete(userId); });
+    stream.on('end',   () => { this.mixBuffers.delete(userId); this.activeUsers.delete(userId); });
+    stream.on('error', () => { this.mixBuffers.delete(userId); this.activeUsers.delete(userId); });
   }
 
   unsubscribeUser(userId: string): void {
@@ -263,8 +263,20 @@ export class GeminiLiveVoiceSession {
           );
         },
         onclose: (evt: unknown) => {
-          logger.info('gemini-live: session closed', { agentId: this.agentId, evt });
+          logger.warn('gemini-live: session closed unexpectedly', { agentId: this.agentId, evt });
           this.geminiSession = null;
+          // Attempt reconnect only if we haven't left intentionally (mixInterval is still running).
+          if (this.mixInterval !== null) {
+            const agent = getAgentById(this.agentId);
+            if (agent) {
+              this.openSession(agent).catch(err => {
+                logger.warn('gemini-live: reconnect failed, leaving channel', { err: (err as Error).message });
+                void this.leave();
+              });
+            } else {
+              void this.leave();
+            }
+          }
         },
         onerror: (err: unknown) => {
           logger.warn('gemini-live: session error', { agentId: this.agentId, err });
@@ -301,6 +313,7 @@ export class GeminiLiveVoiceSession {
       }
 
       this.lastAudioAt = Date.now();
+      this.resetIdleTimer();
       this.mixBuffers.clear();
 
       const mixed = mixFrames(frames);

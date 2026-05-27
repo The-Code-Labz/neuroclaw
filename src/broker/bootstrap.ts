@@ -22,6 +22,7 @@ const KEY_FILE = path.resolve(process.cwd(), '.nc-broker-hmac-key');
 
 let _storageBackend: 'env-manager' | 'infisical' = 'env-manager';
 let _storageInitialised = false;
+let _initPromise: Promise<{ backend: 'env-manager' | 'infisical' }> | null = null;
 
 /** Which storage backend is currently mounted (after initBrokerStorage). */
 export function getStorageBackend(): 'env-manager' | 'infisical' {
@@ -32,7 +33,14 @@ export function getStorageBackend(): 'env-manager' | 'infisical' {
  * Initialise the storage adapter from env. Logs (and falls back to env-manager)
  * if the requested backend can't be brought up. Idempotent.
  */
-export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'infisical' }> {
+export function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'infisical' }> {
+  if (_storageInitialised) return Promise.resolve({ backend: _storageBackend });
+  if (_initPromise) return _initPromise;
+  _initPromise = _doInitBrokerStorage().finally(() => { _initPromise = null; });
+  return _initPromise;
+}
+
+async function _doInitBrokerStorage(): Promise<{ backend: 'env-manager' | 'infisical' }> {
   if (_storageInitialised) return { backend: _storageBackend };
   // NOTE: do NOT set _storageInitialised = true here — set it only after the
   // async adapter is fully mounted so concurrent callers don't race past an

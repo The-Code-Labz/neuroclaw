@@ -24,6 +24,7 @@ export interface BackgroundTask {
   error?: string;
   startedAt: Date;
   completedAt?: Date;
+  sqliteTaskId?: string;
 }
 
 // In-process SSE state — fast, but not durable across restarts.
@@ -50,7 +51,7 @@ export async function createBackgroundTask(
 
   // Persist to SQLite so the dashboard can show it and it survives restarts.
   try {
-    await createTask(
+    const sqliteTask = await createTask(
       `background: ${(description ?? agentName).slice(0, 80)}`,
       {
         description:  description ?? `Background agent task for ${agentName}`,
@@ -61,6 +62,7 @@ export async function createBackgroundTask(
         agentId,
       },
     );
+    task.sqliteTaskId = sqliteTask?.id;
   } catch (err) {
     // Non-fatal — the in-memory map still works for SSE
     logger.warn('bg-tasks: failed to persist task to SQLite', { taskId: id, error: (err as Error).message });
@@ -86,7 +88,8 @@ export function completeBackgroundTask(
 
   // Persist completion to SQLite
   try {
-    const sqliteTask = getTaskById(taskId);
+    const sqliteId = task.sqliteTaskId ?? taskId;
+    const sqliteTask = getTaskById(sqliteId);
     if (sqliteTask) {
       dbUpdateTask(sqliteTask.id, { status: 'done', output: result.slice(0, 10_000) });
     }
@@ -119,7 +122,8 @@ export function failBackgroundTask(taskId: string, error: string): void {
 
   // Persist failure to SQLite
   try {
-    const sqliteTask = getTaskById(taskId);
+    const sqliteId = task.sqliteTaskId ?? taskId;
+    const sqliteTask = getTaskById(sqliteId);
     if (sqliteTask) {
       dbUpdateTask(sqliteTask.id, { status: 'failed', last_error: error.slice(0, 2000) });
     }

@@ -1067,7 +1067,7 @@ async function chatStreamAnthropic(
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const _agentRecordForCompaction = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId);
-  history.push({ role: 'user', content: userMessage });
+  if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
@@ -2101,6 +2101,7 @@ export async function orchestrateMultiAgent(
         extraSystemContext,
         runId,
         signal,
+        suppressUserMessage,
       );
       onBeforeEndRun?.();
       endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });

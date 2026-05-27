@@ -37,6 +37,7 @@ interface AntigravityCredentials {
 
 interface TokenCache { accessToken: string; expiresAt: number }
 let _tokenCache: TokenCache | null = null;
+let _refreshPromise: Promise<string> | null = null;
 
 function resolveCredentialsPath(): string {
   const envPath = config.antigravity.credentialsPath;
@@ -86,8 +87,10 @@ async function doRefresh(refreshToken: string): Promise<string> {
 
 export async function getAntigravityToken(): Promise<string> {
   if (_tokenCache && Date.now() < _tokenCache.expiresAt) return _tokenCache.accessToken;
+  if (_refreshPromise) return _refreshPromise;
   const refreshToken = await readActiveRefreshToken();
-  return doRefresh(refreshToken);
+  _refreshPromise = doRefresh(refreshToken).finally(() => { _refreshPromise = null; });
+  return _refreshPromise;
 }
 
 // ── Concurrency queue ────────────────────────────────────────────────────────
@@ -95,8 +98,9 @@ export async function getAntigravityToken(): Promise<string> {
 const _queue: Array<() => void> = [];
 let _active = 0;
 function acquire(): Promise<void> {
+  const limit = Math.max(1, config.antigravity.concurrencyLimit || 1);
   return new Promise(resolve => {
-    if (_active < config.antigravity.concurrencyLimit) { _active++; resolve(); return; }
+    if (_active < limit) { _active++; resolve(); return; }
     _queue.push(() => { _active++; resolve(); });
   });
 }

@@ -1,5 +1,5 @@
 import Database from 'better-sqlite3';
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import { config } from './config';
 import { logger } from './utils/logger';
 import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
@@ -691,8 +691,9 @@ function runMigrations(database: Database.Database): void {
     'CREATE INDEX IF NOT EXISTS idx_hive_created_at ON hive_mind(created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_hive_action_created ON hive_mind(action, created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at DESC)',
-    'CREATE INDEX IF NOT EXISTS idx_debug_session_created ON debug_logs(session_id, created_at DESC)',
-    'CREATE INDEX IF NOT EXISTS idx_debug_agent_created ON debug_logs(agent_id, created_at DESC)',
+    // NOTE: idx_debug_session_created and idx_debug_agent_created are created
+    // AFTER the debug_logs CREATE TABLE below (line ~791) to avoid "no such table"
+    // errors on DBs that run these migrations before the table exists.
 
     // v2.0 (run grouping): give every event in hive_mind a back-pointer to the
     // user-turn it belongs to, so we can replay an entire run in one query.
@@ -789,6 +790,8 @@ function runMigrations(database: Database.Database): void {
   )`,
   'CREATE INDEX IF NOT EXISTS idx_debug_logs_created_at ON debug_logs(created_at)',
   'CREATE INDEX IF NOT EXISTS idx_debug_logs_source     ON debug_logs(source)',
+  'CREATE INDEX IF NOT EXISTS idx_debug_session_created ON debug_logs(session_id, created_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_debug_agent_created   ON debug_logs(agent_id,   created_at DESC)',
   'ALTER TABLE tasks ADD COLUMN reviewer_feedback TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE tasks ADD COLUMN max_retries INTEGER NOT NULL DEFAULT 3',
   'ALTER TABLE tasks ADD COLUMN output TEXT',
@@ -1079,9 +1082,12 @@ function runMigrations(database: Database.Database): void {
 
   // Tasks: add failure_count + last_error columns and extend status CHECK to include 'failed'.
   // SQLite requires table recreation to alter a CHECK constraint.
-  const hasFailureCount = (database.prepare(
-    "SELECT COUNT(*) as c FROM pragma_table_info('tasks') WHERE name='failure_count'"
-  ).get() as { c: number }).c;
+  let hasFailureCount = 0;
+  try {
+    hasFailureCount = (database.prepare(
+      "SELECT COUNT(*) as c FROM pragma_table_info('tasks') WHERE name='failure_count'"
+    ).get() as { c: number }).c;
+  } catch { /* treat as missing — tasks table not yet created */ }
 
   if (!hasFailureCount) {
     database.pragma('foreign_keys = OFF');
@@ -1137,6 +1143,8 @@ function runMigrations(database: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_tasks_parent       ON tasks(parent_task_id);
       CREATE INDEX IF NOT EXISTS idx_tasks_archived     ON tasks(archived);
       CREATE INDEX IF NOT EXISTS idx_tasks_status_order ON tasks(status, task_order ASC);
+      CREATE INDEX IF NOT EXISTS idx_tasks_agent_status  ON tasks(agent_id, status);
+      CREATE INDEX IF NOT EXISTS idx_tasks_archon_id     ON tasks(archon_task_id) WHERE archon_task_id IS NOT NULL;
     `);
     database.pragma('foreign_keys = ON');
     logger.info('Tasks migration: added failure_count/last_error, extended status CHECK to include failed');
@@ -1268,6 +1276,8 @@ function runMigrations(database: Database.Database): void {
         CREATE INDEX IF NOT EXISTS idx_tasks_parent       ON tasks(parent_task_id);
         CREATE INDEX IF NOT EXISTS idx_tasks_archived     ON tasks(archived);
         CREATE INDEX IF NOT EXISTS idx_tasks_status_order ON tasks(status, task_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_tasks_agent_status  ON tasks(agent_id, status);
+        CREATE INDEX IF NOT EXISTS idx_tasks_archon_id     ON tasks(archon_task_id) WHERE archon_task_id IS NOT NULL;
       `);
       database.pragma('foreign_keys = ON');
       logger.info('Tasks migration: extended status CHECK to include blocked/cancelled; added sweep metadata columns');
@@ -2296,8 +2306,10 @@ export function updateSessionTitle(sessionId: string, title: string): void {
 
 export function deleteSession(sessionId: string): void {
   const db = getDb();
-  db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
-  db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+  db.transaction(() => {
+    db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+  })();
   logAudit('session_deleted', 'session', sessionId);
 }
 
@@ -3465,7 +3477,8 @@ export function createCronJob(fields: Omit<CronJob, 'id' | 'created_at' | 'updat
 
 export function updateCronJob(id: string, fields: Partial<Omit<CronJob, 'id' | 'created_at'>>): CronJob | undefined {
   const db = getDb();
-  const keys = Object.keys(fields) as Array<keyof typeof fields>;
+  const ALLOWED_CRON_KEYS = new Set(['name','description','schedule','enabled','job_type','config','inbound_slug','on_complete_webhook_url','created_by','last_run_at','next_run_at','updated_at']);
+  const keys = (Object.keys(fields) as Array<keyof typeof fields>).filter(k => ALLOWED_CRON_KEYS.has(k as string));
   if (keys.length === 0) return getCronJob(id);
   const sets = [...keys.map(k => `${k} = ?`), "updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"].join(', ');
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -3595,12 +3608,8 @@ export interface AudioCacheRow {
 }
 
 function hashText(text: string): string {
-  // Quick xxhash-style DJB2 — good enough for cache keys at this scale.
-  let h = 5381;
-  for (let i = 0; i < text.length; i++) {
-    h = ((h << 5) + h + text.charCodeAt(i)) | 0;
-  }
-  return (h >>> 0).toString(36);
+  // SHA-256 truncated to 16 hex chars — collision-resistant at any cache size.
+  return createHash('sha256').update(text).digest('hex').slice(0, 16);
 }
 
 export function buildAudioCacheKey(provider: string, voiceId: string, model: string, text: string): string {
@@ -3623,7 +3632,7 @@ export function saveAudioCache(
   const key = buildAudioCacheKey(provider, voiceId, model, text);
   const now = new Date().toISOString();
   getDb().prepare(`
-    INSERT INTO audio_cache (id, cache_key, provider, voice_id, model, text_hash, mime_type, audio_blob, hit_count, created_at)
+    INSERT OR IGNORE INTO audio_cache (id, cache_key, provider, voice_id, model, text_hash, mime_type, audio_blob, hit_count, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
   `).run(id, key, provider, voiceId, model, hashText(text), mimeType, audioBlob, now);
   return getDb().prepare('SELECT * FROM audio_cache WHERE id = ?').get(id) as AudioCacheRow;

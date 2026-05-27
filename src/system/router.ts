@@ -77,7 +77,7 @@ export async function classifyRoute(
         input: messages,
         output: raw,
         metadata: {
-          decision: matched ? parsed : null,
+          decision: { agentName: matched.name, confidence: parsed.confidence, reason: parsed.reason },
           durationMs: Date.now() - routerStart,
           inputTokens: estimateTokens(systemPrompt + userPrompt),
           outputTokens: estimateTokens(raw),

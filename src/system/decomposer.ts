@@ -262,7 +262,7 @@ export async function mergeResults(
     });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const merged = (response as any).choices[0]?.message?.content?.trim() ?? stepResults.map(s => s.result).join('\n\n---\n\n');
+    const merged = (response as any).choices[0]?.message?.content?.trim() || stepResults.map(s => s.result).join('\n\n---\n\n');
 
     if (lf) {
       lf.generation({

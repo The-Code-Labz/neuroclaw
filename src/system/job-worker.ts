@@ -16,9 +16,8 @@ import type { TtsProvider } from '../audio/tts';
 async function requeueJobWithoutAttemptIncrement(jobId: string): Promise<void> {
   const { getDb } = await import('../db');
   getDb().prepare(
-    `UPDATE jobs
-     SET claimed_by  = NULL,
-         claimed_at  = NULL,
+    `UPDATE job_queue
+     SET claimed_at  = NULL,
          status      = 'pending',
          updated_at  = datetime('now')
      WHERE id = ?`
@@ -152,7 +151,22 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
     }
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
-    failBackgroundTask(payload.taskId, error);
+    const task = getTask(payload.taskId);
+    if (task) {
+      failBackgroundTask(payload.taskId, error);
+    } else {
+      // Post-restart: in-memory map is gone; update SQLite and deactivate agent directly.
+      try {
+        const { updateTask: dbUpdateTask } = await import('../system/task-manager');
+        const { deactivateAgent } = await import('../db');
+        dbUpdateTask(payload.taskId, { status: 'failed', last_error: error.slice(0, 2000) });
+        deactivateAgent(payload.agentId);
+      } catch (innerErr) {
+        logger.warn('job-worker: failed to update SQLite task on post-restart failure', {
+          taskId: payload.taskId, error: (innerErr as Error).message,
+        });
+      }
+    }
     throw err;
   }
   return response;
@@ -193,14 +207,17 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     // identically on every retry, burning quota + concurrency slots. Fail
     // immediately instead of consuming further attempts.
     const shouldFail = isLastAttempt || isAbort;
-    const { getDb } = await import('../db');
-    const currentTask = getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?').get(payload.taskId) as { failure_count: number } | undefined;
-    const newFailureCount = (currentTask?.failure_count ?? 0) + 1;
-    updateTask(payload.taskId, {
-      status:        shouldFail ? 'failed' : 'todo',
-      failure_count: newFailureCount,
-      last_error:    shouldFail ? displayError : undefined,
-    });
+    // Only increment failure_count on a permanent failure — if we're returning
+    // to 'todo' for retry, leave the count as-is so the holdout reviewer's own
+    // increment on the review-gate path doesn't double-count this attempt.
+    if (shouldFail) {
+      const { getDb } = await import('../db');
+      const currentTask = getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?').get(payload.taskId) as { failure_count: number } | undefined;
+      const newFailureCount = (currentTask?.failure_count ?? 0) + 1;
+      updateTask(payload.taskId, { status: 'failed', failure_count: newFailureCount, last_error: displayError });
+    } else {
+      updateTask(payload.taskId, { status: 'todo' });
+    }
     if (isAbort) {
       logger.warn('job-worker: aborting retry — abort error is non-retriable', {
         taskId: payload.taskId, attempts, maxAttempts, error: displayError,
@@ -242,6 +259,20 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
   const cached = getCachedAudio(cacheKey);
   if (cached) {
     logger.info('job-worker: tts cache hit', { cacheKey, hits: cached.hit_count + 1 });
+    // Still deliver to Discord even on a cache hit — the user expects audio.
+    if (payload.discordContext?.channelId) {
+      const ctx = payload.discordContext;
+      try {
+        const { postAudioToChannel } = await import('../integrations/discord-bot');
+        await postAudioToChannel(ctx.botId, ctx.channelId,
+          Buffer.from(cached.audio_blob), {
+            replyToMessageId: ctx.messageId,
+            mimeType:         cached.mime_type,
+          });
+      } catch (err) {
+        logger.warn('job-worker: tts cache discord delivery threw', { err: (err as Error).message });
+      }
+    }
     return JSON.stringify({
       cached: true,
       mimeType: cached.mime_type,
@@ -258,8 +289,8 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
     format: payload.format ?? 'mp3',
   });
 
-  // Store in cache.
-  saveAudioCache(provider, voiceId || 'default', 'default', payload.text, out.mimeType, out.buffer);
+  // Store in cache using the resolved model so different-quality voices don't cross-contaminate.
+  saveAudioCache(out.provider, out.voiceId || voiceId || 'default', out.model || 'default', payload.text, out.mimeType, out.buffer);
 
   // ── Discord delivery ────────────────────────────────────────────────────
   // If a discordContext was supplied, post the audio file back to the channel

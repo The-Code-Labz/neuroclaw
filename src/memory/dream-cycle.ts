@@ -249,13 +249,14 @@ function dedupe(memories: MemoryIndexRow[]): DedupStats {
     .filter(m => !m.vault_note_id)
     .map(m => ({ row: m, tokens: tokenize(m.title + ' ' + (m.summary ?? '')) }));
 
-  const merged: string[] = [];
+  const skipSet: string[] = [];  // tracks both dropped IDs and winner IDs (skip guards)
+  let deletedCount = 0;
   for (let i = 0; i < candidates.length; i++) {
     const a = candidates[i];
-    if (merged.includes(a.row.id)) continue;
+    if (skipSet.includes(a.row.id)) continue;
     for (let j = i + 1; j < candidates.length; j++) {
       const b = candidates[j];
-      if (merged.includes(b.row.id)) continue;
+      if (skipSet.includes(b.row.id)) continue;
       if (a.row.type !== b.row.type) continue;
       if (jaccard(a.tokens, b.tokens) < 0.65) continue;
       // Keep the row with higher (salience+importance); merge other into it.
@@ -266,12 +267,13 @@ function dedupe(memories: MemoryIndexRow[]): DedupStats {
       const newSalience = clamp01((keep.row.salience ?? 0) + 0.05);
       db.prepare('UPDATE memory_index SET salience = ? WHERE id = ?').run(newSalience, keep.row.id);
       db.prepare('DELETE FROM memory_index WHERE id = ?').run(drop.row.id);
-      merged.push(drop.row.id);
+      skipSet.push(drop.row.id);
+      deletedCount++;
       // Also protect the winner so it cannot be selected as `drop` in a later pair.
-      if (!merged.includes(keep.row.id)) merged.push(keep.row.id);
+      if (!skipSet.includes(keep.row.id)) skipSet.push(keep.row.id);
     }
   }
-  return { merged: merged.length };
+  return { merged: deletedCount };
 }
 
 // ── Step 5: prune ───────────────────────────────────────────────────────────

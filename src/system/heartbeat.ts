@@ -297,7 +297,7 @@ function firstAvailable(provider: string, candidates: string[]): string | null {
 function pickCheapModel(provider: string): string {
   // HEARTBEAT_MODEL is a VoidAI/OpenAI override — don't apply it to providers
   // with their own model routing (OpenRouter has its own preferred-model list).
-  if (config.heartbeat.model && provider !== 'openrouter' && provider !== 'ollama') return config.heartbeat.model;
+  if (config.heartbeat.model && provider !== 'openrouter' && provider !== 'ollama' && provider !== 'anthropic') return config.heartbeat.model;
   if (provider === 'anthropic') {
     if (cachedCheapAnthropicModel) return cachedCheapAnthropicModel;
     cachedCheapAnthropicModel = firstAvailable('anthropic', PREFERRED_ANTHROPIC) ?? HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK;
@@ -341,6 +341,7 @@ export function clearHeartbeatModelCache(): void {
   cachedCheapVeniceModel = null;
   cachedCheapPollinationsModel = null;
   cachedCheapKimiApiModel = null;
+  _pollinationsClient = null;
 }
 
 function pickModelFor(agent: AgentRecord): string {
