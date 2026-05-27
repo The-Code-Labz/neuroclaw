@@ -139,6 +139,25 @@ async def _get_gen_context() -> tuple[Playwright, BrowserContext]:
     return _gen_playwright, _gen_context  # type: ignore[return-value]
 
 
+async def _reset_gen_context() -> None:
+    """Tear down the persistent generation context so the next call gets a fresh browser.
+    Call this whenever a generation fails or times out — prevents a stuck/stale Chromium
+    renderer from being reused on every subsequent request."""
+    global _gen_playwright, _gen_context
+    ctx, pw = _gen_context, _gen_playwright
+    _gen_playwright = _gen_context = None
+    try:
+        if ctx is not None:
+            await ctx.close()
+    except Exception:
+        pass
+    try:
+        if pw is not None:
+            await pw.stop()
+    except Exception:
+        pass
+
+
 async def _get_or_open_page(context: BrowserContext) -> Page:
     if context.pages:
         return context.pages[0]
@@ -226,22 +245,37 @@ async def _wait_for_and_save_image(page: Page) -> str:
 
     Uses two parallel strategies:
     - Network interceptor: catches the CDN response (fast path).
-    - DOM poller: scrolls and manually fetches any img src (fallback).
+    - DOM poller: scrolls and scans for blob/http img srcs (fallback).
+
+    Uses asyncio.Event for cross-task signaling (more reliable than
+    asyncio.Future.set_result when called from Playwright callbacks).
 
     Returns absolute path to saved file, or 'REFUSAL:<text>'.
     """
-    loop = asyncio.get_running_loop()
-    img_future: asyncio.Future[bytes] = loop.create_future()
-    refusal_future: asyncio.Future[str] = loop.create_future()
+    img_event    = asyncio.Event()
+    refusal_event = asyncio.Event()
+    img_data:     list[bytes] = []
+    refusal_text: list[str]   = []
 
     async def on_response(response) -> None:
-        if img_future.done():
+        if img_event.is_set():
             return
         if not any(d in response.url for d in _GEMINI_IMAGE_DOMAINS):
             return
         ct = response.headers.get("content-type", "")
         if not ct.startswith("image/"):
             return
+        # Prefer response.body() — CDN URLs are single-use tokens so
+        # re-fetching via page.evaluate() usually returns 403.
+        try:
+            body = await response.body()
+            if body and not img_event.is_set():
+                img_data.append(body)
+                img_event.set()
+                return
+        except Exception:
+            pass
+        # Fallback: re-fetch via browser JS
         url = response.url
         try:
             byte_list: list = await page.evaluate("""async (url) => {
@@ -250,15 +284,11 @@ async def _wait_for_and_save_image(page: Page) -> str:
                 const buf = await resp.arrayBuffer();
                 return Array.from(new Uint8Array(buf));
             }""", url)
-            if byte_list and not img_future.done():
-                img_future.set_result(bytes(byte_list))
+            if byte_list and not img_event.is_set():
+                img_data.append(bytes(byte_list))
+                img_event.set()
         except Exception:
-            try:
-                body = await response.body()
-                if body and not img_future.done():
-                    img_future.set_result(body)
-            except Exception:
-                pass
+            pass
 
     page.on("response", on_response)
 
@@ -277,33 +307,46 @@ async def _wait_for_and_save_image(page: Page) -> str:
                     if text and any(w in text.lower() for w in
                                     ("i can't", "i'm unable", "i cannot", "i'm not able",
                                      "can't generate", "cannot generate")):
-                        if not refusal_future.done():
-                            refusal_future.set_result(text)
+                        if not refusal_event.is_set():
+                            refusal_text.append(text)
+                            refusal_event.set()
                         return
             except Exception:
                 pass
 
-            if not img_future.done():
-                for sel in _IMG_SELECTORS:
+            if not img_event.is_set():
+                # Broader selector: pick up any img in model responses,
+                # including those with blob: URLs (Gemini's current behaviour).
+                broad_sels = _IMG_SELECTORS + [
+                    'model-response img',
+                    'response-container img',
+                ]
+                for sel in broad_sels:
                     try:
                         el = await page.query_selector(sel)
                         if not el:
                             continue
                         src = await el.get_attribute("src")
-                        if not src or not src.startswith("http"):
+                        if not src:
                             continue
-                        byte_list: list = await page.evaluate("""async (url) => {
-                            const resp = await fetch(url, {credentials: 'include'});
-                            if (!resp.ok) return null;
-                            const ct = resp.headers.get('content-type') || '';
-                            if (!ct.startsWith('image/')) return null;
-                            const buf = await resp.arrayBuffer();
-                            return Array.from(new Uint8Array(buf));
-                        }""", src)
-                        if byte_list:
-                            if not img_future.done():
-                                img_future.set_result(bytes(byte_list))
-                            return
+                        # blob: URLs are same-origin and directly fetchable
+                        # from within the page context.
+                        if src.startswith("blob:") or src.startswith("http"):
+                            byte_list: list = await page.evaluate("""async (url) => {
+                                try {
+                                    const resp = await fetch(url, {credentials: 'include'});
+                                    if (!resp.ok) return null;
+                                    const ct = resp.headers.get('content-type') || '';
+                                    // Accept blob: URLs (no ct) or image/* content
+                                    if (ct && !ct.startsWith('image/')) return null;
+                                    const buf = await resp.arrayBuffer();
+                                    return Array.from(new Uint8Array(buf));
+                                } catch (e) { return null; }
+                            }""", src)
+                            if byte_list and not img_event.is_set():
+                                img_data.append(bytes(byte_list))
+                                img_event.set()
+                                return
                     except Exception:
                         pass
 
@@ -311,10 +354,16 @@ async def _wait_for_and_save_image(page: Page) -> str:
 
     poll_task = asyncio.create_task(_poll())
     try:
-        done, _ = await asyncio.wait(
-            {img_future, refusal_future},
+        # Wait for either image or refusal, with overall timeout
+        wait_img     = asyncio.ensure_future(img_event.wait())
+        wait_refusal = asyncio.ensure_future(refusal_event.wait())
+        done, pending = await asyncio.wait(
+            {wait_img, wait_refusal},
             timeout=270,
+            return_when=asyncio.FIRST_COMPLETED,
         )
+        for t in pending:
+            t.cancel()
     finally:
         poll_task.cancel()
         try:
@@ -325,10 +374,10 @@ async def _wait_for_and_save_image(page: Page) -> str:
     if not done:
         raise asyncio.TimeoutError()
 
-    if refusal_future in done:
-        return f"REFUSAL:{refusal_future.result()}"
+    if refusal_event.is_set():
+        return f"REFUSAL:{refusal_text[0] if refusal_text else 'content refused'}"
 
-    body = img_future.result()
+    body = img_data[0]
     # Detect format from magic bytes (PNG, JPEG, WEBP)
     ext = "png"
     if body[:3] == b"\xff\xd8\xff":
@@ -347,18 +396,29 @@ async def _wait_for_and_save_audio(page: Page) -> str:
 
     Returns absolute path to saved file, or 'REFUSAL:<text>'.
     """
-    loop = asyncio.get_running_loop()
-    audio_future: asyncio.Future[bytes] = loop.create_future()
-    refusal_future: asyncio.Future[str] = loop.create_future()
+    audio_event   = asyncio.Event()
+    refusal_event = asyncio.Event()
+    audio_data:   list[bytes] = []
+    refusal_text: list[str]   = []
 
     async def on_response(response) -> None:
-        if audio_future.done():
+        if audio_event.is_set():
             return
         ct = response.headers.get("content-type", "")
         url_match = any(d in response.url for d in _GEMINI_AUDIO_DOMAINS)
         audio_ct = ct.startswith("audio/") or "octet-stream" in ct
         if not (url_match and audio_ct):
             return
+        # Prefer response.body() first
+        try:
+            body = await response.body()
+            if body and not audio_event.is_set():
+                audio_data.append(body)
+                audio_event.set()
+                return
+        except Exception:
+            pass
+        # Fallback: re-fetch via browser JS
         try:
             byte_list: list = await page.evaluate("""async (url) => {
                 const resp = await fetch(url, {credentials: 'include'});
@@ -366,15 +426,11 @@ async def _wait_for_and_save_audio(page: Page) -> str:
                 const buf = await resp.arrayBuffer();
                 return Array.from(new Uint8Array(buf));
             }""", response.url)
-            if byte_list and not audio_future.done():
-                audio_future.set_result(bytes(byte_list))
+            if byte_list and not audio_event.is_set():
+                audio_data.append(bytes(byte_list))
+                audio_event.set()
         except Exception:
-            try:
-                body = await response.body()
-                if body and not audio_future.done():
-                    audio_future.set_result(body)
-            except Exception:
-                pass
+            pass
 
     page.on("response", on_response)
 
@@ -392,13 +448,14 @@ async def _wait_for_and_save_audio(page: Page) -> str:
                     text = await el.inner_text()
                     if text and any(w in text.lower() for w in
                                     ("i can't", "i'm unable", "i cannot", "cannot generate")):
-                        if not refusal_future.done():
-                            refusal_future.set_result(text)
+                        if not refusal_event.is_set():
+                            refusal_text.append(text)
+                            refusal_event.set()
                         return
             except Exception:
                 pass
 
-            if not audio_future.done():
+            if not audio_event.is_set():
                 for sel in _AUDIO_SELECTORS:
                     try:
                         el = await page.query_selector(sel)
@@ -413,9 +470,9 @@ async def _wait_for_and_save_audio(page: Page) -> str:
                             const buf = await resp.arrayBuffer();
                             return Array.from(new Uint8Array(buf));
                         }""", src)
-                        if byte_list:
-                            if not audio_future.done():
-                                audio_future.set_result(bytes(byte_list))
+                        if byte_list and not audio_event.is_set():
+                            audio_data.append(bytes(byte_list))
+                            audio_event.set()
                             return
                     except Exception:
                         pass
@@ -424,10 +481,15 @@ async def _wait_for_and_save_audio(page: Page) -> str:
 
     poll_task = asyncio.create_task(_poll())
     try:
-        done, _ = await asyncio.wait(
-            {audio_future, refusal_future},
+        wait_audio   = asyncio.ensure_future(audio_event.wait())
+        wait_refusal = asyncio.ensure_future(refusal_event.wait())
+        done, pending = await asyncio.wait(
+            {wait_audio, wait_refusal},
             timeout=300,
+            return_when=asyncio.FIRST_COMPLETED,
         )
+        for t in pending:
+            t.cancel()
     finally:
         poll_task.cancel()
         try:
@@ -438,10 +500,10 @@ async def _wait_for_and_save_audio(page: Page) -> str:
     if not done:
         raise asyncio.TimeoutError()
 
-    if refusal_future in done:
-        return f"REFUSAL:{refusal_future.result()}"
+    if refusal_event.is_set():
+        return f"REFUSAL:{refusal_text[0] if refusal_text else 'content refused'}"
 
-    body = audio_future.result()
+    body = audio_data[0]
     # Detect format from magic bytes (MP3, WAV, OGG)
     ext = "mp3"
     if body[:4] == b"RIFF":
@@ -568,6 +630,7 @@ async def gemini_generate_image(prompt: str) -> str:
             try:
                 result = await _wait_for_and_save_image(page)
             except asyncio.TimeoutError:
+                await _reset_gen_context()
                 return "Error: image generation timed out after 270s"
 
             if result.startswith("REFUSAL:"):
@@ -576,6 +639,7 @@ async def gemini_generate_image(prompt: str) -> str:
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
+            await _reset_gen_context()
             return f"Error: {exc}"
 
 
@@ -603,6 +667,7 @@ async def gemini_generate_audio(prompt: str) -> str:
             try:
                 result = await _wait_for_and_save_audio(page)
             except asyncio.TimeoutError:
+                await _reset_gen_context()
                 return "Error: audio generation timed out after 300s"
 
             if result.startswith("REFUSAL:"):
@@ -611,6 +676,7 @@ async def gemini_generate_audio(prompt: str) -> str:
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
+            await _reset_gen_context()
             return f"Error: {exc}"
 
 
