@@ -107,6 +107,29 @@ _gen_playwright: Optional[Playwright] = None
 _gen_context:    Optional[BrowserContext] = None
 _gen_lock = asyncio.Lock()
 
+# Image memory store — label → absolute path (in-process only)
+_image_memory: dict[str, str] = {}
+_memory_lock = asyncio.Lock()
+
+# MIME magic-byte check (PNG and JPEG only; WEBP excluded — Gemini upload may reject it)
+_MAGIC: list[tuple[bytes, str]] = [
+    (b"\x89PNG", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+]
+
+
+def _get_mime(path: str) -> Optional[str]:
+    """Return 'image/png' or 'image/jpeg' if the file header matches; None otherwise."""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(8)
+        for magic, mime in _MAGIC:
+            if header.startswith(magic):
+                return mime
+        return None
+    except OSError:
+        return None
+
 mcp = FastMCP("gemini-web-agent")
 
 
@@ -678,6 +701,33 @@ async def gemini_generate_audio(prompt: str) -> str:
         except Exception as exc:
             await _reset_gen_context()
             return f"Error: {exc}"
+
+
+@mcp.tool()
+async def gemini_remember_image(image_path: str, label: str) -> str:
+    """Store a local image path under a named label for later retrieval.
+    Returns: "Remembered '<label>' → <abs_path>" or "Error: ..." """
+    if not label.strip():
+        return "Error: label cannot be empty"
+    abs_path = os.path.abspath(image_path)
+    if not os.path.exists(abs_path):
+        return f"Error: file not found: {abs_path}"
+    async with _memory_lock:
+        _image_memory[label] = abs_path
+    return f"Remembered '{label}' → {abs_path}"
+
+
+@mcp.tool()
+async def gemini_recall_image(label: str) -> str:
+    """Retrieve a stored image path by label.
+    Returns: "/abs/path/image.png" or "Error: no image remembered as '<label>'" """
+    if not label.strip():
+        return "Error: label cannot be empty"
+    async with _memory_lock:
+        path = _image_memory.get(label)
+    if path is None:
+        return f"Error: no image remembered as '{label}'"
+    return path
 
 
 if __name__ == "__main__":
