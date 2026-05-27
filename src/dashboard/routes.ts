@@ -77,9 +77,10 @@ import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
 import { maybeGenerateSessionTitle } from '../system/session-namer';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
-import { synthesize, resolveAgentVoice } from '../audio/tts';
+import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
+import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
 import { transcribe } from '../audio/transcribe';
-import { listVoidAIVoices, listElevenLabsVoices, listAllVoices } from '../audio/voices';
+import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices } from '../audio/voices';
 import { sessionQueueManager } from '../system/session-queue-manager';
 import {
   listCronJobs, getCronJob, getCronJobBySlug,
@@ -706,6 +707,22 @@ export function registerApiRoutes(app: Hono<any>): void {
   // Must be registered BEFORE the /api/* auth middleware so external services
   // (Infisical, etc.) can reach /webhooks/broker/* without a dashboard token.
   registerBrokerPublicRoutes(app);
+
+  // ── Cookie Sync CORS — must be registered BEFORE the auth middleware ────
+  // The Chrome extension origin (chrome-extension://<id>) must be allowed.
+  // This middleware also handles OPTIONS preflight so the extension never hits
+  // the auth wall on a preflight request.
+  app.use('/api/cookies/*', async (c, next) => {
+    c.header('Access-Control-Allow-Origin', '*');
+    c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, x-dashboard-token');
+    if (c.req.method === 'OPTIONS') return c.body(null, 204);
+    await next();
+  });
+
+  // Health check — no token required (extension "Test Connection" button).
+  // Registered here, before the /api/* auth middleware, so it runs unauthenticated.
+  app.get('/api/cookies/health', (c) => c.json({ ok: true }));
 
   // ── Auth middleware ──────────────────────────────────────────────────────
   app.use('/api/*', async (c, next) => {
@@ -1669,6 +1686,10 @@ export function registerApiRoutes(app: Hono<any>): void {
       model:       config.heartbeat.model ?? '(per-agent)',
       skipClaudeCli: config.heartbeat.skipClaudeCli,
       openrouterViaVoidai: config.heartbeat.openrouterViaVoidai,
+      useOllamaProvider: config.heartbeat.useOllamaProvider,
+      ollamaProvider: config.heartbeatOllama.enabled
+        ? { baseURL: config.heartbeatOllama.baseURL, model: config.heartbeatOllama.model }
+        : null,
       agents:      rows,
     });
   });
@@ -1854,7 +1875,8 @@ export function registerApiRoutes(app: Hono<any>): void {
         enabled:     true,
         lastRunAt:   cfgVal('stephanie_last_run'),
         nextRunAt:   cfgVal('stephanie_next_run'),
-        intervalSec: 1800,
+        intervalSec: null,
+        cron:        (() => { try { return getStephanieStatus().cron; } catch { return null; } })(),
         keyStat:     (() => {
           const st = getStephanieStatus();
           const warn = (st.alertCounts.warn ?? 0) + (st.alertCounts.critical ?? 0);
@@ -3887,7 +3909,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // OUT of the message body (which would balloon context and re-stream on
     // every turn) while still making them reachable by MCP parsers like
     // docuflow that accept base64.
-    const documentDescriptors: Array<{ id: string; name: string; mime: string; size: number; isLarge: boolean }> = [];
+    const documentDescriptors: Array<{ id: string; name: string; mime: string; size: number; isLarge: boolean; isParsed: boolean; parseError?: string; diskPath?: string }> = [];
     const documentRegistrationErrors: string[] = [];
     if (documents.length > 0) {
       const { registerAttachment } = await import('../system/attachment-registry');
@@ -4548,6 +4570,14 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         return c.json({ error: (err as Error).message }, 502);
       }
     }
+    if (provider === 'kokoro') {
+      try {
+        const voices = await listKokoroVoices();
+        return c.json({ voices, available: config.audio.kokoro.enabled });
+      } catch (err) {
+        return c.json({ error: (err as Error).message }, 502);
+      }
+    }
     try {
       const all = await listAllVoices();
       return c.json(all);
@@ -4589,13 +4619,13 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
   });
 
   app.post('/api/audio/speak', async (c) => {
-    let body: { text?: string; agentId?: string; provider?: string; voice?: string; format?: 'mp3' | 'wav' | 'opus' };
+    let body: { text?: string; agentId?: string; provider?: string; voice?: string; format?: 'mp3' | 'wav' | 'opus'; sync?: boolean };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'invalid JSON' }, 400); }
     const text = (body.text ?? '').trim();
     if (!text) return c.json({ error: 'text is required' }, 400);
 
     // Resolve voice config: explicit body fields > agent's stored config > env defaults.
-    let provider: 'voidai' | 'elevenlabs' | 'hermes' = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : 'voidai';
+    let provider: 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : body.provider === 'kokoro' ? 'kokoro' : 'voidai';
     let voiceId = body.voice?.trim() || '';
     if (body.agentId) {
       const agent = getAgentById(body.agentId);
@@ -4605,26 +4635,57 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       if (!voiceId)        voiceId = resolved.voiceId;
     }
 
-    try {
-      const out = await synthesize({
-        text,
-        provider,
-        voiceId: voiceId || undefined,
-        format:  body.format ?? 'mp3',
-      });
-      return new Response(new Uint8Array(out.buffer), {
+    // Fast-path: check audio cache synchronously before enqueuing.
+    const cacheKey = buildAudioCacheKey(provider, voiceId || 'default', 'default', text);
+    const cached = getCachedAudio(cacheKey);
+    if (cached) {
+      return new Response(new Uint8Array(cached.audio_blob), {
         status: 200,
         headers: {
-          'Content-Type':   out.mimeType,
-          'Content-Length': String(out.buffer.length),
+          'Content-Type':   cached.mime_type,
+          'Content-Length': String(cached.audio_blob.length),
           'Cache-Control':  'no-store',
-          'X-Voice-Id':     out.voiceId,
-          'X-Tts-Provider': out.provider,
+          'X-Voice-Id':     cached.voice_id,
+          'X-Tts-Provider': cached.provider,
+          'X-Cache-Hit':    '1',
         },
       });
-    } catch (err) {
-      return c.json({ error: (err as Error).message }, 502);
     }
+
+    // If caller explicitly wants sync (default behavior preserved), do blocking synthesis.
+    if (body.sync !== false) {
+      try {
+        const out = await synthesize({
+          text,
+          provider,
+          voiceId: voiceId || undefined,
+          format:  body.format ?? 'mp3',
+        });
+        return new Response(new Uint8Array(out.buffer), {
+          status: 200,
+          headers: {
+            'Content-Type':   out.mimeType,
+            'Content-Length': String(out.buffer.length),
+            'Cache-Control':  'no-store',
+            'X-Voice-Id':     out.voiceId,
+            'X-Tts-Provider': out.provider,
+          },
+        });
+      } catch (err) {
+        return c.json({ error: (err as Error).message }, 502);
+      }
+    }
+
+    // Async path: enqueue TTS job and return job ID immediately.
+    const job = enqueueJob('tts_synthesize', {
+      text,
+      provider: provider as TtsProvider,
+      voiceId,
+      format: body.format ?? 'mp3',
+      agentId: body.agentId,
+      replyTarget: 'dashboard',
+    }, 5);
+    return c.json({ queued: true, jobId: job.id, cacheKey });
   });
 
   // ── Automation (Cron Jobs + Webhooks) ─────────────────────────────────────
@@ -5022,6 +5083,83 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       '<iframe sandbox="allow-scripts" srcdoc="' + srcdoc + '"></iframe>' +
       '</body></html>',
     );
+  });
+
+  // ── Cookie Sync — AI Cookie Sync Chrome extension ────────────────────────
+  // POST /api/cookies/sync  — receives Chrome cookies, writes storage_state.json
+  // GET  /api/cookies/health — no-auth health check used by the extension's Test button
+  //
+  // Adding a new service: add an entry to SERVICE_PATHS below, a matching entry
+  // to SERVICES in /home/cookies/background.js, and reload the extension.
+  // ──────────────────────────────────────────────────────────────────────────
+
+  const COOKIE_SERVICE_PATHS: Record<string, string> = {
+    notebooklm: '/root/.notebooklm/storage_state.json',
+    gemini:     '/root/.gemini/storage_state.json',
+    grok:       '/root/.grok/storage_state.json',
+    chatgpt:    '/root/.chatgpt/storage_state.json',
+    venice:     '/root/.venice/storage_state.json',
+  };
+
+  function cookieSameSite(raw: string | undefined): 'Strict' | 'Lax' | 'None' {
+    const m: Record<string, 'Strict' | 'Lax' | 'None'> = {
+      no_restriction: 'None', unspecified: 'None', lax: 'Lax', strict: 'Strict',
+    };
+    return m[(raw ?? '').toLowerCase()] ?? 'None';
+  }
+
+  app.post('/api/cookies/sync', async (c) => {
+    let body: { service?: string; cookies?: Array<Record<string, unknown>> };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+
+    const { service, cookies } = body;
+    if (!service || typeof service !== 'string') return c.json({ error: 'Missing service' }, 400);
+    if (!Array.isArray(cookies) || cookies.length === 0) return c.json({ error: 'Empty cookies' }, 400);
+
+    const filePath = COOKIE_SERVICE_PATHS[service];
+    if (!filePath) return c.json({ error: `Unknown service "${service}"` }, 400);
+
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+
+    const storageState = {
+      cookies: cookies.map((c) => ({
+        name:     c.name,
+        value:    c.value,
+        domain:   c.domain,
+        path:     (c.path as string) ?? '/',
+        expires:  c.session || !c.expirationDate ? -1 : Math.floor(c.expirationDate as number),
+        httpOnly: (c.httpOnly as boolean) ?? false,
+        secure:   (c.secure   as boolean) ?? false,
+        sameSite: cookieSameSite(c.sameSite as string | undefined),
+      })),
+      origins: [],
+    };
+
+    fs.writeFileSync(filePath, JSON.stringify(storageState, null, 2), 'utf-8');
+    logger.info(`cookie-sync: ${cookies.length} cookies → ${filePath}`);
+    return c.json({ ok: true, service, count: cookies.length });
+  });
+
+  // GET /api/jobs/:id — poll a queue job's status + result
+  app.get('/api/jobs/:id', (c) => {
+    const id = c.req.param('id');
+    const { getDb } = require('../db') as typeof import('../db');
+    const row = getDb().prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as { id: string; type: string; status: string; attempts: number; max_attempts: number; priority: number; run_after: string | null; created_at: string; claimed_at: string | null; completed_at: string | null; result: string | null; error: string | null } | undefined;
+    if (!row) return c.json({ error: 'not found' }, 404);
+    return c.json({
+      id: row.id,
+      type: row.type,
+      status: row.status,
+      attempts: row.attempts,
+      maxAttempts: row.max_attempts,
+      priority: row.priority,
+      runAfter: row.run_after,
+      createdAt: row.created_at,
+      claimedAt: row.claimed_at,
+      completedAt: row.completed_at,
+      result: row.result ? (() => { try { return JSON.parse(row.result!); } catch { return row.result; } })() : null,
+      error: row.error,
+    });
   });
 
   // POST /api/tools/execute — internal endpoint for out-of-process tool calls

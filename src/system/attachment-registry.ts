@@ -90,15 +90,25 @@ export interface AttachmentRecord {
   base64:    string;       // raw base64, no data-URI prefix
   createdAt: number;
   diskPath?: string;       // set when disk mirror is enabled — absolute path on host
+  // ── eager parse fields (set by parseAttachment()) ────────────────────────
+  parsedContent?: {
+    title:    string;
+    markdown: string;
+    stats:    string;
+    parsedAt: number;
+  };
+  parseError?: string;     // set when parseAttachment() failed or timed out
 }
 
 export interface AttachmentDescriptor {
-  id:       string;
-  name:     string;
-  mime:     string;
-  size:     number;
-  diskPath?: string;       // present when disk mirror is enabled
-  isLarge:  boolean;       // true when size >= LARGE_FILE_THRESHOLD
+  id:          string;
+  name:        string;
+  mime:        string;
+  size:        number;
+  diskPath?:   string;     // present when disk mirror is enabled
+  isLarge:     boolean;    // true when size >= LARGE_FILE_THRESHOLD
+  isParsed:    boolean;    // true when parsedContent is available on the record
+  parseError?: string;     // set when parsing failed at upload time
 }
 
 const RETENTION_MS      = 30 * 60 * 1000;      // 30 minutes
@@ -260,10 +270,11 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     ok: true,
     descriptor: {
       id,
-      name:     input.name,
+      name:      input.name,
       mime,
       size,
-      isLarge:  size >= LARGE_FILE_THRESHOLD,
+      isLarge:   size >= LARGE_FILE_THRESHOLD,
+      isParsed:  false,    // parse hasn't run yet — routes.ts calls parseAttachment() after registration
     },
   };
 }
@@ -283,12 +294,14 @@ export function listAttachments(sessionId: string): AttachmentDescriptor[] {
   for (const id of set) {
     const rec = store.get(id);
     if (rec) out.push({
-      id:       rec.id,
-      name:     rec.name,
-      mime:     rec.mime,
-      size:     rec.size,
-      diskPath: rec.diskPath,
-      isLarge:  rec.size >= LARGE_FILE_THRESHOLD,
+      id:          rec.id,
+      name:        rec.name,
+      mime:        rec.mime,
+      size:        rec.size,
+      diskPath:    rec.diskPath,
+      isLarge:     rec.size >= LARGE_FILE_THRESHOLD,
+      isParsed:    !!rec.parsedContent,
+      parseError:  rec.parseError,
     });
   }
   return out;
