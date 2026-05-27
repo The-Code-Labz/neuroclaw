@@ -40,7 +40,7 @@ import {
   enqueueJob,
   type AgentRecord, type DiscordBotRow, type ProjectRecord, type AgentTaskPayload,
 } from '../db';
-import { listVoidAIVoices, listElevenLabsVoices } from '../audio/voices';
+import { listVoidAIVoices, listElevenLabsVoices, listKokoroVoices } from '../audio/voices';
 import {
   listSkills, getSkill, createSkill, updateSkill, deleteSkill,
   writeSkillScript, deleteSkillScript, getSkillScriptPath,
@@ -964,10 +964,12 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     schema:      S.audioListVoicesSchema,
     shape:       S.audioListVoicesShape,
     handler: async (args) => {
-      const wantVoid  = !args.provider || args.provider === 'voidai';
+      const wantVoid   = !args.provider || args.provider === 'voidai';
       const wantEleven = !args.provider || args.provider === 'elevenlabs';
+      const wantKokoro = !args.provider || args.provider === 'kokoro';
       const elevenAvailable = config.audio.elevenlabs.enabled;
-      const result: { voidai?: unknown; elevenlabs?: unknown; elevenlabs_available?: boolean; note?: string } = {};
+      const kokoroAvailable = config.audio.kokoro.enabled;
+      const result: { voidai?: unknown; elevenlabs?: unknown; kokoro?: unknown; elevenlabs_available?: boolean; kokoro_available?: boolean; note?: string } = {};
       if (wantVoid)   result.voidai = listVoidAIVoices();
       if (wantEleven) {
         result.elevenlabs_available = elevenAvailable;
@@ -977,6 +979,18 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         } else {
           result.elevenlabs = [];
           if (!args.provider) result.note = 'ElevenLabs is not configured (set ELEVENLABS_API_KEY in .env to enable).';
+        }
+      }
+      if (wantKokoro) {
+        result.kokoro_available = kokoroAvailable;
+        if (kokoroAvailable) {
+          try { result.kokoro = await listKokoroVoices(); }
+          catch (err) { result.kokoro = []; result.note = result.note ? `${result.note} Kokoro voices fetch failed: ${(err as Error).message}` : `Kokoro voices fetch failed: ${(err as Error).message}`; }
+        } else {
+          result.kokoro = [];
+          if (!args.provider) {
+            result.note = result.note ? `${result.note} Kokoro is not configured (set KOKORO_API_KEY in .env to enable).` : 'Kokoro is not configured (set KOKORO_API_KEY in .env to enable).';
+          }
         }
       }
       return { ok: true, ...result };
@@ -1014,10 +1028,12 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       }));
       return {
         ok:               true,
+        kokoro_ready:     config.audio.kokoro.enabled,
         elevenlabs_ready: config.audio.elevenlabs.enabled,
         env_defaults: {
           voidai_voice: config.audio.voidai.ttsVoice,
           elevenlabs_default_voice_id: config.audio.elevenlabs.defaultVoiceId || null,
+          kokoro_default_voice_id: config.audio.kokoro.defaultVoiceId || null,
         },
         agents_with_tts: agents,
         discord_bots:    bots,
@@ -1039,6 +1055,9 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         if (args.voice !== undefined) fields.tts_voice = args.voice.trim() || null;
         if (args.provider === 'elevenlabs' && !config.audio.elevenlabs.enabled) {
           return { ok: false, error: 'ElevenLabs is not configured — set ELEVENLABS_API_KEY in .env or use provider=voidai.' };
+        }
+        if (args.provider === 'kokoro' && !config.audio.kokoro.enabled) {
+          return { ok: false, error: 'Kokoro is not configured — set KOKORO_API_KEY in .env or use provider=voidai.' };
         }
       }
       updateAgentRecord(agent.id, fields);
@@ -1984,6 +2003,43 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       const { listAttachments } = await import('../system/attachment-registry');
       if (!ctx.sessionId) return { ok: true, attachments: [] };
       return { ok: true, attachments: listAttachments(ctx.sessionId) };
+    },
+  },
+  {
+    name:        'get_attachment_parsed',
+    description: 'Retrieve pre-parsed text from a document the user uploaded. Returns the extracted title, markdown body, and stats from the docuflow parse — no base64 involved. Only works for documents marked "✓ pre-parsed" in the system context block. If the document was not pre-parsed (docuflow was unreachable at upload time), use get_attachment instead.',
+    schema:      S.getAttachmentParsedSchema,
+    shape:       S.getAttachmentParsedShape,
+    handler: async (args, ctx) => {
+      const { getAttachment } = await import('../system/attachment-registry');
+      const rec = getAttachment(args.id);
+      if (!rec) {
+        return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
+      }
+      if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
+        return { ok: false, error: 'attachment belongs to a different session' };
+      }
+      if (rec.parseError) {
+        return { ok: false, id: rec.id, name: rec.name, parseError: rec.parseError };
+      }
+      if (!rec.parsedContent) {
+        return {
+          ok:   false,
+          id:   rec.id,
+          name: rec.name,
+          error: 'this attachment was not pre-parsed (docuflow may have been unreachable at upload time) — use get_attachment to retrieve base64 and forward to the docuflow MCP tool instead',
+        };
+      }
+      return {
+        ok:       true,
+        id:       rec.id,
+        name:     rec.name,
+        mime:     rec.mime,
+        size:     rec.size,
+        title:    rec.parsedContent.title,
+        markdown: rec.parsedContent.markdown,
+        stats:    rec.parsedContent.stats,
+      };
     },
   },
 ];

@@ -207,7 +207,7 @@ export const discordReactSchema = z.object(discordReactShape);
 // so a user can say "set me up with voice" and the agent walks them through.
 
 export const audioListVoicesShape = {
-  provider: z.enum(['voidai', 'elevenlabs']).optional().describe('Filter to one provider. Omit to get both. ElevenLabs is empty unless ELEVENLABS_API_KEY is configured.'),
+  provider: z.enum(['voidai', 'elevenlabs', 'kokoro']).optional().describe('Filter to one provider. Omit to get all. ElevenLabs is empty unless ELEVENLABS_API_KEY is configured; Kokoro is empty unless KOKORO_API_KEY is configured.'),
 };
 export const audioListVoicesSchema = z.object(audioListVoicesShape);
 
@@ -219,8 +219,8 @@ export const audioStatusSchema = z.object(audioStatusShape);
 export const audioConfigureAgentShape = {
   agent:    z.string().describe('Agent name or id to configure.'),
   enabled:  z.boolean().describe('Turn TTS on or off for this agent. When off, the speaker button is hidden in the dashboard and Discord skips the audio attachment.'),
-  provider: z.enum(['voidai', 'elevenlabs']).optional().describe('TTS backend. Defaults to voidai when first enabling. ElevenLabs requires ELEVENLABS_API_KEY.'),
-  voice:    z.string().optional().describe('Voice id for the chosen provider. VoidAI: alloy / echo / fable / onyx / nova / shimmer. ElevenLabs: a voice_id from audio_list_voices. Pass empty string to clear and use the env default.'),
+  provider: z.enum(['voidai', 'elevenlabs', 'kokoro']).optional().describe('TTS backend. Defaults to voidai when first enabling. ElevenLabs requires ELEVENLABS_API_KEY; Kokoro requires KOKORO_API_KEY.'),
+  voice:    z.string().optional().describe('Voice id for the chosen provider. VoidAI: alloy / echo / fable / onyx / nova / shimmer. ElevenLabs: a voice_id from audio_list_voices. Kokoro: a voice id from audio_list_voices with provider=kokoro. Pass empty string to clear and use the env default.'),
 };
 export const audioConfigureAgentSchema = z.object(audioConfigureAgentShape);
 
@@ -461,6 +461,11 @@ export const getAttachmentSchema = z.object(getAttachmentShape);
 
 export const listAttachmentsShape = {};
 export const listAttachmentsSchema = z.object(listAttachmentsShape);
+
+export const getAttachmentParsedShape = {
+  id: z.string().describe('The attachment_id from the system context block — the UUID after "attachment_id:". Use this tool for files marked "✓ pre-parsed"; use get_attachment for the base64 fallback path.'),
+};
+export const getAttachmentParsedSchema = z.object(getAttachmentParsedShape);
 
 export const generateImageShape = {
   prompt:  z.string().describe('What to generate.'),
