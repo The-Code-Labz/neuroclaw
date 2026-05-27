@@ -1034,7 +1034,9 @@ function runMigrations(database: Database.Database): void {
           error         TEXT
         );
         INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, run_after, created_at, claimed_at, completed_at, result, error)
-          SELECT id, type, payload, status, attempts, max_attempts, priority, run_after, created_at, claimed_at, completed_at, result, error FROM job_queue_tmp;
+          SELECT id, type, payload, status, attempts, max_attempts, priority,
+                 NULL as run_after,
+                 created_at, claimed_at, completed_at, result, error FROM job_queue_tmp;
         DROP TABLE job_queue_tmp;
         CREATE INDEX IF NOT EXISTS idx_job_queue_poll
           ON job_queue(status, priority DESC, created_at ASC);

@@ -1059,6 +1059,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
       return c.json({ error: 'Alfred cannot be renamed' }, 403);
     }
+    if (body.name && body.name.trim().toLowerCase() === 'alfred' && agent.name !== 'Alfred') {
+      return c.json({ error: "'Alfred' is a reserved agent name" }, 400);
+    }
+    if (body.name && body.name.trim().length > 100) {
+      return c.json({ error: 'Agent name must be 100 characters or fewer' }, 400);
+    }
+    if (body.system_prompt && body.system_prompt.length > 32_000) {
+      return c.json({ error: 'system_prompt must be 32 000 characters or fewer' }, 400);
+    }
 
     updateAgentRecord(id, {
       name:          body.name?.trim(),

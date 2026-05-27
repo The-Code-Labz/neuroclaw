@@ -173,7 +173,10 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
       // The dynamic import avoids pulling openai-client into the sentinel
       // module graph when the flag is off.
       const { getClient } = await import('../agent/openai-client');
-      const client = getClient();
+      let client;
+      try { client = getClient(); } catch (initErr) {
+        throw new Error(`sentinel: VoidAI client init failed — ${(initErr as Error).message}`);
+      }
       const resp = await client.chat.completions.create({
         model:    SENTINEL_MODEL,
         messages: [
@@ -182,7 +185,7 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
         ],
         stream: false,
       });
-      reply = resp.choices?.[0]?.message?.content ?? '';
+      reply = resp.choices?.[0]?.message?.content?.trim() ?? '';
     } else {
       // Existing Claude CLI path — kept for fallback / agents that need the
       // full toolchain. Routes through claude-cli.ts acquire() and shares the

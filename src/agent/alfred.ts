@@ -826,6 +826,7 @@ async function chatStreamOpenAI(
           if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
           return;
         } else {
+          generation?.end({ output: '[stream_error]', metadata: { error: (streamErr as Error).message?.slice(0, 200) } });
           throw streamErr;
         }
       }
@@ -2533,12 +2534,21 @@ function parseOllamaTextToolCalls(text: string): TextFormatToolCall[] {
     if (argsIdx !== -1) {
       const braceOpen = block.indexOf('{', argsIdx + 7);
       if (braceOpen !== -1) {
-        // Walk forward with brace depth counting to find the matching close
+        // Walk forward with brace depth counting, skipping over quoted strings
+        // so that { or } inside a string value don't mis-count the depth.
         let depth = 1;
         let i = braceOpen + 1;
+        let inString = false;
         while (i < block.length && depth > 0) {
-          if (block[i] === '{') depth++;
-          else if (block[i] === '}') depth--;
+          const ch = block[i];
+          if (inString) {
+            if (ch === '\\') { i += 2; continue; } // skip escaped char
+            if (ch === '"') inString = false;
+          } else {
+            if (ch === '"') { inString = true; }
+            else if (ch === '{') depth++;
+            else if (ch === '}') depth--;
+          }
           i++;
         }
         const argsContent = block.slice(braceOpen + 1, i - 1).trim();
