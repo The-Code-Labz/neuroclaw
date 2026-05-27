@@ -37,9 +37,11 @@ If no sources are found, sources section is omitted. If a refusal is detected, r
 **Behavior:**
 - Requires an active session profile (same gate as `gemini_generate_image`)
 - Acquires `_gen_lock`, reuses `_get_gen_context()` + `_get_or_open_page()`
+- Navigates to `_GEMINI_APP_URL` for a fresh conversation context before each search
 - Calls `_ensure_gemini_ready(page)` — raises `session_expired` if auth wall detected
 - Calls `_submit_prompt(page, query)` — existing helper, unchanged
 - Calls `_wait_for_text_response(page)` — new helper (see below)
+- On `asyncio.TimeoutError`: calls `await _reset_gen_context()` before returning error
 - Returns formatted answer + sources string
 
 ---
@@ -56,11 +58,15 @@ Uploads a local image file to the Gemini chat and applies an edit prompt, return
 On error: `Error: <reason>`
 
 **Behavior:**
-- Validates `image_path` exists and is PNG/JPEG (magic-byte check via existing `_get_mime()` in `grok_image_agent` — replicate inline)
+- Validates `image_path` exists and is PNG/JPEG (magic-byte check — replicate `_get_mime()` inline from `grok_image_agent`)
 - Acquires `_gen_lock`, reuses persistent browser context
+- Navigates to `_GEMINI_APP_URL` for a fresh conversation context (required — stale context from prior searches/generations will cause Gemini to misinterpret the edit prompt)
+- Calls `_ensure_gemini_ready(page)` — raises `session_expired` if auth wall detected
 - Calls `_upload_file_to_gemini(page, image_path)` — new helper (see below)
-- Calls `_submit_prompt(page, prompt)` — existing helper, unchanged
+- Types prompt directly via `page.keyboard.type(prompt, delay=20)` **without** calling `_submit_prompt()` — `_submit_prompt()` does `Ctrl+A + Delete` which deletes the attachment chip from the contenteditable div before the prompt is sent
+- Sends via `_SEND_SELECTORS` loop, falls back to `Enter` (same logic as `_submit_prompt`, minus the clear step)
 - Calls `_wait_for_and_save_image(page)` — **existing helper, unchanged** — saves output to `GEMINI_IMAGE_OUTPUT_DIR`
+- On `asyncio.TimeoutError`: calls `await _reset_gen_context()` before returning error
 - Returns `path: /abs/path/result.png\ndescription: <prompt>`
 
 ---
@@ -79,6 +85,8 @@ Retrieves a stored image path by label.
 
 **Output:** `/abs/path/image.png` or `Error: no image remembered as '<label>'`
 
+Guard: if `label.strip()` is empty, return `Error: label cannot be empty`.
+
 ---
 
 ## New Internal Helpers
@@ -89,14 +97,14 @@ Polls the Gemini DOM for a completed text response.
 
 **Algorithm:**
 1. Wait for `model-response` to appear (up to 30s)
-2. Poll every 1s: check if a "generating" / spinner indicator is gone AND response text is non-empty
-3. Stability check: compare response text across two consecutive polls — if identical, consider complete
-4. Hard timeout: 270s total (matches image timeout)
+2. Call `await _wait_for_stop_button_gone(page, timeout=5.0)` — existing helper that watches for the stop-generation button to appear then disappear, signalling generation is complete. Without this, the stability check fires immediately on the empty initial response before Gemini starts generating.
+3. Stability check: poll every 1s, compare response text across two consecutive polls — if identical and non-empty, consider complete
+4. Hard timeout: 60s total (text responses typically complete in 5–30s; 60s is ample)
 5. Extract text: `model-response p` elements joined with newlines
-6. Extract citations: `model-response a[href^="http"]` — title = link text or href domain, url = href
+6. Extract citations: `model-response a[href^="http"]` — title = link text or href domain, url = href. Note: Gemini renders citations as `[1][2]` footnotes with a collapsible Sources section; citation extraction is best-effort and may miss footnote-to-URL associations if the section is collapsed.
 7. Return formatted `answer: ...\nsources:\n- ...` string
 
-**Refusal detection:** If response text contains known refusal phrases ("I can't help", "I'm not able to"), return `REFUSAL:<text>`.
+**Refusal detection:** If response text contains known refusal phrases ("I can't", "I'm unable", "I cannot", "I'm not able"), return `REFUSAL:<text>`.
 
 ### `_upload_file_to_gemini(page: Page, file_path: str) → None`
 
@@ -160,7 +168,7 @@ No new environment variables or Docker volumes needed.
 | Upload failed | `Error: could not attach image — check Gemini UI for upload button changes` |
 | Image file not found | `Error: image file not found: <path>` |
 | Unsupported image format | `Error: unsupported image format (PNG and JPEG only)` |
-| Search timeout | `Error: search timed out after 270s` |
+| Search timeout | `Error: search timed out after 60s` |
 | Edit image timeout | `Error: image generation timed out after 270s` |
 | Refusal | `REFUSAL:<extracted text>` |
 | Generic exception | `Error: <exc>` |
