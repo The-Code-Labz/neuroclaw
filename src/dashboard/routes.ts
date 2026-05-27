@@ -3933,6 +3933,29 @@ export function registerApiRoutes(app: Hono<any>): void {
       }
     }
 
+    // ── Eager server-side parse ────────────────────────────────────────────
+    // Parse all registered documents in parallel before opening the SSE stream.
+    // The agent's first turn will see "✓ pre-parsed" in the context block and
+    // can call get_attachment_parsed() to get clean markdown — no base64 in
+    // the tool-return path, no tool-output-cap truncation.
+    if (documentDescriptors.length > 0) {
+      const { parseAttachment, getAttachment } = await import('../system/attachment-registry');
+      // Promise.allSettled so a single parse failure doesn't abort the rest.
+      await Promise.allSettled(documentDescriptors.map(d => parseAttachment(d.id)));
+      // Rebuild descriptors from the now-mutated in-memory records to pick up
+      // isParsed / parseError written by parseAttachment().
+      for (let i = 0; i < documentDescriptors.length; i++) {
+        const rec = getAttachment(documentDescriptors[i].id);
+        if (rec) {
+          documentDescriptors[i] = {
+            ...documentDescriptors[i],
+            isParsed:   !!rec.parsedContent,
+            parseError: rec.parseError,
+          };
+        }
+      }
+    }
+
     // Discord turn context goes in `extraSystemContext`, NOT systemPrompt.
     // The chat stream functions overwrite systemPrompt with the agent's own
     // stored prompt on every turn (so live edits to the prompt take effect),
