@@ -214,16 +214,20 @@ async function* runQuery(opts: OpencodeCliOptions): AsyncGenerator<string, void,
     if (tail) yield tail;
 
     await new Promise<void>(resolve => child.on('close', () => resolve()));
-    if (child.exitCode !== 0 && child.exitCode !== null) {
+    // child.exitCode is null when the process was killed by a signal (e.g. SIGKILL
+    // from the timeout timer); check signalCode too so we don't silently return
+    // truncated output instead of surfacing the timeout as an error.
+    if ((child.exitCode !== 0 && child.exitCode !== null) || child.signalCode !== null) {
       const rawCombined = [stderrAccum.trim(), stdoutErrorEvent ? extractMessage(stdoutErrorEvent) : '', lastEvent ? `(last event: ${lastEvent})` : '']
         .filter(Boolean)
         .join(' | ');
       const combined = scrubOutput(rawCombined, sub.resolved).scrubbed;
-      const summary = combined || '(no stderr or error event; check ~/.opencode logs)';
-      logger.error('opencode run exited non-zero', { exitCode: child.exitCode, error: combined.slice(0, 1000), lastEvent, model: opts.model });
+      const signal = child.signalCode ? ` (signal: ${child.signalCode})` : '';
+      const summary = combined || `(no stderr or error event${signal}; check ~/.opencode logs)`;
+      logger.error('opencode run exited non-zero', { exitCode: child.exitCode, signal: child.signalCode, error: combined.slice(0, 1000), lastEvent, model: opts.model });
       if (/auth|login|credentials|expired/i.test(combined)) throw new OpencodeCliAuthError(summary.slice(0, 400));
       if (/rate.?limit|429|quota/i.test(combined))           throw new OpencodeCliRateLimitError(summary.slice(0, 400));
-      throw new Error(`opencode run failed (${child.exitCode}): ${summary.slice(0, 800)}`);
+      throw new Error(`opencode run failed (${child.exitCode}${signal}): ${summary.slice(0, 800)}`);
     }
   } finally {
     clearTimeout(timer);

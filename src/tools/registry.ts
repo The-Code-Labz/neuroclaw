@@ -600,7 +600,9 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         try {
           const taskMsg = args.description ? `${args.title}\n\n${args.description}` : args.title;
           const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId, 'agent_task');
-          updateAgentMessageResponse(task.id, response);
+          // No agent_messages record exists for assign_task_to_agent — result is
+          // returned directly to the caller; do NOT call updateAgentMessageResponse
+          // here because task.id will never match any agent_messages row.
           updateTask(task.id, { status: 'review' });
           return { ok: true, task_id: task.id, assigned_to: recipient.name, status: 'review', result: response };
         } catch (err) {
@@ -2074,7 +2076,8 @@ Supports any file type: markdown, PDF, CSV, JSON, txt, images, zip, etc.
 Max size 25 MB. Returns an error string if the file is missing, too large, or not a regular file.`,
     schema:  S.sendDocumentSchema,
     shape:   S.sendDocumentShape,
-    gate:    gateExec,
+    // send_document is a delivery tool, not a shell-exec tool — it should be
+    // available to all agents just like send_image_to_user (which has no gate).
     handler: async (args: { path: string; caption?: string; filename?: string }, ctx: ToolContext) => {
       try {
         let stat: ReturnType<typeof fs.statSync>;

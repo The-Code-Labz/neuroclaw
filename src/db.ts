@@ -1014,8 +1014,19 @@ function runMigrations(database: Database.Database): void {
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='job_queue'"
     ).get() as { sql: string } | undefined;
     if (row && !row.sql.includes('maintenance')) {
+      // Step 1: copy old table so we can inspect its columns before recreating.
+      database.exec(`CREATE TABLE job_queue_tmp AS SELECT * FROM job_queue;`);
+
+      // Step 2: check if the old schema already carried run_after so we can
+      // preserve any scheduled timestamps (NULL means "run immediately").
+      const oldHasRunAfter = ((database.prepare(
+        "SELECT COUNT(*) as c FROM pragma_table_info('job_queue_tmp') WHERE name='run_after'"
+      ).get() as { c: number }).c) > 0;
+      // runAfterExpr is either 'run_after' (column ref) or 'NULL' — both safe in exec().
+      const runAfterExpr = oldHasRunAfter ? 'run_after' : 'NULL';
+
+      // Step 3: recreate table with expanded CHECK constraint and copy data back.
       database.exec(`
-        CREATE TABLE job_queue_tmp AS SELECT * FROM job_queue;
         DROP TABLE job_queue;
         CREATE TABLE job_queue (
           id            TEXT PRIMARY KEY,
@@ -1035,7 +1046,7 @@ function runMigrations(database: Database.Database): void {
         );
         INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, run_after, created_at, claimed_at, completed_at, result, error)
           SELECT id, type, payload, status, attempts, max_attempts, priority,
-                 NULL as run_after,
+                 ${runAfterExpr} as run_after,
                  created_at, claimed_at, completed_at, result, error FROM job_queue_tmp;
         DROP TABLE job_queue_tmp;
         CREATE INDEX IF NOT EXISTS idx_job_queue_poll

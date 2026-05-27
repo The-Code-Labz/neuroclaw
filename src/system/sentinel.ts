@@ -301,7 +301,11 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
         alfred.system_prompt ?? '',
         alfred.id,
       );
-      const picked = candidates.find(a => reply.trim().toLowerCase().includes(a.name.toLowerCase()));
+      // Sort longest name first so e.g. "BackendCoder" is checked before
+      // "Coder" — prevents a shorter name that is a substring of the intended
+      // longer name from matching first via String.includes().
+      const sorted = [...candidates].sort((a, b) => b.name.length - a.name.length);
+      const picked = sorted.find(a => reply.trim().toLowerCase().includes(a.name.toLowerCase()));
       if (picked) newAgentId = picked.id;
     } catch (err) {
       logger.warn('sentinel: Alfred reassignment call failed, using fallback', { error: (err as Error).message });

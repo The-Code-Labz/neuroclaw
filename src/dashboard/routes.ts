@@ -80,7 +80,7 @@ import { performBackup, listBackups, getBackupStatus } from '../system/db-backup
 import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
 import { transcribe } from '../audio/transcribe';
-import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices } from '../audio/voices';
+import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices, listChatterboxVoices } from '../audio/voices';
 import { sessionQueueManager } from '../system/session-queue-manager';
 import {
   listCronJobs, getCronJob, getCronJobBySlug,
@@ -692,9 +692,16 @@ export function registerApiRoutes(app: Hono<any>): void {
 
     if (job.job_type === 'agent_message') {
       try {
-        const cfg = JSON.parse(job.config) as { agentId?: string; message?: string; sessionId?: string };
-        cfg.message = (cfg.message ?? '') + '\n\nWebhook payload: ' + JSON.stringify(body);
-        updateCronJob(job.id, { config: JSON.stringify(cfg) });
+        // Re-read inside a synchronous transaction so concurrent webhook
+        // requests for the same slug serialize and each append their own
+        // payload rather than one clobbering the other (TOCTOU race).
+        getDb().transaction(() => {
+          const fresh = getCronJobBySlug(slug);
+          if (!fresh) return;
+          const cfg = JSON.parse(fresh.config) as { agentId?: string; message?: string; sessionId?: string };
+          cfg.message = (cfg.message ?? '') + '\n\nWebhook payload: ' + JSON.stringify(body);
+          updateCronJob(fresh.id, { config: JSON.stringify(cfg) });
+        })();
       } catch { /* ignore malformed config */ }
     }
 
@@ -4628,6 +4635,14 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         return c.json({ error: (err as Error).message }, 502);
       }
     }
+    if (provider === 'chatterbox') {
+      try {
+        const voices = await listChatterboxVoices();
+        return c.json({ voices, available: config.audio.chatterbox.enabled });
+      } catch (err) {
+        return c.json({ error: (err as Error).message }, 502);
+      }
+    }
     try {
       const all = await listAllVoices();
       return c.json(all);
@@ -4675,7 +4690,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (!text) return c.json({ error: 'text is required' }, 400);
 
     // Resolve voice config: explicit body fields > agent's stored config > env defaults.
-    let provider: 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : body.provider === 'kokoro' ? 'kokoro' : 'voidai';
+    let provider: 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox' = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : body.provider === 'kokoro' ? 'kokoro' : body.provider === 'chatterbox' ? 'chatterbox' : 'voidai';
     let voiceId = body.voice?.trim() || '';
     if (body.agentId) {
       const agent = getAgentById(body.agentId);
