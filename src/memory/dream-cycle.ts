@@ -89,7 +89,8 @@ interface GatherBundle {
 
 function gather(lookbackHours: number): GatherBundle {
   const db = getDb();
-  const cutoff = `datetime('now', '-${Math.max(1, Math.floor(lookbackHours))} hours')`;
+  const safeLookback = Number.isFinite(lookbackHours) ? Math.max(1, Math.floor(lookbackHours)) : 24;
+  const cutoff = `datetime('now', '-${safeLookback} hours')`;
 
   const sessions = db.prepare(`
     SELECT id, title, created_at FROM sessions
@@ -266,6 +267,8 @@ function dedupe(memories: MemoryIndexRow[]): DedupStats {
       db.prepare('UPDATE memory_index SET salience = ? WHERE id = ?').run(newSalience, keep.row.id);
       db.prepare('DELETE FROM memory_index WHERE id = ?').run(drop.row.id);
       merged.push(drop.row.id);
+      // Also protect the winner so it cannot be selected as `drop` in a later pair.
+      if (!merged.includes(keep.row.id)) merged.push(keep.row.id);
     }
   }
   return { merged: merged.length };

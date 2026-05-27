@@ -72,9 +72,12 @@ export async function runMemorySweep(): Promise<SweepResult> {
         try {
           const r = await archiveSessionMemories(batch[i].id);
           if (r.skipped) continue;   // archived elsewhere or session gone — not work, not failure
-          result.sessionsProcessed++;
-          result.memoriesExtracted += r.extracted;
-          if (!r.ok) result.failures++;
+          if (r.ok) {
+            result.sessionsProcessed++;
+            result.memoriesExtracted += r.extracted;
+          } else {
+            result.failures++;
+          }
         } catch (err) {
           result.failures++;
           logger.warn('curator: session archive threw', {

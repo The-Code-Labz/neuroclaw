@@ -99,13 +99,14 @@ export function runStephanieAnalysis(): void {
     }
 
     // Idle check — use configurable idleDays, skip orchestrators and brand-new agents
-    const idleDays = thresholds.idleDays;
+    const idleDaysRaw = thresholds.idleDays;
+    const idleDays = Math.max(1, Number.isFinite(Number(idleDaysRaw)) ? Math.floor(Number(idleDaysRaw)) : 7);
     const msgIdleRows = db.prepare(`
       SELECT agent_id, COUNT(*) AS cnt
       FROM messages
-      WHERE created_at > datetime('now', '-${idleDays} days') AND agent_id IS NOT NULL
+      WHERE created_at > datetime('now', ? || ' days') AND agent_id IS NOT NULL
       GROUP BY agent_id
-    `).all() as { agent_id: string; cnt: number }[];
+    `).all(`-${idleDays}`) as { agent_id: string; cnt: number }[];
     const msgsIdleByAgent: Record<string, number> = {};
     for (const r of msgIdleRows) msgsIdleByAgent[r.agent_id] = r.cnt;
 

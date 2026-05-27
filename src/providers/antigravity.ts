@@ -78,7 +78,9 @@ async function doRefresh(refreshToken: string): Promise<string> {
   }
   if (!res.ok) throw new Error(`Token refresh failed: HTTP ${res.status}`);
   const data = (await res.json()) as { access_token: string; expires_in: number };
-  _tokenCache = { accessToken: data.access_token, expiresAt: Date.now() + (data.expires_in - 60) * 1000 };
+  // Clamp to 0 so a very short expires_in (< 60s) doesn't produce a past timestamp
+  // that poisons the cache and causes a refresh storm on every subsequent call.
+  _tokenCache = { accessToken: data.access_token, expiresAt: Date.now() + Math.max(0, data.expires_in - 60) * 1000 };
   return data.access_token;
 }
 

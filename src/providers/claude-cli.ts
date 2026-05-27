@@ -221,6 +221,10 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     if (tail) yield tail;
   } finally {
     clearTimeout(timer);
+    // Abort the underlying SDK process immediately (no-op if already finished).
+    // Without this, a caller that `break`s the for-await loop leaves the abort
+    // timer running for the full timeoutMs before the subprocess is cancelled.
+    abort.abort();
   }
 }
 

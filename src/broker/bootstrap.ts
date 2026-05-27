@@ -34,11 +34,14 @@ export function getStorageBackend(): 'env-manager' | 'infisical' {
  */
 export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'infisical' }> {
   if (_storageInitialised) return { backend: _storageBackend };
-  _storageInitialised = true;
+  // NOTE: do NOT set _storageInitialised = true here — set it only after the
+  // async adapter is fully mounted so concurrent callers don't race past an
+  // uninitialized storage adapter.
 
   const want = (process.env.NC_BROKER_STORAGE ?? 'env-manager').trim().toLowerCase();
   if (want !== 'infisical') {
     _storageBackend = 'env-manager';
+    _storageInitialised = true;
     logger.info('broker: storage backend = env-manager (.env)');
     return { backend: 'env-manager' };
   }
@@ -81,6 +84,7 @@ export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'i
 
     setStorage(adapter);
     _storageBackend = 'infisical';
+    _storageInitialised = true;  // mark AFTER adapter is fully mounted
     return { backend: 'infisical' };
   } catch (err) {
     // Fail closed — do NOT silently fall back to env-manager when the operator
@@ -101,6 +105,7 @@ export async function initBrokerStorage(): Promise<{ backend: 'env-manager' | 'i
       rotate: () => Promise.reject(new Error(errMsg)),
     });
     _storageBackend = 'infisical';
+    _storageInitialised = true;  // mark AFTER storage (even the fail-closed stub) is mounted
     return { backend: 'infisical' };
   }
 }

@@ -134,6 +134,19 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
       logger.warn('job-worker: background task not in memory (post-restart run), skipping SSE emit', {
         taskId: payload.taskId, agentName: payload.agentName,
       });
+      // Still update SQLite so the task does not stay stuck at 'doing' forever.
+      try {
+        const { updateTask: dbUpdateTask, getTaskById } = await import('../system/task-manager');
+        const sqliteTask = getTaskById(payload.taskId);
+        if (sqliteTask) {
+          dbUpdateTask(payload.taskId, { status: 'done', output: response.slice(0, 10_000) });
+          logger.info('job-worker: updated SQLite task status to done (post-restart)', { taskId: payload.taskId });
+        }
+      } catch (err) {
+        logger.warn('job-worker: failed to update SQLite task on post-restart completion', {
+          taskId: payload.taskId, error: (err as Error).message,
+        });
+      }
     } else {
       completeBackgroundTask(payload.taskId, response, true);
     }
@@ -247,6 +260,28 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
 
   // Store in cache.
   saveAudioCache(provider, voiceId || 'default', 'default', payload.text, out.mimeType, out.buffer);
+
+  // ── Discord delivery ────────────────────────────────────────────────────
+  // If a discordContext was supplied, post the audio file back to the channel
+  // that triggered this TTS job. This is the async path: the text reply was
+  // already posted before the job was enqueued; we're catching up with audio.
+  if (payload.discordContext?.channelId) {
+    const ctx = payload.discordContext;
+    try {
+      const { postAudioToChannel } = await import('../integrations/discord-bot');
+      const result = await postAudioToChannel(ctx.botId, ctx.channelId, out.buffer, {
+        replyToMessageId: ctx.messageId,
+        mimeType:         out.mimeType,
+      });
+      if (!result.ok) {
+        logger.warn('job-worker: tts discord delivery failed', { channelId: ctx.channelId, err: result.error });
+      } else {
+        logger.info('job-worker: tts audio delivered to discord', { channelId: ctx.channelId });
+      }
+    } catch (err) {
+      logger.warn('job-worker: tts discord delivery threw', { err: (err as Error).message });
+    }
+  }
 
   return JSON.stringify({
     cached: false,

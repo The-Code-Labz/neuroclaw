@@ -241,6 +241,7 @@ const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
 const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK   = 'claude-haiku-4-5-20251001';
 const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-5-nano';
 const HEARTBEAT_CHEAP_VENICE_FALLBACK      = 'zai-org-glm-5';
+const HEARTBEAT_CHEAP_OLLAMA_FALLBACK      = 'llama3.2'; // matches config.ollama.model default
 
 // Preferred picks per provider, by reliability + cost. We pick the first one
 // that's actually in the live catalog. For VoidAI, Anthropic-namespaced models
@@ -308,14 +309,16 @@ function pickCheapModel(provider: string): string {
     return cachedCheapOpenRouterModel;
   }
   if (provider === 'ollama') {
-    if (cachedCheapOllamaModel) return cachedCheapOllamaModel;
+    if (cachedCheapOllamaModel !== null) return cachedCheapOllamaModel;
     // Pick the first available model from catalog, falling back to configured default.
     const rows = (() => {
       try {
         return getDb().prepare(`SELECT model_id FROM model_catalog WHERE provider = 'ollama' AND is_available = 1 LIMIT 1`).all() as { model_id: string }[];
       } catch { return []; }
     })();
-    cachedCheapOllamaModel = rows[0]?.model_id ?? config.ollama.model;
+    // Use ?? to ensure we always cache a string (never undefined), so the `!== null`
+    // sentinel check above correctly short-circuits on subsequent heartbeat ticks.
+    cachedCheapOllamaModel = rows[0]?.model_id ?? config.ollama.model ?? HEARTBEAT_CHEAP_OLLAMA_FALLBACK;
     return cachedCheapOllamaModel;
   }
   if (provider === 'pollinations') {
@@ -430,6 +433,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
     result = await pingViaHermes(model);
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
+  } else if (agent.provider === 'pollinations') {
+    result = await pingViaPollinations(model);
   } else {
     // OpenRouter ping — covers openai/voidai and any unknown-provider agents (gpt-5-nano).
     result = await pingViaOpenRouter(model);
