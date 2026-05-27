@@ -34,10 +34,7 @@ async function main(): Promise<void> {
 
   fmt('CLAUDE_BACKEND', backend);
   fmt('CLAUDE_CLI_COMMAND', cliCommand);
-  fmt('CLAUDE_MAX_TURNS', String(config.claude.maxTurns));
   fmt('CLAUDE_TIMEOUT_MS', String(config.claude.timeoutMs));
-  fmt('CLAUDE_CONCURRENCY_LIMIT', String(config.claude.concurrencyLimit));
-
   const cliPath = await which(cliCommand);
   fmt(`which ${cliCommand}`, cliPath ?? '(not found)', cliPath ? 'green' : 'red');
 
@@ -68,16 +65,10 @@ async function main(): Promise<void> {
   if (backend === 'claude-cli' && !probe.ok) {
     warnings.push(`CLAUDE_BACKEND=claude-cli but \`${cliCommand}\` is not runnable: ${probe.error ?? 'unknown error'}.`);
   }
-  if (config.claude.concurrencyLimit > 2) {
-    warnings.push(
-      `CLAUDE_CONCURRENCY_LIMIT=${config.claude.concurrencyLimit}. Subscription auth has ` +
-      'tight rate limits; values >2 are likely to trigger 429s under load.'
-    );
-  }
   if (config.spawning.enabled && backend === 'claude-cli') {
     warnings.push(
       'SPAWN_AGENTS_ENABLED=true with claude-cli backend: each spawned Claude agent ' +
-      'consumes subscription quota. Watch CLAUDE_CONCURRENCY_LIMIT.'
+      'consumes subscription quota.'
     );
   }
 

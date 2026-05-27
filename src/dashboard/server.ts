@@ -38,6 +38,7 @@ import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
+import { startCookieSyncServer } from './cookie-sync-server';
 
 // Track server start time for uptime analytics
 const SERVER_START_TIME = Date.now();
@@ -445,6 +446,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     .catch((err: unknown) => logger.warn('dashboard: discord-bot manager failed to start', { err: (err as Error).message }));
   // Dashboard notification → Discord mirror (needs a bot running).
   startDiscordNotifier();
+  startCookieSyncServer(); // direct port, bypasses Cloudflare CORS injection
   // MCP server registry — probe every enabled server once on boot, then
   // periodically refresh so the dashboard sees up-to-date status. Probe
   // failures are logged but never propagate.

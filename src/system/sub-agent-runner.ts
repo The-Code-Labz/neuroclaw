@@ -15,9 +15,8 @@ import { logger }     from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
-import { streamCodexCliChat }   from '../providers/codex-cli';
-import { streamClaudeCliChat }  from '../providers/claude-cli';
-import { getClient }            from '../agent/openai-client';
+import { getKimiApiClient }  from '../agent/kimi-api-client';
+import { getLiteLlmClient }  from '../agent/litellm-client';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
@@ -49,24 +48,14 @@ interface SubAgentRoute {
   family:   string;
 }
 
+// Two-provider fallback chain: kimi-api ↔ litellm.
+// If the primary quota-exhausts, the other picks up; no other providers are used.
 const PROVIDER_FALLBACK_MAP: Record<string, SubAgentRoute[]> = {
-  'kimi-for-coding': [
-    { provider: 'kimi-api', model: 'kimi-k2',           family: 'kimi-k2'    },
-    { provider: 'voidai',   model: 'claude-sonnet-4-6',  family: 'voidai'     },
+  'kimi-api': [
+    { provider: 'litellm',  model: '',  family: 'litellm'  },  // model resolved at runtime
   ],
-  'kimi-k2': [
-    { provider: 'voidai',   model: 'claude-sonnet-4-6',  family: 'voidai'     },
-  ],
-  'codex': [
-    { provider: 'voidai',     model: 'gpt-4o',             family: 'voidai'     },
-    { provider: 'claude-cli', model: 'claude-sonnet-4-5',  family: 'claude-cli' },
-  ],
-  'claude-cli': [
-    { provider: 'voidai',   model: 'claude-sonnet-4-6',  family: 'voidai'     },
-    { provider: 'kimi-api', model: 'kimi-k2',            family: 'kimi-k2'    },
-  ],
-  'voidai': [
-    { provider: 'claude-cli', model: 'claude-sonnet-4-6', family: 'claude-cli' },
+  'litellm': [
+    { provider: 'kimi-api', model: '',  family: 'kimi-api' },  // model resolved at runtime
   ],
 };
 
@@ -172,46 +161,32 @@ export function cancelTask(taskId: string, reason: string): void {
 }
 
 async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: string, systemPrompt: string): Promise<string> {
-  if (route.provider === 'codex') {
-    let result = '';
-    const prompt = ctx ? `Context:\n${ctx}\n\nTask:\n${opts.task}` : opts.task;
-    for await (const chunk of streamCodexCliChat({
-      prompt,
-      systemPrompt,
-      model:     route.model,
-      agentId:   opts.parentAgentId,
-      sessionId: opts.parentSessionId ?? undefined,
-    })) {
-      result += chunk;
-    }
-    return result;
-  }
-
-  if (route.provider === 'claude-cli') {
-    let result = '';
-    const prompt = ctx ? `Context:\n${ctx}\n\nTask:\n${opts.task}` : opts.task;
-    for await (const chunk of streamClaudeCliChat({
-      prompt,
-      systemPrompt,
-      model:     route.model,
-      agentId:   null,
-      sessionId: opts.parentSessionId ?? undefined,
-      noMcp:     true,
-    })) {
-      result += chunk;
-    }
-    return result;
-  }
-
-  // voidai / kimi-api / default
-  const client = getClient();
   const messages = [
     { role: 'system' as const, content: systemPrompt },
     ...(ctx ? [{ role: 'user' as const, content: `Context:\n${ctx}` }] : []),
     { role: 'user' as const, content: opts.task },
   ];
+
+  // Resolve blank fallback models from live config so the fallback map stays
+  // static while model strings come from env vars at call time.
+  const resolveModel = (r: SubAgentRoute): string =>
+    r.model || (r.provider === 'kimi-api' ? config.kimiApi.model : config.litellm.model);
+
+  if (route.provider === 'kimi-api') {
+    const client = getKimiApiClient();
+    const response = await client.chat.completions.create({
+      model:    resolveModel(route),
+      messages,
+      stream:   false,
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    return (response as any).choices?.[0]?.message?.content ?? '';
+  }
+
+  // litellm (MiniMax 2.7) — default for all non-code tasks
+  const client = getLiteLlmClient();
   const response = await client.chat.completions.create({
-    model:    route.model,
+    model:    resolveModel(route),
     messages,
     stream:   false,
   });

@@ -144,10 +144,10 @@ async function* runQuery(opts: OpencodeCliOptions): AsyncGenerator<string, void,
 
   const args = [
     'run',
-    '--json',
+    '--format', 'json',
   ];
   if (opts.model) args.push('--model', opts.model);
-  if (opts.cwd)   args.push('--cwd', opts.cwd);
+  if (opts.cwd)   args.push('--dir', opts.cwd);
 
   const fullPrompt = opts.systemPrompt
     ? `[SYSTEM]\n${opts.systemPrompt}\n[/SYSTEM]\n\n${opts.prompt}`
@@ -188,13 +188,17 @@ async function* runQuery(opts: OpencodeCliOptions): AsyncGenerator<string, void,
         }
         if (evt?.type) lastEvent = evt.type;
 
-        if (evt.type === 'output' && typeof evt.text === 'string' && evt.text) {
-          const safe = scrubber.push(evt.text);
+        // opencode --format json emits:
+        //   { type:'text',        part: { text: '...' } }           — text chunk
+        //   { type:'step_finish', part: { tokens: { input, output } } } — usage
+        //   { type:'error',       ... }                              — error
+        if (evt.type === 'text' && typeof evt.part?.text === 'string' && evt.part.text) {
+          const safe = scrubber.push(evt.part.text);
           if (safe) yield safe;
-        } else if (evt.type === 'usage' && opts.onUsage) {
+        } else if (evt.type === 'step_finish' && evt.part?.tokens && opts.onUsage) {
           opts.onUsage({
-            input_tokens:  evt.input_tokens,
-            output_tokens: evt.output_tokens,
+            input_tokens:  evt.part.tokens.input,
+            output_tokens: evt.part.tokens.output,
           });
         } else if (evt.type === 'error') {
           stdoutErrorEvent = evt;
@@ -228,7 +232,11 @@ function extractMessage(evt: unknown): string {
   if (typeof evt !== 'object') return String(evt);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const e = evt as any;
-  return e.message ?? e.error ?? JSON.stringify(e).slice(0, 400);
+  // opencode --format json error shape: { type:'error', error:{ name, data:{ message } } }
+  if (e.error?.data?.message) return String(e.error.data.message);
+  if (e.error?.message)       return String(e.error.message);
+  if (e.message)              return String(e.message);
+  return JSON.stringify(e).slice(0, 400);
 }
 
 export function logOpencodeCliInfo(): void {

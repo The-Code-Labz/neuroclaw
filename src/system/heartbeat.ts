@@ -6,7 +6,7 @@
 // keeps everything hot so the first turn pays the same cost as the tenth.
 //
 // Provider rules:
-//   - VoidAI / OpenAI agents → ping via VoidAI directly (cheap 1-token model).
+//   - VoidAI / OpenAI agents → ping via OpenRouter (openai/gpt-5-nano).
 //   - Anthropic-API agents   → ping via Anthropic SDK. Cheap.
 //   - Venice agents          → ping via Venice client (OpenAI-compatible).
 //   - Kimi-API agents        → ping via Kimi API client.
@@ -24,6 +24,8 @@ import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getVeniceClient } from '../agent/venice-client';
+import { getHermesProxyClient } from '../agent/hermes-proxy-client';
+import { getHeartbeatOllamaClient } from '../agent/heartbeat-ollama-client';
 import { probeAntigravity } from '../providers/antigravity';
 import OpenAI from 'openai';
 
@@ -69,6 +71,24 @@ async function pingViaOllama(model: string): Promise<{ ok: true } | { ok: false;
       }),
       HEARTBEAT_TIMEOUT_MS,
       `ollama ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
+async function pingViaHeartbeatOllama(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getHeartbeatOllamaClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `heartbeat-ollama ping (${model})`,
     );
     return { ok: true };
   } catch (err) {
@@ -157,6 +177,24 @@ async function pingViaKimiApi(model: string): Promise<{ ok: true } | { ok: false
   }
 }
 
+async function pingViaHermes(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getHermesProxyClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `hermes ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 let _pollinationsClient: OpenAI | null = null;
 function getPollinationsClient(): OpenAI {
   if (!_pollinationsClient) {
@@ -198,9 +236,10 @@ let cachedCheapOpenRouterModel:  string | null = null;
 let cachedCheapOllamaModel:      string | null = null;
 let cachedCheapVeniceModel:      string | null = null;
 let cachedCheapPollinationsModel: string | null = null;
+let cachedCheapKimiApiModel:     string | null = null;
 const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
 const HEARTBEAT_CHEAP_ANTHROPIC_FALLBACK   = 'claude-haiku-4-5-20251001';
-const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-4o-mini';
+const HEARTBEAT_CHEAP_OPENROUTER_FALLBACK  = 'openai/gpt-5-nano';
 const HEARTBEAT_CHEAP_VENICE_FALLBACK      = 'zai-org-glm-5';
 
 // Preferred picks per provider, by reliability + cost. We pick the first one
@@ -220,6 +259,7 @@ const PREFERRED_ANTHROPIC = [
   'claude-3-5-haiku-20241022',
 ];
 const PREFERRED_OPENROUTER = [
+  'openai/gpt-5-nano',
   'openai/gpt-4o-mini',
   'anthropic/claude-3-haiku',
   'google/gemini-flash-1.5',
@@ -238,6 +278,7 @@ const PREFERRED_POLLINATIONS = [
   'openai',
 ];
 const HEARTBEAT_CHEAP_POLLINATIONS_FALLBACK = 'openai-fast';
+const PREFERRED_KIMI_API = ['kimi-for-coding'];
 
 function firstAvailable(provider: string, candidates: string[]): string | null {
   try {
@@ -296,9 +337,13 @@ export function clearHeartbeatModelCache(): void {
   cachedCheapOllamaModel = null;
   cachedCheapVeniceModel = null;
   cachedCheapPollinationsModel = null;
+  cachedCheapKimiApiModel = null;
 }
 
 function pickModelFor(agent: AgentRecord): string {
+  if (config.heartbeat.useOllamaProvider) {
+    return config.heartbeatOllama.model;
+  }
   if (agent.provider === 'openrouter' && config.heartbeat.openrouterViaVoidai) {
     return pickCheapModel('voidai');
   }
@@ -311,8 +356,16 @@ function pickModelFor(agent: AgentRecord): string {
   if (agent.provider === 'anthropic' || agent.provider === 'openrouter' || agent.provider === 'ollama') {
     return pickCheapModel(agent.provider);
   }
-  // openai, hermes, and any unknown provider ping via VoidAI directly.
-  return pickCheapModel('voidai');
+  if (agent.provider === 'kimi-api') {
+    if (cachedCheapKimiApiModel) return cachedCheapKimiApiModel;
+    cachedCheapKimiApiModel = firstAvailable('kimi-api', PREFERRED_KIMI_API) ?? config.kimiApi.model;
+    return cachedCheapKimiApiModel;
+  }
+  if (agent.provider === 'hermes') {
+    return config.hermes.model;  // e.g. grok-4.3 — single proxy model, no catalog needed
+  }
+  // openai, voidai, and any unknown provider ping via OpenRouter (gpt-5-nano).
+  return pickCheapModel('openrouter');
 }
 
 // Hard timeout per heartbeat ping so a hanging provider doesn't hold the
@@ -354,12 +407,18 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
   if (agent.provider === 'opencode') {
     return record(agent, 'skipped', Date.now() - t0, undefined, 'opencode-cli backend (subscription quota)');
   }
+  // Antigravity uses a managed OAuth token flow — no connection to keep warm.
+  if (agent.provider === 'antigravity') {
+    return record(agent, 'skipped', Date.now() - t0, undefined, 'antigravity (managed auth — no warmup needed)');
+  }
 
   const model = pickModelFor(agent);
 
   // ── Provider routing ──
   let result: { ok: true } | { ok: false; reason: string };
-  if (agent.provider === 'anthropic' && config.claude.backend === 'anthropic-api') {
+  if (config.heartbeat.useOllamaProvider) {
+    result = await pingViaHeartbeatOllama(model);
+  } else if (agent.provider === 'anthropic' && config.claude.backend === 'anthropic-api') {
     result = await pingViaAnthropic(model);
   } else if (agent.provider === 'venice') {
     result = await pingViaVenice(model);
@@ -367,14 +426,13 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
     result = await pingViaOpenRouter(model);
   } else if (agent.provider === 'kimi-api') {
     result = await pingViaKimiApi(model);
-  } else if (agent.provider === 'antigravity') {
-    const probe = await probeAntigravity();
-    result = probe.ok ? { ok: true } : { ok: false, reason: probe.error ?? 'probe failed' };
+  } else if (agent.provider === 'hermes') {
+    result = await pingViaHermes(model);
   } else if (agent.provider === 'ollama') {
     result = await pingViaOllama(model);
   } else {
-    // VoidAI direct ping — covers openai/hermes/unknown-provider agents.
-    result = await pingViaOpenAi(model);
+    // OpenRouter ping — covers openai/voidai and any unknown-provider agents (gpt-5-nano).
+    result = await pingViaOpenRouter(model);
   }
 
   const latencyMs = Date.now() - t0;
@@ -382,29 +440,23 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
 }
 
 function record(agent: AgentRecord, status: HeartbeatStatus, latencyMs: number, model?: string, reason?: string): HeartbeatResult {
-  // Persist on the agent row (best-effort; never throw upstream).
-  try {
-    getDb().prepare(`
-      UPDATE agents
-      SET last_heartbeat_at    = datetime('now'),
-          heartbeat_status     = ?,
-          heartbeat_latency_ms = ?
-      WHERE id = ?
-    `).run(status, latencyMs, agent.id);
-  } catch (err) {
-    logger.warn('heartbeat: persist failed', { agentId: agent.id, err: (err as Error).message });
-  }
-
-  // Consecutive-fail dampening: don't shout FAIL on a single transient timeout.
-  // Only log to hive_mind when we've crossed FAIL_THRESHOLD consecutive fails,
-  // and emit "recovered" only if we actually were in a failing streak.
+  // Consecutive-fail dampening — must run BEFORE the DB write so we know
+  // whether this is a transient blip or a sustained outage.
+  //
+  // Rule: only flip heartbeat_status → 'fail' in the DB once FAIL_THRESHOLD
+  // consecutive pings have failed. Transient single timeouts update the
+  // timestamp/latency only (preserving the prior 'ok'/'skipped' status) so
+  // the dashboard dot does NOT turn red on a one-off VoidAI cold-route timeout.
   const prevStreak = failStreaks.get(agent.id) ?? 0;
+  let suppressStatusWrite = false;
 
   if (status === 'fail') {
     const newStreak = prevStreak + 1;
     failStreaks.set(agent.id, newStreak);
-    // Only log on the threshold-crossing fail. Subsequent failures stay silent
-    // until streak ends; saves 100s of noise events on extended outages.
+    // Below threshold: keep the existing DB status; only update timestamp/latency.
+    if (newStreak < FAIL_THRESHOLD) suppressStatusWrite = true;
+    // Only log to hive_mind on the threshold-crossing fail. Subsequent failures
+    // stay silent until the streak ends; saves noise on extended outages.
     if (newStreak === FAIL_THRESHOLD) {
       try { logHive('agent_heartbeat', `heartbeat: ${agent.name}: FAIL (${newStreak} consecutive) — ${reason ?? 'unknown'} (${latencyMs}ms)`, agent.id, { status, latencyMs, reason, model, streak: newStreak }); } catch { /* best-effort */ }
     }
@@ -413,6 +465,30 @@ function record(agent: AgentRecord, status: HeartbeatStatus, latencyMs: number, 
       try { logHive('agent_heartbeat', `heartbeat: ${agent.name}: recovered after ${prevStreak} fails (${latencyMs}ms)`, agent.id, { status, latencyMs, model, prevStreak }); } catch { /* best-effort */ }
     }
     failStreaks.set(agent.id, 0);
+  }
+
+  // Persist on the agent row (best-effort; never throw upstream).
+  try {
+    if (suppressStatusWrite) {
+      // Transient fail (below threshold): update timestamp + latency only.
+      // heartbeat_status stays at its current value so the dot stays green/skipped.
+      getDb().prepare(`
+        UPDATE agents
+        SET last_heartbeat_at    = datetime('now'),
+            heartbeat_latency_ms = ?
+        WHERE id = ?
+      `).run(latencyMs, agent.id);
+    } else {
+      getDb().prepare(`
+        UPDATE agents
+        SET last_heartbeat_at    = datetime('now'),
+            heartbeat_status     = ?,
+            heartbeat_latency_ms = ?
+        WHERE id = ?
+      `).run(status, latencyMs, agent.id);
+    }
+  } catch (err) {
+    logger.warn('heartbeat: persist failed', { agentId: agent.id, err: (err as Error).message });
   }
 
   return {

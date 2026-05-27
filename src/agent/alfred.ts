@@ -12,6 +12,7 @@ import { getVeniceClient } from './venice-client';
 import { getOpenRouterClient } from './openrouter-client';
 import { getHermesProxyClient } from './hermes-proxy-client';
 import { getKimiApiClient } from './kimi-api-client';
+import { getLiteLlmClient } from './litellm-client';
 import { getAnthropicClient } from './anthropic-client';
 import {
   streamClaudeCliChat,
@@ -30,7 +31,7 @@ import {
 } from '../providers/opencode-cli';
 import { ingestExchangeAsync } from '../memory/memory-pipeline';
 import { prewarmAgentAsync } from '../system/heartbeat';
-import { buildMemoryContextBlock } from '../memory/memory-tools';
+import { buildMemoryContextBlock, prefetchMemoryContext } from '../memory/memory-tools';
 import { buildSecretsBlock } from './secretsBlock';
 import { renderSkillsForAgent } from '../skills/telemetry';
 import { listSkills } from '../skills/skill-loader';
@@ -248,6 +249,8 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getHermesProxyClient(), key: 'hermes', label: 'Hermes/Grok', defaultModel: config.hermes.model };
     case 'kimi-api':
       return { client: getKimiApiClient(),    key: 'kimi-api',   label: 'Kimi Code',   defaultModel: config.kimiApi.model };
+    case 'litellm':
+      return { client: getLiteLlmClient(),    key: 'litellm',    label: 'LiteLLM',     defaultModel: config.litellm.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
@@ -353,6 +356,31 @@ function getOrCreateAnthropicHistory(
 
 
 // ── Error classification ──────────────────────────────────────────────────────
+
+/** VoidAI → Claude CLI equivalent model mapping for automatic fallback. */
+const VOIDAI_TO_CLAUDE_FALLBACK: Record<string, string> = {
+  'claude-opus-4-6':          'claude-opus-4-7',
+  'claude-opus-4-7':          'claude-opus-4-7',
+  'claude-sonnet-4-6':        'claude-sonnet-4-6',
+  'claude-haiku-4-5':         'claude-haiku-4-5',
+  'claude-haiku-4-5-20251001': 'claude-haiku-4-5',
+};
+
+function getVoidAiClaudeFallback(model: string): string | null {
+  // Exact match first
+  if (VOIDAI_TO_CLAUDE_FALLBACK[model]) return VOIDAI_TO_CLAUDE_FALLBACK[model];
+  // Fuzzy match: any model that looks like a Claude model served through VoidAI
+  if (model.includes('opus'))   return 'claude-opus-4-7';
+  if (model.includes('sonnet')) return 'claude-sonnet-4-6';
+  if (model.includes('haiku'))  return 'claude-haiku-4-5';
+  return null;
+}
+
+/** Returns true when Claude CLI backend is ready and the resolved model maps. */
+function canFallbackToClaudeCli(resolvedModel: string): boolean {
+  if (config.claude.backend !== 'claude-cli') return false;
+  return !!getVoidAiClaudeFallback(resolvedModel);
+}
 
 /** Extracts structured diagnostics from an OpenAI/VoidAI SDK error. */
 function classifyApiError(err: unknown): {
@@ -533,6 +561,9 @@ async function chatStreamOpenAI(
     const inputTokens = history.reduce((sum, m) => sum + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
     const resolver = resolveProviderClient(agentRecord?.provider);
     const providerHint = resolver.key;
+    // Providers that output tool invocations as text content rather than
+    // structured tool_calls deltas in the OpenAI-compatible response.
+    const textToolCallProvider = resolver.key === 'ollama' || resolver.key === 'kimi-api';
     const generation = trace?.generation({
       name:      `completion-${iteration}`,
       model:     agentRecord?.model ?? resolver.defaultModel,
@@ -560,6 +591,15 @@ async function chatStreamOpenAI(
     while (!streamDone) {
       realInputTokens = null; realOutputTokens = null;
       textAccum = ''; reasoningAccum = ''; toolAcc = {}; finishReason = null;
+      // Text-tool-call peek buffer for providers that output tool invocations as
+      // text content (<tool_call>…</tool_call>) instead of structured tool_calls
+      // deltas (see `textToolCallProvider` above). We buffer the first
+      // OLLAMA_PEEK_LEN chars of content to decide: if it looks like a text-format
+      // tool call, keep buffering and suppress client streaming; otherwise flush
+      // the buffer and stream normally.
+      let ollamaPeekState: 'peek' | 'buffering' | 'streaming' = textToolCallProvider ? 'peek' : 'streaming';
+      const ollamaPeekBuf: string[] = [];
+      const OLLAMA_PEEK_LEN = 14; // enough to recognise '<tool_call', '[TOOL_CALL]', '[TOOL_CALLS]'
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       let stream: any;
@@ -607,6 +647,14 @@ async function chatStreamOpenAI(
             createParams.options = { num_ctx: config.ollama.numCtx };
           }
         }
+        if (resolver.key === 'hermes' && createParams.tools) {
+          // Grok/xAI rejects enum values that contain '/' (e.g. "c/c++", "objective-c/c++").
+          // Sanitize all tool schemas in place — remove the enum constraint entirely from
+          // any property whose enum array contains at least one '/' value. Dropping the
+          // constraint is safe: the model can still choose sensible values; it just won't
+          // be validated at the API layer.
+          createParams.tools = sanitizeToolSchemasForGrok(createParams.tools as ChatCompletionTool[]);
+        }
         stream = await llmClient.chat.completions.create(createParams as any);
       } catch (llmErr) {
         // Retry transient Ollama server errors (503 capacity, 502 bad gateway)
@@ -621,6 +669,41 @@ async function chatStreamOpenAI(
           await new Promise(r => setTimeout(r, config.ollama.retryBaseMs * (2 ** (ollamaAttempt - 1))));
           continue;
         }
+        // VoidAI → Claude CLI fallback for Claude-family models
+        if (
+          resolver.key === 'voidai' &&
+          canFallbackToClaudeCli(resolvedModel)
+        ) {
+          const fallbackModel = getVoidAiClaudeFallback(resolvedModel)!;
+          logger.warn(`VoidAI error — falling back to Claude CLI (${fallbackModel})`, { model: resolvedModel, error: (llmErr as Error).message.slice(0, 180) });
+          logHive('voidai_fallback', `VoidAI error → Claude CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+          // Fix: close the dangling Langfuse generation span before handing off.
+          generation?.end({ output: '[voidai_fallback]', metadata: { fallbackTo: 'claude-cli', fallbackModel } });
+          // Emit a route meta-event so the dashboard SSE stream knows the provider switched.
+          onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Claude CLI', confidence: 1, reason: `VoidAI error → fallback (${fallbackModel})`, manual: false } });
+          // Await Claude CLI instead of returning so we can properly close the run.
+          // chatStreamClaudeCli receives activeRunId → ownsRun=false inside it, so we
+          // must call endRun here after it resolves (or errors).
+          try {
+            await chatStreamClaudeCli(
+              userMessage,
+              sessionId,
+              onChunk,
+              systemPrompt,
+              agentId,
+              onMeta,
+              extraSystemContext,
+              activeRunId,
+              true,
+            );
+          } catch (fallbackErr) {
+            if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+            throw fallbackErr;
+          }
+          if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+          return;
+        }
+
         const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
         const providerLabel = resolver.label;
         const summary = `${providerLabel} error${httpStatus ? ` HTTP ${httpStatus}` : ''} (${resolvedModel}): ${llmErrMsg.slice(0, 180)}`;
@@ -646,8 +729,32 @@ async function chatStreamOpenAI(
 
           const textDelta = choice?.delta?.content ?? '';
           if (textDelta) {
-            await onChunk(textDelta);
             textAccum += textDelta;
+            if (ollamaPeekState === 'streaming') {
+              // Even while streaming regular prose, watch for a tool-call marker
+              // appearing mid-response (MiniMax mixes text then [TOOL_CALL] in one turn).
+              // The moment we see one, stop streaming subsequent chunks.
+              if (/\[TOOL_CALL\]|<tool_call/i.test(textAccum)) {
+                ollamaPeekState = 'buffering';
+                // Don't emit the current delta — it already contains the marker start
+              } else {
+                // Non-blocking emit so fast providers don't micro-stall.
+                Promise.resolve(onChunk(textDelta)).catch(() => {});
+              }
+            } else if (ollamaPeekState === 'peek') {
+              ollamaPeekBuf.push(textDelta);
+              const trimmed = textAccum.trimStart();
+              if (trimmed.length >= OLLAMA_PEEK_LEN) {
+                if (trimmed.startsWith('<tool_call') || /^\[TOOL_CALLS?\]/i.test(trimmed)) {
+                  ollamaPeekState = 'buffering'; // suppress: text-format tool call incoming
+                } else {
+                  ollamaPeekState = 'streaming'; // not a tool call — flush peek buffer and continue streaming
+                  for (const bc of ollamaPeekBuf) await onChunk(bc);
+                  ollamaPeekBuf.length = 0;
+                }
+              }
+            }
+            // else 'buffering': accumulate without streaming to suppress tool-call JSON noise
           }
 
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -666,15 +773,65 @@ async function chatStreamOpenAI(
           }
         }
         streamDone = true;
+        // Flush any peeked-but-not-yet-streamed Ollama chunks. This handles:
+        //  - Very short responses that never reached OLLAMA_PEEK_LEN chars (still in 'peek').
+        //  - Cases where 'streaming' was decided but the buffer wasn't fully flushed.
+        // If we ended up in 'buffering' mode the content is a text-format tool call
+        // and will be handled by the normalization block below — do NOT flush it.
+        if (ollamaPeekBuf.length > 0 && ollamaPeekState !== 'buffering') {
+          for (const bc of ollamaPeekBuf) await onChunk(bc);
+          ollamaPeekBuf.length = 0;
+        }
       } catch (streamErr) {
         const msg = streamErr instanceof Error ? streamErr.message : '';
         if (resolver.key === 'ollama' && msg === 'Premature close' && ollamaAttempt < ollamaMaxRetries) {
           ollamaAttempt++;
           logger.warn('Ollama premature close, retrying', { attempt: ollamaAttempt, of: ollamaMaxRetries, model: resolvedModel });
           await new Promise(r => setTimeout(r, config.ollama.retryBaseMs * (2 ** (ollamaAttempt - 1))));
+        } else if (resolver.key === 'voidai' && canFallbackToClaudeCli(resolvedModel)) {
+          // VoidAI dropped the stream mid-response — apply the same Claude CLI
+          // fallback as for create() errors. The partial textAccum is discarded;
+          // Claude CLI starts a fresh response from the full prompt.
+          const fallbackModel = getVoidAiClaudeFallback(resolvedModel)!;
+          logger.warn(`VoidAI stream error — falling back to Claude CLI (${fallbackModel})`, { model: resolvedModel, error: msg.slice(0, 180) });
+          logHive('voidai_fallback', `VoidAI stream error → Claude CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+          generation?.end({ output: '[voidai_stream_fallback]', metadata: { fallbackTo: 'claude-cli', fallbackModel } });
+          onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Claude CLI', confidence: 1, reason: `VoidAI stream error → fallback (${fallbackModel})`, manual: false } });
+          try {
+            await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+          } catch (fallbackErr) {
+            if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+            throw fallbackErr;
+          }
+          if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+          return;
         } else {
           throw streamErr;
         }
+      }
+    }
+
+    // ── Text-format tool call normalization (Ollama / kimi-api) ─────────────
+    // Models like minimax-m2.7:cloud (Ollama) and kimi-k2 (kimi-api) emit tool
+    // invocations as text content (<tool_call>JSON</tool_call> or [TOOL_CALLS][…])
+    // instead of structured tool_calls in the OpenAI-compatible response.
+    // finishReason arrives as 'stop', toolAcc is empty, and textAccum holds the
+    // raw tool-call text. Detect this pattern and synthesize toolAcc entries so
+    // the execution block below handles them identically to structured calls.
+    // Clear textAccum so the raw JSON is never saved to history as an assistant message.
+    if (textToolCallProvider && textAccum && Object.keys(toolAcc).length === 0 && tools.length > 0) {
+      const textCalls = parseOllamaTextToolCalls(textAccum);
+      if (textCalls.length > 0) {
+        logger.info('Text-format tool calls detected, normalizing', { provider: resolver.key,
+          count: textCalls.length,
+          model: resolvedModel,
+          names: textCalls.map(tc => tc.name),
+        });
+        textCalls.forEach((tc, idx) => {
+          toolAcc[idx] = { id: randomId(), name: tc.name, args: JSON.stringify(tc.arguments) };
+        });
+        finishReason = 'tool_calls';
+        textAccum = '';
       }
     }
 
@@ -701,30 +858,38 @@ async function chatStreamOpenAI(
       };
       history.push(assistantMsg);
 
-      // Execute each tool and add results
-      for (const tc of toolCalls) {
-        logger.info('Executing tool call', { name: tc.function.name });
-        logHive('tool_start', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments.slice(0, 200) }, activeRunId);
-        const toolStart = Date.now();
-        let result: string;
-        try {
-          result = (await isComposioTool(tc.function.name, toolCtx))
-            ? await dispatchComposioTool(tc.function.name, tc.function.arguments, toolCtx)
-            : await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx);
-        } catch (toolErr) {
-          const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
-          logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
-          result = JSON.stringify({ ok: false, error: toolErrMsg });
-        }
-        logToolSpan(trace, tc.function.name, tc.function.arguments, result, Date.now() - toolStart);
-        logHive('tool_end', `Tool end: ${tc.function.name}`, agentId, { tool: tc.function.name, durationMs: Date.now() - toolStart }, activeRunId);
-        const truncatedResult = result.length > MAX_TOOL_RESULT_CHARS
-          ? result.slice(0, MAX_TOOL_RESULT_CHARS) + '\n[...truncated]'
-          : result;
+      // Execute tools in parallel where safe — order in history is still
+      // preserved because we map by index and sort by original order.
+      const toolResults = await Promise.all(
+        toolCalls.map(async (tc, idx) => {
+          logger.info('Executing tool call', { name: tc.function.name });
+          logHive('tool_start', `Tool call: ${tc.function.name}`, agentId, { tool: tc.function.name, args: tc.function.arguments.slice(0, 200) }, activeRunId);
+          const toolStart = Date.now();
+          let result: string;
+          try {
+            result = (await isComposioTool(tc.function.name, toolCtx))
+              ? await dispatchComposioTool(tc.function.name, tc.function.arguments, toolCtx)
+              : await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx);
+          } catch (toolErr) {
+            const toolErrMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+            logHive('tool_error', `Tool error: ${tc.function.name}: ${toolErrMsg.slice(0, 200)}`, agentId, { tool: tc.function.name, error: toolErrMsg }, activeRunId);
+            result = JSON.stringify({ ok: false, error: toolErrMsg });
+          }
+          logToolSpan(trace, tc.function.name, tc.function.arguments, result, Date.now() - toolStart);
+          logHive('tool_end', `Tool end: ${tc.function.name}`, agentId, { tool: tc.function.name, durationMs: Date.now() - toolStart }, activeRunId);
+          const truncatedResult = result.length > MAX_TOOL_RESULT_CHARS
+            ? result.slice(0, MAX_TOOL_RESULT_CHARS) + '\n[...truncated]'
+            : result;
+          return { idx, tc, result: truncatedResult };
+        })
+      );
+
+      // Push tool results back to history in original order.
+      for (const { tc, result } of toolResults.sort((a, b) => a.idx - b.idx)) {
         const toolMsg: ChatCompletionToolMessageParam = {
           role:         'tool',
           tool_call_id: tc.id,
-          content:      truncatedResult,
+          content:      result,
         };
         history.push(toolMsg);
       }
@@ -1067,6 +1232,36 @@ function anthropicHistoryToTurns(history: Anthropic.Messages.MessageParam[]): Hi
 }
 
 /**
+ * Grok/xAI rejects JSON Schema enum values that contain '/'.
+ * Deep-clone the tool list and strip the `enum` constraint from any property
+ * whose enum array includes at least one string value with '/'.
+ * The model can still choose sensible values; it just isn't validated at the wire.
+ */
+function sanitizeToolSchemasForGrok(tools: ChatCompletionTool[]): ChatCompletionTool[] {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function scrubSchema(schema: any): any {
+    if (!schema || typeof schema !== 'object') return schema;
+    if (Array.isArray(schema)) return schema.map(scrubSchema);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(schema)) {
+      if (k === 'enum' && Array.isArray(v) && v.some((e: unknown) => typeof e === 'string' && e.includes('/'))) {
+        // Drop the enum constraint entirely — Grok can't handle '/' in values.
+        continue;
+      }
+      out[k] = scrubSchema(v);
+    }
+    return out;
+  }
+  return tools.map(t => ({
+    ...t,
+    function: {
+      ...t.function,
+      parameters: scrubSchema(t.function.parameters),
+    },
+  }));
+}
+
+/**
  * Scan history for any assistant+tool_calls message whose tool-result responses
  * are incomplete (one or more tool_call_ids have no matching `tool` message).
  * Removes the offending assistant message AND any partial tool results that follow
@@ -1242,7 +1437,10 @@ async function chatStreamClaudeCli(
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
-  if (agentRecord) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
+  // suppressUserMessage=true means the caller (chatStreamOpenAI fallback path) already
+  // drained the inbox before the VoidAI call failed — don't drain a second time or the
+  // model will see an empty inbox and the messages are permanently lost.
+  if (agentRecord && !suppressUserMessage) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
 
   // Append declared skills (tier-shaped — see skills/telemetry.ts).
   const skillsBlock = renderSkillsForAgent({
@@ -1294,6 +1492,7 @@ async function chatStreamClaudeCli(
         model,
         agentId,
         execEnabled:  !!agentRecord?.exec_enabled,
+        maxTurns:     null,   // unlimited — null/undefined both mean no cap
         onUsage:      (u) => {
           if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
           if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
@@ -1330,7 +1529,11 @@ async function chatStreamClaudeCli(
     }
   }
 
-  history.push({ role: 'user',      content: userMessage });
+  // Guard the user-message history push: when called from the VoidAI fallback path,
+  // suppressUserMessage=true means getOrCreateAnthropicHistory() already restored
+  // user_N from the DB. Pushing it again would create a duplicate [user, user]
+  // sequence that the Anthropic API rejects as HTTP 400.
+  if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: textAccum });
   saveMessage(sessionId, 'assistant', textAccum, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
@@ -1345,7 +1548,11 @@ async function chatStreamClaudeCli(
     session_id:    sessionId,
   });
   bumpRunTokens(activeRunId, realInputTokens ?? estimateTokens(finalSystemPrompt + userMessage), realOutputTokens ?? estimateTokens(textAccum));
-  if (!suppressUserMessage) ingestExchangeAsync({
+  // Always ingest regardless of suppressUserMessage — the flag only prevents a
+  // duplicate DB write for the user message; the memory pipeline should always
+  // see the completed exchange (the user message is already in the DB from the
+  // chatStreamOpenAI path that invoked the fallback).
+  ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
     agent_name:     agentRecord?.name,
@@ -1355,6 +1562,23 @@ async function chatStreamClaudeCli(
   });
   if (ownsRun) {
     endRun(activeRunId, { status: 'done', final_output: textAccum });
+  }
+  // Skill telemetry and user profiling — not gated on ownsRun because the
+  // data is always useful regardless of who started the run.
+  if (textAccum) {
+    SkillForge.evaluate({
+      sessionId,
+      agentId,
+      userText:      userMessage,
+      assistantText: textAccum,
+      toolCallCount: 0,
+    }).catch(() => {});
+    updateUserProfile({
+      sessionId,
+      agentId,
+      userText:      userMessage,
+      assistantText: textAccum,
+    }).catch(() => {});
   }
 }
 
@@ -1764,6 +1988,10 @@ export async function chatStream(
   suppressUserMessage?: boolean,
 ): Promise<void> {
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
+
+  // Kick memory retrieval in parallel so it overlaps with routing / provider setup.
+  prefetchMemoryContext({ query: userMessage, agentId, limit: 5 });
+
   // Reject stale agents on removed providers — don't silently fall through to OpenAI
   const DEPRECATED_PROVIDERS = ['gemini', 'gemini-api', 'kilo', 'kimi'] as const;
   if (agentRecord?.provider && (DEPRECATED_PROVIDERS as readonly string[]).includes(agentRecord.provider)) {
@@ -1792,7 +2020,11 @@ export async function chatStream(
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on antigravity path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamAntigravity(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+    // Route through OpenCode CLI — it has the full antigravity plugin (auth,
+    // headers, fingerprinting, quota fallback) already working. The agent's
+    // model (e.g. "gemini-3-pro-high") is passed as --model to opencode which
+    // resolves it via the antigravity plugin automatically.
+    return chatStreamOpencodeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
   }
   if (agentRecord?.provider === 'opencode') {
     if (attachments && attachments.length > 0) {
@@ -2209,6 +2441,108 @@ export function clearHistory(sessionId: string, agentId?: string): void {
       if (key.startsWith(sessionId)) sessionHistoriesAnthropic.delete(key);
     }
   }
+}
+
+interface TextFormatToolCall {
+  name: string;
+  arguments: Record<string, unknown>;
+}
+
+/**
+ * Parse text-format tool call invocations emitted by Ollama models that don't
+ * produce structured tool_calls deltas in the OpenAI-compatible response.
+ *
+ * Supported formats:
+ *  1. Gemma:    <tool_call>{"name":"fn","arguments":{…}}</tool_call>
+ *  2. Mistral:  [TOOL_CALLS] [{"name":"fn","arguments":{…}}]
+ *  3. MiniMax:  [TOOL_CALL]\n{tool => "fn", args => {…}}\n[/TOOL_CALL]
+ *
+ * Returns an empty array when the text doesn't match any known format.
+ */
+function parseOllamaTextToolCalls(text: string): TextFormatToolCall[] {
+  const calls: TextFormatToolCall[] = [];
+
+  // Format 1: <tool_call>…</tool_call> (Gemma 2/3/4, some Llama variants)
+  const gemmaRe = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/g;
+  let m: RegExpExecArray | null;
+  while ((m = gemmaRe.exec(text)) !== null) {
+    try {
+      const p = JSON.parse(m[1]) as Record<string, unknown>;
+      if (p && typeof p.name === 'string') {
+        calls.push({
+          name:      p.name,
+          arguments: (p.arguments ?? p.args ?? {}) as Record<string, unknown>,
+        });
+      }
+    } catch { /* malformed JSON — skip this call */ }
+  }
+  if (calls.length > 0) return calls;
+
+  // Format 2: [TOOL_CALLS] [{…}] (Mistral / Hermes instruct)
+  const hermesM = /\[TOOL_CALLS\]\s*(\[[\s\S]+?\])/i.exec(text);
+  if (hermesM) {
+    try {
+      const arr = JSON.parse(hermesM[1]) as unknown[];
+      for (const item of arr) {
+        const p = item as Record<string, unknown>;
+        if (p && typeof p.name === 'string') {
+          calls.push({
+            name:      p.name,
+            arguments: (p.arguments ?? p.args ?? {}) as Record<string, unknown>,
+          });
+        }
+      }
+    } catch { /* malformed JSON — skip */ }
+  }
+  if (calls.length > 0) return calls;
+
+  // Format 3: [TOOL_CALL]\n{tool => "fn", args => {…}}\n[/TOOL_CALL]  (MiniMax)
+  // Args content may be valid JSON, key:value pairs, or positional text lines.
+  // Use brace-depth counting to find the true end of the args block without
+  // being fooled by nested {} inside string values.
+  const minimaxRe = /\[TOOL_CALL\]\s*([\s\S]*?)\s*\[\/TOOL_CALL\]/gi;
+  while ((m = minimaxRe.exec(text)) !== null) {
+    const block = m[1].trim();
+    const nameM = /tool\s*=>\s*"([^"]+)"/.exec(block);
+    if (!nameM) continue;
+    const toolName = nameM[1];
+
+    // Find the opening brace of the args value
+    const argsIdx = block.indexOf('args =>');
+    let args: Record<string, unknown> = {};
+    if (argsIdx !== -1) {
+      const braceOpen = block.indexOf('{', argsIdx + 7);
+      if (braceOpen !== -1) {
+        // Walk forward with brace depth counting to find the matching close
+        let depth = 1;
+        let i = braceOpen + 1;
+        while (i < block.length && depth > 0) {
+          if (block[i] === '{') depth++;
+          else if (block[i] === '}') depth--;
+          i++;
+        }
+        const argsContent = block.slice(braceOpen + 1, i - 1).trim();
+        if (argsContent) {
+          try {
+            // Most MiniMax args are already valid JSON key-value pairs
+            args = JSON.parse('{' + argsContent + '}') as Record<string, unknown>;
+          } catch {
+            // Positional (non-JSON) lines — extract as ordered string values.
+            // Callers that need named params will get an empty object; the tool
+            // will return a validation error the model can correct on retry.
+            const lines = argsContent.split('\n').map(l => l.trim()).filter(Boolean);
+            if (lines.length > 0) {
+              // Best-effort: pass lines as `args` array so at least the values
+              // reach the tool (run_skill_script accepts an `args` string[]).
+              args = { args: lines };
+            }
+          }
+        }
+      }
+    }
+    calls.push({ name: toolName, arguments: args });
+  }
+  return calls;
 }
 
 function randomId(): string {

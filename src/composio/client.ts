@@ -275,11 +275,12 @@ export async function getComposioMcp(
       // workbench.enable=false: we already have our own sandbox/exec story.
       // Disabling cuts ~3 noise tools from every session.
       //
-      // preload.tools='all' (SDK 0.10.0+): instead of the agent having to
-      // call COMPOSIO_SEARCH_TOOLS → COMPOSIO_MULTI_EXECUTE_TOOL for every
-      // operation, the actual toolkit tools (e.g. GOOGLESHEETS_SEARCH_SPREADSHEETS)
-      // get loaded directly into MCP tools/list. Agents can name them directly.
-      // Requires a positive toolkit filter, which we already enforce above.
+      // Lazy-loading mode: we do NOT preload.app-tools. The MCP surface only
+      // exposes the meta-tools (COMPOSIO_SEARCH_TOOLS, COMPOSIO_MULTI_EXECUTE_TOOL).
+      // When an agent needs a specific app action it calls SEARCH first, then
+      // MULTI_EXECUTE with the tool name Composio returned. This keeps the
+      // LLM tool list tiny (~2 tools instead of 40+) and avoids a heavy
+      // mcpListTools round-trip on every session use.
       const callbackUrl = buildCallbackUrl();
       const buildCfg = (cAccounts: Record<string, string[]>) => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -291,7 +292,6 @@ export async function getComposioMcp(
         };
         if (scopedToolkits.length > 0) {
           cfg.toolkits = scopedToolkits;
-          cfg.preload  = { tools: 'all' };
         }
         if (Object.keys(cAccounts).length > 0) {
           cfg.connectedAccounts = cAccounts;

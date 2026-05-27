@@ -1,5 +1,5 @@
-// Vector embeddings for memory_index. Uses the existing OpenAI client
-// (which routes to whichever base URL is configured — VoidAI or direct).
+// Vector embeddings for memory_index. Routes to OpenAI directly when
+// OPENAI_API_KEY is set; otherwise uses the existing VoidAI-compatible client.
 //
 // Storage: Float32Array packed as a BLOB on memory_index.embedding. A 1536-dim
 // vector is 6 KB per row. SQLite handles BLOBs natively — no extension, no
@@ -7,9 +7,27 @@
 // over the candidate set; for our scale (sub-10k memories per user) this is
 // 0.5-2s per query and fine. If/when we cross 50k, drop in `sqlite-vec`.
 
+import OpenAI from 'openai';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { getBgClient } from '../agent/openai-client';
+
+let openaiClient: OpenAI | null = null;
+
+/** Returns an OpenAI-compatible client for embeddings. */
+function getEmbedClient(): any {
+  if (config.embeddings.provider === 'openai') {
+    if (!openaiClient) {
+      openaiClient = new OpenAI({
+        apiKey: config.embeddings.apiKey,
+        baseURL: config.embeddings.baseURL,
+        maxRetries: 0,
+      });
+    }
+    return openaiClient;
+  }
+  return getBgClient();
+}
 
 /**
  * Embed a string into a Float32 vector. Returns null when:
@@ -28,7 +46,7 @@ export async function embedText(text: string): Promise<{ vector: Float32Array; m
   const model = config.embeddings.model;
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res = await (getBgClient() as any).embeddings.create({
+    const res = await (getEmbedClient() as any).embeddings.create({
       model,
       input: trimmed,
     });

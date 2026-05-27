@@ -122,6 +122,8 @@ function mapAgent(a) {
             ? 'Kimi Code API'
             : a.provider === 'openrouter'
               ? 'OpenRouter'
+      : a.provider === 'litellm'
+        ? 'LiteLLM'
       : a.provider === 'mcp'
         ? 'MCP-backed'
         : 'VoidAI';
@@ -350,65 +352,62 @@ function mapStatus(status) {
   };
 }
 
-async function refreshAll() {
-  const calls = [
-    ['agents',     '/api/agents'],
-    ['sessions',   '/api/sessions'],
-    ['tasks',      '/api/tasks'],
-    ['memory',     '/api/memory/index?limit=500'],
-    ['hive',       '/api/hive?limit=120'],
-    ['comms',      '/api/agent-messages?limit=80'],
-    ['commsNotes', '/api/comms/notes?limit=80'],
-    ['logs',       '/api/logs'],
-    ['status',     '/api/status'],
-    ['core',       '/api/core/status'],
-    ['claude',     '/api/claude/status'],
-    ['providers',  '/api/providers'],
-    ['models',     '/api/models'],
-    ['spend',      '/api/models/spend'],
-    ['memHive',    '/api/memory/hive?limit=40'],
-    ['memStats',   '/api/memory/index/stats'],
-    ['vaultTree',  '/api/vault/tree'],
-    ['config',     '/api/config'],
-    ['areas',      '/api/areas'],
-    ['heartbeat',  '/api/heartbeat/status'],
-    ['mcpServers', '/api/mcp/servers'],
-    ['projects',   '/api/projects'],
-    ['skills',       '/api/skills?full=1'],
-    ['analystAlerts','/api/analyst/alerts?limit=20'],
-    ['notifications','/api/notifications?limit=80'],
-    ['dreamHistory', '/api/dream/history'],
-    ['dreamStatus',  '/api/dream/status'],
-    // New analytics endpoints for system health tracking
-    ['healthStats',  '/api/analytics/health'],
-    ['sparkline',    '/api/analytics/sparkline'],
-    ['topTools',     '/api/analytics/tools'],
-    ['heatmap',      '/api/analytics/heatmap'],
-    ['providerUsage', '/api/analytics/usage?hours=1'],
-    ['recentErrors', '/api/analytics/errors?limit=50'],
-    ['healthSummary',  '/api/health/summary'],
-    ['downtimeEvents', '/api/health/downtime?days=7'],
-    ['uptimeTimeline', '/api/health/timeline?days=7'],
-  ];
-  // Use Promise.allSettled so a single hanging or rejected endpoint doesn't
-  // stall the whole tick. (Promise.all + per-promise .catch should also be
-  // safe, but allSettled makes the guarantee explicit and aligns with the
-  // per-fetch timeout above.)
-  const settled = await Promise.allSettled(
-    calls.map(([k, url]) => window.NC_API.get(url).then(d => [k, d]).catch(err => { console.warn(`[NC_LIVE] ${k}:`, err.message); return [k, null]; }))
-  );
-  const r = Object.fromEntries(settled.map((s, i) => s.status === 'fulfilled' ? s.value : [calls[i][0], null]));
-  // Surface a quick summary in the console so we can see what loaded.
-  const loaded = Object.entries(r).filter(([, v]) => v != null).map(([k]) => k);
-  const failed = Object.entries(r).filter(([, v]) => v == null).map(([k]) => k);
-  if (failed.length) console.warn('[NC_LIVE] tick:', loaded.length, 'loaded,', failed.length, 'failed →', failed.join(','));
+// ── All endpoints split into two priority tiers ────────────────────────────
+//
+// PRIMARY — small, fast queries that power the sidebar, overview, and agent
+// list. These resolve quickly (<200 ms on a local server) and are applied as
+// a first wave so the UI drops the "BOOTING" state almost instantly.
+//
+// SECONDARY — heavier aggregations (analytics, health timelines, 500-row
+// memory index, vault tree…). Started at the same moment but their results
+// are applied in a second wave after the fast-path tick fires.
 
-  window.NC_DATA.LIVE_META = {
-    refreshedAt: Date.now(),
-    loaded,
-    failed,
-  };
+const _PRIMARY_CALLS = [
+  ['status',        '/api/status'],
+  ['core',          '/api/core/status'],
+  ['agents',        '/api/agents'],
+  ['sessions',      '/api/sessions'],
+  ['tasks',         '/api/tasks'],
+  ['hive',          '/api/hive?limit=120'],
+  ['claude',        '/api/claude/status'],
+  ['notifications', '/api/notifications?limit=80'],
+];
 
+const _SECONDARY_CALLS = [
+  ['memory',        '/api/memory/index?limit=500'],
+  ['comms',         '/api/agent-messages?limit=80'],
+  ['commsNotes',    '/api/comms/notes?limit=80'],
+  ['logs',          '/api/logs'],
+  ['providers',     '/api/providers'],
+  ['models',        '/api/models'],
+  ['spend',         '/api/models/spend'],
+  ['memHive',       '/api/memory/hive?limit=40'],
+  ['memStats',      '/api/memory/index/stats'],
+  ['vaultTree',     '/api/vault/tree'],
+  ['config',        '/api/config'],
+  ['areas',         '/api/areas'],
+  ['heartbeat',     '/api/heartbeat/status'],
+  ['mcpServers',    '/api/mcp/servers'],
+  ['projects',      '/api/projects'],
+  ['skills',        '/api/skills?full=1'],
+  ['analystAlerts', '/api/analyst/alerts?limit=20'],
+  ['dreamHistory',  '/api/dream/history'],
+  ['dreamStatus',   '/api/dream/status'],
+  ['healthStats',   '/api/analytics/health'],
+  ['sparkline',     '/api/analytics/sparkline'],
+  ['topTools',      '/api/analytics/tools'],
+  ['heatmap',       '/api/analytics/heatmap'],
+  ['providerUsage', '/api/analytics/usage?hours=1'],
+  ['recentErrors',  '/api/analytics/errors?limit=50'],
+  ['healthSummary', '/api/health/summary'],
+  ['downtimeEvents','/api/health/downtime?days=7'],
+  ['uptimeTimeline','/api/health/timeline?days=7'],
+];
+
+// ── applyResults — mutates window.NC_DATA from a partial or full result map ─
+// Safe to call twice: first with primary keys only, then with merged full map.
+
+function applyResults(r) {
   if (r.providerUsage) {
     window.NC_DATA.USAGE = r.providerUsage;
   }
@@ -607,7 +606,6 @@ async function refreshAll() {
 
   // ── ANALYTICS (synthesized from real spend + agent + memory data + health stats) ──
   if (r.spend) {
-    const top = (r.spend.byTier || []).map(t => ({ name: t.tier?.toUpperCase() || '—', share: 0 }));
     const lh = r.spend.lastHour || { total_tokens: 0, est_cost_usd: 0, call_count: 0 };
     const totalTokens = lh.total_tokens || 1;
     const providerColors = {
@@ -631,6 +629,7 @@ async function refreshAll() {
       'kimi-api':  'Kimi Code API',
       openrouter:  'OpenRouter',
       ollama:      'Ollama',
+      litellm:     'LiteLLM',
     };
     const puRows = r.providerUsage?.byProvider ?? [];
     const puTotal = puRows.reduce((s, p) => s + p.total_tokens, 1);
@@ -645,22 +644,22 @@ async function refreshAll() {
           share: t.total_tokens / totalTokens,
           color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--neon-2)' : 'var(--neon)',
         }));
-    
+
     // Build message sparkline from real data
-    const sparklineData = Array.isArray(r.sparkline) 
+    const sparklineData = Array.isArray(r.sparkline)
       ? r.sparkline.map(d => d.count)
       : window.NC_DATA.ANALYTICS?.msgs || [];
-    
+
     // Build top tools from real data
-    const topToolsData = Array.isArray(r.topTools) 
+    const topToolsData = Array.isArray(r.topTools)
       ? r.topTools.map(t => ({ name: t.tool, count: t.count }))
       : window.NC_DATA.ANALYTICS?.topTools || [];
-    
+
     // Build heatmap from real data
     const heatmapData = Array.isArray(r.heatmap)
       ? r.heatmap.map(h => ({ day: h.dayOfWeek, hour: h.hour, count: h.count }))
       : window.NC_DATA.ANALYTICS?.heatmap || [];
-    
+
     window.NC_DATA.ANALYTICS = {
       ...window.NC_DATA.ANALYTICS,
       msgs: sparklineData,
@@ -672,32 +671,31 @@ async function refreshAll() {
         fail:  (r.tasks || []).filter(t => t.status === 'failed').length,
         retry: 0,
       },
-      c429:        r.claude?.throttled1h || 0,
+      c429:          r.claude?.throttled1h || 0,
       providerSplit: providerSplit.length ? providerSplit : window.NC_DATA.ANALYTICS.providerSplit,
-      memoryWrites: r.memStats?.lastDay || 0,
-      vaultSyncs:   r.memStats?.lastHour || 0,
-      spawned:      window.NC_DATA.AGENTS.filter(a => a.temp).length,
-      estCostUsd:   lh.est_cost_usd,
-      callCount:    lh.call_count,
+      memoryWrites:  r.memStats?.lastDay  || 0,
+      vaultSyncs:    r.memStats?.lastHour || 0,
+      spawned:       window.NC_DATA.AGENTS.filter(a => a.temp).length,
+      estCostUsd:    lh.est_cost_usd,
+      callCount:     lh.call_count,
     };
   }
 
   // ── SYSTEM HEALTH STATS (errors, disconnects, restarts) ──
   if (r.healthStats) {
     window.NC_DATA.HEALTH_STATS = r.healthStats;
-    // Merge health stats into analytics for display
     window.NC_DATA.ANALYTICS = {
       ...window.NC_DATA.ANALYTICS,
-      serverErrors24h:   r.healthStats.server_errors_24h || 0,
-      discordConnects:   r.healthStats.discord_connects || 0,
-      discordErrors24h:  r.healthStats.discord_errors_24h || 0,
-      discordRestarts:   r.healthStats.discord_restarts || 0,
-      heartbeatOkRate:   r.healthStats.heartbeat_ok_rate ?? 100,
-      logErrors24h:      r.healthStats.log_errors_24h || 0,
-      logWarnings24h:    r.healthStats.log_warnings_24h || 0,
-      errorsBySource:    r.healthStats.errors_by_source || [],
-      discordEvents:     r.healthStats.discord_events || [],
-      heartbeatHistory:  r.healthStats.heartbeat_history || [],
+      serverErrors24h:  r.healthStats.server_errors_24h || 0,
+      discordConnects:  r.healthStats.discord_connects  || 0,
+      discordErrors24h: r.healthStats.discord_errors_24h || 0,
+      discordRestarts:  r.healthStats.discord_restarts  || 0,
+      heartbeatOkRate:  r.healthStats.heartbeat_ok_rate ?? 100,
+      logErrors24h:     r.healthStats.log_errors_24h    || 0,
+      logWarnings24h:   r.healthStats.log_warnings_24h  || 0,
+      errorsBySource:   r.healthStats.errors_by_source  || [],
+      discordEvents:    r.healthStats.discord_events     || [],
+      heartbeatHistory: r.healthStats.heartbeat_history  || [],
     };
   }
 
@@ -719,7 +717,50 @@ async function refreshAll() {
   if (Array.isArray(r.analystAlerts)) {
     window.NC_DATA.ANALYST_ALERTS = r.analystAlerts;
   }
+}
 
+// ── Two-phase refresh ──────────────────────────────────────────────────────
+// All fetches fire simultaneously. When the fast PRIMARY_CALLS settle we
+// immediately apply their results and dispatch an early nc-data-tick so the
+// sidebar stops showing "BOOTING" within ~200 ms. The heavier secondary calls
+// (analytics, memory index, health timelines…) apply in a second wave.
+
+async function refreshAll() {
+  // Helper: fetch one endpoint, return [key, data|null]
+  async function fetchOne([k, url]) {
+    try { return [k, await window.NC_API.get(url)]; }
+    catch (err) { console.warn(`[NC_LIVE] ${k}:`, err.message); return [k, null]; }
+  }
+
+  // Kick off ALL fetches simultaneously so secondary ones don't wait for primary.
+  const primaryPromises   = _PRIMARY_CALLS.map(fetchOne);
+  const secondaryPromises = _SECONDARY_CALLS.map(fetchOne);
+
+  // ── Wave 1: fast-path ──────────────────────────────────────────────────
+  const primarySettled = await Promise.allSettled(primaryPromises);
+  const r1 = Object.fromEntries(
+    primarySettled.map((s, i) => s.status === 'fulfilled' ? s.value : [_PRIMARY_CALLS[i][0], null])
+  );
+
+  applyResults(r1);
+  window.NC_DATA.LIVE_META = { refreshedAt: Date.now(), loaded: Object.keys(r1).filter(k => r1[k] != null), failed: [], partial: true };
+  window.NC_LAST_REFRESH = Date.now();
+  window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH, partial: true } }));
+
+  // ── Wave 2: full dataset ───────────────────────────────────────────────
+  const secondarySettled = await Promise.allSettled(secondaryPromises);
+  const r2 = Object.fromEntries(
+    secondarySettled.map((s, i) => s.status === 'fulfilled' ? s.value : [_SECONDARY_CALLS[i][0], null])
+  );
+
+  const r = { ...r1, ...r2 };
+  applyResults(r);
+
+  const loaded = Object.entries(r).filter(([, v]) => v != null).map(([k]) => k);
+  const failed = Object.entries(r).filter(([, v]) => v == null).map(([k]) => k);
+  if (failed.length) console.warn('[NC_LIVE] tick:', loaded.length, 'loaded,', failed.length, 'failed →', failed.join(','));
+
+  window.NC_DATA.LIVE_META = { refreshedAt: Date.now(), loaded, failed };
   window.NC_LAST_REFRESH = Date.now();
   lastError = null;
   window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH } }));

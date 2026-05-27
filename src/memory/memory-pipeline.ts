@@ -1,7 +1,7 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
-import { getDb } from '../db';
+import { getDb, enqueueJob } from '../db';
 import {
   indexMemory, attachVaultNote, type MemoryIndexInput, type MemoryIndexRow,
 } from './memory-service';
@@ -215,13 +215,20 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
 }
 
 /**
- * Fire-and-forget wrapper — call from chat completion. Never blocks, never
- * throws upstream.
+ * Queue-based fire-and-forget wrapper — call from chat completion. Never blocks,
+ * never throws upstream. Memory extraction runs in the job queue worker so it
+ * does not compete with active chat threads for LLM quota / event loop time.
  */
 export function ingestExchangeAsync(input: IngestExchange): void {
-  ingestExchange(input).catch(err => {
-    logger.warn('memory-pipeline: async ingest crashed', { error: (err as Error).message });
-  });
+  enqueueJob('memory_extract', {
+    source: input.source,
+    agent_id: input.agent_id,
+    agent_name: input.agent_name,
+    session_id: input.session_id,
+    user_text: input.user_text,
+    assistant_text: input.assistant_text,
+    context_hint: input.context_hint,
+  }, 4); // slightly lower priority than TTS so voice stays snappy
 }
 
 // Re-export for convenience.

@@ -12,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'litellm'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -168,9 +168,16 @@ export function isChatCapable(modelId: string): boolean {
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
 async function refreshAntigravity(): Promise<{ added: number; updated: number; missing: number }> {
-  const probe = await probeAntigravity();
-  if (!probe.ok) return { added: 0, updated: 0, missing: ANTIGRAVITY_MODELS.length };
-  return upsertSeen('antigravity', [...ANTIGRAVITY_MODELS], false);
+  // Always seed the known model list so the picker is populated even when
+  // the user hasn't authenticated yet. Tier overrides are pinned so they
+  // survive future classifyTier changes.
+  const tierOverrides: Record<string, ModelTier> = {
+    'google/antigravity-gemini-3.1-pro':           'high',
+    'google/antigravity-gemini-3-flash':           'low',
+    'google/antigravity-claude-sonnet-4-6':        'mid',
+    'google/antigravity-claude-opus-4-6-thinking': 'high',
+  };
+  return upsertSeen('antigravity', [...ANTIGRAVITY_MODELS], false, tierOverrides);
 }
 
 const OPENCODE_MODELS = ['claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'gemini-3-pro', 'o3-mini'] as const;
@@ -192,6 +199,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'venice')      return refreshVenice();
   if (provider === 'ollama')      return refreshOllama();
+  if (provider === 'litellm')     return refreshLiteLlm();
   return { added: 0, updated: 0, missing: 0 };
 }
 
@@ -369,6 +377,33 @@ async function refreshOllama(): Promise<{ added: number; updated: number; missin
   }
 }
 
+async function refreshLiteLlm(): Promise<{ added: number; updated: number; missing: number }> {
+  if (!config.litellm.enabled) return { added: 0, updated: 0, missing: 0 };
+  try {
+    const headers: Record<string, string> = {};
+    if (config.litellm.apiKey) headers['Authorization'] = `Bearer ${config.litellm.apiKey}`;
+    const res = await fetch(`${config.litellm.baseURL}/models`, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      logger.warn('model-catalog: LiteLLM /v1/models failed', { status: res.status });
+      // Fall back to seeding only the configured default model
+      return upsertSeen('litellm', [config.litellm.model].filter(Boolean));
+    }
+    const data = await res.json() as { data?: Array<{ id: string }> };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const modelIds = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
+    if (modelIds.length === 0) {
+      return upsertSeen('litellm', [config.litellm.model].filter(Boolean));
+    }
+    return upsertSeen('litellm', modelIds);
+  } catch (err) {
+    logger.warn('model-catalog: LiteLLM refresh failed', { error: (err as Error).message });
+    return upsertSeen('litellm', [config.litellm.model].filter(Boolean));
+  }
+}
+
 // subscriptionProvider: true means the provider is billed via a flat subscription
 // (Gemini CLI, Codex CLI, Claude CLI) — tokens are tracked but cost is always $0.
 // tierOverrides: explicit tier pins applied at seed time (tier_overridden=1 is set
@@ -512,6 +547,7 @@ async function runAll(): Promise<void> {
   for (const provider of MODEL_PROVIDERS) {
     if (provider === 'voidai'  && !config.voidai.apiKey)   continue;
     if (provider === 'ollama'  && !config.ollama.enabled)   continue;
+    if (provider === 'litellm' && !config.litellm.enabled)  continue;
     try {
       await refreshCatalog(provider);
     } catch (err) {

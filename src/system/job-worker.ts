@@ -1,12 +1,17 @@
 import {
   claimNextJob, completeJob, failJob, recoverStaleClaims,
   createSession, getAgentById,
+  getCachedAudio, saveAudioCache, buildAudioCacheKey,
   type BackgroundAgentPayload, type CronRunPayload, type AgentTaskPayload,
+  type TtsPayload, type MemoryExtractPayload, type EmbeddingGeneratePayload,
+  type WorkflowRunPayload, type DreamCyclePayload, type MaintenancePayload,
+  type JobRow,
 } from '../db';
 import { completeBackgroundTask, failBackgroundTask, getTask } from './background-tasks';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { translateClaudeError, isTimeoutAbort } from '../utils/claudeErrorLabel';
+import type { TtsProvider } from '../audio/tts';
 
 async function requeueJobWithoutAttemptIncrement(jobId: string): Promise<void> {
   const { getDb } = await import('../db');
@@ -51,19 +56,43 @@ async function _pollOnce(): Promise<void> {
   const job = claimNextJob();
   if (!job) return;
 
-  logHive('job_claimed', `job-worker: Job worker claimed ${job.type} job (attempt ${job.attempts})`, undefined, { jobId: job.id });
+  logHive('job_claimed', `job-worker: claimed ${job.type} job (attempt ${job.attempts})`, undefined, { jobId: job.id });
 
   try {
     let result: string;
-    if (job.type === 'background_agent') {
-      result = await _runBackgroundAgent(JSON.parse(job.payload) as BackgroundAgentPayload);
-    } else if (job.type === 'agent_task') {
-      result = await _runAgentTask(JSON.parse(job.payload) as AgentTaskPayload, job.attempts, job.max_attempts);
-    } else {
-      result = await _runCronJob(JSON.parse(job.payload) as CronRunPayload);
+    switch (job.type) {
+      case 'background_agent':
+        result = await _runBackgroundAgent(JSON.parse(job.payload) as BackgroundAgentPayload);
+        break;
+      case 'agent_task':
+        result = await _runAgentTask(JSON.parse(job.payload) as AgentTaskPayload, job.attempts, job.max_attempts);
+        break;
+      case 'cron_run':
+        result = await _runCronJob(JSON.parse(job.payload) as CronRunPayload);
+        break;
+      case 'tts_synthesize':
+        result = await _runTtsJob(JSON.parse(job.payload) as TtsPayload);
+        break;
+      case 'memory_extract':
+        result = await _runMemoryExtractJob(JSON.parse(job.payload) as MemoryExtractPayload);
+        break;
+      case 'embedding_generate':
+        result = await _runEmbeddingJob(JSON.parse(job.payload) as EmbeddingGeneratePayload);
+        break;
+      case 'workflow_run':
+        result = await _runWorkflowJob(JSON.parse(job.payload) as WorkflowRunPayload);
+        break;
+      case 'dream_cycle':
+        result = await _runDreamCycleJob(JSON.parse(job.payload) as DreamCyclePayload);
+        break;
+      case 'maintenance':
+        result = await _runMaintenanceJob(JSON.parse(job.payload) as MaintenancePayload);
+        break;
+      default:
+        throw new Error(`Unknown job type: ${(job as JobRow).type}`);
     }
     completeJob(job.id, result);
-    logHive('job_done', `job-worker: Job ${job.type} completed`, undefined, { jobId: job.id });
+    logHive('job_done', `job-worker: ${job.type} completed`, undefined, { jobId: job.id });
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const displayError = translateClaudeError(err);
@@ -71,16 +100,18 @@ async function _pollOnce(): Promise<void> {
     if (isQuotaError(err)) {
       await requeueJobWithoutAttemptIncrement(job.id);
       logger.warn('job-worker: quota 429 — requeued without burning retry', { jobId: job.id, type: job.type });
-      logHive('job_quota_requeued', `job-worker: Job ${job.type} requeued (quota 429)`, undefined, { jobId: job.id });
+      logHive('job_quota_requeued', `job-worker: ${job.type} requeued (quota 429)`, undefined, { jobId: job.id });
       return;
     }
     failJob(job.id, error);
-    logHive('job_failed', `job-worker: Job ${job.type} failed: ${displayError.slice(0, 120)}`, undefined, {
+    logHive('job_failed', `job-worker: ${job.type} failed: ${displayError.slice(0, 120)}`, undefined, {
       jobId: job.id, attempt: job.attempts,
     });
     logger.error('job-worker: job failed', { jobId: job.id, type: job.type, error: displayError });
   }
 }
+
+// ── Legacy runners ─────────────────────────────────────────────────────────
 
 async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<string> {
   // Dynamic import avoids the registry → alfred → registry circular dep.
@@ -174,4 +205,120 @@ async function _runCronJob(payload: CronRunPayload): Promise<string> {
   const { executeJobNow } = await import('./cron-scheduler');
   const runId = await executeJobNow(payload.jobId, payload.triggeredBy);
   return runId;
+}
+
+// ── New job runners ────────────────────────────────────────────────────────
+
+async function _runTtsJob(payload: TtsPayload): Promise<string> {
+  const { synthesize, resolveAgentVoice } = await import('../audio/tts');
+
+  // Resolve voice config from agent if present.
+  let provider = payload.provider;
+  let voiceId  = payload.voiceId ?? '';
+  if (payload.agentId) {
+    const agent = getAgentById(payload.agentId);
+    if (agent) {
+      const resolved = resolveAgentVoice(agent);
+      if (!payload.provider) provider = resolved.provider;
+      if (!voiceId) voiceId = resolved.voiceId;
+    }
+  }
+
+  // Check audio cache first.
+  const cacheKey = buildAudioCacheKey(provider, voiceId || 'default', 'default', payload.text);
+  const cached = getCachedAudio(cacheKey);
+  if (cached) {
+    logger.info('job-worker: tts cache hit', { cacheKey, hits: cached.hit_count + 1 });
+    return JSON.stringify({
+      cached: true,
+      mimeType: cached.mime_type,
+      size: cached.audio_blob.length,
+      cacheKey,
+    });
+  }
+
+  // Synthesize audio.
+  const out = await synthesize({
+    text: payload.text,
+    provider: provider as TtsProvider,
+    voiceId: voiceId || undefined,
+    format: payload.format ?? 'mp3',
+  });
+
+  // Store in cache.
+  saveAudioCache(provider, voiceId || 'default', 'default', payload.text, out.mimeType, out.buffer);
+
+  return JSON.stringify({
+    cached: false,
+    mimeType: out.mimeType,
+    size: out.buffer.length,
+    provider: out.provider,
+    voiceId: out.voiceId,
+    cacheKey,
+  });
+}
+
+async function _runMemoryExtractJob(payload: MemoryExtractPayload): Promise<string> {
+  const { ingestExchange } = await import('../memory/memory-pipeline');
+  const result = await ingestExchange({
+    source: payload.source,
+    agent_id: payload.agent_id,
+    agent_name: payload.agent_name,
+    session_id: payload.session_id,
+    user_text: payload.user_text,
+    assistant_text: payload.assistant_text,
+    context_hint: payload.context_hint,
+  });
+  return JSON.stringify(result);
+}
+
+async function _runEmbeddingJob(payload: EmbeddingGeneratePayload): Promise<string> {
+  const { embedText, packVector } = await import('../memory/embeddings');
+  const result = await embedText(payload.text);
+  if (!result) return JSON.stringify({ ok: false, reason: 'embedder_disabled' });
+
+  const { getDb } = await import('../db');
+  getDb().prepare('UPDATE memory_index SET embedding = ?, embedding_model = ? WHERE id = ?')
+    .run(packVector(result.vector), result.model, payload.memoryIndexId);
+  return JSON.stringify({ ok: true, model: result.model });
+}
+
+async function _runWorkflowJob(payload: WorkflowRunPayload): Promise<string> {
+  const { executeWorkflow } = await import('../workflows/executor');
+  const { findWorkflow } = await import('../workflows/discovery');
+
+  const loaded = findWorkflow(payload.workflowName);
+  if (!loaded) throw new Error(`workflow_run: workflow "${payload.workflowName}" not found`);
+  if ('error' in loaded) throw new Error(`workflow_run: workflow "${payload.workflowName}" load error: ${loaded.error}`);
+
+  const run = await executeWorkflow(loaded.workflow, payload.input, payload.runId ? { resumeRunId: payload.runId } : {});
+  return JSON.stringify({ ok: true, runId: run.id, status: run.status });
+}
+
+async function _runDreamCycleJob(_payload: DreamCyclePayload): Promise<string> {
+  const { runDreamCycle } = await import('../memory/dream-cycle');
+  const result = await runDreamCycle();
+  return JSON.stringify(result);
+}
+
+async function _runMaintenanceJob(payload: MaintenancePayload): Promise<string> {
+  switch (payload.task) {
+    case 'curator_sweep': {
+      const { runMemorySweep } = await import('../system/curator');
+      const result = await runMemorySweep();
+      return JSON.stringify(result);
+    }
+    case 'heartbeat_batch': {
+      const { runHeartbeats } = await import('../system/heartbeat');
+      const result = await runHeartbeats();
+      return JSON.stringify(result);
+    }
+    case 'session_cleanup': {
+      const { cleanupStaleSessions } = await import('../system/session-cleanup');
+      const result = await cleanupStaleSessions();
+      return JSON.stringify(result);
+    }
+    default:
+      throw new Error(`maintenance: unknown task "${payload.task}"`);
+  }
 }

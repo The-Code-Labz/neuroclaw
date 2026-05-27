@@ -10,7 +10,7 @@
  * feed nightly consolidation.
  */
 
-import { getDb } from '../db';
+import { getDb, logAudit, enqueueJob } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { config } from '../config';
@@ -117,9 +117,10 @@ function msUntilNext(timeOfDay: string): number {
 function scheduleNext(): void {
   const ms = msUntilNext(config.curator.runTime);
   if (timer) clearTimeout(timer);
-  timer = setTimeout(async () => {
-    try { await runMemorySweep(); }
-    catch (err) { logger.warn('curator: scheduled run threw', { error: (err as Error).message }); }
+  timer = setTimeout(() => {
+    try {
+      enqueueJob('maintenance', { task: 'curator_sweep' }, 3, 3, new Date(Date.now() + 5_000));
+    } catch (err) { logger.warn('curator: failed to enqueue', { error: (err as Error).message }); }
     scheduleNext();
   }, ms);
   logger.info('curator: scheduled next sweep', {

@@ -67,13 +67,52 @@ export async function listElevenLabsVoices(force = false): Promise<VoiceOption[]
   return voices;
 }
 
-/** Return the picker payload for both providers in a single call (used by /api/audio/voices). */
-export async function listAllVoices(): Promise<{ voidai: VoiceOption[]; elevenlabs: VoiceOption[]; elevenlabsAvailable: boolean }> {
+let kokoroCache: { fetchedAt: number; voices: VoiceOption[] } | null = null;
+
+export async function listKokoroVoices(force = false): Promise<VoiceOption[]> {
+  const k = config.audio.kokoro;
+  if (!k.enabled) return [];
+
+  const now = Date.now();
+  if (!force && kokoroCache && now - kokoroCache.fetchedAt < ELEVEN_CACHE_TTL_MS) {
+    return kokoroCache.voices;
+  }
+
+  const res = await fetch(`${k.baseURL}/audio/voices`, {
+    headers: { 'Authorization': `Bearer ${k.apiKey}`, 'Accept': 'application/json' },
+  });
+  if (!res.ok) {
+    if (kokoroCache) return kokoroCache.voices;
+    throw new Error(`kokoro voices: HTTP ${res.status}`);
+  }
+  const body = await res.json().catch(() => null) as { voices?: Array<{ id: string; name: string }> } | null;
+  const voices: VoiceOption[] = (body?.voices ?? []).map((v) => ({
+    id:   v.id,
+    name: v.name,
+  }));
+  kokoroCache = { fetchedAt: now, voices };
+  return voices;
+}
+
+/** Return the picker payload for all providers in a single call (used by /api/audio/voices). */
+export async function listAllVoices(): Promise<{
+  voidai: VoiceOption[];
+  elevenlabs: VoiceOption[];
+  kokoro: VoiceOption[];
+  elevenlabsAvailable: boolean;
+  kokoroAvailable: boolean;
+}> {
   const elevenAvailable = config.audio.elevenlabs.enabled;
-  const elevenlabs = elevenAvailable ? await listElevenLabsVoices().catch(() => [] as VoiceOption[]) : [];
+  const kokoroAvailable = config.audio.kokoro.enabled;
+  const [ elevenlabs, kokoro ] = await Promise.all([
+    elevenAvailable ? listElevenLabsVoices().catch(() => [] as VoiceOption[]) : Promise.resolve([] as VoiceOption[]),
+    kokoroAvailable ? listKokoroVoices().catch(() => [] as VoiceOption[]) : Promise.resolve([] as VoiceOption[]),
+  ]);
   return {
     voidai:              listVoidAIVoices(),
     elevenlabs,
+    kokoro,
     elevenlabsAvailable: elevenAvailable,
+    kokoroAvailable: kokoroAvailable,
   };
 }

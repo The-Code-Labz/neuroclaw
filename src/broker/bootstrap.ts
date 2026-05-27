@@ -144,6 +144,7 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   // ── Audio / speech ───────────────────────────────────────────────────────
   { brokerNames: ['SHARED_DEEPGRAM_API_KEY',         'NEUROCLAW_DEEPGRAM_API_KEY'],         envVar: 'DEEPGRAM_API_KEY' },
   { brokerNames: ['SHARED_ELEVENLABS_API_KEY',       'NEUROCLAW_ELEVENLABS_API_KEY'],       envVar: 'ELEVENLABS_API_KEY' },
+  { brokerNames: ['SHARED_KOKORO_API_KEY',           'NEUROCLAW_KOKORO_API_KEY'],           envVar: 'KOKORO_API_KEY' },
 
   // ── Integrations ─────────────────────────────────────────────────────────
   { brokerNames: ['SHARED_DISCORD_BOT_TOKEN',        'NEUROCLAW_DISCORD_BOT_TOKEN'],        envVar: 'DISCORD_BOT_TOKEN' },

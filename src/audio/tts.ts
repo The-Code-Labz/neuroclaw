@@ -14,7 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { fetchRetry } from './retry';
 
-export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes';
+export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro';
 
 export interface TtsRequest {
   text:      string;
@@ -50,6 +50,7 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
 
   if (provider === 'elevenlabs') return synthesizeElevenLabs(truncated, req, format);
   if (provider === 'hermes')     return synthesizeHermes(truncated, req, format);
+  if (provider === 'kokoro')     return synthesizeKokoro(truncated, req, format);
   return synthesizeVoidAI(truncated, req, format);
 }
 
@@ -144,6 +145,40 @@ async function synthesizeHermes(
   return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'hermes', voiceId: voice, model };
 }
 
+async function synthesizeKokoro(
+  text:   string,
+  req:    TtsRequest,
+  format: NonNullable<TtsRequest['format']>,
+): Promise<TtsResult> {
+  const k = config.audio.kokoro;
+  if (!k.enabled) throw new Error('tts: KOKORO_API_KEY is not set');
+  const voice = req.voiceId || k.defaultVoiceId;
+  const model = req.model   || k.model;
+
+  const res = await fetchRetry(`${k.baseURL}/audio/speech`, {
+    method:  'POST',
+    headers: {
+      'Authorization': `Bearer ${k.apiKey}`,
+      'Content-Type':  'application/json',
+    },
+    body: JSON.stringify({
+      model,
+      voice,
+      input: text,
+      response_format: format,
+      stream: false, // buffer full response for Discord/dashboard attachment
+    }),
+    timeoutMs: 60_000,
+  });
+
+  if (!res.ok) {
+    const detail = await safeReadError(res);
+    throw new Error(`tts (kokoro): HTTP ${res.status} ${detail}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'kokoro', voiceId: voice, model };
+}
+
 async function safeReadError(res: Response): Promise<string> {
   try {
     const t = (await res.text()).slice(0, 240);
@@ -158,11 +193,13 @@ export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voi
   const provider: TtsProvider =
     agent.tts_provider === 'elevenlabs' ? 'elevenlabs'
     : agent.tts_provider === 'hermes'   ? 'hermes'
+    : agent.tts_provider === 'kokoro'   ? 'kokoro'
     : 'voidai';
   const voiceId =
     (agent.tts_voice && agent.tts_voice.trim()) ||
     (provider === 'elevenlabs' ? config.audio.elevenlabs.defaultVoiceId
-    : provider === 'hermes'    ? config.audio.hermes.ttsVoice
+    : provider === 'hermes'   ? config.audio.hermes.ttsVoice
+    : provider === 'kokoro'   ? config.audio.kokoro.defaultVoiceId
     : config.audio.voidai.ttsVoice);
   return { provider, voiceId };
 }

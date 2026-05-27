@@ -701,3 +701,5 @@ const Terminal = () => {
     </>
   );
 };
+
+window.Terminal = Terminal;

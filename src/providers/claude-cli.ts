@@ -46,7 +46,11 @@ export interface ClaudeCliOptions {
   cwd?:          string;
   sessionId?:    string;
   model?:        string;
-  maxTurns?:     number;
+  /**
+   * Maximum agentic turns. Omit or pass `null`/`undefined` for no cap (unlimited).
+   * Pass an explicit number to enforce a specific ceiling.
+   */
+  maxTurns?:     number | null;
   /**
    * When true, the bundled Claude binary's built-in tools (Bash/Read/Write/Edit/
    * Grep/Glob) are enabled for this call. Defaults to false (text-only).
@@ -85,32 +89,6 @@ export class ClaudeCliAuthError extends Error {
   }
 }
 
-// ── Concurrency gate ──────────────────────────────────────────────────────────
-// Subscription auth has tight rate limits, so we serialize CLI calls. Default 1.
-
-let inflight = 0;
-const queue: Array<() => void> = [];
-
-async function acquire(): Promise<void> {
-  const limit = Math.max(1, config.claude.concurrencyLimit);
-  if (inflight < limit) {
-    inflight++;
-    return;
-  }
-  await new Promise<void>(resolve => queue.push(resolve));
-  inflight++;
-}
-
-function release(): void {
-  inflight--;
-  const next = queue.shift();
-  if (next) next();
-}
-
-export function getClaudeCliQueueLength(): number {
-  return queue.length;
-}
-
 // ── Env scrubbing ─────────────────────────────────────────────────────────────
 
 function buildChildEnv(): Record<string, string | undefined> {
@@ -130,12 +108,7 @@ function buildChildEnv(): Record<string, string | undefined> {
 export async function* streamClaudeCliChat(
   opts: ClaudeCliOptions,
 ): AsyncGenerator<string, void, void> {
-  await acquire();
-  try {
-    yield* runQuery(opts);
-  } finally {
-    release();
-  }
+  yield* runQuery(opts);
 }
 
 async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, void> {
@@ -209,7 +182,9 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         cwd:                       opts.cwd ?? process.cwd(),
         systemPrompt:              opts.systemPrompt,
         model:                     opts.model,
-        maxTurns:                  opts.maxTurns ?? config.claude.maxTurns,
+        // Only pass maxTurns when an explicit numeric cap is requested.
+        // null / undefined both mean unlimited — no option sent to the SDK.
+        ...(typeof opts.maxTurns === 'number' ? { maxTurns: opts.maxTurns } : {}),
         tools,
         includePartialMessages:    true,
         env:                       sub.env,
@@ -304,9 +279,8 @@ export async function probeClaudeCli(): Promise<CliProbeResult> {
 
 export function logClaudeCliInfo(): void {
   logger.info('Claude backend: claude-cli', {
-    cliCommand:       config.claude.cliCommand,
-    maxTurns:         config.claude.maxTurns,
-    timeoutMs:        config.claude.timeoutMs,
-    concurrencyLimit: config.claude.concurrencyLimit,
+    cliCommand: config.claude.cliCommand,
+    maxTurns:   'unlimited',
+    timeoutMs:  config.claude.timeoutMs,
   });
 }

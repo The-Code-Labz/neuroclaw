@@ -371,13 +371,14 @@ function initSchema(database: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS job_queue (
       id            TEXT PRIMARY KEY,
-      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task')),
+      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task', 'tts_synthesize', 'memory_extract', 'embedding_generate', 'workflow_run', 'dream_cycle', 'maintenance')),
       payload       TEXT NOT NULL,
       status        TEXT NOT NULL DEFAULT 'pending'
                     CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
       attempts      INTEGER NOT NULL DEFAULT 0,
       max_attempts  INTEGER NOT NULL DEFAULT 3,
       priority      INTEGER NOT NULL DEFAULT 5,
+      run_after     TEXT,                        -- ISO timestamp; NULL = run immediately
       created_at    TEXT NOT NULL,
       claimed_at    TEXT,
       completed_at  TEXT,
@@ -386,6 +387,22 @@ function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_job_queue_poll
       ON job_queue(status, priority DESC, created_at ASC);
+
+    -- Audio cache for Kokoro / repeated TTS phrases.
+    -- Key: voice + text + speed + model hash.
+    CREATE TABLE IF NOT EXISTS audio_cache (
+      id         TEXT PRIMARY KEY,
+      cache_key  TEXT NOT NULL UNIQUE,
+      provider   TEXT NOT NULL,
+      voice_id   TEXT NOT NULL,
+      model      TEXT NOT NULL,
+      text_hash  TEXT NOT NULL,
+      mime_type  TEXT NOT NULL,
+      audio_blob BLOB NOT NULL,
+      hit_count  INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_audio_cache_key ON audio_cache(cache_key);
 
     CREATE TABLE IF NOT EXISTS nclaw_workflow_runs (
       id              TEXT PRIMARY KEY,
@@ -669,6 +686,13 @@ function runMigrations(database: Database.Database): void {
     'ALTER TABLE agents ADD COLUMN mcp_tool_name TEXT',
     "ALTER TABLE agents ADD COLUMN mcp_input_field TEXT DEFAULT 'query'",
     'ALTER TABLE agents ADD COLUMN avatar_url TEXT',
+
+    // v3.6: dashboard speed-up — indexes for live stream + filter queries
+    'CREATE INDEX IF NOT EXISTS idx_hive_created_at ON hive_mind(created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_hive_action_created ON hive_mind(action, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_debug_session_created ON debug_logs(session_id, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_debug_agent_created ON debug_logs(agent_id, created_at DESC)',
 
     // v2.0 (run grouping): give every event in hive_mind a back-pointer to the
     // user-turn it belongs to, so we can replay an entire run in one query.
@@ -989,25 +1013,26 @@ function runMigrations(database: Database.Database): void {
         DROP TABLE job_queue;
         CREATE TABLE job_queue (
           id            TEXT PRIMARY KEY,
-          type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task')),
+          type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task', 'tts_synthesize', 'memory_extract', 'embedding_generate', 'workflow_run', 'dream_cycle', 'maintenance')),
           payload       TEXT NOT NULL,
           status        TEXT NOT NULL DEFAULT 'pending'
                         CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
           attempts      INTEGER NOT NULL DEFAULT 0,
           max_attempts  INTEGER NOT NULL DEFAULT 3,
           priority      INTEGER NOT NULL DEFAULT 5,
+          run_after     TEXT,
           created_at    TEXT NOT NULL,
           claimed_at    TEXT,
           completed_at  TEXT,
           result        TEXT,
           error         TEXT
         );
-        INSERT INTO job_queue SELECT * FROM job_queue_tmp;
+        INSERT INTO job_queue_tmp SELECT * FROM job_queue;
         DROP TABLE job_queue_tmp;
         CREATE INDEX IF NOT EXISTS idx_job_queue_poll
           ON job_queue(status, priority DESC, created_at ASC);
       `);
-      logger.info('Migrated job_queue: added agent_task type');
+      logger.info('Migrated job_queue: expanded types + added run_after column');
     }
   } catch (err) {
     logger.warn('job_queue migration skipped', { err: String(err) });
@@ -1520,7 +1545,7 @@ export interface AgentRecord {
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
   tts_enabled:         number;            // 0/1
-  tts_provider:        string;            // 'voidai' | 'elevenlabs'
+  tts_provider:        string;            // 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro'
   tts_voice:           string | null;     // provider-specific voice id (e.g. 'alloy' or an ElevenLabs voice_id)
   spawn_exempt:        number;            // 0/1 — skips evaluateSpawn() LLM gate when spawning
   avatar_url:          string | null;
@@ -2055,7 +2080,8 @@ export function updateAgentRecord(
   }
   if (fields.tts_enabled  !== undefined) { sets.push('tts_enabled = ?');  params.push(fields.tts_enabled ? 1 : 0); }
   if (fields.tts_provider !== undefined) {
-    const p = fields.tts_provider === 'elevenlabs' ? 'elevenlabs' : 'voidai';
+    const providers: string[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro'];
+    const p = providers.includes(fields.tts_provider) ? fields.tts_provider : 'voidai';
     sets.push('tts_provider = ?'); params.push(p);
   }
   if (fields.tts_voice    !== undefined) { sets.push('tts_voice = ?');    params.push(fields.tts_voice); }
@@ -3514,16 +3540,81 @@ export function removeDiscordBotSkill(botId: string, skillName: string): void {
   getDb().prepare('DELETE FROM discord_bot_skills WHERE bot_id = ? AND skill_name = ?').run(botId, skillName);
 }
 
+// ── Audio Cache ────────────────────────────────────────────────────────────
+
+export interface AudioCacheRow {
+  id:         string;
+  cache_key:  string;
+  provider:   string;
+  voice_id:   string;
+  model:      string;
+  text_hash:  string;
+  mime_type:  string;
+  audio_blob: Buffer;
+  hit_count:  number;
+  created_at: string;
+}
+
+function hashText(text: string): string {
+  // Quick xxhash-style DJB2 — good enough for cache keys at this scale.
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) {
+    h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  }
+  return (h >>> 0).toString(36);
+}
+
+export function buildAudioCacheKey(provider: string, voiceId: string, model: string, text: string): string {
+  return `${provider}:${voiceId}:${model}:${hashText(text)}`;
+}
+
+export function getCachedAudio(key: string): AudioCacheRow | null {
+  const row = getDb().prepare('SELECT * FROM audio_cache WHERE cache_key = ?').get(key) as AudioCacheRow | undefined;
+  if (row) {
+    getDb().prepare('UPDATE audio_cache SET hit_count = hit_count + 1 WHERE id = ?').run(row.id);
+  }
+  return row ?? null;
+}
+
+export function saveAudioCache(
+  provider: string, voiceId: string, model: string, text: string,
+  mimeType: string, audioBlob: Buffer,
+): AudioCacheRow {
+  const id = randomUUID();
+  const key = buildAudioCacheKey(provider, voiceId, model, text);
+  const now = new Date().toISOString();
+  getDb().prepare(`
+    INSERT INTO audio_cache (id, cache_key, provider, voice_id, model, text_hash, mime_type, audio_blob, hit_count, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+  `).run(id, key, provider, voiceId, model, hashText(text), mimeType, audioBlob, now);
+  return getDb().prepare('SELECT * FROM audio_cache WHERE id = ?').get(id) as AudioCacheRow;
+}
+
+export function pruneAudioCache(maxAgeDays = 30, minHits = 1): number {
+  const result = getDb().prepare(`
+    DELETE FROM audio_cache
+    WHERE created_at < datetime('now', ?)
+      AND hit_count < ?
+  `).run(`-${maxAgeDays} day`, minHits);
+  return result.changes;
+}
+
 // ── Job Queue ──────────────────────────────────────────────────────────────
+
+export type JobType =
+  | 'background_agent' | 'cron_run' | 'agent_task'
+  | 'tts_synthesize' | 'memory_extract' | 'embedding_generate'
+  | 'workflow_run' | 'dream_cycle' | 'maintenance';
 
 export interface JobRow {
   id:           string;
-  type:         'background_agent' | 'cron_run' | 'agent_task';
+  type:         JobType;
   payload:      string;
   status:       'pending' | 'claimed' | 'done' | 'failed';
   attempts:     number;
   max_attempts: number;
   priority:     number;
+  run_after:    string | null;
   created_at:   string;
   claimed_at:   string | null;
   completed_at: string | null;
@@ -3554,18 +3645,69 @@ export interface AgentTaskPayload {
   taskDescription: string;
 }
 
+export interface TtsPayload {
+  text:      string;
+  provider:  import('./audio/tts').TtsProvider;
+  voiceId?:  string | null;
+  format?:   'mp3' | 'wav' | 'opus';
+  agentId?:  string | null;
+  sessionId?: string | null;
+  replyTarget?: 'dashboard' | 'discord' | { discord: { channelId: string; messageId?: string } } | null;
+}
+
+export interface MemoryExtractPayload {
+  source:      'chat' | 'task' | 'agent_result';
+  agent_id?:   string | null;
+  agent_name?: string | null;
+  session_id?: string | null;
+  user_text?:  string;
+  assistant_text: string;
+  context_hint?: string;
+}
+
+export interface EmbeddingGeneratePayload {
+  memoryIndexId: string;
+  text:          string;
+}
+
+export interface WorkflowRunPayload {
+  workflowName: string;
+  input:        string;
+  runId?:       string;
+}
+
+export interface DreamCyclePayload {
+  triggeredBy: 'schedule' | 'manual';
+}
+
+export interface MaintenancePayload {
+  task: 'curator_sweep' | 'heartbeat_batch' | 'session_cleanup';
+}
+
+export type JobPayload =
+  | BackgroundAgentPayload
+  | CronRunPayload
+  | AgentTaskPayload
+  | TtsPayload
+  | MemoryExtractPayload
+  | EmbeddingGeneratePayload
+  | WorkflowRunPayload
+  | DreamCyclePayload
+  | MaintenancePayload;
+
 export function enqueueJob(
-  type: JobRow['type'],
-  payload: BackgroundAgentPayload | CronRunPayload | AgentTaskPayload,
+  type: JobType,
+  payload: JobPayload,
   priority    = 5,
   maxAttempts = 3,
+  runAfter?:   Date,
 ): JobRow {
   const id  = randomUUID();
   const now = new Date().toISOString();
   getDb().prepare(`
-    INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, created_at)
-    VALUES (?, ?, ?, 'pending', 0, ?, ?, ?)
-  `).run(id, type, JSON.stringify(payload), maxAttempts, priority, now);
+    INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, run_after, created_at)
+    VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+  `).run(id, type, JSON.stringify(payload), maxAttempts, priority, runAfter ? runAfter.toISOString() : null, now);
   return getDb().prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as JobRow;
 }
 
@@ -3576,9 +3718,10 @@ export function claimNextJob(): JobRow | null {
     const next = db.prepare(`
       SELECT * FROM job_queue
       WHERE status = 'pending' AND attempts < max_attempts
+        AND (run_after IS NULL OR run_after <= ?)
       ORDER BY priority DESC, created_at ASC
       LIMIT 1
-    `).get() as JobRow | undefined;
+    `).get(new Date().toISOString()) as JobRow | undefined;
     if (!next) return;
     db.prepare(`
       UPDATE job_queue

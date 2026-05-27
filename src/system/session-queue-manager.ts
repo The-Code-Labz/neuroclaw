@@ -8,14 +8,14 @@ class SessionQueueManager {
     setInterval(() => this.cleanup(), 5 * 60 * 1000).unref();
   }
 
-  enqueue<T>(sessionId: string, task: () => Promise<T>): Promise<T> {
+  enqueue<T>(sessionId: string, task: () => Promise<T>, timeoutMs?: number): Promise<T> {
     let entry = this.queues.get(sessionId);
     if (!entry) {
       entry = { queue: new AsyncQueue(), lastUsed: Date.now() };
       this.queues.set(sessionId, entry);
     }
     entry.lastUsed = Date.now();
-    return entry.queue.add(task);
+    return entry.queue.add(task, timeoutMs);
   }
 
   activeCount(): number {

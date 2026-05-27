@@ -120,32 +120,19 @@ export function indexMemory(input: MemoryIndexInput): MemoryIndexRow {
   logAudit('memory_indexed', 'memory_index', id, { type: input.type, title: input.title });
 
   // Generate + persist the embedding lazily — never blocks the write path.
-  // The summary is the right text to embed: it's the distilled lesson, already
-  // optimised for high signal-per-token. If the embedder is disabled or fails,
-  // the row simply has no embedding and falls back to the Jaccard path on read.
+  // Routed through the job queue so embedding calls don't compete with chat
+  // threads for LLM quota / event loop time.
   const embedSource = (input.summary ?? input.title ?? '').trim();
-  if (embedSource) embedAndStoreAsync(id, embedSource);
+  if (embedSource) {
+    import('../db').then(({ enqueueJob }) => {
+      enqueueJob('embedding_generate', {
+        memoryIndexId: id,
+        text: embedSource,
+      }, 4);
+    }).catch(() => {});
+  }
 
   return getMemoryIndexById(id)!;
-}
-
-function embedAndStoreAsync(id: string, text: string): void {
-  // Fire-and-forget; the indexMemory caller doesn't wait. Errors are logged
-  // inside embedText() and do not propagate.
-  void (async () => {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { embedText, packVector } = await import('./embeddings');
-    const result = await embedText(text);
-    if (!result) return;
-    try {
-      getDb().prepare('UPDATE memory_index SET embedding = ?, embedding_model = ? WHERE id = ?')
-        .run(packVector(result.vector), result.model, id);
-    } catch (err) {
-      // Non-fatal: the row just stays without an embedding.
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      (await import('../utils/logger')).logger.warn('memory embedding persist failed', { id, err: (err as Error).message });
-    }
-  })();
 }
 
 // ── Graph-lite (entities + relationships, FK to memory_index) ───────────────

@@ -54,6 +54,15 @@ function parseLine(line: string): ParsedLogLine {
   return { t: t.trim(), lvl, src: extractSrc(rest), msg: rest };
 }
 
+// ── In-memory ring buffer for recent log lines (fast dashboard queries) ─────
+const RING_SIZE = 2000;
+const logRing: ParsedLogLine[] = [];
+
+function pushToRing(line: ParsedLogLine): void {
+  if (logRing.length >= RING_SIZE) logRing.shift();
+  logRing.push(line);
+}
+
 // Analytics integration - lazy loaded to avoid circular dependency
 let analyticsTracker: ((eventType: string, data?: unknown) => void) | null = null;
 let analyticsLoading = false;
@@ -151,13 +160,16 @@ function log(level: LogLevel, message: string, data?: unknown): void {
     try { fs.appendFileSync(LOG_FILE, plain + '\n'); } catch { /* non-fatal */ }
   }
 
+  const parsedLine: ParsedLogLine = {
+    t,
+    lvl: level.toUpperCase(),
+    src: extractSrc(message),
+    msg: message + dataStr,
+  };
+
   try {
-    logEvents.emit('line', {
-      t,
-      lvl: level.toUpperCase(),
-      src: extractSrc(message),
-      msg: message + dataStr,
-    } satisfies ParsedLogLine);
+    pushToRing(parsedLine);
+    logEvents.emit('line', parsedLine);
   } catch { /* never crash on emit */ }
 
   if (level === 'debug') {
@@ -184,23 +196,90 @@ function log(level: LogLevel, message: string, data?: unknown): void {
   if (level === 'debug') tryLogToDebug(message, data);
 }
 
+/**
+ * Read the last N lines from a file efficiently by reading from the end.
+ * Avoids loading multi-GB log files into memory.
+ */
+function readLastLines(filePath: string, n: number): string[] {
+  const result: string[] = [];
+  const chunkSize = 8192; // 8KB chunks
+  let buffer = '';
+  let pos: number;
+
+  try {
+    const stats = fs.statSync(filePath);
+    if (!stats.isFile()) return [];
+    pos = stats.size;
+  } catch {
+    return [];
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    while (result.length < n && pos > 0) {
+      const readSize = Math.min(chunkSize, pos);
+      pos -= readSize;
+
+      const chunk = Buffer.alloc(readSize);
+      fs.readSync(fd, chunk, 0, readSize, pos);
+      buffer = chunk.toString('utf8') + buffer;
+
+      // Extract lines from buffer
+      const lines = buffer.split('\n');
+      // The first element may be a partial line (if we started mid-line)
+      // unless we're at the very start of the file
+      const isStartOfFile = pos === 0;
+
+      // Start from the end, collect complete lines
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (result.length >= n) break;
+        const line = lines[i];
+        if (i === 0 && !isStartOfFile) {
+          // This is a partial line — keep it in buffer for next iteration
+          buffer = line;
+          break;
+        }
+        if (line) result.unshift(line);
+      }
+
+      if (!isStartOfFile && result.length < n) {
+        // Reset buffer to any partial line we kept
+        buffer = buffer || '';
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  return result;
+}
+
 export function readRecentLogLines(n: number): ParsedLogLine[] {
+  // Prefer in-memory ring buffer for instant reads
+  if (n <= logRing.length) {
+    return logRing.slice(-n);
+  }
+  // Fall back to file tail-read for larger requests (e.g. after restart)
   try {
     if (!fs.existsSync(LOG_FILE)) return [];
-    const content = fs.readFileSync(LOG_FILE, 'utf8');
-    const lines   = content.split('\n').filter(Boolean);
-    return lines.slice(-n).map(parseLine);
+    const lines = readLastLines(LOG_FILE, n);
+    return lines.map(parseLine);
   } catch {
     return [];
   }
 }
 
 export function readFilteredLogLines(n: number, srcValues: string[], contains?: string): ParsedLogLine[] {
+  // Prefer in-memory ring buffer for instant reads on small requests
+  if (n <= logRing.length && !contains && srcValues.length === 0) {
+    return logRing.slice(-n);
+  }
+
   try {
     if (!fs.existsSync(LOG_FILE)) return [];
-    const content = fs.readFileSync(LOG_FILE, 'utf8');
+    const lines = readLastLines(LOG_FILE, Math.min(n * 3, 5000)); // read a bit extra for filtering
     const srcSet  = new Set(srcValues);
-    const matches = content.split('\n').filter(Boolean).map(parseLine).filter(l => {
+    const matches = lines.map(parseLine).filter(l => {
       if (srcSet.size > 0 && !srcSet.has(l.src)) return false;
       if (contains && !l.msg.includes(contains)) return false;
       return true;

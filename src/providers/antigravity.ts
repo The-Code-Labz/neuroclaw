@@ -222,10 +222,11 @@ export async function probeAntigravity(): Promise<AntigravityProbeResult> {
 
 // ── Model list ───────────────────────────────────────────────────────────────
 
+// Model IDs must match `opencode models` output exactly — OpenCode resolves
+// these via the antigravity plugin when provider=antigravity agents run.
 export const ANTIGRAVITY_MODELS = [
-  'gemini-3-pro-high',
-  'gemini-3-pro-low',
-  'claude-sonnet-4-6',
-  'claude-opus-4-6-thinking',
-  'gpt-oss-120b-medium',
+  'google/antigravity-gemini-3.1-pro',
+  'google/antigravity-gemini-3-flash',
+  'google/antigravity-claude-sonnet-4-6',
+  'google/antigravity-claude-opus-4-6-thinking',
 ] as const;

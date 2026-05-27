@@ -6,19 +6,22 @@ const Logs = () => {
   const [grep,   setGrep]   = React.useState('');
   const [bufLen, setBufLen] = React.useState(0);
   const [debugLines, setDebugLines] = React.useState([]);
+  const [loading, setLoading] = React.useState(false);
 
   const pausedRef = React.useRef(false);
   const lvlRef = React.useRef(lvl);
   React.useEffect(() => { lvlRef.current = lvl; }, [lvl]);
   const bufRef    = React.useRef([]);
   const bottomRef = React.useRef(null);
+  const esRef     = React.useRef(null);
 
-  // Fetch initial lines — branches on DEBUG filter
+  // Fetch initial lines — branches on DEBUG filter (smaller limit for speed)
   React.useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
+    setLoading(true);
     if (lvl === 'DEBUG') {
-      fetch('/api/logs/debug?limit=500', { credentials: 'same-origin', signal })
+      fetch('/api/logs/debug?limit=200', { credentials: 'same-origin', signal })
         .then(r => r.ok ? r.json() : [])
         .then(data => {
           if (!Array.isArray(data)) return;
@@ -29,42 +32,64 @@ const Logs = () => {
             msg: r.message,
           })));
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setLoading(false));
     } else {
       fetch('/api/logs/tail?limit=100', { credentials: 'same-origin', signal })
         .then(r => r.ok ? r.json() : [])
         .then(data => { if (Array.isArray(data)) setLines(data); })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => setLoading(false));
     }
     return () => controller.abort();
   }, [lvl]);
 
-  // SSE live stream
+  // SSE live stream with auto-reconnect
   React.useEffect(() => {
     let es;
-    try {
-      es = new EventSource('/api/logs/stream');
-      es.onmessage = (e) => {
-        try {
-          const ev = JSON.parse(e.data);
-          if (ev.type === 'debug') {
-            if (lvlRef.current === 'DEBUG') {
-              setDebugLines(prev => [...prev.slice(-300), ev.line]);
+    let reconnectTimer;
+    let lastEventTime = Date.now();
+
+    function connect() {
+      try {
+        es = new EventSource('/api/logs/stream');
+        es.onopen = () => { lastEventTime = Date.now(); };
+        es.onmessage = (e) => {
+          lastEventTime = Date.now();
+          try {
+            const ev = JSON.parse(e.data);
+            if (ev.type === 'debug') {
+              if (lvlRef.current === 'DEBUG') {
+                setDebugLines(prev => [...prev.slice(-300), ev.line]);
+              }
+              return;
             }
-            return;
-          }
-          if (ev.type !== 'line') return;
-          if (pausedRef.current) {
-            bufRef.current.push(ev.line);
-            setBufLen(bufRef.current.length);
+            if (ev.type !== 'line') return;
+            if (pausedRef.current) {
+              bufRef.current.push(ev.line);
+              setBufLen(bufRef.current.length);
+            } else {
+              setLines(prev => [...prev.slice(-300), ev.line]);
+            }
+          } catch { /* ignore */ }
+        };
+        es.onerror = () => {
+          es.close();
+          // Reconnect if still alive and no events for 15s
+          if (Date.now() - lastEventTime > 15000) {
+            reconnectTimer = setTimeout(connect, 2000);
           } else {
-            setLines(prev => [...prev.slice(-300), ev.line]);
+            reconnectTimer = setTimeout(connect, 500);
           }
-        } catch { /* ignore */ }
-      };
-      es.onerror = () => {};
-    } catch { /* SSE not supported */ }
-    return () => { if (es) es.close(); };
+        };
+      } catch { /* SSE not supported */ }
+    }
+
+    connect();
+    return () => {
+      if (es) es.close();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+    };
   }, []);
 
   // Auto-scroll to bottom when live
@@ -108,7 +133,7 @@ const Logs = () => {
     <div>
       <PageHeader
         title="Logs"
-        subtitle={`// live tail · America/Los_Angeles · last ${lvl === 'DEBUG' ? 500 : 100} lines`}
+        subtitle={`// live tail · America/Los_Angeles · last ${lvl === 'DEBUG' ? 200 : 100} lines`}
         right={<>
           <input
             className="nc-input"
@@ -144,11 +169,16 @@ const Logs = () => {
         <div className="scan-line"/>
         <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between' }}>
           <div className="mono neonc" style={{ fontSize: 11 }}>$ tail -f logs/neuroclaw.log</div>
-          <div className="mono muted" style={{ fontSize: 10 }}>{filtered.length} of {activeLines.length} lines</div>
+          <div className="mono muted" style={{ fontSize: 10 }}>
+            {loading ? 'loading...' : `${filtered.length} of ${activeLines.length} lines`}
+          </div>
         </div>
 
         <div style={{ background: 'rgba(0,4,12,0.7)', padding: '10px 14px', maxHeight: 560, overflow: 'auto' }}>
-          {filtered.length === 0 && (
+          {loading && (
+            <div className="mono muted" style={{ padding: '20px 0', fontSize: 11 }}>// loading logs...</div>
+          )}
+          {!loading && filtered.length === 0 && (
             <div className="mono muted" style={{ padding: '20px 0', fontSize: 11 }}>// no log lines match</div>
           )}
           {filtered.map((l, i) => (

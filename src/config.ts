@@ -78,6 +78,12 @@ export const config = {
       enabled: !!(process.env.ANTHROPIC_API_KEY?.trim()),
     };
   },
+  get openai() {
+    return {
+      apiKey:  process.env.OPENAI_API_KEY?.trim() ?? '',
+      enabled: !!(process.env.OPENAI_API_KEY?.trim()),
+    };
+  },
   get mcp() {
     return {
       enabled:               process.env.MCP_ENABLED === 'true',
@@ -197,6 +203,17 @@ export const config = {
       // Route OpenRouter-provider heartbeats through the VoidAI (OpenAI-compatible)
       // client instead of OpenRouter. Useful when OpenRouter is flaky for pings.
       openrouterViaVoidai: (process.env.HEARTBEAT_OPENROUTER_VIA_VOIDAI ?? 'false').toLowerCase() === 'true',
+      // If true, ALL heartbeat pings route through the custom heartbeat Ollama
+      // provider instead of per-provider routing. Overrides HEARTBEAT_MODEL.
+      useOllamaProvider: (process.env.HEARTBEAT_USE_OLLAMA_PROVIDER ?? 'false').toLowerCase() === 'true',
+    };
+  },
+  get heartbeatOllama() {
+    return {
+      apiKey:  process.env.HEARTBEAT_OLLAMA_API_KEY?.trim() ?? '',
+      baseURL: process.env.HEARTBEAT_OLLAMA_BASE_URL?.trim() || 'https://ollama.internal.neurolearninglabs.com/v1',
+      model:   process.env.HEARTBEAT_OLLAMA_MODEL?.trim()   || 'llama3.2',
+      enabled: (process.env.HEARTBEAT_USE_OLLAMA_PROVIDER ?? 'false').toLowerCase() === 'true',
     };
   },
   get exec() {
@@ -340,9 +357,7 @@ export const config = {
     return {
       backend,
       cliCommand:       process.env.CLAUDE_CLI_COMMAND?.trim() || 'claude',
-      maxTurns:         parseInt(process.env.CLAUDE_MAX_TURNS ?? '20', 10),
       timeoutMs:        parseInt(process.env.CLAUDE_TIMEOUT_MS ?? '900000', 10),
-      concurrencyLimit: parseInt(process.env.CLAUDE_CONCURRENCY_LIMIT ?? '1', 10),
       retryMax:         parseInt(process.env.CLAUDE_RETRY_MAX ?? '2', 10),
       retryBaseMs:      parseInt(process.env.CLAUDE_RETRY_BASE_MS ?? '3000', 10),
     };
@@ -357,10 +372,16 @@ export const config = {
     };
   },
   get embeddings() {
+    const openAiKey = process.env.OPENAI_API_KEY?.trim();
     return {
       enabled:    (process.env.MEMORY_EMBEDDINGS_ENABLED ?? 'false').trim().toLowerCase() === 'true',
       model:      process.env.MEMORY_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
       minChars:   parseInt(process.env.MEMORY_EMBEDDING_MIN_CHARS ?? '30', 10),
+      // Route to OpenAI directly when OPENAI_API_KEY is set; otherwise fall back
+      // to the existing VoidAI-compatible client.
+      provider:   openAiKey ? ('openai' as const) : ('voidai' as const),
+      apiKey:     openAiKey || this.voidai.bgApiKey,
+      baseURL:    openAiKey ? 'https://api.openai.com/v1' : this.voidai.baseURL,
     };
   },
   get memoryGraph() {
@@ -411,6 +432,13 @@ export const config = {
         baseURL:        process.env.ELEVENLABS_BASE_URL?.trim()         || 'https://api.elevenlabs.io/v1',
         defaultVoiceId: process.env.ELEVENLABS_DEFAULT_VOICE_ID?.trim() || '',
         model:          process.env.ELEVENLABS_MODEL?.trim()            || 'eleven_turbo_v2_5',
+      },
+      kokoro: {
+        enabled:        !!(process.env.KOKORO_API_KEY?.trim()),
+        apiKey:         process.env.KOKORO_API_KEY?.trim() ?? '',
+        baseURL:        process.env.KOKORO_BASE_URL?.trim()         || 'https://kokorotts.nb.neurolearninglabs.com/v1',
+        defaultVoiceId: process.env.KOKORO_DEFAULT_VOICE_ID?.trim() || 'af_heart',
+        model:          process.env.KOKORO_MODEL?.trim()            || 'kokoro',
       },
       deepgram: {
         enabled: !!(process.env.DEEPGRAM_API_KEY?.trim()),

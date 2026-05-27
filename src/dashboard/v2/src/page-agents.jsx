@@ -82,33 +82,31 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   // Two separate catalog slots — one per provider. The dropdown displays
   // whichever matches the currently selected provider. Both are fetched on
   // modal open so toggling between providers is instant (no re-fetch).
-  const [voidaiModels,    setVoidaiModels]    = React.useState([]);
-  const [anthropicModels, setAnthropicModels] = React.useState([]);
-  const [codexModels,     setCodexModels]     = React.useState([]);
-  const [geminiModels,    setGeminiModels]    = React.useState([]);
-  const [geminiApiModels,  setGeminiApiModels] = React.useState([]);
-  const [openrouterModels,setOpenrouterModels]= React.useState([]);
-  const [ollamaModels,    setOllamaModels]    = React.useState([]);
-  const [veniceModels,    setVeniceModels]    = React.useState([]);
-  const [hermesModels,    setHermesModels]    = React.useState([
+  const [voidaiModels,      setVoidaiModels]      = React.useState([]);
+  const [anthropicModels,  setAnthropicModels]   = React.useState([]);
+  const [codexModels,      setCodexModels]       = React.useState([]);
+  const [antigravityModels,setAntigravityModels] = React.useState([
+    { model_id: 'google/antigravity-gemini-3.1-pro',           tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'google/antigravity-claude-opus-4-6-thinking', tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'google/antigravity-claude-sonnet-4-6',        tier: 'mid',  provider: 'antigravity', is_available: true },
+    { model_id: 'google/antigravity-gemini-3-flash',           tier: 'low',  provider: 'antigravity', is_available: true },
+  ]);
+  const [openrouterModels, setOpenrouterModels]  = React.useState([]);
+  const [ollamaModels,     setOllamaModels]      = React.useState([]);
+  const [veniceModels,     setVeniceModels]      = React.useState([]);
+  const [hermesModels,     setHermesModels]      = React.useState([
     { model_id: 'grok-4.3',                    tier: 'high', provider: 'hermes', is_available: true },
     { model_id: 'grok-4.20-multi-agent-0309',  tier: 'high', provider: 'hermes', is_available: true },
     { model_id: 'grok-4.20-0309-reasoning',    tier: 'high', provider: 'hermes', is_available: true },
     { model_id: 'grok-4.20-0309-non-reasoning',tier: 'mid',  provider: 'hermes', is_available: true },
   ]);
-  const [kimiModels,      setKimiModels]      = React.useState([
-    { model_id: 'kimi-for-coding',   tier: 'high', provider: 'kimi', is_available: true },
-    { model_id: 'kimi-k2',           tier: 'high', provider: 'kimi', is_available: true },
-    { model_id: 'kimi-k1.5',         tier: 'mid',  provider: 'kimi', is_available: true },
-    { model_id: 'moonshot-v1-128k',  tier: 'mid',  provider: 'kimi', is_available: true },
-    { model_id: 'moonshot-v1-32k',   tier: 'low',  provider: 'kimi', is_available: true },
-    { model_id: 'moonshot-v1-8k',    tier: 'low',  provider: 'kimi', is_available: true },
-  ]);
-  const [kimiApiModels,   setKimiApiModels]   = React.useState([
+  const [kimiApiModels,    setKimiApiModels]     = React.useState([
     { model_id: 'kimi-for-coding', tier: 'high', provider: 'kimi-api', is_available: true },
+    { model_id: 'kimi-k2',        tier: 'high', provider: 'kimi-api', is_available: true },
+    { model_id: 'kimi-k2-5',      tier: 'high', provider: 'kimi-api', is_available: true },
   ]);
-  const [kiloModels,      setKiloModels]      = React.useState([]);
-  const [opencodeModels,  setOpencodeModels]  = React.useState([]);
+  const [opencodeModels,   setOpencodeModels]    = React.useState([]);
+  const [litellmModels,    setLitellmModels]     = React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -126,7 +124,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [ttsVoice,    setTtsVoice]    = React.useState('');
   const [voiceProvider, setVoiceProvider] = React.useState('default');
   const [geminiVoice,   setGeminiVoice]   = React.useState('Zephyr');
-  const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], elevenlabsAvailable: false });
+  const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], kokoro: [], elevenlabsAvailable: false, kokoroAvailable: false });
   // MCP-backed agent fields
   const [mcpServers,   setMcpServers]   = React.useState([]);
   const [mcpServerId,  setMcpServerId]  = React.useState('');
@@ -141,30 +139,28 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, g, ga, ve, oCatalog, oLive, olLive, kl, oc, kma] = await Promise.all([
+      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
-        window.NC_API.get('/api/models?provider=gemini').catch(() => []),
-        window.NC_API.get('/api/models?provider=gemini-api').catch(() => []),
+        window.NC_API.get('/api/models?provider=antigravity').catch(() => []),
         window.NC_API.get('/api/models?provider=venice').catch(() => []),
         window.NC_API.get('/api/models?provider=openrouter').catch(() => []),
         // Also fetch live OpenRouter models directly from their API
         window.NC_API.get('/api/openrouter/models').catch(() => ({ models: [] })),
         window.NC_API.get('/api/ollama/models').catch(() => ({ ok: false, models: [] })),
-        window.NC_API.get('/api/models?provider=kilo').catch(() => []),
         window.NC_API.get('/api/models?provider=opencode').catch(() => []),
         window.NC_API.get('/api/models?provider=kimi-api').catch(() => []),
+        window.NC_API.get('/api/models?provider=litellm').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
       setCodexModels(Array.isArray(c) ? c : []);
-      setGeminiModels(Array.isArray(g) ? g : []);
-      setGeminiApiModels(Array.isArray(ga) ? ga : []);
+      if (Array.isArray(ag) && ag.length > 0) setAntigravityModels(ag);
       setVeniceModels(Array.isArray(ve) ? ve : []);
-      if (Array.isArray(kl) && kl.length > 0) setKiloModels(kl);
       if (Array.isArray(oc) && oc.length > 0) setOpencodeModels(oc);
       if (Array.isArray(kma) && kma.length > 0) setKimiApiModels(kma);
+      if (Array.isArray(ll)  && ll.length  > 0) setLitellmModels(ll);
 
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
@@ -193,9 +189,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       // kimi CLI uses OpenAI API but the kimi cloud models live in Ollama.
       // Populate the kimi provider picker with the subset of ollama models whose
       // name contains "kimi", so the user sees what's actually available locally.
-      const kimiOllamaModels = olModels.filter(m => /kimi/i.test(m.model_id)).map(m => ({ ...m, provider: 'kimi' }));
-      if (kimiOllamaModels.length > 0) setKimiModels(kimiOllamaModels);
-      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!g || g.length === 0) && liveModels.length === 0 && (!oCatalog || oCatalog.length === 0) && olModels.length === 0) {
+      if ((!v || v.length === 0) && (!a || a.length === 0) && (!c || c.length === 0) && (!ag || ag.length === 0) && liveModels.length === 0 && (!oCatalog || oCatalog.length === 0) && olModels.length === 0) {
         setModelsErr('all catalogs empty — try Refresh');
       }
     } catch (e) {
@@ -254,7 +248,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       if (r?.ok && Array.isArray(r.toolkits)) setComposioCatalog(r.toolkits);
     }).catch(()=>{});
     // Voice catalog (VoidAI static + ElevenLabs from /v1/voices when keyed).
-    window.NC_API.get('/api/audio/voices').then(v => setVoiceCatalog(v || { voidai: [], elevenlabs: [], elevenlabsAvailable: false })).catch(()=>{});
+    // Voice catalog (VoidAI static + ElevenLabs + Kokoro from API when keyed).
+    window.NC_API.get('/api/audio/voices').then(v => setVoiceCatalog(v || { voidai: [], elevenlabs: [], kokoro: [], elevenlabsAvailable: false, kokoroAvailable: false })).catch(()=>{});
     // MCP server catalog for MCP-backed agent creation.
     window.NC_API.get('/api/mcp/servers').then(r => setMcpServers(r?.servers || [])).catch(()=>{});
   }, [open, agent, fetchAllCatalogs]);
@@ -277,14 +272,12 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     }
     const apiProvider = provider === 'anthropic'   ? 'anthropic'
                       : provider === 'codex'       ? 'codex'
-                      : provider === 'gemini'      ? 'gemini'
-                      : provider === 'gemini-api'    ? 'gemini-api'
+                      : provider === 'antigravity' ? 'antigravity'
                       : provider === 'openrouter'  ? 'openrouter'
                       : provider === 'venice'      ? 'venice'
-                      : provider === 'kimi'        ? 'ollama'
                       : provider === 'kimi-api'    ? 'kimi-api'
-                      : provider === 'kilo'        ? 'kilo'
                       : provider === 'opencode'    ? 'opencode'
+                      : provider === 'litellm'     ? 'litellm'
                       :                              'voidai';
     setModelsLoading(true);
     try {
@@ -296,29 +289,25 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   // The catalog the dropdown should currently render — switches with `provider` state.
   const activeCatalog       = provider === 'anthropic'   ? anthropicModels
                             : provider === 'codex'       ? codexModels
-                            : provider === 'gemini'      ? geminiModels
-                            : provider === 'gemini-api'    ? geminiApiModels
+                            : provider === 'antigravity' ? antigravityModels
                             : provider === 'openrouter'  ? openrouterModels
                             : provider === 'venice'      ? veniceModels
                             : provider === 'ollama'      ? ollamaModels
                             : provider === 'hermes'      ? hermesModels
-                            : provider === 'kimi'        ? kimiModels
                             : provider === 'kimi-api'    ? kimiApiModels
-                            : provider === 'kilo'        ? kiloModels
                             : provider === 'opencode'    ? opencodeModels
+                            : provider === 'litellm'     ? litellmModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
                             : provider === 'codex'       ? 'Codex'
-                            : provider === 'gemini'      ? 'Gemini CLI'
-                            : provider === 'gemini-api'    ? 'Gemini API'
+                            : provider === 'antigravity' ? 'Antigravity'
                             : provider === 'openrouter'  ? 'OpenRouter'
                             : provider === 'venice'      ? 'Venice'
                             : provider === 'ollama'      ? 'Ollama'
                             : provider === 'hermes'      ? 'Hermes/Grok'
-                            : provider === 'kimi'        ? 'Kimi CLI'
                             : provider === 'kimi-api'    ? 'Kimi Code API'
-                            : provider === 'kilo'        ? 'Kilo CLI'
                             : provider === 'opencode'    ? 'Opencode CLI'
+                            : provider === 'litellm'     ? 'LiteLLM'
                             :                              'VoidAI';
 
   if (!open) return null;
@@ -433,7 +422,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="gemini">Gemini CLI</option><option value="gemini-api">Gemini API</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi">Kimi CLI (Moonshot)</option><option value="kimi-api">Kimi Code API</option><option value="kilo">Kilo CLI</option><option value="opencode">Opencode CLI</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="opencode">Opencode CLI</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
@@ -661,13 +650,16 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                 <option value="elevenlabs" disabled={!voiceCatalog.elevenlabsAvailable}>
                   ElevenLabs {!voiceCatalog.elevenlabsAvailable && '(set ELEVENLABS_API_KEY)'}
                 </option>
+                <option value="kokoro" disabled={!voiceCatalog.kokoroAvailable}>
+                  Kokoro {!voiceCatalog.kokoroAvailable && '(set KOKORO_API_KEY)'}
+                </option>
               </select>
             </div>
             <div className="field">
               <label>Voice <span className="muted" style={{ fontSize: 10 }}>(blank = use env default)</span></label>
               <select className="nc-select" value={ttsVoice} onChange={e => setTtsVoice(e.target.value)}>
                 <option value="">(default)</option>
-                {(ttsProvider === 'elevenlabs' ? voiceCatalog.elevenlabs : voiceCatalog.voidai).map(v => (
+                {(ttsProvider === 'elevenlabs' ? voiceCatalog.elevenlabs : ttsProvider === 'kokoro' ? voiceCatalog.kokoro : voiceCatalog.voidai).map(v => (
                   <option key={v.id} value={v.id}>{v.name}</option>
                 ))}
               </select>

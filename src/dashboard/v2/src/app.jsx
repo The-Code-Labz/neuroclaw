@@ -1,4 +1,5 @@
 /* App entry */
+import React from 'react';
 import ReactDOM from 'react-dom/client';
 
 // Mobile bottom navigation for PWA experience
@@ -36,12 +37,12 @@ const PAGES = {
   neuroroom: { label: 'Neuro Room', cmp: () => <NeuroRoom /> },
   tasks: { label: 'Mission Control', cmp: () => <Tasks/> },
   sessions: { label: 'Sessions', cmp: () => <Sessions/> },
-  terminal: { label: 'Terminal', cmp: () => <Terminal/> },
+  terminal: { label: 'Terminal', cmp: () => typeof Terminal !== 'undefined' ? <Terminal/> : <div className="mono muted" style={{padding:32}}>Terminal module failed to load — refresh the page.</div> },
   memory: { label: 'Memory', cmp: () => <Memory/> },
   vault: { label: 'NeuroVault', cmp: () => <Vault/> },
   dream: { label: 'Dream Cycle', cmp: () => <Dream/> },
   sentinel:   { label: 'Sentinel',   cmp: () => <Sentinel/>   },
-  automation: { label: 'Automation', cmp: () => <Automation/> },
+  automation: { label: 'Automation', cmp: () => typeof Automation !== 'undefined' ? <Automation/> : <div className="mono muted" style={{padding:32}}>Automation module failed to load — refresh the page.</div> },
   hivemind:   { label: 'Hive Mind',  cmp: () => <HiveMind/>   },
   comms: { label: 'Comms', cmp: () => <Comms/> },
   channels: { label: 'Channels', cmp: () => <Channels/> },

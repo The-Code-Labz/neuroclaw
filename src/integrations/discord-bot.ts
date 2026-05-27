@@ -41,10 +41,11 @@ import {
   getDiscordBotSkills,
   logAnalytics,
   markRunDelivered,
+  enqueueJob, getCachedAudio, buildAudioCacheKey,
   type DiscordBotRow,
 } from '../db';
 import { transcribe } from '../audio/transcribe';
-import { synthesize, resolveAgentVoice } from '../audio/tts';
+import { resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { listSkills } from '../skills/skill-loader';
@@ -317,6 +318,25 @@ const running = new Map<string, RunningBot>();
 // memory on busy servers.
 const seenMessageIds = new Map<string, Set<string>>(); // botId → Set<messageId>
 const SEEN_MSG_CAP = 2000;
+
+// ── Per-session image carryover ────────────────────────────────────────────
+// When a user drops an image with no text ("here's my homework") and then sends
+// a follow-up message with only text ("solve this"), the image attachment is
+// gone from msg.attachments on the second turn — Discord messages are stateless.
+// We cache the last set of image attachments per session and inject them on the
+// next text-only turn so the agent can answer follow-up questions without
+// forcing the user to re-upload.
+//
+// TTL is 30 minutes — long enough for multi-step conversations, short enough
+// that we don't try to use expired Discord CDN links (which are typically valid
+// for hours, but 30 min is conservative and matches the attachment-registry TTL).
+// When a new image arrives it replaces the stored one rather than appending.
+interface PendingImageEntry {
+  images:    Array<{ url: string; mime_type?: string; name?: string }>;
+  storedAt:  number;
+}
+const sessionPendingImages = new Map<string, PendingImageEntry>();
+const PENDING_IMAGE_TTL_MS = 30 * 60 * 1000;
 
 function isDuplicateMessage(botId: string, messageId: string): boolean {
   let seen = seenMessageIds.get(botId);
@@ -942,9 +962,28 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   // Pull image attachments off the Discord message. We only forward what
   // looks like an image — Discord lets users attach arbitrary files (PDFs,
   // .zips) but vision models care about images. Filter on contentType prefix.
-  const imageAttachments = [...msg.attachments.values()]
+  let imageAttachments: Array<{ url: string; mime_type?: string; name?: string }> = [...msg.attachments.values()]
     .filter(a => (a.contentType ?? '').startsWith('image/'))
     .map(a => ({ url: a.url, mime_type: a.contentType ?? undefined, name: a.name ?? undefined }));
+
+  // Image carryover: if this turn has images, cache them for future text-only
+  // turns. If this turn has NO images but a recent cached set exists, inject it
+  // so the agent can answer follow-up questions ("solve this", "what does it say?")
+  // without requiring the user to re-upload the same image.
+  if (imageAttachments.length > 0) {
+    sessionPendingImages.set(sessionId, { images: imageAttachments, storedAt: Date.now() });
+  } else {
+    const pending = sessionPendingImages.get(sessionId);
+    if (pending && Date.now() - pending.storedAt <= PENDING_IMAGE_TTL_MS) {
+      imageAttachments = pending.images;
+      logger.debug('discord-bot: injecting image from previous turn', {
+        sessionId, botId: bot.row.id, count: imageAttachments.length,
+      });
+    } else if (pending) {
+      // TTL expired — drop the stale entry
+      sessionPendingImages.delete(sessionId);
+    }
+  }
 
   // Detect "stop sending audio" / "voice on" intents in the user's message
   // BEFORE we route to the LLM. Flipping the pref here means the very turn the
@@ -1065,16 +1104,25 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     if (agent && agent.tts_enabled) {
       try {
         const voice = resolveAgentVoice(agent);
-        const out = await synthesize({
-          text:     result.reply,
-          provider: voice.provider,
-          voiceId:  voice.voiceId || undefined,
-          format:   'mp3',
-        });
-        await msg.reply({
-          content: '',
-          files: [{ attachment: out.buffer, name: `voice-${Date.now()}.mp3` }],
-        });
+        const cacheKey = buildAudioCacheKey(voice.provider, voice.voiceId || 'default', 'default', result.reply);
+        const cached = getCachedAudio(cacheKey);
+        if (cached) {
+          await msg.reply({
+            content: '',
+            files: [{ attachment: Buffer.from(cached.audio_blob), name: `voice-${Date.now()}.mp3` }],
+          });
+        } else {
+          // Enqueue TTS generation so the reply path stays fast.
+          enqueueJob('tts_synthesize', {
+            text: result.reply,
+            provider: voice.provider,
+            voiceId: voice.voiceId || undefined,
+            format: 'mp3',
+            agentId,
+            sessionId: sessionId,
+            replyTarget: 'discord',
+          }, 5);
+        }
       } catch (err) {
         logger.warn('discord-bot: tts failed', { botId: bot.row.id, agentId, err: (err as Error).message });
       }

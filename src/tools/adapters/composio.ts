@@ -15,17 +15,26 @@ import { getComposioMcp, parseAgentToolkits, type ComposioMcpEndpoint } from '..
 import { listTools as mcpListTools, callTool as mcpCallTool } from '../../mcp/mcp-client';
 import type { ToolContext } from '../context';
 
-// Per-agent endpoint cache for the duration of a chat turn.
-const endpointCache = new Map<string, ComposioMcpEndpoint>();
+// Session-scoped tool list cache — keyed by Composio MCP endpoint URL.
+// Survives across chat turns as long as the underlying Composio session
+// hasn't been re-minted (which changes the URL). TTL matches the
+// Composio session TTL so entries expire naturally with the session.
+interface CachedToolList {
+  tools: ChatCompletionTool[];
+  expiresAt: number;
+}
 
-// Turn-scoped tool list cache — keyed by "agentId::sessionId".
-// Populated by buildComposioOpenAiTools at the top of each chat turn.
-// isComposioTool reads from this cache to avoid re-fetching on every
-// tool-loop iteration inside the same turn.
-const toolListCache = new Map<string, ChatCompletionTool[]>();
+const sessionToolCache = new Map<string, CachedToolList>();
 
-function turnKey(ctx: ToolContext): string {
-  return `${ctx.agentId ?? ''}::${ctx.sessionId ?? ''}`;
+function sessionCacheKey(endpoint: ComposioMcpEndpoint): string {
+  return endpoint.url;
+}
+
+function cleanExpiredToolCache(): void {
+  const now = Date.now();
+  for (const [key, entry] of sessionToolCache) {
+    if (entry.expiresAt <= now) sessionToolCache.delete(key);
+  }
 }
 
 function shouldUseComposio(ctx: ToolContext): boolean {
@@ -40,7 +49,6 @@ async function getEndpoint(ctx: ToolContext): Promise<ComposioMcpEndpoint | null
   if (!agent?.composio_user_id) return null;
   try {
     const endpoint = await getComposioMcp(agent.composio_user_id, parseAgentToolkits(agent.composio_toolkits));
-    endpointCache.set(ctx.agentId!, endpoint);
     return endpoint;
   } catch (err) {
     logger.warn('Composio session mint failed', { agentId: ctx.agentId, err: (err as Error).message });
@@ -51,17 +59,20 @@ async function getEndpoint(ctx: ToolContext): Promise<ComposioMcpEndpoint | null
 /**
  * Returns the Composio tool surface as OpenAI ChatCompletionTool[]. Empty
  * when Composio is disabled, the agent isn't opted-in, or the session
- * couldn't be minted. Caps the list at config.composio.maxToolsPerAgent and
- * caches the result for the remainder of this chat turn so isComposioTool
- * can look up names without re-fetching.
+ * couldn't be minted. Caches the result for the lifetime of the Composio
+ * session (same TTL) so we do not re-list from the MCP endpoint on every
+ * new chat turn.
  */
 export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCompletionTool[]> {
   const endpoint = await getEndpoint(ctx);
   if (!endpoint) return [];
 
-  const key = turnKey(ctx);
-  // Always refresh at turn start (this function is called once per turn).
-  toolListCache.delete(key);
+  const key = sessionCacheKey(endpoint);
+  const cached = sessionToolCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    logger.debug('Composio tools served from session cache', { agentId: ctx.agentId, count: cached.tools.length });
+    return cached.tools;
+  }
 
   try {
     const maxTools = config.composio.maxToolsPerAgent;
@@ -77,8 +88,11 @@ export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCo
         parameters:  (t.inputSchema as any) ?? { type: 'object', properties: {} },
       },
     }));
-    toolListCache.set(key, tools);
-    logger.debug('Composio tools loaded', { agentId: ctx.agentId, count: tools.length, max: maxTools });
+    sessionToolCache.set(key, {
+      tools,
+      expiresAt: Date.now() + config.composio.sessionTtlSec * 1000,
+    });
+    logger.debug('Composio tools loaded (session cache populated)', { agentId: ctx.agentId, count: tools.length, max: maxTools });
     return tools;
   } catch (err) {
     logger.warn('Composio listTools failed', { agentId: ctx.agentId, err: (err as Error).message });
@@ -87,29 +101,19 @@ export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCo
 }
 
 /**
- * True when the named tool was sourced from Composio for this agent's session.
- * Reads from the turn-scoped cache populated by buildComposioOpenAiTools to
- * avoid a redundant MCP round-trip on every tool-loop iteration.
+ * True when the named tool was sourced from Composio.
+ * With lazy loading the MCP surface only exposes meta-tools
+ * (COMPOSIO_SEARCH_TOOLS, COMPOSIO_MULTI_EXECUTE_TOOL, …) so we
+ * match by the Composio prefix directly — no cache lookup needed.
  */
 export async function isComposioTool(name: string, ctx: ToolContext): Promise<boolean> {
   if (!shouldUseComposio(ctx)) return false;
-  const key = turnKey(ctx);
-  const cached = toolListCache.get(key);
-  if (cached) return cached.some(t => t.function.name === name);
-  // Cache miss — fetch fresh (fallback; should not happen if buildComposioOpenAiTools ran first).
-  const endpoint = ctx.agentId ? endpointCache.get(ctx.agentId) ?? await getEndpoint(ctx) : null;
-  if (!endpoint) return false;
-  try {
-    const tools = await mcpListTools(endpoint.url, endpoint.headers);
-    return tools.some(t => t.name === name);
-  } catch {
-    return false;
-  }
+  return name.startsWith('COMPOSIO_');
 }
 
 /** Dispatch a Composio tool call. Returns a JSON string for parity with dispatchOpenAiTool. */
 export async function dispatchComposioTool(name: string, argsStr: string, ctx: ToolContext): Promise<string> {
-  const endpoint = ctx.agentId ? endpointCache.get(ctx.agentId) ?? await getEndpoint(ctx) : null;
+  const endpoint = await getEndpoint(ctx);
   if (!endpoint) return JSON.stringify({ ok: false, error: 'Composio is not available for this agent' });
 
   let args: Record<string, unknown>;

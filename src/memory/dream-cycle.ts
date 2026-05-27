@@ -22,7 +22,7 @@
 // already handles that case — vault mirror is skipped, local index still works).
 
 import { config } from '../config';
-import { getDb } from '../db';
+import { getDb, enqueueJob } from '../db';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import { getBgClient } from '../agent/openai-client';
@@ -602,9 +602,10 @@ function msUntilNext(timeOfDay: string): number {
 function scheduleNext(): void {
   const ms = msUntilNext(config.dream.runTime);
   if (timer) clearTimeout(timer);
-  timer = setTimeout(async () => {
-    try { await runDreamCycle(); }
-    catch (err) { logger.warn('dream-cycle: scheduled run threw', { error: (err as Error).message }); }
+  timer = setTimeout(() => {
+    try {
+      enqueueJob('dream_cycle', { triggeredBy: 'schedule' }, 3, 3, new Date(Date.now() + 5_000));
+    } catch (err) { logger.warn('dream-cycle: failed to enqueue', { error: (err as Error).message }); }
     scheduleNext();
   }, ms);
   logger.info('dream-cycle: scheduled next run', {

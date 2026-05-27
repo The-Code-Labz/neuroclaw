@@ -574,3 +574,5 @@ function Automation() {
     </div>
   );
 }
+
+window.Automation = Automation;

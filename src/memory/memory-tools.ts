@@ -13,6 +13,98 @@ import {
   vaultSearch, vaultCreateNote, formatVaultNoteContent, type VaultNoteSpec,
 } from './vault-client';
 
+// ── In-memory prefetch cache for memory context blocks ───────────────────────
+// Reduces time-to-first-chunk by caching retrieval results across turns.
+// Key: agentId + query prefix; TTL: 45s.
+
+interface MemoryCacheEntry {
+  promise: Promise<string>;
+  ts: number;
+}
+
+const _memoryCtxCache = new Map<string, MemoryCacheEntry>();
+const MEMORY_CTX_TTL_MS = 45_000;
+
+function _cacheKey(agentId: string | null | undefined, query: string): string {
+  return `${agentId ?? 'none'}:${query.slice(0, 80).toLowerCase()}`;
+}
+
+function _pruneMemoryCache(): void {
+  const cutoff = Date.now() - MEMORY_CTX_TTL_MS;
+  for (const [k, v] of _memoryCtxCache) {
+    if (v.ts < cutoff) _memoryCtxCache.delete(k);
+  }
+}
+
+function _buildMemoryContextBlockInner(opts: {
+  query:    string;
+  agentId?: string | null;
+  limit?:   number;
+}): Promise<string> {
+  const cfg = config.memory;
+  if (!cfg.preinjectEnabled) return Promise.resolve('');
+  const limit = opts.limit ?? cfg.preinjectMax;
+  if (limit <= 0 || !opts.query.trim()) return Promise.resolve('');
+  return retrieve({ query: opts.query, agentId: opts.agentId ?? null, limit })
+    .then((result) => {
+      if (result.total === 0) return '';
+      const lines: string[] = ['', '---', '## Relevant long-term memory'];
+      const groupBy: { label: string; key: keyof typeof result }[] = [
+        { label: 'Procedures',  key: 'procedures' },
+        { label: 'Insights',    key: 'insights' },
+        { label: 'Preferences', key: 'preferences' },
+        { label: 'Other',       key: 'memory' },
+      ];
+      for (const g of groupBy) {
+        const arr = (result[g.key] as Array<{ title: string; summary: string; vault_path?: string | null }> | undefined) ?? [];
+        if (arr.length === 0) continue;
+        lines.push('');
+        lines.push(`### ${g.label}`);
+        for (const h of arr) {
+          lines.push(`- **${h.title}** — ${(h.summary || '').slice(0, 160)}`);
+        }
+      }
+      lines.push('');
+      lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +
+        'Call `search_memory` / `write_vault_note` for things this preview missed.');
+      return lines.join('\n');
+    })
+    .catch(() => '');
+}
+
+/**
+ * Prefetch memory context in the background so retrieval overlaps with
+ * routing / setup work. Call this as early as possible (e.g. when the user
+ * message arrives). The promise is cached for 45s so follow-up turns reuse it.
+ */
+export function prefetchMemoryContext(opts: {
+  query:    string;
+  agentId?: string | null;
+  limit?:   number;
+}): void {
+  _pruneMemoryCache();
+  const key = _cacheKey(opts.agentId, opts.query);
+  if (_memoryCtxCache.has(key)) return;
+  const promise = _buildMemoryContextBlockInner(opts);
+  _memoryCtxCache.set(key, { promise, ts: Date.now() });
+}
+
+export async function buildMemoryContextBlock(opts: {
+  query:    string;
+  agentId?: string | null;
+  limit?:   number;
+}): Promise<string> {
+  _pruneMemoryCache();
+  const key = _cacheKey(opts.agentId, opts.query);
+  const entry = _memoryCtxCache.get(key);
+  if (entry) {
+    return entry.promise;
+  }
+  const promise = _buildMemoryContextBlockInner(opts);
+  _memoryCtxCache.set(key, { promise, ts: Date.now() });
+  return promise;
+}
+
 // ── search_memory ────────────────────────────────────────────────────────────
 
 export async function searchMemoryTool(opts: {
@@ -169,49 +261,4 @@ export async function retrieveRelevantMemoryTool(opts: {
 
 export function listRecentMemoriesTool(opts: { limit?: number; type?: string; sessionId?: string } = {}): MemoryIndexRow[] {
   return listMemoryIndex(opts);
-}
-
-// ── Memory pre-injection for system prompts ──────────────────────────────────
-// Used by every chat path to give agents baseline memory awareness without
-// requiring an explicit tool call. Especially important for the Claude CLI
-// backend, which runs its own opaque tool loop and never sees our custom
-// memory tools.
-
-export async function buildMemoryContextBlock(opts: {
-  query:    string;
-  agentId?: string | null;
-  limit?:   number;
-}): Promise<string> {
-  const config = (await import('../config')).config;
-  if (!config.memory.preinjectEnabled) return '';
-  const limit = opts.limit ?? config.memory.preinjectMax;
-  if (limit <= 0 || !opts.query.trim()) return '';
-  let result;
-  try {
-    result = await retrieve({ query: opts.query, agentId: opts.agentId ?? null, limit });
-  } catch {
-    return '';
-  }
-  if (result.total === 0) return '';
-
-  const lines: string[] = ['', '---', '## Relevant long-term memory'];
-  const groupBy: { label: string; key: keyof typeof result }[] = [
-    { label: 'Procedures',  key: 'procedures' },
-    { label: 'Insights',    key: 'insights' },
-    { label: 'Preferences', key: 'preferences' },
-    { label: 'Other',       key: 'memory' },
-  ];
-  for (const g of groupBy) {
-    const arr = (result[g.key] as Array<{ title: string; summary: string; vault_path?: string | null }> | undefined) ?? [];
-    if (arr.length === 0) continue;
-    lines.push('');
-    lines.push(`### ${g.label}`);
-    for (const h of arr) {
-      lines.push(`- **${h.title}** — ${(h.summary || '').slice(0, 160)}`);
-    }
-  }
-  lines.push('');
-  lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +
-             'Call `search_memory` / `write_vault_note` for things this preview missed.');
-  return lines.join('\n');
 }

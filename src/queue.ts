@@ -4,13 +4,28 @@ export class AsyncQueue {
   private readonly pending: Array<() => void> = [];
   private running = false;
 
-  add<T>(task: QueueTask<T>): Promise<T> {
+  /**
+   * Enqueue a task. If it exceeds `timeoutMs` the promise rejects with a
+   * timeout Error and the queue continues to the next task — one dead turn
+   * doesn't block the session forever.
+   */
+  add<T>(task: QueueTask<T>, timeoutMs = 600_000): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       this.pending.push(async () => {
+        let timer: NodeJS.Timeout | null = null;
+        let settled = false;
+        const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+        const onDone = (fn: () => void) => { if (!settled) { settled = true; clear(); fn(); } };
+
+        timer = setTimeout(() => {
+          onDone(() => reject(new Error(`AsyncQueue timeout after ${timeoutMs}ms`)));
+        }, timeoutMs);
+
         try {
-          resolve(await task());
+          const result = await task();
+          onDone(() => resolve(result));
         } catch (err) {
-          reject(err);
+          onDone(() => reject(err));
         }
       });
       void this.process();

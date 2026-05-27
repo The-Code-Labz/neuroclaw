@@ -23,9 +23,13 @@ export default defineConfig({
 
   plugins: [
     react({
-      // 'classic' JSX transform: Vite auto-injects `import React from 'react'`
-      // into every JSX file. Page components use React.useState etc. as globals
-      // (set via window.React = React in entry.jsx) so they still work.
+      // 'classic' JSX transform: converts JSX to React.createElement() calls.
+      // NOTE: @vitejs/plugin-react v6+ with classic runtime does NOT auto-inject
+      // `import React from 'react'`. Files that call React APIs at module-eval
+      // time (e.g. app.jsx's ReactDOM.createRoot().render(<App/>)) must import
+      // React explicitly. Page components that only call React.useState etc.
+      // inside component functions are fine because those run during React's
+      // async render phase, after entry.jsx has set window.React = React.
       jsxRuntime: 'classic',
     }),
   ],

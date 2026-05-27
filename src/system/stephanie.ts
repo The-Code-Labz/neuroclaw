@@ -1,14 +1,15 @@
+import * as cron from 'node-cron';
 import { getDb, createAnalystAlert, listAnalystAlerts, type AnalystAlert } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 
-const INTERVAL_MS = 30 * 60 * 1000;
+const STEPHANIE_CRON = process.env.STEPHANIE_CRON ?? '0 9 * * 1,4'; // Mon + Thu 9AM
 
 const CFG_LAST_RUN   = 'stephanie_last_run';
 const CFG_NEXT_RUN   = 'stephanie_next_run';
 const CFG_THRESHOLDS = 'stephanie_thresholds';
 
-let _timer: ReturnType<typeof setInterval> | null = null;
+let _task: cron.ScheduledTask | null = null;
 
 interface StephanieThresholds {
   overloadPct: number;
@@ -143,7 +144,8 @@ export function runStephanieAnalysis(): void {
 
     const now = new Date().toISOString();
     cfgSet(CFG_LAST_RUN, now);
-    cfgSet(CFG_NEXT_RUN, new Date(Date.now() + INTERVAL_MS).toISOString());
+    // Next run is governed by cron expression; not trivially computable here.
+    cfgSet(CFG_NEXT_RUN, '');
     logHive('analyst_run_ok', 'stephanie: Stephanie analysis cycle complete', undefined, {});
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -157,26 +159,32 @@ export function getStephanieStatus(): {
   nextRun: string | null;
   alertCounts: Record<string, number>;
   enabled: boolean;
-  intervalSec: number;
+  cron: string;
 } {
   const unread = listAnalystAlerts({ unreadOnly: true, limit: 200 });
   const counts: Record<string, number> = { info: 0, warn: 0, critical: 0 };
   for (const a of unread) counts[a.severity] = (counts[a.severity] ?? 0) + 1;
   return {
     lastRun:     cfgGet(CFG_LAST_RUN) ?? null,
-    nextRun:     cfgGet(CFG_NEXT_RUN) ?? null,
+    nextRun:     cfgGet(CFG_NEXT_RUN) || null,
     alertCounts: counts,
     enabled:     true,
-    intervalSec: INTERVAL_MS / 1000,
+    cron:        STEPHANIE_CRON,
   };
 }
 
 export function startStephanieScheduler(): void {
-  runStephanieAnalysis();
-  _timer = setInterval(() => runStephanieAnalysis(), INTERVAL_MS);
-  logger.info('Stephanie scheduler started (30m interval)');
+  if (_task) { _task.stop(); _task = null; }
+
+  if (!cron.validate(STEPHANIE_CRON)) {
+    logger.error(`Stephanie scheduler: invalid cron "${STEPHANIE_CRON}" — scheduler NOT started`);
+    return;
+  }
+
+  _task = cron.schedule(STEPHANIE_CRON, () => runStephanieAnalysis());
+  logger.info(`Stephanie scheduler started (cron: ${STEPHANIE_CRON})`);
 }
 
 export function stopStephanieScheduler(): void {
-  if (_timer) { clearInterval(_timer); _timer = null; }
+  if (_task) { _task.stop(); _task = null; }
 }

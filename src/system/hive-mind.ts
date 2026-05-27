@@ -5,6 +5,27 @@ import { getDb, getSharedCommsNotesForAgent } from '../db';
 export const hiveEvents = new EventEmitter();
 hiveEvents.setMaxListeners(50);
 
+// ── In-memory ring buffer for recent hive events (instant dashboard queries) ──
+const HIVE_RING_SIZE = 500;
+const hiveRing: HiveEvent[] = [];
+const errorRing: HiveEvent[] = [];
+
+function pushToHiveRing(ev: HiveEvent): void {
+  if (hiveRing.length >= HIVE_RING_SIZE) hiveRing.shift();
+  hiveRing.push(ev);
+
+  // Also maintain the error subset
+  const errorActions = new Set([
+    'llm_error', 'llm_auth_error', 'llm_rate_limit', 'llm_server_error',
+    'tool_error', 'mcp_probe_failed', 'mcp_agent_call_failed',
+    'background_task_failed', 'dream_cycle_failed', 'review_failed',
+  ]);
+  if (errorActions.has(ev.action)) {
+    if (errorRing.length >= HIVE_RING_SIZE) errorRing.shift();
+    errorRing.push(ev);
+  }
+}
+
 export type HiveAction =
   | 'manual_delegation'
   | 'auto_route'
@@ -98,6 +119,7 @@ export type HiveAction =
   | 'job_done'
   | 'job_failed'
   | 'job_quota_requeued'
+  | 'voidai_fallback'
   | 'task_recovered'
   | 'orphaned_doing_task_requeued'
   | 'archon_task_started'
@@ -132,6 +154,9 @@ export interface HiveEvent {
   created_at: string;
 }
 
+// Agent name cache to avoid repeated DB lookups during logHive
+const agentNameCache = new Map<string, string>();
+
 export function logHive(
   action: HiveAction,
   summary: string,
@@ -157,10 +182,16 @@ export function logHive(
     );
     // Emit for live SSE stream (best-effort — never crashes main flow)
     try {
-      const agentName = agentId
-        ? (db.prepare('SELECT name FROM agents WHERE id = ?').get(agentId) as { name: string } | undefined)?.name ?? null
-        : null;
-      hiveEvents.emit('event', {
+      let agentName: string | null = null;
+      if (agentId) {
+        agentName = agentNameCache.get(agentId) ?? null;
+        if (!agentName) {
+          const row = db.prepare('SELECT name FROM agents WHERE id = ?').get(agentId) as { name: string } | undefined;
+          agentName = row?.name ?? null;
+          if (agentName) agentNameCache.set(agentId, agentName);
+        }
+      }
+      const ev: HiveEvent = {
         id,
         agent_id:   agentId ?? null,
         agent_name: agentName,
@@ -168,7 +199,9 @@ export function logHive(
         summary,
         metadata:   metadata !== undefined ? JSON.stringify(metadata) : null,
         created_at: new Date().toISOString(),
-      });
+      };
+      pushToHiveRing(ev);
+      hiveEvents.emit('event', ev);
     } catch { /* ignore */ }
   } catch {
     // Never let hive logging crash the main flow
@@ -176,6 +209,10 @@ export function logHive(
 }
 
 export function getHiveEvents(limit = 100): HiveEvent[] {
+  // Serve from in-memory ring when possible (instant, no DB hit)
+  if (limit <= hiveRing.length) {
+    return hiveRing.slice(-limit).reverse();
+  }
   return getDb().prepare(`
     SELECT hm.*, a.name AS agent_name
     FROM hive_mind hm
@@ -186,6 +223,9 @@ export function getHiveEvents(limit = 100): HiveEvent[] {
 }
 
 export function getHiveErrors(limit = 50): HiveEvent[] {
+  if (limit <= errorRing.length) {
+    return errorRing.slice(-limit).reverse();
+  }
   return getDb().prepare(`
     SELECT hm.*, a.name AS agent_name
     FROM hive_mind hm

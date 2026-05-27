@@ -46,7 +46,7 @@ import { broadcastIntroduction } from '../system/herald';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
-import { getClaudeCliQueueLength, probeClaudeCli } from '../providers/claude-cli';
+import { probeClaudeCli } from '../providers/claude-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
 import { fetchCodexUsage } from '../infra/codex-usage';
 import { probeAntigravity, getAntigravityQueueLength } from '../providers/antigravity';
@@ -394,7 +394,7 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       detail = configured ? config.voidai.baseURL : 'VOIDAI_API_KEY not set';
     } else if (provider === 'anthropic') {
       configured = config.claude.backend === 'claude-cli' ? !!claudeProbe.ok : config.anthropic.enabled;
-      queue = getClaudeCliQueueLength();
+      queue = 0;
       errors = recentClaude429;
       model = config.claude.backend === 'claude-cli' ? (claudeProbe.version ?? model) : model;
       status = configured && errors === 0 ? 'online' : configured ? 'warn' : 'offline';
@@ -525,7 +525,7 @@ async function buildCoreStatus() {
   const memoryLastHour = countSafe(db, "SELECT COUNT(*) as n FROM memory_index WHERE created_at > datetime('now','-1 hour')");
   const promotedMemories = countSafe(db, "SELECT COUNT(*) as n FROM memory_index WHERE vault_path IS NOT NULL AND vault_path <> ''");
   const recent429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
-  const queueLength = getClaudeCliQueueLength();
+  const queueLength = 0;
 
   const heartbeatRows = db.prepare(`
     SELECT heartbeat_status, heartbeat_latency_ms, last_heartbeat_at, temporary
@@ -816,10 +816,9 @@ export function registerApiRoutes(app: Hono<any>): void {
       cliBinaryFound:    probe.ok,
       cliVersion:        probe.version,
       cliError:          probe.error,
-      maxTurns:          config.claude.maxTurns,
+      maxTurns:          'unlimited',
       timeoutMs:         config.claude.timeoutMs,
-      concurrencyLimit:  config.claude.concurrencyLimit,
-      queueLength:       getClaudeCliQueueLength(),
+      queueLength:       0,
       retryMax:          config.claude.retryMax,
       retryBaseMs:       config.claude.retryBaseMs,
       anthropicApiKeySet: !!apiKey,
