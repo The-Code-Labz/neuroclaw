@@ -356,6 +356,25 @@ function getOrCreateAnthropicHistory(
 }
 
 
+// ── Shared helpers ────────────────────────────────────────────────────────────
+
+/**
+ * Extract the final text from an Anthropic or OpenAI message content value.
+ * Handles both plain string (OpenAI/CLI) and ContentBlockParam[] (Anthropic SDK).
+ * Returns null if no text is found.
+ */
+function extractTextContent(content: unknown): string | null {
+  if (typeof content === 'string') return content || null;
+  if (Array.isArray(content)) {
+    const text = (content as Array<{ type: string; text?: string }>)
+      .filter(b => b.type === 'text')
+      .map(b => b.text ?? '')
+      .join('');
+    return text || null;
+  }
+  return null;
+}
+
 // ── Error classification ──────────────────────────────────────────────────────
 
 /** VoidAI → Claude CLI equivalent model mapping for automatic fallback. */
@@ -1189,13 +1208,13 @@ async function chatStreamAnthropic(
 
   if (trace) {
     const lastAssistant = [...history].reverse().find(m => m.role === 'assistant');
-    const output = typeof lastAssistant?.content === 'string' ? lastAssistant.content : undefined;
+    const output = extractTextContent(lastAssistant?.content) ?? undefined;
     trace.update({ output, metadata: { iterations: iteration } });
   }
 
   if (ownsRun) {
     const lastAssistant = [...history].reverse().find(m => m.role === 'assistant');
-    const finalText = typeof lastAssistant?.content === 'string' ? lastAssistant.content : null;
+    const finalText = extractTextContent(lastAssistant?.content);
     endRun(activeRunId, { status: 'done', final_output: finalText });
   }
 
@@ -1680,7 +1699,7 @@ async function chatStreamCodexCli(
     throw err;
   }
 
-  history.push({ role: 'user',      content: userMessage });
+  if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: textAccum });
   saveMessage(sessionId, 'assistant', textAccum, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
@@ -1801,7 +1820,7 @@ async function chatStreamAntigravity(
     throw err;
   }
 
-  history.push({ role: 'user',      content: userMessage });
+  if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: textAccum });
   saveMessage(sessionId, 'assistant', textAccum, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
@@ -1925,7 +1944,7 @@ async function chatStreamOpencodeCli(
     throw err;
   }
 
-  history.push({ role: 'user',      content: userMessage });
+  if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: textAccum });
   saveMessage(sessionId, 'assistant', textAccum, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);

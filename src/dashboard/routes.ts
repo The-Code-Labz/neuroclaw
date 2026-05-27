@@ -4165,6 +4165,11 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
               // tag returned by the tool gets persisted into messages.content for
               // the reload path.
               await stream.writeSSE({ data: JSON.stringify({ type: 'agent_image', fromName: e.fromName, url: e.url, alt: e.alt, caption: e.caption, mime: e.mime }) });
+            } else if (e.type === 'agent_file') {
+              // Agent-produced file (send_document tool). Live event so the file
+              // card appears in the bubble immediately; Discord handles it via
+              // postAgentFiles() at end-of-turn.
+              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_file', fromName: e.fromName, url: e.url, filename: e.filename, mime: e.mime, size: e.size, caption: e.caption }) });
             } else if (e.type === 'mcp_call_start') {
               await stream.writeSSE({ data: JSON.stringify({ type: 'tool_start', tool: e.tool }) });
             } else if (e.type === 'mcp_call_done') {

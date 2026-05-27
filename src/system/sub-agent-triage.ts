@@ -8,6 +8,7 @@
 
 import { logger } from '../utils/logger';
 import { config } from '../config';
+import { getDb } from '../db';
 
 export type SubAgentProvider  = 'kimi-api' | 'litellm';
 export type SubAgentComplexity = 'simple' | 'complex' | 'frontier';
@@ -50,6 +51,21 @@ export function getLiteLlmFallbackModel(_complexity?: SubAgentComplexity): strin
   return config.litellm.model;
 }
 
+/**
+ * Returns true if the given model has an explicit chat_capable=0 entry in
+ * model_catalog. Defaults to true (capable) when no entry exists.
+ */
+function isChatCapableModel(model: string): boolean {
+  try {
+    const row = getDb()
+      .prepare(`SELECT chat_capable FROM model_catalog WHERE model_id = ? LIMIT 1`)
+      .get(model) as { chat_capable: number } | undefined;
+    return row === undefined ? true : row.chat_capable !== 0;
+  } catch {
+    return true; // fail-open: assume capable if DB unavailable
+  }
+}
+
 export function triageSubAgentModel(
   taskText: string,
   priorityOverride?: string,
@@ -58,8 +74,16 @@ export function triageSubAgentModel(
   const complexity = resolveComplexity(taskText, priorityOverride);
 
   // Route: coding → Kimi K2.6 cloud; anything else → MiniMax 2.7 via LiteLLM
-  const provider: SubAgentProvider = codeScore > 0 ? 'kimi-api' : 'litellm';
-  const model                      = codeScore > 0 ? config.kimiApi.model : config.litellm.model;
+  let provider: SubAgentProvider = codeScore > 0 ? 'kimi-api' : 'litellm';
+  let model                      = codeScore > 0 ? config.kimiApi.model : config.litellm.model;
+
+  // Guard: if model_catalog explicitly marks this model as non-chat, fall back
+  // to litellm rather than sending a request that will fail at the API layer.
+  if (!isChatCapableModel(model)) {
+    logger.warn('sub-agent-triage: selected model is not chat_capable — falling back to litellm', { model, provider });
+    provider = 'litellm';
+    model    = config.litellm.model;
+  }
 
   logger.debug('sub-agent triage', { provider, model, complexity, codeScore });
 
