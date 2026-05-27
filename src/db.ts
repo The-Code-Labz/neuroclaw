@@ -1001,13 +1001,19 @@ function runMigrations(database: Database.Database): void {
     logger.warn('migration: task_source backfill failed', { error: (err as Error).message });
   }
 
-  // v2.x: extend job_queue CHECK to include 'agent_task'.
+  // v2.x → v3.x: extend job_queue CHECK to include the newer job types.
+  // Guard checks for 'maintenance' (last type added) so any DB still on the
+  // older 3- or 4-type CHECK gets re-migrated. Previously this guard only
+  // looked for 'agent_task', so DBs that ran the earlier migration silently
+  // skipped this — every chat turn's post-pipeline (memory_extract,
+  // tts_synthesize, etc.) then threw CHECK constraint failures that crashed
+  // the agent loop mid-stream.
   // SQLite requires full table recreation to change a CHECK constraint.
   try {
     const row = database.prepare(
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='job_queue'"
     ).get() as { sql: string } | undefined;
-    if (row && !row.sql.includes('agent_task')) {
+    if (row && !row.sql.includes('maintenance')) {
       database.exec(`
         CREATE TABLE job_queue_tmp AS SELECT * FROM job_queue;
         DROP TABLE job_queue;
@@ -1027,7 +1033,8 @@ function runMigrations(database: Database.Database): void {
           result        TEXT,
           error         TEXT
         );
-        INSERT INTO job_queue_tmp SELECT * FROM job_queue;
+        INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, run_after, created_at, claimed_at, completed_at, result, error)
+          SELECT id, type, payload, status, attempts, max_attempts, priority, run_after, created_at, claimed_at, completed_at, result, error FROM job_queue_tmp;
         DROP TABLE job_queue_tmp;
         CREATE INDEX IF NOT EXISTS idx_job_queue_poll
           ON job_queue(status, priority DESC, created_at ASC);
@@ -1036,6 +1043,19 @@ function runMigrations(database: Database.Database): void {
     }
   } catch (err) {
     logger.warn('job_queue migration skipped', { err: String(err) });
+  }
+
+  // v2.x patch: add run_after column if the table recreation above was skipped (already had agent_task).
+  try {
+    const hasRunAfter = (database.prepare(
+      "SELECT COUNT(*) as c FROM pragma_table_info('job_queue') WHERE name='run_after'"
+    ).get() as { c: number }).c;
+    if (!hasRunAfter) {
+      database.exec(`ALTER TABLE job_queue ADD COLUMN run_after TEXT;`);
+      logger.info('job_queue migration: added run_after column');
+    }
+  } catch (err) {
+    logger.warn('job_queue run_after migration failed', { err: String(err) });
   }
 
   // Tasks: add failure_count + last_error columns and extend status CHECK to include 'failed'.
