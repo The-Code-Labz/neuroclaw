@@ -134,6 +134,26 @@ services:
     volumes:
       - image-agent-outputs:/data/outputs
 
+  grok-image-agent:
+    <<: *base
+    container_name: pa-grok-image-agent
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: grok_image_agent.agent
+      PORT: 7112
+      GROK_IMAGE_OUTPUT_DIR: /data/outputs
+    ports:
+      - "127.0.0.1:7112:7112"
+    volumes:
+      - grok-image-agent-outputs:/data/outputs
+      - ~/.hermes:/root/.hermes:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -m 3 http://127.0.0.1:7112/mcp || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
   gemini-web-agent:
     container_name: pa-gemini-web-agent
     build:
@@ -172,6 +192,8 @@ networks:
 volumes:
   image-agent-outputs:
     name: pa-image-agent-outputs
+  grok-image-agent-outputs:
+    name: pa-grok-image-agent-outputs
   gemini-web-profile:
     name: pa-gemini-web-profile
   gemini-web-outputs:
