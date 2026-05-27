@@ -10,6 +10,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logAnalytics, recoverOrphanAgentTasks, recoverStuckDoingTasks } from '../db';
 import { registerApiRoutes } from './routes';
+import { registerOpenAiCompatRoutes } from './openai-compat-routes';
 import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
 import { syncSkillExports } from '../skills/exporters';
@@ -374,6 +375,7 @@ app.get('/api/audio/file/:filename', (c) => {
 });
 
 registerApiRoutes(app);
+registerOpenAiCompatRoutes(app);
 
 // Streamable-HTTP MCP endpoint for external runtimes (Codex/Gemini CLI, etc).
 // Both POST (RPC requests) and GET (SSE response stream) are handled by the
