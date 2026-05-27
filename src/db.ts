@@ -1515,6 +1515,71 @@ function seedDefaultData(database: Database.Database): void {
     }
   }
 
+  // Sonar Smart — auto-routing sidecar (deep vs fast Perplexity mode, opt-in)
+  if (config.sonarSmart.enabled) {
+    const existingSonarSmart = database.prepare(
+      "SELECT id FROM mcp_servers WHERE name = 'sonar-smart'"
+    ).get() as { id: string } | undefined;
+
+    let sonarSmartServerId: string;
+    if (!existingSonarSmart) {
+      sonarSmartServerId = randomUUID();
+      database.prepare(
+        `INSERT INTO mcp_servers (id, name, url, transport, headers, enabled, status)
+         VALUES (?, ?, ?, ?, ?, 1, 'ok')`
+      ).run(sonarSmartServerId, 'sonar-smart', config.sonarSmart.mcpUrl, 'http', '{}');
+      logger.info('Seeded sonar-smart MCP server');
+    } else {
+      sonarSmartServerId = existingSonarSmart.id;
+      database.prepare('UPDATE mcp_servers SET url = ? WHERE id = ?')
+        .run(config.sonarSmart.mcpUrl, sonarSmartServerId);
+    }
+
+    // Re-wire Sonar agent to point at the smart router.
+    // Only updates MCP wiring — system_prompt is preserved so user customisations survive.
+    const sonarAgent = database.prepare(
+      "SELECT id FROM agents WHERE name = 'Sonar'"
+    ).get() as { id: string } | undefined;
+
+    if (sonarAgent) {
+      database.prepare(`
+        UPDATE agents
+        SET mcp_server_id = ?, mcp_tool_name = ?, mcp_input_field = ?,
+            description = ?
+        WHERE name = 'Sonar'
+      `).run(
+        sonarSmartServerId,
+        'sonar',
+        'query',
+        'Deep web research via Perplexity — auto-routes to fast or deep mode based on query complexity',
+      );
+      logger.info('Updated Sonar agent to use sonar-smart router');
+    } else {
+      // Fresh install with sonar-smart from the start
+      database.prepare(`
+        INSERT INTO agents
+          (id, name, description, system_prompt, model, role, capabilities,
+           provider, mcp_server_id, mcp_tool_name, mcp_input_field)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        randomUUID(),
+        'Sonar',
+        'Deep web research via Perplexity — auto-routes to fast or deep mode based on query complexity',
+        'You are Sonar, a research specialist powered by Perplexity Smart Router. '
+        + 'Answer questions with up-to-date web data and cite your sources. '
+        + 'Complex research questions automatically receive deep analysis; simple questions get fast comprehensive answers.',
+        null,
+        'specialist',
+        JSON.stringify(['search', 'research', 'citations', 'web', 'deep-research']),
+        'mcp',
+        sonarSmartServerId,
+        'sonar',
+        'query',
+      );
+      logger.info('Seeded Sonar agent with sonar-smart router');
+    }
+  }
+
   // VeniceImage — Venice AI image generation (seeded when session token present)
   if (config.veniceImage.enabled) {
     const existingVeniceServer = database.prepare(

@@ -293,6 +293,15 @@ export const config = {
       enabled: !!(process.env.VENICE_SESSION_TOKEN?.trim()),
     };
   },
+  get sonarSmart() {
+    return {
+      mcpUrl:  process.env.SONAR_SMART_MCP_URL?.trim() || 'http://127.0.0.1:7207/mcp',
+      // Enabled when: session token present AND operator explicitly opted in.
+      // Default false prevents breaking existing setups that only run perplexity-mcp.
+      enabled: (process.env.SONAR_SMART_ENABLED ?? '').toLowerCase() === 'true'
+               && !!(process.env.PERPLEXITY_SESSION_TOKEN?.trim()),
+    };
+  },
   get hermes() {
     return {
       // Local OpenAI-compatible proxy started with: hermes proxy start --provider xai
