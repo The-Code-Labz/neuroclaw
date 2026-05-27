@@ -402,6 +402,7 @@ interface ChatStreamResult {
   sessionId:   string | null;       // captured from the SSE `session` event so we can stick it for next turn
   runId:       string | null;       // captured from the SSE `run` event so we can mark delivered after live edit
   agentImages: Array<{ url: string; alt: string; caption: string }>;
+  agentFiles:  Array<{ url: string; filename: string; mime: string; size: number; caption: string }>;
 }
 
 export interface DiscordTurnContext {
@@ -478,6 +479,7 @@ async function streamChatResponse(
     let capturedSessionId: string | null = null;
     let capturedRunId:     string | null = null;
     let capturedImages: Array<{ url: string; alt: string; caption: string }> = [];
+    let capturedFiles: Array<{ url: string; filename: string; mime: string; size: number; caption: string }> = [];
     let finished = false;          // got a `done` event — stop reading and return what we have
     let streamError: string | null = null;
 
@@ -491,7 +493,7 @@ async function streamChatResponse(
         buf = buf.slice(nl + 2);
         const dataLine = event.split('\n').find(l => l.startsWith('data: '));
         if (!dataLine) continue;
-        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string };
+        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string; filename?: string; mime?: string; size?: number };
         try {
           evt = JSON.parse(dataLine.slice(6));
         } catch {
@@ -509,6 +511,14 @@ async function streamChatResponse(
           onChunk?.(evt.content);
         } else if (evt.type === 'agent_image' && typeof evt.url === 'string') {
           capturedImages.push({ url: evt.url, alt: evt.alt || '', caption: evt.caption || '' });
+        } else if (evt.type === 'agent_file' && typeof evt.url === 'string') {
+          capturedFiles.push({
+            url:      evt.url,
+            filename: typeof evt.filename === 'string' ? evt.filename : 'file',
+            mime:     typeof evt.mime     === 'string' ? evt.mime     : 'application/octet-stream',
+            size:     typeof evt.size     === 'number' ? evt.size     : 0,
+            caption:  typeof evt.caption  === 'string' ? evt.caption  : '',
+          });
         } else if (evt.type === 'done') {
           // Server signals turn complete. We have everything we need; stop reading
           // so any post-turn pipeline events (memory extractor, langfuse flush, etc.)
@@ -537,19 +547,20 @@ async function streamChatResponse(
           ? streamError.slice(0, 120)
           : 'connection closed before generation finished';
         return {
-          reply:     assembled.trim() + `\n\n*(incomplete response — ${reason})*`,
-          sessionId: capturedSessionId,
-          runId:     capturedRunId,
+          reply:       assembled.trim() + `\n\n*(incomplete response — ${reason})*`,
+          sessionId:   capturedSessionId,
+          runId:       capturedRunId,
           agentImages: capturedImages,
+          agentFiles:  capturedFiles,
         };
       }
-      return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
+      return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages, agentFiles: capturedFiles };
     }
     // Empty assembled + we saw an error → that's the actual failure to surface.
     if (streamError) throw new Error(streamError);
     // Empty assembled + no error + no `done` → the server hung up early.
     if (!finished) throw new Error('chat stream closed without a response');
-    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages };
+    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages, agentFiles: capturedFiles };
   } catch (err) {
     // Tag the error with captured ids so liveEditLoop can hand off the
     // placeholder to the timeout-recovery monitor without losing context.
@@ -1045,7 +1056,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
-  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null, agentImages: [] };
+  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null, agentImages: [], agentFiles: [] };
   try {
     if (activeMsg) {
       // Live streaming path — tokens appear in Discord as they arrive.
@@ -1131,6 +1142,37 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   // Post any inline images the agent generated (e.g. via generate_image / send_image_to_user).
   await postAgentImages(result.agentImages, msg);
+  await postAgentFiles(result.agentFiles, msg);
+}
+
+// Fetches each file captured during a chat turn and posts it as a Discord
+// file attachment. Mirrors postAgentImages() — handles both local /uploads/
+// paths and remote https URLs. Caption becomes the Discord message content.
+async function postAgentFiles(
+  files: Array<{ url: string; filename: string; mime: string; size: number; caption: string }>,
+  msg:   Message,
+): Promise<void> {
+  if (!files.length) return;
+  const port  = config.dashboard.port;
+  const token = config.dashboard.token;
+  for (const file of files) {
+    try {
+      const fetchUrl = file.url.startsWith('/')
+        ? `http://127.0.0.1:${port}${file.url}?token=${encodeURIComponent(token)}`
+        : file.url;
+      const res = await fetch(fetchUrl);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      await msg.reply({
+        content: file.caption || undefined,
+        files:   [{ attachment: buf, name: file.filename }],
+      });
+    } catch (err) {
+      logger.warn('discord-bot: failed to post agent file', {
+        url: file.url, filename: file.filename, err: (err as Error).message,
+      });
+    }
+  }
 }
 
 // ── Per-bot lifecycle ──────────────────────────────────────────────────────

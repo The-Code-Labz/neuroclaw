@@ -142,7 +142,8 @@ export type HiveAction =
   | 'cleanup_force_deleted_unarchived'
   | 'memory_sweep_started'
   | 'memory_sweep_completed'
-  | 'sentinel_reset_agentless';
+  | 'sentinel_reset_agentless'
+  | 'agent_file_sent';
 
 export interface HiveEvent {
   id:         string;

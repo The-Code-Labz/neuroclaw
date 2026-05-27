@@ -1,5 +1,38 @@
 /* Chat page - command center (live-wired to /api/chat SSE) */
 
+function agentFileIcon(mime = '') {
+  if (mime === 'application/pdf') return '📕';
+  if (mime.includes('spreadsheet') || mime.includes('excel')) return '📊';
+  if (mime === 'application/zip') return '🗜️';
+  if (
+    mime.startsWith('text/') || mime === 'application/json' ||
+    mime === 'application/yaml' || mime === 'application/xml'
+  ) return '📄';
+  return '📎';
+}
+
+function agentFileMimeLabel(mime = '') {
+  const labels = {
+    'application/pdf':   'PDF',
+    'text/markdown':     'Markdown',
+    'text/plain':        'Text',
+    'text/csv':          'CSV',
+    'application/json':  'JSON',
+    'application/yaml':  'YAML',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'Word',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':       'Excel',
+    'application/zip':   'ZIP',
+    'text/html':         'HTML',
+  };
+  return labels[mime] || (mime.split('/')[1] || 'File').toUpperCase();
+}
+
+function agentFileFormatBytes(bytes) {
+  if (!bytes || bytes < 1024) return (bytes || 0) + ' B';
+  if (bytes < 1024 * 1024)   return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
 // Map raw /api/sessions/:id/messages rows into chat message objects.
 function mapSessionRows(rows) {
   const agentsById = Object.fromEntries(
@@ -607,6 +640,18 @@ const Chat = () => {
           ? { ...msg, agentImages: [...(msg.agentImages || []), img] }
           : msg));
         pushLog('image · ' + (evt.alt || 'sent'), true);
+      } else if (evt.type === 'agent_file') {
+        const file = {
+          url:      evt.url,
+          filename: evt.filename || 'file',
+          mime:     evt.mime     || 'application/octet-stream',
+          size:     evt.size     || 0,
+          caption:  evt.caption  || '',
+        };
+        setMessages(m => m.map((msg, i) => i === liveRef.current
+          ? { ...msg, agentFiles: [...(msg.agentFiles || []), file] }
+          : msg));
+        pushLog('file · ' + (evt.filename || 'sent'), true);
       } else if (evt.type === 'tool') {
         setTools(t => [...t, { name: evt.name, input: evt.input, ms: evt.ms, status: evt.status }]);
         pushLog('tool · ' + evt.name, true);
@@ -954,6 +999,44 @@ const Chat = () => {
                       <span>{m.activity}</span>
                     </div>
                   )}
+                  {(m.agentFiles || []).map((f, i) => (
+                    <div key={i} style={{ display: 'flex', flexDirection: 'column', marginTop: '6px', maxWidth: '340px' }}>
+                      {f.caption && (
+                        <div style={{ fontSize: '12px', color: '#bbb', marginBottom: '4px' }}>
+                          {f.caption}
+                        </div>
+                      )}
+                      <div style={{
+                        display: 'flex', alignItems: 'center', gap: '10px',
+                        padding: '10px 13px',
+                        background: 'rgba(255,255,255,0.04)',
+                        border: '1px solid rgba(255,255,255,0.08)',
+                        borderRadius: '8px',
+                      }}>
+                        <span style={{ fontSize: '22px', flexShrink: 0 }}>{agentFileIcon(f.mime)}</span>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{
+                            color: '#e0e0e0', fontSize: '12px', fontWeight: 600,
+                            whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
+                          }}>
+                            {f.filename}
+                          </div>
+                          <div style={{ color: '#666', fontSize: '10px', marginTop: '2px' }}>
+                            {agentFileMimeLabel(f.mime)} · {agentFileFormatBytes(f.size)}
+                          </div>
+                        </div>
+                        <a
+                          href={f.url}
+                          download={f.filename}
+                          style={{
+                            background: '#7c6af7', color: '#fff', borderRadius: '4px',
+                            padding: '5px 10px', fontSize: '12px', fontWeight: 700,
+                            textDecoration: 'none', flexShrink: 0,
+                          }}
+                        >↓</a>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
             );

@@ -32,7 +32,7 @@ function buildChildEnv(): Record<string, string | undefined> {
 
 // ── Filesystem boundary ──────────────────────────────────────────────────────
 
-function checkFsBoundary(targetPath: string): void {
+export function checkFsBoundary(targetPath: string): void {
   const root = config.exec.root;
   if (!root) return;  // empty = no boundary
   const resolvedRoot = fs.realpathSync(path.resolve(root));

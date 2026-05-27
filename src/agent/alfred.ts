@@ -102,7 +102,8 @@ export type MetaEvent =
   // send_image_to_user. Both surface on the dashboard SSE stream and don't
   // count as conversation tokens.
   | { type: 'agent_notified_user'; fromName: string; kind: string; preview: string }
-  | { type: 'agent_image'; fromName: string; url: string; alt: string; caption?: string; mime: string };
+  | { type: 'agent_image'; fromName: string; url: string; alt: string; caption?: string; mime: string }
+  | { type: 'agent_file'; fromName: string; url: string; filename: string; mime: string; size: number; caption?: string };
 
 // ── Dynamic system prompt builders ───────────────────────────────────────────
 

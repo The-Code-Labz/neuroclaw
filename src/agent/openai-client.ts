@@ -5,13 +5,24 @@ let client:           OpenAI | null = null;
 let bgClient:         OpenAI | null = null;
 let skillForgeClient: OpenAI | null = null;
 
+// Read a positive-integer env var, falling back when unset or invalid.
+function envInt(name: string, fallback: number): number {
+  const v = Number(process.env[name]);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+
 // Lazy init — must stay lazy so dotenv loads before we read env vars
 export function getClient(): OpenAI {
   if (!client) {
     client = new OpenAI({
-      apiKey:      config.voidai.apiKey,
-      baseURL:     config.voidai.baseURL,
-      maxRetries:  0,
+      apiKey:  config.voidai.apiKey,
+      baseURL: config.voidai.baseURL,
+      // The SDK default timeout is 600000ms (10 min) — longer than the 3-min
+      // stale-run sweeper window. A stalled VoidAI call with no timeout hangs
+      // the turn forever and jams its whole session queue. A finite timeout
+      // makes a hung call throw, so the turn errors out and the session frees.
+      timeout:    envInt('LLM_TIMEOUT_MS', 120000),
+      maxRetries: envInt('LLM_MAX_RETRIES', 1),
     });
   }
   return client;

@@ -479,3 +479,10 @@ export const generateSpeechShape = {
   voice: z.string().optional().describe('xAI voice id override. Omit to use the default configured voice.'),
 };
 export const generateSpeechSchema = z.object(generateSpeechShape);
+
+export const sendDocumentShape = {
+  path:     z.string().describe('Absolute path to the file on disk. The file must already exist — use fs_write to create it first if needed.'),
+  caption:  z.string().optional().describe('Optional message shown above the file card in chat.'),
+  filename: z.string().optional().describe('Override the display name shown to the user. Defaults to the basename of path.'),
+};
+export const sendDocumentSchema = z.object(sendDocumentShape);

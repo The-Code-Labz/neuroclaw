@@ -57,7 +57,7 @@ import { type TaskNotifyPolicy } from '../system/task-notify-policy';
 import {
   createBackgroundTask, completeBackgroundTask, failBackgroundTask, taskEvents,
 } from '../system/background-tasks';
-import { bashRun, fsRead, fsWrite, fsList, fsSearch } from '../system/exec-tools';
+import { bashRun, fsRead, fsWrite, fsList, fsSearch, checkFsBoundary } from '../system/exec-tools';
 import { listAccessible } from '../broker/agentSecrets';
 import { browserlessRequest } from '../system/browser';
 import { getDowntimeEvents } from '../system/analytics';
@@ -86,6 +86,30 @@ export interface ToolDef<Schema extends z.ZodTypeAny = z.ZodTypeAny> {
 }
 
 const ALLOW: GateResult = { allowed: true };
+
+const SEND_DOCUMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+const DOC_MIME_BY_EXT: Record<string, string> = {
+  '.md':       'text/markdown',
+  '.markdown': 'text/markdown',
+  '.txt':      'text/plain',
+  '.csv':      'text/csv',
+  '.json':     'application/json',
+  '.pdf':      'application/pdf',
+  '.docx':     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx':     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.html':     'text/html',
+  '.htm':      'text/html',
+  '.xml':      'application/xml',
+  '.yaml':     'application/yaml',
+  '.yml':      'application/yaml',
+  '.zip':      'application/zip',
+  '.png':      'image/png',
+  '.jpg':      'image/jpeg',
+  '.jpeg':     'image/jpeg',
+  '.gif':      'image/gif',
+  '.webp':     'image/webp',
+};
 
 // ── Gate helpers ───────────────────────────────────────────────────────────
 function gateMcp(): GateResult {
@@ -2040,6 +2064,79 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         markdown: rec.parsedContent.markdown,
         stats:    rec.parsedContent.stats,
       };
+    },
+  },
+  {
+    name:        'send_document',
+    description: `Send a file from disk to the user as a downloadable attachment in dashboard chat and on Discord.
+The file must already exist on disk — use fs_write to create it first if needed.
+Supports any file type: markdown, PDF, CSV, JSON, txt, images, zip, etc.
+Max size 25 MB. Returns an error string if the file is missing, too large, or not a regular file.`,
+    schema:  S.sendDocumentSchema,
+    shape:   S.sendDocumentShape,
+    gate:    gateExec,
+    handler: async (args: { path: string; caption?: string; filename?: string }, ctx: ToolContext) => {
+      try {
+        let stat: ReturnType<typeof fs.statSync>;
+        try { stat = fs.statSync(args.path); } catch {
+          return { ok: false, error: `File not found: ${args.path}` };
+        }
+        if (!stat.isFile()) {
+          return { ok: false, error: `Path is not a regular file: ${args.path}` };
+        }
+
+        checkFsBoundary(path.resolve(args.path));
+
+        if (stat.size > SEND_DOCUMENT_MAX_BYTES) {
+          return { ok: false, error: `File too large: ${(stat.size / 1024 / 1024).toFixed(1)} MB (max 25 MB).` };
+        }
+
+        const rawName      = args.filename ?? path.basename(args.path);
+        const safeFilename = rawName.replace(/[/\\<>:"|?*\x00-\x1f]/g, '_').slice(0, 200) || 'file';
+
+        const sessionSlug = (ctx.sessionId ?? 'orphan').replace(/[^a-zA-Z0-9._-]/g, '_');
+        const destDir     = path.resolve(process.cwd(), 'uploads', 'agent-files', sessionSlug);
+        fs.mkdirSync(destDir, { recursive: true });
+        const destFilename = `${randomUUID()}__${safeFilename}`;
+        const destPath     = path.join(destDir, destFilename);
+        fs.copyFileSync(args.path, destPath);
+
+        const ext  = path.extname(safeFilename).toLowerCase();
+        const mime = DOC_MIME_BY_EXT[ext] ?? 'application/octet-stream';
+
+        const publicUrl = `/uploads/agent-files/${sessionSlug}/${destFilename}`;
+        const sender    = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+        const fromName  = sender?.name ?? ctx.agentId ?? 'agent';
+
+        await ctx.onMeta?.({
+          type:     'agent_file',
+          fromName,
+          url:      publicUrl,
+          filename: safeFilename,
+          mime,
+          size:     stat.size,
+          caption:  args.caption,
+        });
+
+        logger.info('send_document: staged and delivered', {
+          agentId: ctx.agentId, sessionId: ctx.sessionId,
+          src: args.path, dest: destPath, bytes: stat.size, mime,
+        });
+        logHive('agent_file_sent', `registry: ${fromName} sent file ${safeFilename} (${(stat.size / 1024).toFixed(1)} KB) to session ${ctx.sessionId ?? 'unknown'}`, ctx.agentId ?? undefined, { filename: safeFilename, mime, bytes: stat.size, sessionId: ctx.sessionId });
+
+        return {
+          ok:       true,
+          url:      publicUrl,
+          filename: safeFilename,
+          mime,
+          size:     stat.size,
+          instructions: "File delivered to the user. Mention it in your reply (e.g. \"I\'ve sent you the report above.\").",
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.error('send_document failed', { error: msg, path: args.path });
+        return { ok: false, error: `Could not stage file: ${msg}` };
+      }
     },
   },
 ];
