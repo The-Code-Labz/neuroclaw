@@ -279,6 +279,62 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
   };
 }
 
+/** Parse an already-registered attachment server-side via the docuflow REST API.
+ *  Mutates the record in-place: sets rec.parsedContent on success, rec.parseError
+ *  on failure. Never throws — all errors are captured into parseError.
+ *
+ *  Returns:
+ *    'ok'        — rec.parsedContent is now set
+ *    'error'     — rec.parseError is now set
+ *    'not_found' — id not in the store (expired or invalid)
+ */
+export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not_found'> {
+  const rec = store.get(id);
+  if (!rec) return 'not_found';
+
+  // Decode base64 back to raw bytes for the multipart POST.
+  const buf = Buffer.from(rec.base64, 'base64');
+  const form = new FormData();
+  form.append('file', new Blob([buf], { type: rec.mime }), rec.name);
+
+  try {
+    const res = await fetch(`${DOCUFLOW_API_URL}/parse`, {
+      method: 'POST',
+      body:   form,
+      signal: AbortSignal.timeout(30_000),   // 30-second hard timeout
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => `HTTP ${res.status}`);
+      rec.parseError = `docuflow HTTP ${res.status}: ${text.slice(0, 200)}`;
+      logger.warn('attachment-registry: parseAttachment failed', { id, status: res.status, error: rec.parseError });
+      return 'error';
+    }
+
+    const json = await res.json() as {
+      title?:    string;
+      markdown?: string;
+      stats?:    string;
+    };
+
+    rec.parsedContent = {
+      title:    json.title    ?? rec.name,
+      markdown: json.markdown ?? '',
+      stats:    json.stats    ?? '',
+      parsedAt: Date.now(),
+    };
+
+    logger.debug('attachment-registry: parseAttachment ok', {
+      id, name: rec.name, title: rec.parsedContent.title,
+    });
+    return 'ok';
+  } catch (err) {
+    rec.parseError = (err as Error).message.slice(0, 200);
+    logger.warn('attachment-registry: parseAttachment error', { id, name: rec.name, error: rec.parseError });
+    return 'error';
+  }
+}
+
 /** Look up an attachment by id. Returns the full record (including base64). */
 export function getAttachment(id: string): AttachmentRecord | null {
   sweep();
