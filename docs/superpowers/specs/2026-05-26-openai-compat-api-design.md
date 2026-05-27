@@ -1,7 +1,7 @@
 # OpenAI-Compatible `/v1` API — Design Spec
 
 **Date:** 2026-05-26  
-**Status:** Approved  
+**Status:** Approved (post-review)
 
 ---
 
@@ -43,15 +43,14 @@ Returns the standard OpenAI models list shape:
       "object": "model",
       "created": 1748217600,
       "owned_by": "neuroclaw"
-    },
-    ...
+    }
   ]
 }
 ```
 
 - `id` = agent `name` (as stored in DB).
-- `created` = agent `created_at` as Unix seconds.
-- Filters: `status = 'active'` AND `temporary = 0`. Inactive and temp agents are excluded.
+- `created` = `Math.floor(new Date(agent.created_at).getTime() / 1000)`. The DB stores `created_at` as an ISO string; it must be converted to a Unix integer — passing the raw string produces `NaN` for OpenAI clients that expect a number.
+- **Filtering**: call `getAllAgents().filter(a => a.status === 'active' && a.temporary === 0)` in TypeScript. `getAllAgents()` returns all agents unfiltered; the handler owns the filter logic.
 
 ---
 
@@ -66,36 +65,45 @@ Follows the OpenAI spec. Relevant fields:
 | `model` | string | Agent name, case-insensitive. Unknown → 404 error. |
 | `messages` | array | OpenAI message array (`role`/`content`). |
 | `stream` | boolean | `true` for SSE streaming, `false`/omitted for buffered. |
+| `user` | string | Optional. Used as a session suffix for isolation (see Session identity). |
 | `temperature` | number | Accepted but ignored (agents use their own settings). |
 | `max_tokens` | number | Accepted but ignored. |
 
 ### Model resolution
 
-1. Lookup agent by `LOWER(name) = LOWER(model)` among active, non-temporary agents.
-2. If not found → `404 {"error": {"message": "Model 'X' not found", "type": "invalid_request_error", "code": "model_not_found"}}`.
+1. Call `getAgentByName(model)` — the DB uses `COLLATE NOCASE` so case-insensitive lookup is handled by the existing helper. Do not write a new query.
+2. Reject if agent is inactive or temporary.
+3. If not found → `404 {"error": {"message": "Model 'X' not found", "type": "invalid_request_error", "code": "model_not_found"}}`.
 
 ### Message handling
 
-The `messages` array is processed as follows:
+The `messages` array is used for two things only:
 
-- **System messages**: concatenated and passed as `extraSystemContext` to `chatStream()`.
-- **Prior turns**: all messages before the last user message are replayed into the agent's session history before the live call, giving the agent conversation context across turns.
-- **Live input**: the content of the last `user` message is the actual input passed to `chatStream()`.
-- If the last message is not a `user` role → `400` error.
+- **System messages**: all messages with `role: "system"` are concatenated and passed as `extraSystemContext` to `chatStream()`.
+- **Live input**: the content of the last `user` message is passed as `userMessage` to `chatStream()`.
+
+**Prior turns in the array are ignored.** NeuroClaw maintains authoritative session history in its own DB. On each call, `chatStream()` loads the existing session history automatically — replaying the client's re-sent prior turns would cause double-insertion and exponential history growth. The client's `messages` array is treated as stateless context packaging, not as the source of truth for history.
+
+If the last message is not a `user` role → `400` error.
 
 ### Session identity
 
-A stable session ID is derived from:
-```
-sha256(DASHBOARD_TOKEN + ":" + agentName).slice(0, 36)
+Use `getOrCreateSessionByExternalId()` to resolve a stable, DB-backed session:
+
+```ts
+const salt   = body.user ? `:${body.user}` : '';
+const extId  = `openai-compat::${agentRecord.id}::${sha256(token + ':' + agentRecord.name + salt).slice(0, 16)}`;
+const session = getOrCreateSessionByExternalId(extId, agentRecord.id, undefined, 'openai-compat');
 ```
 
-This means:
-- The same client (same token + same model) always continues the same conversation.
-- Different models get isolated sessions.
-- No session cookie or explicit session management needed.
+- `external_id` is a stable key persisted in the DB — the internal UUID is resolved or created on first use.
+- The same client (same token + same model) always resumes the same conversation across restarts.
+- Passing `user` in the request body isolates the session (useful for multi-tenant or fresh-session scenarios).
+- The derived `extId` is **never echoed back to the client** in any response field (the `chatcmpl-<uuid>` in the response uses a separate `randomUUID()`).
 
-If a client wants a fresh session per request, they can pass a `user` field in the request body (used as a session ID suffix).
+### Abort signal
+
+Wire `c.req.raw.signal` into `chatStream()` as the `signal` parameter. When the HTTP client disconnects, Hono's request signal aborts — `chatStream()` stops and the concurrency slot is released. Without this, a disconnected client leaves the call running to completion.
 
 ### Streaming response (`stream: true`)
 
@@ -136,7 +144,7 @@ Buffers all `onChunk` output, then returns:
 }
 ```
 
-Token counts are set to `0` — alfred's streaming path does not surface exact token counts, and exposing wrong estimates risks confusing cost-tracking clients more than zeros do.
+Token counts are `0` — `chatStream()` does not surface exact token counts, and wrong estimates confuse cost-tracking clients more than zeros do.
 
 ---
 
@@ -149,7 +157,7 @@ Single focused file. Exports one function:
 export function registerOpenAiCompatRoutes(app: Hono): void
 ```
 
-Registered in `server.ts` immediately after `registerApiRoutes(app)`. No new dependencies beyond what's already imported in `routes.ts`.
+Registered in `server.ts` immediately after `registerApiRoutes(app)`. Dependencies: `chatStream`, `resolveAgent` (already in alfred), `getAllAgents`, `getAgentByName`, `getOrCreateSessionByExternalId` (already in db), `randomUUID` from `crypto`, and a minimal inline SHA-256 helper via Node's built-in `crypto.createHash`.
 
 ---
 
@@ -165,7 +173,9 @@ Registered in `server.ts` immediately after `registerApiRoutes(app)`. No new dep
 
 ## Success criteria
 
-- `curl http://localhost:3141/v1/models -H "Authorization: Bearer <token>"` returns agents list.
+- `curl http://localhost:3141/v1/models -H "Authorization: Bearer <token>"` returns agents list with integer `created` fields.
 - An OpenAI SDK client pointed at `base_url=http://localhost:3141/v1` with `api_key=<token>` can chat with any agent by name, both streaming and non-streaming.
+- Client disconnect mid-stream stops the `chatStream()` call (abort signal wired).
 - Unknown model name returns a well-formed `404` error.
 - Bad/missing token returns a well-formed `401` error.
+- Session ID is never echoed in any response field.
