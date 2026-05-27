@@ -779,7 +779,11 @@ async function postAgentImages(
     try {
       let fetchUrl = img.url;
       if (img.url.startsWith('/')) {
-        fetchUrl = `http://127.0.0.1:${port}${img.url}?token=${encodeURIComponent(token)}`;
+        const normalized = img.url.replace(/\/\.\.(?=\/|$)/g, '');
+        if (!normalized.startsWith('/uploads/') && !normalized.startsWith('/tmp/')) {
+          throw new Error(`Rejected non-uploads local path: ${img.url}`);
+        }
+        fetchUrl = `http://127.0.0.1:${port}${normalized}?token=${encodeURIComponent(token)}`;
       }
       const res = await fetch(fetchUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1155,14 +1159,27 @@ async function postAgentFiles(
   if (!files.length) return;
   const port  = config.dashboard.port;
   const token = config.dashboard.token;
+  const DISCORD_FILE_MAX_BYTES = 25 * 1024 * 1024; // 25 MB hard cap
   for (const file of files) {
     try {
-      const fetchUrl = file.url.startsWith('/')
-        ? `http://127.0.0.1:${port}${file.url}?token=${encodeURIComponent(token)}`
-        : file.url;
-      const res = await fetch(fetchUrl);
+      let resolvedUrl: string;
+      if (file.url.startsWith('/')) {
+        // Guard: only allow the uploads directory — no path traversal
+        const normalized = file.url.replace(/\/\.\.(?=\/|$)/g, '');
+        if (!normalized.startsWith('/uploads/') && !normalized.startsWith('/tmp/')) {
+          throw new Error(`Rejected non-uploads local path: ${file.url}`);
+        }
+        resolvedUrl = `http://127.0.0.1:${port}${normalized}?token=${encodeURIComponent(token)}`;
+      } else {
+        resolvedUrl = file.url;
+      }
+      const res = await fetch(resolvedUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > DISCORD_FILE_MAX_BYTES) {
+        await msg.reply({ content: `⚠️ \`${file.filename}\` is too large to attach (${(buf.length / 1_048_576).toFixed(1)} MB — Discord limit is 25 MB).` });
+        continue;
+      }
       await msg.reply({
         content: file.caption || undefined,
         files:   [{ attachment: buf, name: file.filename }],

@@ -1,6 +1,5 @@
 import {
   claimNextJob, completeJob, failJob, recoverStaleClaims,
-  recoverOrphanAgentTasks, recoverStuckDoingTasks,
   createSession, getAgentById,
   getCachedAudio, saveAudioCache, buildAudioCacheKey,
   type BackgroundAgentPayload, type CronRunPayload, type AgentTaskPayload,
@@ -38,10 +37,6 @@ let workerTimer: NodeJS.Timeout | null = null;
 export function startJobWorker(): void {
   const stale = recoverStaleClaims();
   if (stale > 0) logger.info(`job-worker: recovered ${stale} stale claimed job(s)`);
-  const orphaned = recoverOrphanAgentTasks();
-  if (orphaned > 0) logger.info(`job-worker: enqueued ${orphaned} orphan agent task(s)`);
-  const stuck = recoverStuckDoingTasks();
-  if (stuck > 0) logger.info(`job-worker: reset ${stuck} stuck 'doing' task(s) to 'todo'`);
   workerTimer = setInterval(() => {
     _pollOnce().catch((err) => {
       logger.error('job-worker: unexpected poll error', { error: err instanceof Error ? err.message : String(err) });

@@ -170,7 +170,11 @@ async function* runQuery(opts: OpencodeCliOptions): AsyncGenerator<string, void,
   let stderrAccum = '';
   let stdoutErrorEvent: { type?: string; message?: string; error?: string } | null = null;
   let lastEvent: string | null = null;
-  stderr.on('data', d => { stderrAccum += d.toString('utf8'); });
+  const STDERR_MAX = 50_000; // cap to prevent runaway memory on hung processes
+  stderr.on('data', d => {
+    stderrAccum += d.toString('utf8');
+    if (stderrAccum.length > STDERR_MAX) stderrAccum = stderrAccum.slice(-STDERR_MAX);
+  });
 
   try {
     for await (const chunkBuf of stdout) {

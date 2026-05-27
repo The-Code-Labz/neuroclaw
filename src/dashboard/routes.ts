@@ -3913,16 +3913,20 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (documents.length > 0) {
       const { registerAttachment } = await import('../system/attachment-registry');
       for (const doc of documents) {
-        const result = registerAttachment({
-          sessionId,
-          name: doc.name,
-          data: doc.data,
-          mime: doc.mime_type,
-        });
-        if (result.ok) {
-          documentDescriptors.push(result.descriptor);
-        } else {
-          documentRegistrationErrors.push(`${doc.name}: ${result.error}`);
+        try {
+          const result = registerAttachment({
+            sessionId,
+            name: doc.name,
+            data: doc.data,
+            mime: doc.mime_type,
+          });
+          if (result.ok) {
+            documentDescriptors.push(result.descriptor);
+          } else {
+            documentRegistrationErrors.push(`${doc.name}: ${result.error}`);
+          }
+        } catch (err) {
+          documentRegistrationErrors.push(`${doc.name}: ${(err as Error).message ?? String(err)}`);
         }
       }
       if (documentRegistrationErrors.length > 0) {
@@ -4464,16 +4468,21 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         catch { clearInterval(pingId); }
       }, 5000);
 
-      await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
-          taskEvents.off('task_complete', onComplete);
-          taskEvents.off('task_failed', onFailed);
-          taskEvents.off('task_created', onCreated);
-          taskEvents.off('task_blocked', onBlocked);
-          clearInterval(pingId);
-          resolve();
+      const cleanupWatch = () => {
+        clearInterval(pingId);
+        taskEvents.off('task_complete', onComplete);
+        taskEvents.off('task_failed', onFailed);
+        taskEvents.off('task_created', onCreated);
+        taskEvents.off('task_blocked', onBlocked);
+      };
+
+      try {
+        await new Promise<void>((resolve) => {
+          stream.onAbort(() => { cleanupWatch(); resolve(); });
         });
-      });
+      } finally {
+        cleanupWatch(); // guard against exception before onAbort fires
+      }
     });
   });
 
@@ -4572,13 +4581,18 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         catch { clearInterval(pingId); }
       }, 5000);
 
-      await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
-          configEvents.off('change', onChange);
-          clearInterval(pingId);
-          resolve();
+      const cleanupConfig = () => {
+        clearInterval(pingId);
+        configEvents.off('change', onChange);
+      };
+
+      try {
+        await new Promise<void>((resolve) => {
+          stream.onAbort(() => { cleanupConfig(); resolve(); });
         });
-      });
+      } finally {
+        cleanupConfig(); // guard against exception before onAbort fires
+      }
     });
   });
 
