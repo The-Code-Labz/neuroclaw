@@ -1578,7 +1578,7 @@ export interface AgentRecord {
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
   tts_enabled:         number;            // 0/1
-  tts_provider:        string;            // 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro'
+  tts_provider:        string;            // 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox'
   tts_voice:           string | null;     // provider-specific voice id (e.g. 'alloy' or an ElevenLabs voice_id)
   spawn_exempt:        number;            // 0/1 — skips evaluateSpawn() LLM gate when spawning
   avatar_url:          string | null;
@@ -2113,7 +2113,7 @@ export function updateAgentRecord(
   }
   if (fields.tts_enabled  !== undefined) { sets.push('tts_enabled = ?');  params.push(fields.tts_enabled ? 1 : 0); }
   if (fields.tts_provider !== undefined) {
-    const providers: string[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro'];
+    const providers: string[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'chatterbox'];
     const p = providers.includes(fields.tts_provider) ? fields.tts_provider : 'voidai';
     sets.push('tts_provider = ?'); params.push(p);
   }
@@ -3686,6 +3686,14 @@ export interface TtsPayload {
   agentId?:  string | null;
   sessionId?: string | null;
   replyTarget?: 'dashboard' | 'discord' | { discord: { channelId: string; messageId?: string } } | null;
+  // Full Discord delivery context — required to post audio back after async synthesis.
+  // Without this, the job worker has no channel to send the file attachment to.
+  discordContext?: {
+    botId?:    string;
+    channelId: string;
+    messageId: string;
+    userId?:   string;
+  } | null;
 }
 
 export interface MemoryExtractPayload {

@@ -67,7 +67,8 @@ export async function listElevenLabsVoices(force = false): Promise<VoiceOption[]
   return voices;
 }
 
-let kokoroCache: { fetchedAt: number; voices: VoiceOption[] } | null = null;
+let kokoroCache:      { fetchedAt: number; voices: VoiceOption[] } | null = null;
+let chatterboxCache:  { fetchedAt: number; voices: VoiceOption[] } | null = null;
 
 export async function listKokoroVoices(force = false): Promise<VoiceOption[]> {
   const k = config.audio.kokoro;
@@ -94,25 +95,70 @@ export async function listKokoroVoices(force = false): Promise<VoiceOption[]> {
   return voices;
 }
 
+// Chatterbox TTS — internal service. Voice profiles are user-uploaded and
+// managed via POST/PATCH/DELETE /api/voices. The listing is cached the same
+// as ElevenLabs (5 min TTL) to keep the dashboard picker snappy.
+export async function listChatterboxVoices(force = false): Promise<VoiceOption[]> {
+  const cb = config.audio.chatterbox;
+  if (!cb.enabled) return [];
+
+  const now = Date.now();
+  if (!force && chatterboxCache && now - chatterboxCache.fetchedAt < ELEVEN_CACHE_TTL_MS) {
+    return chatterboxCache.voices;
+  }
+
+  const headers: Record<string, string> = { 'Accept': 'application/json' };
+  if (cb.apiKey) headers['Authorization'] = `Bearer ${cb.apiKey}`;
+
+  const res = await fetch(`${cb.baseURL}/api/voices`, { headers });
+  if (!res.ok) {
+    if (chatterboxCache) return chatterboxCache.voices;
+    throw new Error(`chatterbox voices: HTTP ${res.status}`);
+  }
+
+  // Response schema is undocumented — handle both array and {voices:[]} shapes.
+  const body = await res.json().catch(() => null) as
+    | Array<{ name?: string; display_name?: string; voice_name?: string }>
+    | { voices?: Array<{ name?: string; display_name?: string; voice_name?: string }> }
+    | null;
+
+  const rawList = Array.isArray(body) ? body : (body as { voices?: typeof body })?.voices ?? [];
+  const voices: VoiceOption[] = (rawList as Array<{ name?: string; display_name?: string; voice_name?: string }>)
+    .map(v => ({
+      id:   v.name ?? v.voice_name ?? '',
+      name: v.display_name ?? v.name ?? v.voice_name ?? '',
+    }))
+    .filter(v => v.id);
+
+  chatterboxCache = { fetchedAt: now, voices };
+  return voices;
+}
+
 /** Return the picker payload for all providers in a single call (used by /api/audio/voices). */
 export async function listAllVoices(): Promise<{
   voidai: VoiceOption[];
   elevenlabs: VoiceOption[];
   kokoro: VoiceOption[];
+  chatterbox: VoiceOption[];
   elevenlabsAvailable: boolean;
   kokoroAvailable: boolean;
+  chatterboxAvailable: boolean;
 }> {
-  const elevenAvailable = config.audio.elevenlabs.enabled;
-  const kokoroAvailable = config.audio.kokoro.enabled;
-  const [ elevenlabs, kokoro ] = await Promise.all([
-    elevenAvailable ? listElevenLabsVoices().catch(() => [] as VoiceOption[]) : Promise.resolve([] as VoiceOption[]),
-    kokoroAvailable ? listKokoroVoices().catch(() => [] as VoiceOption[]) : Promise.resolve([] as VoiceOption[]),
+  const elevenAvailable      = config.audio.elevenlabs.enabled;
+  const kokoroAvailable      = config.audio.kokoro.enabled;
+  const chatterboxAvailable  = config.audio.chatterbox.enabled;
+  const [ elevenlabs, kokoro, chatterbox ] = await Promise.all([
+    elevenAvailable     ? listElevenLabsVoices().catch(() => [] as VoiceOption[])   : Promise.resolve([] as VoiceOption[]),
+    kokoroAvailable     ? listKokoroVoices().catch(() => [] as VoiceOption[])       : Promise.resolve([] as VoiceOption[]),
+    chatterboxAvailable ? listChatterboxVoices().catch(() => [] as VoiceOption[])   : Promise.resolve([] as VoiceOption[]),
   ]);
   return {
     voidai:              listVoidAIVoices(),
     elevenlabs,
     kokoro,
-    elevenlabsAvailable: elevenAvailable,
-    kokoroAvailable: kokoroAvailable,
+    chatterbox,
+    elevenlabsAvailable:  elevenAvailable,
+    kokoroAvailable:      kokoroAvailable,
+    chatterboxAvailable:  chatterboxAvailable,
   };
 }

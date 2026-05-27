@@ -14,7 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { fetchRetry } from './retry';
 
-export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro';
+export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox';
 
 export interface TtsRequest {
   text:      string;
@@ -51,6 +51,7 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   if (provider === 'elevenlabs') return synthesizeElevenLabs(truncated, req, format);
   if (provider === 'hermes')     return synthesizeHermes(truncated, req, format);
   if (provider === 'kokoro')     return synthesizeKokoro(truncated, req, format);
+  if (provider === 'chatterbox') return synthesizeChatterbox(truncated, req, format);
   return synthesizeVoidAI(truncated, req, format);
 }
 
@@ -179,6 +180,97 @@ async function synthesizeKokoro(
   return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'kokoro', voiceId: voice, model };
 }
 
+// Chatterbox TTS — internal service at chatterbox.internal.neurolearninglabs.com.
+// Two-step synthesis: POST /api/generate → JSON with audio URL → GET audio bytes.
+// No API key required for the internal instance; CHATTERBOX_API_KEY is optional
+// for deployments that add bearer auth in front of the service.
+//
+// Key differences from other providers:
+//  • Two-step: generate then fetch audio (not direct streaming bytes)
+//  • Extra creative controls: exaggeration, cfg_weight, seed, model_type
+//  • No response_format selection — returns whatever the model produces (usually WAV)
+//  • Timeout is higher (120s) because the model generates in real time
+async function synthesizeChatterbox(
+  text:   string,
+  req:    TtsRequest,
+  format: NonNullable<TtsRequest['format']>,
+): Promise<TtsResult> {
+  const cb = config.audio.chatterbox;
+  if (!cb.enabled) throw new Error('tts: Chatterbox is disabled (set CHATTERBOX_ENABLED=true)');
+
+  const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
+  const modelType = req.model?.trim()   || cb.modelType;
+
+  // ── Step 1: generate ──────────────────────────────────────────────────
+  const genBody: Record<string, unknown> = {
+    text,
+    model_type:  modelType,
+    exaggeration: cb.exaggeration,
+    cfg_weight:   cb.cfgWeight,
+    seed:         0,
+  };
+  if (voiceKey) genBody.voice_key = voiceKey;
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+  if (cb.apiKey) headers['Authorization'] = `Bearer ${cb.apiKey}`;
+
+  const genRes = await fetchRetry(`${cb.baseURL}/api/generate`, {
+    method:    'POST',
+    headers,
+    body:      JSON.stringify(genBody),
+    timeoutMs: 120_000,  // model generates in real time — give it room
+  });
+
+  if (!genRes.ok) {
+    const detail = await safeReadError(genRes);
+    throw new Error(`tts (chatterbox): generate HTTP ${genRes.status} ${detail}`);
+  }
+
+  const genJson = await genRes.json().catch(() => null) as Record<string, unknown> | null;
+  if (!genJson) throw new Error('tts (chatterbox): generate returned non-JSON body');
+
+  // ── Step 2: fetch audio ───────────────────────────────────────────────
+  // The response schema is undocumented — try common field names in priority order.
+  const rawUrl =
+    (genJson.audio_url   as string | undefined) ||
+    (genJson.url         as string | undefined) ||
+    (genJson.file_url    as string | undefined);
+
+  let audioUrl: string;
+  if (rawUrl) {
+    // Relative paths are relative to the service root (e.g. "/api/audio/abc.wav").
+    audioUrl = rawUrl.startsWith('http') ? rawUrl : `${cb.baseURL}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+  } else {
+    // Fall back to constructing the URL from the filename / generation_id field.
+    const filename =
+      (genJson.filename      as string | undefined) ||
+      (genJson.generation_id as string | undefined);
+    if (!filename) throw new Error('tts (chatterbox): generate response missing audio URL or filename field');
+    audioUrl = `${cb.baseURL}/api/audio/${encodeURIComponent(filename)}`;
+  }
+
+  const fetchHeaders: Record<string, string> = {};
+  if (cb.apiKey) fetchHeaders['Authorization'] = `Bearer ${cb.apiKey}`;
+
+  const audioRes = await fetchRetry(audioUrl, { headers: fetchHeaders, timeoutMs: 30_000 });
+  if (!audioRes.ok) {
+    const detail = await safeReadError(audioRes);
+    throw new Error(`tts (chatterbox): audio fetch HTTP ${audioRes.status} ${detail}`);
+  }
+
+  const buf = Buffer.from(await audioRes.arrayBuffer());
+
+  // Detect mime type from Content-Type; fall back to caller's requested format.
+  const ct = audioRes.headers.get('content-type') ?? '';
+  const mimeType =
+    ct.includes('wav')  ? 'audio/wav'
+    : ct.includes('ogg')  ? 'audio/ogg'
+    : ct.includes('mpeg') || ct.includes('mp3') ? 'audio/mpeg'
+    : FORMAT_MIME[format];
+
+  return { buffer: buf, mimeType, provider: 'chatterbox', voiceId: voiceKey ?? '', model: modelType };
+}
+
 async function safeReadError(res: Response): Promise<string> {
   try {
     const t = (await res.text()).slice(0, 240);
@@ -191,15 +283,17 @@ async function safeReadError(res: Response): Promise<string> {
 /** Resolve TTS provider+voice for an agent record, falling back to env defaults. */
 export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voice?: string | null }): { provider: TtsProvider; voiceId: string } {
   const provider: TtsProvider =
-    agent.tts_provider === 'elevenlabs' ? 'elevenlabs'
-    : agent.tts_provider === 'hermes'   ? 'hermes'
-    : agent.tts_provider === 'kokoro'   ? 'kokoro'
+    agent.tts_provider === 'elevenlabs'  ? 'elevenlabs'
+    : agent.tts_provider === 'hermes'    ? 'hermes'
+    : agent.tts_provider === 'kokoro'    ? 'kokoro'
+    : agent.tts_provider === 'chatterbox' ? 'chatterbox'
     : 'voidai';
   const voiceId =
     (agent.tts_voice && agent.tts_voice.trim()) ||
-    (provider === 'elevenlabs' ? config.audio.elevenlabs.defaultVoiceId
-    : provider === 'hermes'   ? config.audio.hermes.ttsVoice
-    : provider === 'kokoro'   ? config.audio.kokoro.defaultVoiceId
+    (provider === 'elevenlabs'  ? config.audio.elevenlabs.defaultVoiceId
+    : provider === 'hermes'     ? config.audio.hermes.ttsVoice
+    : provider === 'kokoro'     ? config.audio.kokoro.defaultVoiceId
+    : provider === 'chatterbox' ? config.audio.chatterbox.defaultVoice
     : config.audio.voidai.ttsVoice);
   return { provider, voiceId };
 }

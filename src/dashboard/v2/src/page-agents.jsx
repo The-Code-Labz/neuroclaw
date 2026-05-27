@@ -124,7 +124,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [ttsVoice,    setTtsVoice]    = React.useState('');
   const [voiceProvider, setVoiceProvider] = React.useState('default');
   const [geminiVoice,   setGeminiVoice]   = React.useState('Zephyr');
-  const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], kokoro: [], elevenlabsAvailable: false, kokoroAvailable: false });
+  const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], kokoro: [], chatterbox: [], elevenlabsAvailable: false, kokoroAvailable: false, chatterboxAvailable: false });
   // MCP-backed agent fields
   const [mcpServers,   setMcpServers]   = React.useState([]);
   const [mcpServerId,  setMcpServerId]  = React.useState('');
@@ -249,7 +249,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     }).catch(()=>{});
     // Voice catalog (VoidAI static + ElevenLabs from /v1/voices when keyed).
     // Voice catalog (VoidAI static + ElevenLabs + Kokoro from API when keyed).
-    window.NC_API.get('/api/audio/voices').then(v => setVoiceCatalog(v || { voidai: [], elevenlabs: [], kokoro: [], elevenlabsAvailable: false, kokoroAvailable: false })).catch(()=>{});
+    window.NC_API.get('/api/audio/voices').then(v => setVoiceCatalog(v || { voidai: [], elevenlabs: [], kokoro: [], chatterbox: [], elevenlabsAvailable: false, kokoroAvailable: false, chatterboxAvailable: false })).catch(()=>{});
     // MCP server catalog for MCP-backed agent creation.
     window.NC_API.get('/api/mcp/servers').then(r => setMcpServers(r?.servers || [])).catch(()=>{});
   }, [open, agent, fetchAllCatalogs]);
@@ -653,13 +653,16 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                 <option value="kokoro" disabled={!voiceCatalog.kokoroAvailable}>
                   Kokoro {!voiceCatalog.kokoroAvailable && '(set KOKORO_API_KEY)'}
                 </option>
+                <option value="chatterbox" disabled={!voiceCatalog.chatterboxAvailable}>
+                  Chatterbox {!voiceCatalog.chatterboxAvailable && '(set CHATTERBOX_ENABLED=true)'}
+                </option>
               </select>
             </div>
             <div className="field">
               <label>Voice <span className="muted" style={{ fontSize: 10 }}>(blank = use env default)</span></label>
               <select className="nc-select" value={ttsVoice} onChange={e => setTtsVoice(e.target.value)}>
                 <option value="">(default)</option>
-                {(ttsProvider === 'elevenlabs' ? voiceCatalog.elevenlabs : ttsProvider === 'kokoro' ? voiceCatalog.kokoro : voiceCatalog.voidai).map(v => (
+                {(ttsProvider === 'elevenlabs' ? voiceCatalog.elevenlabs : ttsProvider === 'kokoro' ? voiceCatalog.kokoro : ttsProvider === 'chatterbox' ? voiceCatalog.chatterbox : voiceCatalog.voidai).map(v => (
                   <option key={v.id} value={v.id}>{v.name}</option>
                 ))}
               </select>

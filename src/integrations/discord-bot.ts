@@ -1136,6 +1136,12 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
             agentId,
             sessionId: sessionId,
             replyTarget: 'discord',
+            discordContext: {
+              botId:     bot.row.id,
+              channelId: msg.channelId,
+              messageId: msg.id,
+              userId:    msg.author.id,
+            },
           }, 5);
         }
       } catch (err) {
@@ -1514,6 +1520,51 @@ export async function sendToChannel(
  * original author, and that prefix is reserved from the first chunk's budget.
  * Returns { ok: false, error } instead of throwing.
  */
+/**
+ * Post an audio buffer as a file attachment to a Discord channel.
+ * Used by the job worker to deliver async TTS results after synthesis completes.
+ */
+export async function postAudioToChannel(
+  botId: string | undefined,
+  channelId: string,
+  audioBuf: Buffer,
+  opts?: { replyToMessageId?: string; mimeType?: string },
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    let bot: RunningBot | undefined;
+    if (botId) bot = running.get(botId);
+    if (!bot) {
+      for (const b of running.values()) {
+        if (b.client.isReady()) { bot = b; break; }
+      }
+    }
+    if (!bot || !bot.client.isReady()) {
+      return { ok: false, error: 'no ready Discord bot available' };
+    }
+    const channel = await bot.client.channels.fetch(channelId);
+    if (!channel || !channel.isTextBased()) {
+      return { ok: false, error: `channel ${channelId} not found or not text-based` };
+    }
+    const tc = channel as import('discord.js').TextChannel;
+    const ext  = opts?.mimeType?.includes('wav') ? 'wav' : opts?.mimeType?.includes('ogg') ? 'ogg' : 'mp3';
+    const name = `voice-${Date.now()}.${ext}`;
+    const payload = { content: '', files: [{ attachment: audioBuf, name }] };
+    if (opts?.replyToMessageId) {
+      try {
+        const ref = await tc.messages.fetch(opts.replyToMessageId);
+        await ref.reply(payload);
+        return { ok: true };
+      } catch {
+        // Original message gone — fall through to plain channel send.
+      }
+    }
+    await tc.send(payload);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
 export async function postToChannel(
   botId: string | undefined,
   channelId: string,

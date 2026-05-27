@@ -602,6 +602,11 @@ async function chatStreamOpenAI(
     let reasoningAccum = '';
     // Accumulate tool call chunks: index → { id, name, args }
     let toolAcc: Record<number, { id: string; name: string; args: string }> = {};
+    // VoidAI error-text peek state — declared at outer-loop scope so it is
+    // visible in the post-stream text processing block (} else if (textAccum) {).
+    // Reset at the start of each inner-loop (retry) attempt alongside textAccum.
+    let voidaiPeekState: 'peek' | 'streaming' | 'aborted' = 'streaming';
+    const voidaiPeekBuf: string[] = [];
     let finishReason: string | null = null;
 
     const ollamaMaxRetries = resolver.key === 'ollama' ? config.ollama.retryMax : 0;
@@ -611,6 +616,10 @@ async function chatStreamOpenAI(
     while (!streamDone) {
       realInputTokens = null; realOutputTokens = null;
       textAccum = ''; reasoningAccum = ''; toolAcc = {}; finishReason = null;
+      // Reset VoidAI peek state for each retry attempt.
+      voidaiPeekBuf.length = 0;
+      voidaiPeekState = (resolver.key === 'voidai' && canFallbackToClaudeCli(resolvedModel)) ? 'peek' : 'streaming';
+      const VOIDAI_ERROR_PEEK_LEN = 34; // covers "[An error occurred. Reference: " (31 chars) + margin
       // Text-tool-call peek buffer for providers that output tool invocations as
       // text content (<tool_call>…</tool_call>) instead of structured tool_calls
       // deltas (see `textToolCallProvider` above). We buffer the first
@@ -757,10 +766,24 @@ async function chatStreamOpenAI(
               if (/\[TOOL_CALL\]|<tool_call/i.test(textAccum)) {
                 ollamaPeekState = 'buffering';
                 // Don't emit the current delta — it already contains the marker start
-              } else {
+              } else if (voidaiPeekState === 'peek') {
+                // Buffer until we have enough chars to rule out the VoidAI error sentinel.
+                voidaiPeekBuf.push(textDelta);
+                if (textAccum.length >= VOIDAI_ERROR_PEEK_LEN) {
+                  if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+                    voidaiPeekState = 'aborted'; // error confirmed — suppress, fallback fires after stream ends
+                  } else {
+                    voidaiPeekState = 'streaming'; // legit reply — flush buffer and proceed normally
+                    for (const bc of voidaiPeekBuf) await onChunk(bc);
+                    voidaiPeekBuf.length = 0;
+                  }
+                }
+                // else still within peek window — buffer without emitting
+              } else if (voidaiPeekState === 'streaming') {
                 // Non-blocking emit so fast providers don't micro-stall.
                 Promise.resolve(onChunk(textDelta)).catch(() => {});
               }
+              // voidaiPeekState === 'aborted': suppress remaining VoidAI chunks silently
             } else if (ollamaPeekState === 'peek') {
               ollamaPeekBuf.push(textDelta);
               const trimmed = textAccum.trimStart();
@@ -801,6 +824,19 @@ async function chatStreamOpenAI(
         if (ollamaPeekBuf.length > 0 && ollamaPeekState !== 'buffering') {
           for (const bc of ollamaPeekBuf) await onChunk(bc);
           ollamaPeekBuf.length = 0;
+        }
+        // VoidAI error-text peek: finalise any buffered chunks now that the stream is done.
+        // This handles short responses (< VOIDAI_ERROR_PEEK_LEN) — they never triggered the
+        // mid-stream threshold check above.  Legitimate short replies get flushed; error
+        // sentinels get suppressed (voidaiPeekState → 'aborted' for the post-loop handler).
+        if (voidaiPeekBuf.length > 0 && voidaiPeekState === 'peek') {
+          if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+            voidaiPeekState = 'aborted';
+          } else {
+            for (const bc of voidaiPeekBuf) await onChunk(bc);
+            voidaiPeekBuf.length = 0;
+            voidaiPeekState = 'streaming';
+          }
         }
       } catch (streamErr) {
         const msg = streamErr instanceof Error ? streamErr.message : '';
@@ -918,6 +954,29 @@ async function chatStreamOpenAI(
       continueLoop = true; // get the LLM's synthesis of the tool results
 
     } else if (textAccum) {
+      // VoidAI error sentinel — peek buffer was suppressed, nothing sent to onChunk yet.
+      // Trigger the Claude CLI fallback now.
+      if (voidaiPeekState === 'aborted') {
+        const fallbackModel = getVoidAiClaudeFallback(resolvedModel)!;
+        logger.warn(`VoidAI error text — falling back to Claude CLI (${fallbackModel})`, { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
+        logHive('voidai_fallback', `VoidAI error text → Claude CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+        generation?.end({ output: '[voidai_text_error_fallback]', metadata: { fallbackTo: 'claude-cli', fallbackModel } });
+        onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Claude CLI', confidence: 1, reason: `VoidAI error text → fallback (${fallbackModel})`, manual: false } });
+        try {
+          await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+        } catch (fallbackErr) {
+          if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+          throw fallbackErr;
+        }
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+        return;
+      }
+      // Any other provider returning error sentinel as text — surface as a real error.
+      if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: textAccum.trim() });
+        logger.error('chatStreamOpenAI: provider returned error text as reply', { agentId, model: resolvedModel, text: textAccum.trim().slice(0, 200) });
+        throw new Error(textAccum.trim().slice(0, 400));
+      }
       const outputTokens = estimateTokens(textAccum);
       generation?.end({ output: textAccum, metadata: { outputTokens } });
       history.push({ role: 'assistant', content: textAccum });
@@ -1548,6 +1607,16 @@ async function chatStreamClaudeCli(
       }
       throw err;
     }
+  }
+
+  // Detect Claude CLI error surfaced as reply text instead of a thrown error.
+  // The Agent SDK sometimes streams "[An error occurred. Reference: <uuid>]" as
+  // a plain text assistant message rather than raising; catch it here so we
+  // don't persist the error string as a valid reply.
+  if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: textAccum.trim() });
+    logger.error('chatStreamClaudeCli: provider returned error text as reply', { sessionId, agentId, text: textAccum.trim().slice(0, 200) });
+    throw new Error(textAccum.trim().slice(0, 400));
   }
 
   // Guard the user-message history push: when called from the VoidAI fallback path,

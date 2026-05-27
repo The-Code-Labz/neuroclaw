@@ -449,6 +449,19 @@ export const config = {
       hermes: {
         ttsVoice: process.env.HERMES_TTS_VOICE?.trim() || 'default',
       },
+      // Chatterbox TTS — internal instance at chatterbox.internal.neurolearninglabs.com.
+      // No API key required for the internal deployment; CHATTERBOX_API_KEY is optional
+      // for setups that add bearer auth in front of the service.
+      // model_type: base | turbo | multilingual (default: base)
+      chatterbox: {
+        enabled:      (process.env.CHATTERBOX_ENABLED ?? 'true').toLowerCase() !== 'false',
+        baseURL:      process.env.CHATTERBOX_BASE_URL?.trim()       || 'https://chatterbox.internal.neurolearninglabs.com',
+        apiKey:       process.env.CHATTERBOX_API_KEY?.trim()        || '',
+        defaultVoice: process.env.CHATTERBOX_DEFAULT_VOICE?.trim()  || '',
+        modelType:    process.env.CHATTERBOX_MODEL_TYPE?.trim()     || 'base',
+        exaggeration: parseFloat(process.env.CHATTERBOX_EXAGGERATION ?? '0.5'),
+        cfgWeight:    parseFloat(process.env.CHATTERBOX_CFG_WEIGHT    ?? '0.5'),
+      },
       // Hard cap on uploaded audio (transcription) and on text length (TTS) to avoid runaway spend.
       maxFileMb:    parseInt(process.env.AUDIO_MAX_MB        ?? '25',   10),
       maxTtsChars:  parseInt(process.env.AUDIO_MAX_TTS_CHARS ?? '4000', 10),
