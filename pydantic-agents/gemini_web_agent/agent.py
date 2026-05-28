@@ -1,16 +1,24 @@
-"""Gemini web agent — generates images (Nano Banana / Imagen) and audio (Lyra) via
-gemini.google.com, exposed as FastMCP.
+"""Gemini web agent — image generation (Nano Banana / Imagen), audio generation
+(Lyra), web search, and image editing via gemini.google.com, exposed as FastMCP.
 
 Tools:
-  gemini_setup()                          — open visible browser for first-time Google login
-  gemini_setup_complete()                 — close setup browser, save session profile
-  gemini_generate_image(prompt)           — text → image file (Nano Banana / Imagen 3)
-  gemini_generate_audio(prompt)           — text → audio file (Lyra)
-  gemini_import_cookies(cookies_path)     — import Cookie-Editor JSON export (VPS setup)
+  gemini_setup()                             — open visible browser for first-time Google login
+  gemini_setup_complete()                    — close setup browser, save session profile
+  gemini_import_cookies(cookies_path)        — import Cookie-Editor JSON export (VPS setup)
+  gemini_generate_image(prompt)              — text → image file (Nano Banana / Imagen 3)
+  gemini_generate_audio(prompt)              — text → audio file (Lyra)
+  gemini_search(query)                       — Google-grounded web search → answer + cited sources
+  gemini_edit_image(image_path, prompt)      — upload local image + edit prompt → edited image
+  gemini_remember_image(image_path, label)   — store image path under a named label
+  gemini_recall_image(label)                 — retrieve stored image path by label
 
 Returns:
-  generate_image: "path: /abs/path/image.png\\ndescription: <prompt>"
-  generate_audio: "path: /abs/path/audio.mp3\\ndescription: <prompt>"
+  generate_image:  "path: /abs/path/image.png\\ndescription: <prompt>"
+  generate_audio:  "path: /abs/path/audio.mp3\\ndescription: <prompt>"
+  search:          "answer: <text>\\nsources:\\n- [title](url)\\n..."
+  edit_image:      "path: /abs/path/result.png\\ndescription: <prompt>"
+  remember_image:  "Remembered '<label>' → <abs_path>"
+  recall_image:    "/abs/path/image.png"
 """
 
 from __future__ import annotations
