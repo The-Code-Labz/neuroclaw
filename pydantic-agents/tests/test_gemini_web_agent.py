@@ -211,3 +211,108 @@ async def test_gemini_search_timeout_resets_context(monkeypatch):
 
     assert "timed out" in result
     assert len(reset_called) == 1
+
+
+# ── gemini_edit_image ──────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_edit_image_no_profile(monkeypatch):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: False)
+    result = await agent_mod.gemini_edit_image("/some/img.png", "make it blue")
+    assert result.startswith("Error:")
+    assert "gemini_setup" in result
+
+
+@pytest.mark.asyncio
+async def test_edit_image_file_not_found(monkeypatch):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    result = await agent_mod.gemini_edit_image("/does/not/exist.png", "edit it")
+    assert result.startswith("Error:")
+    assert "not found" in result
+
+
+@pytest.mark.asyncio
+async def test_edit_image_unsupported_format(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    f = tmp_path / "img.webp"
+    f.write_bytes(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 100)
+    result = await agent_mod.gemini_edit_image(str(f), "edit it")
+    assert result.startswith("Error:")
+    assert "unsupported" in result
+
+
+@pytest.mark.asyncio
+async def test_edit_image_upload_failed(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    f = tmp_path / "img.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    page = MagicMock()
+    page.goto = AsyncMock()
+
+    async def fail_upload(page, path):
+        raise RuntimeError("upload_failed")
+
+    with patch.object(agent_mod, "_get_gen_context", new=AsyncMock(return_value=(MagicMock(), MagicMock()))), \
+         patch.object(agent_mod, "_get_or_open_page", new=AsyncMock(return_value=page)), \
+         patch.object(agent_mod, "_ensure_gemini_ready", new=AsyncMock()), \
+         patch.object(agent_mod, "_upload_file_to_gemini", new=fail_upload):
+        result = await agent_mod.gemini_edit_image(str(f), "make it blue")
+
+    assert "could not attach" in result
+
+
+@pytest.mark.asyncio
+async def test_edit_image_success(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    f = tmp_path / "img.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    out = tmp_path / "result.png"
+    out.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    page = MagicMock()
+    page.goto = AsyncMock()
+    page.keyboard = MagicMock()
+    page.keyboard.type = AsyncMock()
+    page.keyboard.press = AsyncMock()
+    inp = MagicMock()
+    inp.click = AsyncMock()
+
+    with patch.object(agent_mod, "_get_gen_context", new=AsyncMock(return_value=(MagicMock(), MagicMock()))), \
+         patch.object(agent_mod, "_get_or_open_page", new=AsyncMock(return_value=page)), \
+         patch.object(agent_mod, "_ensure_gemini_ready", new=AsyncMock()), \
+         patch.object(agent_mod, "_upload_file_to_gemini", new=AsyncMock()), \
+         patch.object(agent_mod, "_find_input", new=AsyncMock(return_value=inp)), \
+         patch.object(agent_mod, "_wait_for_and_save_image", new=AsyncMock(return_value=str(out))):
+        result = await agent_mod.gemini_edit_image(str(f), "make background white")
+
+    assert result.startswith("path:")
+    assert "make background white" in result
+
+
+@pytest.mark.asyncio
+async def test_edit_image_timeout_resets_context(monkeypatch, tmp_path):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    f = tmp_path / "img.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
+    page = MagicMock()
+    page.goto = AsyncMock()
+    page.keyboard = MagicMock()
+    page.keyboard.type = AsyncMock()
+    page.keyboard.press = AsyncMock()
+    inp = MagicMock()
+    inp.click = AsyncMock()
+    reset_called = []
+
+    async def fake_reset():
+        reset_called.append(True)
+
+    with patch.object(agent_mod, "_get_gen_context", new=AsyncMock(return_value=(MagicMock(), MagicMock()))), \
+         patch.object(agent_mod, "_get_or_open_page", new=AsyncMock(return_value=page)), \
+         patch.object(agent_mod, "_ensure_gemini_ready", new=AsyncMock()), \
+         patch.object(agent_mod, "_upload_file_to_gemini", new=AsyncMock()), \
+         patch.object(agent_mod, "_find_input", new=AsyncMock(return_value=inp)), \
+         patch.object(agent_mod, "_wait_for_and_save_image", new=AsyncMock(side_effect=asyncio.TimeoutError())), \
+         patch.object(agent_mod, "_reset_gen_context", new=fake_reset):
+        result = await agent_mod.gemini_edit_image(str(f), "add snow")
+
+    assert "timed out" in result
+    assert len(reset_called) == 1

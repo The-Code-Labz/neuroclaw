@@ -916,5 +916,77 @@ async def gemini_search(query: str) -> str:
             return f"Error: {exc}"
 
 
+@mcp.tool()
+async def gemini_edit_image(image_path: str, prompt: str) -> str:
+    """Upload a local image to Gemini and apply an edit prompt.
+    Requires a saved session (run gemini_setup or gemini_import_cookies first).
+    image_path: absolute path to a PNG or JPEG file.
+    Returns: 'path: /abs/path/result.png\\ndescription: <prompt>'"""
+    if not _profile_exists():
+        return "Error: run gemini_setup or gemini_import_cookies first"
+
+    abs_path = os.path.abspath(image_path)
+    if not os.path.exists(abs_path):
+        return f"Error: image file not found: {abs_path}"
+    if _get_mime(abs_path) is None:
+        return "Error: unsupported image format (PNG and JPEG only)"
+
+    async with _gen_lock:
+        try:
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+            # Navigate to a fresh conversation — required so stale context from
+            # prior searches or generations doesn't cause Gemini to misinterpret
+            # the edit prompt.
+            await page.goto(_GEMINI_APP_URL, wait_until="domcontentloaded")
+            try:
+                await _ensure_gemini_ready(page)
+            except RuntimeError as e:
+                if "session_expired" in str(e):
+                    return "Error: session expired — run gemini_setup or gemini_import_cookies"
+                raise
+
+            try:
+                await _upload_file_to_gemini(page, abs_path)
+            except RuntimeError as e:
+                if "upload_failed" in str(e):
+                    return "Error: could not attach image — check Gemini UI for upload button changes"
+                raise
+
+            # Type prompt WITHOUT calling _submit_prompt() — _submit_prompt does
+            # Ctrl+A + Delete which deletes the attachment chip from the
+            # contenteditable div before the message is sent.
+            inp = await _find_input(page)
+            await inp.click()
+            await page.keyboard.type(prompt, delay=20)
+            sent = False
+            for sel in _SEND_SELECTORS:
+                try:
+                    btn = await page.wait_for_selector(sel, timeout=2_000)
+                    if btn:
+                        await btn.click()
+                        sent = True
+                        break
+                except Exception:
+                    pass
+            if not sent:
+                await page.keyboard.press("Enter")
+
+            try:
+                result = await _wait_for_and_save_image(page)
+            except asyncio.TimeoutError:
+                await _reset_gen_context()
+                return "Error: image generation timed out after 270s"
+
+            if result.startswith("REFUSAL:"):
+                return result[8:]
+            return f"path: {result}\ndescription: {prompt}"
+        except FileNotFoundError:
+            return "Error: run playwright install chromium"
+        except Exception as exc:
+            await _reset_gen_context()
+            return f"Error: {exc}"
+
+
 if __name__ == "__main__":
     mcp.run(transport="http", host="127.0.0.1", port=PORT)
