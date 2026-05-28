@@ -341,6 +341,73 @@ async def _wait_for_text_response(page: Page) -> str:
     return result
 
 
+async def _upload_file_to_gemini(page: Page, file_path: str) -> None:
+    """Attach a local image file to the Gemini chat input.
+
+    Strategy 1: Click upload/attach button → intercept file chooser dialog →
+    set_files(). Waits up to 10s for a thumbnail/preview to confirm upload.
+
+    Strategy 2 (fallback): Locate hidden input[type=file] and set_input_files()
+    directly without clicking any button.
+
+    Raises RuntimeError('upload_failed') if no strategy succeeds.
+    """
+    _UPLOAD_BTN_SELS = [
+        'button[aria-label*="Upload"]',
+        'button[aria-label*="Add image"]',
+        'button[aria-label*="attach"]',
+        'button[aria-label*="Attach"]',
+        '[aria-label*="upload"]',
+        '[data-test-id*="upload"]',
+    ]
+    _THUMBNAIL_SELS = [
+        '[class*="upload-preview"]',
+        '[class*="attachment"]',
+        'img[alt*="upload"]',
+        '[aria-label*="Uploaded"]',
+        'img[src^="blob:"]',
+    ]
+
+    async def _wait_for_thumbnail() -> bool:
+        for thumb_sel in _THUMBNAIL_SELS:
+            try:
+                await page.wait_for_selector(thumb_sel, timeout=10_000)
+                return True
+            except Exception:
+                pass
+        return False
+
+    # Strategy 1: click button → file chooser
+    for sel in _UPLOAD_BTN_SELS:
+        try:
+            btn = await page.wait_for_selector(sel, timeout=2_000)
+            if not btn:
+                continue
+            try:
+                async with page.expect_file_chooser(timeout=3_000) as fc_info:
+                    await btn.click()
+                file_chooser = await fc_info.value
+                await file_chooser.set_files(file_path)
+                await _wait_for_thumbnail()
+                return
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    # Strategy 2: hidden input[type=file] directly
+    try:
+        file_input = await page.query_selector('input[type="file"]')
+        if file_input:
+            await file_input.set_input_files(file_path)
+            await _wait_for_thumbnail()
+            return
+    except Exception:
+        pass
+
+    raise RuntimeError("upload_failed")
+
+
 # ── Image generation (Nano Banana / Imagen 3) ──────────────────────────────
 
 async def _wait_for_and_save_image(page: Page) -> str:
