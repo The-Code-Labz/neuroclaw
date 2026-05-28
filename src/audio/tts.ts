@@ -199,14 +199,23 @@ class AsyncSemaphore {
   /** Number of callers currently holding the slot (0 or 1 for limit=1). */
   get activeCount(): number { return this.active; }
 
-  acquire(): Promise<void> {
+  acquire(timeoutMs?: number): Promise<void> {
     if (this.active < this.limit) {
       this.active++;
       return Promise.resolve();
     }
-    return new Promise(resolve =>
-      this.queue.push(() => { this.active++; resolve(); })
-    );
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const entry = () => { this.active++; if (timer) clearTimeout(timer); resolve(); };
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          const idx = this.queue.indexOf(entry);
+          if (idx !== -1) this.queue.splice(idx, 1);
+          reject(new Error(`AsyncSemaphore: acquire timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+      this.queue.push(entry);
+    });
   }
 
   release(): void {
@@ -253,7 +262,7 @@ async function synthesizeChatterbox(
   if (chatterboxSem.activeCount > 0) {
     logger.info('tts (chatterbox): semaphore busy, queued', { depth: chatterboxSem.queueDepth + 1 });
   }
-  await chatterboxSem.acquire();
+  await chatterboxSem.acquire(600_000);  // 10 min max queue wait; fail-safe if release() is never called
   try {
     const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
     const modelType = req.model?.trim()   || cb.modelType;
@@ -276,7 +285,7 @@ async function synthesizeChatterbox(
       headers,
       body:      JSON.stringify(genBody),
       timeoutMs: 120_000,  // model generates in real time — give it room
-    });
+    }, 1);  // no retries — generation is not idempotent; job-worker handles retry
 
     if (!genRes.ok) {
       const detail = await safeReadError(genRes);
