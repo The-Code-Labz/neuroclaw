@@ -105,3 +105,43 @@ async def test_recall_empty_label():
     result = await agent_mod.gemini_recall_image("")
     assert result.startswith("Error:")
     assert "empty" in result
+
+
+# ── _wait_for_text_response ────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_wait_for_text_response_stable_text():
+    """Two identical polls should resolve with the answer."""
+    page = MagicMock()
+    page.wait_for_selector = AsyncMock(side_effect=Exception("skip"))
+
+    async def mock_qsa(sel):
+        el = MagicMock()
+        el.inner_text = AsyncMock(return_value="Paris is the capital of France.")
+        return [el] if "p" in sel else []
+
+    page.query_selector_all = mock_qsa
+
+    with patch.object(agent_mod, "_wait_for_stop_button_gone", new=AsyncMock()):
+        result = await agent_mod._wait_for_text_response(page)
+
+    assert result.startswith("answer: Paris is the capital of France.")
+
+
+@pytest.mark.asyncio
+async def test_wait_for_text_response_refusal():
+    """Refusal phrases should be returned as REFUSAL:<text>."""
+    page = MagicMock()
+    page.wait_for_selector = AsyncMock(side_effect=Exception("skip"))
+
+    async def mock_qsa(sel):
+        el = MagicMock()
+        el.inner_text = AsyncMock(return_value="I can't help with that request.")
+        return [el] if "p" in sel else []
+
+    page.query_selector_all = mock_qsa
+
+    with patch.object(agent_mod, "_wait_for_stop_button_gone", new=AsyncMock()):
+        result = await agent_mod._wait_for_text_response(page)
+
+    assert result.startswith("REFUSAL:")

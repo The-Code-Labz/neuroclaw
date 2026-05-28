@@ -262,6 +262,85 @@ async def _wait_for_stop_button_gone(page: Page, timeout: float = 5.0) -> None:
             pass
 
 
+async def _wait_for_text_response(page: Page) -> str:
+    """Wait for Gemini to produce a complete text response and extract it.
+
+    Returns formatted 'answer: <text>\\nsources:\\n- [title](url)' string.
+    Returns 'REFUSAL:<text>' if refusal phrases are detected.
+    Raises asyncio.TimeoutError after 60s.
+
+    Note: Citation extraction is best-effort. Gemini renders citations as [1][2]
+    footnotes with a collapsible Sources section; links in a collapsed section
+    may not be present in the DOM at extraction time.
+    """
+    # Wait for model-response element to appear (up to 30s)
+    try:
+        await page.wait_for_selector("model-response", timeout=30_000)
+    except Exception:
+        pass
+
+    # Use existing stop-button monitor to detect generation completion.
+    # Without this, the stability check fires immediately on the empty
+    # initial response before Gemini starts generating.
+    await _wait_for_stop_button_gone(page, timeout=5.0)
+
+    # Stability check: two consecutive identical non-empty polls = done
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + 60
+    prev_text = ""
+    current_text = ""
+    while loop.time() < deadline:
+        try:
+            els = await page.query_selector_all(
+                "model-response p, response-container p"
+            )
+            parts = []
+            for el in els:
+                t = await el.inner_text()
+                if t:
+                    parts.append(t)
+            current_text = "\n".join(parts).strip()
+        except Exception:
+            current_text = ""
+
+        if current_text and current_text == prev_text:
+            break
+        prev_text = current_text
+        await asyncio.sleep(1)
+    else:
+        raise asyncio.TimeoutError()
+
+    if not current_text:
+        raise asyncio.TimeoutError()
+
+    # Refusal detection — matches phrases used in _wait_for_and_save_image/_audio
+    for phrase in ("i can't", "i'm unable", "i cannot", "i'm not able"):
+        if phrase in current_text.lower():
+            return f"REFUSAL:{current_text}"
+
+    # Extract citation links from model-response (best-effort; see docstring)
+    sources: list[str] = []
+    try:
+        link_els = await page.query_selector_all(
+            'model-response a[href^="http"], response-container a[href^="http"]'
+        )
+        seen: set[str] = set()
+        for link_el in link_els:
+            href = await link_el.get_attribute("href") or ""
+            if not href or href in seen:
+                continue
+            seen.add(href)
+            title = (await link_el.inner_text()).strip() or href
+            sources.append(f"- [{title}]({href})")
+    except Exception:
+        pass
+
+    result = f"answer: {current_text}"
+    if sources:
+        result += "\nsources:\n" + "\n".join(sources)
+    return result
+
+
 # ── Image generation (Nano Banana / Imagen 3) ──────────────────────────────
 
 async def _wait_for_and_save_image(page: Page) -> str:
