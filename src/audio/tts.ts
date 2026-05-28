@@ -210,6 +210,7 @@ class AsyncSemaphore {
   }
 
   release(): void {
+    if (this.active <= 0) return; // defensive: ignore spurious double-release
     this.active--;
     this.queue.shift()?.();
   }
@@ -239,9 +240,11 @@ async function synthesizeChatterbox(
   // AUDIO_MAX_TTS_CHARS setting. Clamp here so we never send a payload that
   // will deterministically fail with HTTP 422.
   const CHATTERBOX_MAX_CHARS = 5000;
-  const safeText = text.length > CHATTERBOX_MAX_CHARS
-    ? (logger.warn('tts (chatterbox): text truncated to 5000 chars', { original: text.length }), text.slice(0, CHATTERBOX_MAX_CHARS))
-    : text;
+  let safeText = text;
+  if (text.length > CHATTERBOX_MAX_CHARS) {
+    logger.warn('tts (chatterbox): text truncated to 5000 chars', { original: text.length });
+    safeText = text.slice(0, CHATTERBOX_MAX_CHARS);
+  }
 
   const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
   const modelType = req.model?.trim()   || cb.modelType;
