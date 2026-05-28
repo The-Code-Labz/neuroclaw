@@ -180,6 +180,43 @@ async function synthesizeKokoro(
   return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'kokoro', voiceId: voice, model };
 }
 
+// ── Chatterbox concurrency gate ────────────────────────────────────────────
+// Chatterbox generates audio in real time (up to 120s per request). Running
+// multiple requests concurrently overwhelms the service. The semaphore limits
+// in-flight calls to 1 and queues the rest in FIFO order.
+//
+// All callers (job worker ticks, Discord voice path, dashboard /api/audio/speak)
+// share this module-level instance because the whole app is one Node.js process.
+class AsyncSemaphore {
+  private queue: Array<() => void> = [];
+  private active = 0;
+
+  constructor(private readonly limit: number) {}
+
+  /** Number of callers waiting for the slot (excludes the active caller). */
+  get queueDepth(): number { return this.queue.length; }
+
+  /** Number of callers currently holding the slot (0 or 1 for limit=1). */
+  get activeCount(): number { return this.active; }
+
+  acquire(): Promise<void> {
+    if (this.active < this.limit) {
+      this.active++;
+      return Promise.resolve();
+    }
+    return new Promise(resolve =>
+      this.queue.push(() => { this.active++; resolve(); })
+    );
+  }
+
+  release(): void {
+    this.active--;
+    this.queue.shift()?.();
+  }
+}
+
+const chatterboxSem = new AsyncSemaphore(1);
+
 // Chatterbox TTS — internal service at chatterbox.internal.neurolearninglabs.com.
 // Two-step synthesis: POST /api/generate → JSON with audio URL → GET audio bytes.
 // No API key required for the internal instance; CHATTERBOX_API_KEY is optional
@@ -198,12 +235,20 @@ async function synthesizeChatterbox(
   const cb = config.audio.chatterbox;
   if (!cb.enabled) throw new Error('tts: Chatterbox is disabled (set CHATTERBOX_ENABLED=true)');
 
+  // Chatterbox hard-limits text to 5000 characters regardless of the global
+  // AUDIO_MAX_TTS_CHARS setting. Clamp here so we never send a payload that
+  // will deterministically fail with HTTP 422.
+  const CHATTERBOX_MAX_CHARS = 5000;
+  const safeText = text.length > CHATTERBOX_MAX_CHARS
+    ? (logger.warn('tts (chatterbox): text truncated to 5000 chars', { original: text.length }), text.slice(0, CHATTERBOX_MAX_CHARS))
+    : text;
+
   const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
   const modelType = req.model?.trim()   || cb.modelType;
 
   // ── Step 1: generate ──────────────────────────────────────────────────
   const genBody: Record<string, unknown> = {
-    text,
+    text: safeText,
     model_type:  modelType,
     exaggeration: cb.exaggeration,
     cfg_weight:   cb.cfgWeight,
