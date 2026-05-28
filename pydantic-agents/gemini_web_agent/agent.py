@@ -130,6 +130,7 @@ def _get_mime(path: str) -> Optional[str]:
     except OSError:
         return None
 
+
 mcp = FastMCP("gemini-web-agent")
 
 
