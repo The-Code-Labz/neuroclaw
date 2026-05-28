@@ -285,7 +285,7 @@ async def _wait_for_text_response(page: Page) -> str:
     await _wait_for_stop_button_gone(page, timeout=5.0)
 
     # Stability check: two consecutive identical non-empty polls = done
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     deadline = loop.time() + 60
     prev_text = ""
     current_text = ""
