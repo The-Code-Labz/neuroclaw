@@ -246,77 +246,89 @@ async function synthesizeChatterbox(
     safeText = text.slice(0, CHATTERBOX_MAX_CHARS);
   }
 
-  const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
-  const modelType = req.model?.trim()   || cb.modelType;
-
-  // ── Step 1: generate ──────────────────────────────────────────────────
-  const genBody: Record<string, unknown> = {
-    text: safeText,
-    model_type:  modelType,
-    exaggeration: cb.exaggeration,
-    cfg_weight:   cb.cfgWeight,
-    seed:         0,
-  };
-  if (voiceKey) genBody.voice_key = voiceKey;
-
-  const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
-  if (cb.apiKey) headers['Authorization'] = `Bearer ${cb.apiKey}`;
-
-  const genRes = await fetchRetry(`${cb.baseURL}/api/generate`, {
-    method:    'POST',
-    headers,
-    body:      JSON.stringify(genBody),
-    timeoutMs: 120_000,  // model generates in real time — give it room
-  });
-
-  if (!genRes.ok) {
-    const detail = await safeReadError(genRes);
-    throw new Error(`tts (chatterbox): generate HTTP ${genRes.status} ${detail}`);
+  // Log when a caller has to wait. activeCount > 0 means the slot is held,
+  // so this caller will enter the queue. queueDepth is pre-enqueue (callers
+  // already waiting before this one), so the actual queue after enqueue is
+  // queueDepth + 1.
+  if (chatterboxSem.activeCount > 0) {
+    logger.info('tts (chatterbox): semaphore busy, queued', { depth: chatterboxSem.queueDepth + 1 });
   }
+  await chatterboxSem.acquire();
+  try {
+    const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
+    const modelType = req.model?.trim()   || cb.modelType;
 
-  const genJson = await genRes.json().catch(() => null) as Record<string, unknown> | null;
-  if (!genJson) throw new Error('tts (chatterbox): generate returned non-JSON body');
+    // ── Step 1: generate ──────────────────────────────────────────────────
+    const genBody: Record<string, unknown> = {
+      text: safeText,
+      model_type:  modelType,
+      exaggeration: cb.exaggeration,
+      cfg_weight:   cb.cfgWeight,
+      seed:         0,
+    };
+    if (voiceKey) genBody.voice_key = voiceKey;
 
-  // ── Step 2: fetch audio ───────────────────────────────────────────────
-  // The response schema is undocumented — try common field names in priority order.
-  const rawUrl =
-    (genJson.audio_url   as string | undefined) ||
-    (genJson.url         as string | undefined) ||
-    (genJson.file_url    as string | undefined);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
+    if (cb.apiKey) headers['Authorization'] = `Bearer ${cb.apiKey}`;
 
-  let audioUrl: string;
-  if (rawUrl) {
-    // Relative paths are relative to the service root (e.g. "/api/audio/abc.wav").
-    audioUrl = rawUrl.startsWith('http') ? rawUrl : `${cb.baseURL}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
-  } else {
-    // Fall back to constructing the URL from the filename / generation_id field.
-    const filename =
-      (genJson.filename      as string | undefined) ||
-      (genJson.generation_id as string | undefined);
-    if (!filename) throw new Error('tts (chatterbox): generate response missing audio URL or filename field');
-    audioUrl = `${cb.baseURL}/api/audio/${encodeURIComponent(filename)}`;
+    const genRes = await fetchRetry(`${cb.baseURL}/api/generate`, {
+      method:    'POST',
+      headers,
+      body:      JSON.stringify(genBody),
+      timeoutMs: 120_000,  // model generates in real time — give it room
+    });
+
+    if (!genRes.ok) {
+      const detail = await safeReadError(genRes);
+      throw new Error(`tts (chatterbox): generate HTTP ${genRes.status} ${detail}`);
+    }
+
+    const genJson = await genRes.json().catch(() => null) as Record<string, unknown> | null;
+    if (!genJson) throw new Error('tts (chatterbox): generate returned non-JSON body');
+
+    // ── Step 2: fetch audio ───────────────────────────────────────────────
+    // The response schema is undocumented — try common field names in priority order.
+    const rawUrl =
+      (genJson.audio_url   as string | undefined) ||
+      (genJson.url         as string | undefined) ||
+      (genJson.file_url    as string | undefined);
+
+    let audioUrl: string;
+    if (rawUrl) {
+      // Relative paths are relative to the service root (e.g. "/api/audio/abc.wav").
+      audioUrl = rawUrl.startsWith('http') ? rawUrl : `${cb.baseURL}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
+    } else {
+      // Fall back to constructing the URL from the filename / generation_id field.
+      const filename =
+        (genJson.filename      as string | undefined) ||
+        (genJson.generation_id as string | undefined);
+      if (!filename) throw new Error('tts (chatterbox): generate response missing audio URL or filename field');
+      audioUrl = `${cb.baseURL}/api/audio/${encodeURIComponent(filename)}`;
+    }
+
+    const fetchHeaders: Record<string, string> = {};
+    if (cb.apiKey) fetchHeaders['Authorization'] = `Bearer ${cb.apiKey}`;
+
+    const audioRes = await fetchRetry(audioUrl, { headers: fetchHeaders, timeoutMs: 30_000 });
+    if (!audioRes.ok) {
+      const detail = await safeReadError(audioRes);
+      throw new Error(`tts (chatterbox): audio fetch HTTP ${audioRes.status} ${detail}`);
+    }
+
+    const buf = Buffer.from(await audioRes.arrayBuffer());
+
+    // Detect mime type from Content-Type; fall back to caller's requested format.
+    const ct = audioRes.headers.get('content-type') ?? '';
+    const mimeType =
+      ct.includes('wav')  ? 'audio/wav'
+      : ct.includes('ogg')  ? 'audio/ogg'
+      : ct.includes('mpeg') || ct.includes('mp3') ? 'audio/mpeg'
+      : FORMAT_MIME[format];
+
+    return { buffer: buf, mimeType, provider: 'chatterbox', voiceId: voiceKey ?? '', model: modelType };
+  } finally {
+    chatterboxSem.release();
   }
-
-  const fetchHeaders: Record<string, string> = {};
-  if (cb.apiKey) fetchHeaders['Authorization'] = `Bearer ${cb.apiKey}`;
-
-  const audioRes = await fetchRetry(audioUrl, { headers: fetchHeaders, timeoutMs: 30_000 });
-  if (!audioRes.ok) {
-    const detail = await safeReadError(audioRes);
-    throw new Error(`tts (chatterbox): audio fetch HTTP ${audioRes.status} ${detail}`);
-  }
-
-  const buf = Buffer.from(await audioRes.arrayBuffer());
-
-  // Detect mime type from Content-Type; fall back to caller's requested format.
-  const ct = audioRes.headers.get('content-type') ?? '';
-  const mimeType =
-    ct.includes('wav')  ? 'audio/wav'
-    : ct.includes('ogg')  ? 'audio/ogg'
-    : ct.includes('mpeg') || ct.includes('mp3') ? 'audio/mpeg'
-    : FORMAT_MIME[format];
-
-  return { buffer: buf, mimeType, provider: 'chatterbox', voiceId: voiceKey ?? '', model: modelType };
 }
 
 async function safeReadError(res: Response): Promise<string> {
