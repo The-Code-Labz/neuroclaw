@@ -810,5 +810,44 @@ async def gemini_recall_image(label: str) -> str:
     return path
 
 
+@mcp.tool()
+async def gemini_search(query: str) -> str:
+    """Search the web via Gemini's Google-grounded AI.
+    Requires a saved session (run gemini_setup or gemini_import_cookies first).
+    Returns: 'answer: <text>\\nsources:\\n- [title](url)\\n...'
+    On refusal: 'REFUSAL:<text>'  On timeout: 'Error: search timed out after 60s'"""
+    if not _profile_exists():
+        return "Error: run gemini_setup or gemini_import_cookies first"
+
+    async with _gen_lock:
+        try:
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+            # Navigate to a fresh conversation to avoid context bleed from
+            # prior searches or generation calls in the same session.
+            await page.goto(_GEMINI_APP_URL, wait_until="domcontentloaded")
+            try:
+                await _ensure_gemini_ready(page)
+            except RuntimeError as e:
+                if "session_expired" in str(e):
+                    return "Error: session expired — run gemini_setup or gemini_import_cookies"
+                raise
+
+            await _submit_prompt(page, query)
+
+            try:
+                result = await _wait_for_text_response(page)
+            except asyncio.TimeoutError:
+                await _reset_gen_context()
+                return "Error: search timed out after 60s"
+
+            return result
+        except FileNotFoundError:
+            return "Error: run playwright install chromium"
+        except Exception as exc:
+            await _reset_gen_context()
+            return f"Error: {exc}"
+
+
 if __name__ == "__main__":
     mcp.run(transport="http", host="127.0.0.1", port=PORT)

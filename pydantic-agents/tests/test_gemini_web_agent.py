@@ -145,3 +145,69 @@ async def test_wait_for_text_response_refusal():
         result = await agent_mod._wait_for_text_response(page)
 
     assert result.startswith("REFUSAL:")
+
+
+# ── gemini_search ──────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_gemini_search_no_profile(monkeypatch):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: False)
+    result = await agent_mod.gemini_search("test query")
+    assert result.startswith("Error:")
+    assert "gemini_setup" in result
+
+
+@pytest.mark.asyncio
+async def test_gemini_search_session_expired(monkeypatch):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+
+    async def fake_ensure(page):
+        raise RuntimeError("session_expired")
+
+    page = MagicMock()
+    page.goto = AsyncMock()
+
+    with patch.object(agent_mod, "_get_gen_context", new=AsyncMock(return_value=(MagicMock(), MagicMock()))), \
+         patch.object(agent_mod, "_get_or_open_page", new=AsyncMock(return_value=page)), \
+         patch.object(agent_mod, "_ensure_gemini_ready", new=fake_ensure):
+        result = await agent_mod.gemini_search("what is python")
+
+    assert "session expired" in result
+
+
+@pytest.mark.asyncio
+async def test_gemini_search_returns_answer(monkeypatch):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    page = MagicMock()
+    page.goto = AsyncMock()
+
+    with patch.object(agent_mod, "_get_gen_context", new=AsyncMock(return_value=(MagicMock(), MagicMock()))), \
+         patch.object(agent_mod, "_get_or_open_page", new=AsyncMock(return_value=page)), \
+         patch.object(agent_mod, "_ensure_gemini_ready", new=AsyncMock()), \
+         patch.object(agent_mod, "_submit_prompt", new=AsyncMock()), \
+         patch.object(agent_mod, "_wait_for_text_response", new=AsyncMock(return_value="answer: Python is a language.")):
+        result = await agent_mod.gemini_search("what is python")
+
+    assert result == "answer: Python is a language."
+
+
+@pytest.mark.asyncio
+async def test_gemini_search_timeout_resets_context(monkeypatch):
+    monkeypatch.setattr(agent_mod, "_profile_exists", lambda: True)
+    page = MagicMock()
+    page.goto = AsyncMock()
+    reset_called = []
+
+    async def fake_reset():
+        reset_called.append(True)
+
+    with patch.object(agent_mod, "_get_gen_context", new=AsyncMock(return_value=(MagicMock(), MagicMock()))), \
+         patch.object(agent_mod, "_get_or_open_page", new=AsyncMock(return_value=page)), \
+         patch.object(agent_mod, "_ensure_gemini_ready", new=AsyncMock()), \
+         patch.object(agent_mod, "_submit_prompt", new=AsyncMock()), \
+         patch.object(agent_mod, "_wait_for_text_response", new=AsyncMock(side_effect=asyncio.TimeoutError())), \
+         patch.object(agent_mod, "_reset_gen_context", new=fake_reset):
+        result = await agent_mod.gemini_search("slow query")
+
+    assert "timed out" in result
+    assert len(reset_called) == 1
