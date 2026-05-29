@@ -592,10 +592,21 @@ async function liveEditLoop(
   let lastFlushed  = '';
   let activeMsg    = initialMsg;
   let streamDone   = false;
+  // Delivery-integrity tracking. Every Discord write here used to swallow its
+  // own failure with `.catch(() => {})` AND advance lastFlushed regardless — so
+  // a rejected edit made the flush loop think it was caught up, it broke early,
+  // and the tail silently died in the buffer while the dashboard (a separate
+  // SSE consumer) showed the full reply. We now only advance lastFlushed on a
+  // confirmed write, log every failure, and after N consecutive failures flip
+  // deliveryBroken so the loop bails to the chunked re-send self-heal below.
+  let flushFailures  = 0;
+  let deliveryBroken = false;
+  const MAX_FLUSH_FAILURES = 5;
 
   // Single flush step — called serially by the loop below so there is never
   // more than one in-flight Discord edit at a time.
   const doFlush = async () => {
+    if (deliveryBroken) return;        // stop hammering Discord once delivery is known-broken
     if (liveBuffer === lastFlushed) return;
 
     if (liveBuffer.length >= 1800) {
@@ -607,24 +618,56 @@ async function liveEditLoop(
       if (cut < 900) cut = liveBuffer.lastIndexOf(' ', 1990);
       if (cut < 900) cut = 1990;
       const content = liveBuffer.slice(0, cut);
-      await activeMsg.edit({ content }).catch(() => { /* message deleted or permissions lost */ });
       try {
-        activeMsg = await userMsg.reply('▌');
-      } catch {
-        // Channel became unsendable mid-stream — keep editing the old message.
+        await activeMsg.edit({ content });
+      } catch (e) {
+        logger.warn('discord-bot: split-finalize edit failed', { agentId, err: e instanceof Error ? e.message : String(e) });
+      }
+      // Open a new message for the remainder. Retry once before giving up — a
+      // single transient 5xx/rate-limit shouldn't clobber message #1's head.
+      let opened: Message | null = null;
+      for (let attempt = 0; attempt < 2 && !opened; attempt++) {
+        try {
+          opened = await userMsg.reply('▌');
+        } catch (e) {
+          logger.warn('discord-bot: split new-message reply failed', { agentId, attempt: attempt + 1, err: e instanceof Error ? e.message : String(e) });
+        }
+      }
+      if (!opened) {
+        // Couldn't open a continuation message. Do NOT overwrite message #1's
+        // head with the tail (the old bug). Mark delivery broken and let the
+        // post-loop self-heal re-send the full reply as fresh chunks.
+        flushFailures++;
+        if (flushFailures >= MAX_FLUSH_FAILURES) deliveryBroken = true;
         lastFlushed = content;
         liveBuffer  = liveBuffer.slice(cut).trimStart();
         return;
       }
+      activeMsg     = opened;
+      flushFailures = 0;
       liveBuffer  = liveBuffer.slice(cut).trimStart(); // tokens may have arrived during the awaits above
       lastFlushed = '';                      // reset — avoids a spurious empty-edit on the next tick
     } else {
       // Normal path — edit with cursor appended.
       // Snapshot liveBuffer BEFORE the await so lastFlushed tracks what was
       // actually sent, not tokens that arrive during the Discord round-trip.
+      // CRITICAL: only advance lastFlushed when the edit actually committed —
+      // setting it on failure is what made the loop think it was caught up and
+      // silently drop the tail.
       const snapshot = liveBuffer;
-      await activeMsg.edit({ content: snapshot + '▌' }).catch(() => { /* best-effort */ });
-      lastFlushed = snapshot;
+      try {
+        await activeMsg.edit({ content: snapshot + '▌' });
+        lastFlushed   = snapshot;
+        flushFailures = 0;
+      } catch (e) {
+        flushFailures++;
+        logger.warn('discord-bot: live edit failed', { agentId, attempt: flushFailures, err: e instanceof Error ? e.message : String(e) });
+        if (flushFailures >= MAX_FLUSH_FAILURES) {
+          deliveryBroken = true;       // unblock loop exit; self-heal re-send takes over
+          lastFlushed    = snapshot;   // allow the streamDone equality check to release
+        }
+        // else: leave lastFlushed stale so the next tick RETRIES this content.
+      }
     }
   };
 
@@ -642,6 +685,9 @@ async function liveEditLoop(
     while (true) {
       await new Promise<void>(r => setTimeout(r, FLUSH_INTERVAL_MS));
       await doFlush();
+      // Bail immediately once delivery is known-broken — the self-heal re-send
+      // after the loop delivers the full reply as fresh chunks.
+      if (deliveryBroken) break;
       // Exit only after the stream is finished AND the buffer is fully flushed.
       if (streamDone && liveBuffer === lastFlushed) break;
     }
@@ -752,8 +798,39 @@ async function liveEditLoop(
 
   // Final edit — strip the cursor. Guard against empty-string edit (Discord rejects it).
   // Empty buffer happens when the stream ends exactly at a split boundary.
-  const finalContent = liveBuffer || '​';  // ​ = zero-width space
-  await activeMsg.edit({ content: finalContent }).catch(() => {});
+  if (!deliveryBroken) {
+    const finalContent = liveBuffer || '​';  // ​ = zero-width space
+    try {
+      await activeMsg.edit({ content: finalContent });
+    } catch (e) {
+      deliveryBroken = true;
+      logger.warn('discord-bot: final cursor-strip edit failed', { agentId, err: e instanceof Error ? e.message : String(e) });
+    }
+  }
+
+  // ── Delivery self-heal ──
+  // If the live-edit path failed to commit the full reply, re-send the
+  // complete text as fresh chunked messages with retry. This is the safety net
+  // that guarantees Discord eventually receives what the dashboard saw — the
+  // exact reason "dashboard completed but Discord came up short" happened. In
+  // the normal (activeMsg) path liveEditLoop owns delivery end-to-end, so there
+  // is no competing re-send to duplicate against.
+  if (deliveryBroken && result.reply && result.reply.length > 0) {
+    logger.warn('discord-bot: live delivery broken — re-sending full reply as chunks', { agentId, replyLen: result.reply.length });
+    for (const c of chunkForDiscord(result.reply, config.discordBot.maxReplyChars)) {
+      let sent = false;
+      for (let attempt = 0; attempt < 3 && !sent; attempt++) {
+        try {
+          await userMsg.reply(c);
+          sent = true;
+        } catch (e) {
+          logger.warn('discord-bot: self-heal chunk send failed', { agentId, attempt: attempt + 1, err: e instanceof Error ? e.message : String(e) });
+          await new Promise<void>(r => setTimeout(r, 1000 * (attempt + 1)));
+        }
+      }
+      if (!sent) logger.error('discord-bot: self-heal chunk permanently undeliverable', { agentId });
+    }
+  }
 
   // Live delivery is complete. Mark the run delivered so deliverRun bails when
   // endRun fires run:terminal moments later — preventing a duplicate Discord post.
