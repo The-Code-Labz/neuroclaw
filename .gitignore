@@ -62,8 +62,12 @@ service-account*.json
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
+backups/
+cache/
+hyperframes/
 
 # ---------- Logs & runtime ----------
 *.log
