@@ -1044,7 +1044,10 @@ async function chatStreamOpenAI(
       }
     }
 
-    if (finishReason === 'tool_calls' && Object.keys(toolAcc).length > 0) {
+    // Some providers (e.g. gemini via VoidAI) return finish_reason:'stop' even
+    // when tool_calls are present in the stream. Check toolAcc directly so these
+    // providers' tool calls are not silently dropped as "no response".
+    if (Object.keys(toolAcc).length > 0) {
       totalToolCalls += Object.keys(toolAcc).length;
       generation?.end({ output: '[tool_calls]' });
 
