@@ -2082,12 +2082,17 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         notifyPolicy:         args.notify_policy as TaskNotifyPolicy | undefined,
         allowedToolOverrides: args.allow_bash ? ['bash_run'] : undefined,
       });
+      const SHELL_HINT_RE = /\b(?:curl|wget|git\s+(?:clone|push|pull|commit|log)|npm|pip|gh\s+run|fetch\s+logs?|ci\s+logs?|github\s+actions?|bash|shell|execute|docker|ssh|scp)\b/i;
+      const shellWarning = !args.allow_bash && SHELL_HINT_RE.test(args.task)
+        ? 'WARNING: This task appears to need shell/git access but allow_bash is not set. If the sub-agent returns blocked status, re-call run_subtask with allow_bash: true.'
+        : undefined;
       return {
         ok:       true,
         taskId:   handle.taskId,
         provider: handle.provider,
         model:    handle.model,
         message:  `SubAgent spawned [task-id: ${handle.taskId}] using ${handle.provider}/${handle.model} — tracking in Hive Mind`,
+        ...(shellWarning ? { warning: shellWarning } : {}),
       };
     },
   },
@@ -2149,7 +2154,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         return {
           ok:             true,
           status:         'blocked',
-          reason:         'Sub-agent returned progress-only output — no actionable result was produced',
+          reason:         row.block_reason ?? 'Sub-agent returned progress-only output — no actionable result was produced',
           partial_output: row.output ?? '',
         };
       }

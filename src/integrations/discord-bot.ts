@@ -1177,6 +1177,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   logger.info('discord-bot: agent replied', { botId: bot.row.id, agentId, replyLen: result.reply.length });
 
   if (!result.reply) {
+    logger.warn('discord-bot: empty reply — agent produced no text output', { botId: bot.row.id, agentId, sessionId: result.sessionId });
     if (activeMsg) {
       await activeMsg.edit({ content: '*(no response)*' }).catch(() => {});
     } else if (msg.channel.isSendable()) {

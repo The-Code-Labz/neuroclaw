@@ -292,11 +292,22 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
       // Spec 2: progress-only detection — marks blocked instead of done
       const isBlocked = isProgressOnlyOutput(result);
 
+      // When blocked, diagnose whether the task likely needed shell access so
+      // the parent agent can self-correct by re-calling with allow_bash: true.
+      const SHELL_TASK_RE = /\b(?:curl|wget|git\s+(?:clone|push|pull|commit|log|status)|npm|pip|gh\s+run|fetch\s+logs?|ci\s+logs?|github\s+actions?|bash|shell|execute|docker|ssh|scp)\b/i;
+      const likelyNeedsBash = SHELL_TASK_RE.test(opts.task) && !opts.allowedToolOverrides?.includes('bash_run');
+      const blockReason = isBlocked
+        ? (likelyNeedsBash
+            ? 'Task requires shell/git execution — re-call run_subtask with allow_bash: true to enable bash commands'
+            : 'Sub-agent returned progress-only output — no actionable result was produced')
+        : null;
+
       if (isBlocked) {
         logger.warn('sub-agent-runner: output classified as progress-only — marking blocked', {
           taskId,
           outputSnippet: result.replace(/\s+/g, ' ').slice(0, 120),
           provider: triage.provider,
+          likelyNeedsBash,
         });
       }
 
@@ -308,12 +319,21 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
         output: result,
       });
 
+      // Write block_reason to the task row so get_subtask_result can surface it.
+      if (isBlocked && blockReason) {
+        try {
+          getDb().prepare(
+            `UPDATE tasks SET block_reason = ? WHERE id = ?`,
+          ).run(blockReason, taskId);
+        } catch { /* best-effort */ }
+      }
+
       // Hive + taskEvents
       if (isBlocked) {
         logHive('subtask_blocked',
           `sub-agent blocked (progress-only): ${result.slice(0, 80)}`,
           opts.parentAgentId ?? undefined,
-          { taskId, provider: triage.provider, model: triage.model },
+          { taskId, provider: triage.provider, model: triage.model, likelyNeedsBash, blockReason },
         );
         // Spec 7: honour notifyPolicy — thread it in the event payload
         if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {

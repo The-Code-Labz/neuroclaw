@@ -1135,8 +1135,10 @@ async function chatStreamOpenAI(
           try {
             await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
           } catch (fallbackErr) {
+            logger.error('VoidAI error text fallback also failed', { model: resolvedModel, fallbackModel, err: (fallbackErr as Error).message });
             if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
-            throw fallbackErr;
+            await onChunk('*(VoidAI is temporarily unavailable and the fallback also failed — please retry your message in a moment.)*');
+            return;
           }
         } else {
           const fallbackModel = getVoidAiCodexFallback(resolvedModel)!;
@@ -1147,8 +1149,10 @@ async function chatStreamOpenAI(
           try {
             await chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
           } catch (fallbackErr) {
+            logger.error('VoidAI error text fallback also failed', { model: resolvedModel, fallbackModel, err: (fallbackErr as Error).message });
             if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
-            throw fallbackErr;
+            await onChunk('*(VoidAI is temporarily unavailable and the fallback also failed — please retry your message in a moment.)*');
+            return;
           }
         }
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
@@ -1195,8 +1199,10 @@ async function chatStreamOpenAI(
         try {
           await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
         } catch (fallbackErr) {
+          logger.error('VoidAI no-response fallback also failed', { model: resolvedModel, fallbackModel, err: (fallbackErr as Error).message });
           if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
-          throw fallbackErr;
+          await onChunk('*(VoidAI is temporarily unavailable and the fallback also failed — please retry your message in a moment.)*');
+          return;
         }
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
         return;
@@ -1209,8 +1215,10 @@ async function chatStreamOpenAI(
         try {
           await chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
         } catch (fallbackErr) {
+          logger.error('VoidAI no-response fallback also failed', { model: resolvedModel, fallbackModel, err: (fallbackErr as Error).message });
           if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
-          throw fallbackErr;
+          await onChunk('*(VoidAI is temporarily unavailable and the fallback also failed — please retry your message in a moment.)*');
+          return;
         }
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
         return;
@@ -1844,6 +1852,17 @@ async function chatStreamClaudeCli(
     throw new Error(textAccum.trim().slice(0, 400));
   }
 
+  // Detect silent empty-output completion — the SDK finished without text or a
+  // thrown error (e.g. Anthropic returned a result message with no content).
+  // Surface as an error so the caller can surface it to the user rather than
+  // silently delivering a blank reply.
+  if (textAccum === '') {
+    const emptyErr = 'Claude CLI fallback returned empty response';
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: emptyErr });
+    logger.error('chatStreamClaudeCli: empty response from SDK', { sessionId, agentId, model });
+    throw new Error(emptyErr);
+  }
+
   // Guard the user-message history push: when called from the VoidAI fallback path,
   // suppressUserMessage=true means getOrCreateAnthropicHistory() already restored
   // user_N from the DB. Pushing it again would create a duplicate [user, user]
@@ -1992,6 +2011,13 @@ async function chatStreamCodexCli(
       endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
     }
     throw err;
+  }
+
+  if (textAccum === '') {
+    const emptyErr = 'Codex CLI fallback returned empty response';
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: emptyErr });
+    logger.error('chatStreamCodexCli: empty response from SDK', { sessionId, agentId, model });
+    throw new Error(emptyErr);
   }
 
   if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
