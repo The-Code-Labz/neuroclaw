@@ -43,7 +43,7 @@ Six sequential stages, each independently configurable via YAML:
 - Triggered when `mode=mixed` or request sets `llm_assist=true`
 - Pluggable backend selected by `TTS_LLM_BACKEND` env var: `openrouter` or `litellm`
 - Both use `google/gemini-2.0-flash-exp` on OpenRouter / `gemini/gemini-2.0-flash` on LiteLLM (configurable)
-- In-process TTL cache (default 1h) — repeated phrases cost zero after the first call
+- In-process TTL cache (default 1h) — cache key is `hash(text + resolved_mode + agent)` computed **after** the full profile merge, not from raw request fields. This ensures that `{ agent: "Oracle" }` and `{ mode: "technical", agent: "Oracle" }` produce the same cache entry when Oracle's profile resolves to `technical`.
 - LLM receives the Tier 1 output plus a system prompt describing remaining ambiguities
 
 ### Integration with NeuroClaw
@@ -164,6 +164,11 @@ Returns `{ "status": "ok", "cache_size": N }`.
 - `RTX 3080` → `R T X thirty eighty`
 - `RTX 4090` → `R T X forty ninety`
 - Pattern-driven: 4-digit GPU number split into two 2-digit chunks, each spoken as a number (`3080` → `thirty eighty`, `4090` → `forty ninety`)
+- Covers NVIDIA (`RTX`, `GTX`, `GT`) and AMD (`RX`) prefixes
+- **Suffix handling** (Ti, Super, XT, SUPER, etc.): letter-spell all-caps suffixes (`Ti` → `T I`, `XT` → `X T`); pass through mixed-case word suffixes verbatim (`Super` → `Super`). Examples:
+  - `RTX 3060 Ti` → `R T X thirty sixty T I`
+  - `RTX 2080 Super` → `R T X twenty eighty Super`
+  - `RX 6700 XT` → `R X sixty-seven hundred X T`
 
 ### Acronyms
 Default dictionary (extensible via YAML):
@@ -252,7 +257,9 @@ agents:
       BGP: "B G P"
   Alfred:
     mode: narration
-    llm_assist: true
+    llm_assist: false   # Start false. Alfred is high-volume (orchestrator); llm_assist adds
+                        # 150–400ms per TTS call. Enable after empirical latency data confirms
+                        # the budget is acceptable for your voice response target.
   Batman:
     mode: casual
     acronym_expansion: false
@@ -263,6 +270,8 @@ agents:
 ```
 
 **Merge order (lowest → highest priority):** global defaults → mode defaults → agent profile → request params.
+
+**v1 mode behavior note:** In v1, `casual`, `narration`, and `technical` have identical pipeline stage settings. The distinction is preserved for: (a) LLM system prompt context — the normalizer tells the LLM which register to use when `llm_assist` fires; (b) future per-mode stage differentiation without breaking the API. If no mode is passed in the request and no agent profile specifies one, the normalizer defaults to `casual`.
 
 ---
 
@@ -301,7 +310,32 @@ Both log `backend` name and `latency_ms` in the response — run the same set of
 
 ## NeuroClaw Integration
 
-Add to `src/audio/tts.ts` — normalize text before calling any TTS provider:
+### TtsRequest interface change
+
+Add `agentName?: string` to `TtsRequest` in `src/audio/tts.ts`:
+
+```typescript
+export interface TtsRequest {
+  text:       string;
+  provider?:  TtsProvider;
+  voiceId?:   string;
+  model?:     string;
+  format?:    'mp3' | 'wav' | 'opus';
+  agentName?: string;   // NEW — forwarded to normalizer for per-agent profile lookup
+}
+```
+
+All four call sites must be updated to pass the agent name:
+- `src/tools/registry.ts` — TTS tool handler (agent context available in handler scope)
+- `src/integrations/discord-voice.ts` — two call sites; agent record is in `VoiceSession`
+- `src/dashboard/routes.ts` — agent record is resolved before TTS call
+- `src/system/job-worker.ts` — job carries agent context
+
+Without this field, `maybeNormalize()` always passes `agentName = undefined` and `agents.yaml` profiles are never applied.
+
+### maybeNormalize()
+
+Add to `src/audio/tts.ts`, called after the empty-string/truncation checks and before the provider switch:
 
 ```typescript
 async function maybeNormalize(text: string, agentName?: string): Promise<string> {
@@ -311,7 +345,11 @@ async function maybeNormalize(text: string, agentName?: string): Promise<string>
     const res = await fetch(`${url}/normalize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text, mode: 'mixed', agent: agentName }),
+      // No `mode` — normalizer resolves it from the agent profile in agents.yaml.
+      // Omitting mode means: apply agent profile → fall back to global defaults (casual).
+      // Never hardcode 'mixed' here — that would force LLM assist on every call and
+      // bypass all per-agent llm_assist: false settings.
+      body: JSON.stringify({ text, agent: agentName }),
       signal: AbortSignal.timeout(3000),
     });
     if (!res.ok) return text;
@@ -323,7 +361,23 @@ async function maybeNormalize(text: string, agentName?: string): Promise<string>
 }
 ```
 
-Call `maybeNormalize()` at the top of `synthesize()` before the provider dispatch.
+Placement inside `synthesize()`:
+
+```typescript
+export async function synthesize(req: TtsRequest): Promise<TtsResult> {
+  const text = (req.text ?? '').trim();
+  if (!text) throw new Error('tts: empty text');
+
+  const max = config.audio.maxTtsChars;
+  const truncated = text.length > max ? text.slice(0, max) : text;
+
+  // Normalize after truncation, before provider dispatch.
+  const normalized = await maybeNormalize(truncated, req.agentName);
+
+  const provider: TtsProvider = req.provider ?? 'voidai';
+  // ... provider dispatch uses `normalized` instead of `truncated`
+}
+```
 
 ---
 
@@ -350,3 +404,5 @@ Target: >90% line coverage on pipeline modules.
 ## Docker
 
 Service exposed on port `8080`. Added to `pydantic-compose/docker-compose.yml` as `tts-normalizer`. Health check hits `GET /health`.
+
+**LiteLLM networking:** The `LiteLLMBackend` hits `LITELLM_BASE_URL`. If the LiteLLM sidecar runs on a different Docker Compose network (e.g. the main `neuroclaw-v1` network), the normalizer container must join that network or use a resolvable hostname. Add a shared `external: true` network entry to the tts-normalizer compose file, or set `LITELLM_BASE_URL` to the host-accessible address (e.g. `http://host.docker.internal:4000`). Document the chosen approach in the service README.
