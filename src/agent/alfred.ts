@@ -1242,7 +1242,14 @@ async function chatStreamOpenAI(
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
         return;
       }
-      generation?.end({});
+      // Non-VoidAI provider returned no text and no tool calls — surface a visible
+      // error rather than silently completing with no output.
+      logger.warn('chatStreamOpenAI: provider returned empty response', { provider: resolver.key, model: resolvedModel, agentId });
+      logHive('llm_error', `${resolver.label} returned empty response (no text, no tool calls)`, agentId, { provider: resolver.key, model: resolvedModel }, activeRunId);
+      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `${resolver.label} returned an empty response` });
+      generation?.end({ output: '[empty_response]', metadata: { provider: resolver.key } });
+      await onChunk(`*(${resolver.label} returned an empty response — the model may not support the current request or the provider had a transient issue. Please retry.)*`);
+      return;
     }
   }
 
