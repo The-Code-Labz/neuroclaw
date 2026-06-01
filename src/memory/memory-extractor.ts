@@ -1,4 +1,5 @@
 import { getBgClient } from '../agent/openai-client';
+import { streamAntigravityChat } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { combineImportance, clamp01, type ImportanceComponents } from './memory-scorer';
@@ -160,23 +161,58 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
 
   const userPrompt = `Source: ${input.source}\nAgent: ${input.agent_name ?? 'unknown'}\n\n[user]\n${userBlock}\n\n[assistant]\n${asstBlock}${ctx}${vaultCtx}`;
 
-  const model = config.memory.extractModel ?? config.voidai.model;
+  const useAntigravity = config.memory.extractProvider === 'antigravity';
+  const antigravityModel = config.memory.extractAntigravityModel;
+  const fallbackModel    = config.memory.extractModel ?? config.background.model ?? config.voidai.model;
   let raw: string;
-  try {
-    const resp = await getBgClient().chat.completions.create({
-      model,
-      max_tokens: 4000,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user',   content: userPrompt },
-      ],
-    });
-    raw = resp.choices[0]?.message?.content ?? '';
-  } catch (err) {
-    logger.warn('memory-extractor: LLM call failed', { error: (err as Error).message });
-    return null;
+
+  if (useAntigravity) {
+    try {
+      const chunks: string[] = [];
+      for await (const chunk of streamAntigravityChat({
+        prompt:       userPrompt,
+        systemPrompt: SYSTEM_PROMPT,
+        model:        antigravityModel,
+      })) {
+        chunks.push(chunk);
+      }
+      raw = chunks.join('').replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+    } catch (agErr) {
+      logger.warn('memory-extractor: antigravity failed, falling back to OpenRouter', { error: (agErr as Error).message });
+      try {
+        const resp = await getBgClient().chat.completions.create({
+          model:           fallbackModel,
+          max_tokens:      4000,
+          temperature:     0.2,
+          response_format: { type: 'json_object' },
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user',   content: userPrompt },
+          ],
+        });
+        raw = resp.choices[0]?.message?.content ?? '';
+      } catch (fbErr) {
+        logger.warn('memory-extractor: fallback LLM call also failed', { error: (fbErr as Error).message });
+        return null;
+      }
+    }
+  } else {
+    try {
+      const resp = await getBgClient().chat.completions.create({
+        model:           fallbackModel,
+        max_tokens:      4000,
+        temperature:     0.2,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'user',   content: userPrompt },
+        ],
+      });
+      raw = resp.choices[0]?.message?.content ?? '';
+    } catch (err) {
+      logger.warn('memory-extractor: LLM call failed', { error: (err as Error).message });
+      return null;
+    }
   }
 
   let parsed: Partial<ExtractedMemory> & { memorable?: boolean };

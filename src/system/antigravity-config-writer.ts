@@ -4,8 +4,7 @@ import { join, dirname } from 'path';
 import { config } from '../config';
 
 function resolveConfigDir(): string {
-  const p = config.antigravity.credentialsPath;
-  return p ? dirname(p) : join(homedir(), '.config', 'antigravity');
+  return config.antigravity.settingsDir || join(homedir(), '.gemini', 'antigravity-cli');
 }
 
 function mcpConfigPath(): string { return join(resolveConfigDir(), 'mcp.json'); }
@@ -39,9 +38,7 @@ export async function ensureAntigravityMcpRegistered(): Promise<void> {
 }
 
 export async function isAntigravityConfigAvailable(): Promise<boolean> {
-  // credentials live at ~/.config/opencode/antigravity-accounts.json
-  const credPath = config.antigravity.credentialsPath
-    || join(homedir(), '.config', 'opencode', 'antigravity-accounts.json');
-  try { await readFile(credPath, 'utf-8'); return true; }
+  const settingsPath = join(resolveConfigDir(), 'settings.json');
+  try { await readFile(settingsPath, 'utf-8'); return true; }
   catch { return false; }
 }

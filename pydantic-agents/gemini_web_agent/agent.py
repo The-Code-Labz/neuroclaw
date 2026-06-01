@@ -997,4 +997,4 @@ async def gemini_edit_image(image_path: str, prompt: str) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="127.0.0.1", port=PORT)
+    mcp.run(transport="http", host=os.getenv("HOST", "127.0.0.1"), port=PORT)

@@ -164,7 +164,7 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
     .join('\n\n')
     .slice(0, 64000);
 
-  const model = config.dream.model ?? config.memory.extractModel ?? config.voidai.model;
+  const model = config.dream.model ?? config.background.model ?? config.voidai.model;
   try {
     const resp = await getBgClient().chat.completions.create({
       model,
@@ -324,7 +324,7 @@ interface PlanOut {
 }
 
 async function generatePlan(input: { decisions: string[]; patterns: string[]; procedures: string[]; insights: string[]; openTasks: string[] }): Promise<PlanOut | null> {
-  const model = config.dream.model ?? config.memory.extractModel ?? config.voidai.model;
+  const model = config.dream.model ?? config.background.model ?? config.voidai.model;
   const userMsg = JSON.stringify(input, null, 2);
   try {
     const resp = await getBgClient().chat.completions.create({

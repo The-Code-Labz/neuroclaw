@@ -25,6 +25,13 @@ const SCRUB_ENV_KEYS = [
   'ELEVENLABS_API_KEY',
   'COMPOSIO_API_KEY',
   'DISCORD_BOT_TOKEN',
+  // Broker / supervisor tokens — skill scripts must not be able to impersonate agents
+  'NC_AGENT_TOKEN',
+  'NC_BROKER_HMAC_KEY',
+  'VENICE_API_KEY',
+  'GEMINI_API_KEY',
+  'KOKORO_API_KEY',
+  'BROWSERLESS_TOKEN',
 ];
 
 function buildChildEnv(extra?: Record<string, string>): Record<string, string | undefined> {
@@ -134,6 +141,9 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
     let stdout = '';
     let stderr = '';
     let truncated = false;
+    // Guard against duplicate logAudit + resolve calls when both 'error' and
+    // 'close' fire on the same spawn failure (Node emits both on ENOENT etc.).
+    let settled = false;
 
     const append = (which: 'out' | 'err', data: string): void => {
       if (which === 'out') stdout += data; else stderr += data;
@@ -158,6 +168,8 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
     }, timeoutMs);
 
     child.on('error', err => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
       logAudit('skill_script_run', 'skill', undefined, {
@@ -174,6 +186,8 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
     });
 
     child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       const duration_ms = Date.now() - start;
       const cappedOut = capBytes(scrubOutput(stdout, sub.resolved).scrubbed, Math.floor(limit / 2));

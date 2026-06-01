@@ -23,6 +23,8 @@ const CONTEXT_WINDOWS: Array<[RegExp, number]> = [
   [/gpt-?4\.?1/i,        1_000_000],
   [/gpt-?4o/i,             128_000],
   [/claude-?(haiku|3-5-haiku|haiku-3)/i, 200_000],
+  // xAI Grok
+  [/grok-?4/i, 256_000],
   // small-context pattern fallback: anything explicitly tagged "-mini" or
   // "-small" or "8k"/"32k" suggests a tight budget.
   [/-mini\b/i,              32_000],

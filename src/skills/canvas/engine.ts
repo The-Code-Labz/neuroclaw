@@ -11,6 +11,13 @@ import path from 'path';
 import { logger } from '../../utils/logger';
 import { config } from '../../config';
 import { getClient } from '../../agent/openai-client';
+import { getOpenRouterClient } from '../../agent/openrouter-client';
+import { getVeniceClient } from '../../agent/venice-client';
+import { getOllamaClient } from '../../agent/ollama-client';
+import { getHermesProxyClient } from '../../agent/hermes-proxy-client';
+import { getKimiApiClient } from '../../agent/kimi-api-client';
+import { getLiteLlmClient } from '../../agent/litellm-client';
+import { streamAntigravityChat } from '../../providers/antigravity';
 import { DIRECTIONS } from './directions';
 import {
   createProject, getProject, attachArtifact, setDirection, setArtifactCritique,
@@ -38,6 +45,60 @@ function canvasModel(): string {
     if (asia?.model) return asia.model;
   } catch { /* DB not ready / unavailable — fall through to default */ }
   return config.voidai.model || 'gpt-4o-mini';
+}
+
+function canvasProvider(): string {
+  if (process.env.CANVAS_PROVIDER) return process.env.CANVAS_PROVIDER;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getAgentByName } = require('../../db') as typeof import('../../db');
+    const asia = getAgentByName('Asia');
+    if (asia?.provider) return asia.provider;
+  } catch { /* fall through */ }
+  return 'voidai';
+}
+
+/**
+ * Provider-aware text completion. Mirrors the resolveProviderClient() logic in
+ * alfred.ts so canvas always routes to the same backend as Asia's agent.
+ */
+async function callModelText(
+  messages: Array<{ role: 'system' | 'user'; content: string }>,
+  opts: { temperature?: number; max_tokens?: number } = {},
+): Promise<string> {
+  const model    = canvasModel();
+  const provider = canvasProvider();
+
+  if (provider === 'antigravity' || model.startsWith('antigravity/')) {
+    const systemMsg = messages.find(m => m.role === 'system')?.content;
+    const userParts = messages.filter(m => m.role === 'user').map(m => m.content);
+    let result = '';
+    for await (const chunk of streamAntigravityChat({
+      prompt:       userParts.join('\n\n'),
+      systemPrompt: systemMsg,
+      model,
+    })) {
+      result += chunk;
+    }
+    return result;
+  }
+
+  const clientMap: Record<string, () => import('openai').OpenAI> = {
+    openrouter: getOpenRouterClient,
+    venice:     getVeniceClient,
+    ollama:     getOllamaClient,
+    hermes:     getHermesProxyClient,
+    'kimi-api': getKimiApiClient,
+    litellm:    getLiteLlmClient,
+  };
+  const client = (clientMap[provider] ?? getClient)();
+  const r = await client.chat.completions.create({
+    model,
+    temperature: opts.temperature ?? 0.65,
+    max_tokens:  opts.max_tokens  ?? 16000,
+    messages,
+  });
+  return r.choices?.[0]?.message?.content || '';
 }
 
 const DISCOVERY_FORM: DiscoveryForm = {
@@ -130,17 +191,13 @@ function extractHtml(raw: string): string {
 
 async function callModelForHtml(brief: DesignBrief, direction: Direction): Promise<string> {
   const sys = systemPromptFor(brief, direction);
-  const client = getClient();
-  const r = await client.chat.completions.create({
-    model:       canvasModel(),
-    temperature: 0.65,
-    max_tokens:  16000,
-    messages: [
+  const raw = await callModelText(
+    [
       { role: 'system', content: sys },
-      { role: 'user',   content: `Design now. Return only the HTML document.` },
+      { role: 'user',   content: 'Design now. Return only the HTML document.' },
     ],
-  });
-  const raw = r.choices?.[0]?.message?.content || '';
+    { temperature: 0.65, max_tokens: 16000 },
+  );
   return extractHtml(raw);
 }
 
@@ -166,17 +223,13 @@ async function callModelForCritique(html: string, brief: DesignBrief, persona: '
     'Notes must be 3–6 short, actionable bullets.',
   ].join('\n');
 
-  const client = getClient();
-  const r = await client.chat.completions.create({
-    model:       canvasModel(),
-    temperature: 0.2,
-    max_tokens:  1200,
-    messages: [
+  const text = await callModelText(
+    [
       { role: 'system', content: sys },
       { role: 'user',   content: `Brief: ${brief.brief}\n\nArtifact (HTML, truncated):\n${html.slice(0, 12_000)}` },
     ],
-  });
-  const text = r.choices?.[0]?.message?.content || '{}';
+    { temperature: 0.2, max_tokens: 1200 },
+  ) || '{}';
   try {
     const json = JSON.parse(text.replace(/^```json\s*|\s*```$/g, ''));
     const s = json.scores || {};
@@ -390,17 +443,14 @@ export async function* iterate(
   const t0 = Date.now();
   let html = '';
   try {
-    const client = getClient();
-    const r = await client.chat.completions.create({
-      model:       canvasModel(),
-      temperature: 0.55,
-      max_tokens:  16000,
-      messages: [
+    const raw = await callModelText(
+      [
         { role: 'system', content: sys },
         { role: 'user',   content: `Existing artifact:\n${a.content}\n\nChange request:\n${instruction}\n\nReturn the full updated HTML.` },
       ],
-    });
-    html = extractHtml(r.choices?.[0]?.message?.content || '');
+      { temperature: 0.55, max_tokens: 16000 },
+    );
+    html = extractHtml(raw);
   } catch (err) {
     yield { type: 'error', payload: { message: `Iteration failed: ${(err as Error).message}` } };
     return;

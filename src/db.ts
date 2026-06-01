@@ -569,6 +569,11 @@ function runMigrations(database: Database.Database): void {
     // path; 'preprocess' always routes images through VISION_MODEL first
     // (described as text), then sends the description to the agent.
     "ALTER TABLE agents ADD COLUMN vision_mode TEXT DEFAULT 'auto'",
+    // dual vision pipeline: per-agent preprocessor provider. NULL = inherit the
+    // global VISION_PROVIDER. 'openrouter' = Gemini pipeline, 'hermes' = Grok
+    // pipeline, 'voidai' = legacy gpt-4o escape hatch. Idempotent via the
+    // try/catch loop below (same pattern as vision_mode).
+    'ALTER TABLE agents ADD COLUMN vision_provider TEXT',
 
     // v1.8: per-agent voice (TTS). When tts_enabled=1, the dashboard exposes a
     // speaker button on the agent's messages and the Discord bot can attach a
@@ -1655,6 +1660,7 @@ export interface AgentRecord {
   composio_tool_allowlist: string | null; // JSON string[] of glob patterns; null = no filter
   composio_token_budget:   number | null; // per-agent cap; null = env COMPOSIO_MAX_TOOLS (40)
   vision_mode:         string;            // 'auto' | 'native' | 'preprocess'
+  vision_provider:     string | null;     // null=inherit global VISION_PROVIDER; 'openrouter'|'hermes'|'voidai'
   mcp_server_id:       string | null;
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
@@ -2145,6 +2151,7 @@ export function updateAgentRecord(
     model_tier?: string;
     skills?: string[];
     vision_mode?: string;
+    vision_provider?: string | null;
     composio_enabled?:  boolean;
     composio_user_id?:  string | null;
     composio_toolkits?:       string[] | null;
@@ -2177,6 +2184,12 @@ export function updateAgentRecord(
   if (fields.vision_mode   !== undefined) {
     const v = fields.vision_mode === 'native' || fields.vision_mode === 'preprocess' ? fields.vision_mode : 'auto';
     sets.push('vision_mode = ?'); params.push(v);
+  }
+  if (fields.vision_provider !== undefined) {
+    // null/empty/unknown all collapse to NULL = inherit global VISION_PROVIDER.
+    const allowed = ['openrouter', 'hermes', 'voidai'];
+    const v = fields.vision_provider && allowed.includes(fields.vision_provider) ? fields.vision_provider : null;
+    sets.push('vision_provider = ?'); params.push(v);
   }
   if (fields.composio_enabled  !== undefined) { sets.push('composio_enabled = ?');  params.push(fields.composio_enabled ? 1 : 0); }
   if (fields.composio_user_id  !== undefined) { sets.push('composio_user_id = ?');  params.push(fields.composio_user_id); }

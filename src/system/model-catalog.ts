@@ -3,7 +3,8 @@ import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getVeniceClient } from '../agent/venice-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
-import { probeAntigravity, ANTIGRAVITY_MODELS } from '../providers/antigravity';
+import { getAnthropicClient } from '../agent/anthropic-client';
+import { ANTIGRAVITY_MODELS, MODEL_DISPLAY_NAMES, fetchAntigravityModels, slugifyAntigravityModel } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
@@ -167,26 +168,42 @@ export function isChatCapable(modelId: string): boolean {
 
 // ── Refresh ─────────────────────────────────────────────────────────────────
 
-async function refreshAntigravity(): Promise<{ added: number; updated: number; missing: number }> {
-  // Always seed the known model list so the picker is populated even when
-  // the user hasn't authenticated yet. Tier overrides are pinned so they
-  // survive future classifyTier changes.
-  const tierOverrides: Record<string, ModelTier> = {
-    'google/antigravity-gemini-3.1-pro':           'high',
-    'google/antigravity-gemini-3-flash':           'low',
-    'google/antigravity-claude-sonnet-4-6':        'mid',
-    'google/antigravity-claude-opus-4-6-thinking': 'high',
-  };
-  return upsertSeen('antigravity', [...ANTIGRAVITY_MODELS], false, tierOverrides);
+function antigravityTierFromName(displayName: string): ModelTier {
+  const n = displayName.toLowerCase();
+  if (/\(high\)/.test(n) || /\(thinking\)/.test(n) || /opus/.test(n)) return 'high';
+  if (/\(medium\)/.test(n) || /sonnet/.test(n) || /pro/.test(n)) return 'mid';
+  return 'low';
 }
 
-const OPENCODE_MODELS = ['claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'gemini-3-pro', 'o3-mini'] as const;
+async function refreshAntigravity(): Promise<{ added: number; updated: number; missing: number }> {
+  const displayNames = await fetchAntigravityModels();
+
+  // Fall back to compile-time list when agy is unreachable
+  const modelIds: string[] = [];
+  const tierOverrides: Record<string, ModelTier> = {};
+
+  if (displayNames.length > 0) {
+    for (const name of displayNames) {
+      const id = slugifyAntigravityModel(name);
+      MODEL_DISPLAY_NAMES[id] = name;
+      modelIds.push(id);
+      tierOverrides[id] = antigravityTierFromName(name);
+    }
+  } else {
+    for (const id of ANTIGRAVITY_MODELS) {
+      modelIds.push(id);
+      tierOverrides[id] = antigravityTierFromName(MODEL_DISPLAY_NAMES[id] ?? id);
+    }
+  }
+
+  return upsertSeen('antigravity', modelIds, false, tierOverrides);
+}
 
 async function refreshOpencode(): Promise<{ added: number; updated: number; missing: number }> {
-  const { probeOpencodeCli } = await import('../providers/opencode-cli');
-  const probe = await probeOpencodeCli();
-  if (!probe.ok) return { added: 0, updated: 0, missing: OPENCODE_MODELS.length };
-  return upsertSeen('opencode', [...OPENCODE_MODELS], true /* subscription */);
+  const { fetchOpencodeModels } = await import('../providers/opencode-cli');
+  const models = await fetchOpencodeModels();
+  if (models.length === 0) return { added: 0, updated: 0, missing: 0 };
+  return upsertSeen('opencode', models, true /* subscription */);
 }
 
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
@@ -223,41 +240,30 @@ async function refreshVoidAi(): Promise<{ added: number; updated: number; missin
 }
 
 async function refreshAnthropic(): Promise<{ added: number; updated: number; missing: number }> {
-  // Curated triage pool: haiku (low), sonnet-4-6 (mid), opus-4-7 (high).
-  // Tier layout: haiku matches /-mini|haiku/→low, sonnet→mid (auto), opus→high.
-  const ids = [
-    'claude-opus-4-7',
-    'claude-sonnet-4-6',
-    'claude-haiku-4-5-20251001',
-  ];
-  return upsertSeen('anthropic', ids);
+  const { fetchClaudeCliModels } = await import('../providers/claude-cli');
+  const cliIds = fetchClaudeCliModels();
+  if (cliIds.length > 0) return upsertSeen('anthropic', cliIds);
+
+  // Fall back to SDK when CLI subprocess is unavailable (e.g. nested inside Claude Code)
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getAnthropicClient().models.list({ limit: 100 });
+    const data = Array.isArray(result?.data) ? result.data : [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const ids = data.map((m: any) => String(m?.id ?? '')).filter(isChatCapable);
+    if (ids.length === 0) throw new Error('empty model list');
+    return upsertSeen('anthropic', ids);
+  } catch (err) {
+    logger.warn('model-catalog: Anthropic models.list failed', { error: (err as Error).message });
+    return upsertSeen('anthropic', ['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001']);
+  }
 }
 
 async function refreshCodex(): Promise<{ added: number; updated: number; missing: number }> {
-  // Codex CLI / ChatGPT subscription doesn't expose a public list endpoint.
-  // Codex's backend tightly restricts which models route through ChatGPT-account
-  // auth — only the "modern Codex models" enum (gpt-5.x family) is accepted.
-  // Everything else (gpt-5, gpt-5-codex, o3, gpt-4o, gpt-4.1, etc.) returns
-  //   "The '<model>' model is not supported when using Codex with a ChatGPT account."
-  // Verified against this account May 2026; matches OpenClaw's
-  // isModernCodexModel() allowlist in extensions/codex/provider.ts.
-  //
-  // Tier layout: gpt-5.5 = high, gpt-5.4 = mid (pinned), gpt-5.4-mini = low,
-  // gpt-5.2 = high. gpt-5.4 would otherwise classify as HIGH via /gpt-5/i;
-  // the tierOverride pins it to mid so codex has a full low/mid/high spread.
-  const ids = [
-    'gpt-5.5',
-    'gpt-5.5-pro',
-    'gpt-5.4',
-    'gpt-5.4-pro',
-    'gpt-5.4-mini',
-    'gpt-5.2',
-  ];
-  return upsertSeen('codex', ids, true, {
-    'gpt-5.4':     'mid',
-    'gpt-5.5-pro': 'high',
-    'gpt-5.4-pro': 'high',
-  });
+  const { fetchCodexModels } = await import('../providers/codex-cli');
+  const ids = await fetchCodexModels();
+  if (ids.length === 0) return { added: 0, updated: 0, missing: 0 };
+  return upsertSeen('codex', ids, true /* subscription */);
 }
 
 
@@ -289,6 +295,7 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
       'openai/gpt-4o',
       'openai/gpt-4o-mini',
       'google/gemini-2.5-pro-preview',
+      'google/gemini-3.1-flash-lite',
       'meta-llama/llama-3.3-70b-instruct',
       'deepseek/deepseek-r1',
       // Free models
@@ -318,6 +325,7 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
       'openai/gpt-4o',
       'openai/gpt-4o-mini',
       'google/gemini-2.5-pro-preview',
+      'google/gemini-3.1-flash-lite',
       'meta-llama/llama-3.3-70b-instruct',
       'deepseek/deepseek-r1',
       'qwen/qwen3-next-80b-a3b-instruct:free',

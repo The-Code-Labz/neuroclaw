@@ -247,6 +247,21 @@ function extractMessage(evt: unknown): string {
   return JSON.stringify(e).slice(0, 400);
 }
 
+export async function fetchOpencodeModels(): Promise<string[]> {
+  return new Promise(resolve => {
+    const cmd = resolveCliBinary();
+    if (!cmd) return resolve([]);
+    const child = spawn(cmd, ['models'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
+    child.on('close', () => {
+      const models = out.split('\n').map(l => l.trim()).filter(Boolean);
+      resolve(models);
+    });
+    child.on('error', () => resolve([]));
+  });
+}
+
 export function logOpencodeCliInfo(): void {
   logger.info('Opencode backend: opencode-cli', {
     cliCommand:       config.opencode.cliCommand,

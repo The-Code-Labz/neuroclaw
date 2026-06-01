@@ -19,14 +19,16 @@ import {
   ClaudeCliRateLimitError,
   ClaudeCliAuthError,
 } from '../providers/claude-cli';
-// antigravity provider: chatStreamAntigravity was removed (replaced by OpenCode CLI path).
-// The antigravity module is still used by heartbeat.ts (probeAntigravity) and the
-// token helper; it just no longer needs a separate alfred.ts chat path.
 import {
   streamOpencodeCliChat,
   OpencodeCliAuthError,
   OpencodeCliRateLimitError,
 } from '../providers/opencode-cli';
+import {
+  streamAntigravityChat,
+  AntigravityAuthError,
+  AntigravityRateLimitError,
+} from '../providers/antigravity';
 import { ingestExchangeAsync } from '../memory/memory-pipeline';
 import { prewarmAgentAsync } from '../system/heartbeat';
 import { buildMemoryContextBlock, prefetchMemoryContext } from '../memory/memory-tools';
@@ -55,7 +57,7 @@ import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../sy
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults, type TaskStep } from '../system/decomposer';
 import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
-import { buildComposioOpenAiTools, dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
+import { dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
 import { formatAndDrainInbox } from './agent-inbox';
@@ -133,7 +135,7 @@ const SPAWN_GUIDANCE_TEXT =
 // Bump PROMPT_VERSION whenever a prompt constant changes. The caches
 // (orchSectionCache, teamSectionCache) key on agent IDs + this version string,
 // so incrementing it forces a rebuild on next turn without a restart.
-const PROMPT_VERSION = '2';
+const PROMPT_VERSION = '3';
 
 const RUN_SUBTASK_GUIDANCE =
   '\n\n## run_subtask — USE THIS AGGRESSIVELY\n\n' +
@@ -152,9 +154,16 @@ const RUN_SUBTASK_GUIDANCE =
   '  "Analyst"    → data analysis, comparisons, evaluations\n' +
   '  "Writer"     → drafts, summaries, documentation\n' +
   '  "Planner"    → task breakdown, architecture decisions\n\n' +
-  'Use get_subtask_result(taskId) on your next turn to retrieve a completed result.\n' +
-  'Only call it after the user prompts again (do not poll in a loop). If status is\n' +
-  '"running", tell the user the sub-task is still in progress and wait for their next message.';
+  'Shell/git tasks: set allow_bash: true whenever the sub-agent needs to run shell\n' +
+  'commands (git push, git commit, npm install, file writes). Without it the sub-agent\n' +
+  'cannot execute any shell commands and the task will silently fail.\n\n' +
+  'Retrieving results — CRITICAL:\n' +
+  'On your NEXT TURN after spawning, call get_subtask_result(taskId) FIRST, before\n' +
+  'spawning again or composing any reply. Re-spawning for the same task without\n' +
+  'checking the previous result is WRONG — always retrieve before you re-delegate.\n' +
+  'Only call get_subtask_result after the user prompts again (do not poll in a loop).\n' +
+  'If status is "running", tell the user the sub-task is still in progress and wait\n' +
+  'for their next message.';
 
 const MAX_TOOL_RESULT_CHARS = 8000;
 
@@ -400,6 +409,37 @@ function canFallbackToClaudeCli(resolvedModel: string): boolean {
   return !!getVoidAiClaudeFallback(resolvedModel);
 }
 
+/** VoidAI → Codex CLI equivalent model mapping for automatic fallback. */
+const VOIDAI_TO_CODEX_FALLBACK: Record<string, string> = {
+  'gpt-5.1':      'gpt-5.5',
+  'gpt-5':        'gpt-5.5',
+  'gpt-5-mini':   'gpt-5.4-mini',
+  'gpt-4.1-nano': 'gpt-5.4-mini',
+  'gpt-4.1-mini': 'gpt-5.4-mini',
+  'gpt-4.1':      'gpt-5.4',
+  'gpt-4o':       'gpt-5.2',
+  'gpt-4o-mini':  'gpt-5.4-mini',
+  'o3':           'gpt-5.5',
+  'o3-mini':      'gpt-5.4-mini',
+  'o4-mini':      'gpt-5.4-mini',
+};
+
+function getVoidAiCodexFallback(model: string): string | null {
+  if (VOIDAI_TO_CODEX_FALLBACK[model]) return VOIDAI_TO_CODEX_FALLBACK[model];
+  // Fuzzy: GPT-5.x series → highest-tier subscription model
+  if (/^gpt-5\b/i.test(model))                  return 'gpt-5.5';
+  if (/mini|nano/i.test(model))                  return 'gpt-5.4-mini';
+  if (/^gpt-4/i.test(model))                     return 'gpt-5.4';
+  if (/^o[0-9]/i.test(model))                    return 'gpt-5.5';
+  return null;
+}
+
+/** Returns true when Codex CLI backend is ready and the resolved model maps to a subscription-supported model. */
+function canFallbackToCodexCli(resolvedModel: string): boolean {
+  if (config.codex.backend !== 'cli') return false;
+  return !!getVoidAiCodexFallback(resolvedModel);
+}
+
 /** Extracts structured diagnostics from an OpenAI/VoidAI SDK error. */
 function classifyApiError(err: unknown): {
   action: 'llm_auth_error' | 'llm_rate_limit' | 'llm_server_error' | 'llm_error';
@@ -483,10 +523,9 @@ async function chatStreamOpenAI(
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
-  // Match prior buildTools behavior: no tools at all when there's no active agent.
-  const baseTools     = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
-  const composioTools = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
-  const tools = [...baseTools, ...composioTools];
+  // Only core tools + meta-tools (search_tools/call_tool) are sent upfront.
+  // Non-core tools are reachable via search_tools + call_tool.
+  const tools = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
 
   // Refresh team awareness so every agent sees the current live roster
   const allAgents = getAllAgents();
@@ -562,10 +601,26 @@ async function chatStreamOpenAI(
     history[0] = { role: 'system', content: history[0].content + extraSystemContext };
   }
 
+  // LiteLLM text-mode tool harness: when LITELLM_TEXT_TOOLS_ENABLED=true the upstream
+  // (e.g. Literouter) strips the tools array, so we embed tool schemas into the system
+  // prompt and parse <tool_call>…</tool_call> text responses instead.
+  const litellmTextMode = agentRecord?.provider === 'litellm'
+    && config.litellm.textToolsEnabled
+    && tools.length > 0;
+  if (litellmTextMode && history[0] && typeof history[0].content === 'string') {
+    history[0] = { role: 'system', content: history[0].content + buildTextModeToolManifest(tools) };
+  }
+
   const MAX_TOOL_ITERATIONS = 20;
   let iteration = 0;
   let totalToolCalls = 0;
   let continueLoop = true;
+  // Persists across outer-loop iterations so the retry counter survives
+  // the continueLoop re-run triggered by VoidAI error-text recovery.
+  let voidaiTextErrorAttempts = 0;
+  // Tracks (toolName|argsJson) sigs that returned an error — break the loop if
+  // the same failing call is attempted a second time to prevent infinite retries.
+  const failedToolSigs = new Set<string>();
 
   const lf = getLangfuse();
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
@@ -581,7 +636,8 @@ async function chatStreamOpenAI(
     const providerHint = resolver.key;
     // Providers that output tool invocations as text content rather than
     // structured tool_calls deltas in the OpenAI-compatible response.
-    const textToolCallProvider = resolver.key === 'ollama' || resolver.key === 'kimi-api';
+    const textToolCallProvider = resolver.key === 'ollama' || resolver.key === 'kimi-api'
+      || (resolver.key === 'litellm' && litellmTextMode);
     const generation = trace?.generation({
       name:      `completion-${iteration}`,
       model:     agentRecord?.model ?? resolver.defaultModel,
@@ -606,6 +662,11 @@ async function chatStreamOpenAI(
     let voidaiPeekState: 'peek' | 'streaming' | 'aborted' = 'streaming';
     const voidaiPeekBuf: string[] = [];
     let finishReason: string | null = null;
+    // Holdback buffer: tail chars that might be the start of a text-format
+    // tool-call marker (<tool_call, [TOOL_CALL). We don't emit them until the
+    // next delta either completes the marker (→ buffering, suppress) or shows
+    // they're safe prose (→ flush and continue streaming).
+    let streamHoldback = '';
 
     const ollamaMaxRetries = resolver.key === 'ollama' ? config.ollama.retryMax : 0;
     let ollamaAttempt = 0;
@@ -614,9 +675,10 @@ async function chatStreamOpenAI(
     while (!streamDone) {
       realInputTokens = null; realOutputTokens = null;
       textAccum = ''; reasoningAccum = ''; toolAcc = {}; finishReason = null;
+      streamHoldback = '';
       // Reset VoidAI peek state for each retry attempt.
       voidaiPeekBuf.length = 0;
-      voidaiPeekState = (resolver.key === 'voidai' && canFallbackToClaudeCli(resolvedModel)) ? 'peek' : 'streaming';
+      voidaiPeekState = (resolver.key === 'voidai' && (canFallbackToClaudeCli(resolvedModel) || canFallbackToCodexCli(resolvedModel))) ? 'peek' : 'streaming';
       const VOIDAI_ERROR_PEEK_LEN = 34; // covers "[An error occurred. Reference: " (31 chars) + margin
       // Text-tool-call peek buffer for providers that output tool invocations as
       // text content (<tool_call>…</tool_call>) instead of structured tool_calls
@@ -674,6 +736,14 @@ async function chatStreamOpenAI(
             createParams.options = { num_ctx: config.ollama.numCtx };
           }
         }
+        if (resolver.key === 'litellm') {
+          // Some LiteLLM-proxied models (e.g. Claude cheap/metered variants) don't
+          // translate tool_use blocks back to OpenAI tool_calls deltas, causing the
+          // model to output tool calls as plain text which creates infinite loops.
+          // Set LITELLM_TOOLS_ENABLED=false to strip tools until structured tool_calls
+          // are confirmed working for the target model.
+          if (!config.litellm.toolsEnabled || litellmTextMode) delete createParams.tools;
+        }
         if (resolver.key === 'hermes' && createParams.tools) {
           // Grok/xAI rejects enum values that contain '/' (e.g. "c/c++", "objective-c/c++").
           // Sanitize all tool schemas in place — remove the enum constraint entirely from
@@ -681,6 +751,20 @@ async function chatStreamOpenAI(
           // constraint is safe: the model can still choose sensible values; it just won't
           // be validated at the API layer.
           createParams.tools = sanitizeToolSchemasForGrok(createParams.tools as ChatCompletionTool[]);
+        }
+        // Temporary debug: log request shape for VoidAI Claude models to diagnose errors
+        if (resolver.key === 'voidai' && typeof resolvedModel === 'string' && resolvedModel.includes('claude')) {
+          const msgs = createParams.messages as any[];
+          const hasToolCallHistory = msgs?.some((m: any) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0);
+          const hasToolResultHistory = msgs?.some((m: any) => Array.isArray(m.content) && m.content.some((c: any) => c.type === 'tool_result'));
+          logger.debug('VoidAI Claude request', {
+            model: resolvedModel,
+            msgCount: msgs?.length,
+            toolCount: (createParams.tools as any[])?.length ?? 0,
+            hasToolCallHistory,
+            hasToolResultHistory,
+            paramKeys: Object.keys(createParams),
+          });
         }
         stream = await llmClient.chat.completions.create(createParams as any);
       } catch (llmErr) {
@@ -730,6 +814,35 @@ async function chatStreamOpenAI(
           if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
           return;
         }
+        // VoidAI → Codex CLI fallback for GPT-family models
+        if (
+          resolver.key === 'voidai' &&
+          canFallbackToCodexCli(resolvedModel)
+        ) {
+          const fallbackModel = getVoidAiCodexFallback(resolvedModel)!;
+          logger.warn(`VoidAI error — falling back to Codex CLI (${fallbackModel})`, { model: resolvedModel, error: (llmErr as Error).message.slice(0, 180) });
+          logHive('voidai_fallback', `VoidAI error → Codex CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+          generation?.end({ output: '[voidai_fallback]', metadata: { fallbackTo: 'codex-cli', fallbackModel } });
+          onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Codex CLI', confidence: 1, reason: `VoidAI error → fallback (${fallbackModel})`, manual: false } });
+          try {
+            await chatStreamCodexCli(
+              userMessage,
+              sessionId,
+              onChunk,
+              systemPrompt,
+              agentId,
+              onMeta,
+              extraSystemContext,
+              activeRunId,
+              true,
+            );
+          } catch (fallbackErr) {
+            if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+            throw fallbackErr;
+          }
+          if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+          return;
+        }
 
         const { action, httpStatus, requestId, message: llmErrMsg } = classifyApiError(llmErr);
         const providerLabel = resolver.label;
@@ -761,8 +874,10 @@ async function chatStreamOpenAI(
               // Even while streaming regular prose, watch for a tool-call marker
               // appearing mid-response (MiniMax mixes text then [TOOL_CALL] in one turn).
               // The moment we see one, stop streaming subsequent chunks.
-              if (/\[TOOL_CALL\]|<tool_call/i.test(textAccum)) {
+              if (/\[TOOL_CALL\]|<tool_call/i.test(textAccum) || /^\s*\{"name"\s*:/.test(textAccum)) {
                 ollamaPeekState = 'buffering';
+                // Discard any held-back partial prefix — it's part of the suppressed marker.
+                streamHoldback = '';
                 // Don't emit the current delta — it already contains the marker start
               } else if (voidaiPeekState === 'peek') {
                 // Buffer until we have enough chars to rule out the VoidAI error sentinel.
@@ -778,15 +893,21 @@ async function chatStreamOpenAI(
                 }
                 // else still within peek window — buffer without emitting
               } else if (voidaiPeekState === 'streaming') {
-                // Non-blocking emit so fast providers don't micro-stall.
-                Promise.resolve(onChunk(textDelta)).catch(() => {});
+                // Holdback-aware emit: don't flush chars that could be the leading
+                // bytes of a <tool_call / [TOOL_CALL marker until we see what comes next.
+                const candidate = streamHoldback + textDelta;
+                streamHoldback = '';
+                const holdLen = longestToolMarkerPrefix(candidate);
+                const toEmit  = candidate.slice(0, candidate.length - holdLen);
+                streamHoldback = candidate.slice(candidate.length - holdLen);
+                if (toEmit) Promise.resolve(onChunk(toEmit)).catch(() => {});
               }
               // voidaiPeekState === 'aborted': suppress remaining VoidAI chunks silently
             } else if (ollamaPeekState === 'peek') {
               ollamaPeekBuf.push(textDelta);
               const trimmed = textAccum.trimStart();
               if (trimmed.length >= OLLAMA_PEEK_LEN) {
-                if (trimmed.startsWith('<tool_call') || /^\[TOOL_CALLS?\]/i.test(trimmed)) {
+                if (trimmed.startsWith('<tool_call') || /^\[TOOL_CALLS?\]/i.test(trimmed) || /^\{"name"\s*:/.test(trimmed)) {
                   ollamaPeekState = 'buffering'; // suppress: text-format tool call incoming
                 } else {
                   ollamaPeekState = 'streaming'; // not a tool call — flush peek buffer and continue streaming
@@ -822,6 +943,14 @@ async function chatStreamOpenAI(
         if (ollamaPeekBuf.length > 0 && ollamaPeekState !== 'buffering') {
           for (const bc of ollamaPeekBuf) await onChunk(bc);
           ollamaPeekBuf.length = 0;
+        }
+        // Flush any stream holdback — chars that looked like a tool-call marker
+        // prefix but the stream ended before we saw more. If it's really a partial
+        // marker the final text-tool-call normalization will handle it; if it's
+        // just prose that happened to end with '<' etc., we must emit it.
+        if (streamHoldback && ollamaPeekState !== 'buffering' && voidaiPeekState === 'streaming') {
+          await onChunk(streamHoldback);
+          streamHoldback = '';
         }
         // VoidAI error-text peek: finalise any buffered chunks now that the stream is done.
         // This handles short responses (< VOIDAI_ERROR_PEEK_LEN) — they never triggered the
@@ -859,6 +988,20 @@ async function chatStreamOpenAI(
           }
           if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
           return;
+        } else if (resolver.key === 'voidai' && canFallbackToCodexCli(resolvedModel)) {
+          const fallbackModel = getVoidAiCodexFallback(resolvedModel)!;
+          logger.warn(`VoidAI stream error — falling back to Codex CLI (${fallbackModel})`, { model: resolvedModel, error: msg.slice(0, 180) });
+          logHive('voidai_fallback', `VoidAI stream error → Codex CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+          generation?.end({ output: '[voidai_stream_fallback]', metadata: { fallbackTo: 'codex-cli', fallbackModel } });
+          onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Codex CLI', confidence: 1, reason: `VoidAI stream error → fallback (${fallbackModel})`, manual: false } });
+          try {
+            await chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+          } catch (fallbackErr) {
+            if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+            throw fallbackErr;
+          }
+          if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+          return;
         } else {
           generation?.end({ output: '[stream_error]', metadata: { error: (streamErr as Error).message?.slice(0, 200) } });
           throw streamErr;
@@ -875,7 +1018,10 @@ async function chatStreamOpenAI(
     // the execution block below handles them identically to structured calls.
     // Clear textAccum so the raw JSON is never saved to history as an assistant message.
     if (textToolCallProvider && textAccum && Object.keys(toolAcc).length === 0 && tools.length > 0) {
-      const textCalls = parseOllamaTextToolCalls(textAccum);
+      let textCalls = parseOllamaTextToolCalls(textAccum);
+      // Litellm text mode: cap at 1 call to prevent Claude batch-dumping its whole plan
+      // into multiple <tool_call> tags at once, which causes infinite execution loops.
+      if (resolver.key === 'litellm') textCalls = textCalls.slice(0, 1);
       if (textCalls.length > 0) {
         logger.info('Text-format tool calls detected, normalizing', { provider: resolver.key,
           count: textCalls.length,
@@ -940,31 +1086,70 @@ async function chatStreamOpenAI(
       );
 
       // Push tool results back to history in original order.
+      const LITELLM_TOOL_REMINDER = '\n\n[Tool result received. If it contains an error or denial: do NOT retry the same command — try a different approach or tell the user what failed. If the task is not yet complete, emit another <tool_call>{"name":"...","arguments":{...}}</tool_call> and stop. If complete, give your final answer.]';
+      const TOOL_ERROR_REMINDER   = '\n\n[Error noted. Do NOT retry the same command with the same arguments — try a different approach or tell the user what failed.]';
+      let duplicateFailDetected = false;
       for (const { tc, result } of toolResults.sort((a, b) => a.idx - b.idx)) {
+        const isError = isToolErrorResult(result);
+        const sig = `${tc.function.name}|${tc.function.arguments}`;
+        if (isError) {
+          if (failedToolSigs.has(sig)) {
+            duplicateFailDetected = true;
+            logger.warn('tool-loop: duplicate failing call detected — breaking', { tool: tc.function.name });
+            logHive('tool_loop_break', `Duplicate failing tool call: ${tc.function.name}`, agentId, { sig: sig.slice(0, 120) }, activeRunId);
+          }
+          failedToolSigs.add(sig);
+        }
+        const appendix = litellmTextMode ? LITELLM_TOOL_REMINDER : (isError ? TOOL_ERROR_REMINDER : '');
         const toolMsg: ChatCompletionToolMessageParam = {
           role:         'tool',
           tool_call_id: tc.id,
-          content:      result,
+          content:      result + appendix,
         };
         history.push(toolMsg);
       }
-
-      continueLoop = true; // get the LLM's synthesis of the tool results
+      if (duplicateFailDetected) {
+        history.push({ role: 'user' as const, content: '[System: a tool call failed twice with the same arguments. Stop retrying — summarize what failed and suggest a different approach to the user.]' });
+      }
+      continueLoop = !duplicateFailDetected;
 
     } else if (textAccum) {
       // VoidAI error sentinel — peek buffer was suppressed, nothing sent to onChunk yet.
-      // Trigger the Claude CLI fallback now.
+      // Trigger the appropriate CLI fallback now.
       if (voidaiPeekState === 'aborted') {
-        const fallbackModel = getVoidAiClaudeFallback(resolvedModel)!;
-        logger.warn(`VoidAI error text — falling back to Claude CLI (${fallbackModel})`, { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
-        logHive('voidai_fallback', `VoidAI error text → Claude CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
-        generation?.end({ output: '[voidai_text_error_fallback]', metadata: { fallbackTo: 'claude-cli', fallbackModel } });
-        onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Claude CLI', confidence: 1, reason: `VoidAI error text → fallback (${fallbackModel})`, manual: false } });
-        try {
-          await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
-        } catch (fallbackErr) {
-          if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
-          throw fallbackErr;
+        // finish_reason:'error' is an explicit VoidAI failure signal (LiteLLM
+        // MidStreamFallbackError forwarded as a chunk). Retrying the same request
+        // will produce the same error — skip the retry and fall back immediately.
+        if (voidaiTextErrorAttempts === 0 && finishReason !== 'error') {
+          voidaiTextErrorAttempts++;
+          continueLoop = true; // re-run the outer loop to retry the VoidAI request
+          logger.warn('VoidAI error text — retrying once before fallback', { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
+          continue;
+        }
+        if (canFallbackToClaudeCli(resolvedModel)) {
+          const fallbackModel = getVoidAiClaudeFallback(resolvedModel)!;
+          logger.warn(`VoidAI error text — falling back to Claude CLI (${fallbackModel})`, { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
+          logHive('voidai_fallback', `VoidAI error text → Claude CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+          generation?.end({ output: '[voidai_text_error_fallback]', metadata: { fallbackTo: 'claude-cli', fallbackModel } });
+          onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Claude CLI', confidence: 1, reason: `VoidAI error text → fallback (${fallbackModel})`, manual: false } });
+          try {
+            await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+          } catch (fallbackErr) {
+            if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+            throw fallbackErr;
+          }
+        } else {
+          const fallbackModel = getVoidAiCodexFallback(resolvedModel)!;
+          logger.warn(`VoidAI error text — falling back to Codex CLI (${fallbackModel})`, { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
+          logHive('voidai_fallback', `VoidAI error text → Codex CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+          generation?.end({ output: '[voidai_text_error_fallback]', metadata: { fallbackTo: 'codex-cli', fallbackModel } });
+          onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Codex CLI', confidence: 1, reason: `VoidAI error text → fallback (${fallbackModel})`, manual: false } });
+          try {
+            await chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+          } catch (fallbackErr) {
+            if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+            throw fallbackErr;
+          }
         }
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
         return;
@@ -999,6 +1184,37 @@ async function chatStreamOpenAI(
         assistant_text: textAccum,
       });
     } else {
+      // VoidAI returned no text and no tool calls — treat as a silent failure
+      // and fall back to Claude CLI / Codex CLI the same way error-text does.
+      if (resolver.key === 'voidai' && canFallbackToClaudeCli(resolvedModel)) {
+        const fallbackModel = getVoidAiClaudeFallback(resolvedModel)!;
+        logger.warn(`VoidAI no response — falling back to Claude CLI (${fallbackModel})`, { model: resolvedModel });
+        logHive('voidai_fallback', `VoidAI no response → Claude CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+        generation?.end({ output: '[voidai_no_response_fallback]', metadata: { fallbackTo: 'claude-cli', fallbackModel } });
+        onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Claude CLI', confidence: 1, reason: `VoidAI no response → fallback (${fallbackModel})`, manual: false } });
+        try {
+          await chatStreamClaudeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+        } catch (fallbackErr) {
+          if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+          throw fallbackErr;
+        }
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+        return;
+      } else if (resolver.key === 'voidai' && canFallbackToCodexCli(resolvedModel)) {
+        const fallbackModel = getVoidAiCodexFallback(resolvedModel)!;
+        logger.warn(`VoidAI no response — falling back to Codex CLI (${fallbackModel})`, { model: resolvedModel });
+        logHive('voidai_fallback', `VoidAI no response → Codex CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
+        generation?.end({ output: '[voidai_no_response_fallback]', metadata: { fallbackTo: 'codex-cli', fallbackModel } });
+        onMeta?.({ type: 'route', event: { from: 'VoidAI', to: 'Codex CLI', confidence: 1, reason: `VoidAI no response → fallback (${fallbackModel})`, manual: false } });
+        try {
+          await chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, activeRunId, true);
+        } catch (fallbackErr) {
+          if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (fallbackErr as Error).message });
+          throw fallbackErr;
+        }
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
+        return;
+      }
       generation?.end({});
     }
   }
@@ -1075,9 +1291,7 @@ async function chatStreamAnthropic(
 
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
-  const baseOpenAiTools = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
-  const composioTools   = (agentRecord && agentRecord.status === 'active') ? await buildComposioOpenAiTools(toolCtx) : [];
-  const openAiTools = [...baseOpenAiTools, ...composioTools];
+  const openAiTools = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
   const anthropicTools: Anthropic.Messages.Tool[] = openAiTools.map(t => ({
     name:         t.function.name,
     description:  t.function.description ?? '',
@@ -1118,6 +1332,7 @@ async function chatStreamAnthropic(
   let iteration     = 0;
   let continueLoop  = true;
   let continuedText = '';   // accumulates text across max_tokens continuation turns
+  const failedToolSigs = new Set<string>();
 
   while (continueLoop && iteration < MAX_TOOL_ITERATIONS) {
     iteration++;
@@ -1201,6 +1416,8 @@ async function chatStreamAnthropic(
 
       // Execute tools and build tool_result user message
       const toolResults: Anthropic.Messages.ToolResultBlockParam[] = [];
+      let duplicateFailDetected = false;
+      const TOOL_ERROR_REMINDER = '\n\n[Error noted. Do NOT retry the same command with the same arguments — try a different approach or tell the user what failed.]';
       for (const [, tb] of toolBlocks) {
         logger.info('Executing tool call (Anthropic)', { name: tb.name });
         logHive('tool_start', `Tool call: ${tb.name}`, agentId, { tool: tb.name, args: tb.inputAcc.slice(0, 200) }, activeRunId);
@@ -1220,10 +1437,20 @@ async function chatStreamAnthropic(
         const truncatedResult = result.length > MAX_TOOL_RESULT_CHARS
           ? result.slice(0, MAX_TOOL_RESULT_CHARS) + '\n[...truncated]'
           : result;
-        toolResults.push({ type: 'tool_result', tool_use_id: tb.id, content: truncatedResult });
+        const isError = isToolErrorResult(truncatedResult);
+        const sig = `${tb.name}|${tb.inputAcc}`;
+        if (isError) {
+          if (failedToolSigs.has(sig)) {
+            duplicateFailDetected = true;
+            logger.warn('tool-loop (anthropic): duplicate failing call detected — breaking', { tool: tb.name });
+            logHive('tool_loop_break', `Duplicate failing tool call: ${tb.name}`, agentId, { sig: sig.slice(0, 120) }, activeRunId);
+          }
+          failedToolSigs.add(sig);
+        }
+        toolResults.push({ type: 'tool_result', tool_use_id: tb.id, content: truncatedResult + (isError ? TOOL_ERROR_REMINDER : '') });
       }
       history.push({ role: 'user', content: toolResults });
-      continueLoop = true;
+      continueLoop = !duplicateFailDetected;
 
     } else if (textAccum && stopReason === 'max_tokens') {
       // Hit the token ceiling mid-response — stitch and continue
@@ -1919,6 +2146,123 @@ async function chatStreamOpencodeCli(
   }
 }
 
+// ── Antigravity CLI chat path ─────────────────────────────────────────────────
+
+async function chatStreamAntigravityCli(
+  userMessage: string,
+  sessionId: string,
+  onChunk: (chunk: string) => void | Promise<void>,
+  systemPrompt: string,
+  agentId?: string,
+  _onMeta?: (e: MetaEvent) => void | Promise<void>,
+  extraSystemContext?: string,
+  runId?: string,
+  suppressUserMessage?: boolean,
+): Promise<void> {
+  const ownsRun = !runId;
+  const activeRunId = runId ?? startRun({
+    origin:            'chat',
+    sessionId,
+    initiatingAgentId: agentId,
+    userMessage,
+  });
+  const history = getOrCreateAnthropicHistory(sessionId, agentId);
+  const agentRecord = agentId ? getAgentById(agentId) : undefined;
+  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
+
+  const allAgents = getAllAgents();
+  let activeSystemPrompt = systemPrompt;
+  if (agentRecord?.name === 'Alfred') {
+    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+  } else if (agentRecord) {
+    activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
+  }
+  if (agentRecord) activeSystemPrompt += formatAndDrainInbox(agentRecord.id);
+  const skillsBlock = renderSkillsForAgent({
+    agentSkills: agentRecord?.skills,
+    agentId,
+    sessionId,
+    tier:        agentRecord?.model_tier,
+  });
+  if (skillsBlock) activeSystemPrompt += skillsBlock;
+  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
+  if (memoryBlock) activeSystemPrompt += memoryBlock;
+  const secretsBlock = await buildSecretsBlock(agentId ?? null);
+  if (secretsBlock) activeSystemPrompt += secretsBlock;
+  if (extraSystemContext) activeSystemPrompt += extraSystemContext;
+
+  const priorHistoryText = flattenAnthropicHistoryAsText(history);
+  const finalSystemPrompt = priorHistoryText
+    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
+    : activeSystemPrompt;
+
+  const model = agentRecord?.model || config.antigravity.model;
+  const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
+  const generation = trace?.generation({
+    name:      'antigravity-cli-completion',
+    model,
+    input:     { systemPrompt: finalSystemPrompt, prompt: userMessage },
+    startTime: new Date(),
+  });
+
+  let textAccum = '';
+
+  try {
+    for await (const chunk of streamAntigravityChat({
+      prompt:       userMessage,
+      systemPrompt: finalSystemPrompt,
+      model,
+      agentId,
+      sessionId,
+    })) {
+      await onChunk(chunk);
+      textAccum += chunk;
+    }
+  } catch (err) {
+    generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
+    if (err instanceof AntigravityAuthError) {
+      logger.error('Antigravity CLI auth failed — run `agy` once to authenticate via Google OAuth');
+    } else if (err instanceof AntigravityRateLimitError) {
+      logger.warn('Antigravity CLI rate-limited / quota exceeded');
+    }
+    if (ownsRun) {
+      endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
+    }
+    throw err;
+  }
+
+  if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
+  history.push({ role: 'assistant', content: textAccum });
+  saveMessage(sessionId, 'assistant', textAccum, agentId);
+  logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
+  generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
+  trace?.update({ output: textAccum });
+  logSpend({
+    provider:      'antigravity',
+    model_id:      model,
+    input_tokens:  estimateTokens(finalSystemPrompt + userMessage),
+    output_tokens: estimateTokens(textAccum),
+    agent_id:      agentId ?? null,
+    session_id:    sessionId,
+  });
+  bumpRunTokens(activeRunId, estimateTokens(finalSystemPrompt + userMessage), estimateTokens(textAccum));
+  if (!suppressUserMessage) ingestExchangeAsync({
+    source:         'chat',
+    agent_id:       agentId,
+    agent_name:     agentRecord?.name,
+    session_id:     sessionId,
+    user_text:      userMessage,
+    assistant_text: textAccum,
+  });
+  if (ownsRun) {
+    endRun(activeRunId, { status: 'done', final_output: textAccum });
+  }
+}
+
 // ── Public chatStream dispatcher ─────────────────────────────────────────────
 
 /** Image attachment forwarded into the chat path when the resolved vision
@@ -1987,11 +2331,7 @@ export async function chatStream(
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on antigravity path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    // Route through OpenCode CLI — it has the full antigravity plugin (auth,
-    // headers, fingerprinting, quota fallback) already working. The agent's
-    // model (e.g. "gemini-3-pro-high") is passed as --model to opencode which
-    // resolves it via the antigravity plugin automatically.
-    return chatStreamOpencodeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+    return chatStreamAntigravityCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
   }
   if (agentRecord?.provider === 'opencode') {
     if (attachments && attachments.length > 0) {
@@ -2417,6 +2757,25 @@ interface TextFormatToolCall {
 }
 
 /**
+/**
+ * Returns the length of the longest prefix of any known text-format tool-call
+ * marker (<tool_call, [TOOL_CALL, [TOOL_CALLS) that `s` ends with, but is NOT a
+ * complete marker. Used to hold back the tail of a streaming delta so we don't
+ * emit partial markers before we can confirm they're not tool calls.
+ */
+function longestToolMarkerPrefix(s: string): number {
+  const MARKERS = ['<tool_call', '[TOOL_CALL', '[TOOL_CALLS'];
+  let max = 0;
+  for (const marker of MARKERS) {
+    const maxLen = Math.min(marker.length - 1, s.length);
+    for (let len = maxLen; len > 0; len--) {
+      if (s.endsWith(marker.slice(0, len))) { if (len > max) max = len; break; }
+    }
+  }
+  return max;
+}
+
+/**
  * Parse text-format tool call invocations emitted by Ollama models that don't
  * produce structured tool_calls deltas in the OpenAI-compatible response.
  *
@@ -2461,6 +2820,31 @@ function parseOllamaTextToolCalls(text: string): TextFormatToolCall[] {
         }
       }
     } catch { /* malformed JSON — skip */ }
+  }
+  if (calls.length > 0) return calls;
+
+  // Format 2b: bare JSON array — [{…}, {…}] (some LiteLLM/Claude outputs)
+  if (/^\s*\[/.test(text)) {
+    try {
+      const arr = JSON.parse(text.trim()) as unknown[];
+      for (const item of arr) {
+        const p = item as Record<string, unknown>;
+        if (p && typeof p.name === 'string') {
+          calls.push({ name: p.name, arguments: (p.arguments ?? p.args ?? {}) as Record<string, unknown> });
+        }
+      }
+    } catch { /* not a JSON array */ }
+  }
+  if (calls.length > 0) return calls;
+
+  // Format 2c: bare JSON object — {"name":"fn","arguments":{…}} (LiteLLM proxying Claude Sonnet)
+  if (/^\s*\{/.test(text)) {
+    try {
+      const p = JSON.parse(text.trim()) as Record<string, unknown>;
+      if (p && typeof p.name === 'string') {
+        calls.push({ name: p.name, arguments: (p.arguments ?? p.args ?? {}) as Record<string, unknown> });
+      }
+    } catch { /* not a JSON object */ }
   }
   if (calls.length > 0) return calls;
 
@@ -2522,6 +2906,37 @@ function parseOllamaTextToolCalls(text: string): TextFormatToolCall[] {
   return calls;
 }
 
+function buildTextModeToolManifest(tools: ChatCompletionTool[]): string {
+  const lines: string[] = [
+    '\n\n## Tool Use — Text Mode',
+    'You cannot use native function calling. To invoke a tool, output ONLY this on its own line:',
+    '<tool_call>{"name":"tool_name","arguments":{...}}</tool_call>',
+    'Rules: ONE call per response. Stop the instant you output the tag — do NOT continue with prose.',
+    'Never batch calls. Never explain what you are about to call. Just output the tag and stop.',
+    'After the result is returned, you may call another tool or give your final answer.',
+    '',
+    '### Available tools',
+  ];
+  for (const tool of tools) {
+    const fn = tool.function;
+    lines.push(`\n**${fn.name}**${fn.description ? ': ' + fn.description.split('\n')[0].slice(0, 120) : ''}`);
+    if (fn.parameters && typeof fn.parameters === 'object') {
+      lines.push(`Parameters: ${JSON.stringify(fn.parameters)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 function randomId(): string {
   return `tc_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isToolErrorResult(result: string): boolean {
+  try {
+    const parsed = JSON.parse(result);
+    return parsed.ok === false || (typeof parsed.error === 'string' && parsed.error.length > 0);
+  } catch {
+    const lower = result.trimStart().toLowerCase();
+    return lower.startsWith('error:') || lower.startsWith('failed:');
+  }
 }

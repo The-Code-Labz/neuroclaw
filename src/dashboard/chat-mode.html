@@ -653,7 +653,8 @@ const ChatMode = () => {
           setSessions(s => s.some(x => x.id === evt.sessionId) ? s : [{ id: evt.sessionId, title: 'New chat', last: 'just now' }, ...s]);
         }
       } else if (evt.type === 'agent') { agentName = evt.name; updateLive(); log('processing'); }
-      else if (evt.type === 'chunk' || evt.type === 'replay') { buf += evt.content; updateLive(); }
+      else if (evt.type === 'chunk')  { buf += evt.content; updateLive(); }
+      else if (evt.type === 'replay') { buf  = evt.content; updateLive(); }  // replace — replay is the canonical full partial_output
       else if (evt.type === 'heartbeat') {
         const sec = Math.round((evt.elapsedMs || 0) / 1000);
         setMessages(m => m.map((msg, i) => i !== liveRef.current ? msg : {

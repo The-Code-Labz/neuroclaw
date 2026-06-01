@@ -928,6 +928,16 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   const botMention = bot.client.user ? `<@${bot.client.user.id}>` : '';
   let text = msg.content.replace(new RegExp(botMention, 'g'), '').trim();
 
+  // Kick off document (PDF / DOCX / EPUB / HTML) fetch immediately so Discord's
+  // signed CDN URLs don't expire while audio transcription is running. We await
+  // the promise below where the result is actually consumed.
+  const docCandidatesEarly = [...msg.attachments.values()]
+    .filter(a => isDocumentAttachment(a.name ?? null, a.contentType ?? null))
+    .map(a => ({ url: a.url, name: a.name ?? null, contentType: a.contentType ?? null, size: a.size ?? 0 }));
+  const docFetchPromise = docCandidatesEarly.length > 0
+    ? fetchDocumentAttachments(docCandidatesEarly, DOC_PER_FILE_MAX_BYTES, DOC_TOTAL_MAX_BYTES)
+    : Promise.resolve({ docs: [] as FetchedDocument[], skipped: [] as string[] });
+
   // Voice notes: transcribe audio attachments BEFORE checking emptiness so a
   // mic-only message ("press and hold to talk") still routes to the agent.
   // We accept multiple audio attachments (rare, but Discord allows it) and
@@ -979,21 +989,13 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     }
   }
 
-  // Binary document attachments (PDF / DOCX / EPUB / HTML): fetch them from
-  // Discord's CDN, base64-encode, and stage them for `/api/chat`'s
-  // `documents[]` field. The chat handler then registers each in the
-  // per-session attachment registry and threads attachment_ids into the
-  // agent's system context so it can pull bytes via `get_attachment` and
-  // feed them to docuflow (or any other parser MCP). Without this branch
-  // PDFs were silently dropped by the image-only filter below — the agent
-  // never knew a file was attached.
-  const docCandidates = [...msg.attachments.values()]
-    .filter(a => isDocumentAttachment(a.name ?? null, a.contentType ?? null))
-    .map(a => ({ url: a.url, name: a.name ?? null, contentType: a.contentType ?? null, size: a.size ?? 0 }));
+  // Binary document attachments (PDF / DOCX / EPUB / HTML): await the fetch
+  // that was already started above (before audio transcription) so the bytes
+  // are ready without racing against Discord's signed URL expiry.
   let documents: FetchedDocument[] = [];
   let docSkipped: string[] = [];
-  if (docCandidates.length > 0) {
-    const result = await fetchDocumentAttachments(docCandidates, DOC_PER_FILE_MAX_BYTES, DOC_TOTAL_MAX_BYTES);
+  if (docCandidatesEarly.length > 0) {
+    const result = await docFetchPromise;
     documents  = result.docs;
     docSkipped = result.skipped;
     if (docSkipped.length > 0) {

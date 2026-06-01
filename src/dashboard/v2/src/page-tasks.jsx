@@ -587,6 +587,21 @@ const Tasks = () => {
 };
 
 /* ── Agent Activity Panel (Paperclip-style transcript at bottom of Tasks) ── */
+
+/* Infrastructure noise that shouldn't appear in the agent activity feed */
+const ACTIVITY_NOISE_ACTIONS = new Set([
+  'agent_heartbeat',
+  'mcp_probe_ok',
+  'job_claimed',
+  'job_done',
+  'job_quota_requeued',
+  'sessions_cleaned_up',
+  'cleanup_force_deleted_unarchived',
+  'sentinel_check_in',
+  'tasks_archived',
+  'subtask_overflow_sequential',
+]);
+
 const ACTION_META = {
   auto_route:          { icon: '⇢', tone: 'cyan',   label: 'routed' },
   route_fallback:      { icon: '⇢', tone: 'amber',  label: 'fallback route' },
@@ -633,8 +648,12 @@ const AgentActivityPanel = () => {
   const fetchHive = React.useCallback(async () => {
     setLoading(true);
     try {
-      const rows = await window.NC_API.get('/api/hive?limit=100');
-      setEntries((Array.isArray(rows) ? rows : []).map(mapRow));
+      const rows = await window.NC_API.get('/api/hive?limit=200');
+      setEntries(
+        (Array.isArray(rows) ? rows : [])
+          .filter(r => !ACTIVITY_NOISE_ACTIONS.has(r.action))
+          .map(mapRow)
+      );
     } catch { /* ignore */ }
     finally { setLoading(false); }
   }, []);
@@ -653,11 +672,14 @@ const AgentActivityPanel = () => {
   React.useEffect(() => {
     let es;
     try {
-      es = new EventSource('/api/hive/stream');
+      const tok = window.NC_API?.token;
+      const sseUrl = tok ? `/api/hive/stream?token=${tok}` : '/api/hive/stream';
+      es = new EventSource(sseUrl);
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data);
           if (ev.type !== 'hive_event') return;
+          if (ACTIVITY_NOISE_ACTIONS.has(ev.event?.action)) return;
           const entry = mapRow(ev.event);
           if (pausedRef.current) {
             bufRef.current.push(entry);

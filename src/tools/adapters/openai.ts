@@ -5,37 +5,27 @@
 
 import type { ChatCompletionTool } from 'openai/resources';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { visibleTools, findTool, isToolBlockedForSubAgent } from '../registry';
-import { getMcpBackedAgentTools, findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
+import { visibleCoreTools, findTool, isToolBlockedForSubAgent } from '../registry';
+import { findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
+import { META_TOOL_NAMES, buildMetaChatCompletionTools, dispatchMetaTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 import { logger } from '../../utils/logger';
 import { logAnalytics } from '../../db';
 
 export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
-  // zodToJsonSchema's generic inference on `z.ZodTypeAny` triggers a deep
-  // type instantiation that blows tsc's depth budget when iterating the full
-  // 16-tool registry. Cast to `any` at the call site — the runtime contract
-  // is unchanged.
+  // Only core tools ship upfront; everything else is reachable via
+  // search_tools + call_tool to keep the tool payload small.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return [...visibleTools(ctx), ...getMcpBackedAgentTools()].map(t => {
-    // Synthesized MCP-registry tools carry a `rawInputSchema` (the cached
-    // JSON Schema from the remote server). Use it verbatim instead of
-    // round-tripping through the passthrough zod object.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const raw: unknown = (t as any).rawInputSchema;
-    const params = raw && typeof raw === 'object'
-      ? stripSchemaMeta(raw)
+  const coreTools = visibleCoreTools(ctx).map(t => ({
+    type: 'function' as const,
+    function: {
+      name:        t.name,
+      description: t.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      : stripSchemaMeta(zodToJsonSchema(t.schema as any));
-    return {
-      type: 'function' as const,
-      function: {
-        name:        t.name,
-        description: t.description,
-        parameters:  params,
-      },
-    };
-  });
+      parameters:  stripSchemaMeta(zodToJsonSchema(t.schema as any)),
+    },
+  }));
+  return [...coreTools, ...buildMetaChatCompletionTools()];
 }
 
 export async function dispatchOpenAiTool(
@@ -43,8 +33,11 @@ export async function dispatchOpenAiTool(
   argsStr: string,
   ctx: ToolContext,
 ): Promise<string> {
+  // Meta-tools (search_tools, call_tool) handle their own dispatch.
+  if (META_TOOL_NAMES.has(name)) return dispatchMetaTool(name, argsStr, ctx);
+
   const tool = findTool(name) ?? findMcpBackedAgentTool(name);
-  if (!tool) return JSON.stringify({ error: `Unknown tool: ${name}` });
+  if (!tool) return JSON.stringify({ error: `Unknown tool: ${name}. Use search_tools to find available tools.` });
 
   if (tool.gate) {
     const g = tool.gate(ctx);
@@ -99,6 +92,16 @@ function sanitizeSchemaNode(node: any): any {
   delete copy.title;    // Python pydantic adds title to every field; xAI rejects it
   delete copy.format;   // xAI does not support format keywords (e.g. "uri", "email")
   delete copy.default;  // not part of OpenAI tool spec; some providers error on it
+
+  // Normalize additionalProperties: {} → true. Some providers (e.g. strict
+  // OpenAI schema validators) require additionalProperties to be a boolean;
+  // zodToJsonSchema emits an empty object for z.record(z.string(), z.unknown()).
+  if (copy.additionalProperties !== undefined
+      && typeof copy.additionalProperties === 'object'
+      && !Array.isArray(copy.additionalProperties)
+      && Object.keys(copy.additionalProperties).length === 0) {
+    copy.additionalProperties = true;
+  }
 
   // Remove enum values containing '/' — xAI rejects MIME-type-style enum values
   // (e.g. ["image/png", "image/jpeg"]). If every value has '/', drop the enum

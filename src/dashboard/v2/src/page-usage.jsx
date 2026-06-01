@@ -7,34 +7,38 @@ const USAGE_RANGES = [
   { label: '30D', hours: 720 },
 ];
 
-const CLI_PROVIDERS = new Set(['codex', 'gemini', 'claude-cli']);
+const CLI_PROVIDERS = new Set(['codex', 'gemini', 'claude-cli', 'antigravity', 'opencode']);
 
 function providerLabel(p) {
   const names = {
-    voidai:      'VoidAI',
-    anthropic:   'Anthropic API',
-    'claude-cli':'Claude CLI',
-    codex:       'Codex CLI',
-    gemini:      'Gemini CLI',
-    'gemini-api': 'Gemini API',
-    'kimi-api':  'Kimi Code API',
-    openrouter:  'OpenRouter',
-    ollama:      'Ollama',
+    voidai:        'VoidAI',
+    anthropic:     'Anthropic API',
+    'claude-cli':  'Claude CLI',
+    codex:         'Codex CLI',
+    gemini:        'Gemini CLI',
+    'gemini-api':  'Gemini API',
+    'kimi-api':    'Kimi Code API',
+    openrouter:    'OpenRouter',
+    ollama:        'Ollama',
+    antigravity:   'Antigravity',
+    opencode:      'OpenCode CLI',
   };
   return names[p] || p.split(/[-_]/).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ');
 }
 
 function providerColor(p) {
   const colors = {
-    voidai:      'var(--neon)',
-    anthropic:   'var(--neon-2)',
-    'claude-cli':'#7dd3fc',
-    codex:       'var(--violet)',
-    gemini:      '#4ade80',
-    'gemini-api': '#4ade80',
-    'kimi-api':  '#f97316',
-    openrouter:  '#fb923c',
-    ollama:      '#a78bfa',
+    voidai:        'var(--neon)',
+    anthropic:     'var(--neon-2)',
+    'claude-cli':  '#7dd3fc',
+    codex:         'var(--violet)',
+    gemini:        '#4ade80',
+    'gemini-api':  '#4ade80',
+    'kimi-api':    '#f97316',
+    openrouter:    '#fb923c',
+    ollama:        '#a78bfa',
+    antigravity:   '#34d399',
+    opencode:      '#818cf8',
   };
   return colors[p] || 'var(--muted)';
 }
@@ -49,6 +53,120 @@ function fmtTokens(n, provider) {
 function fmtCost(usd, provider) {
   if (CLI_PROVIDERS.has(provider)) return '—';
   return '$' + (usd || 0).toFixed(4);
+}
+
+// ── Subscription quota panel ─────────────────────────────────────────────────
+
+const QUOTA_PROVIDERS = [
+  { key: 'antigravity', label: 'Antigravity', color: '#34d399', endpoint: '/api/providers/antigravity/usage' },
+  { key: 'claude',      label: 'Claude CLI',  color: '#7dd3fc', endpoint: '/api/providers/claude/usage'      },
+  { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage' },
+];
+
+function QuotaPanel({ providerCfg }) {
+  const [data, setData] = React.useState(null);
+  const [loading, setLoading] = React.useState(true);
+
+  React.useEffect(() => {
+    window.NC_API.get(providerCfg.endpoint)
+      .then(d => setData(d))
+      .catch(() => setData({ ok: false, error: 'fetch failed' }))
+      .finally(() => setLoading(false));
+  }, [providerCfg.endpoint]);
+
+  const color = providerCfg.color;
+
+  return (
+    <div style={{
+      border: `1px solid ${color}33`,
+      borderRadius: 6,
+      padding: '12px 14px',
+      background: `${color}08`,
+      minWidth: 0,
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+        <span style={{ width: 8, height: 8, background: color, boxShadow: `0 0 6px ${color}`, display: 'inline-block', flexShrink: 0 }}/>
+        <span className="mono" style={{ fontSize: 11, color, fontWeight: 600, letterSpacing: 1 }}>{providerCfg.label.toUpperCase()}</span>
+        {loading && <span className="mono muted" style={{ fontSize: 9, marginLeft: 'auto' }}>loading…</span>}
+      </div>
+
+      {!loading && !data && <span className="mono muted" style={{ fontSize: 11 }}>unavailable</span>}
+
+      {/* Codex — quota windows */}
+      {!loading && data && providerCfg.key === 'codex' && (
+        <div>
+          {data.ok && data.windows?.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {data.windows.map(w => (
+                <div key={w.label}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                    <span className="mono muted" style={{ fontSize: 10 }}>{w.label}</span>
+                    <span className="mono" style={{ fontSize: 10, color }}>{w.usedPercent}%</span>
+                  </div>
+                  <div className="bar-track">
+                    <div className="bar-fill" style={{ width: `${w.usedPercent}%`, background: color }}/>
+                  </div>
+                  {w.resetAt && (
+                    <span className="mono muted" style={{ fontSize: 9 }}>
+                      resets {w.label === 'Week'
+                        ? new Date(w.resetAt).toLocaleDateString([], { weekday: 'short' }) + ' ' + new Date(w.resetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                        : new Date(w.resetAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    </span>
+                  )}
+                </div>
+              ))}
+              {data.plan && <span className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{data.plan}</span>}
+            </div>
+          ) : (
+            <span className="mono muted" style={{ fontSize: 11 }}>{data.error || 'run `codex login`'}</span>
+          )}
+        </div>
+      )}
+
+      {/* Antigravity — probe status + active model + usage rows */}
+      {!loading && data && providerCfg.key === 'antigravity' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <span style={{ fontSize: 9, color: data.ok ? '#34d399' : '#f87171' }}>
+              {data.ok ? '● AUTHENTICATED' : '○ NOT AUTHENTICATED'}
+            </span>
+            {data.ok && data.version && (
+              <span className="mono muted" style={{ fontSize: 9 }}>agy {data.version}</span>
+            )}
+          </div>
+          {data.currentModel && (
+            <div>
+              <span className="mono muted" style={{ fontSize: 9 }}>ACTIVE MODEL</span>
+              <div className="mono" style={{ fontSize: 11, color, marginTop: 2 }}>{data.currentModel}</div>
+            </div>
+          )}
+          {data.ok && data.usageRows && data.usageRows.length > 0 && (
+            <div style={{ marginTop: 4 }}>
+              <span className="mono muted" style={{ fontSize: 9 }}>USAGE</span>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginTop: 4 }}>
+                {data.usageRows.map((row, i) => (
+                  <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span className="mono muted" style={{ fontSize: 9, maxWidth: '60%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{row.provider}</span>
+                    <span className="mono" style={{ fontSize: 9, color }}>{row.totalTokens >= 1000 ? (row.totalTokens / 1000).toFixed(1) + 'K' : row.totalTokens}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {!data.ok && (
+            <span className="mono muted" style={{ fontSize: 11 }}>{data.error || 'run `agy` once to authenticate'}</span>
+          )}
+        </div>
+      )}
+
+      {/* Claude — subscription text */}
+      {!loading && data && providerCfg.key === 'claude' && (
+        <span className="mono" style={{ fontSize: 10, color: data.ok ? color : 'var(--muted)', lineHeight: 1.5 }}>
+          {data.text || (data.error ?? 'no data')}
+        </span>
+      )}
+    </div>
+  );
 }
 
 const Usage = () => {
@@ -114,6 +232,13 @@ const Usage = () => {
         <StatCard label="TOP PROVIDER" value={topProvider} sub={byProvider[0] ? fmtTokens(byProvider[0].total_tokens, byProvider[0].provider) + ' tokens' : '—'} tone="cyan"/>
         <StatCard label="PROVIDERS ACTIVE" value={byProvider.length} sub={`in last ${range >= 168 ? Math.round(range/24) + 'd' : range + 'h'}`} tone="cyan"/>
       </div>
+
+      {/* Subscription quota cards */}
+      <Section title="SUBSCRIPTION QUOTA" style={{ marginBottom: 16 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 12 }}>
+          {QUOTA_PROVIDERS.map(p => <QuotaPanel key={p.key} providerCfg={p} />)}
+        </div>
+      </Section>
 
       {/* Provider breakdown table */}
       <Section title="PROVIDER BREAKDOWN">

@@ -11,6 +11,9 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { getClient as getOpenAi } from '../agent/openai-client';
+import { getHermesProxyClient } from '../agent/hermes-proxy-client';
+import { getOpenRouterClient } from '../agent/openrouter-client';
+import { logHive } from '../system/hive-mind';
 
 export interface ImageAttachment {
   /** Public URL or data: URI. data: URIs work for VoidAI/OpenAI vision endpoints. */
@@ -27,6 +30,16 @@ export interface DescribeOptions {
    *  the description focuses on what the user cares about (e.g. "extract the
    *  visible text" vs "describe colors and composition"). */
   userPrompt?: string;
+  /** Per-call provider override (the agent's vision_provider). When absent,
+   *  falls back to the global config.vision.provider. 'openrouter' = Gemini
+   *  pipeline, 'hermes' = Grok pipeline, 'voidai' = legacy gpt-4o. */
+  provider?: string;
+  /** Per-call model override. When absent, resolved per-provider. */
+  model?: string;
+  /** Agent name — telemetry only (vision_describe hive event). */
+  agentName?: string;
+  /** Resolved vision mode — telemetry only. */
+  mode?: string;
 }
 
 /**
@@ -36,7 +49,21 @@ export interface DescribeOptions {
  * instead of pretending nothing happened.
  */
 export async function describeImage(att: ImageAttachment, opts: DescribeOptions = {}): Promise<string> {
-  const model = config.vision.model;
+  // Resolve the effective provider for THIS call. The per-call override (the
+  // agent's vision_provider) wins; otherwise fall back to the global default.
+  const provider = opts.provider ?? config.vision.provider;
+  if (provider !== 'voidai' && provider !== 'openrouter' && provider !== 'hermes') {
+    logger.warn('vision-service: unknown vision provider, falling back to voidai/gpt-4o', { provider });
+  }
+  // Per-provider model resolution (three-way). The hermes branch MUST use its
+  // own model — falling through to config.vision.model (gpt-4o) would send a
+  // non-existent model to xAI.
+  const model =
+    opts.model ??
+    (provider === 'openrouter' ? config.vision.openrouterModel :
+     provider === 'hermes'     ? config.vision.hermesModel      :
+                                 config.vision.model);
+  const startedAt = Date.now();
   // Build the user-side instruction. If we know the user's actual question,
   // pass it through so the describer prioritizes the right aspects (e.g.
   // OCR text vs visual layout vs UI state).
@@ -44,11 +71,13 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     ? `The user is asking: "${opts.userPrompt.trim().slice(0, 600)}"\nWrite a description optimized for answering that question. Transcribe any visible text verbatim where relevant.`
     : 'Describe this image, transcribing any visible text verbatim.';
   try {
-    // We use the OpenAI client even for non-OpenAI providers because most
-    // OpenAI-compatible endpoints (including VoidAI) accept the image_url
-    // content-block format. If VISION_PROVIDER is set to 'anthropic' we'd
-    // route through the Anthropic SDK instead — left as a v1.8 enhancement.
-    const resp = await getOpenAi().chat.completions.create({
+    // Route to the correct OpenAI-compatible client based on VISION_PROVIDER.
+    // Hermes uses its own proxy client; everything else reuses the shared client.
+    const llm =
+      provider === 'openrouter' ? getOpenRouterClient() :
+      provider === 'hermes'     ? getHermesProxyClient() :
+                                  getOpenAi();
+    const resp = await llm.chat.completions.create({
       model,
       // 6000 tokens lets the model emit exhaustive descriptions for
       // text-heavy screenshots (Discord/IDE/web UIs) before the post-call
@@ -68,9 +97,21 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
       ],
     });
     const text = resp.choices[0]?.message?.content ?? '';
+    try {
+      logHive('vision_describe', `${provider}/${model}`, undefined, {
+        agentName: opts.agentName ?? null, provider, model,
+        mode: opts.mode ?? null, latencyMs: Date.now() - startedAt, ok: true,
+      });
+    } catch { /* telemetry is best-effort — never break the vision path */ }
     return String(text).slice(0, config.vision.maxChars).trim() || '(empty description)';
   } catch (err) {
-    logger.warn('vision-service: describeImage failed', { url: att.url.slice(0, 60), model, err: (err as Error).message });
+    logger.warn('vision-service: describeImage failed', { url: att.url.slice(0, 60), provider, model, err: (err as Error).message });
+    try {
+      logHive('vision_describe', `${provider}/${model} (failed)`, undefined, {
+        agentName: opts.agentName ?? null, provider, model,
+        mode: opts.mode ?? null, latencyMs: Date.now() - startedAt, ok: false,
+      });
+    } catch { /* telemetry is best-effort */ }
     return `(failed to describe image${att.name ? ` "${att.name}"` : ''}: ${(err as Error).message.slice(0, 120)})`;
   }
 }
@@ -107,6 +148,11 @@ export function modelSupportsVision(provider: string | null | undefined, model: 
   // this returns true so callers that want native can opt in via vision_mode='native'.
   if (p === 'anthropic') {
     return /^claude-(3|3\.5|3\.7|4|sonnet-4|opus-4|haiku-4)/.test(m);
+  }
+
+  // Hermes / xAI proxy — Grok natively supports multi-modal.
+  if (p === 'hermes') {
+    return /^grok-4/.test(m);
   }
 
   // CLI providers have flaky multi-modal support in headless mode — keep them on

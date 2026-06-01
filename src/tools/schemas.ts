@@ -474,6 +474,17 @@ export const generateImageShape = {
 };
 export const generateImageSchema = z.object(generateImageShape);
 
+export const generateImageVeniceShape = {
+  prompt:          z.string().describe('What to generate. Be descriptive — Venice models respond well to detailed cinematic prompts.'),
+  model:           z.string().optional().describe('Venice image model. Defaults to flux-2-pro. Other options: flux-dev, stable-diffusion-3-5, etc.'),
+  width:           z.number().int().optional().describe('Output width in pixels. Defaults to 1024.'),
+  height:          z.number().int().optional().describe('Output height in pixels. Defaults to 1024.'),
+  negative_prompt: z.string().optional().describe('What to avoid in the image (e.g. "blurry, low quality, watermark").'),
+  alt:             z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:         z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const generateImageVeniceSchema = z.object(generateImageVeniceShape);
+
 export const generateSpeechShape = {
   text:  z.string().describe('Text to synthesize into speech.'),
   voice: z.string().optional().describe('xAI voice id override. Omit to use the default configured voice.'),

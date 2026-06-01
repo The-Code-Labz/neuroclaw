@@ -1,11 +1,28 @@
+/* Actions that are pure infrastructure noise — not agent reasoning/decisions */
+const HIVE_NOISE_ACTIONS = new Set([
+  'agent_heartbeat',
+  'mcp_probe_ok',
+  'job_claimed',
+  'job_done',
+  'job_quota_requeued',
+  'sessions_cleaned_up',
+  'cleanup_force_deleted_unarchived',
+  'sentinel_check_in',
+  'tasks_archived',
+  'subtask_overflow_sequential',
+]);
+
 /* Hive Mind (live-wired) */
 const HiveMind = () => {
   const { HIVE_EVENTS } = window.NC_DATA;
-  const events = HIVE_EVENTS || [];
+  const allEvents = HIVE_EVENTS || [];
   const [tab, setTab] = React.useState('timeline');
   const [filter, setFilter] = React.useState('ALL');
   const [search, setSearch] = React.useState('');
   const [paused, setPaused] = React.useState(false);
+  const [showNoise, setShowNoise] = React.useState(false);
+
+  const events = showNoise ? allEvents : allEvents.filter(e => !HIVE_NOISE_ACTIONS.has(e.action));
 
   const actions = ['ALL', ...Array.from(new Set(events.map(e => e.action)))].slice(0, 16);
 
@@ -17,6 +34,9 @@ const HiveMind = () => {
     <div>
       <PageHeader title="Hive Mind" subtitle="// agent collective event stream · tactical command log" right={<>
         <input className="nc-input" placeholder="search…" value={search} onChange={e => setSearch(e.target.value)} style={{ maxWidth: 200 }}/>
+        <button className={`nc-btn${showNoise ? ' primary' : ''}`} onClick={() => setShowNoise(n => !n)} title="Toggle heartbeats, probes, and other system events">
+          {showNoise ? 'All Events' : 'Agent Only'}
+        </button>
         <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>
         {tab === 'timeline' && <button className="nc-btn primary" onClick={() => setPaused(p => !p)}><Icon name={paused ? 'bolt' : 'pause'} size={12}/> {paused ? 'Resume' : 'Pause'}</button>}
       </>}/>
@@ -82,7 +102,9 @@ const TracesPanel = ({ search }) => {
   React.useEffect(() => {
     let es;
     try {
-      es = new EventSource('/api/hive/stream');
+      const tok = window.NC_API?.token;
+      const sseUrl = tok ? `/api/hive/stream?token=${tok}` : '/api/hive/stream';
+      es = new EventSource(sseUrl);
       es.onmessage = (e) => {
         try {
           const ev = JSON.parse(e.data);

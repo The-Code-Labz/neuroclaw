@@ -17,9 +17,8 @@ async function requeueJobWithoutAttemptIncrement(jobId: string): Promise<void> {
   const { getDb } = await import('../db');
   getDb().prepare(
     `UPDATE job_queue
-     SET claimed_at  = NULL,
-         status      = 'pending',
-         updated_at  = datetime('now')
+     SET claimed_at = NULL,
+         status     = 'pending'
      WHERE id = ?`
   ).run(jobId);
   logger.info('job-worker: job requeued for quota fallback (attempts unchanged)', { jobId });
@@ -32,6 +31,7 @@ function isQuotaError(err: unknown): boolean {
 }
 
 let workerTimer: NodeJS.Timeout | null = null;
+let _staleRecoverTick = 0;
 
 export function startJobWorker(): void {
   const stale = recoverStaleClaims();
@@ -52,6 +52,11 @@ export function stopJobWorker(): void {
 // IMMEDIATE transaction, concurrent ticks cannot double-claim. Multiple LLM
 // jobs run concurrently (intentional — one worker, many in-flight promises).
 async function _pollOnce(): Promise<void> {
+  if (++_staleRecoverTick >= 300) {   // every 300 × 200ms = 60 seconds
+    _staleRecoverTick = 0;
+    const recovered = recoverStaleClaims();
+    if (recovered > 0) logger.info(`job-worker: recovered ${recovered} stale claim(s) mid-run`);
+  }
   const job = claimNextJob();
   if (!job) return;
 
@@ -381,7 +386,10 @@ async function _runMaintenanceJob(payload: MaintenancePayload): Promise<string> 
     }
     case 'session_cleanup': {
       const { cleanupStaleSessions } = await import('../system/session-cleanup');
+      const { pruneAudioCache } = await import('../db');
       const result = await cleanupStaleSessions();
+      const pruned = pruneAudioCache(30, 1);
+      if (pruned > 0) logger.info(`job-worker: pruned ${pruned} stale audio cache entries`);
       return JSON.stringify(result);
     }
     default:

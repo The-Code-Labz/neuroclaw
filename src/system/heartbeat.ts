@@ -249,7 +249,6 @@ const HEARTBEAT_CHEAP_OLLAMA_FALLBACK      = 'llama3.2'; // matches config.ollam
 const PREFERRED_VOIDAI = [
   'gpt-4o-mini',
   'gpt-4-turbo',
-  'gemini-2.5-flash',
   'gemini-2.0-flash',
   'gemini-1.5-flash',
   'deepseek-v4-flash',
@@ -262,6 +261,7 @@ const PREFERRED_ANTHROPIC = [
 const PREFERRED_OPENROUTER = [
   'openai/gpt-5-nano',
   'openai/gpt-4o-mini',
+  'google/gemini-3.1-flash-lite',
   'anthropic/claude-3-haiku',
   'google/gemini-flash-1.5',
   'meta-llama/llama-3.1-8b-instruct',

@@ -1,4 +1,4 @@
-import { getClient, getBgClient } from '../agent/openai-client';
+import { getClient, getBgClient, isVoidaiError, markVoidaiDown, voidaiFallbackModel } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
@@ -57,17 +57,30 @@ async function retryComplexityCheck(userMessage: string): Promise<boolean> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const retryMaxTokens = (config as any).decomposer?.retryMaxTokens ?? 32;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const model = (config as any).decomposer?.model ?? config.voidai.model;
-  const response = await getClient().chat.completions.create({
+  const model = (config as any).decomposer?.model ?? config.background.model;
+  const callArgs = {
     model,
     messages: [
-      { role: 'system', content: 'You are a task classifier. Reply only "yes" or "no".' },
-      { role: 'user',   content: prompt },
+      { role: 'system' as const, content: 'You are a task classifier. Reply only "yes" or "no".' },
+      { role: 'user'   as const, content: prompt },
     ],
     temperature: 0,
     max_tokens:  retryMaxTokens,
-    stream:      false,
-  });
+    stream:      false as const,
+  };
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let response: any;
+  try {
+    response = await getClient().chat.completions.create(callArgs);
+  } catch (err) {
+    if (isVoidaiError(err)) {
+      markVoidaiDown();
+      logger.warn('decomposer: VoidAI down in complexity check, retrying with OpenRouter', { err: (err as Error).message });
+      response = await getBgClient().chat.completions.create({ ...callArgs, model: voidaiFallbackModel() });
+    } else {
+      throw err;
+    }
+  }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const answer = ((response as any).choices[0]?.message?.content ?? '').trim().toLowerCase();
   logger.info('decomposer: second-chance complexity check', { answer });
@@ -148,7 +161,7 @@ export async function decomposeTask(
   const start = Date.now();
 
   try {
-    const model = config.voidai.decomposerModel ?? config.voidai.model;
+    const model = config.voidai.decomposerModel ?? config.background.model;
     const messages = [
       { role: 'system' as const, content: systemPrompt },
       { role: 'user'   as const, content: userPrompt   },
@@ -248,7 +261,7 @@ export async function mergeResults(
   const start = Date.now();
 
   try {
-    const model    = config.voidai.decomposerModel ?? config.voidai.model;
+    const model    = config.voidai.decomposerModel ?? config.background.model;
     const messages = [
       { role: 'system' as const, content: systemPrompt },
       { role: 'user'   as const, content: userPrompt   },
@@ -313,7 +326,7 @@ export async function evaluateSpawn(
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const response = await getBgClient().chat.completions.create({
-      model:    config.voidai.decomposerModel ?? config.voidai.model,
+      model:    config.voidai.decomposerModel ?? config.background.model,
       messages: [
         { role: 'system' as const, content: systemPrompt },
         { role: 'user'   as const, content: userPrompt   },

@@ -10,6 +10,7 @@ import './workflows/slash'; // registers /workflow slash command
 import { startLogAnalyzer } from './system/log-analyzer';
 import { Tui, installGlobalHandlers } from './cli/tui';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from './broker/bootstrap';
+import { initAntigravityModel } from './providers/antigravity';
 
 async function main(): Promise<void> {
   setCliMode(true);
@@ -37,6 +38,7 @@ async function main(): Promise<void> {
   logger.info(`Session started: ${sessionId}`);
   syncSkillExports({ refresh: true })
     .catch((err: unknown) => logger.warn('skill export sync failed on CLI startup', { err: (err as Error).message }));
+  initAntigravityModel();
   startLogAnalyzer();
 
   // ── TUI init ─────────────────────────────────────────────────────────────

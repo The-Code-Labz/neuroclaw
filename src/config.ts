@@ -35,7 +35,7 @@ export const config = {
       // last_heartbeat_at exceeds this many ms get flipped to 'dropped'.
       // Lives on dashboard config because the sweeper is owned by the
       // dashboard server lifecycle (started/stopped with it).
-      runStaleMs: parseInt(process.env.AGENT_RUN_STALE_MS ?? '180000', 10),
+      runStaleMs: parseInt(process.env.AGENT_RUN_STALE_MS ?? '600000', 10),
       // v3.2 dashboard chat reliability — when true (default), a client SSE
       // disconnect detaches the run rather than killing the agent loop. The
       // loop keeps running, partial output accumulates in the DB, and the user
@@ -108,10 +108,24 @@ export const config = {
       model:         process.env.DREAM_MODEL?.trim() || undefined,
     };
   },
+  get background() {
+    return {
+      provider: process.env.BG_PROVIDER?.trim() || 'openrouter',
+      model:    process.env.BG_MODEL?.trim()    || 'google/gemini-3.1-flash-lite',
+    };
+  },
+  get skillForge() {
+    return {
+      provider:         process.env.SKILL_FORGE_PROVIDER?.trim()          || 'antigravity',
+      antigravityModel: process.env.SKILL_FORGE_ANTIGRAVITY_MODEL?.trim() || 'antigravity/gemini-3-5-flash-low',
+    };
+  },
   get memory() {
     return {
-      extractMinChars:     parseInt(process.env.MEMORY_EXTRACT_MIN_CHARS ?? '200', 10),
-      extractModel:        process.env.MEMORY_EXTRACT_MODEL?.trim() || undefined,
+      extractMinChars:         parseInt(process.env.MEMORY_EXTRACT_MIN_CHARS ?? '200', 10),
+      extractModel:            process.env.MEMORY_EXTRACT_MODEL?.trim() || undefined,
+      extractProvider:         process.env.MEMORY_EXTRACT_PROVIDER?.trim()          || 'antigravity',
+      extractAntigravityModel: process.env.MEMORY_EXTRACT_ANTIGRAVITY_MODEL?.trim() || 'antigravity/gemini-3-5-flash-low',
       importanceThreshold: parseFloat(process.env.MEMORY_IMPORTANCE_THRESHOLD ?? '0.6'),
       perSessionMax:       parseInt(process.env.MEMORY_PER_SESSION_MAX ?? '50',  10),
       perHourMax:          parseInt(process.env.MEMORY_PER_HOUR_MAX    ?? '200', 10),
@@ -326,6 +340,10 @@ export const config = {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
       contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '2000', 10),
       maxConcurrent:      parseInt(process.env.SUB_AGENT_MAX_CONCURRENT ?? '20', 10),
+      // Ollama Cloud model used for the coding sub-agent route.
+      // Kept separate from config.ollama.model so main agents (gemma4:31b-cloud etc.)
+      // can run different models than sub-agents. Default: Kimi K2.6 cloud via Ollama.
+      ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',
       // Comma-separated tools blocked for sub-agents (spawnDepth >= 1).
       // fs_read blocked by default — pass via allowedToolOverrides at spawn time if needed.
       // See specs/sub-agent-tool-lockdown.md Fix 1.
@@ -375,6 +393,12 @@ export const config = {
     return {
       model:      process.env.VISION_MODEL?.trim() || 'gpt-4o',
       provider:   (process.env.VISION_PROVIDER?.trim() || 'voidai').toLowerCase(),
+      // Dual-pipeline preprocessor models. openrouterModel = Gemini via OpenRouter
+      // (default pipeline, stronger multimodal); hermesModel = Grok via Hermes
+      // (allowlist agents). Each provider resolves to its OWN model so the hermes
+      // path never sends a gpt-4o model string to xAI.
+      openrouterModel: process.env.VISION_OPENROUTER_MODEL?.trim() || 'google/gemini-3.1-flash-lite-preview',
+      hermesModel:     process.env.VISION_HERMES_MODEL?.trim() || 'grok-4',
       prompt:     process.env.VISION_PROMPT?.trim()
                   || 'Describe this image in detail, including text, objects, layout, and any notable visual elements. Be concise but complete — your description is the only context an LLM will see.',
       maxChars:   parseInt(process.env.VISION_MAX_DESCRIPTION_CHARS ?? '2000', 10),
@@ -572,27 +596,34 @@ export const config = {
   },
   get antigravity() {
     return {
-      credentialsPath:  process.env.ANTIGRAVITY_CREDENTIALS_PATH?.trim() || '',
-      clientId:         process.env.ANTIGRAVITY_CLIENT_ID?.trim() || '',
-      clientSecret:     process.env.ANTIGRAVITY_CLIENT_SECRET?.trim() || '',
-      apiEndpoint:      process.env.ANTIGRAVITY_API_ENDPOINT?.trim() || 'https://cloudcode-pa.googleapis.com',
-      model:            process.env.ANTIGRAVITY_MODEL?.trim() || 'gemini-3-pro-low',
-      timeoutMs:        parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS ?? '900000', 10),
-      concurrencyLimit: parseInt(process.env.ANTIGRAVITY_CONCURRENCY_LIMIT ?? '3', 10),
+      cliCommand:       process.env.ANTIGRAVITY_CLI_COMMAND?.trim()  || 'agy',
+      settingsDir:      process.env.ANTIGRAVITY_SETTINGS_DIR?.trim() || '',
+      model:            process.env.ANTIGRAVITY_MODEL?.trim()        || 'antigravity/gemini-3-5-flash-high',
+      timeoutMs:        parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS         ?? '900000', 10),
+      concurrencyLimit: parseInt(process.env.ANTIGRAVITY_CONCURRENCY_LIMIT  ?? '0',      10),
     };
   },
   get litellm() {
     return {
-      apiKey:  process.env.LITELLM_API_KEY?.trim()  || '',
-      baseURL: process.env.LITELLM_BASE_URL?.trim() || 'http://localhost:4000/v1',
-      model:   process.env.LITELLM_MODEL?.trim()    || 'gpt-4o',
-      enabled: !!(process.env.LITELLM_API_KEY?.trim() || process.env.LITELLM_BASE_URL?.trim()),
+      apiKey:       process.env.LITELLM_API_KEY?.trim()  || '',
+      baseURL:      process.env.LITELLM_BASE_URL?.trim() || 'http://localhost:4000/v1',
+      model:        process.env.LITELLM_MODEL?.trim()    || 'gpt-4o',
+      enabled:      !!(process.env.LITELLM_API_KEY?.trim() || process.env.LITELLM_BASE_URL?.trim()),
+      toolsEnabled:     process.env.LITELLM_TOOLS_ENABLED !== 'false',
+      textToolsEnabled: process.env.LITELLM_TEXT_TOOLS_ENABLED === 'true',
     };
   },
   get kestra() {
     return {
       baseUrl: process.env.KESTRA_BASE_URL?.trim() || 'http://localhost:8080',
       apiKey:  process.env.KESTRA_API_KEY?.trim()  || '',
+    };
+  },
+  get approvals() {
+    return {
+      waitMs:           parseInt(process.env.APPROVAL_WAIT_MS ?? '300000', 10),
+      autoAllow:        (process.env.APPROVAL_AUTO_ALLOW ?? '').split(',').map(s => s.trim()).filter(Boolean),
+      defaultOnTimeout: (process.env.APPROVAL_DEFAULT_ON_TIMEOUT ?? 'deny') as 'deny' | 'allow',
     };
   },
 };

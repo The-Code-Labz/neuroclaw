@@ -281,6 +281,20 @@ export async function probeClaudeCli(): Promise<CliProbeResult> {
   });
 }
 
+export function fetchClaudeCliModels(): string[] {
+  const cmd = resolveCliBinary() ?? config.claude.cliCommand;
+  const result = spawnSync(cmd, ['--print', '/model'], {
+    encoding: 'utf-8',
+    timeout: 10_000,
+    env: buildChildEnv(),
+  });
+  if (result.error || result.status !== 0) return [];
+  const text = (result.stdout ?? '').trim();
+  // Extract all claude model IDs from the output text
+  const matches = text.match(/claude-[a-z]+-\d[\w.-]*/gi) ?? [];
+  return [...new Set(matches)];
+}
+
 export function logClaudeCliInfo(): void {
   logger.info('Claude backend: claude-cli', {
     cliCommand: config.claude.cliCommand,

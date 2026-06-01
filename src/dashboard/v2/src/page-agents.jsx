@@ -112,6 +112,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [skills,    setSkillsCatalog] = React.useState([]);
   const [pickedSkills, setPickedSkills] = React.useState([]);
   const [visionMode, setVisionMode] = React.useState('auto');
+  const [visionProvider, setVisionProvider] = React.useState('');
   const [composioEnabled, setComposioEnabled] = React.useState(false);
   const [composioUserId,  setComposioUserId]  = React.useState('');
   // null = "all toolkits" (Composio default). Empty array also means "all" on save.
@@ -213,6 +214,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       try { setCaps((JSON.parse(agent._raw?.capabilities || '[]') || []).join(', ')); } catch { setCaps(''); }
       try { setPickedSkills(JSON.parse(agent._raw?.skills || '[]') || []); } catch { setPickedSkills([]); }
       setVisionMode(agent._raw?.vision_mode || 'auto');
+      setVisionProvider(agent._raw?.vision_provider || '');
       setComposioEnabled(!!agent._raw?.composio_enabled);
       setComposioUserId(agent._raw?.composio_user_id || '');
       try {
@@ -233,6 +235,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setModel(''); setTier('pinned'); setExec(false); setPrompt(''); setCaps('');
       setPickedSkills([]);
       setVisionMode('auto');
+      setVisionProvider('');
       setComposioEnabled(false); setComposioUserId(''); setPickedToolkits(null);
       setTtsEnabled(false); setTtsProvider('voidai'); setTtsVoice('');
       setVoiceProvider('default'); setGeminiVoice('Zephyr');
@@ -324,6 +327,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       capabilities: caps.split(',').map(c => c.trim()).filter(Boolean),
       skills: pickedSkills,
       vision_mode:       visionMode,
+      vision_provider:   visionProvider || null,
       composio_enabled:  composioEnabled,
       composio_user_id:  composioUserId.trim() || null,
       // null = "all toolkits"; empty array gets normalized to null server-side.
@@ -563,6 +567,15 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
             <option value="auto">Auto — native if model supports vision, else describe via VISION_MODEL</option>
             <option value="native">Native — pass images directly to this agent's LLM</option>
             <option value="preprocess">Preprocess — always describe via VISION_MODEL, then send text</option>
+          </select>
+        </div>
+        <div className="field" style={{ marginTop: 10 }}>
+          <label>Vision provider <span className="muted" style={{ fontSize: 10 }}>(which backend describes images when preprocessing)</span></label>
+          <select className="nc-select" value={visionProvider} onChange={e => setVisionProvider(e.target.value)}>
+            <option value="">Default — inherit global VISION_PROVIDER</option>
+            <option value="openrouter">Gemini (OpenRouter) — stronger multimodal</option>
+            <option value="hermes">Grok (Hermes) — stylized / uncensored</option>
+            <option value="voidai">VoidAI (gpt-4o) — legacy</option>
           </select>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

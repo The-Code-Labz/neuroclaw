@@ -83,6 +83,11 @@ export interface ToolDef<Schema extends z.ZodTypeAny = z.ZodTypeAny> {
   /** When true, this tool appears in the curated external MCP surface
    *  (Cursor, Claude Desktop). Omit or false for internal-only tools. */
   externalSurface?: boolean;
+  /** When true, this tool is always included in the upfront tool list sent to
+   *  the model. When false/omitted, it is only reachable via search_tools +
+   *  call_tool. Keep the core set small — every core tool costs tokens on
+   *  every single request. */
+  core?: boolean;
 }
 
 const ALLOW: GateResult = { allowed: true };
@@ -196,6 +201,7 @@ export const registry: ToolDef[] = [
   // ── external surface ─────────────────────────────────────────────────────
   {
     name:            'ask_alfred',
+    core:            true,
     externalSurface: true,
     description:     'Send a message to the NeuroClaw agent team and get a response. Alfred (the orchestrator) receives the message, routes it to the right specialist if needed, and returns the full response. Use this as the primary way to interact with NeuroClaw from an external client.',
     schema:          z.object({
@@ -235,6 +241,7 @@ export const registry: ToolDef[] = [
   // ── memory / vault ───────────────────────────────────────────────────────
   {
     name:            'search_memory',
+    core:            true,
     externalSurface: true,
     description: 'Search across memory_index + NeuroVault (and ResearchLM if configured). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
     schema:      S.searchMemorySchema,
@@ -253,6 +260,7 @@ export const registry: ToolDef[] = [
   },
   {
     name:        'write_vault_note',
+    core:        true,
     description: 'Persist a structured memory: indexes locally and mirrors to NeuroVault. Use for procedures, insights, decisions, or preferences worth keeping. Do NOT save raw chat — write the distilled lesson.',
     schema:      S.writeVaultNoteSchema,
     shape:       S.writeVaultNoteShape,
@@ -303,6 +311,7 @@ export const registry: ToolDef[] = [
   // ── agent comms / orchestration ──────────────────────────────────────────
   {
     name:        'message_agent',
+    core:        true,
     description: 'Send a direct message to another agent and receive their response synchronously.',
     schema:      S.messageAgentSchema,
     shape:       S.messageAgentShape,
@@ -337,6 +346,7 @@ export const registry: ToolDef[] = [
   },
   {
     name:        'notify_user',
+    core:        true,
     description: `Send a notification message directly to the human user (Oracle). Use this tool when you need to:
 - Request approval before proceeding with a sensitive or irreversible action
 - Ask the user a question that requires their input or decision
@@ -374,6 +384,7 @@ This is the fallback channel to contact the user — use it proactively when you
   },
   {
     name:        'send_image_to_user',
+    core:        true,
     description: `Display an image inline in the current chat reply to the human user.
 
 Use this tool when:
@@ -535,6 +546,154 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
     },
   },
   {
+    name:        'generate_image_venice',
+    description: `Generate an image using the Venice AI API and display it inline in the chat.
+
+Use this tool when:
+- The user asks you to generate, draw, or visualize something and you want to use Venice (no Hermes proxy required).
+- The user explicitly asks for a Venice image.
+
+Default model is flux-2-pro. Venice returns base64 which is saved to /uploads/chat/ and posted inline — the image appears in the chat bubble AND is delivered to Discord automatically.
+
+Requires VENICE_API_KEY in .env.`,
+    schema: S.generateImageVeniceSchema,
+    shape:  S.generateImageVeniceShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+
+      if (!config.venice.enabled) {
+        return { ok: false, error: 'VENICE_API_KEY is not configured. Set it in .env to use Venice image generation.' };
+      }
+
+      const model  = (args.model ?? 'flux-2-pro').trim();
+      const width  = args.width  ?? 1024;
+      const height = args.height ?? 1024;
+
+      const reqBody: Record<string, unknown> = { model, prompt, width, height, safe_mode: false };
+      if (args.negative_prompt?.trim()) {
+        reqBody.negative_prompt = args.negative_prompt.trim();
+      }
+
+      let imageB64: string;
+      try {
+        const resp = await fetch('https://api.venice.ai/api/v1/image/generate', {
+          method:  'POST',
+          headers: {
+            'Authorization': `Bearer ${config.venice.apiKey}`,
+            'Content-Type':  'application/json',
+          },
+          body: JSON.stringify(reqBody),
+        });
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          return { ok: false, error: `Venice API error ${resp.status}: ${errText.slice(0, 200)}` };
+        }
+        const json = await resp.json() as { images?: string[] };
+        if (!json.images?.length || !json.images[0]) {
+          return { ok: false, error: 'Venice API returned no images.' };
+        }
+        imageB64 = json.images[0];
+      } catch (err) {
+        const msg = (err as Error).message ?? String(err);
+        return { ok: false, error: `Venice fetch failed: ${msg.slice(0, 200)}` };
+      }
+
+      // Delegate display + Discord delivery to send_image_to_user.
+      const sendTool = registry.find(t => t.name === 'send_image_to_user');
+      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+      return sendTool.handler({
+        base64:    imageB64,
+        mime_type: 'image/png',
+        alt:       args.alt ?? prompt,
+        caption:   args.caption,
+      }, ctx);
+    },
+  },
+  {
+    name:        'gemini_web_generate_image',
+    description: `Generate an image using Gemini Web (Imagen 3 / Nano Banana) and display it inline in chat.
+
+Use this when the user wants a Gemini-quality image. Requires the gemini-web-agent running on port 7111 with a valid Google session (run gemini_import_cookies to set one up).
+
+quality "standard" (default, ~30-45s). Returns the image inline in the current chat reply.`,
+    schema: S.generateImageSchema,
+    shape:  S.generateImageShape,
+    gate:   gateHermes,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+
+      const GEMINI_WEB_URL = 'http://127.0.0.1:7111/mcp';
+
+      // 1. Init MCP session
+      let sessionId: string;
+      try {
+        const initRes = await fetch(GEMINI_WEB_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'neuroclaw', version: '1.0' } } }),
+        });
+        const sid = initRes.headers.get('mcp-session-id');
+        if (!sid) return { ok: false, error: 'gemini-web-agent did not return a session ID — is it running?' };
+        sessionId = sid;
+      } catch {
+        return { ok: false, error: 'gemini-web-agent not reachable on port 7111 — run: python -m gemini_web_agent.agent' };
+      }
+
+      // 2. Call gemini_generate_image (up to 90s — Gemini takes ~30-45s)
+      let rawText: string;
+      try {
+        const callRes = await fetch(GEMINI_WEB_URL, {
+          method:  'POST',
+          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'mcp-session-id': sessionId },
+          body:    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gemini_generate_image', arguments: { prompt } } }),
+          signal:  AbortSignal.timeout(90_000),
+        });
+        // SSE stream — read until we see the result event
+        const text = await callRes.text();
+        // Extract the last data: {...} line
+        const lines = text.split('\n').filter(l => l.startsWith('data:'));
+        const last  = lines.at(-1);
+        if (!last) return { ok: false, error: 'No response from gemini-web-agent' };
+        const payload = JSON.parse(last.slice(5).trim());
+        const content = payload?.result?.content;
+        rawText = Array.isArray(content)
+          ? content.map((c: { text?: string }) => c.text ?? '').join('\n')
+          : (payload?.result?.structuredContent?.result ?? '');
+      } catch (err) {
+        const msg = (err as Error).message ?? String(err);
+        if (msg.includes('TimeoutError') || msg.includes('timeout')) {
+          return { ok: false, error: 'Gemini image generation timed out after 90s — try again' };
+        }
+        return { ok: false, error: `gemini-web-agent call failed: ${msg.slice(0, 200)}` };
+      }
+
+      // 3. Parse "path: /abs/path/image.jpg" from the response
+      if (rawText.startsWith('Error:')) return { ok: false, error: rawText };
+      const pathMatch = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/im.exec(rawText);
+      if (!pathMatch) return { ok: false, error: `Unexpected response: ${rawText.slice(0, 200)}` };
+      const absPath = pathMatch[1].trim();
+
+      // 4. Read file and encode as base64
+      let base64: string;
+      let mime: string;
+      try {
+        const buf  = fs.readFileSync(absPath);
+        base64     = buf.toString('base64');
+        const ext  = path.extname(absPath).slice(1).toLowerCase();
+        mime       = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
+      } catch {
+        return { ok: false, error: `Could not read generated image at ${absPath}` };
+      }
+
+      // 5. Delegate display to send_image_to_user (SSE + persistence)
+      const sendTool = registry.find(t => t.name === 'send_image_to_user');
+      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found' };
+      return sendTool.handler({ base64, mime_type: mime, alt: prompt }, ctx);
+    },
+  },
+  {
     name:        'generate_speech',
     description: `Synthesize text into speech using xAI TTS via the Hermes proxy.
 
@@ -580,6 +739,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'assign_task_to_agent',
+    core:        true,
     description: 'Create a task and assign it to a specific agent; optionally execute it immediately.',
     schema:      S.assignTaskSchema,
     shape:       S.assignTaskShape,
@@ -623,6 +783,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:            'list_agents',
+    core:            true,
     externalSurface: true,
     description: 'List all agents in the registry. Use to discover who you can message or delegate to.',
     schema:      S.listAgentsSchema,
@@ -638,6 +799,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   // ── spawning ────────────────────────────────────────────────────────────
   {
     name:        'spawn_agent',
+    core:        true,
     description: 'Create a temporary specialized sub-agent. Honors cascade-depth, spawn budget, SPAWN_AGENTS_ENABLED. Prefer message_agent / assign_task_to_agent on existing agents first.',
     schema:      S.spawnAgentSchema,
     shape:       S.spawnAgentShape,
@@ -1374,7 +1536,8 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'manage_skill',
-    description: 'Create, update, or delete a skill end-to-end. action="create" requires name + body; description, triggers, tools, and scripts are optional. The skill is written to .claude/skills/<name>/SKILL.md (project-local) and is immediately available to every agent. Bundle scripts on create with scripts: [{filename, content}]. action="update" replaces only the fields you pass. action="delete" removes the entire folder. User-global skills (~/.claude/skills/) are read-only — only project skills can be edited or deleted.',
+    description: 'Create, update, or delete a skill end-to-end. action="create" requires name + body; description, triggers, tools, and scripts are optional. The skill is written to .claude/skills/<name>/SKILL.md (project-local) and is immediately available to every agent. Bundle scripts on create with scripts: [{filename, content}]. action="update" replaces only the fields you pass. action="delete" removes the entire folder. User-global skills (~/.claude/skills/) are read-only — only project skills can be edited or deleted. Requires exec_enabled on the calling agent.',
+    gate:        gateExec,
     schema:      S.manageSkillSchema,
     shape:       S.manageSkillShape,
     handler: async (args, ctx) => {
@@ -1419,7 +1582,8 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'manage_skill_script',
-    description: 'Add, update, or delete a single script inside an existing skill\'s scripts/ folder. action="create" and "update" both call writeSkillScript (which overwrites if present) — the SKILL.md frontmatter\'s scripts: [...] list is updated automatically so the new file appears in every agent\'s prompt. Filename must be a single segment (no slashes), e.g. "extract.py".',
+    description: 'Add, update, or delete a single script inside an existing skill\'s scripts/ folder. action="create" and "update" both call writeSkillScript (which overwrites if present) — the SKILL.md frontmatter\'s scripts: [...] list is updated automatically so the new file appears in every agent\'s prompt. Filename must be a single segment (no slashes), e.g. "extract.py". Requires exec_enabled on the calling agent.',
+    gate:        gateExec,
     schema:      S.manageSkillScriptSchema,
     shape:       S.manageSkillScriptShape,
     handler: async (args, ctx) => {
@@ -1885,6 +2049,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'run_subtask',
+    core:        true,
     description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents.',
     schema: z.object({
       task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
@@ -1893,6 +2058,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
       allow_bash:    z.boolean().optional().describe('Set true to allow the sub-agent to run shell/git commands (e.g. git commit, git push). Off by default — only enable when the task explicitly requires committing or pushing.'),
+      kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
     }),
     shape: {
       task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
@@ -1901,9 +2067,10 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
       allow_bash:    z.boolean().optional().describe('Set true to allow the sub-agent to run shell/git commands (e.g. git commit, git push). Off by default — only enable when the task explicitly requires committing or pushing.'),
+      kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
     },
     gate: gateSubAgent,
-    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean }, ctx: ToolContext) => {
+    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; kind?: 'code' | 'prose' }, ctx: ToolContext) => {
       const handle = runSubAgentAsync({
         task:                 args.task,
         context:              args.context,
@@ -1911,6 +2078,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         parentAgentId:        ctx.agentId,
         parentSessionId:      ctx.sessionId,
         priorityOverride:     args.priority,
+        kind:                 args.kind,
         notifyPolicy:         args.notify_policy as TaskNotifyPolicy | undefined,
         allowedToolOverrides: args.allow_bash ? ['bash_run'] : undefined,
       });
@@ -1925,7 +2093,8 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'get_subtask_result',
-    description: 'Retrieve the output of a previously spawned run_subtask call. Call on your NEXT TURN after spawning — do NOT poll in a loop. Returns status: running | done | failed.',
+    core:        true,
+    description: 'Retrieve the output of a previously spawned run_subtask call. Call on your NEXT TURN after spawning — do NOT poll in a loop. Returns status: running | done | failed. If you have lost the taskId (e.g. after a restart), call list_my_subtasks first to recover it.',
     schema: z.object({
       task_id: z.string().describe('The taskId returned by a prior run_subtask call'),
     }),
@@ -1987,10 +2156,58 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       return { ok: true, status: 'done', result: row.output ?? '' };
     },
   },
+  {
+    name:        'list_my_subtasks',
+    core:        true,
+    description: 'List background subtasks spawned by run_subtask in this session. Use this when you have lost a task ID across turns or after a restart — it returns the taskId needed for get_subtask_result.',
+    schema: z.object({
+      status_filter: z.enum(['all', 'active', 'done']).optional().describe("Filter by status group: 'active' = currently running, 'done' = completed/failed/blocked, 'all' = everything (default: 'all')"),
+    }),
+    shape: {
+      status_filter: z.enum(['all', 'active', 'done']).optional().describe("Filter by status group"),
+    },
+    gate: (ctx: ToolContext): GateResult => {
+      if (!ctx.sessionId) return { allowed: false, reason: 'list_my_subtasks requires a session context' };
+      return ALLOW;
+    },
+    handler: async (args: { status_filter?: string }, ctx: ToolContext) => {
+      const { getDb } = await import('../db');
+      let statusClause: string;
+      if (args.status_filter === 'active') {
+        statusClause = `status IN ('doing')`;
+      } else if (args.status_filter === 'done') {
+        statusClause = `status IN ('done', 'failed', 'blocked', 'cancelled')`;
+      } else {
+        statusClause = `status IN ('doing', 'done', 'failed', 'blocked', 'cancelled')`;
+      }
+      const rows = getDb().prepare(
+        `SELECT id, title, status, terminal_outcome, block_reason, output, created_at
+         FROM tasks
+         WHERE session_id = ? AND task_source = 'subtask' AND ${statusClause}
+         ORDER BY created_at DESC
+         LIMIT 20`,
+      ).all(ctx.sessionId) as Array<{
+        id: string; title: string; status: string;
+        terminal_outcome: string | null; block_reason: string | null;
+        output: string | null; created_at: string;
+      }>;
+      if (rows.length === 0) return { ok: true, tasks: [], message: 'No subtasks found for this session.' };
+      const tasks = rows.map(r => ({
+        taskId:  r.id,
+        title:   r.title,
+        status:  r.status,
+        blocked: r.terminal_outcome === 'blocked' ? (r.block_reason ?? true) : undefined,
+        summary: r.status === 'done' && r.output ? r.output.slice(0, 200) + (r.output.length > 200 ? '…' : '') : undefined,
+        spawnedAt: r.created_at,
+      }));
+      return { ok: true, tasks };
+    },
+  },
 
   // ── chat attachments (PDF / DOCX / EPUB / HTML uploads) ──────────────────
   {
     name:        'get_attachment',
+    core:        true,
     description: 'Retrieve a document the user uploaded in this chat session. Returns base64 + disk_path (if available). For SMALL files: forward base64 to mcp__docuflow__parse_document_base64. For LARGE files (>= 1 MB): use bash_run to POST the disk_path directly to the docuflow REST API — do NOT use base64 for large files as it will be truncated. Do NOT echo the raw base64 back to the user.',
     schema:      S.getAttachmentSchema,
     shape:       S.getAttachmentShape,
@@ -2033,6 +2250,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'get_attachment_parsed',
+    core:        true,
     description: 'Retrieve pre-parsed text from a document the user uploaded. Returns the extracted title, markdown body, and stats from the docuflow parse — no base64 involved. Only works for documents marked "✓ pre-parsed" in the system context block. If the document was not pre-parsed (docuflow was unreachable at upload time), use get_attachment instead.',
     schema:      S.getAttachmentParsedSchema,
     shape:       S.getAttachmentParsedShape,
@@ -2208,4 +2426,10 @@ export function visibleTools(ctx: ToolContext): ToolDef[] {
  *  HTTP /mcp tools/list endpoint, dashboard introspection). */
 export function getAllTools(): ToolDef[] {
   return [...registry, ...getMcpRegistryTools()];
+}
+
+/** Core tools that are always included in the upfront tool list sent to the
+ *  model. Non-core tools are accessible via search_tools + call_tool. */
+export function visibleCoreTools(ctx: ToolContext): ToolDef[] {
+  return registry.filter(t => t.core && (!t.gate || t.gate(ctx).allowed));
 }

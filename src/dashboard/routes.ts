@@ -21,7 +21,7 @@ import {
   type SessionRecord, type MessageRecord,
   getDebugLogs, type DebugLogRow,
 } from '../db';
-import { EventEmitter } from 'events';
+import { approvalEvents } from '../system/approval-events';
 import { config } from '../config';
 import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap, getHealthSummary, getDowntimeEvents, getUptimeTimeline } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
@@ -49,7 +49,7 @@ import { getOpenRouterClient } from '../agent/openrouter-client';
 import { probeClaudeCli } from '../providers/claude-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
 import { fetchCodexUsage } from '../infra/codex-usage';
-import { probeAntigravity, getAntigravityQueueLength } from '../providers/antigravity';
+import { probeAntigravity, getAntigravityQueueLength, fetchAntigravityUsage } from '../providers/antigravity';
 import { probeOpencodeCli, getOpencodeCliQueueLength } from '../providers/opencode-cli';
 import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
@@ -130,9 +130,6 @@ async function probeBrowserless(): Promise<BrowserStatusCache> {
   return _browserStatusCache;
 }
 
-// ── Approval events (module-level, shared across connections) ────────────────
-export const approvalEvents = new EventEmitter();
-approvalEvents.setMaxListeners(100);
 
 // ── Webhook deduplication ────────────────────────────────────────────────────
 // Prevents rapid-fire webhooks from triggering duplicate job executions.
@@ -415,8 +412,8 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model      = antigravityProbe.model ?? config.antigravity.model;
       status     = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail     = antigravityProbe.ok
-        ? `${config.antigravity.apiEndpoint} · ${model}`
-        : (antigravityProbe.error ?? 'run "antigravity auth login"');
+        ? `agy ${antigravityProbe.model ?? model}`
+        : (antigravityProbe.error ?? 'run `agy` once to authenticate');
     } else if (provider === 'opencode') {
       configured = !!opencodeProbe.ok;
       queue      = getOpencodeCliQueueLength();
@@ -888,6 +885,75 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/antigravity/usage', async (c) => {
+    try {
+      const { probeAntigravity } = await import('../providers/antigravity');
+      const fs = await import('fs');
+      const os = await import('os');
+      const path = await import('path');
+      const probe = await probeAntigravity();
+      // Read current model from settings.json
+      let currentModel: string | null = null;
+      let subscriptionExpiry: string | null = null;
+      try {
+        const settingsDir = config.antigravity.settingsDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
+        const raw = fs.readFileSync(path.join(settingsDir, 'settings.json'), 'utf-8');
+        const settings = JSON.parse(raw) as { model?: string };
+        currentModel = settings.model ?? null;
+      } catch { /* non-fatal */ }
+      const usageRows = probe.ok ? await fetchAntigravityUsage() : [];
+      return c.json({ ok: probe.ok, provider: 'antigravity', version: probe.model, currentModel, subscriptionExpiry, usageRows, error: probe.error });
+    } catch (err) {
+      return c.json({ ok: false, provider: 'antigravity', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/claude/usage', async (c) => {
+    try {
+      const { spawn: spawnAsync, spawnSync } = await import('child_process');
+      const fs   = await import('fs');
+      const path = await import('path');
+      const home = process.env.HOME ?? '';
+      let cmd = config.claude.cliCommand;
+      if (!path.isAbsolute(cmd) || !fs.existsSync(cmd)) {
+        const which = spawnSync('which', [cmd], { encoding: 'utf-8' });
+        const found = which.stdout?.trim();
+        if (found) {
+          cmd = found;
+        } else {
+          const candidates = [
+            home && path.join(home, '.local/bin', cmd),
+            home && path.join(home, '.claude/local', cmd),
+            `/usr/local/bin/${cmd}`,
+            `/opt/homebrew/bin/${cmd}`,
+          ].filter(Boolean) as string[];
+          cmd = candidates.find(p => fs.existsSync(p)) ?? cmd;
+        }
+      }
+      const text = await new Promise<string>((resolve, reject) => {
+        const child = spawnAsync(cmd, ['--print', '/usage'], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, PATH: `${home}/.local/bin:${process.env.PATH}` },
+        });
+        let stdout = '', stderr = '';
+        child.stdout!.on('data', (d: Buffer) => { stdout += d.toString(); });
+        child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
+        const timer = setTimeout(() => {
+          try { child.kill('SIGKILL'); } catch { /* ignore */ }
+          reject(new Error('claude --print /usage timed out'));
+        }, 15_000);
+        child.on('error', (err) => { clearTimeout(timer); reject(err); });
+        child.on('close', () => {
+          clearTimeout(timer);
+          resolve(stdout.trim() || stderr.trim() || 'no output');
+        });
+      });
+      return c.json({ ok: !!text && text !== 'no output', provider: 'claude', text });
+    } catch (err) {
+      return c.json({ ok: false, provider: 'claude', text: (err as Error).message }, 500);
+    }
+  });
+
   // ── CLI Tools ────────────────────────────────────────────────────────────
   app.get('/api/cli-tools', (c) => {
     const status = c.req.query('status');
@@ -1060,7 +1126,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const agent = getAgentById(id);
     if (!agent) return c.json({ error: 'Agent not found' }, 404);
 
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
@@ -1089,6 +1155,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       model_tier:    body.model_tier,
       skills:        Array.isArray(body.skills) ? body.skills : undefined,
       vision_mode:   body.vision_mode,
+      vision_provider: body.vision_provider,
       composio_enabled:  body.composio_enabled,
       composio_user_id:  body.composio_user_id !== undefined ? (body.composio_user_id?.trim() || null) : undefined,
       composio_toolkits: body.composio_toolkits === null
@@ -4035,11 +4102,33 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (attachments.length > 0) {
       const { resolveVisionMode, describeImages } = await import('../vision/vision-service');
       const mode = resolveVisionMode(agent);
+      // Convert Discord CDN (and other external) URLs to base64 data URIs so
+      // the LLM backend can process the image bytes directly without making
+      // outbound fetches that may be blocked, rate-limited, or expired.
+      const toDataUri = async (att: { url: string; mime_type?: string; name?: string }) => {
+        if (att.url.startsWith('data:')) return att; // already a data URI
+        try {
+          const res = await fetch(att.url);
+          if (!res.ok) return att; // fall back to original URL on fetch failure
+          const buf = await res.arrayBuffer();
+          const mime = att.mime_type ?? res.headers.get('content-type') ?? 'image/png';
+          const b64 = Buffer.from(buf).toString('base64');
+          return { ...att, url: `data:${mime};base64,${b64}` };
+        } catch {
+          return att; // fall back to original URL
+        }
+      };
       if (mode === 'preprocess') {
         try {
           // Forward the user's question into the describer so it knows what to
           // focus on (e.g. "what does it say?" → describer prioritizes text).
-          const descriptions = await describeImages(attachments, { userPrompt: rawMessage });
+          const fetchedAtts = await Promise.all(attachments.map(toDataUri));
+          const descriptions = await describeImages(fetchedAtts, {
+            userPrompt: rawMessage,
+            provider:   agent.vision_provider ?? undefined,
+            agentName:  agent.name,
+            mode,
+          });
           const block = descriptions
             .map((d, i) => `[Image ${i + 1}${attachments[i].name ? ` "${attachments[i].name}"` : ''}: ${d}]`)
             .join('\n');
@@ -4049,8 +4138,10 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           message = `[image attached but description failed: ${(err as Error).message.slice(0, 120)}]\n\n${rawMessage}`;
         }
       } else {
-        // Native: pass through to chatStream verbatim.
-        nativeAttachments = attachments;
+        // Native: download images server-side and encode as base64 data URIs so
+        // the LLM backend doesn't need to fetch Discord CDN (which may be
+        // inaccessible or have expired tokens).
+        nativeAttachments = await Promise.all(attachments.map(toDataUri));
       }
     }
 
@@ -4579,6 +4670,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       return c.json({ error: 'status must be "approved" or "denied"' }, 400);
     }
     resolveApproval(c.req.param('id'), body.status, body.reason);
+    const updated = getApproval(c.req.param('id'));
+    if (updated) approvalEvents.emit('resolved', updated);
     return c.json({ ok: true });
   });
 
@@ -5159,11 +5252,12 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
   // ──────────────────────────────────────────────────────────────────────────
 
   const COOKIE_SERVICE_PATHS: Record<string, string> = {
-    notebooklm: '/root/.notebooklm/storage_state.json',
-    gemini:     '/root/.gemini/storage_state.json',
-    grok:       '/root/.grok/storage_state.json',
-    chatgpt:    '/root/.chatgpt/storage_state.json',
-    venice:     '/root/.venice/storage_state.json',
+    notebooklm:  '/root/.notebooklm/storage_state.json',
+    gemini:      '/root/.gemini/storage_state.json',
+    grok:        '/root/.grok/storage_state.json',
+    chatgpt:     '/root/.chatgpt/storage_state.json',
+    venice:      '/root/.venice/storage_state.json',
+    perplexity:  '/root/.perplexity/storage_state.json',
   };
 
   function cookieSameSite(raw: string | undefined): 'Strict' | 'Lax' | 'None' {

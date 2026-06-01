@@ -100,6 +100,24 @@ export async function buildComposioOpenAiTools(ctx: ToolContext): Promise<ChatCo
   }
 }
 
+/** Returns name+description for every Composio tool in the warm session cache.
+ *  No network call — used by search_tools to include Composio in results. */
+export function getCachedComposioToolSummaries(): Array<{ name: string; description: string }> {
+  const now = Date.now();
+  const seen = new Set<string>();
+  const out: Array<{ name: string; description: string }> = [];
+  for (const entry of sessionToolCache.values()) {
+    if (entry.expiresAt <= now) continue;
+    for (const t of entry.tools) {
+      if (!seen.has(t.function.name)) {
+        seen.add(t.function.name);
+        out.push({ name: t.function.name, description: t.function.description ?? '' });
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * True when the named tool was sourced from Composio.
  * With lazy loading the MCP surface only exposes meta-tools

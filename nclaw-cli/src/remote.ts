@@ -50,7 +50,7 @@ export interface ChatOptions {
   onStallClear?: () => void;
   /** Idle threshold before onStall fires (default 45_000 ms) */
   stallTimeoutMs?: number;
-  /** Hard kill — abort the request if idle for this long (default 180_000 ms = 3 min) */
+  /** Hard kill — abort the request if idle for this long (default 600_000 ms = 10 min; override with NCLAW_HARD_ABORT_MS) */
   hardAbortMs?: number;
   onConfirm:   (command: string) => Promise<import('./confirm').ConfirmResult>;
   onChunk:     (chunk: string) => void;
@@ -154,7 +154,7 @@ export function chat(opts: ChatOptions): Promise<void> {
   });
 
   const STALL_MS = opts.stallTimeoutMs ?? 45_000;
-  const HARD_MS  = opts.hardAbortMs    ?? 180_000;
+  const HARD_MS  = opts.hardAbortMs    ?? parseInt(process.env.NCLAW_HARD_ABORT_MS ?? '600000', 10);
 
   return new Promise((resolve, reject) => {
     const req = httpLib(parsed).request(reqOpts, (res) => {

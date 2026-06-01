@@ -1,5 +1,6 @@
 import { spawn } from 'child_process';
 import type { Command } from './types';
+import { runUpdate } from '../updater';
 
 // ── Clipboard helpers ───────────────────────────────────────────────────────
 // Try clipboard tools in order: pbcopy (mac), wl-copy (wayland), xclip,
@@ -143,8 +144,77 @@ export const commands: Command[] = [
       }
     },
   },
-];
+  {
+    name: 'theme',
+    slash: '/theme',
+    description: 'Cycle to the next color theme',
+    category: 'system',
+    run: (ctx) => {
+      ctx.cycleTheme?.();
+      ctx.showToast?.('Theme changed', 'success', 2000);
+    },
+  },
+  {
+    name: 'yolo',
+    slash: '/yolo',
+    description: 'Toggle yolo mode (skip bash confirmation prompts)',
+    category: 'system',
+    run: (ctx) => {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const perms = require('../permissions');
+        const was = perms.isYoloMode?.() ?? false;
+        perms.setYoloMode?.(!was);
+        const now = !was;
+        ctx.showToast?.(now ? '🔥 Yolo mode ON — bash commands auto-approved' : 'Yolo mode OFF', now ? 'error' : 'info', 3000);
+        ctx.emitSystem(now ? '🔥 Yolo mode enabled — bash commands will not prompt for confirmation.' : 'Yolo mode disabled.');
+      } catch {
+        ctx.emitSystem('/yolo: permissions module not available');
+      }
+    },
+  },
+  {
+    name: 'update',
+    slash: '/update',
+    description: 'Pull latest nclaw from git and rebuild',
+    category: 'system',
+    run: async (ctx) => {
+      ctx.emitSystem('Starting self-update (git pull → npm install → npm run build)…');
+      ctx.showToast?.('Updating nclaw…', 'info', 4000);
 
+      let exitCode = 0;
+      try {
+        for await (const line of runUpdate()) {
+          switch (line.stream) {
+            case 'info':
+              ctx.emitSystem(`ℹ  ${line.text}`);
+              break;
+            case 'stdout':
+              ctx.emitSystem(`   ${line.text}`);
+              break;
+            case 'stderr':
+              ctx.emitSystem(`⚠  ${line.text}`);
+              break;
+            case 'error':
+              ctx.emitSystem(`✗  ${line.text}`);
+              exitCode = 1;
+              break;
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        ctx.emitSystem(`✗  Update failed: ${msg}`);
+        exitCode = 1;
+      }
+
+      if (exitCode === 0) {
+        ctx.showToast?.('Update complete — restart nclaw to apply', 'success', 5000);
+      } else {
+        ctx.showToast?.('Update failed — check output above', 'error', 5000);
+      }
+    },
+  },
+];
 /** Resolve an input string to a Command by exact slash or alias match. */
 export function findCommand(input: string): Command | null {
   const head = input.split(/\s+/, 1)[0]?.toLowerCase() ?? '';

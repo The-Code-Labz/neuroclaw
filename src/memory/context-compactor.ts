@@ -49,11 +49,12 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'claude-3-sonnet':  200_000,
   'claude-3-haiku':   200_000,
   // Google Gemini
-  'gemini-2.5-pro':  1_000_000,
-  'gemini-2.5-flash': 1_000_000,
-  'gemini-2.0-flash': 1_000_000,
-  'gemini-1.5-pro':  1_000_000,
-  'gemini-1.5-flash': 1_000_000,
+  'gemini-3.1-flash-lite': 1_000_000,
+  'gemini-2.5-pro':        1_000_000,
+  'gemini-2.5-flash':      1_000_000,
+  'gemini-2.0-flash':      1_000_000,
+  'gemini-1.5-pro':        1_000_000,
+  'gemini-1.5-flash':      1_000_000,
   // Ollama / local
   'llama3':           128_000,
   'llama3.2':         128_000,
@@ -63,6 +64,8 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'deepseek':         128_000,
   'qwen':             128_000,
   'phi':              128_000,
+  // xAI / Grok
+  'grok-4':         256_000,
 };
 
 /**
@@ -302,7 +305,7 @@ async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
     .join('\n\n')
     .slice(0, 64000);  // hard cap to keep the summarizer call bounded
 
-  const model = config.compaction.model ?? config.memory.extractModel ?? config.voidai.model;
+  const model = config.compaction.model ?? config.background.model ?? config.voidai.model;
   try {
     const resp = await getBgClient().chat.completions.create({
       model,
@@ -360,7 +363,7 @@ async function extractWorkingState(history: HistoryTurn[], keep: number): Promis
     .join('\n\n')
     .slice(0, 16000);
 
-  const model = config.compaction.model ?? config.voidai.model;
+  const model = config.compaction.model ?? config.background.model ?? config.voidai.model;
   try {
     const resp = await getBgClient().chat.completions.create({
       model,

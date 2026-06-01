@@ -37,6 +37,7 @@ import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
+import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
 import { startCookieSyncServer } from './cookie-sync-server';
@@ -442,6 +443,9 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     .catch((err: unknown) => logger.warn('dashboard: codex MCP registration failed', { err: (err as Error).message }));
   syncSkillExports({ refresh: true })
     .catch((err: unknown) => logger.warn('dashboard: skill export sync failed', { err: (err as Error).message }));
+  // Write the configured antigravity model to settings.json once at startup
+  // so all agy spawns use the right model without per-call writes or races.
+  initAntigravityModel();
   // Multi-bot Discord manager — reads `discord_bots` table, spawns one
   // gateway client per enabled row, polls every 30s for adds/removes.
   startDiscordBotManager()

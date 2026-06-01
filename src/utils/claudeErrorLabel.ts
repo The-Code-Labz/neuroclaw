@@ -21,10 +21,11 @@ export function translateClaudeError(err: unknown): string {
     return 'Claude CLI subprocess aborted (timeout or signal)';
   }
   // Surface a different label when the abort came from the AbortController
-  // standard message rather than the SDK's "by user" string. Same root cause,
-  // but it tells us the kill happened OUTSIDE the SDK boundary.
+  // standard message rather than the SDK's "by user" string. This pattern
+  // matches ANY AbortController timeout (TTS fetch, Claude CLI, etc.) — not
+  // just Claude CLI — so we use a provider-neutral label here.
   if (msg === 'This operation was aborted') {
-    return 'Claude CLI operation aborted (AbortController fired)';
+    return 'Operation timed out (AbortController fired)';
   }
   if (err instanceof Error && err.name === 'AbortError') {
     return `Claude CLI aborted: ${msg}`;

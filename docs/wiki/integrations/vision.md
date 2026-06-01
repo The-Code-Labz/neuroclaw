@@ -45,6 +45,7 @@ The `resolveVisionMode()` function in `vision-service.ts` consults a capability 
 - **Gemini**: `gemini-1.5`, `gemini-2.*`, `gemini-2.5.*`, `gemini-3.*` are capable.
 - **Claude (via OpenAI-compatible endpoint)**: `claude-3`, `claude-3.5`, `claude-3.7`, and `claude-4` variants are capable.
 - **Anthropic provider (direct API)**: Same Claude-3+ families. The project default still routes Anthropic agents through preprocess — override with `vision_mode='native'` only if you have extended the Anthropic path.
+- **Hermes / xAI (Grok)**: `grok-4.*` models are capable via the Hermes proxy.
 - **Codex/Gemini CLI**: Always treated as not capable in headless mode. `auto` resolves to `preprocess`.
 - **Unknown provider / model**: Conservatively treated as not capable.
 
@@ -61,7 +62,9 @@ The descriptions are then assembled into the bracketed block shown above and inj
 
 ### The vision provider
 
-The vision service reuses the existing OpenAI-compatible client (`getClient()` from `openai-client.ts`). This means VoidAI is the default backend for all preprocessing calls, even when the chat agent itself uses a different provider. You can override both the model and the conceptual provider label with `VISION_MODEL` and `VISION_PROVIDER`.
+The vision service reuses the existing OpenAI-compatible client. By default it routes through the shared VoidAI client. When `VISION_PROVIDER` is set to `hermes`, calls are sent through the Hermes proxy client instead so you can use Grok/xAI models for image description.
+
+You can override both the model and the provider with `VISION_MODEL` and `VISION_PROVIDER`.
 
 ## `ImageAttachment` format
 

@@ -40,6 +40,7 @@ const DEFAULT_CORE_TOOLS = [
   'compact_context',
   'run_subtask',
   'get_subtask_result',
+  'list_my_subtasks',
   'spawn_agent',
 ];
 

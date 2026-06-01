@@ -13,6 +13,8 @@ import type { ConfirmResult } from '../confirm';
 import { commands } from '../commands/registry';
 import type { CommandContext } from '../commands/types';
 import { isYoloMode } from '../permissions';
+import Toast, { ToastData, ToastVariant } from './Toast';
+import { useThemeContext } from './ThemeProvider';
 
 // ── Git status detection ──────────────────────────────────────────────────
 function readGitBranch(): string | undefined {
@@ -67,6 +69,25 @@ export default function App({ cfg, agents: initialAgents }: Props) {
     tokensIn?: number; tokensOut?: number; costUsd?: number; model?: string;
   }>({});
   const [gitInfo,          setGitInfo]          = useState<{ branch?: string; dirty?: boolean }>({});
+
+  const { cycle: cycleThemePreset } = useThemeContext();
+
+  // ── Toast notifications ───────────────────────────────────────────────────
+  const [toasts,      setToasts]    = useState<ToastData[]>([]);
+  const toastCounter  = useRef(0);
+
+  const showToast = useCallback((
+    message:  string,
+    variant:  ToastVariant = 'info',
+    duration: number       = 3000,
+  ) => {
+    const id = ++toastCounter.current;
+    setToasts(prev => [...prev.slice(-4), { id, message, variant, duration }]);
+  }, []);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts(prev => prev.filter(t => t.id !== id));
+  }, []);
 
   const toolTimers   = useRef(new Map<string, number>());
   const chunkBuffer  = useRef('');
@@ -427,9 +448,12 @@ export default function App({ cfg, agents: initialAgents }: Props) {
     setCwdDisplay: () => { /* footer reads process.cwd() directly */ },
     getLastAgentMessage,
     emitSystem,
+    showToast,
+    cycleTheme: cycleThemePreset,
   }), [
     handleSubmit, handleClearScreen, handleAgentPick, exit,
     handleRetryLast, handleNewSession, getLastAgentMessage, emitSystem,
+    showToast, cycleThemePreset,
   ]);
 
   return (
@@ -441,6 +465,8 @@ export default function App({ cfg, agents: initialAgents }: Props) {
       {activeMessage && (
         <MessageBubble message={activeMessage} isStreaming={streaming} />
       )}
+
+      <Toast toasts={toasts} onDismiss={dismissToast} />
 
       <InputBar
         streaming={streaming}

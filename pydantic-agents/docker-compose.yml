@@ -84,16 +84,6 @@ services:
       # can refresh tokens.
       - /root/.notebooklm:/root/.notebooklm
 
-  github-agent:
-    <<: *base
-    container_name: pa-github-agent
-    environment:
-      HOST: 0.0.0.0
-      AGENT_MODULE: github_agent.agent
-      PORT: 7104
-    ports:
-      - "127.0.0.1:7104:7104"
-
   crawl4ai:
     container_name: pa-crawl4ai
     build:
@@ -133,6 +123,20 @@ services:
       - "127.0.0.1:7106:7106"
     volumes:
       - image-agent-outputs:/data/outputs
+
+  chatgpt-image-agent:
+    <<: *base
+    container_name: pa-chatgpt-image-agent
+    environment:
+      HOST: 0.0.0.0
+      AGENT_MODULE: chatgpt_image_agent.agent
+      PORT: 7110
+      CHATGPT_IMAGE_OUTPUT_DIR: /data/outputs
+    ports:
+      - "127.0.0.1:7110:7110"
+    volumes:
+      - chatgpt-image-agent-outputs:/data/outputs
+    shm_size: "1gb"
 
   grok-image-agent:
     <<: *base
@@ -179,11 +183,44 @@ services:
       retries: 3
       start_period: 30s
 
+  grok-web-agent:
+    container_name: pa-grok-web-agent
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.grok-web-agent
+    image: pydantic-agents/grok-web-agent:latest
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      GROK_WEB_AGENT_PORT: 7113
+      GROK_WEB_HEADLESS: "true"
+      GROK_WEB_PROFILE_DIR: /data/profile
+      GROK_WEB_OUTPUT_DIR: /data/outputs
+    restart: unless-stopped
+    networks:
+      - agents
+    ports:
+      - "127.0.0.1:7113:7113"
+    volumes:
+      - grok-web-profile:/data/profile
+      - grok-web-outputs:/data/outputs
+      - /root/.grok:/root/.grok:ro
+    shm_size: "1gb"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:7113/mcp || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
 networks:
   agents:
     driver: bridge
 
 volumes:
+  chatgpt-image-agent-outputs:
+    name: pa-chatgpt-image-agent-outputs
   image-agent-outputs:
     name: pa-image-agent-outputs
   grok-image-agent-outputs:
@@ -192,3 +229,7 @@ volumes:
     name: pa-gemini-web-profile
   gemini-web-outputs:
     name: pa-gemini-web-outputs
+  grok-web-profile:
+    name: pa-grok-web-profile
+  grok-web-outputs:
+    name: pa-grok-web-outputs

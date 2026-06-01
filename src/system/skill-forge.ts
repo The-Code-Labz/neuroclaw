@@ -1,4 +1,5 @@
-import { getSkillForgeClient } from '../agent/openai-client';
+import { getSkillForgeClient, getBgClient, isVoidaiError, markVoidaiDown, voidaiFallbackModel } from '../agent/openai-client';
+import { streamAntigravityChat } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
@@ -43,33 +44,112 @@ function isNovel(description: string): boolean {
 
 interface GeneratedSkill { name: string; description: string; body: string }
 
+const SKILL_SYSTEM =
+  'You generate reusable skill documentation from conversation excerpts. ' +
+  'Output JSON with keys: ' +
+  'name (kebab-case slug ≤40 chars), ' +
+  'description (one sentence ≤120 chars), ' +
+  'body (step-by-step procedure ≤400 words, no task-specific names or values). ' +
+  'Return {"name":"","description":"","body":""} if the content is not worth a skill.';
+
 async function generate(context: string, sessionId: string, agentId?: string): Promise<boolean> {
-  const model = config.voidai.skillForgeModel;
+  const useAntigravity   = config.skillForge.provider === 'antigravity';
+  const antigravityModel = config.skillForge.antigravityModel;
+  const fallbackModel    = config.background.model ?? config.voidai.skillForgeModel;
   let raw: string;
-  try {
-    const resp = await getSkillForgeClient().chat.completions.create({
-      model,
-      messages: [
-        {
-          role: 'system',
-          content:
-            'You generate reusable skill documentation from conversation excerpts. ' +
-            'Output JSON with keys: ' +
-            'name (kebab-case slug ≤40 chars), ' +
-            'description (one sentence ≤120 chars), ' +
-            'body (step-by-step procedure ≤400 words, no task-specific names or values). ' +
-            'Return {"name":"","description":"","body":""} if the content is not worth a skill.',
-        },
-        { role: 'user', content: context },
-      ],
-      temperature: 0.3,
-    });
-    raw = (resp.choices[0]?.message?.content ?? '{}')
-      .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
-  } catch (err) {
-    logHive('skill_forge_failed', 'skill-forge: LLM API error', agentId,
-      { reason: String(err), sessionId, errorType: 'api' });
-    return false;
+
+  if (useAntigravity) {
+    try {
+      const chunks: string[] = [];
+      for await (const chunk of streamAntigravityChat({
+        prompt:       context,
+        systemPrompt: SKILL_SYSTEM,
+        model:        antigravityModel,
+      })) {
+        chunks.push(chunk);
+      }
+      raw = chunks.join('').replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+    } catch (agErr) {
+      logHive('skill_forge_fallback', 'skill-forge: antigravity failed, falling back to OpenRouter', agentId,
+        { reason: String(agErr), sessionId, fallbackModel });
+      try {
+        const resp = await getSkillForgeClient().chat.completions.create({
+          model: fallbackModel,
+          messages: [
+            { role: 'system', content: SKILL_SYSTEM },
+            { role: 'user',   content: context },
+          ],
+          temperature: 0.3,
+        });
+        raw = (resp.choices[0]?.message?.content ?? '{}')
+          .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+      } catch (fbErr) {
+        if (isVoidaiError(fbErr)) {
+          markVoidaiDown();
+          logHive('skill_forge_fallback', 'skill-forge: VoidAI down, retrying with OpenRouter', agentId,
+            { reason: String(fbErr), sessionId });
+          try {
+            const orResp = await getBgClient().chat.completions.create({
+              model: voidaiFallbackModel(),
+              messages: [
+                { role: 'system', content: SKILL_SYSTEM },
+                { role: 'user',   content: context },
+              ],
+              temperature: 0.3,
+            });
+            raw = (orResp.choices[0]?.message?.content ?? '{}')
+              .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+          } catch (orErr) {
+            logHive('skill_forge_failed', 'skill-forge: OpenRouter fallback also failed', agentId,
+              { reason: String(orErr), sessionId, errorType: 'api' });
+            return false;
+          }
+        } else {
+          logHive('skill_forge_failed', 'skill-forge: fallback also failed', agentId,
+            { reason: String(fbErr), sessionId, errorType: 'api' });
+          return false;
+        }
+      }
+    }
+  } else {
+    try {
+      const resp = await getSkillForgeClient().chat.completions.create({
+        model: fallbackModel,
+        messages: [
+          { role: 'system', content: SKILL_SYSTEM },
+          { role: 'user',   content: context },
+        ],
+        temperature: 0.3,
+      });
+      raw = (resp.choices[0]?.message?.content ?? '{}')
+        .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+    } catch (err) {
+      if (isVoidaiError(err)) {
+        markVoidaiDown();
+        logHive('skill_forge_fallback', 'skill-forge: VoidAI down, retrying with OpenRouter', agentId,
+          { reason: String(err), sessionId });
+        try {
+          const orResp = await getBgClient().chat.completions.create({
+            model: voidaiFallbackModel(),
+            messages: [
+              { role: 'system', content: SKILL_SYSTEM },
+              { role: 'user',   content: context },
+            ],
+            temperature: 0.3,
+          });
+          raw = (orResp.choices[0]?.message?.content ?? '{}')
+            .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+        } catch (orErr) {
+          logHive('skill_forge_failed', 'skill-forge: OpenRouter fallback also failed', agentId,
+            { reason: String(orErr), sessionId, errorType: 'api' });
+          return false;
+        }
+      } else {
+        logHive('skill_forge_failed', 'skill-forge: LLM API error', agentId,
+          { reason: String(err), sessionId, errorType: 'api' });
+        return false;
+      }
+    }
   }
 
   let parsed: GeneratedSkill;

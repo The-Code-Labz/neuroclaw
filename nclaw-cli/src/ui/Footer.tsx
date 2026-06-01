@@ -1,5 +1,5 @@
 import { Box, Text } from 'ink';
-import { theme } from './theme';
+import { useThemeContext } from './ThemeProvider';
 
 interface Props {
   cwd:         string;
@@ -7,7 +7,6 @@ interface Props {
   host:        string;
   streaming:   boolean;
   toolCount:   number;
-  // Optional metadata — render only if defined.
   tokensIn?:   number;
   tokensOut?:  number;
   costUsd?:    number;
@@ -23,7 +22,6 @@ function fmtTokens(n: number): string {
 }
 
 function fmtCost(usd: number): string {
-  // Two decimal points for big costs, four for fractions of a cent.
   return usd >= 0.1 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(4)}`;
 }
 
@@ -31,6 +29,7 @@ export default function Footer({
   cwd, agentName, host, streaming, toolCount,
   tokensIn, tokensOut, costUsd, model, branch, dirty, yolo,
 }: Props) {
+  const { colors } = useThemeContext();
   const home = process.env.HOME ?? '';
   const display = home && cwd.startsWith(home) ? '~' + cwd.slice(home.length) : cwd;
   const short = display.length > 40 ? '…' + display.slice(-39) : display;
@@ -38,11 +37,11 @@ export default function Footer({
   return (
     <Box flexDirection="row" justifyContent="space-between" paddingX={1}>
       <Box>
-        <Text color={theme.textMuted}>{short}</Text>
+        <Text color={colors.textMuted}>{short}</Text>
         {branch && (
           <>
-            <Text color={theme.textMuted}>  ⎇ </Text>
-            <Text color={dirty ? theme.warning : theme.textMuted}>
+            <Text color={colors.textMuted}>  ⎇ </Text>
+            <Text color={dirty ? colors.warning : colors.textMuted}>
               {branch}{dirty ? '*' : ''}
             </Text>
           </>
@@ -51,37 +50,37 @@ export default function Footer({
       <Box>
         {model && (
           <>
-            <Text color={theme.textMuted}>{model}</Text>
-            <Text color={theme.textMuted}>  ·  </Text>
+            <Text color={colors.textMuted}>{model}</Text>
+            <Text color={colors.textMuted}>  ·  </Text>
           </>
         )}
         {(tokensIn != null || tokensOut != null) && (
           <>
-            {tokensIn  != null && <Text color={theme.textMuted}>{fmtTokens(tokensIn)}↑ </Text>}
-            {tokensOut != null && <Text color={theme.textMuted}>{fmtTokens(tokensOut)}↓</Text>}
-            <Text color={theme.textMuted}>  ·  </Text>
+            {tokensIn  != null && <Text color={colors.textMuted}>{fmtTokens(tokensIn)}↑ </Text>}
+            {tokensOut != null && <Text color={colors.textMuted}>{fmtTokens(tokensOut)}↓</Text>}
+            <Text color={colors.textMuted}>  ·  </Text>
           </>
         )}
         {costUsd != null && (
           <>
-            <Text color={theme.textMuted}>{fmtCost(costUsd)}</Text>
-            <Text color={theme.textMuted}>  ·  </Text>
+            <Text color={colors.textMuted}>{fmtCost(costUsd)}</Text>
+            <Text color={colors.textMuted}>  ·  </Text>
           </>
         )}
-        <Text color={streaming ? theme.warning : theme.success}>● </Text>
-        <Text color={theme.text}>{agentName}</Text>
-        <Text color={theme.textMuted}>  ·  </Text>
-        <Text color={theme.textMuted}>{host}</Text>
+        <Text color={streaming ? colors.warning : colors.success}>● </Text>
+        <Text color={colors.text}>{agentName}</Text>
+        <Text color={colors.textMuted}>  ·  </Text>
+        <Text color={colors.textMuted}>{host}</Text>
         {toolCount > 0 && (
           <>
-            <Text color={theme.textMuted}>  ·  </Text>
-            <Text color={theme.textMuted}>{toolCount} tool{toolCount === 1 ? '' : 's'}</Text>
+            <Text color={colors.textMuted}>  ·  </Text>
+            <Text color={colors.textMuted}>{toolCount} tool{toolCount === 1 ? '' : 's'}</Text>
           </>
         )}
         {yolo && (
           <>
-            <Text color={theme.textMuted}>  ·  </Text>
-            <Text color={theme.error} bold>🔥 YOLO</Text>
+            <Text color={colors.textMuted}>  ·  </Text>
+            <Text color={colors.error} bold>🔥 YOLO</Text>
           </>
         )}
       </Box>

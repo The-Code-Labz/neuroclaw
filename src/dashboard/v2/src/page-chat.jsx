@@ -598,9 +598,11 @@ const Chat = () => {
         assistantBuffer += evt.content;
         updateLive();
       } else if (evt.type === 'replay') {
-        // v3.2: resume payload — accumulated partial_output we missed while
-        // disconnected. Treat exactly like streamed chunks.
-        assistantBuffer += evt.content;
+        // v3.2: resume payload — full partial_output from the DB. REPLACE the
+        // buffer (not append) — the primary stream may have already populated
+        // assistantBuffer before the connection dropped, and replay contains
+        // everything from the beginning, so appending would double the content.
+        assistantBuffer = evt.content;
         updateLive();
         pushLog('reconnected', true);
       } else if (evt.type === 'heartbeat') {

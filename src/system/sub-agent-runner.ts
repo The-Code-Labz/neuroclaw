@@ -15,8 +15,9 @@ import { logger }     from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
-import { getKimiApiClient }  from '../agent/kimi-api-client';
+import { getOllamaClient }   from '../agent/ollama-client';
 import { getLiteLlmClient }  from '../agent/litellm-client';
+import { streamClaudeCliChat } from '../providers/claude-cli';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
@@ -28,6 +29,7 @@ export interface RunSubAgentOptions {
   parentAgentId?:        string | null;
   parentSessionId?:      string | null;
   priorityOverride?:     string;
+  kind?:                 'code' | 'prose'; // explicit routing override — bypasses keyword scorer
   spawnDepth?:           number;           // defaults to 1 for all sub-agent calls
   allowedToolOverrides?: string[];         // tools the parent explicitly permitted
   notifyPolicy?:         TaskNotifyPolicy; // default: 'done_only'
@@ -48,14 +50,16 @@ interface SubAgentRoute {
   family:   string;
 }
 
-// Two-provider fallback chain: kimi-api ↔ litellm.
+// Two-provider fallback chain: ollama ↔ litellm.
 // If the primary quota-exhausts, the other picks up; no other providers are used.
+// NOTE: kimi-api (Moonshot direct) is intentionally absent — it's reserved for
+// main-agent traffic (Jarvis, FRIDAY) and must not be drained by sub-agent volume.
 const PROVIDER_FALLBACK_MAP: Record<string, SubAgentRoute[]> = {
-  'kimi-api': [
-    { provider: 'litellm',  model: '',  family: 'litellm'  },  // model resolved at runtime
+  'ollama': [
+    { provider: 'litellm', model: '', family: 'litellm' },  // model resolved at runtime
   ],
   'litellm': [
-    { provider: 'kimi-api', model: '',  family: 'kimi-api' },  // model resolved at runtime
+    { provider: 'ollama',  model: '', family: 'ollama'  },  // model resolved at runtime
   ],
 };
 
@@ -170,10 +174,11 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
   // Resolve blank fallback models from live config so the fallback map stays
   // static while model strings come from env vars at call time.
   const resolveModel = (r: SubAgentRoute): string =>
-    r.model || (r.provider === 'kimi-api' ? config.kimiApi.model : config.litellm.model);
+    r.model || (r.provider === 'ollama' ? config.subAgent.ollamaModel : config.litellm.model);
 
-  if (route.provider === 'kimi-api') {
-    const client = getKimiApiClient();
+  if (route.provider === 'ollama') {
+    // Kimi K2.6 cloud via Ollama — coding sub-agent path
+    const client = getOllamaClient();
     const response = await client.chat.completions.create({
       model:    resolveModel(route),
       messages,
@@ -194,6 +199,21 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
   return (response as any).choices?.[0]?.message?.content ?? '';
 }
 
+async function runClaudeCliSubAgent(systemPrompt: string, task: string, ctx: string): Promise<string> {
+  const prompt = ctx ? `Context:\n${ctx}\n\n${task}` : task;
+  const chunks: string[] = [];
+  for await (const chunk of streamClaudeCliChat({
+    prompt,
+    systemPrompt,
+    execEnabled: true,
+    noMcp:       true,
+    maxTurns:    15,
+  })) {
+    chunks.push(chunk);
+  }
+  return chunks.join('');
+}
+
 async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<typeof triageSubAgentModel>): Promise<string> {
   const ctx = truncateContext(opts.context);
 
@@ -211,6 +231,12 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
   }
 
   const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt, opts.allowedToolOverrides);
+
+  // bash-enabled tasks run through claude-cli (the only path with real shell execution).
+  if (opts.allowedToolOverrides?.includes('bash_run')) {
+    logger.info('sub-agent-runner: routing via claude-cli (execEnabled=true)', { task: opts.task.slice(0, 80) });
+    return runClaudeCliSubAgent(systemPrompt, opts.task, ctx);
+  }
 
   const primaryRoute: SubAgentRoute = { provider: triage.provider, model: triage.model, family: triage.family };
   const fallbacks = PROVIDER_FALLBACK_MAP[triage.family] ?? [];
@@ -243,7 +269,7 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
 
 export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
   const taskId = randomUUID();
-  const triage = triageSubAgentModel(opts.task, opts.priorityOverride);
+  const triage = triageSubAgentModel(opts.task, opts.priorityOverride, opts.kind);
   const policy = opts.notifyPolicy ?? 'done_only';
 
   insertSubAgentTask(taskId, opts, triage.provider, triage.model);
@@ -253,6 +279,9 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
   });
   logHive('subtask_triage', `${triage.provider}/${triage.model} (${triage.complexity})`, opts.parentAgentId ?? undefined, {
     taskId, provider: triage.provider, model: triage.model, complexity: triage.complexity,
+    kindOverride: opts.kind ?? null,
+    codeScore: triage.codeScore,
+    proseScore: triage.proseScore,
   });
 
   // Fire-and-forget — never awaited by caller

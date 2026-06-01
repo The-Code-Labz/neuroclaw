@@ -10,9 +10,10 @@
 import OpenAI from 'openai';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { getBgClient } from '../agent/openai-client';
+import { getBgClient, markVoidaiDown, isVoidaiError } from '../agent/openai-client';
 
-let openaiClient: OpenAI | null = null;
+let openaiClient:   OpenAI | null = null;
+let orEmbedClient:  OpenAI | null = null;
 
 /** Returns an OpenAI-compatible client for embeddings. */
 function getEmbedClient(): any {
@@ -27,6 +28,19 @@ function getEmbedClient(): any {
     return openaiClient;
   }
   return getBgClient();
+}
+
+/** Dedicated OpenRouter client for embedding fallback. */
+function getOrEmbedClient(): any {
+  if (!orEmbedClient) {
+    orEmbedClient = new OpenAI({
+      apiKey:         config.openrouter.apiKey,
+      baseURL:        config.openrouter.baseURL,
+      defaultHeaders: { 'HTTP-Referer': 'https://neuroclaw.io', 'X-Title': 'NeuroClaw' },
+      maxRetries:     0,
+    });
+  }
+  return orEmbedClient;
 }
 
 /**
@@ -44,21 +58,40 @@ export async function embedText(text: string): Promise<{ vector: Float32Array; m
   if (trimmed.length < config.embeddings.minChars) return null;
 
   const model = config.embeddings.model;
-  try {
+
+  const tryEmbed = async (client: any, clientLabel: string) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const res = await (getEmbedClient() as any).embeddings.create({
-      model,
-      input: trimmed,
-    });
+    const res = await (client as any).embeddings.create({ model, input: trimmed });
     const data = res?.data?.[0]?.embedding;
     if (!Array.isArray(data) || data.length === 0) {
-      logger.warn('embedText: empty embedding response', { model });
+      logger.warn('embedText: empty embedding response', { model, client: clientLabel });
       return null;
     }
     return { vector: new Float32Array(data as number[]), model };
+  };
+
+  try {
+    return await tryEmbed(getEmbedClient(), 'primary');
   } catch (err) {
-    logger.warn('embedText: provider call failed', { model, err: (err as Error).message });
-    return null;
+    if (isVoidaiError(err)) markVoidaiDown();
+    logger.warn('embedText: primary failed, trying OpenRouter', { model, err: (err as Error).message });
+    if (!config.openrouter.apiKey) {
+      return null;
+    }
+    try {
+      // OpenRouter requires provider-prefixed model names (e.g. "openai/text-embedding-3-small")
+      const orModel = model.includes('/') ? model : `openai/${model}`;
+      const res = await (getOrEmbedClient() as any).embeddings.create({ model: orModel, input: trimmed });
+      const data = res?.data?.[0]?.embedding;
+      if (!Array.isArray(data) || data.length === 0) {
+        logger.warn('embedText: empty OpenRouter embedding response', { orModel });
+        return null;
+      }
+      return { vector: new Float32Array(data as number[]), model: orModel };
+    } catch (orErr) {
+      logger.warn('embedText: OpenRouter also failed', { model, err: (orErr as Error).message });
+      return null;
+    }
   }
 }
 

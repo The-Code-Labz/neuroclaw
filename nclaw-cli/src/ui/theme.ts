@@ -6,11 +6,13 @@ export const theme = {
   text:        'white',           // primary content
   textMuted:   'gray',            // secondary/dim content
   textInverse: 'black',
+  textFaint:   'gray',            // very dim / decorative text (dividers, context lines)
 
   // Brand / accents
   primary:     'magenta',         // assistant name + spinner highlight
   secondary:   'cyanBright',      // user name + prompt cursor
   accent:      'yellow',          // tool icons / spinner
+  brand:       'magenta',         // logo / branding color (alias for primary)
 
   // Status
   success:     'green',

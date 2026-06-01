@@ -50,7 +50,15 @@ export function checkFsBoundary(targetPath: string): void {
 function isDeniedCommand(command: string): string | null {
   const lower = command.toLowerCase();
   for (const pat of config.exec.bashDeny) {
-    if (lower.includes(pat.toLowerCase())) return pat;
+    const lowerPat = pat.toLowerCase();
+    // Patterns ending in '/' need a word-boundary check — otherwise 'rm -rf /'
+    // incorrectly matches 'rm -rf /tmp/workdir' via substring inclusion.
+    if (lowerPat.endsWith('/')) {
+      const escaped = lowerPat.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      if (new RegExp(escaped + '(\\s|$)').test(lower)) return pat;
+    } else if (lower.includes(lowerPat)) {
+      return pat;
+    }
   }
   return null;
 }

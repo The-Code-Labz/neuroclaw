@@ -309,6 +309,24 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
   }
 }
 
+export async function fetchCodexModels(): Promise<string[]> {
+  return new Promise(resolve => {
+    const cmd = config.codex.cliCommand;
+    const child = spawn(cmd, ['debug', 'models'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', (d: Buffer) => { out += d.toString(); });
+    child.on('close', () => {
+      try {
+        const json = JSON.parse(out) as { models?: Array<{ slug?: string }> };
+        resolve((json.models ?? []).map(m => m.slug ?? '').filter(Boolean));
+      } catch {
+        resolve([]);
+      }
+    });
+    child.on('error', () => resolve([]));
+  });
+}
+
 export function logCodexCliInfo(): void {
   logger.info('Codex backend: codex-cli', {
     cliCommand:       config.codex.cliCommand,

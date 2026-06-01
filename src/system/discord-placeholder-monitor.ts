@@ -152,6 +152,12 @@ export function startPlaceholderMonitor(handoff: PlaceholderMonitorHandoff): () 
   let settled = false;
   let lastHeartbeatEdit = Date.now();
 
+  // Optimistic claim: mark delivered=1 immediately so deliverRun (which fires
+  // on run:terminal before this monitor's listener) sees delivered≠0 and bails.
+  // If our placeholder edit later fails transiently, we reset to 0 so the
+  // sweeper/deliverRun can post a fresh reply as backstop.
+  try { markRunDelivered(runId, 1); } catch { /* best-effort */ }
+
   logger.info('placeholder-monitor: start', {
     botId,
     sessionId,
@@ -242,8 +248,11 @@ export function startPlaceholderMonitor(handoff: PlaceholderMonitorHandoff): () 
       return;
     }
 
-    // Transient edit failure (rate limit exhaustion, perms blip). Leave
-    // delivered=0 — deliverRun + sweeper will post a fresh reply as backstop.
+    // Transient edit failure (rate limit exhaustion, perms blip). Reset to
+    // delivered=0 so deliverRun + sweeper can post a fresh reply as backstop.
+    // (We set delivered=1 optimistically at monitor start to block deliverRun
+    // during the normal flow; reset it here only when we genuinely can't edit.)
+    try { markRunDelivered(runId, 0); } catch { /* best-effort */ }
     logger.warn('placeholder-monitor: placeholder edit failed transiently — falling back to deliverRun', {
       botId, sessionId, runId, error: result.error,
     });

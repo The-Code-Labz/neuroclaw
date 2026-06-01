@@ -386,16 +386,23 @@ export function parseAgentSkills(raw: string | null | undefined): string[] {
 // ── Script discovery ────────────────────────────────────────────────────────
 
 /** Resolve the absolute path of a script inside a skill's scripts/ folder.
- *  Path-traversal protected: throws if the resolved path escapes the folder. */
+ *  Path-traversal protected: throws if the resolved path escapes the folder.
+ *  Enforces the declared scripts[] allowlist when the skill has one. */
 export function getSkillScriptPath(skillName: string, filename: string): string {
   const skill = getSkill(skillName);
   if (!skill) throw new Error(`skill "${skillName}" not found`);
   const fname = validateScriptFilename(filename);
+  // Enforce the frontmatter scripts[] allowlist — only declared scripts may run.
+  // When the list is empty the skill hasn't declared any (legacy fallback path);
+  // in that case any file in scripts/ is accepted (same as the old behaviour).
+  if (skill.scripts.length > 0 && !skill.scripts.includes(fname)) {
+    throw new Error(`script "${fname}" is not declared in skill "${skillName}"'s scripts list`);
+  }
   const scriptsDir = path.join(skill.dir, 'scripts');
   const target = path.resolve(scriptsDir, fname);
-  // Defense in depth — even though validateScriptFilename rejects '..' in the
-  // input, double-check the resolved path stays inside scriptsDir.
-  if (!target.startsWith(path.resolve(scriptsDir) + path.sep) && target !== path.resolve(scriptsDir, fname)) {
+  // Defense in depth — even though validateScriptFilename rejects path components,
+  // double-check the resolved path stays strictly inside scriptsDir.
+  if (!target.startsWith(path.resolve(scriptsDir) + path.sep)) {
     throw new Error(`script "${filename}" escapes skill folder`);
   }
   if (!fs.existsSync(target)) throw new Error(`script "${filename}" not found in skill "${skillName}"`);

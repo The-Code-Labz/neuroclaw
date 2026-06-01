@@ -19,8 +19,9 @@ import { zodToJsonSchema } from 'zod-to-json-schema';
 // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires
 const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js') as { CallToolRequestSchema: unknown; ListToolsRequestSchema: unknown };
 import { logger } from '../../utils/logger';
-import { registry, findTool, getAllTools } from '../registry';
-import { getMcpBackedAgentTools, findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
+import { registry, findTool, visibleCoreTools } from '../registry';
+import { findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
+import { META_TOOL_DEFS, META_TOOL_NAMES, dispatchMetaTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 
 export interface McpHttpOptions {
@@ -54,24 +55,29 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const setHandler = (server as any)['setRequestHandler'].bind(server) as (schema: unknown, handler: (req: unknown) => Promise<unknown>) => void;
 
-  // Build the tools list per request so that user-managed MCP servers added
-  // via the dashboard show up in the next `tools/list` call without restart.
+  // Only core tools are listed upfront; everything else is reachable via
+  // search_tools + call_tool. For external surfaces, further filter to
+  // externalSurface:true tools only.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const buildToolsList = (): Array<{ name: string; description: string; inputSchema: any }> => {
-    const allTools = [...getAllTools(), ...getMcpBackedAgentTools()];
-    const tools = opts.clientType === 'external'
+  const buildToolsList = (ctx: ToolContext = {}): Array<{ name: string; description: string; inputSchema: any }> => {
+    const base = visibleCoreTools(ctx);
+    const filtered = opts.clientType === 'external'
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ? allTools.filter(t => (t as any).externalSurface === true)
-      : allTools;
-    return tools.map(t => {
+      ? base.filter(t => (t as any).externalSurface === true)
+      : base;
+    const coreEntries = filtered.map(t => ({
+      name:        t.name,
+      description: t.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const raw: unknown = (t as any).rawInputSchema;
-      const inputSchema = raw && typeof raw === 'object'
-        ? stripMeta(raw)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        : stripMeta(zodToJsonSchema(t.schema as any));
-      return { name: t.name, description: t.description, inputSchema };
-    });
+      inputSchema: stripMeta(zodToJsonSchema(t.schema as any)),
+    }));
+    const metaEntries = (Object.entries(META_TOOL_DEFS) as [string, typeof META_TOOL_DEFS[keyof typeof META_TOOL_DEFS]][]).map(([name, def]) => ({
+      name,
+      description: def.description,
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      inputSchema: stripMeta(zodToJsonSchema(def.schema as any)),
+    }));
+    return [...coreEntries, ...metaEntries];
   };
 
   setHandler(ListToolsRequestSchema, async () => ({ tools: buildToolsList() }));
@@ -79,10 +85,20 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
   setHandler(CallToolRequestSchema, async (req: unknown) => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const request = req as any;
-    const tool = findTool(request.params.name) ?? findMcpBackedAgentTool(request.params.name);
+    const name: string = request.params.name;
+
+    // Meta-tools (search_tools, call_tool) handle their own dispatch.
+    if (META_TOOL_NAMES.has(name)) {
+      const ctx: ToolContext = opts.resolveContext?.() ?? {};
+      const argsStr = JSON.stringify(request.params.arguments ?? {});
+      const result = await dispatchMetaTool(name, argsStr, ctx);
+      return { content: [{ type: 'text', text: result }] };
+    }
+
+    const tool = findTool(name) ?? findMcpBackedAgentTool(name);
     if (!tool) {
       return {
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `unknown tool: ${request.params.name}` }) }],
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `unknown tool: ${name}` }) }],
         isError: true,
       };
     }

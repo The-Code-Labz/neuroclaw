@@ -70,6 +70,7 @@ export type HiveAction =
   | 'skill_created'
   | 'skill_authored'
   | 'skill_forge_failed'
+  | 'skill_forge_fallback'
   | 'skill_promoted_from_memory'
   | 'skill_updated'
   | 'skill_deleted'
@@ -143,7 +144,9 @@ export type HiveAction =
   | 'memory_sweep_started'
   | 'memory_sweep_completed'
   | 'sentinel_reset_agentless'
-  | 'agent_file_sent';
+  | 'agent_file_sent'
+  | 'vision_describe'
+  | 'tool_loop_break';
 
 export interface HiveEvent {
   id:         string;
