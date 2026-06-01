@@ -4,7 +4,7 @@ import { streamSSE } from 'hono/streaming';
 import {
   getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
-  getSessions, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions,
+  getSessions, getSessionsWithPreviews, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions,
   getAgentMessages, createAgentMessage, updateAgentMessageResponse,
   createCommsNote, getCommsNotes, deleteCommsNote, updateCommsNote,
   getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
@@ -22,6 +22,7 @@ import {
   getDebugLogs, type DebugLogRow,
 } from '../db';
 import { approvalEvents } from '../system/approval-events';
+import { notificationEvents } from '../system/notification-events';
 import { config } from '../config';
 import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap, getHealthSummary, getDowntimeEvents, getUptimeTimeline } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
@@ -77,7 +78,7 @@ import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
 import { maybeGenerateSessionTitle } from '../system/session-namer';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
-import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
+import { synthesize, resolveAgentVoice, chunkTextForTts, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices, listChatterboxVoices } from '../audio/voices';
@@ -130,6 +131,120 @@ async function probeBrowserless(): Promise<BrowserStatusCache> {
   return _browserStatusCache;
 }
 
+
+// ── State-stream broadcast registry ───────────────────────────────────────
+// All open /api/state/stream connections register a writer here. broadcastState
+// fans out to every live connection; dead writers are pruned automatically.
+type StateWriter = (event: object) => Promise<void>;
+const _stateWriters = new Set<StateWriter>();
+
+async function broadcastState(event: object): Promise<void> {
+  if (_stateWriters.size === 0) return;
+  const dead: StateWriter[] = [];
+  for (const write of _stateWriters) {
+    try { await write(event); }
+    catch { dead.push(write); }
+  }
+  for (const w of dead) _stateWriters.delete(w);
+}
+
+// Wire existing event buses to broadcast incremental updates.
+// Module-level so listeners are registered once per process lifetime.
+agentBus.on('agent', () => {
+  broadcastState({ type: 'agents', agents: getAllAgents() }).catch(() => {});
+});
+hiveEvents.on('event', (evt: import('../system/hive-mind').HiveEvent) => {
+  broadcastState({ type: 'hive_event', event: evt }).catch(() => {});
+});
+taskEvents.on('task_created', () => {
+  broadcastState({ type: 'tasks', tasks: getTasks() }).catch(() => {});
+});
+taskEvents.on('task_complete', () => {
+  broadcastState({ type: 'tasks', tasks: getTasks() }).catch(() => {});
+});
+taskEvents.on('task_failed', () => {
+  broadcastState({ type: 'tasks', tasks: getTasks() }).catch(() => {});
+});
+notificationEvents.on('notification', (evt: import('../system/notification-events').DashboardNotificationEvent) => {
+  broadcastState({ type: 'notification', notification: evt }).catch(() => {});
+});
+
+// ── Core-status cache (15s TTL) — shared between /api/core/status and state-stream ─
+let _coreStatusCache: Awaited<ReturnType<typeof buildCoreStatus>> | null = null;
+let _coreStatusCachedAt = 0;
+const CORE_STATUS_TTL_MS = 15_000;
+
+async function getCachedCoreStatus() {
+  const now = Date.now();
+  if (_coreStatusCache && now - _coreStatusCachedAt < CORE_STATUS_TTL_MS) {
+    return _coreStatusCache;
+  }
+  _coreStatusCache = await buildCoreStatus();
+  _coreStatusCachedAt = Date.now();
+  return _coreStatusCache;
+}
+
+// ── State snapshot (all primary-wave data in one shot) ────────────────────
+async function buildStateSnapshot() {
+  const db = getDb();
+  const core     = await getCachedCoreStatus();
+  const agents   = getAllAgents();
+  const sessions = getSessionsWithPreviews(100);
+  const tasks    = getTasks();
+  const hive     = getHiveEvents(120);
+  const anthropic = getAnthropicAuthStatus();
+  const notifList = getAgentUserMessages({ limit: 80, unreadOnly: false, undismissedOnly: true });
+  const unreadCount = getUnreadAgentUserMessageCount();
+  const mem = process.memoryUsage();
+  const cpu = process.cpuUsage();
+  const status = {
+    status:    'online',
+    version:   process.env.npm_package_version || '1.0.0',
+    checkedAt: new Date().toISOString(),
+    model:     config.voidai.model,
+    uptime:    process.uptime(),
+    agents:    agents.filter((a: { status: string }) => a.status === 'active').length,
+    sessions:  (db.prepare('SELECT COUNT(*) as n FROM sessions').get() as { n: number }).n,
+    messages:  (db.prepare('SELECT COUNT(*) as n FROM messages').get() as { n: number }).n,
+    tempAgents: agents.filter((a: { temporary: number; status: string }) => a.temporary && a.status === 'active').length,
+    parallelSessions: sessionQueueManager.activeCount(),
+    process: {
+      pid: process.pid,
+      memory: { rssMb: Math.round(mem.rss/1024/1024), heapUsedMb: Math.round(mem.heapUsed/1024/1024), heapTotalMb: Math.round(mem.heapTotal/1024/1024), externalMb: Math.round(mem.external/1024/1024) },
+      cpuMicros: { user: cpu.user, system: cpu.system },
+    },
+    anthropic,
+  };
+  return { core, agents, sessions, tasks, hive, notifications: { notifications: notifList, unreadCount }, status, claude: anthropic };
+}
+
+// ── CLI probe result cache (30s TTL, shared across buildProviderSummaries + buildCoreStatus) ─
+interface CliProbeCache {
+  claudeProbe:     { ok: boolean; version: string | null; binaryPath: string | null; error: string | null };
+  codexProbe:      { ok: boolean; version: string | null; error: string | null };
+  antigravityProbe:{ ok: boolean; model: string | null; error: string | null };
+  opencodeProbe:   { ok: boolean; binaryPath: string | null; version: string | null; error: string | null };
+}
+let _cliProbeCache: CliProbeCache | null = null;
+let _cliProbeCachedAt = 0;
+const CLI_PROBE_TTL_MS = 30_000;
+
+async function getCliProbes(): Promise<CliProbeCache> {
+  const now = Date.now();
+  if (_cliProbeCache && now - _cliProbeCachedAt < CLI_PROBE_TTL_MS) {
+    return _cliProbeCache;
+  }
+  const [claudeProbe, codexProbe, antigravityProbe, opencodeProbe] = await Promise.all([
+    probeClaudeCli().catch(err     => ({ ok: false as const, version: null as string | null, binaryPath: null as string | null, error: (err as Error).message })),
+    probeCodexCli().catch(err      => ({ ok: false as const, version: null as string | null, error: (err as Error).message })),
+    probeAntigravity().catch(err   => ({ ok: false as const, model: null as string | null, error: (err as Error).message })),
+    probeOpencodeCli().catch(err   => ({ ok: false as const, binaryPath: null as string | null, version: null as string | null, error: (err as Error).message })),
+  ]);
+  const result: CliProbeCache = { claudeProbe, codexProbe, antigravityProbe, opencodeProbe };
+  _cliProbeCache = result;
+  _cliProbeCachedAt = Date.now();
+  return result;
+}
 
 // ── Webhook deduplication ────────────────────────────────────────────────────
 // Prevents rapid-fire webhooks from triggering duplicate job executions.
@@ -361,10 +476,7 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
     agentCounts.set(key, (agentCounts.get(key) ?? 0) + row.n);
   }
 
-  const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
-  const codexProbe = await probeCodexCli().catch(err => ({ ok: false, version: null, error: (err as Error).message }));
-  const antigravityProbe = await probeAntigravity().catch(err => ({ ok: false, model: null, error: (err as Error).message }));
-  const opencodeProbe = await probeOpencodeCli().catch(err => ({ ok: false, binaryPath: null, version: null, error: (err as Error).message }));
+  const { claudeProbe, codexProbe, antigravityProbe, opencodeProbe } = await getCliProbes();
   const recentClaude429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
 
   const summaries: ProviderSummary[] = Array.from(providerIds).sort((a, b) => {
@@ -540,7 +652,7 @@ async function buildCoreStatus() {
     ? Math.round(heartbeatLatencies.reduce((a, b) => a + b, 0) / heartbeatLatencies.length)
     : null;
 
-  const claudeProbe = await probeClaudeCli().catch(err => ({ ok: false, binaryPath: null, version: null, error: (err as Error).message }));
+  const { claudeProbe } = await getCliProbes();
   const anthropic = getAnthropicAuthStatus();
   const claudeReady = config.claude.backend === 'claude-cli'
     ? claudeProbe.ok
@@ -778,7 +890,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.get('/api/core/status', async (c) => {
     try {
-      return c.json(await buildCoreStatus());
+      return c.json(await getCachedCoreStatus());
     } catch (err) {
       return c.json({ error: (err as Error).message }, 500);
     }
@@ -980,20 +1092,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   // ── Sessions / Messages ──────────────────────────────────────────────────
   app.get('/api/sessions', (c) => {
-    const sessions = getSessions(100);
-    // Add last message preview for each session
-    const db = getDb();
-    const withPreviews = sessions.map(s => {
-      const lastMsg = db.prepare(
-        'SELECT content, role FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT 1'
-      ).get(s.id) as { content: string; role: string } | undefined;
-      return {
-        ...s,
-        last_message: lastMsg ? lastMsg.content.slice(0, 100) + (lastMsg.content.length > 100 ? '…' : '') : null,
-        last_role: lastMsg?.role ?? null,
-      };
-    });
-    return c.json(withPreviews);
+    return c.json(getSessionsWithPreviews(100));
   });
 
   app.get('/api/sessions/:id', (c) => {
@@ -4705,6 +4804,60 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     });
   });
 
+  // ── State stream — push-based replacement for polling ────────────────────
+  // On connect: immediately sends a full primary-data snapshot (core, agents,
+  // sessions, tasks, hive, notifications). Then pushes incremental updates
+  // whenever agents/tasks/hive/notifications change, plus a refreshed core+status
+  // every 30 s. Clients that use this stream don't need to poll /api/* at all
+  // for primary data; they fall back to the old polling cycle for secondary data
+  // (analytics, memory, vault, etc.) on a 120 s interval.
+  app.get('/api/state/stream', async (c) => {
+    return streamSSE(c, async (stream) => {
+      const write: StateWriter = async (event) => {
+        await stream.writeSSE({ data: JSON.stringify(event) });
+      };
+      _stateWriters.add(write);
+
+      // Immediate snapshot so new tabs skip the BOOTING state entirely.
+      try {
+        const snapshot = await buildStateSnapshot();
+        await write({ type: 'snapshot', ...snapshot });
+      } catch (err) {
+        await write({ type: 'error', message: (err as Error).message });
+      }
+
+      // Periodic core+status refresh (can't be event-driven — it's a score calculation).
+      const coreId = setInterval(async () => {
+        try {
+          _coreStatusCache = null; // bust cache so we recompute
+          const core   = await getCachedCoreStatus();
+          const status = { status: 'online', version: process.env.npm_package_version || '1.0.0', checkedAt: new Date().toISOString(), uptime: process.uptime(), model: config.voidai.model };
+          await write({ type: 'core_update', core, status });
+        } catch { /* stream closed — interval cleanup below */ }
+      }, 30_000);
+
+      // Keepalive so proxies don't close the connection.
+      const pingId = setInterval(async () => {
+        try { await write({ type: 'ping' }); }
+        catch { clearInterval(pingId); }
+      }, 25_000);
+
+      const cleanup = () => {
+        clearInterval(coreId);
+        clearInterval(pingId);
+        _stateWriters.delete(write);
+      };
+
+      try {
+        await new Promise<void>((resolve) => {
+          stream.onAbort(() => { cleanup(); resolve(); });
+        });
+      } finally {
+        cleanup();
+      }
+    });
+  });
+
   // ── Audio: TTS + transcription ──────────────────────────────────────────
   // Surfaces: dashboard chat (mic + speaker buttons) and Discord bot inbound/outbound.
   // Token gating is shared with all other /api routes via the dashboard server middleware.
@@ -4834,16 +4987,18 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
     }
 
-    // Async path: enqueue TTS job and return job ID immediately.
-    const job = enqueueJob('tts_synthesize', {
-      text,
+    // Async path: split into chunks and enqueue one job per chunk so no
+    // single synthesis call exceeds the provider timeout.
+    const chunks = chunkTextForTts(text, config.audio.ttsChunkChars);
+    const jobs = chunks.map(chunk => enqueueJob('tts_synthesize', {
+      text: chunk,
       provider: provider as TtsProvider,
       voiceId,
       format: body.format ?? 'mp3',
       agentId: body.agentId,
       replyTarget: 'dashboard',
-    }, 5);
-    return c.json({ queued: true, jobId: job.id, cacheKey });
+    }, 5));
+    return c.json({ queued: true, jobId: jobs[0].id, jobIds: jobs.map(j => j.id), chunks: jobs.length, cacheKey });
   });
 
   // ── Automation (Cron Jobs + Webhooks) ─────────────────────────────────────

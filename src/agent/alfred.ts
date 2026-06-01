@@ -154,9 +154,10 @@ const RUN_SUBTASK_GUIDANCE =
   '  "Analyst"    → data analysis, comparisons, evaluations\n' +
   '  "Writer"     → drafts, summaries, documentation\n' +
   '  "Planner"    → task breakdown, architecture decisions\n\n' +
-  'Shell/git tasks: set allow_bash: true whenever the sub-agent needs to run shell\n' +
-  'commands (git push, git commit, npm install, file writes). Without it the sub-agent\n' +
-  'cannot execute any shell commands and the task will silently fail.\n\n' +
+  'Shell/git tasks: set allow_bash: true when the sub-agent needs to actually run\n' +
+  'shell commands (git push, git commit, npm install, curl with credentials).\n' +
+  'For code generation and file changes, omit allow_bash — the sub-agent will\n' +
+  'return complete file content in fenced code blocks which you can apply via fs_write.\n\n' +
   'Retrieving results — CRITICAL:\n' +
   'On your NEXT TURN after spawning, call get_subtask_result(taskId) FIRST, before\n' +
   'spawning again or composing any reply. Re-spawning for the same task without\n' +
@@ -678,8 +679,8 @@ async function chatStreamOpenAI(
       streamHoldback = '';
       // Reset VoidAI peek state for each retry attempt.
       voidaiPeekBuf.length = 0;
-      voidaiPeekState = (resolver.key === 'voidai' && (canFallbackToClaudeCli(resolvedModel) || canFallbackToCodexCli(resolvedModel))) ? 'peek' : 'streaming';
-      const VOIDAI_ERROR_PEEK_LEN = 34; // covers "[An error occurred. Reference: " (31 chars) + margin
+      voidaiPeekState = (resolver.key === 'voidai') ? 'peek' : 'streaming';
+      const VOIDAI_ERROR_PEEK_LEN = 10; // "[An error" is 9 chars — distinctive enough to abort; keep 10 for margin
       // Text-tool-call peek buffer for providers that output tool invocations as
       // text content (<tool_call>…</tool_call>) instead of structured tool_calls
       // deltas (see `textToolCallProvider` above). We buffer the first
@@ -735,6 +736,13 @@ async function chatStreamOpenAI(
           if (config.ollama.numCtx > 0) {
             createParams.options = { num_ctx: config.ollama.numCtx };
           }
+        }
+        if (resolver.key === 'voidai') {
+          // VoidAI does not support stream_options.include_usage — it causes the
+          // stream to abort and return an error-text sentinel instead of a real reply.
+          // LiteLLM normalizes this away before forwarding; the direct path must do
+          // the same or VoidAI silently fails on every request.
+          delete createParams.stream_options;
         }
         if (resolver.key === 'litellm') {
           // Some LiteLLM-proxied models (e.g. Claude cheap/metered variants) don't
@@ -883,7 +891,7 @@ async function chatStreamOpenAI(
                 // Buffer until we have enough chars to rule out the VoidAI error sentinel.
                 voidaiPeekBuf.push(textDelta);
                 if (textAccum.length >= VOIDAI_ERROR_PEEK_LEN) {
-                  if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+                  if (/^\s*\[An error/i.test(textAccum)) {
                     voidaiPeekState = 'aborted'; // error confirmed — suppress, fallback fires after stream ends
                   } else {
                     voidaiPeekState = 'streaming'; // legit reply — flush buffer and proceed normally
@@ -957,7 +965,7 @@ async function chatStreamOpenAI(
         // mid-stream threshold check above.  Legitimate short replies get flushed; error
         // sentinels get suppressed (voidaiPeekState → 'aborted' for the post-loop handler).
         if (voidaiPeekBuf.length > 0 && voidaiPeekState === 'peek') {
-          if (/^\s*\[An error occurred\.\s*Reference:/i.test(textAccum)) {
+          if (/^\s*\[An error/i.test(textAccum)) {
             voidaiPeekState = 'aborted';
           } else {
             for (const bc of voidaiPeekBuf) await onChunk(bc);
@@ -1140,7 +1148,7 @@ async function chatStreamOpenAI(
             await onChunk('*(VoidAI is temporarily unavailable and the fallback also failed — please retry your message in a moment.)*');
             return;
           }
-        } else {
+        } else if (canFallbackToCodexCli(resolvedModel)) {
           const fallbackModel = getVoidAiCodexFallback(resolvedModel)!;
           logger.warn(`VoidAI error text — falling back to Codex CLI (${fallbackModel})`, { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
           logHive('voidai_fallback', `VoidAI error text → Codex CLI (${fallbackModel})`, agentId, { originalModel: resolvedModel, fallbackModel }, activeRunId);
@@ -1154,6 +1162,14 @@ async function chatStreamOpenAI(
             await onChunk('*(VoidAI is temporarily unavailable and the fallback also failed — please retry your message in a moment.)*');
             return;
           }
+        } else {
+          // No fallback configured for this model — surface a clean error instead of crashing.
+          logger.error('VoidAI error text — no fallback available', { model: resolvedModel, text: textAccum.trim().slice(0, 120) });
+          logHive('voidai_fallback', 'VoidAI error text — no fallback', agentId, { originalModel: resolvedModel }, activeRunId);
+          generation?.end({ output: '[voidai_text_error_no_fallback]', metadata: { fallbackTo: null } });
+          if (ownsRun) endRun(activeRunId, { status: 'error', error_text: textAccum.trim() });
+          await onChunk('*(VoidAI is temporarily unavailable. Please retry your message in a moment.)*');
+          return;
         }
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: null });
         return;
@@ -1936,7 +1952,7 @@ async function chatStreamCodexCli(
     initiatingAgentId: agentId,
     userMessage,
   });
-  const { streamCodexCliChat, CodexCliAuthError, CodexCliRateLimitError } = await import('../providers/codex-cli');
+  const { streamCodexCliChat, CodexCliAuthError, CodexCliRateLimitError, CODEX_CHATGPT_MODELS } = await import('../providers/codex-cli');
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
@@ -1972,7 +1988,12 @@ async function chatStreamCodexCli(
     ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
     : activeSystemPrompt;
 
-  const model = agentRecord?.model || 'gpt-5.5';
+  const configuredModel = agentRecord?.model;
+  const isValidCodexModel = configuredModel && (CODEX_CHATGPT_MODELS as readonly string[]).includes(configuredModel);
+  if (configuredModel && !isValidCodexModel) {
+    logger.warn('chatStreamCodexCli: configured model not in Codex ChatGPT allowlist, falling back to gpt-5.5', { configured: configuredModel });
+  }
+  const model = isValidCodexModel ? configuredModel : 'gpt-5.5';
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
   const generation = trace?.generation({
     name: 'codex-cli-completion',

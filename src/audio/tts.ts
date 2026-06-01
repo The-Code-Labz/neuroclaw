@@ -349,6 +349,38 @@ async function safeReadError(res: Response): Promise<string> {
   }
 }
 
+/**
+ * Split text into chunks that fit within maxChars, breaking at sentence
+ * boundaries where possible. Used by enqueue sites to avoid single-job
+ * timeouts on long replies.
+ */
+export function chunkTextForTts(text: string, maxChars: number): string[] {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return [trimmed];
+
+  const chunks: string[] = [];
+  let remaining = trimmed;
+
+  while (remaining.length > maxChars) {
+    const window = remaining.slice(0, maxChars);
+    const lastBoundary = Math.max(
+      window.lastIndexOf('. '),
+      window.lastIndexOf('! '),
+      window.lastIndexOf('? '),
+      window.lastIndexOf('.\n'),
+      window.lastIndexOf('!\n'),
+      window.lastIndexOf('?\n'),
+    );
+
+    const cutAt = lastBoundary > 0 ? lastBoundary + 2 : maxChars;
+    chunks.push(remaining.slice(0, cutAt).trim());
+    remaining = remaining.slice(cutAt).trim();
+  }
+
+  if (remaining) chunks.push(remaining);
+  return chunks.filter(c => c.length > 0);
+}
+
 /** Resolve TTS provider+voice for an agent record, falling back to env defaults. */
 export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voice?: string | null }): { provider: TtsProvider; voiceId: string } {
   const provider: TtsProvider =

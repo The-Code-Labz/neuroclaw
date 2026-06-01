@@ -191,7 +191,8 @@ async function runAgentTurn(
     undefined,
     runId ?? undefined,
   );
-  saveMessage(sessId, 'assistant', response, recipient.id);
+  // chatStream already saves both the user and assistant messages internally;
+  // a second saveMessage here would double-write every agent-to-agent response.
   return { sessionId: sessId, response };
 }
 
@@ -2057,7 +2058,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       agent_name:    z.string().optional().describe('Optional specialist persona name for the sub-agent'),
       priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
-      allow_bash:    z.boolean().optional().describe('Set true to allow the sub-agent to run shell/git commands (e.g. git commit, git push). Off by default — only enable when the task explicitly requires committing or pushing.'),
+      allow_bash:    z.boolean().optional().describe('Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
     }),
     shape: {
@@ -2066,7 +2067,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       agent_name:    z.string().optional().describe('Optional specialist persona name for the sub-agent'),
       priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
-      allow_bash:    z.boolean().optional().describe('Set true to allow the sub-agent to run shell/git commands (e.g. git commit, git push). Off by default — only enable when the task explicitly requires committing or pushing.'),
+      allow_bash:    z.boolean().optional().describe('Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
     },
     gate: gateSubAgent,

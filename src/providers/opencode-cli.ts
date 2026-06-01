@@ -77,7 +77,7 @@ export interface OpencodeProbeResult {
   ok:         boolean;
   binaryPath: string | null;
   version:    string | null;
-  error?:     string;
+  error:      string | null;
 }
 
 export async function probeOpencodeCli(): Promise<OpencodeProbeResult> {
@@ -91,7 +91,7 @@ export async function probeOpencodeCli(): Promise<OpencodeProbeResult> {
     child.on('error', err => resolve({ ok: false, binaryPath: cmd, version: null, error: err.message }));
     child.on('close', code => {
       if (code !== 0) return resolve({ ok: false, binaryPath: cmd, version: null, error: stderr.trim() || `exit ${code}` });
-      resolve({ ok: true, binaryPath: cmd, version: stdout.trim() });
+      resolve({ ok: true, binaryPath: cmd, version: stdout.trim(), error: null });
     });
   });
 }

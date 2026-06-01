@@ -884,6 +884,9 @@ function runMigrations(database: Database.Database): void {
   //   hive_mind: session-scoped event replay (dashboard + curator)
   'CREATE INDEX IF NOT EXISTS idx_tasks_agent_status   ON tasks(agent_id, status)',
   'CREATE INDEX IF NOT EXISTS idx_hive_session_action  ON hive_mind(session_id, action)',
+  // perf: sessions list + per-session last-message preview (routes.ts /api/sessions)
+  'CREATE INDEX IF NOT EXISTS idx_sessions_updated_at        ON sessions(updated_at DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_messages_session_created   ON messages(session_id, created_at DESC)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2361,6 +2364,27 @@ export function getSessions(limit = 50): SessionRecord[] {
   return getDb()
     .prepare('SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?')
     .all(limit) as SessionRecord[];
+}
+
+export function getSessionsWithPreviews(limit = 100): Array<SessionRecord & { last_message: string | null; last_role: string | null }> {
+  // Single query: correlated subqueries use idx_messages_session_created so each
+  // inner lookup is O(log N) instead of a full scan. No N+1 prepared statements.
+  return getDb().prepare(`
+    SELECT s.*,
+      (SELECT SUBSTR(content, 1, 101) FROM messages WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1) AS _raw_content,
+      (SELECT role              FROM messages WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1) AS last_role
+    FROM sessions s
+    ORDER BY s.updated_at DESC
+    LIMIT ?
+  `).all(limit).map((row: unknown) => {
+    const r = row as SessionRecord & { _raw_content: string | null; last_role: string | null };
+    const raw = r._raw_content;
+    const { _raw_content: _, ...rest } = r;
+    return {
+      ...rest,
+      last_message: raw ? (raw.length > 100 ? raw.slice(0, 100) + '…' : raw) : null,
+    };
+  }) as Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
 }
 
 export function getSessionMessages(sessionId: string): MessageRecord[] {

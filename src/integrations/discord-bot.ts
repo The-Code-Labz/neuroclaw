@@ -45,7 +45,7 @@ import {
   type DiscordBotRow,
 } from '../db';
 import { transcribe } from '../audio/transcribe';
-import { resolveAgentVoice } from '../audio/tts';
+import { resolveAgentVoice, chunkTextForTts } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { listSkills } from '../skills/skill-loader';
@@ -1208,21 +1208,26 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
           });
         } else {
           // Enqueue TTS generation so the reply path stays fast.
-          enqueueJob('tts_synthesize', {
-            text: result.reply,
-            provider: voice.provider,
-            voiceId: voice.voiceId || undefined,
-            format: 'mp3',
-            agentId,
-            sessionId: sessionId,
-            replyTarget: 'discord',
-            discordContext: {
-              botId:     bot.row.id,
-              channelId: msg.channelId,
-              messageId: msg.id,
-              userId:    msg.author.id,
-            },
-          }, 5);
+          // Long replies are split into per-sentence chunks so no single job
+          // exceeds the provider's synthesis timeout.
+          const chunks = chunkTextForTts(result.reply, config.audio.ttsChunkChars);
+          for (const chunk of chunks) {
+            enqueueJob('tts_synthesize', {
+              text: chunk,
+              provider: voice.provider,
+              voiceId: voice.voiceId || undefined,
+              format: 'mp3',
+              agentId,
+              sessionId: sessionId,
+              replyTarget: 'discord',
+              discordContext: {
+                botId:     bot.row.id,
+                channelId: msg.channelId,
+                messageId: msg.id,
+                userId:    msg.author.id,
+              },
+            }, 5);
+          }
         }
       } catch (err) {
         logger.warn('discord-bot: tts failed', { botId: bot.row.id, agentId, err: (err as Error).message });

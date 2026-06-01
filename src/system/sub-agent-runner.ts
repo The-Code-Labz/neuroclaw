@@ -17,10 +17,13 @@ import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
 import { getOllamaClient }   from '../agent/ollama-client';
 import { getLiteLlmClient }  from '../agent/litellm-client';
-import { streamClaudeCliChat } from '../providers/claude-cli';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
+import { findTool } from '../tools/registry';
+import { dispatchOpenAiTool } from '../tools/adapters/openai';
+import type { ToolContext } from '../tools/context';
+import { zodToJsonSchema } from 'zod-to-json-schema';
 
 export interface RunSubAgentOptions {
   task:                  string;
@@ -84,12 +87,14 @@ function isQuotaError(err: unknown): boolean {
 }
 
 // ── System prompt sanitizer ────────────────────────────────────────────────
+// Only strip literal NeuroClaw tool-call references that would confuse an
+// external provider (no fs_write/bash_run available on non-CLI paths).
+// Do NOT strip generic English like "write the file to" — that corrupts prompts
+// that use those words non-literally and leaves the sub-agent with no guidance.
 
 const SUB_AGENT_TOOL_INSTRUCTION_PATTERNS = [
   /use\s+`?fs_write`?\s+to\b/gi,
   /call\s+`?bash_run`?\b/gi,
-  /write\s+(?:the\s+)?(?:file|output|result)\s+to\b/gi,
-  /save\s+(?:the\s+)?(?:file|output|result)\s+(?:to|at)\b/gi,
 ];
 
 function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: string[]): string {
@@ -97,12 +102,12 @@ function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: 
   let sanitized = prompt;
   if (!bashAllowed) {
     for (const pattern of SUB_AGENT_TOOL_INSTRUCTION_PATTERNS) {
-      sanitized = sanitized.replace(pattern, '[omitted for sub-agent context]');
+      sanitized = sanitized.replace(pattern, '[not available in text-only sub-agent mode]');
     }
   }
   const note = bashAllowed
-    ? '\n\nNOTE: You are running as a sub-agent. You MAY use bash and git commands to complete this task (e.g. git add, git commit, git push). Return a concise summary of what you did.'
-    : '\n\nNOTE: You are running as a sub-agent. Return your output as text. Do not attempt to write files or run shell commands.';
+    ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.'
+    : '\n\nNOTE: You are running as a text-only sub-agent — you cannot write to disk or run shell commands. OUTPUT CONTRACT: return complete file content in fenced code blocks annotated with the target path (e.g. ```typescript src/foo.ts\n...\n```). For multiple files, stack the blocks. The parent agent will apply the changes using fs_write. Do NOT summarize or describe changes — return the actual full content.';
   return sanitized + note;
 }
 
@@ -164,54 +169,84 @@ export function cancelTask(taskId: string, reason: string): void {
   ).run(reason, taskId);
 }
 
+// Tools always available to sub-agents (safe read/write ops).
+// bash_run is added only when the parent explicitly permits it via allowedToolOverrides.
+const FILE_TOOL_NAMES = ['fs_read', 'fs_write', 'fs_list'] as const;
+const MAX_TOOL_TURNS  = 8;
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function buildSubAgentTool(name: string): any | null {
+  const t = findTool(name);
+  if (!t) return null;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const schema = zodToJsonSchema(t.schema as any) as any;
+  delete schema.$schema;
+  return { type: 'function', function: { name: t.name, description: t.description, parameters: schema } };
+}
+
 async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: string, systemPrompt: string): Promise<string> {
-  const messages = [
-    { role: 'system' as const, content: systemPrompt },
-    ...(ctx ? [{ role: 'user' as const, content: `Context:\n${ctx}` }] : []),
-    { role: 'user' as const, content: opts.task },
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const messages: any[] = [
+    { role: 'system', content: systemPrompt },
+    ...(ctx ? [{ role: 'user', content: `Context:\n${ctx}` }] : []),
+    { role: 'user', content: opts.task },
   ];
 
-  // Resolve blank fallback models from live config so the fallback map stays
-  // static while model strings come from env vars at call time.
   const resolveModel = (r: SubAgentRoute): string =>
     r.model || (r.provider === 'ollama' ? config.subAgent.ollamaModel : config.litellm.model);
 
-  if (route.provider === 'ollama') {
-    // Kimi K2.6 cloud via Ollama — coding sub-agent path
-    const client = getOllamaClient();
-    const response = await client.chat.completions.create({
-      model:    resolveModel(route),
-      messages,
-      stream:   false,
-    });
+  const toolCtx: ToolContext = {
+    agentId:              opts.parentAgentId ?? null,
+    spawnDepth:           1,
+    allowedToolOverrides: opts.allowedToolOverrides,
+  };
+
+  const toolNames = [
+    ...FILE_TOOL_NAMES,
+    ...(opts.allowedToolOverrides?.includes('bash_run') ? ['bash_run'] : []),
+  ];
+  const tools = toolNames.map(buildSubAgentTool).filter(Boolean);
+
+  const client = route.provider === 'ollama' ? getOllamaClient() : getLiteLlmClient();
+  const model  = resolveModel(route);
+
+  for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return (response as any).choices?.[0]?.message?.content ?? '';
+    const response: any = await client.chat.completions.create({
+      model,
+      messages,
+      stream: false,
+      ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : {}),
+    });
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const choice = (response as any).choices?.[0];
+    const msg    = choice?.message;
+    if (!msg) break;
+
+    if (choice.finish_reason === 'tool_calls' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+      messages.push({ role: 'assistant', content: msg.content ?? null, tool_calls: msg.tool_calls });
+
+      const results = await Promise.all(
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        msg.tool_calls.map(async (tc: any) => ({
+          role:         'tool' as const,
+          tool_call_id: tc.id,
+          content:      await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx),
+        })),
+      );
+      messages.push(...results);
+      logger.info('sub-agent-runner: tool turn', { turn, tools: msg.tool_calls.map((tc: any) => tc.function.name) });
+      continue;
+    }
+
+    return msg.content ?? '';
   }
 
-  // litellm (MiniMax 2.7) — default for all non-code tasks
-  const client = getLiteLlmClient();
-  const response = await client.chat.completions.create({
-    model:    resolveModel(route),
-    messages,
-    stream:   false,
-  });
+  // Exhausted turns — return last assistant text if any
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (response as any).choices?.[0]?.message?.content ?? '';
-}
-
-async function runClaudeCliSubAgent(systemPrompt: string, task: string, ctx: string): Promise<string> {
-  const prompt = ctx ? `Context:\n${ctx}\n\n${task}` : task;
-  const chunks: string[] = [];
-  for await (const chunk of streamClaudeCliChat({
-    prompt,
-    systemPrompt,
-    execEnabled: true,
-    noMcp:       true,
-    maxTurns:    15,
-  })) {
-    chunks.push(chunk);
-  }
-  return chunks.join('');
+  const last = [...messages].reverse().find((m: any) => m.role === 'assistant' && typeof m.content === 'string');
+  return (last?.content as string | undefined) ?? '';
 }
 
 async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<typeof triageSubAgentModel>): Promise<string> {
@@ -231,12 +266,6 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
   }
 
   const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt, opts.allowedToolOverrides);
-
-  // bash-enabled tasks run through claude-cli (the only path with real shell execution).
-  if (opts.allowedToolOverrides?.includes('bash_run')) {
-    logger.info('sub-agent-runner: routing via claude-cli (execEnabled=true)', { task: opts.task.slice(0, 80) });
-    return runClaudeCliSubAgent(systemPrompt, opts.task, ctx);
-  }
 
   const primaryRoute: SubAgentRoute = { provider: triage.provider, model: triage.model, family: triage.family };
   const fallbacks = PROVIDER_FALLBACK_MAP[triage.family] ?? [];

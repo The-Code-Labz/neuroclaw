@@ -257,7 +257,7 @@ export interface CliProbeResult {
   ok:         boolean;
   binaryPath: string | null;
   version:    string | null;
-  error?:     string;
+  error:      string | null;
 }
 
 export async function probeClaudeCli(): Promise<CliProbeResult> {
@@ -273,7 +273,7 @@ export async function probeClaudeCli(): Promise<CliProbeResult> {
     });
     child.on('close', code => {
       if (code === 0) {
-        resolve({ ok: true, binaryPath: cmd, version: stdout.trim() });
+        resolve({ ok: true, binaryPath: cmd, version: stdout.trim(), error: null });
       } else {
         resolve({ ok: false, binaryPath: cmd, version: null, error: stderr.trim() || `exit ${code}` });
       }

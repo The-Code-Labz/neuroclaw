@@ -27,6 +27,9 @@ import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 export class CodexCliAuthError    extends Error { constructor(m='codex login required (run `codex login`)') { super(m); this.name='CodexCliAuthError'; } }
 export class CodexCliRateLimitError extends Error { constructor(m='codex rate limit')                       { super(m); this.name='CodexCliRateLimitError'; } }
 
+// Models valid with ChatGPT subscription auth. Anything else fails at the server.
+export const CODEX_CHATGPT_MODELS = ['gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.2'] as const;
+
 export interface CodexCliUsage {
   input_tokens?:   number;
   output_tokens?:  number;
@@ -102,7 +105,7 @@ export interface CodexProbeResult {
   binaryPath: string | null;
   version:    string | null;
   authMode:   string | null;     // 'chatgpt' | 'apikey' | null
-  error?:     string;
+  error:      string | null;
 }
 
 export async function probeCodexCli(): Promise<CodexProbeResult> {
@@ -125,7 +128,7 @@ export async function probeCodexCli(): Promise<CodexProbeResult> {
           authMode = parsed.auth_mode ?? null;
         }
       } catch { /* ignore */ }
-      resolve({ ok: true, binaryPath: cmd, version: stdout.trim(), authMode });
+      resolve({ ok: true, binaryPath: cmd, version: stdout.trim(), authMode, error: null });
     });
   });
 }

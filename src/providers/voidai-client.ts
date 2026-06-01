@@ -8,7 +8,7 @@
 import { logger } from '../utils/logger';
 
 const RETRIABLE_STATUSES = new Set([502, 503, 504]);
-const BACKOFF_MS = [1_000, 3_000, 7_000];
+const BACKOFF_MS = [200, 1_000, 3_000]; // gateway errors usually resolve in <200ms; cut first wait from 1s
 
 export async function voidaiChatWithRetry<T>(
   fn: () => Promise<T>,

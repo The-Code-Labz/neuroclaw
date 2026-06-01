@@ -1,6 +1,7 @@
 import { getDb, logAudit } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
+import { cleanupOldTasks } from './background-tasks';
 
 export function expireTemporaryAgents(): number {
   const db  = getDb();
@@ -52,6 +53,7 @@ export function startCleanupScheduler(): void {
     const count = expireTemporaryAgents();
     if (count > 0) logger.info(`cleanup: expired ${count} temp agent(s)`);
     purgeOldDebugLogs();
+    cleanupOldTasks(); // evict completed background tasks older than 1h from the in-memory Map
   }, 5 * 60 * 1000);
 
   logger.info('cleanup: temp-agent scheduler started (every 5 min)');

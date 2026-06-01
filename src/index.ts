@@ -11,6 +11,7 @@ import { startLogAnalyzer } from './system/log-analyzer';
 import { Tui, installGlobalHandlers } from './cli/tui';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from './broker/bootstrap';
 import { initAntigravityModel } from './providers/antigravity';
+import { startCleanupScheduler } from './system/cleanup';
 
 async function main(): Promise<void> {
   setCliMode(true);
@@ -40,6 +41,7 @@ async function main(): Promise<void> {
     .catch((err: unknown) => logger.warn('skill export sync failed on CLI startup', { err: (err as Error).message }));
   initAntigravityModel();
   startLogAnalyzer();
+  startCleanupScheduler();
 
   // ── TUI init ─────────────────────────────────────────────────────────────
   const tui = new Tui(process.stdin, process.stdout);

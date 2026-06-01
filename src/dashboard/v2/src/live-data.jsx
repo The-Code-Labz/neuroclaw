@@ -736,6 +736,21 @@ async function refreshAll() {
   const primaryPromises   = _PRIMARY_CALLS.map(fetchOne);
   const secondaryPromises = _SECONDARY_CALLS.map(fetchOne);
 
+  // ── Ultra-early tick: drop BOOTING the moment /api/core/status returns ──
+  // The primary wave waits for ALL 8 calls before firing. /api/core/status is
+  // the only call that clears CORE.state from 'booting' → 'awake', so we
+  // attach a .then() so it fires immediately without waiting for slower peers
+  // (e.g. /api/hive with 120 rows).
+  const coreIdx = _PRIMARY_CALLS.findIndex(([k]) => k === 'core');
+  if (coreIdx >= 0) {
+    primaryPromises[coreIdx].then(([k, data]) => {
+      if (data && data.checks) {
+        applyResults({ [k]: data });
+        window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now(), partial: true } }));
+      }
+    }).catch(() => {});
+  }
+
   // ── Wave 1: fast-path ──────────────────────────────────────────────────
   const primarySettled = await Promise.allSettled(primaryPromises);
   const r1 = Object.fromEntries(
@@ -764,6 +779,12 @@ async function refreshAll() {
   window.NC_LAST_REFRESH = Date.now();
   lastError = null;
   window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH } }));
+
+  // Persist CORE state so new tabs restore it instantly (no BOOTING flash).
+  const core = window.NC_DATA.CORE;
+  if (core && core.state && core.state !== 'booting') {
+    try { localStorage.setItem('nc_core_cache', JSON.stringify({ core, savedAt: Date.now() })); } catch { /* quota */ }
+  }
 }
 
 // ── Visible status indicator ───────────────────────────────────────────────
@@ -798,34 +819,108 @@ function setStatus(text, color = '#00b7ff') {
 
 // ── Public surface for app.jsx ─────────────────────────────────────────────
 
+// Secondary-only refresh (analytics, memory, vault, etc.) — runs every 120s
+// as a background sweep for data the SSE stream doesn't push.
+const _SECONDARY_ONLY = _SECONDARY_CALLS;
+async function refreshSecondary() {
+  const results = await Promise.allSettled(_SECONDARY_ONLY.map(([k, url]) =>
+    window.NC_API.get(url).then(d => [k, d]).catch(() => [k, null])
+  ));
+  const r = Object.fromEntries(results.map(s => s.status === 'fulfilled' ? s.value : [null, null]).filter(([k]) => k));
+  applyResults(r);
+  window.NC_DATA.LIVE_META = { ...window.NC_DATA.LIVE_META, refreshedAt: Date.now() };
+  window.NC_LAST_REFRESH = Date.now();
+  window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH } }));
+}
+
 window.NC_LIVE = {
   refresh: refreshAll,
-  async start() {
-    setStatus('LIVE · loading…');
-    try {
-      await refreshAll();
-      const a = window.NC_DATA.AGENTS?.length ?? 0;
-      const s = window.NC_DATA.SESSIONS?.length ?? 0;
-      const m = window.NC_DATA.MEMORIES?.length ?? 0;
-      setStatus(`LIVE · ${a} agents · ${s} sessions · ${m} mem · just now`, '#00f5d4');
-    } catch (err) {
-      lastError = err;
-      console.error('[NC_LIVE] initial refresh failed:', err);
-      setStatus('LIVE · ERROR · ' + (err.message || err), '#fb3b5f');
-    }
-    if (this._timer) return;
-    this._timer = setInterval(async () => {
-      try {
-        await refreshAll();
-        const a = window.NC_DATA.AGENTS?.length ?? 0;
-        const s = window.NC_DATA.SESSIONS?.length ?? 0;
-        setStatus(`LIVE · ${a} agents · ${s} sess`, '#00f5d4');
-      } catch (err) {
-        lastError = err;
-        console.warn('[NC_LIVE] tick failed:', err);
-        setStatus('LIVE · stale · ' + (err.message || err), '#facc15');
+  _sse: null,
+  _sseFailures: 0,
+
+  _applySSEEvent(msg) {
+    if (msg.type === 'snapshot') {
+      applyResults(msg);
+      window.NC_DATA.LIVE_META = { refreshedAt: Date.now(), loaded: ['core','agents','sessions','tasks','hive','notifications','status'], failed: [], partial: false };
+      window.NC_LAST_REFRESH = Date.now();
+      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      // Persist CORE so subsequent tabs start with real state
+      const core = window.NC_DATA.CORE;
+      if (core && core.state && core.state !== 'booting') {
+        try { localStorage.setItem('nc_core_cache', JSON.stringify({ core, savedAt: Date.now() })); } catch { /* quota */ }
       }
-    }, NC_REFRESH_MS);
+      setStatus(`LIVE · ${window.NC_DATA.AGENTS?.length ?? 0} agents · stream`, '#00f5d4');
+    } else if (msg.type === 'agents') {
+      applyResults({ agents: msg.agents, tasks: window.NC_DATA.TASKS });
+      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+    } else if (msg.type === 'tasks') {
+      applyResults({ tasks: msg.tasks });
+      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+    } else if (msg.type === 'hive_event') {
+      if (msg.event) window.NC_DATA.HIVE_EVENTS = [msg.event, ...(window.NC_DATA.HIVE_EVENTS || [])].slice(0, 120);
+      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+    } else if (msg.type === 'notification') {
+      if (msg.notification) {
+        window.NC_DATA.NOTIFICATIONS = [msg.notification, ...(window.NC_DATA.NOTIFICATIONS || [])].slice(0, 80);
+        window.NC_DATA.NOTIFICATIONS_UNREAD = (window.NC_DATA.NOTIFICATIONS_UNREAD || 0) + 1;
+        window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      }
+    } else if (msg.type === 'core_update') {
+      applyResults({ core: msg.core, status: msg.status });
+      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+    }
+  },
+
+  _startSSE() {
+    if (this._sse) { try { this._sse.close(); } catch { /**/ } }
+    const url = _withToken('/api/state/stream');
+    const es = new EventSource(url);
+    this._sse = es;
+
+    es.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        this._applySSEEvent(msg);
+        this._sseFailures = 0;
+      } catch { /**/ }
+    };
+
+    es.onerror = () => {
+      this._sseFailures++;
+      if (this._sseFailures >= 3 && !this._timer) {
+        // SSE persistently failing — fall back to polling
+        console.warn('[NC_LIVE] SSE failed 3x, falling back to polling');
+        setStatus('LIVE · polling fallback', '#facc15');
+        this._timer = setInterval(async () => {
+          try { await refreshAll(); }
+          catch (err) { console.warn('[NC_LIVE] poll tick failed:', err); }
+        }, NC_REFRESH_MS);
+      }
+    };
+  },
+
+  async start() {
+    // Restore last known CORE state so new tabs never flash BOOTING.
+    try {
+      const raw = localStorage.getItem('nc_core_cache');
+      if (raw) {
+        const { core, savedAt } = JSON.parse(raw);
+        if (core && core.state && core.state !== 'booting' && Date.now() - savedAt < 600_000) {
+          window.NC_DATA.CORE = core;
+          window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: savedAt, partial: true } }));
+        }
+      }
+    } catch { /**/ }
+
+    setStatus('LIVE · connecting…');
+    this._startSSE();
+
+    // Secondary data (analytics, memory, vault…) — not pushed by SSE, poll every 120s.
+    if (!this._secTimer) {
+      // Fire once after initial SSE snapshot has a moment to land, then on interval.
+      setTimeout(() => refreshSecondary().catch(() => {}), 3000);
+      this._secTimer = setInterval(() => refreshSecondary().catch(() => {}), 120_000);
+    }
   },
   stop() { if (this._timer) { clearInterval(this._timer); this._timer = null; } },
   lastError() { return lastError; },

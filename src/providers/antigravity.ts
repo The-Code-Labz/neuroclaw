@@ -256,7 +256,7 @@ export async function* streamAntigravityChat(opts: AntigravityOptions): AsyncGen
 
 // ── Probe ──────────────────────────────────────────────────────────────────────
 
-export interface AntigravityProbeResult { ok: boolean; model: string | null; error?: string }
+export interface AntigravityProbeResult { ok: boolean; model: string | null; error: string | null }
 
 export async function probeAntigravity(): Promise<AntigravityProbeResult> {
   const model = config.antigravity.model;
@@ -270,7 +270,7 @@ export async function probeAntigravity(): Promise<AntigravityProbeResult> {
     child.on('error', (err: Error) => resolve({ ok: false, model, error: err.message }));
     child.on('close', (code: number | null) => {
       if (code !== 0) return resolve({ ok: false, model, error: stderr.trim() || `exit ${code}` });
-      resolve({ ok: true, model: stdout.trim() || model });
+      resolve({ ok: true, model: stdout.trim() || model, error: null });
     });
   });
 }
