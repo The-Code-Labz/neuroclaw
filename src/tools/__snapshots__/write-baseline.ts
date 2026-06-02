@@ -1,5 +1,6 @@
-// One-shot: regenerate the committed baseline. Run ONLY to (re)capture the
-// zod-3 truth, or to intentionally accept a reviewed zod-4 diff.
+// One-shot: regenerate the committed baseline (current zod-4 z.toJSONSchema
+// output). Run ONLY to intentionally accept a reviewed, triaged schema diff —
+// never to silence a failing snapshot test without understanding the drift.
 //
 //   npx tsx src/tools/__snapshots__/write-baseline.ts
 

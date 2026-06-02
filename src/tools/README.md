@@ -43,7 +43,7 @@ All agent tools are defined once in the registry and automatically exposed throu
 ## Tool Definition
 
 ```typescript
-interface ToolDef<Schema extends z.ZodTypeAny = z.ZodTypeAny> {
+interface ToolDef<Schema extends z.ZodType = z.ZodType> {
   name:        string;           // Unique identifier
   description: string;           // For LLM understanding
   schema:      Schema;           // Zod validation schema
