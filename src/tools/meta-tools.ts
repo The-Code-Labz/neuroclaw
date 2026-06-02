@@ -37,7 +37,7 @@ const callToolSchema = z.object({
   // z.any() → generates {} (no constraints). Using z.union([z.record(...), z.string()])
   // generates anyOf with additionalProperties:{} (empty object, not a boolean) which
   // Anthropic's API rejects, causing VoidAI to return an error text in the stream.
-  args_json: z.any().describe(
+  args_json: z.any().optional().describe(
     'Tool arguments as a plain object (preferred) or a JSON string. ' +
     'Object example: {"skill_name":"humanize-text","script":"humanize.py","args":["your text here"]}. ' +
     'String example: \'{"query":"test","limit":5}\'. ' +

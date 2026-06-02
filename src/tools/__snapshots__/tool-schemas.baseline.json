@@ -1295,8 +1295,7 @@
       }
     },
     "required": [
-      "name",
-      "args_json"
+      "name"
     ],
     "additionalProperties": false
   },
