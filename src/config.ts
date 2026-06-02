@@ -408,6 +408,16 @@ export const config = {
       timeoutMs:        parseInt(process.env.CLAUDE_TIMEOUT_MS ?? '900000', 10),
       retryMax:         parseInt(process.env.CLAUDE_RETRY_MAX ?? '2', 10),
       retryBaseMs:      parseInt(process.env.CLAUDE_RETRY_BASE_MS ?? '3000', 10),
+      // Two-plane backbone: point the Claude Agent SDK at the LiteLLM
+      // Anthropic-compatible gateway (/v1/messages) so it can drive ANY model
+      // (gemini/deepseek/kimi/etc.) through one agentic loop. Agents opt in via
+      // provider='claude-gateway'. Reuses the LiteLLM credentials. The default
+      // model is validated on the gateway (see scripts/claude-gateway-spike.ts).
+      gateway: {
+        baseURL: process.env.LITELLM_BASE_URL?.trim() || '',
+        apiKey:  process.env.LITELLM_API_KEY?.trim()  || '',
+        model:   process.env.CLAUDE_GATEWAY_MODEL?.trim() || 'openrouter/google/gemini-2.5-flash',
+      },
     };
   },
   get vision() {

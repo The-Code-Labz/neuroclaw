@@ -73,6 +73,13 @@ export interface ClaudeCliOptions {
    * Carries real usage and cost from the Agent SDK.
    */
   onUsage?:      (usage: ClaudeCliUsage) => void;
+  /**
+   * When true, point the SDK at the LiteLLM Anthropic-compatible gateway
+   * (config.claude.gateway) instead of subscription OAuth — lets the same loop
+   * drive non-Claude models. Sets ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY and
+   * suppresses the Claude Code params the gateway upstreams reject.
+   */
+  gateway?:      boolean;
 }
 
 export class ClaudeCliRateLimitError extends Error {
@@ -96,6 +103,25 @@ function buildChildEnv(): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.ANTHROPIC_API_KEY;
   return env;
+}
+
+// Overlay the LiteLLM-gateway env onto the SDK child env. Points the bundled
+// CLI at the gateway's /v1/messages with x-api-key auth, and disables the
+// Claude Code features (extended-thinking effort, context-management/compaction)
+// that emit params some gateway upstreams (e.g. OpenRouter) reject. Validated in
+// scripts/claude-gateway-spike.ts.
+function applyGatewayEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  const { baseURL, apiKey } = config.claude.gateway;
+  return {
+    ...env,
+    ANTHROPIC_BASE_URL:                       baseURL,
+    ANTHROPIC_API_KEY:                        apiKey,
+    ANTHROPIC_AUTH_TOKEN:                     apiKey,
+    MAX_THINKING_TOKENS:                      '0',
+    DISABLE_AUTOCOMPACT:                      '1',
+    DISABLE_MICROCOMPACT:                     '1',
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  };
 }
 
 // ── Public API ────────────────────────────────────────────────────────────────
@@ -175,6 +201,8 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // Inject the agent's full scoped broker secret set into the Claude Agent
     // SDK child env, and prepare a scrubber for the streamed deltas.
     const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
+    // Gateway mode wins last so its ANTHROPIC_* overrides any broker-injected key.
+    const childEnv = opts.gateway ? applyGatewayEnv(sub.env) : sub.env;
     const scrubber = createStreamScrubber(sub.resolved);
     const iter = query({
       prompt: opts.prompt,
@@ -187,7 +215,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         ...(typeof opts.maxTurns === 'number' ? { maxTurns: opts.maxTurns } : {}),
         tools,
         includePartialMessages:    true,
-        env:                       sub.env,
+        env:                       childEnv,
         abortController:           abort,
         settingSources:            [],
         ...(hasMcpServers ? { mcpServers } : {}),

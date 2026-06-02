@@ -1646,7 +1646,13 @@ async function chatStreamClaudeCli(
     ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
     : activeSystemPrompt;
 
-  const model = resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6';
+  // claude-gateway agents drive non-Claude models through the LiteLLM gateway;
+  // everything else uses subscription-OAuth Claude. The gateway model falls back
+  // to config.claude.gateway.model when the agent has no explicit model set.
+  const isGateway = agentRecord?.provider === 'claude-gateway';
+  const model = isGateway
+    ? (resolveAgentModel(agentRecord, userMessage, 'claude-gateway') || config.claude.gateway.model)
+    : (resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6');
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
   const generation = trace?.generation({
     name: 'claude-cli-completion',
@@ -1671,6 +1677,7 @@ async function chatStreamClaudeCli(
         sessionId,
         model,
         agentId,
+        gateway:      isGateway,
         execEnabled:  !!agentRecord?.exec_enabled,
         maxTurns:     null,   // unlimited — null/undefined both mean no cap
         onUsage:      (u) => {
@@ -2210,7 +2217,10 @@ export async function chatStream(
   // they've never had one), kick a tiny ping in parallel with the chat call so
   // the MCP / provider connection is hot for the next turn.
   if (agentRecord) prewarmAgentAsync(agentRecord);
-  if (agentRecord?.provider === 'anthropic') {
+  // Anthropic (subscription OAuth) and claude-gateway (LiteLLM /v1/messages,
+  // any model) both run the Claude Agent SDK loop. chatStreamClaudeCli detects
+  // the gateway provider and flips the SDK env accordingly.
+  if (agentRecord?.provider === 'anthropic' || agentRecord?.provider === 'claude-gateway') {
     // Anthropic + Codex paths default to preprocess (descriptions inlined upstream),
     // so any attachments still here are bonus — Anthropic API can take them but
     // we'd need to extend the path. For now, drop with a warning if present.
