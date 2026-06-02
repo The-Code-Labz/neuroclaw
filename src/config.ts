@@ -331,6 +331,17 @@ export const config = {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
+      // Per-model gate for the `litellm` provider only. LiteLLM is a multi-upstream
+      // proxy: some models expose native OpenAI tool_calls (e.g. MiniMax-M2.7) and
+      // are backbone-ready, while others (e.g. literouter/claude-* — confirmed live)
+      // ignore the tools array entirely and require the legacy text-tool harness the
+      // backbone can't reproduce. When `litellm` is in `providers`, only models whose
+      // name CONTAINS one of these entries route to the backbone; the rest stay on the
+      // legacy loop. Empty list = no litellm model routes to the backbone (safe default).
+      litellmNativeModels: (process.env.OPENAI_AGENTS_LITELLM_NATIVE_MODELS ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
     };
   },
   get decomposer() {

@@ -624,6 +624,20 @@ async function chatStreamOpenAI(
       const backboneModel = resolveAgentModel(
         agentRecord, userMessage, backboneResolver.key, backboneResolver.defaultModel,
       );
+      // Per-model gate for `litellm` only. LiteLLM is a multi-upstream proxy:
+      // some models emit native OpenAI tool_calls (backbone-ready), others (e.g.
+      // literouter/claude-*) ignore the tools array and need the legacy text-tool
+      // harness. Route only allowlisted native-tool models to the backbone; let
+      // the rest fall through to the legacy loop. Non-litellm providers are
+      // unaffected (gate is always open for them).
+      const litellmGateOk = backboneResolver.key !== 'litellm'
+        || config.openaiAgents.litellmNativeModels.some((m) => backboneModel.includes(m));
+      if (!litellmGateOk) {
+        logger.info('openai-agents-backbone: litellm model not on native-tools allowlist — using legacy loop', {
+          agent: agentRecord.name, model: backboneModel,
+        });
+      }
+      if (litellmGateOk) {
       const sys = typeof history[0]?.content === 'string' ? history[0].content : systemPrompt;
       // Provider-specific body params the SDK won't emit itself (passthrough via
       // modelSettings.providerData). Venice prepends its own system prompt by
@@ -658,6 +672,7 @@ async function chatStreamOpenAI(
       // legacy finalization here would drift. They are unified into one shared
       // finalization when the legacy loop is retired (Phase 4).
       return;
+      } // end if (litellmGateOk)
     }
   }
 
