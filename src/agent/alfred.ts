@@ -63,6 +63,8 @@ import { formatAndDrainInbox } from './agent-inbox';
 import * as SkillForge from '../system/skill-forge';
 import { update as updateUserProfile, getContext as getUserContext } from '../system/user-profiler';
 import { classifyProviderError, reasonToLegacyAction, jitteredBackoff, type LegacyLlmAction } from './provider-error';
+import { runOpenAiAgentsBackbone } from './openai-agents-backbone';
+import { backboneEnabled } from './openai-agents-tools';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -612,6 +614,39 @@ async function chatStreamOpenAI(
   const MAX_TOOL_ITERATIONS = 20;
   let iteration = 0;
   let totalToolCalls = 0;
+
+  // ── OpenAI Agents SDK backbone (Phase 3b) ──────────────────────────────────
+  // When this provider is flagged, run the turn on @openai/agents instead of
+  // the legacy loop below. Non-flagged providers fall through unchanged.
+  {
+    const backboneResolver = resolveProviderClient(agentRecord?.provider);
+    if (agentRecord && agentRecord.status === 'active' && backboneEnabled(backboneResolver.key)) {
+      const backboneModel = resolveAgentModel(
+        agentRecord, userMessage, backboneResolver.key, backboneResolver.defaultModel,
+      );
+      const sys = typeof history[0]?.content === 'string' ? history[0].content : systemPrompt;
+      const result = await runOpenAiAgentsBackbone({
+        client:       backboneResolver.client,
+        model:        backboneModel,
+        systemPrompt: sys,
+        history,
+        ctx:          toolCtx,
+        agentName:    agentRecord.name,
+        onChunk,
+        onMeta,
+      });
+      if (result.ok) {
+        history.push({ role: 'assistant', content: result.text });
+        saveMessage(sessionId, 'assistant', result.text);
+        logAnalytics('message_sent', { role: 'assistant', length: result.text.length }, sessionId);
+        if (ownsRun) endRun(activeRunId, { status: 'done', final_output: result.text });
+      } else {
+        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: result.error ?? 'backbone error' });
+      }
+      return;
+    }
+  }
+
   let continueLoop = true;
   // Persists across outer-loop iterations so the retry counter survives
   // the continueLoop re-run triggered by VoidAI error-text recovery.
