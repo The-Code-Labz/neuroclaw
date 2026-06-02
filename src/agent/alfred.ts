@@ -55,7 +55,7 @@ import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults, type TaskStep } from '../system/decomposer';
-import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
+import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
 import { dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
@@ -649,6 +649,7 @@ async function chatStreamOpenAI(
       const result = await runOpenAiAgentsBackbone({
         client:        backboneResolver.client,
         model:         backboneModel,
+        providerKey:   backboneResolver.key,
         systemPrompt:  sys,
         history,
         ctx:           toolCtx,
@@ -1417,30 +1418,6 @@ function anthropicHistoryToTurns(history: Anthropic.Messages.MessageParam[]): Hi
  * whose enum array includes at least one string value with '/'.
  * The model can still choose sensible values; it just isn't validated at the wire.
  */
-function sanitizeToolSchemasForGrok(tools: ChatCompletionTool[]): ChatCompletionTool[] {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  function scrubSchema(schema: any): any {
-    if (!schema || typeof schema !== 'object') return schema;
-    if (Array.isArray(schema)) return schema.map(scrubSchema);
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(schema)) {
-      if (k === 'enum' && Array.isArray(v) && v.some((e: unknown) => typeof e === 'string' && e.includes('/'))) {
-        // Drop the enum constraint entirely — Grok can't handle '/' in values.
-        continue;
-      }
-      out[k] = scrubSchema(v);
-    }
-    return out;
-  }
-  return tools.map(t => ({
-    ...t,
-    function: {
-      ...t.function,
-      parameters: scrubSchema(t.function.parameters),
-    },
-  }));
-}
-
 /**
  * Scan history for any assistant+tool_calls message whose tool-result responses
  * are incomplete (one or more tool_call_ids have no matching `tool` message).

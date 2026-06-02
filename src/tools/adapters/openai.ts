@@ -28,6 +28,33 @@ export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
   return [...coreTools, ...buildMetaChatCompletionTools()];
 }
 
+/**
+ * Strip `enum` constraints whose values contain '/' — Grok/xAI rejects them
+ * ("'/' in 'enum' string value is currently not supported", HTTP 400) and 400s
+ * the whole request. Dropping the constraint is safe: the model still picks a
+ * sensible value; it just isn't API-validated. Used by both the legacy OpenAI
+ * loop and the Agents-SDK backbone for the `hermes` provider.
+ */
+export function sanitizeToolSchemasForGrok(tools: ChatCompletionTool[]): ChatCompletionTool[] {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  function scrubSchema(schema: any): any {
+    if (!schema || typeof schema !== 'object') return schema;
+    if (Array.isArray(schema)) return schema.map(scrubSchema);
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(schema)) {
+      if (k === 'enum' && Array.isArray(v) && v.some((e: unknown) => typeof e === 'string' && e.includes('/'))) {
+        continue; // drop the enum constraint entirely
+      }
+      out[k] = scrubSchema(v);
+    }
+    return out;
+  }
+  return tools.map(t => ({
+    ...t,
+    function: { ...t.function, parameters: scrubSchema(t.function.parameters) },
+  }));
+}
+
 export async function dispatchOpenAiTool(
   name: string,
   argsStr: string,

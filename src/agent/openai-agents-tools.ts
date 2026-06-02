@@ -4,7 +4,7 @@
 // tool behavior + gating are identical — just driven by the SDK.
 import { tool } from '@openai/agents';
 import { config } from '../config';
-import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
+import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
 import type { ToolContext } from '../tools/context';
 
 /** True when this provider key is routed to the Agents-SDK backbone. */
@@ -12,10 +12,16 @@ export function backboneEnabled(key: string): boolean {
   return config.openaiAgents.providers.includes(key);
 }
 
-/** Map the registry's core+meta tools onto @openai/agents `tool()` defs. */
+/**
+ * Map the registry's core+meta tools onto @openai/agents `tool()` defs.
+ * For `hermes` (Grok/xAI), strip '/'-containing enums first — Grok 400s the
+ * whole request otherwise (confirmed live; mirrors the legacy loop).
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function buildAgentsSdkTools(ctx: ToolContext): any[] {
-  return buildOpenAiTools(ctx).map((t) =>
+export function buildAgentsSdkTools(ctx: ToolContext, providerKey?: string): any[] {
+  const base = buildOpenAiTools(ctx);
+  const openAiTools = providerKey === 'hermes' ? sanitizeToolSchemasForGrok(base) : base;
+  return openAiTools.map((t) =>
     tool({
       name:        t.function.name,
       description: t.function.description ?? '',

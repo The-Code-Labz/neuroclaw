@@ -22,6 +22,7 @@ const MAX_TURNS = 10;
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
   model:        string;
+  providerKey?: string;                // resolver key (e.g. 'hermes') for provider-specific tool tweaks
   systemPrompt: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   history:      any[];                 // OpenAI-format ChatCompletionMessageParam[]
@@ -57,7 +58,7 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
       model,
-      tools:        buildAgentsSdkTools(opts.ctx),
+      tools:        buildAgentsSdkTools(opts.ctx, opts.providerKey),
       ...(opts.providerData ? { modelSettings: { providerData: opts.providerData } } : {}),
     });
 
