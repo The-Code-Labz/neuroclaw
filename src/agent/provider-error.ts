@@ -62,3 +62,13 @@ export function classifyProviderError(err: unknown): ClassifiedError {
 
   return make('unknown', { retryable: true, shouldFallback: true });
 }
+
+/**
+ * Exponential backoff with additive jitter (0–50% of the capped delay), in ms.
+ * attempt is 0-based. Decorrelates concurrent retries against the same provider.
+ */
+export function jitteredBackoff(attempt: number, baseMs = 250, maxMs = 8000): number {
+  const capped = Math.min(baseMs * 2 ** attempt, maxMs);
+  const jitter = Math.random() * 0.5 * capped;
+  return Math.round(capped + jitter);
+}

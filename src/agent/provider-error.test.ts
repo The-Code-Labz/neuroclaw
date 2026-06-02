@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { classifyProviderError } from './provider-error';
+import { classifyProviderError, jitteredBackoff } from './provider-error';
 
 test('401 -> auth, not retryable, should fallback', () => {
   const c = classifyProviderError({ status: 401, message: 'invalid api key' });
@@ -51,4 +51,18 @@ test('unknown -> retryable fallback', () => {
   const c = classifyProviderError({ message: 'who knows' });
   assert.equal(c.reason, 'unknown');
   assert.equal(c.retryable, true);
+});
+
+test('jitteredBackoff attempt 0 is within [base, base*1.5]', () => {
+  for (let i = 0; i < 50; i++) {
+    const d = jitteredBackoff(0, 250, 8000);
+    assert.ok(d >= 250 && d <= 375, `got ${d}`);
+  }
+});
+
+test('jitteredBackoff is capped at maxMs (+jitter)', () => {
+  for (let i = 0; i < 50; i++) {
+    const d = jitteredBackoff(20, 250, 8000); // 250*2^20 >> max -> capped at 8000
+    assert.ok(d >= 8000 && d <= 12000, `got ${d}`);
+  }
 });
