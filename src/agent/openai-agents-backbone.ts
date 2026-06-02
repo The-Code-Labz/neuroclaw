@@ -36,6 +36,10 @@ export interface RunBackboneResult { text: string; ok: boolean; error?: string; 
 export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<RunBackboneResult> {
   const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
   let acc = '';
+  let toolCalls = 0;
+  // Routing breadcrumb: makes it obvious in the logs when a turn runs on the
+  // Agents SDK backbone (vs the legacy chatStreamOpenAI loop).
+  logger.info('openai-agents-backbone: turn start', { agent: opts.agentName, model: opts.model });
   try {
     // @openai/agents-openai bundles openai v6; top-level project uses openai v4.
     // The types are structurally incompatible but the runtime shapes are compatible
@@ -59,6 +63,7 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       const mapped = mapSdkEvent(ev);
       if (!mapped) continue;
       if (mapped.kind === 'text') acc += mapped.delta;
+      if (mapped.kind === 'tool_start') toolCalls++;
       await bridgeBackendEvent(mapped, sink);
     }
     await stream.completed;
@@ -67,10 +72,11 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // if it's absent or empty (defensive — never return '' when text streamed).
     const final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
     await bridgeBackendEvent({ kind: 'done' }, sink);
+    logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls });
     return { text: final, ok: true };
   } catch (err) {
     const message = (err as Error).message ?? String(err);
-    logger.error('openai-agents-backbone: turn failed', { message });
+    logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
     await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);
     return { text: acc, ok: false, error: message };
