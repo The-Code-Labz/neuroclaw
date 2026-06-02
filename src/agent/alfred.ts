@@ -637,12 +637,18 @@ async function chatStreamOpenAI(
       });
       if (result.ok) {
         history.push({ role: 'assistant', content: result.text });
-        saveMessage(sessionId, 'assistant', result.text);
-        logAnalytics('message_sent', { role: 'assistant', length: result.text.length }, sessionId);
+        saveMessage(sessionId, 'assistant', result.text, agentId);
+        logAnalytics('message_sent', { role: 'assistant', length: result.text.length, agentId }, sessionId);
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: result.text });
       } else {
         if (ownsRun) endRun(activeRunId, { status: 'error', error_text: result.error ?? 'backbone error' });
       }
+      // NOTE (Phase 3b v1): the legacy path also runs logSpend / bumpRunTokens /
+      // ingestExchangeAsync (memory) / SkillForge.evaluate / updateUserProfile after
+      // a turn. Those are intentionally deferred for the flagged backbone path —
+      // spend/token hooks need usage data we don't yet surface, and duplicating the
+      // legacy finalization here would drift. They are unified into one shared
+      // finalization when the legacy loop is retired (Phase 4).
       return;
     }
   }
