@@ -20,7 +20,7 @@ export function generateToolSchemaSnapshot(): Record<string, unknown> {
   }
   for (const [name, def] of Object.entries(META_TOOL_DEFS)) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    out[`meta:${name}`] = zodToJsonSchema((def as { schema: unknown }).schema as any);
+    out[`meta:${name}`] = zodToJsonSchema((def as any).schema);
   }
   return Object.fromEntries(
     Object.keys(out).sort().map((k) => [k, out[k]]),

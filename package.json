@@ -27,6 +27,7 @@
     "broker:bootstrap": "node bin/nc-broker bootstrap",
     "broker:status": "node bin/nc-broker keyring-status",
     "test:broker": "tsx tests/broker/run-all.ts",
+    "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
     "bot:discord": "tsx src/integrations/discord-bot.ts",
     "bot:discord:watch": "tsx watch src/integrations/discord-bot.ts",
     "pydantic:install": "cd pydantic-agents && python -m venv .venv && .venv/bin/pip install -r requirements.txt",
@@ -61,8 +62,8 @@
     "sodium-native": "^5.1.0",
     "ws": "^8.20.0",
     "yaml": "^2.8.4",
-    "zod-to-json-schema": "^3.25.2",
-    "zod": "^3.23.8"
+    "zod": "^3.23.8",
+    "zod-to-json-schema": "^3.25.2"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.11",
