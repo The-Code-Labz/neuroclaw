@@ -16,11 +16,11 @@ export interface ClassifiedError {
   message:        string;
 }
 
-const BILLING_RE   = /insufficient|credit|quota.*exceed|billing|top ?up|payment required/i;
+const BILLING_RE   = /insufficient|\bcredits?\b|quota.*exceed|billing|top ?up|payment required/i;
 const RATELIMIT_RE = /rate limit|too many requests|throttl/i;
-const BLOCKED_RE   = /content (policy|filter)|safety (filter|system)|\bblocked\b/i;
+const BLOCKED_RE   = /content (policy|filter)|safety (filter|system)|flagged by/i;
 const TIMEOUT_RE   = /timeout|timed out|etimedout|econnreset|socket hang up|network error|enotfound/i;
-const CONTEXT_RE   = /context length|maximum context|context window|too long|token.*exceed/i;
+const CONTEXT_RE   = /context length|maximum context|context window|prompt is too long|input is too long|token.*exceed|reduce the (length|number of tokens)/i;
 
 export function classifyProviderError(err: unknown): ClassifiedError {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

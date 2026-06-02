@@ -66,3 +66,28 @@ test('jitteredBackoff is capped at maxMs (+jitter)', () => {
     assert.ok(d >= 8000 && d <= 12000, `got ${d}`);
   }
 });
+
+test('403 -> auth', () => {
+  assert.equal(classifyProviderError({ status: 403, message: 'forbidden' }).reason, 'auth');
+});
+test('404 -> model_not_found', () => {
+  assert.equal(classifyProviderError({ status: 404, message: 'model not found' }).reason, 'model_not_found');
+});
+test('500 -> server_error', () => {
+  assert.equal(classifyProviderError({ status: 500, message: 'internal error' }).reason, 'server_error');
+});
+test('529 -> overloaded', () => {
+  assert.equal(classifyProviderError({ status: 529, message: 'overloaded' }).reason, 'overloaded');
+});
+test('message-only billing (no status) -> billing', () => {
+  assert.equal(classifyProviderError({ message: 'your account has insufficient credits' }).reason, 'billing');
+});
+test('message-only context overflow (no status) -> context_overflow, compress', () => {
+  const c = classifyProviderError({ message: 'maximum context length exceeded' });
+  assert.equal(c.reason, 'context_overflow');
+  assert.equal(c.shouldCompress, true);
+});
+test('network "blocked" is NOT content_blocked (regex tightened)', () => {
+  const c = classifyProviderError({ message: 'request blocked by firewall' });
+  assert.notEqual(c.reason, 'content_blocked');
+});
