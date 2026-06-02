@@ -625,13 +625,21 @@ async function chatStreamOpenAI(
         agentRecord, userMessage, backboneResolver.key, backboneResolver.defaultModel,
       );
       const sys = typeof history[0]?.content === 'string' ? history[0].content : systemPrompt;
+      // Provider-specific body params the SDK won't emit itself (passthrough via
+      // modelSettings.providerData). Venice prepends its own system prompt by
+      // default — suppress it so it doesn't clobber NeuroClaw's rebuilt prompt,
+      // mirroring the legacy loop's venice_parameters handling.
+      const backboneProviderData = backboneResolver.key === 'venice'
+        ? { venice_parameters: { include_venice_system_prompt: false } }
+        : undefined;
       const result = await runOpenAiAgentsBackbone({
-        client:       backboneResolver.client,
-        model:        backboneModel,
-        systemPrompt: sys,
+        client:        backboneResolver.client,
+        model:         backboneModel,
+        systemPrompt:  sys,
         history,
-        ctx:          toolCtx,
-        agentName:    agentRecord.name,
+        ctx:           toolCtx,
+        agentName:     agentRecord.name,
+        providerData:  backboneProviderData,
         onChunk,
         onMeta,
       });

@@ -27,6 +27,13 @@ export interface RunBackboneOpts {
   history:      any[];                 // OpenAI-format ChatCompletionMessageParam[]
   ctx:          ToolContext;
   agentName:    string;
+  // Provider-specific request params spread into the chat.completions body via
+  // the SDK's modelSettings.providerData passthrough (openaiChatCompletionsModel
+  // spreads `...providerData` into the request). Lets a provider opt into quirks
+  // the SDK won't emit itself — e.g. Venice's `venice_parameters`. Omit for the
+  // clean OpenAI-compat providers (OpenRouter) to keep their path unchanged.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  providerData?: Record<string, any>;
   onChunk:      (chunk: string) => void | Promise<void>;
   onMeta?:      (e: MetaEvent) => void | Promise<void>;
 }
@@ -51,6 +58,7 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       instructions: opts.systemPrompt,
       model,
       tools:        buildAgentsSdkTools(opts.ctx),
+      ...(opts.providerData ? { modelSettings: { providerData: opts.providerData } } : {}),
     });
 
     // toAgentInput returns plain {role, content} objects. Cast to AgentInputItem[]
