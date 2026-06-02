@@ -176,4 +176,5 @@ change. Verification therefore includes a **runtime smoke test** (§8).
   (needs live providers). Adapter-level proof done: `buildOpenAiTools` emits non-empty parameter
   schemas for all 15 core tools under zod 4.
 - `@openai/agents` can be installed without an `ERESOLVE` zod conflict (re-run the dry-run as the
-  hand-off check into Phase 3b). ⏳ **Pending.**
+  hand-off check into Phase 3b). ✅ Verified — `npm install @openai/agents --dry-run` resolves
+  cleanly ("added 76 packages", no ERESOLVE). The original V1-gate blocker is cleared.
