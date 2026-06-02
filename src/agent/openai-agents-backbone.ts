@@ -63,7 +63,9 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     }
     await stream.completed;
 
-    const final = typeof stream.finalOutput === 'string' ? stream.finalOutput : acc;
+    // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
+    // if it's absent or empty (defensive — never return '' when text streamed).
+    const final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
     await bridgeBackendEvent({ kind: 'done' }, sink);
     return { text: final, ok: true };
   } catch (err) {
