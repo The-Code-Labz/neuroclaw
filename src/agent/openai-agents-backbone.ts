@@ -1,0 +1,76 @@
+// The OpenAI-compatible Agents-SDK backbone. Runs ONE agent turn for a
+// flagged OpenAI-compatible provider via @openai/agents, mapping the SDK's
+// stream onto the internal BackendEvent contract. Pure "run a turn, stream
+// events, return final text" — persistence stays in the alfred caller.
+import OpenAI from 'openai';
+import { Agent, run, OpenAIChatCompletionsModel, setTracingDisabled } from '@openai/agents';
+import type { AgentInputItem } from '@openai/agents-core';
+import type { MetaEvent } from './alfred';
+import type { ToolContext } from '../tools/context';
+import { bridgeBackendEvent } from './types/backend-event';
+import { mapSdkEvent, toAgentInput } from './openai-agents-events';
+import { buildAgentsSdkTools } from './openai-agents-tools';
+import { logger } from '../utils/logger';
+
+// Without this the SDK tries to export OpenAI tracing spans and warns/errors
+// when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
+setTracingDisabled(true);
+
+// Bound the internal LLM→tool→LLM cycles per user turn (SDK default is 10).
+const MAX_TURNS = 10;
+
+export interface RunBackboneOpts {
+  client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
+  model:        string;
+  systemPrompt: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  history:      any[];                 // OpenAI-format ChatCompletionMessageParam[]
+  ctx:          ToolContext;
+  agentName:    string;
+  onChunk:      (chunk: string) => void | Promise<void>;
+  onMeta?:      (e: MetaEvent) => void | Promise<void>;
+}
+
+export interface RunBackboneResult { text: string; ok: boolean; error?: string; }
+
+export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<RunBackboneResult> {
+  const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
+  let acc = '';
+  try {
+    // @openai/agents-openai bundles openai v6; top-level project uses openai v4.
+    // The types are structurally incompatible but the runtime shapes are compatible
+    // (same HTTP client interface). Cast through unknown to satisfy tsc.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const model = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
+    const agent = new Agent({
+      name:         opts.agentName || 'agent',
+      instructions: opts.systemPrompt,
+      model,
+      tools:        buildAgentsSdkTools(opts.ctx),
+    });
+
+    // toAgentInput returns plain {role, content} objects. Cast to AgentInputItem[]
+    // — the SDK accepts these simple message shapes at runtime even though the
+    // union type also includes richer variants.
+    const input = toAgentInput(opts.history) as unknown as AgentInputItem[];
+    const stream = await run(agent, input, { stream: true, maxTurns: MAX_TURNS });
+
+    for await (const ev of stream) {
+      const mapped = mapSdkEvent(ev);
+      if (!mapped) continue;
+      if (mapped.kind === 'text') acc += mapped.delta;
+      await bridgeBackendEvent(mapped, sink);
+    }
+    await stream.completed;
+
+    const final = typeof stream.finalOutput === 'string' ? stream.finalOutput : acc;
+    await bridgeBackendEvent({ kind: 'done' }, sink);
+    return { text: final, ok: true };
+  } catch (err) {
+    const message = (err as Error).message ?? String(err);
+    logger.error('openai-agents-backbone: turn failed', { message });
+    // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
+    await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);
+    return { text: acc, ok: false, error: message };
+  }
+}
