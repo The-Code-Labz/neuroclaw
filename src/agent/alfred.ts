@@ -62,7 +62,7 @@ import { chatStreamMcp } from './mcp-backed-agent';
 import { formatAndDrainInbox } from './agent-inbox';
 import * as SkillForge from '../system/skill-forge';
 import { update as updateUserProfile, getContext as getUserContext } from '../system/user-profiler';
-import { classifyProviderError, reasonToLegacyAction, type LegacyLlmAction } from './provider-error';
+import { classifyProviderError, reasonToLegacyAction, jitteredBackoff, type LegacyLlmAction } from './provider-error';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -791,7 +791,7 @@ async function chatStreamOpenAI(
         ) {
           ollamaAttempt++;
           logger.warn('Ollama server error, retrying', { attempt: ollamaAttempt, of: ollamaMaxRetries, status: llmErr.status, model: resolvedModel });
-          await new Promise(r => setTimeout(r, config.ollama.retryBaseMs * (2 ** (ollamaAttempt - 1))));
+          await new Promise(r => setTimeout(r, jitteredBackoff(ollamaAttempt - 1, config.ollama.retryBaseMs)));
           continue;
         }
         // VoidAI → Claude CLI fallback for Claude-family models
@@ -984,7 +984,7 @@ async function chatStreamOpenAI(
         if (resolver.key === 'ollama' && msg === 'Premature close' && ollamaAttempt < ollamaMaxRetries) {
           ollamaAttempt++;
           logger.warn('Ollama premature close, retrying', { attempt: ollamaAttempt, of: ollamaMaxRetries, model: resolvedModel });
-          await new Promise(r => setTimeout(r, config.ollama.retryBaseMs * (2 ** (ollamaAttempt - 1))));
+          await new Promise(r => setTimeout(r, jitteredBackoff(ollamaAttempt - 1, config.ollama.retryBaseMs)));
         } else if (resolver.key === 'voidai' && canFallbackToClaudeCli(resolvedModel)) {
           // VoidAI dropped the stream mid-response — apply the same Claude CLI
           // fallback as for create() errors. The partial textAccum is discarded;
