@@ -91,3 +91,16 @@ test('network "blocked" is NOT content_blocked (regex tightened)', () => {
   const c = classifyProviderError({ message: 'request blocked by firewall' });
   assert.notEqual(c.reason, 'content_blocked');
 });
+
+import { reasonToLegacyAction } from './provider-error';
+
+test('reasonToLegacyAction maps reasons to legacy action strings', () => {
+  assert.equal(reasonToLegacyAction('auth'),           'llm_auth_error');
+  assert.equal(reasonToLegacyAction('auth_permanent'), 'llm_auth_error');
+  assert.equal(reasonToLegacyAction('rate_limit'),     'llm_rate_limit');
+  assert.equal(reasonToLegacyAction('server_error'),   'llm_server_error');
+  assert.equal(reasonToLegacyAction('overloaded'),     'llm_server_error');
+  assert.equal(reasonToLegacyAction('timeout'),        'llm_server_error');
+  assert.equal(reasonToLegacyAction('billing'),        'llm_error');
+  assert.equal(reasonToLegacyAction('unknown'),        'llm_error');
+});

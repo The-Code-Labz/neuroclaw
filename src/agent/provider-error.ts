@@ -63,6 +63,25 @@ export function classifyProviderError(err: unknown): ClassifiedError {
   return make('unknown', { retryable: true, shouldFallback: true });
 }
 
+export type LegacyLlmAction = 'llm_auth_error' | 'llm_rate_limit' | 'llm_server_error' | 'llm_error';
+
+/** Map a FailoverReason to the legacy hive-mind action string used by alfred.ts logging. */
+export function reasonToLegacyAction(reason: FailoverReason): LegacyLlmAction {
+  switch (reason) {
+    case 'auth':
+    case 'auth_permanent':
+      return 'llm_auth_error';
+    case 'rate_limit':
+      return 'llm_rate_limit';
+    case 'server_error':
+    case 'overloaded':
+    case 'timeout':
+      return 'llm_server_error';
+    default:
+      return 'llm_error';
+  }
+}
+
 /**
  * Exponential backoff with additive jitter (0–50% of the capped delay), in ms.
  * attempt is 0-based. Decorrelates concurrent retries against the same provider.

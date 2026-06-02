@@ -62,6 +62,7 @@ import { chatStreamMcp } from './mcp-backed-agent';
 import { formatAndDrainInbox } from './agent-inbox';
 import * as SkillForge from '../system/skill-forge';
 import { update as updateUserProfile, getContext as getUserContext } from '../system/user-profiler';
+import { classifyProviderError, reasonToLegacyAction, type LegacyLlmAction } from './provider-error';
 
 // TODO [ElevenLabs]: Stream audio output alongside text for voice-enabled agents
 // TODO [memory]: Retrieve relevant memories before each message; persist key facts after responses
@@ -442,21 +443,18 @@ function canFallbackToCodexCli(resolvedModel: string): boolean {
 
 /** Extracts structured diagnostics from an OpenAI/VoidAI SDK error. */
 function classifyApiError(err: unknown): {
-  action: 'llm_auth_error' | 'llm_rate_limit' | 'llm_server_error' | 'llm_error';
+  action: LegacyLlmAction;
   httpStatus: number | null;
   requestId:  string | null;
   message:    string;
 } {
+  const c = classifyProviderError(err);
+  // OpenAI SDK exposes a request id on its error headers; keep extracting it.
+  let requestId: string | null = null;
   if (err instanceof OpenAI.APIError) {
-    const requestId = (err.headers?.['x-request-id'] as string | undefined) ?? null;
-    const base = { httpStatus: err.status ?? null, requestId, message: err.message };
-    if (err instanceof OpenAI.AuthenticationError) return { ...base, action: 'llm_auth_error' };
-    if (err instanceof OpenAI.RateLimitError)      return { ...base, action: 'llm_rate_limit' };
-    if (err instanceof OpenAI.InternalServerError) return { ...base, action: 'llm_server_error' };
-    return { ...base, action: 'llm_error' };
+    requestId = (err.headers?.['x-request-id'] as string | undefined) ?? null;
   }
-  const message = err instanceof Error ? err.message : String(err);
-  return { action: 'llm_error', httpStatus: null, requestId: null, message };
+  return { action: reasonToLegacyAction(c.reason), httpStatus: c.httpStatus, requestId, message: c.message };
 }
 
 // ── Core streaming function ───────────────────────────────────────────────────
