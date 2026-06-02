@@ -1,0 +1,54 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { classifyProviderError } from './provider-error';
+
+test('401 -> auth, not retryable, should fallback', () => {
+  const c = classifyProviderError({ status: 401, message: 'invalid api key' });
+  assert.equal(c.reason, 'auth');
+  assert.equal(c.retryable, false);
+  assert.equal(c.shouldFallback, true);
+});
+
+test('402 -> billing', () => {
+  assert.equal(classifyProviderError({ status: 402, message: 'payment required' }).reason, 'billing');
+});
+
+test('429 with credit language -> billing', () => {
+  assert.equal(classifyProviderError({ status: 429, message: 'insufficient credits, please top up' }).reason, 'billing');
+});
+
+test('429 plain -> rate_limit, retryable', () => {
+  const c = classifyProviderError({ status: 429, message: 'rate limit exceeded' });
+  assert.equal(c.reason, 'rate_limit');
+  assert.equal(c.retryable, true);
+});
+
+test('502 -> server_error, retryable', () => {
+  assert.equal(classifyProviderError({ status: 502, message: 'bad gateway' }).reason, 'server_error');
+});
+
+test('503 -> overloaded', () => {
+  assert.equal(classifyProviderError({ status: 503, message: 'service unavailable' }).reason, 'overloaded');
+});
+
+test('413 -> context_overflow, should compress', () => {
+  const c = classifyProviderError({ status: 413, message: 'payload too large' });
+  assert.equal(c.reason, 'context_overflow');
+  assert.equal(c.shouldCompress, true);
+});
+
+test('timeout message with no status -> timeout', () => {
+  assert.equal(classifyProviderError({ message: 'socket hang up ETIMEDOUT' }).reason, 'timeout');
+});
+
+test('content policy message -> content_blocked, not retryable', () => {
+  const c = classifyProviderError({ message: 'request blocked by content policy' });
+  assert.equal(c.reason, 'content_blocked');
+  assert.equal(c.retryable, false);
+});
+
+test('unknown -> retryable fallback', () => {
+  const c = classifyProviderError({ message: 'who knows' });
+  assert.equal(c.reason, 'unknown');
+  assert.equal(c.retryable, true);
+});
