@@ -63,7 +63,7 @@ export const promptNodeSchema = nodeBaseSchema.extend({
    * JSON schema for output_format: 'json'.
    * If provided, passed to AI SDK for structured output enforcement.
    */
-  output_schema: z.record(z.unknown()).optional(),
+  output_schema: z.record(z.string(), z.unknown()).optional(),
 
   /**
    * System prompt override for this node.
