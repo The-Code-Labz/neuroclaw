@@ -4,7 +4,6 @@ import { resolveAuth, getAnthropicAuthStatus, type AnthropicAuthStatus, type Ant
 
 let client:      Anthropic | null    = null;
 let cachedToken: string              = '';
-let authStatus:  AnthropicAuthStatus = { source: 'none' };
 
 /**
  * Direct Anthropic SDK client. Used only when CLAUDE_BACKEND=anthropic-api.
@@ -16,7 +15,6 @@ export function getAnthropicClient(): Anthropic {
 
   if (!client || token !== cachedToken) {
     cachedToken = token;
-    authStatus  = status;
 
     if (!token) {
       logger.warn('Anthropic: no API key found — set ANTHROPIC_API_KEY or switch CLAUDE_BACKEND to claude-cli');
@@ -36,7 +34,6 @@ export function getAnthropicClient(): Anthropic {
 export function resetAnthropicClient(): void {
   client      = null;
   cachedToken = '';
-  authStatus  = { source: 'none' };
 }
 
 export { getAnthropicAuthStatus, type AnthropicAuthStatus, type AnthropicAuthSource };
