@@ -44,6 +44,11 @@ flag. No orchestration or sub-agent changes; the old loop is byte-unchanged for 
 - **Sub-agents are unaffected.** They are NeuroClaw orchestration *above* the backbones; a sub-agent's
   turn dispatches to its model family's backbone like any top-level turn. Converging
   `sub-agent-runner.ts`'s own hand-rolled loop onto the backbone is Phase 4.
+- **Provider family split.** This backbone serves the genuinely OpenAI-compatible providers
+  (`openrouter`/`voidai`/`venice`/`ollama`/`hermes`/`litellm`). **Direct Kimi (`kimi-api`) and
+  direct MiniMax expose Anthropic-compatible endpoints and belong on the Claude Agents SDK backbone**,
+  not here — they are explicitly excluded from `OPENAI_AGENTS_PROVIDERS`. (Their LiteLLM-proxied forms
+  still ride this backbone via the `litellm` key.)
 
 ## 4. Architecture
 
@@ -67,20 +72,26 @@ Everything below it (sentinel-peek, text-parser, fallback) is untouched.
 
 | File | Responsibility | New/Modified |
 |---|---|---|
-| `src/agent/openai-agents-backbone.ts` | `runOpenAiAgentsBackbone(opts)` — builds the SDK model + agent, runs the streamed turn, maps SDK events → `BackendEvent` → `bridgeBackendEvent`. Pure "run one turn given history+tools, stream events" function. | **New** |
-| `src/agent/openai-agents-tools.ts` | `buildAgentsSdkTools(ctx)` — maps `visibleCoreTools` + meta-tools onto `@openai/agents` `tool()` defs, `execute` → `dispatchOpenAiTool`. (Split out so it's independently testable.) | **New** |
+| `src/agent/openai-agents-backbone.ts` | `runOpenAiAgentsBackbone(opts)` — builds the SDK model + agent, runs the streamed turn, maps SDK events → `BackendEvent` → `bridgeBackendEvent`. Pure "run one turn given history+tools, stream events" function. Calls `setTracingDisabled(true)` once at module load (**required** — without it the SDK creates OpenAI tracing spans and warns/errors with no `OPENAI_API_KEY`, which is every non-OpenAI provider). Runs with an explicit `maxTurns` bound (default the SDK's 10; documented + revisited if real turns hit it) so loop depth is deliberate. | **New** |
+| `src/agent/openai-agents-tools.ts` | `buildAgentsSdkTools(ctx)` — maps `visibleCoreTools` + meta-tools onto `@openai/agents` `tool()` defs. **Schema path: JSON Schema, not Zod** — `parameters: stripSchemaMeta(z.toJSONSchema(t.schema, { target: 'draft-7' }))` with `strict: false` (the SDK bundles its own Zod and rejects our zod-4 schemas as `ZodObjectLike`; JSON-schema also matches what `buildOpenAiTools` already emits, and our tools are open-ended so non-strict is required). **Because `parameters` is JSON Schema, the SDK passes `execute` a parsed object (typed `unknown`), not a string** — so `execute: (args) => dispatchOpenAiTool(t.name, JSON.stringify(args ?? {}), ctx)` (the `JSON.stringify` is mandatory; `dispatchOpenAiTool` takes `argsStr: string`). Split out so it's independently testable. | **New** |
 | `src/agent/openai-agents-events.ts` | `mapSdkEvent(sdkEvent): BackendEvent \| null` — pure translation, no I/O. (Split out for unit testing with synthetic events.) | **New** |
 | `src/agent/alfred.ts` | One guarded early-return after `resolveProviderClient` (~L633) → delegate to the backbone when `backboneEnabled(resolver.key)`. | Modified (minimal) |
 | `src/config.ts` | `openaiAgents.providers: string[]` getter (reads `OPENAI_AGENTS_PROVIDERS`). | Modified |
 
 ## 6. The flag
 
-- Env: `OPENAI_AGENTS_PROVIDERS` — comma-separated provider keys (the `resolver.key` values, e.g.
-  `openrouter`, `voidai`, `litellm`, `venice`, `kimi`, `ollama`).
+- Env: `OPENAI_AGENTS_PROVIDERS` — comma-separated `resolver.key` values. **Exact keys (verified
+  against `resolveProviderClient`, alfred.ts:249):** the OpenAI-backbone-eligible set is
+  `openrouter`, `voidai`, `venice`, `ollama`, `hermes`, `litellm`. **Start with `openrouter`.**
+- **NOT on this backbone:** `kimi-api` (direct Kimi) and minimax-direct expose **Anthropic-compatible
+  endpoints** and are slated for the **Claude Agents SDK backbone**, not this one — do not add them to
+  `OPENAI_AGENTS_PROVIDERS`. (LiteLLM-proxied kimi/minimax and `ollama` ride this OpenAI backbone via
+  their `litellm`/`ollama` keys.) `hermes` (Grok proxy) *is* eligible but will additionally require
+  forced/required tool-use — see §10.
 - `config.openaiAgents = { get providers() { return (process.env.OPENAI_AGENTS_PROVIDERS ?? '').split(',').map(s=>s.trim()).filter(Boolean); } }` — getter-based, so it hot-reloads via the existing `.env` config watcher.
 - `backboneEnabled(key: string): boolean` lives in the backbone module: `config.openaiAgents.providers.includes(key)`.
 - Unset/empty ⇒ backbone off everywhere (every provider uses the old loop). Default: empty.
-- Rolling out the next provider = append its key. No code change.
+- Rolling out the next provider = append its exact `resolver.key`. No code change.
 
 ## 7. Event mapping (`mapSdkEvent`)
 
@@ -89,14 +100,18 @@ Everything below it (sentinel-peek, text-parser, fallback) is untouched.
 | SDK event | → `BackendEvent` |
 |---|---|
 | raw model stream — text delta | `{ kind: 'text', delta }` |
-| run-item — tool call started | `{ kind: 'tool_start', tool }` |
-| run-item — tool call output | `{ kind: 'tool_done', tool, ok }` |
+| run-item — tool call started | `{ kind: 'tool_start', tool, server: 'local' }` |
+| run-item — tool call output | `{ kind: 'tool_done', tool, ok, server: 'local' }` |
 | final usage (from result) | `{ kind: 'usage', inputTokens, outputTokens }` |
 | run completed | `{ kind: 'done' }` |
 | (thrown error, caught by runner) | `{ kind: 'error', message, retryable }` |
 
+In-code tools have no MCP server name, so tool events carry `server: 'local'` (the `bridgeBackendEvent`
+fallback is `ev.server ?? ''`; `'local'` labels them clearly vs MCP-backed tools in the UI).
+
 Exact SDK event field names/types are pinned in the plan against `@openai/agents@0.11.6` (the V1 spike
-already exercised `raw_model_stream_event` and `run_item_stream_event`). The runner never throws
+already exercised `raw_model_stream_event` and `run_item_stream_event`; per `tool.d.ts` the run-item
+names are `tool_called` → `tool_start` and `tool_output` → `tool_done`). The runner never throws
 mid-stream and terminates with exactly one `done` or `error` (the `BackendEvent` contract).
 
 ## 8. Data flow & boundaries
@@ -141,9 +156,11 @@ forced/required tool-use** — observed declining to invoke tools in the 2026-06
 
 - Sub-agent convergence onto the backbone; retiring `chatStreamOpenAI` and `sub-agent-runner.ts`'s loop
   (Phase 4).
-- The Claude-backbone refactor; the Antigravity Python sidecar (Phase 5).
+- The Claude-backbone refactor (incl. moving direct `kimi-api`/MiniMax there); the Antigravity Python
+  sidecar (Phase 5).
 - Full fallback-chain consolidation.
-- Any provider beyond OpenRouter (they ride the same backbone, just flagged on later).
+- Any OpenAI-compatible provider beyond OpenRouter — they ride this same backbone, just flagged on
+  later (and validated one at a time). Direct Kimi/MiniMax are *not* in this set (Claude backbone).
 - Provider-quirk handling beyond what OpenRouter needs (none).
 
 ## 13. Done criteria
