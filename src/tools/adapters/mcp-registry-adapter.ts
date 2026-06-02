@@ -19,7 +19,7 @@ import {
 // synthesized ToolDef uses an open object as the schema and lets the OpenAI
 // adapter's JSON-Schema path fall back to the cached inputSchema directly.
 const passthroughShape = {} as z.ZodRawShape;
-const passthroughSchema = z.object(passthroughShape).passthrough();
+const passthroughSchema = z.looseObject(passthroughShape);
 
 export interface SynthesizedMcpTool extends ToolDef {
   /** The cached JSON Schema from the remote server — used by adapters that

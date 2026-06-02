@@ -71,7 +71,7 @@ import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registr
 export interface GateResult { allowed: boolean; reason?: string }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export interface ToolDef<Schema extends z.ZodTypeAny = z.ZodTypeAny> {
+export interface ToolDef<Schema extends z.ZodType = z.ZodType<any, any>> {
   name:        string;
   description: string;
   /** Used directly by Claude SDK; converted to JSON Schema for OpenAI / MCP. */

@@ -23,7 +23,7 @@ import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
 import { findTool } from '../tools/registry';
 import { dispatchOpenAiTool } from '../tools/adapters/openai';
 import type { ToolContext } from '../tools/context';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod';
 
 export interface RunSubAgentOptions {
   task:                  string;
@@ -179,7 +179,7 @@ function buildSubAgentTool(name: string): any | null {
   const t = findTool(name);
   if (!t) return null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const schema = zodToJsonSchema(t.schema as any) as any;
+  const schema = z.toJSONSchema(t.schema as any, { target: 'draft-7' }) as any;
   delete schema.$schema;
   return { type: 'function', function: { name: t.name, description: t.description, parameters: schema } };
 }
