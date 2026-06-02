@@ -61,10 +61,23 @@ The agent-SDK split is settled, and it SIMPLIFIES the remaining migration:
 now just `provider='claude-gateway'` (+ a gateway model). Over time the gateway plane can absorb most
 agentic traffic; Hermes/OpenRouter/utility stay on the OpenAI plane.
 
-**Next actions (two-plane):** (1) decide rollout — migrate real agents onto `claude-gateway` (start with
-non-critical ones). (2) Hermes/Grok still needs the OpenAI Agents plane with forced/required tool-use
-(not behind the gateway). (3) `ollama` — decide gateway vs OpenAI plane (depends on LiteLLM registration).
-(4) Add `claude-gateway` to the dashboard agent-editor provider dropdown (currently API-settable only).
+**OpenAI Agents plane — ALL target providers now across:** `openrouter`, `venice`, `voidai`, `litellm`
+(native-tool models via gate), and **`hermes` (done 2026-06-02)**. Hermes was a pure flag-flip: grok-4.3
+emits native `tool_calls` now (the `[TOOL_CALLS]` text parser + forced-tool-use assumptions were stale).
+The ONE real Grok quirk (NOT stale): xAI 400s on `/`-containing enum values — `sanitizeToolSchemasForGrok`
+relocated to `src/tools/adapters/openai.ts` (shared) and wired into the backbone via
+`buildAgentsSdkTools(ctx, providerKey)`, applied only for hermes. Validated: hermes-demo tool loop +
+Joker (real agent) regression-clean. Commit `150935c6`. Dashboard dropdown now lists `claude-gateway`
+(commit `cb51abf6`).
+
+**VoidAI: KEEP (decided 2026-06-02).** Not just an agent provider — `getClient()` (VoidAI) is the default
+client for ~12 internal subsystems (decomposer, router, vision, workflows, sentinel, model-catalog…) AND
+embeddings. Removing it is a separate deliberate cleanup (repoint the utility/embeddings client to a
+stable provider first), not part of this migration.
+
+**Next actions:** (1) **`ollama`** — last OpenAI-compat provider not flipped; decide gateway-plane (if
+registered in LiteLLM) vs OpenAI plane, re-test live first. (2) Rollout — migrate real agents onto
+`claude-gateway` (start non-critical). (3) Then Phase 4 (retire the legacy loop) once coverage is proven.
 
 ---
 
