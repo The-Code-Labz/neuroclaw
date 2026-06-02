@@ -7,7 +7,7 @@
 // their only zod surface is the two passthrough schemas, asserted in the
 // migration's passthrough task directly.
 
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod';
 import { registry } from '../registry';
 import { META_TOOL_DEFS } from '../meta-tools';
 
@@ -16,11 +16,11 @@ export function generateToolSchemaSnapshot(): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const t of registry) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    out[t.name] = zodToJsonSchema(t.schema as any);
+    out[t.name] = z.toJSONSchema(t.schema as any, { target: 'draft-7' });
   }
   for (const [name, def] of Object.entries(META_TOOL_DEFS)) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    out[`meta:${name}`] = zodToJsonSchema((def as any).schema);
+    out[`meta:${name}`] = z.toJSONSchema((def as any).schema, { target: 'draft-7' });
   }
   return Object.fromEntries(
     Object.keys(out).sort().map((k) => [k, out[k]]),

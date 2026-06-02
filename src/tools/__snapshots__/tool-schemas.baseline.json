@@ -1,5 +1,6 @@
 {
   "ask_alfred": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "message": {
@@ -7,21 +8,21 @@
         "description": "The message or question to send to the agent team."
       },
       "agent_name": {
-        "type": "string",
-        "description": "Route directly to a named agent instead of Alfred. Must match the agent's name exactly (case-insensitive)."
+        "description": "Route directly to a named agent instead of Alfred. Must match the agent's name exactly (case-insensitive).",
+        "type": "string"
       },
       "session_id": {
-        "type": "string",
-        "description": "Continue an existing conversation session. Omit to start a fresh session."
+        "description": "Continue an existing conversation session. Omit to start a fresh session.",
+        "type": "string"
       }
     },
     "required": [
       "message"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "assign_task_to_agent": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "to": {
@@ -40,18 +41,18 @@
         "maximum": 100
       },
       "execute_now": {
-        "type": "boolean",
-        "description": "Run immediately and return the result."
+        "description": "Run immediately and return the result.",
+        "type": "boolean"
       }
     },
     "required": [
       "to",
       "title"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "audio_configure_agent": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "agent": {
@@ -63,27 +64,27 @@
         "description": "Turn TTS on or off for this agent. When off, the speaker button is hidden in the dashboard and Discord skips the audio attachment."
       },
       "provider": {
+        "description": "TTS backend. Defaults to voidai when first enabling. ElevenLabs requires ELEVENLABS_API_KEY; Kokoro requires KOKORO_API_KEY.",
         "type": "string",
         "enum": [
           "voidai",
           "elevenlabs",
           "kokoro"
-        ],
-        "description": "TTS backend. Defaults to voidai when first enabling. ElevenLabs requires ELEVENLABS_API_KEY; Kokoro requires KOKORO_API_KEY."
+        ]
       },
       "voice": {
-        "type": "string",
-        "description": "Voice id for the chosen provider. VoidAI: alloy / echo / fable / onyx / nova / shimmer. ElevenLabs: a voice_id from audio_list_voices. Kokoro: a voice id from audio_list_voices with provider=kokoro. Pass empty string to clear and use the env default."
+        "description": "Voice id for the chosen provider. VoidAI: alloy / echo / fable / onyx / nova / shimmer. ElevenLabs: a voice_id from audio_list_voices. Kokoro: a voice id from audio_list_voices with provider=kokoro. Pass empty string to clear and use the env default.",
+        "type": "string"
       }
     },
     "required": [
       "agent",
       "enabled"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "audio_configure_discord_bot": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot": {
@@ -99,37 +100,37 @@
       "bot",
       "enabled"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "audio_list_voices": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "provider": {
+        "description": "Filter to one provider. Omit to get all. ElevenLabs is empty unless ELEVENLABS_API_KEY is configured; Kokoro is empty unless KOKORO_API_KEY is configured.",
         "type": "string",
         "enum": [
           "voidai",
           "elevenlabs",
           "kokoro"
-        ],
-        "description": "Filter to one provider. Omit to get all. ElevenLabs is empty unless ELEVENLABS_API_KEY is configured; Kokoro is empty unless KOKORO_API_KEY is configured."
+        ]
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "audio_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "agent": {
-        "type": "string",
-        "description": "Optional agent name or id to inspect. When omitted, returns voice config for ALL agents that have TTS on, plus the voice toggle for every Discord bot."
+        "description": "Optional agent name or id to inspect. When omitted, returns voice config for ALL agents that have TTS on, plus the voice toggle for every Discord bot.",
+        "type": "string"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "bash_run": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "command": {
@@ -140,27 +141,29 @@
         "type": "string"
       },
       "timeout_ms": {
-        "type": "integer"
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "secrets": {
+        "description": "Broker secret names to inject as environment variables for this command, scoped to you. Values are placed directly into the child process and never shown to you; command output is scrubbed of them.",
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "Broker secret names to inject as environment variables for this command, scoped to you. Values are placed directly into the child process and never shown to you; command output is scrubbed of them."
+        }
       },
       "purpose": {
-        "type": "string",
-        "description": "Short reason the secrets are needed — recorded in the broker audit log."
+        "description": "Short reason the secrets are needed — recorded in the broker audit log.",
+        "type": "string"
       }
     },
     "required": [
       "command"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "browserless_fetch": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "url": {
@@ -169,32 +172,34 @@
         "description": "Absolute URL to fetch. Browserless renders the page in a headless Chromium and returns the post-JS HTML. NOT a search — use this when you need the rendered page content."
       },
       "wait_for": {
+        "description": "Either a CSS selector to wait for, or a number of milliseconds to delay before snapshotting the DOM. Useful for SPA pages that hydrate after load.",
         "anyOf": [
           {
             "type": "string"
           },
           {
-            "type": "integer"
+            "type": "integer",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
           }
-        ],
-        "description": "Either a CSS selector to wait for, or a number of milliseconds to delay before snapshotting the DOM. Useful for SPA pages that hydrate after load."
+        ]
       },
       "include_main_text": {
-        "type": "boolean",
-        "description": "When true, run @mozilla/readability on the HTML and include {mainText, title, byline, length} alongside the raw html. Great for article extraction."
+        "description": "When true, run @mozilla/readability on the HTML and include {mainText, title, byline, length} alongside the raw html. Great for article extraction.",
+        "type": "boolean"
       },
       "include_screenshot": {
-        "type": "boolean",
-        "description": "When true, also call /screenshot for the same URL and include a base64 JPEG (full page, quality 70) in the response."
+        "description": "When true, also call /screenshot for the same URL and include a base64 JPEG (full page, quality 70) in the response.",
+        "type": "boolean"
       }
     },
     "required": [
       "url"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "browserless_pdf": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "url": {
@@ -203,6 +208,7 @@
         "description": "Absolute URL to render as PDF via hosted Chromium."
       },
       "format": {
+        "description": "Paper size. Default A4.",
         "type": "string",
         "enum": [
           "Letter",
@@ -216,21 +222,20 @@
           "A4",
           "A5",
           "A6"
-        ],
-        "description": "Paper size. Default A4."
+        ]
       },
       "landscape": {
-        "type": "boolean",
-        "description": "Rotate to landscape. Default false."
+        "description": "Rotate to landscape. Default false.",
+        "type": "boolean"
       }
     },
     "required": [
       "url"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "browserless_run_js": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "url": {
@@ -243,18 +248,18 @@
         "description": "Body of an async function executed in the Puppeteer Node context (NOT in the page DOM). The variables `page` and `context` are in scope; `context.url` is the URL above. Use `await page.$eval(...)` to read DOM. End with `return ...;` to return data."
       },
       "return_value": {
-        "type": "boolean",
-        "description": "When true (default), the value returned by the script is JSON-decoded and surfaced as `result`. When false, only ok/status are returned."
+        "description": "When true (default), the value returned by the script is JSON-decoded and surfaced as `result`. When false, only ok/status are returned.",
+        "type": "boolean"
       }
     },
     "required": [
       "url",
       "script"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "browserless_screenshot": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "url": {
@@ -263,18 +268,19 @@
         "description": "Absolute URL to screenshot using hosted Chromium. Returns a base64 image — NOT a search result."
       },
       "full_page": {
-        "type": "boolean",
-        "description": "Capture the full scrollable page. Default true."
+        "description": "Capture the full scrollable page. Default true.",
+        "type": "boolean"
       },
       "format": {
+        "description": "Image format. Default png.",
         "type": "string",
         "enum": [
           "png",
           "jpeg"
-        ],
-        "description": "Image format. Default png."
+        ]
       },
       "viewport": {
+        "description": "Browser viewport in pixels. Defaults to browserless's 1920x1080.",
         "type": "object",
         "properties": {
           "width": {
@@ -292,17 +298,16 @@
           "width",
           "height"
         ],
-        "additionalProperties": false,
-        "description": "Browser viewport in pixels. Defaults to browserless's 1920x1080."
+        "additionalProperties": false
       }
     },
     "required": [
       "url"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "compact_context": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "conversation": {
@@ -313,10 +318,10 @@
     "required": [
       "conversation"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "create_checkpoint": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "summary": {
@@ -326,10 +331,10 @@
     "required": [
       "summary"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "create_n8n_workflow": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "workflow_json": {
@@ -337,17 +342,17 @@
         "description": "Complete n8n workflow JSON as a string — must include name, nodes, and connections fields"
       },
       "activate": {
-        "type": "boolean",
-        "description": "Activate immediately after creation (default true)"
+        "description": "Activate immediately after creation (default true)",
+        "type": "boolean"
       }
     },
     "required": [
       "workflow_json"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "delete_job": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "job_id": {
@@ -358,10 +363,10 @@
     "required": [
       "job_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_add_channel_route": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot_id": {
@@ -377,12 +382,12 @@
         "description": "Agent name or id to handle messages in this channel."
       },
       "require_mention": {
-        "type": "boolean",
-        "description": "When true, override any guild-level auto-reply for this specific channel — bot will only respond to @mentions here, even if the server is otherwise on auto-reply. Useful when multiple bots share a server."
+        "description": "When true, override any guild-level auto-reply for this specific channel — bot will only respond to @mentions here, even if the server is otherwise on auto-reply. Useful when multiple bots share a server.",
+        "type": "boolean"
       },
       "auto_reply": {
-        "type": "boolean",
-        "description": "When true, bot replies to all messages in this channel without an @mention, regardless of guild-level auto-reply settings. Useful for channels \"owned\" by a specific agent on a shared server."
+        "description": "When true, bot replies to all messages in this channel without an @mention, regardless of guild-level auto-reply settings. Useful for channels \"owned\" by a specific agent on a shared server.",
+        "type": "boolean"
       }
     },
     "required": [
@@ -390,16 +395,16 @@
       "channel_id",
       "agent"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_list_bots": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_list_guilds": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot_id": {
@@ -409,10 +414,10 @@
     "required": [
       "bot_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_react": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot_id": {
@@ -428,12 +433,12 @@
         "description": "Emoji to react with — unicode like \"👍\" \"🔥\" \"❤️\", or custom guild emoji as <:name:id>."
       },
       "message_id": {
-        "type": "string",
-        "description": "Specific message id to react to. Right-click message → Copy ID with Developer Mode on."
+        "description": "Specific message id to react to. Right-click message → Copy ID with Developer Mode on.",
+        "type": "string"
       },
       "last_user_message": {
-        "type": "boolean",
-        "description": "If true and message_id is omitted, react to the most recent non-bot message in the channel. Convenient for \"react to what the user just said\"."
+        "description": "If true and message_id is omitted, react to the most recent non-bot message in the channel. Convenient for \"react to what the user just said\".",
+        "type": "boolean"
       }
     },
     "required": [
@@ -441,10 +446,10 @@
       "channel_id",
       "emoji"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_register_bot": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "name": {
@@ -456,22 +461,22 @@
         "description": "Discord bot token from the Developer Portal. Sensitive — never echo it back to the user."
       },
       "default_agent": {
-        "type": "string",
-        "description": "Agent name or id that handles mentions when no per-channel route matches."
+        "description": "Agent name or id that handles mentions when no per-channel route matches.",
+        "type": "string"
       },
       "application_id": {
-        "type": "string",
-        "description": "Optional Discord application id (skips a startup REST call when set)."
+        "description": "Optional Discord application id (skips a startup REST call when set).",
+        "type": "string"
       }
     },
     "required": [
       "name",
       "token"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_remove_bot": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot_id": {
@@ -481,10 +486,10 @@
     "required": [
       "bot_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_set_auto_reply_guilds": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot_id": {
@@ -503,10 +508,10 @@
       "bot_id",
       "guild_ids"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "discord_set_user_voice": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "bot_id": {
@@ -522,8 +527,8 @@
         "description": "Whether this user should receive .mp3 audio attachments on replies from this bot. Pass false when the user asks you to stop sending audio / voice / mp3s; pass true to re-enable."
       },
       "reason": {
-        "type": "string",
-        "description": "Short note for the audit log explaining why the toggle was flipped. Optional but recommended."
+        "description": "Short note for the audit log explaining why the toggle was flipped. Optional but recommended.",
+        "type": "string"
       }
     },
     "required": [
@@ -531,82 +536,90 @@
       "user_id",
       "enabled"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "find_projects": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "query": {
-        "type": "string",
-        "description": "Keyword search across project title + description (case-insensitive)."
+        "description": "Keyword search across project title + description (case-insensitive).",
+        "type": "string"
       },
       "project_id": {
-        "type": "string",
-        "description": "Get a specific project by id; returns full record including docs/features/data."
+        "description": "Get a specific project by id; returns full record including docs/features/data.",
+        "type": "string"
       },
       "include_archived": {
-        "type": "boolean",
-        "description": "Include archived projects in the result. Default false."
+        "description": "Include archived projects in the result. Default false.",
+        "type": "boolean"
       },
       "page": {
+        "description": "1-based page number. Default 1.",
         "type": "integer",
-        "description": "1-based page number. Default 1."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "per_page": {
+        "description": "Items per page. Default 10, max 100.",
         "type": "integer",
-        "description": "Items per page. Default 10, max 100."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "find_tasks": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "query": {
-        "type": "string",
-        "description": "Keyword search across title + description."
+        "description": "Keyword search across title + description.",
+        "type": "string"
       },
       "task_id": {
-        "type": "string",
-        "description": "Get a specific task by id (returns full record including sources + code_examples)."
+        "description": "Get a specific task by id (returns full record including sources + code_examples).",
+        "type": "string"
       },
       "filter_by": {
+        "description": "Field to filter on. Pair with filter_value.",
         "type": "string",
         "enum": [
           "status",
           "project",
           "assignee",
           "parent"
-        ],
-        "description": "Field to filter on. Pair with filter_value."
+        ]
       },
       "filter_value": {
-        "type": "string",
-        "description": "Value for the chosen filter — status name, project id, assignee string, or parent task id."
+        "description": "Value for the chosen filter — status name, project id, assignee string, or parent task id.",
+        "type": "string"
       },
       "project_id": {
-        "type": "string",
-        "description": "Restrict to a single project (in addition to filter_by). Often used with filter_by=status."
+        "description": "Restrict to a single project (in addition to filter_by). Often used with filter_by=status.",
+        "type": "string"
       },
       "include_closed": {
-        "type": "boolean",
-        "description": "Include archived/done tasks. Default true (matches Archon's default)."
+        "description": "Include archived/done tasks. Default true (matches Archon's default).",
+        "type": "boolean"
       },
       "page": {
+        "description": "1-based page number. Default 1.",
         "type": "integer",
-        "description": "1-based page number. Default 1."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "per_page": {
+        "description": "Items per page. Default 10, max 100.",
         "type": "integer",
-        "description": "Items per page. Default 10, max 100."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "fs_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "path": {
@@ -616,10 +629,10 @@
     "required": [
       "path"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "fs_read": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "path": {
@@ -629,10 +642,10 @@
     "required": [
       "path"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "fs_search": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "pattern": {
@@ -642,16 +655,18 @@
         "type": "string"
       },
       "max_results": {
-        "type": "integer"
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       }
     },
     "required": [
       "pattern"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "fs_write": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "path": {
@@ -673,10 +688,10 @@
       "path",
       "content"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "gemini_web_generate_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "prompt": {
@@ -684,21 +699,21 @@
         "description": "What to generate."
       },
       "quality": {
+        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard.",
         "type": "string",
         "enum": [
           "standard",
           "hd"
-        ],
-        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard."
+        ]
       }
     },
     "required": [
       "prompt"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "generate_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "prompt": {
@@ -706,21 +721,21 @@
         "description": "What to generate."
       },
       "quality": {
+        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard.",
         "type": "string",
         "enum": [
           "standard",
           "hd"
-        ],
-        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard."
+        ]
       }
     },
     "required": [
       "prompt"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "generate_image_venice": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "prompt": {
@@ -728,37 +743,41 @@
         "description": "What to generate. Be descriptive — Venice models respond well to detailed cinematic prompts."
       },
       "model": {
-        "type": "string",
-        "description": "Venice image model. Defaults to flux-2-pro. Other options: flux-dev, stable-diffusion-3-5, etc."
+        "description": "Venice image model. Defaults to flux-2-pro. Other options: flux-dev, stable-diffusion-3-5, etc.",
+        "type": "string"
       },
       "width": {
+        "description": "Output width in pixels. Defaults to 1024.",
         "type": "integer",
-        "description": "Output width in pixels. Defaults to 1024."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "height": {
+        "description": "Output height in pixels. Defaults to 1024.",
         "type": "integer",
-        "description": "Output height in pixels. Defaults to 1024."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "negative_prompt": {
-        "type": "string",
-        "description": "What to avoid in the image (e.g. \"blurry, low quality, watermark\")."
+        "description": "What to avoid in the image (e.g. \"blurry, low quality, watermark\").",
+        "type": "string"
       },
       "alt": {
-        "type": "string",
-        "description": "Alt text for the displayed image. Defaults to the prompt."
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
       },
       "caption": {
-        "type": "string",
-        "description": "Optional caption shown below the image."
+        "description": "Optional caption shown below the image.",
+        "type": "string"
       }
     },
     "required": [
       "prompt"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "generate_speech": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "text": {
@@ -766,17 +785,17 @@
         "description": "Text to synthesize into speech."
       },
       "voice": {
-        "type": "string",
-        "description": "xAI voice id override. Omit to use the default configured voice."
+        "description": "xAI voice id override. Omit to use the default configured voice.",
+        "type": "string"
       }
     },
     "required": [
       "text"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_attachment": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "id": {
@@ -787,10 +806,10 @@
     "required": [
       "id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_attachment_parsed": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "id": {
@@ -801,42 +820,42 @@
     "required": [
       "id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_context_pack": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_downtime_windows": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "hours": {
+        "description": "How many hours back to look (default 168 / 7 days).",
         "type": "integer",
         "minimum": 1,
-        "maximum": 720,
-        "description": "How many hours back to look (default 168 / 7 days)."
+        "maximum": 720
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_error_timeline": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "hours": {
+        "description": "How many hours back (default 24). Returns one bucket per hour.",
         "type": "integer",
         "minimum": 1,
-        "maximum": 168,
-        "description": "How many hours back (default 24). Returns one bucket per hour."
+        "maximum": 168
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_job_runs": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "job_id": {
@@ -844,19 +863,19 @@
         "description": "Job ID to fetch run history for"
       },
       "limit": {
+        "description": "Number of runs to return (default 20)",
         "type": "integer",
         "minimum": 1,
-        "maximum": 200,
-        "description": "Number of runs to return (default 20)"
+        "maximum": 200
       }
     },
     "required": [
       "job_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_n8n_workflow": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "workflow_id": {
@@ -867,23 +886,23 @@
     "required": [
       "workflow_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_recent_errors": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "hours": {
+        "description": "How many hours back to look (default 24, max 168).",
         "type": "integer",
         "minimum": 1,
-        "maximum": 168,
-        "description": "How many hours back to look (default 24, max 168)."
+        "maximum": 168
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "get_subtask_result": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "task_id": {
@@ -894,10 +913,10 @@
     "required": [
       "task_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_agents": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "include_inactive": {
@@ -907,19 +926,20 @@
         "type": "boolean"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_attachments": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_jobs": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "type": {
+        "description": "Filter by job type",
         "type": "string",
         "enum": [
           "agent_message",
@@ -927,68 +947,67 @@
           "shell_command",
           "n8n_workflow",
           "kestra_flow"
-        ],
-        "description": "Filter by job type"
+        ]
       },
       "enabled": {
-        "type": "boolean",
-        "description": "Filter by enabled status"
+        "description": "Filter by enabled status",
+        "type": "boolean"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_my_subtasks": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "status_filter": {
+        "description": "Filter by status group: 'active' = currently running, 'done' = completed/failed/blocked, 'all' = everything (default: 'all')",
         "type": "string",
         "enum": [
           "all",
           "active",
           "done"
-        ],
-        "description": "Filter by status group: 'active' = currently running, 'done' = completed/failed/blocked, 'all' = everything (default: 'all')"
+        ]
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_n8n_workflows": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "active": {
-        "type": "boolean",
-        "description": "Filter to only active or inactive workflows. Omit to return all."
+        "description": "Filter to only active or inactive workflows. Omit to return all.",
+        "type": "boolean"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_skills": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "include_body": {
-        "type": "boolean",
-        "description": "When true, return each skill's full markdown body. Default false (just metadata + scripts list)."
+        "description": "When true, return each skill's full markdown body. Default false (just metadata + scripts list).",
+        "type": "boolean"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_temp_agents": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "list_workflows": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "log_handoff": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "from": {
@@ -1006,10 +1025,10 @@
       "to",
       "summary"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "manage_project": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "action": {
@@ -1022,28 +1041,28 @@
         "description": "\"create\" | \"update\" | \"delete\". Delete is soft (archive) by default."
       },
       "project_id": {
-        "type": "string",
-        "description": "Project id; required for update/delete."
+        "description": "Project id; required for update/delete.",
+        "type": "string"
       },
       "title": {
-        "type": "string",
-        "description": "Display title (required on create)."
+        "description": "Display title (required on create).",
+        "type": "string"
       },
       "description": {
-        "type": "string",
-        "description": "Goals and scope."
+        "description": "Goals and scope.",
+        "type": "string"
       },
       "github_repo": {
-        "type": "string",
-        "description": "GitHub repo URL."
+        "description": "GitHub repo URL.",
+        "type": "string"
       },
       "pinned": {
-        "type": "boolean",
-        "description": "Pin to top of project list."
+        "description": "Pin to top of project list.",
+        "type": "boolean"
       },
       "hard": {
-        "type": "boolean",
-        "description": "On delete: when true, permanently remove the row instead of archiving. Tasks are reassigned to the default NeuroClaw project. Cannot delete the default project."
+        "description": "On delete: when true, permanently remove the row instead of archiving. Tasks are reassigned to the default NeuroClaw project. Cannot delete the default project.",
+        "type": "boolean"
       },
       "docs": {
         "description": "JSON array. Optional. Replaces existing docs."
@@ -1058,10 +1077,10 @@
     "required": [
       "action"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "manage_skill": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "action": {
@@ -1078,28 +1097,29 @@
         "description": "Skill name. On create: sanitized to lowercase + dashes. On update/delete: must match an existing skill."
       },
       "description": {
-        "type": "string",
-        "description": "One-line summary the agent's system prompt will display."
+        "description": "One-line summary the agent's system prompt will display.",
+        "type": "string"
       },
       "body": {
-        "type": "string",
-        "description": "Markdown body — instructions to the agent on when/how to use the skill. Required on create."
+        "description": "Markdown body — instructions to the agent on when/how to use the skill. Required on create.",
+        "type": "string"
       },
       "triggers": {
+        "description": "Keywords or phrases that hint when the skill applies. Currently informational (no auto-routing).",
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "Keywords or phrases that hint when the skill applies. Currently informational (no auto-routing)."
+        }
       },
       "tools": {
+        "description": "Allowed tool names — informational metadata for now.",
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "Allowed tool names — informational metadata for now."
+        }
       },
       "scripts": {
+        "description": "Optional list of scripts to bundle on create. Each {filename, content} writes to scripts/<filename>. Use manage_skill_script to add later.",
         "type": "array",
         "items": {
           "type": "object",
@@ -1116,18 +1136,17 @@
             "content"
           ],
           "additionalProperties": false
-        },
-        "description": "Optional list of scripts to bundle on create. Each {filename, content} writes to scripts/<filename>. Use manage_skill_script to add later."
+        }
       }
     },
     "required": [
       "action",
       "name"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "manage_skill_script": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "action": {
@@ -1148,8 +1167,8 @@
         "description": "Single-segment filename, e.g. \"extract.py\", \"transform.sh\". Validated against [a-zA-Z0-9_.-]."
       },
       "content": {
-        "type": "string",
-        "description": "Full file contents. Required on create/update."
+        "description": "Full file contents. Required on create/update.",
+        "type": "string"
       }
     },
     "required": [
@@ -1157,10 +1176,10 @@
       "skill_name",
       "filename"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "manage_task": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "action": {
@@ -1173,56 +1192,58 @@
         "description": "\"create\" | \"update\" | \"delete\". Delete archives the task by default (use hard=true to remove)."
       },
       "task_id": {
-        "type": "string",
-        "description": "Task id; required for update/delete."
+        "description": "Task id; required for update/delete.",
+        "type": "string"
       },
       "project_id": {
-        "type": "string",
-        "description": "Project id (required on create unless using default project)."
+        "description": "Project id (required on create unless using default project).",
+        "type": "string"
       },
       "parent_task_id": {
-        "type": "string",
-        "description": "Parent task id for subtasks."
+        "description": "Parent task id for subtasks.",
+        "type": "string"
       },
       "title": {
-        "type": "string",
-        "description": "Task title (required on create)."
+        "description": "Task title (required on create).",
+        "type": "string"
       },
       "description": {
-        "type": "string",
-        "description": "Detailed task description with completion criteria."
+        "description": "Detailed task description with completion criteria.",
+        "type": "string"
       },
       "status": {
+        "description": "Workflow status.",
         "type": "string",
         "enum": [
           "todo",
           "doing",
           "review",
           "done"
-        ],
-        "description": "Workflow status."
+        ]
       },
       "assignee": {
-        "type": "string",
-        "description": "Free-text assignee. Accepts agent names, \"User\", \"AI IDE Agent\", or anything else. Defaults to \"User\" on create."
+        "description": "Free-text assignee. Accepts agent names, \"User\", \"AI IDE Agent\", or anything else. Defaults to \"User\" on create.",
+        "type": "string"
       },
       "priority_level": {
+        "description": "Priority enum used by the Kanban UI.",
         "type": "string",
         "enum": [
           "low",
           "medium",
           "high",
           "critical"
-        ],
-        "description": "Priority enum used by the Kanban UI."
+        ]
       },
       "task_order": {
+        "description": "Drag-reorder position within the (status) column. Lower numbers float up.",
         "type": "integer",
-        "description": "Drag-reorder position within the (status) column. Lower numbers float up."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "feature": {
-        "type": "string",
-        "description": "Free-text feature label that cuts across projects (e.g. \"auth\", \"billing\")."
+        "description": "Free-text feature label that cuts across projects (e.g. \"auth\", \"billing\").",
+        "type": "string"
       },
       "sources": {
         "description": "JSON array of citations. Each entry typically {url, title, relevance}. Hooks NeuroVault retrievals onto the task."
@@ -1231,17 +1252,17 @@
         "description": "JSON array of code snippet references. Each entry typically {file, line, summary}."
       },
       "hard": {
-        "type": "boolean",
-        "description": "On delete: when true, permanently remove. Default false (archive)."
+        "description": "On delete: when true, permanently remove. Default false (archive).",
+        "type": "boolean"
       }
     },
     "required": [
       "action"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "message_agent": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "to": {
@@ -1259,10 +1280,10 @@
       "to",
       "message"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "meta:call_tool": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "name": {
@@ -1274,12 +1295,13 @@
       }
     },
     "required": [
-      "name"
+      "name",
+      "args_json"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "meta:get_tool_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "name": {
@@ -1290,10 +1312,10 @@
     "required": [
       "name"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "meta:search_tools": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "query": {
@@ -1301,19 +1323,19 @@
         "description": "Keywords describing what you need to do (2-6 words). Searched against tool names and descriptions."
       },
       "limit": {
+        "description": "Max results to return (default 10).",
         "type": "integer",
         "minimum": 1,
-        "maximum": 20,
-        "description": "Max results to return (default 10)."
+        "maximum": 20
       }
     },
     "required": [
       "query"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "notify_user": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "message": {
@@ -1321,27 +1343,27 @@
         "description": "The notification message to send to the user. Be clear and specific about what you need."
       },
       "kind": {
+        "description": "Type of notification: info (general), question (needs user response/decision), alert (urgent/blocking issue), update (progress on long task).",
         "type": "string",
         "enum": [
           "info",
           "question",
           "alert",
           "update"
-        ],
-        "description": "Type of notification: info (general), question (needs user response/decision), alert (urgent/blocking issue), update (progress on long task)."
+        ]
       },
       "context": {
-        "type": "string",
-        "description": "Optional additional context, background info, or metadata to help the user understand the situation."
+        "description": "Optional additional context, background info, or metadata to help the user understand the situation.",
+        "type": "string"
       }
     },
     "required": [
       "message"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "run_skill_script": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "skill_name": {
@@ -1353,44 +1375,46 @@
         "description": "Filename of the script inside that skill's scripts/ folder, e.g. \"extract.py\". Single segment — no path components."
       },
       "args": {
+        "description": "Argv passed to the script. Each element is one CLI argument; no shell interpolation.",
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "Argv passed to the script. Each element is one CLI argument; no shell interpolation."
+        }
       },
       "stdin": {
-        "type": "string",
-        "description": "Optional input piped to the script's stdin (capped at 1 MB)."
+        "description": "Optional input piped to the script's stdin (capped at 1 MB).",
+        "type": "string"
       },
       "cwd": {
-        "type": "string",
-        "description": "Working directory for the script. Defaults to the script's folder."
+        "description": "Working directory for the script. Defaults to the script's folder.",
+        "type": "string"
       },
       "timeout_ms": {
+        "description": "Hard timeout in ms. Capped at 2× EXEC_TIMEOUT_MS.",
         "type": "integer",
-        "description": "Hard timeout in ms. Capped at 2× EXEC_TIMEOUT_MS."
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
       },
       "secrets": {
+        "description": "Broker secret names to inject as environment variables for this script, scoped to you. Values are placed directly into the child process and never shown to you; script output is scrubbed of them.",
         "type": "array",
         "items": {
           "type": "string"
-        },
-        "description": "Broker secret names to inject as environment variables for this script, scoped to you. Values are placed directly into the child process and never shown to you; script output is scrubbed of them."
+        }
       },
       "purpose": {
-        "type": "string",
-        "description": "Short reason the secrets are needed — recorded in the broker audit log."
+        "description": "Short reason the secrets are needed — recorded in the broker audit log.",
+        "type": "string"
       }
     },
     "required": [
       "skill_name",
       "script"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "run_subtask": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "task": {
@@ -1402,48 +1426,48 @@
         "description": "Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters."
       },
       "agent_name": {
-        "type": "string",
-        "description": "Optional specialist persona name for the sub-agent"
+        "description": "Optional specialist persona name for the sub-agent",
+        "type": "string"
       },
       "priority": {
+        "description": "Override automatic complexity triage",
         "type": "string",
         "enum": [
           "simple",
           "complex",
           "frontier"
-        ],
-        "description": "Override automatic complexity triage"
+        ]
       },
       "notify_policy": {
+        "description": "Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.",
         "type": "string",
         "enum": [
           "done_only",
           "all_updates",
           "never"
-        ],
-        "description": "Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result."
+        ]
       },
       "allow_bash": {
-        "type": "boolean",
-        "description": "Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text."
+        "description": "Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.",
+        "type": "boolean"
       },
       "kind": {
+        "description": "Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content.",
         "type": "string",
         "enum": [
           "code",
           "prose"
-        ],
-        "description": "Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."
+        ]
       }
     },
     "required": [
       "task",
       "context"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "run_workflow": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "name": {
@@ -1451,17 +1475,17 @@
         "description": "Workflow name, e.g. \"code-review\", \"ship\""
       },
       "input": {
-        "type": "string",
-        "description": "Optional context string stored with the run record (not interpolated as $INPUT in workflow nodes)"
+        "description": "Optional context string stored with the run record (not interpolated as $INPUT in workflow nodes)",
+        "type": "string"
       }
     },
     "required": [
       "name"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "save_session_summary": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "summary": {
@@ -1486,10 +1510,10 @@
     "required": [
       "summary"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "schedule_job": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "name": {
@@ -1497,8 +1521,8 @@
         "description": "Human-readable job name"
       },
       "schedule": {
-        "type": "string",
-        "description": "Cron expression e.g. \"0 9 * * *\". Omit for inbound-webhook-only jobs."
+        "description": "Cron expression e.g. \"0 9 * * *\". Omit for inbound-webhook-only jobs.",
+        "type": "string"
       },
       "job_type": {
         "type": "string",
@@ -1516,16 +1540,16 @@
         "description": "JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}. kestra_flow: {namespace,flowId,inputs?,baseUrl?,apiKey?}"
       },
       "description": {
-        "type": "string",
-        "description": "Optional human-readable description"
+        "description": "Optional human-readable description",
+        "type": "string"
       },
       "on_complete_webhook_url": {
-        "type": "string",
-        "description": "URL to POST to after each successful run"
+        "description": "URL to POST to after each successful run",
+        "type": "string"
       },
       "enable_inbound": {
-        "type": "boolean",
-        "description": "Generate an inbound webhook slug so external services can trigger this job"
+        "description": "Generate an inbound webhook slug so external services can trigger this job",
+        "type": "boolean"
       }
     },
     "required": [
@@ -1533,10 +1557,10 @@
       "job_type",
       "config"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "search_log_lines": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "query": {
@@ -1544,19 +1568,19 @@
         "description": "Substring to search for in log messages."
       },
       "limit": {
+        "description": "Max results (default 50).",
         "type": "integer",
         "minimum": 1,
-        "maximum": 200,
-        "description": "Max results (default 50)."
+        "maximum": 200
       }
     },
     "required": [
       "query"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "search_memory": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "query": {
@@ -1564,19 +1588,19 @@
         "description": "What to look up (2-8 keywords)."
       },
       "limit": {
+        "description": "Max hits (default 20).",
         "type": "integer",
         "minimum": 1,
-        "maximum": 50,
-        "description": "Max hits (default 20)."
+        "maximum": 50
       }
     },
     "required": [
       "query"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "search_vault": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "query": {
@@ -1588,28 +1612,28 @@
         "maximum": 50
       },
       "vault": {
-        "type": "string",
-        "description": "Vault name (defaults to NEUROVAULT_DEFAULT_VAULT)."
+        "description": "Vault name (defaults to NEUROVAULT_DEFAULT_VAULT).",
+        "type": "string"
       }
     },
     "required": [
       "query"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "secrets_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "service": {
-        "type": "string",
-        "description": "Optional service filter, e.g. \"N8N\" or \"GH\" — matched case-insensitively."
+        "description": "Optional service filter, e.g. \"N8N\" or \"GH\" — matched case-insensitively.",
+        "type": "string"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "send_document": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "path": {
@@ -1617,55 +1641,55 @@
         "description": "Absolute path to the file on disk. The file must already exist — use fs_write to create it first if needed."
       },
       "caption": {
-        "type": "string",
-        "description": "Optional message shown above the file card in chat."
+        "description": "Optional message shown above the file card in chat.",
+        "type": "string"
       },
       "filename": {
-        "type": "string",
-        "description": "Override the display name shown to the user. Defaults to the basename of path."
+        "description": "Override the display name shown to the user. Defaults to the basename of path.",
+        "type": "string"
       }
     },
     "required": [
       "path"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "send_image_to_user": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "base64": {
-        "type": "string",
-        "description": "Raw base64-encoded image bytes (no data: prefix). Use when you produced the image yourself (e.g. from browserless_screenshot). Provide either this OR url, not both."
+        "description": "Raw base64-encoded image bytes (no data: prefix). Use when you produced the image yourself (e.g. from browserless_screenshot). Provide either this OR url, not both.",
+        "type": "string"
       },
       "url": {
+        "description": "Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide either this OR base64, not both.",
         "type": "string",
-        "format": "uri",
-        "description": "Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide either this OR base64, not both."
+        "format": "uri"
       },
       "mime_type": {
+        "description": "MIME type. Required when passing base64. Determines the saved file extension. Defaults to image/png.",
         "type": "string",
         "enum": [
           "image/png",
           "image/jpeg",
           "image/gif",
           "image/webp"
-        ],
-        "description": "MIME type. Required when passing base64. Determines the saved file extension. Defaults to image/png."
+        ]
       },
       "alt": {
-        "type": "string",
-        "description": "Short description of the image (used as alt text and rendered as a caption in the markdown image tag). Strongly recommended for accessibility."
+        "description": "Short description of the image (used as alt text and rendered as a caption in the markdown image tag). Strongly recommended for accessibility.",
+        "type": "string"
       },
       "caption": {
-        "type": "string",
-        "description": "Optional caption text shown below the image. Plain text — keep it short."
+        "description": "Optional caption text shown below the image. Plain text — keep it short.",
+        "type": "string"
       }
     },
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "spawn_agent": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "name": {
@@ -1715,10 +1739,10 @@
       "systemPrompt",
       "taskDescription"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "update_job": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "job_id": {
@@ -1729,15 +1753,15 @@
         "type": "string"
       },
       "schedule": {
-        "type": "string",
-        "description": "New cron expression"
+        "description": "New cron expression",
+        "type": "string"
       },
       "enabled": {
         "type": "boolean"
       },
       "config": {
-        "type": "string",
-        "description": "Updated JSON config string"
+        "description": "Updated JSON config string",
+        "type": "string"
       },
       "on_complete_webhook_url": {
         "type": "string"
@@ -1749,10 +1773,10 @@
     "required": [
       "job_id"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   },
   "write_vault_note": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
       "title": {
@@ -1768,8 +1792,8 @@
         "description": "1-2 sentence distilled lesson."
       },
       "content": {
-        "type": "string",
-        "description": "Optional richer body."
+        "description": "Optional richer body.",
+        "type": "string"
       },
       "tags": {
         "type": "array",
@@ -1778,10 +1802,10 @@
         }
       },
       "importance": {
+        "description": "0-1, default 0.7.",
         "type": "number",
         "minimum": 0,
-        "maximum": 1,
-        "description": "0-1, default 0.7."
+        "maximum": 1
       }
     },
     "required": [
@@ -1789,7 +1813,6 @@
       "type",
       "summary"
     ],
-    "additionalProperties": false,
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "additionalProperties": false
   }
 }
