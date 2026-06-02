@@ -398,11 +398,12 @@ function chunkForDiscord(text: string, max: number): string[] {
 }
 
 interface ChatStreamResult {
-  reply:       string;
-  sessionId:   string | null;       // captured from the SSE `session` event so we can stick it for next turn
-  runId:       string | null;       // captured from the SSE `run` event so we can mark delivered after live edit
-  agentImages: Array<{ url: string; alt: string; caption: string }>;
-  agentFiles:  Array<{ url: string; filename: string; mime: string; size: number; caption: string }>;
+  reply:              string;
+  sessionId:          string | null;       // captured from the SSE `session` event so we can stick it for next turn
+  runId:              string | null;       // captured from the SSE `run` event so we can mark delivered after live edit
+  agentImages:        Array<{ url: string; alt: string; caption: string }>;
+  agentFiles:         Array<{ url: string; filename: string; mime: string; size: number; caption: string }>;
+  hadBackgroundSpawn: boolean;             // true if a spawn_started event arrived — agent delegated and produced no text
 }
 
 export interface DiscordTurnContext {
@@ -480,7 +481,8 @@ async function streamChatResponse(
     let capturedRunId:     string | null = null;
     let capturedImages: Array<{ url: string; alt: string; caption: string }> = [];
     let capturedFiles: Array<{ url: string; filename: string; mime: string; size: number; caption: string }> = [];
-    let finished = false;          // got a `done` event — stop reading and return what we have
+    let hadBackgroundSpawn = false; // true if spawn_started arrived — agent delegated work to a sub-agent
+    let finished = false;           // got a `done` event — stop reading and return what we have
     let streamError: string | null = null;
 
     outer: while (true) {
@@ -519,6 +521,8 @@ async function streamChatResponse(
             size:     typeof evt.size     === 'number' ? evt.size     : 0,
             caption:  typeof evt.caption  === 'string' ? evt.caption  : '',
           });
+        } else if (evt.type === 'spawn_started') {
+          hadBackgroundSpawn = true;
         } else if (evt.type === 'done') {
           // Server signals turn complete. We have everything we need; stop reading
           // so any post-turn pipeline events (memory extractor, langfuse flush, etc.)
@@ -547,20 +551,21 @@ async function streamChatResponse(
           ? streamError.slice(0, 120)
           : 'connection closed before generation finished';
         return {
-          reply:       assembled.trim() + `\n\n*(incomplete response — ${reason})*`,
-          sessionId:   capturedSessionId,
-          runId:       capturedRunId,
-          agentImages: capturedImages,
-          agentFiles:  capturedFiles,
+          reply:              assembled.trim() + `\n\n*(incomplete response — ${reason})*`,
+          sessionId:          capturedSessionId,
+          runId:              capturedRunId,
+          agentImages:        capturedImages,
+          agentFiles:         capturedFiles,
+          hadBackgroundSpawn: hadBackgroundSpawn,
         };
       }
-      return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages, agentFiles: capturedFiles };
+      return { reply: assembled.trim(), sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages, agentFiles: capturedFiles, hadBackgroundSpawn };
     }
     // Empty assembled + we saw an error → that's the actual failure to surface.
     if (streamError) throw new Error(streamError);
     // Empty assembled + no error + no `done` → the server hung up early.
     if (!finished) throw new Error('chat stream closed without a response');
-    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages, agentFiles: capturedFiles };
+    return { reply: '', sessionId: capturedSessionId, runId: capturedRunId, agentImages: capturedImages, agentFiles: capturedFiles, hadBackgroundSpawn };
   } catch (err) {
     // Tag the error with captured ids so liveEditLoop can hand off the
     // placeholder to the timeout-recovery monitor without losing context.
@@ -1139,7 +1144,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
-  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null, agentImages: [], agentFiles: [] };
+  let result: ChatStreamResult = { reply: '', sessionId: null, runId: null, agentImages: [], agentFiles: [], hadBackgroundSpawn: false };
   try {
     if (activeMsg) {
       // Live streaming path — tokens appear in Discord as they arrive.
@@ -1177,11 +1182,23 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   logger.info('discord-bot: agent replied', { botId: bot.row.id, agentId, replyLen: result.reply.length });
 
   if (!result.reply) {
-    logger.warn('discord-bot: empty reply — agent produced no text output', { botId: bot.row.id, agentId, sessionId: result.sessionId });
-    if (activeMsg) {
-      await activeMsg.edit({ content: '*(no response)*' }).catch(() => {});
-    } else if (msg.channel.isSendable()) {
-      await msg.reply('*(no response)*');
+    if (result.hadBackgroundSpawn) {
+      // Agent delegated to a background sub-agent and produced no text itself.
+      // Show a holding message — the sub-agent's result will be delivered separately.
+      logger.info('discord-bot: empty reply after background spawn — showing holding message', { botId: bot.row.id, agentId, sessionId: result.sessionId });
+      const holdingText = `*(⏳ Working on it — I'll post the result here when it's done)*`;
+      if (activeMsg) {
+        await activeMsg.edit({ content: holdingText }).catch(() => {});
+      } else if (msg.channel.isSendable()) {
+        await msg.reply(holdingText);
+      }
+    } else {
+      logger.warn('discord-bot: empty reply — agent produced no text output', { botId: bot.row.id, agentId, sessionId: result.sessionId });
+      if (activeMsg) {
+        await activeMsg.edit({ content: '*(no response)*' }).catch(() => {});
+      } else if (msg.channel.isSendable()) {
+        await msg.reply('*(no response)*');
+      }
     }
     return;
   }

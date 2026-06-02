@@ -345,10 +345,10 @@ export const config = {
       // can run different models than sub-agents. Default: Kimi K2.6 cloud via Ollama.
       ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',
       // Comma-separated tools blocked for sub-agents (spawnDepth >= 1).
-      // fs_read blocked by default — pass via allowedToolOverrides at spawn time if needed.
+      // fs_read/fs_list are read-only and allowed — sub-agents need them to inspect cloned repos etc.
       // See specs/sub-agent-tool-lockdown.md Fix 1.
       blockedTools: (process.env.SUB_AGENT_BLOCKED_TOOLS ?? [
-        'fs_write', 'fs_read', 'fs_list', 'fs_search',
+        'fs_write', 'fs_search',
         'bash_run',
         'write_vault_note', 'save_session_summary',
         'manage_task', 'manage_project',
