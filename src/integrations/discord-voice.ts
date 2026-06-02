@@ -349,6 +349,7 @@ class VoiceSession {
       this.playQueue = prev.then(async () => {
         const ttsResult = await synthesize({
           text: sentence, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus',
+          agentName: getAgentById(this.agentId)?.name,
         }).catch((err: Error) => {
           logger.warn('discord-voice: TTS failed for sentence', { botId: this.botId, err: err.message });
           return null;
@@ -377,6 +378,7 @@ class VoiceSession {
     if (sentenceCount === 0) {
       const ttsResult = await synthesize({
         text: reply, provider: voice.provider, voiceId: voice.voiceId || undefined, format: 'opus',
+        agentName: getAgentById(this.agentId)?.name,
       }).catch((err: Error) => {
         logger.warn('discord-voice: TTS failed, falling back to text', { botId: this.botId, userId, err: err.message });
         return null;

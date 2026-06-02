@@ -17,11 +17,12 @@ import { fetchRetry } from './retry';
 export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox';
 
 export interface TtsRequest {
-  text:      string;
-  provider?: TtsProvider;     // defaults to 'voidai'
-  voiceId?:  string;          // provider-specific (alloy/echo/... or an ElevenLabs voice id)
-  model?:    string;          // override default tts model
-  format?:   'mp3' | 'wav' | 'opus';   // response_format hint; mp3 is universal
+  text:       string;
+  provider?:  TtsProvider;     // defaults to 'voidai'
+  voiceId?:   string;          // provider-specific (alloy/echo/... or an ElevenLabs voice id)
+  model?:     string;          // override default tts model
+  format?:    'mp3' | 'wav' | 'opus';   // response_format hint; mp3 is universal
+  agentName?: string;          // forwarded to TTS normalizer for per-agent profile lookup
 }
 
 export interface TtsResult {
@@ -38,6 +39,26 @@ const FORMAT_MIME: Record<NonNullable<TtsRequest['format']>, string> = {
   opus: 'audio/ogg',
 };
 
+async function maybeNormalize(text: string, agentName?: string): Promise<string> {
+  const url = process.env.TTS_NORMALIZER_URL;
+  if (!url) return text;
+  try {
+    const res = await fetch(`${url}/normalize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // No `mode` — normalizer resolves from agent profile. Never hardcode 'mixed'
+      // here; that would force LLM assist on every call and bypass per-agent settings.
+      body: JSON.stringify({ text, agent: agentName }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) return text;
+    const data = await res.json() as { normalized?: string };
+    return data.normalized ?? text;
+  } catch {
+    return text;
+  }
+}
+
 export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   const text = (req.text ?? '').trim();
   if (!text) throw new Error('tts: empty text');
@@ -45,14 +66,16 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   const max = config.audio.maxTtsChars;
   const truncated = text.length > max ? text.slice(0, max) : text;
 
+  const normalized = await maybeNormalize(truncated, req.agentName);
+
   const provider: TtsProvider = req.provider ?? 'voidai';
   const format = req.format ?? 'mp3';
 
-  if (provider === 'elevenlabs') return synthesizeElevenLabs(truncated, req, format);
-  if (provider === 'hermes')     return synthesizeHermes(truncated, req, format);
-  if (provider === 'kokoro')     return synthesizeKokoro(truncated, req, format);
-  if (provider === 'chatterbox') return synthesizeChatterbox(truncated, req, format);
-  return synthesizeVoidAI(truncated, req, format);
+  if (provider === 'elevenlabs') return synthesizeElevenLabs(normalized, req, format);
+  if (provider === 'hermes')     return synthesizeHermes(normalized, req, format);
+  if (provider === 'kokoro')     return synthesizeKokoro(normalized, req, format);
+  if (provider === 'chatterbox') return synthesizeChatterbox(normalized, req, format);
+  return synthesizeVoidAI(normalized, req, format);
 }
 
 async function synthesizeVoidAI(

@@ -292,6 +292,7 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
     provider: provider as TtsProvider,
     voiceId: voiceId || undefined,
     format: payload.format ?? 'mp3',
+    agentName: payload.agentId ? getAgentById(payload.agentId)?.name : undefined,
   });
 
   // Store in cache using the resolved model so different-quality voices don't cross-contaminate.

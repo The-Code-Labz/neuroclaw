@@ -4971,6 +4971,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           provider,
           voiceId: voiceId || undefined,
           format:  body.format ?? 'mp3',
+          agentName: body.agentId ? getAgentById(body.agentId)?.name : undefined,
         });
         return new Response(new Uint8Array(out.buffer), {
           status: 200,
@@ -5504,5 +5505,12 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     }
 
     return c.json({ result });
+  });
+
+  // POST /api/system/restart — responds immediately then exits so the process manager restarts
+  app.post('/api/system/restart', (c) => {
+    logger.info('dashboard: restart requested via dashboard');
+    setTimeout(() => process.exit(0), 300);
+    return c.json({ ok: true });
   });
 }

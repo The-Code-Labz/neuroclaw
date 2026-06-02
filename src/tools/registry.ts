@@ -714,6 +714,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
           provider: 'hermes',
           text,
           voiceId: args.voice?.trim() || undefined,
+          agentName: undefined,
         });
       } catch (err) {
         const msg = (err as Error).message ?? String(err);
