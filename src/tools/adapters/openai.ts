@@ -4,7 +4,7 @@
 // tool_call.
 
 import type { ChatCompletionTool } from 'openai/resources';
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod';
 import { visibleCoreTools, findTool, isToolBlockedForSubAgent } from '../registry';
 import { findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
 import { META_TOOL_NAMES, buildMetaChatCompletionTools, dispatchMetaTool } from '../meta-tools';
@@ -22,7 +22,7 @@ export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
       name:        t.name,
       description: t.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      parameters:  stripSchemaMeta(zodToJsonSchema(t.schema as any)),
+      parameters:  stripSchemaMeta(z.toJSONSchema(t.schema as any, { target: 'draft-7' })),
     },
   }));
   return [...coreTools, ...buildMetaChatCompletionTools()];
@@ -85,7 +85,7 @@ function sanitizeSchemaNode(node: any): any {
 
   const copy = { ...node };
 
-  // Strip JSON Schema / zod-to-json-schema meta fields that many providers reject.
+  // Strip JSON Schema meta fields (incl. zod's $schema) that many providers reject.
   delete copy.$schema;
   delete copy.$ref;
   delete copy.definitions;
@@ -95,7 +95,7 @@ function sanitizeSchemaNode(node: any): any {
 
   // Normalize additionalProperties: {} → true. Some providers (e.g. strict
   // OpenAI schema validators) require additionalProperties to be a boolean;
-  // zodToJsonSchema emits an empty object for z.record(z.string(), z.unknown()).
+  // z.toJSONSchema emits an empty object for z.record(z.string(), z.unknown()).
   if (copy.additionalProperties !== undefined
       && typeof copy.additionalProperties === 'object'
       && !Array.isArray(copy.additionalProperties)

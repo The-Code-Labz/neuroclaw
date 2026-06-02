@@ -10,7 +10,6 @@
 // All other tools remain available — agents just have to ask for them first.
 
 import { z } from 'zod';
-import { zodToJsonSchema } from 'zod-to-json-schema';
 import type { ChatCompletionTool } from 'openai/resources';
 import { getAllTools, findTool, isToolBlockedForSubAgent } from './registry';
 import { getMcpBackedAgentTools, findMcpBackedAgentTool, type SynthesizedBackedAgentTool } from './adapters/mcp-backed-agent-adapter';
@@ -89,7 +88,7 @@ function resolveArgs(args_json: Record<string, unknown> | string): { ok: true; p
 function paramHint(toolName: string, schema: z.ZodType): string {
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const s = stripMeta(zodToJsonSchema(schema as any)) as any;
+    const s = stripMeta(z.toJSONSchema(schema as any, { target: 'draft-7' })) as any;
     const props = s?.properties;
     if (!props) return '';
     const required = new Set<string>(s.required ?? []);
@@ -140,7 +139,7 @@ export async function handleGetToolSchema(
       name: staticTool.name,
       description: staticTool.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      parameters: stripMeta(zodToJsonSchema(staticTool.schema as any)),
+      parameters: stripMeta(z.toJSONSchema(staticTool.schema as any, { target: 'draft-7' })),
     };
   }
   // For MCP-backed agent and registry tools, prefer the rawInputSchema (the actual
@@ -152,7 +151,7 @@ export async function handleGetToolSchema(
       description: mcpAgentTool.description,
       parameters:  (mcpAgentTool as SynthesizedBackedAgentTool).rawInputSchema
                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                   ?? stripMeta(zodToJsonSchema(mcpAgentTool.schema as any)),
+                   ?? stripMeta(z.toJSONSchema(mcpAgentTool.schema as any, { target: 'draft-7' })),
     };
   }
   const mcpRegTool = findMcpRegistryTool(name);
@@ -162,7 +161,7 @@ export async function handleGetToolSchema(
       description: mcpRegTool.description,
       parameters:  (mcpRegTool as SynthesizedMcpTool).rawInputSchema
                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                   ?? stripMeta(zodToJsonSchema(mcpRegTool.schema as any)),
+                   ?? stripMeta(z.toJSONSchema(mcpRegTool.schema as any, { target: 'draft-7' })),
     };
   }
   return { ok: false, error: `Unknown tool: ${name}. Use search_tools to find available tools.` };
@@ -296,7 +295,7 @@ export function buildMetaChatCompletionTools(): ChatCompletionTool[] {
       name,
       description: def.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      parameters:  stripMeta(zodToJsonSchema(def.schema as any)),
+      parameters:  stripMeta(z.toJSONSchema(def.schema as any, { target: 'draft-7' })),
     },
   }));
 }

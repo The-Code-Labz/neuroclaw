@@ -15,7 +15,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 // blow tsc's instantiation depth limit when used via setRequestHandler<T>'s
 // type inference. We import them as plain values (untyped) below to dodge
 // the recursion.
-import { zodToJsonSchema } from 'zod-to-json-schema';
+import { z } from 'zod';
 // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires
 const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js') as { CallToolRequestSchema: unknown; ListToolsRequestSchema: unknown };
 import { logger } from '../../utils/logger';
@@ -69,13 +69,13 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
       name:        t.name,
       description: t.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      inputSchema: stripMeta(zodToJsonSchema(t.schema as any)),
+      inputSchema: stripMeta(z.toJSONSchema(t.schema as any, { target: 'draft-7' })),
     }));
     const metaEntries = (Object.entries(META_TOOL_DEFS) as [string, typeof META_TOOL_DEFS[keyof typeof META_TOOL_DEFS]][]).map(([name, def]) => ({
       name,
       description: def.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      inputSchema: stripMeta(zodToJsonSchema(def.schema as any)),
+      inputSchema: stripMeta(z.toJSONSchema(def.schema as any, { target: 'draft-7' })),
     }));
     return [...coreEntries, ...metaEntries];
   };
