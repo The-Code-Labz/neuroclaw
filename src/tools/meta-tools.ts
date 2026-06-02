@@ -86,7 +86,7 @@ function resolveArgs(args_json: Record<string, unknown> | string): { ok: true; p
 
 // Build a compact parameter hint from a Zod schema to include in error responses.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-function paramHint(toolName: string, schema: z.ZodTypeAny): string {
+function paramHint(toolName: string, schema: z.ZodType): string {
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const s = stripMeta(zodToJsonSchema(schema as any)) as any;
