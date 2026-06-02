@@ -1,6 +1,6 @@
 # Native Backend Consolidation — Roadmap & Handoff
 
-**Last updated:** 2026-06-02
+**Last updated:** 2026-06-02 (Venice migrated onto the backbone)
 **Purpose:** Single source of truth for what's done and what's left across all phases of the
 native-backend-consolidation migration. Read this first when resuming.
 
@@ -28,7 +28,7 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 | **1** | Frozen `BackendEvent` contract + Claude mapper + cleanup (delete .bak / dead voidai-client.ts; retire redundant Anthropic SDK chat backend; SDK-free anthropic-auth) | ✅ **SHIPPED to main** (merged, 35 tests, tsc clean; HEAD `a3776bb`) |
 | **2** | `classifyProviderError` (FailoverReason) + `jitteredBackoff` + wired into `classifyApiError` and Ollama retries | ✅ **SHIPPED to main** (same merge) |
 | **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | ✅ **SHIPPED to main** (2026-06-02; forced native `z.toJSONSchema` switch — `zod-to-json-schema` is dead under zod 4; 19 commits; `--no-ff` merge) |
-| **3b** | OpenAI Agents SDK backbone | 🟢 **SLICE 1 SHIPPED + UAT PASSED** (2026-06-02) — provider-agnostic backbone merged to main, OpenRouter behind `OPENAI_AGENTS_PROVIDERS` flag; dashboard UAT confirmed live (real `demo` OpenRouter agent ran tool calls through the SDK; `turn start`/`turn done` logs). Migrating remaining providers = next ← **RESUME HERE** |
+| **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across so far: `openrouter` (slice 1, UAT passed), `venice` (2026-06-02, validated live).** Next: **`voidai`** (needs the shared `stream_options.include_usage` suppression — see below), then `litellm`, `ollama`, `hermes` (forced tool-use) ← **RESUME HERE** |
 | **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b (do NOT remove the live sentinel before the Agents backbone replaces it) |
 | **5** | Antigravity Python sidecar backbone (Gemini/Google) | ⛔ gated on V2 (see below) |
 | **6** | Cleanup: dead config toggles (`LITELLM_TEXT_TOOLS_ENABLED` etc.), CLAUDE.md, `src/agent/README.md`, wiki | ⛔ last |
@@ -37,24 +37,35 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 
 ## RESUME HERE — exact next actions
 
-**Phase 3a merged to main. Phase 3b slice 1 is CODE-COMPLETE** on branch **`phase3b/openai-agents-sdk`**:
-spec `2026-06-02-openai-agents-backbone-design.md`, plan `2026-06-02-openai-agents-backbone.md`. Built
-`openai-agents-backbone.ts` + `-tools.ts` + `-events.ts` + `config.openaiAgents` flag + a guarded
-early-return in `chatStreamOpenAI`. All unit/regression/snapshot suites + `tsc` + build green; an
-assembled end-to-end smoke against live OpenRouter PASSED (streamed text + a `search_tools` tool call
-through the SDK). V1 spike at `scripts/phase3b-v1-spike.ts`.
+**Phase 3b backbone is merged to main and live. Providers across: `openrouter`, `venice`.** The flag is
+`OPENAI_AGENTS_PROVIDERS` (local `.env`, comma-separated `resolver.key`s); currently `openrouter,venice`.
+A guarded early-return in `chatStreamOpenAI` routes flagged providers to `runOpenAiAgentsBackbone`;
+everything else stays on the legacy loop byte-unchanged.
 
-**Next actions:**
-1. **Dashboard-chat UAT (user):** set `OPENAI_AGENTS_PROVIDERS=openrouter`, run a turn from an
-   OpenRouter agent in the dashboard — confirm streaming + tool call via the *guarded* path; toggle the
-   flag off and confirm the legacy loop still serves it.
-2. **Finish the branch** (merge/PR) once UAT passes.
-3. **Migrate the next providers** one at a time by appending their `resolver.key` to the flag
-   (`voidai`, `litellm`, `venice`, `ollama`, then `hermes` with forced tool-use), validating each.
-   (Direct `kimi-api`/MiniMax are Claude-backbone, not this flag.)
-4. **Deferred to Phase 4 (documented in the guard):** backbone turns currently skip `logSpend` /
-   `bumpRunTokens` / memory `ingestExchangeAsync` / `SkillForge.evaluate` / `updateUserProfile` — these
-   unify into one shared finalization when the legacy loop is retired.
+**Venice migration (2026-06-02, done):** near config-only — Venice tolerates the SDK's hardcoded
+`stream_options.include_usage`. Its one quirk (Venice prepends its own system prompt, clobbering ours)
+is handled via a new **provider-conditional `providerData` passthrough** on the backbone
+(`RunBackboneOpts.providerData` → `modelSettings.providerData`, which the SDK spreads into the
+chat.completions body at `openaiChatCompletionsModel.js:339`). Venice gets
+`venice_parameters.include_venice_system_prompt:false`; all others pass `undefined` → OpenRouter path
+unchanged. Validated live on `venice-demo`/`zai-org-glm-5`: streaming + `search_memory` tool call +
+persona obeyed. Commit `31b342f3`.
+
+**Next: `voidai`.** ⚠️ Unlike Venice, VoidAI (and litellm, ollama) **hard-fails** on the SDK's
+hardcoded `stream_options: {include_usage: true}` (`openaiChatCompletionsModel.js:336`) — VoidAI aborts
+the stream and returns its error-text sentinel on *every* request. **Fix once, reuse for all three:**
+the same `providerData` passthrough can override it — `providerData: { stream_options: undefined }` (the
+`...providerData` spread comes *after* the hardcoded line, so it wins). This converges with the Phase-4
+deferred usage hook (the SDK sends `include_usage` precisely to get usage — which `mapSdkEvent` doesn't
+emit yet). VoidAI also needs its **error-sentinel detection** and **Claude/Codex CLI fallback** thought
+through (the backbone won't reproduce them); for VoidAI's *own* (gpt-5.x) models the sentinel is the
+main risk. Then `litellm` (+ text-tool harness), `ollama` (+ retries/num_ctx, drops max_tokens),
+`hermes`/Grok last (forced/required tool-use + enum sanitization). (Direct `kimi-api`/MiniMax stay
+Claude-backbone, not this flag.)
+
+**Deferred to Phase 4 (documented in the guard):** backbone turns skip `logSpend` / `bumpRunTokens` /
+memory `ingestExchangeAsync` / `SkillForge.evaluate` / `updateUserProfile` — these unify into one shared
+finalization when the legacy loop is retired. `mapSdkEvent` also doesn't emit `usage` yet.
 
 Key building blocks already proven/available: custom-baseURL `OpenAIChatCompletionsModel` (V1a),
    `MCPServerStreamableHttp` → our `/mcp` (V1b), `BackendEvent` + `bridgeBackendEvent`
