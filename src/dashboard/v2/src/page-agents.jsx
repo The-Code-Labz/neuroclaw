@@ -273,13 +273,13 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       finally { setModelsLoading(false); }
       return;
     }
-    const apiProvider = provider === 'anthropic'   ? 'anthropic'
+    const apiProvider = provider === 'anthropic'      ? 'anthropic'
+                      : provider === 'claude-gateway' ? 'litellm'
                       : provider === 'codex'       ? 'codex'
                       : provider === 'antigravity' ? 'antigravity'
                       : provider === 'openrouter'  ? 'openrouter'
                       : provider === 'venice'      ? 'venice'
                       : provider === 'kimi-api'    ? 'kimi-api'
-                      : provider === 'opencode'    ? 'opencode'
                       : provider === 'litellm'     ? 'litellm'
                       :                              'voidai';
     setModelsLoading(true);
@@ -290,7 +290,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   };
 
   // The catalog the dropdown should currently render — switches with `provider` state.
-  const activeCatalog       = provider === 'anthropic'   ? anthropicModels
+  const activeCatalog       = provider === 'anthropic'      ? anthropicModels
+                            : provider === 'claude-gateway' ? litellmModels
                             : provider === 'codex'       ? codexModels
                             : provider === 'antigravity' ? antigravityModels
                             : provider === 'openrouter'  ? openrouterModels
@@ -298,10 +299,10 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'ollama'      ? ollamaModels
                             : provider === 'hermes'      ? hermesModels
                             : provider === 'kimi-api'    ? kimiApiModels
-                            : provider === 'opencode'    ? opencodeModels
                             : provider === 'litellm'     ? litellmModels
                             :                              voidaiModels;
-  const activeProviderLabel = provider === 'anthropic'   ? 'Anthropic'
+  const activeProviderLabel = provider === 'anthropic'      ? 'Anthropic'
+                            : provider === 'claude-gateway' ? 'Claude Gateway (LiteLLM)'
                             : provider === 'codex'       ? 'Codex'
                             : provider === 'antigravity' ? 'Antigravity'
                             : provider === 'openrouter'  ? 'OpenRouter'
@@ -309,7 +310,6 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'ollama'      ? 'Ollama'
                             : provider === 'hermes'      ? 'Hermes/Grok'
                             : provider === 'kimi-api'    ? 'Kimi Code API'
-                            : provider === 'opencode'    ? 'Opencode CLI'
                             : provider === 'litellm'     ? 'LiteLLM'
                             :                              'VoidAI';
 
@@ -426,7 +426,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="opencode">Opencode CLI</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

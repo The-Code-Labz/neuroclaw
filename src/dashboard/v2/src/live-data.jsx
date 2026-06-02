@@ -110,23 +110,24 @@ function classifyTier(model) {
 function mapAgent(a) {
   let caps = [];
   try { caps = JSON.parse(a.capabilities || '[]'); } catch { caps = []; }
-  const provider = a.provider === 'anthropic'
-    ? (a.model_tier && a.model_tier !== 'pinned' ? 'Claude (auto)' : 'Anthropic')
-      : a.provider === 'codex'
-      ? 'Codex CLI'
-      : a.provider === 'gemini'
-        ? 'Gemini CLI'
-        : a.provider === 'gemini-api'
-          ? 'Gemini API'
-          : a.provider === 'kimi-api'
-            ? 'Kimi Code API'
-            : a.provider === 'openrouter'
-              ? 'OpenRouter'
-      : a.provider === 'litellm'
-        ? 'LiteLLM'
-      : a.provider === 'mcp'
-        ? 'MCP-backed'
-        : 'VoidAI';
+  const PROVIDER_LABELS = {
+    anthropic:        a.model_tier && a.model_tier !== 'pinned' ? 'Claude (auto)' : 'Anthropic',
+    'claude-gateway': 'Claude Gateway',
+    codex:            'Codex CLI',
+    gemini:           'Gemini CLI',
+    'gemini-api':     'Gemini API',
+    antigravity:      'Antigravity',
+    'kimi-api':       'Kimi Code API',
+    openrouter:       'OpenRouter',
+    venice:           'Venice',
+    hermes:           'Hermes/Grok',
+    ollama:           'Ollama',
+    litellm:          'LiteLLM',
+    mcp:              'MCP-backed',
+    openai:           'VoidAI',
+    voidai:           'VoidAI',
+  };
+  const provider = PROVIDER_LABELS[a.provider] || a.provider || 'VoidAI';
   return {
     id:         a.id,
     name:       a.name,
