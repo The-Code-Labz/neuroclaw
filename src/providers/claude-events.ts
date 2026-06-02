@@ -18,10 +18,13 @@ export function mapClaudeSdkMessage(msg: SDKMessage): BackendEvent | null {
   }
 
   // Assistant-level errors.
-  if (msg.type === 'assistant' && (msg as any).error) {
-    const e = (msg as any).error as string;
+  if (msg.type === 'assistant' && msg.error) {
+    const e = msg.error;
     if (e === 'rate_limit')            return { kind: 'error', message: 'Claude CLI rate limit', retryable: true };
     if (e === 'authentication_failed') return { kind: 'error', message: 'Claude CLI authentication failed', retryable: false };
+    // Other SDK error kinds (billing_error, server_error, invalid_request, unknown,
+    // max_output_tokens) fall through as non-retryable, mirroring the live
+    // detectError() behavior in claude-cli.ts. Refine per-kind during live-wiring.
     return { kind: 'error', message: `Claude CLI error: ${e}`, retryable: false };
   }
 

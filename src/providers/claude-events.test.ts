@@ -31,3 +31,8 @@ test('non-success result maps to a non-retryable error event', () => {
   const msg: any = { type: 'result', subtype: 'error_max_turns' };
   assert.deepEqual(mapClaudeSdkMessage(msg), { kind: 'error', message: 'Claude CLI ended with subtype=error_max_turns', retryable: false });
 });
+
+test('unknown assistant error maps to a generic non-retryable error event', () => {
+  const msg: any = { type: 'assistant', error: 'server_error' };
+  assert.deepEqual(mapClaudeSdkMessage(msg), { kind: 'error', message: 'Claude CLI error: server_error', retryable: false });
+});
