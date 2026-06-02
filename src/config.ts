@@ -323,6 +323,16 @@ export const config = {
       model:    process.env.HERMES_MODEL?.trim()     || 'grok-4.3',
     };
   },
+  get openaiAgents() {
+    return {
+      // Comma-separated resolver.key values routed through the @openai/agents
+      // backbone instead of the legacy chatStreamOpenAI loop. Empty = off.
+      providers: (process.env.OPENAI_AGENTS_PROVIDERS ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+  },
   get decomposer() {
     return {
       // Model for task decomposition. Falls back to the main voidai model when unset.
