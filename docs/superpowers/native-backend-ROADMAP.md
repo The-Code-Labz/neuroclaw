@@ -27,8 +27,8 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 |---|---|---|
 | **1** | Frozen `BackendEvent` contract + Claude mapper + cleanup (delete .bak / dead voidai-client.ts; retire redundant Anthropic SDK chat backend; SDK-free anthropic-auth) | ✅ **SHIPPED to main** (merged, 35 tests, tsc clean; HEAD `a3776bb`) |
 | **2** | `classifyProviderError` (FailoverReason) + `jitteredBackoff` + wired into `classifyApiError` and Ollama retries | ✅ **SHIPPED to main** (same merge) |
-| **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | 🟡 **SPEC WRITTEN, not yet reviewed/planned/built** ← **RESUME HERE** |
-| **3b** | OpenAI Agents SDK backbone | ⛔ blocked on 3a; V1 partially done (see below) |
+| **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | ✅ **SHIPPED to main** (2026-06-02; forced native `z.toJSONSchema` switch — `zod-to-json-schema` is dead under zod 4; 19 commits; `--no-ff` merge) |
+| **3b** | OpenAI Agents SDK backbone | 🟡 **V1 GATE PASSED** (2026-06-02, both V1a+V1b) — build next ← **RESUME HERE** |
 | **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b (do NOT remove the live sentinel before the Agents backbone replaces it) |
 | **5** | Antigravity Python sidecar backbone (Gemini/Google) | ⛔ gated on V2 (see below) |
 | **6** | Cleanup: dead config toggles (`LITELLM_TEXT_TOOLS_ENABLED` etc.), CLAUDE.md, `src/agent/README.md`, wiki | ⛔ last |
@@ -37,17 +37,23 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 
 ## RESUME HERE — exact next actions
 
-1. **Review the Phase 3a spec** with the user: `docs/superpowers/specs/2026-06-02-zod4-migration-design.md`.
-   It was written and committed (`710d0c7`) on branch **`phase3a/zod4-migration`** but the user had
-   not yet given final review approval when we paused. Get approval (or edits).
-2. **Write the Phase 3a implementation plan** (invoke `superpowers:writing-plans`). Key pre-scan the
-   plan must do: produce the *precise* list of zod-4-breaking call sites (the design has approximate
-   counts; the plan needs exact file:line + the exact replacement for each).
-3. **Execute via `superpowers:subagent-driven-development`** (the workflow the user prefers:
-   implementer + spec review + code-quality review per task, continuous execution).
-4. **Finish the branch** (`superpowers:finishing-a-development-branch`) → user chose **merge-to-main**
-   last time.
-5. **Then Phase 3b** — start by completing the real V1 integration test (now unblocked by zod 4).
+**Phase 3a is DONE and merged to main. Phase 3b V1 gate is DONE (both checks PASS).** On branch
+**`phase3b/openai-agents-sdk`**: `@openai/agents@0.11.6` installed; V1 spike committed at
+`scripts/phase3b-v1-spike.ts`. The architecture is de-risked — next is the actual build.
+
+1. **Brainstorm/spec the Phase 3b build** with the user (parent spec
+   `2026-06-01-native-backend-consolidation-design.md` already covers the approach). Decide the slice:
+   route ONE provider (OpenRouter) through an `@openai/agents` backbone emitting the internal
+   `BackendEvent` type, behind a flag, alongside the existing `chatStreamOpenAI` (do NOT remove the
+   old loop yet — that's Phase 4).
+2. **Write the plan** (`superpowers:writing-plans`), then **execute** via
+   `superpowers:subagent-driven-development`.
+3. Key building blocks already proven/available: custom-baseURL `OpenAIChatCompletionsModel` (V1a),
+   `MCPServerStreamableHttp` → our `/mcp` (V1b), `BackendEvent` + `bridgeBackendEvent`
+   (`src/agent/types/backend-event.ts`, Phase 1), `classifyProviderError` + `jitteredBackoff` (Phase 2).
+4. Carry-forward consideration: **Grok/Hermes tool-USE is unreliable** (declines to invoke tools — see
+   the live-test note in the zod-migration memory). Plan forced/required tool-use config when routing
+   the OpenAI-compat family (incl. Hermes/Grok) onto the SDK.
 
 ---
 
@@ -91,15 +97,16 @@ ERESOLVEs on zod (the hand-off check into 3b).
 
 ## Phase 3b — OpenAI Agents SDK backbone (after 3a)
 
-**V1 verification (the gate) — partially done:**
+**V1 verification (the gate) — ✅ COMPLETE (2026-06-02). Spike: `scripts/phase3b-v1-spike.ts`.**
 - ✅ FOUND: `@openai/agents@0.11.6` needs `peer zod@^4` (→ caused Phase 3a). It also deps `openai@^6.35.0`
   (nested; project keeps its own `openai@^4.104` for other clients — not a root conflict).
-- ⬜ NOT YET TESTED (do after zod 4): (V1a) `OpenAIChatCompletionsModel` accepts a custom OpenAI
-  client with a per-provider `baseURL` (test against OpenRouter, key in `.env`). (V1b)
-  `MCPServerStreamableHttp` interoperates with our existing `src/tools/adapters/http-mcp.ts`
-  (`StreamableHTTPServerTransport`, mounted at `/mcp`, auth `DASHBOARD_TOKEN`; Codex already consumes
-  it). Build a minimal standalone script: custom-baseURL agent + mount the MCP server + run one turn
-  with a tool call + confirm streaming. If V1b fails, fall back to in-code tool registration adapter.
+- ✅ **V1a PASS:** `OpenAIChatCompletionsModel(new OpenAI({apiKey, baseURL}), model)` runs turns against
+  OpenRouter — non-stream + stream both work (tested with `anthropic/claude-sonnet-4` via OpenRouter).
+- ✅ **V1b PASS:** `MCPServerStreamableHttp({ url:'…/mcp', requestInit:{headers:{Authorization:`Bearer
+  ${DASHBOARD_TOKEN}`}} })` connects to our existing `/mcp`, `listTools()` returns 15 NeuroClaw tools
+  with non-empty zod-4 schemas, and an agent invoked `search_memory` through it (tool call observed,
+  streamed). **The in-code-registration fallback is NOT needed** — the existing `http-mcp.ts` server
+  interoperates directly. Auth options on `/mcp`: Bearer, `x-dashboard-token`, or `?token=`.
 
 **Build (per the parent spec, after V1 passes):** stand up `@openai/agents` with per-baseURL clients,
 emitting the **internal `BackendEvent` type** (already exists at `src/agent/types/backend-event.ts`,
