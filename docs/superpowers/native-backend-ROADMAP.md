@@ -1,6 +1,6 @@
 # Native Backend Consolidation — Roadmap & Handoff
 
-**Last updated:** 2026-06-02 (Venice + VoidAI + LiteLLM-native-models migrated onto the backbone)
+**Last updated:** 2026-06-02 (Phase 3c: two-plane pivot — Claude Agent SDK via LiteLLM gateway shipped)
 **Purpose:** Single source of truth for what's done and what's left across all phases of the
 native-backend-consolidation migration. Read this first when resuming.
 
@@ -29,7 +29,8 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 | **2** | `classifyProviderError` (FailoverReason) + `jitteredBackoff` + wired into `classifyApiError` and Ollama retries | ✅ **SHIPPED to main** (same merge) |
 | **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | ✅ **SHIPPED to main** (2026-06-02; forced native `z.toJSONSchema` switch — `zod-to-json-schema` is dead under zod 4; 19 commits; `--no-ff` merge) |
 | **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across: `openrouter`, `venice`, `voidai`, `litellm` (native-tool models only, per-model gate) — all validated live 2026-06-02.** Next: **`ollama`**, then `hermes` (forced tool-use) ← **RESUME HERE** |
-| **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b (do NOT remove the live sentinel before the Agents backbone replaces it) |
+| **3c** | **Two-plane pivot** — Claude Agent SDK pointed at LiteLLM's Anthropic `/v1/messages` gateway as the primary AGENTIC plane (drives ANY model via one loop); OpenAI Agents plane kept for Hermes/OpenRouter + utility | 🟢 **SHIPPED + VALIDATED** (2026-06-02) — `provider='claude-gateway'` runs the Claude SDK loop against the gateway; spike + live `gateway-demo`/gemini-2.5-flash ran a real tool loop; OAuth Claude agents unaffected. Commits `bec4c788` (spike), `a62a09b5` (integration) ← **RESUME HERE** |
+| **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b/3c (do NOT remove the live sentinel before the replacement plane covers each provider) |
 | **5** | Antigravity Python sidecar backbone (Gemini/Google) | ⛔ gated on V2 (see below) |
 | **6** | Cleanup: dead config toggles (`LITELLM_TEXT_TOOLS_ENABLED` etc.), CLAUDE.md, `src/agent/README.md`, wiki | ⛔ last |
 
@@ -37,10 +38,41 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 
 ## RESUME HERE — exact next actions
 
-**Phase 3b backbone is merged to main and live. Providers across: `openrouter`, `venice`, `voidai`.**
+### ⭐ Architecture update (2026-06-02): the TWO-PLANE backend
+
+The agent-SDK split is settled, and it SIMPLIFIES the remaining migration:
+
+- **Agentic plane → Claude Agent SDK pointed at the LiteLLM Anthropic gateway** (`LITELLM_BASE_URL/v1/messages`,
+  `x-api-key` auth). LiteLLM is dual-faced (any provider on the back; exposes BOTH an OpenAI endpoint AND
+  an Anthropic `/v1/messages` endpoint on the front), so ONE Claude SDK loop drives ANY model family —
+  LiteLLM handles all Anthropic↔OpenAI translation and buffers provider quirks. **Shipped as
+  `provider='claude-gateway'`** (Phase 3c). Validated live: gemini-2.5-flash + deepseek-v4-pro ran clean
+  multi-turn tool loops; the duplicate-`message_start` gotcha manifests on deepseek but the SDK parser
+  tolerates it natively (no defensive code). The Claude Code params OpenRouter rejects
+  (`reasoning_effort`, `context_management`) are suppressed client-side via `MAX_THINKING_TOKENS=0` +
+  compaction disables (no gateway `drop_params` change needed). Dead routes to keep OFF: `openai/gpt-4.1`
+  (hangs), `void/*` (unstable), `MiniMax-M2.7` (404s on `/v1/messages` — registered for chat-completions
+  only). Spike: `scripts/claude-gateway-spike.ts`.
+- **Utility plane → OpenAI SDK via OpenRouter** for embeddings / OCR / memory only (NOT an agent loop —
+  just an API client below the tool boundary). The OpenAI Agents backbone (Phase 3b) stays for **Hermes
+  (Grok)** + direct **OpenRouter** + any provider not behind the gateway.
+
+**This does NOT discard Phase 3b** — the two planes coexist. Migrating an agent onto the gateway plane is
+now just `provider='claude-gateway'` (+ a gateway model). Over time the gateway plane can absorb most
+agentic traffic; Hermes/OpenRouter/utility stay on the OpenAI plane.
+
+**Next actions (two-plane):** (1) decide rollout — migrate real agents onto `claude-gateway` (start with
+non-critical ones). (2) Hermes/Grok still needs the OpenAI Agents plane with forced/required tool-use
+(not behind the gateway). (3) `ollama` — decide gateway vs OpenAI plane (depends on LiteLLM registration).
+(4) Add `claude-gateway` to the dashboard agent-editor provider dropdown (currently API-settable only).
+
+---
+
+**Phase 3b backbone is merged to main and live. Providers across: `openrouter`, `venice`, `voidai`, `litellm` (native-tool models, per-model gate).**
 The flag is `OPENAI_AGENTS_PROVIDERS` (local `.env`, comma-separated `resolver.key`s); currently
-`openrouter,venice,voidai`. A guarded early-return in `chatStreamOpenAI` routes flagged providers to
-`runOpenAiAgentsBackbone`; everything else stays on the legacy loop byte-unchanged.
+`openrouter,venice,voidai,litellm` (+ `OPENAI_AGENTS_LITELLM_NATIVE_MODELS=MiniMax-M2.7`). A guarded
+early-return in `chatStreamOpenAI` routes flagged providers to `runOpenAiAgentsBackbone`; everything else
+stays on the legacy loop byte-unchanged.
 
 **Venice migration (2026-06-02, done):** near config-only — Venice tolerates the SDK's hardcoded
 `stream_options.include_usage`. Its one quirk (Venice prepends its own system prompt, clobbering ours)
