@@ -49,3 +49,14 @@ test('toAgentInput: flattens multimodal user content to its text parts', () => {
   ];
   assert.deepEqual(toAgentInput(history as any), [{ role: 'user', content: 'describe' }]);
 });
+
+test('toAgentInput: keeps text of a mixed text+tool_calls assistant turn', () => {
+  const history = [
+    { role: 'assistant', content: 'thinking out loud', tool_calls: [{ id: 'x' }] },
+    { role: 'user', content: 'ok' },
+  ];
+  assert.deepEqual(toAgentInput(history as any), [
+    { role: 'assistant', content: 'thinking out loud' },
+    { role: 'user', content: 'ok' },
+  ]);
+});

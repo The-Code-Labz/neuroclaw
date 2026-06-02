@@ -55,18 +55,17 @@ function contentText(content: unknown): string {
 
 /**
  * Map our OpenAI-format conversation history to @openai/agents input items.
- * v1: only user/assistant *text* turns. The system prompt goes to the agent's
- * `instructions` (not here); intra-turn tool_calls/tool messages are dropped —
- * prior tool work is already reflected in the assistant text replies.
+ * Only user/assistant turns that have text content are kept. System and tool
+ * messages are dropped. Tool-call-only assistant turns (content is null/empty)
+ * are dropped by the `!text` guard — no separate check needed.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function toAgentInput(history: AnyHistoryMsg[]): Array<{ role: 'user' | 'assistant'; content: string }> {
   const out: Array<{ role: 'user' | 'assistant'; content: string }> = [];
   for (const m of history) {
     if (m.role !== 'user' && m.role !== 'assistant') continue;        // skip system + tool
-    if (m.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) continue; // skip tool-call-only assistant turns
     const text = contentText(m.content);
-    if (!text) continue;
+    if (!text) continue;   // drops tool-call-only assistant turns (no text) too
     out.push({ role: m.role, content: text });
   }
   return out;
