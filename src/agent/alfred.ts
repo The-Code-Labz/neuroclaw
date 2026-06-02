@@ -429,7 +429,7 @@ function getVoidAiCodexFallback(model: string): string | null {
   if (VOIDAI_TO_CODEX_FALLBACK[model]) return VOIDAI_TO_CODEX_FALLBACK[model];
   // Fuzzy: GPT-5.x series → highest-tier subscription model
   if (/^gpt-5\b/i.test(model))                  return 'gpt-5.5';
-  if (/mini|nano/i.test(model))                  return 'gpt-5.4-mini';
+  if (/\bmini\b|\bnano\b/i.test(model))           return 'gpt-5.4-mini';
   if (/^gpt-4/i.test(model))                     return 'gpt-5.4';
   if (/^o[0-9]/i.test(model))                    return 'gpt-5.5';
   return null;
@@ -743,8 +743,17 @@ async function chatStreamOpenAI(
           // LiteLLM normalizes this away before forwarding; the direct path must do
           // the same or VoidAI silently fails on every request.
           delete createParams.stream_options;
+          // Gemini-family models via VoidAI return empty streams when the request
+          // includes OpenAI-style tool schemas — the underlying Gemini API uses a
+          // different function-calling format that VoidAI's proxy doesn't bridge.
+          // Strip tools so the model can at least respond with plain text.
+          if (/gemini/i.test(resolvedModel)) delete createParams.tools;
         }
         if (resolver.key === 'litellm') {
+          // LiteLLM-proxied models (especially openai/gemini-* via the OpenAI-compat path)
+          // reject stream_options.include_usage and return a MidStreamFallbackError.
+          // Drop it here just like we do for VoidAI.
+          delete createParams.stream_options;
           // Some LiteLLM-proxied models (e.g. Claude cheap/metered variants) don't
           // translate tool_use blocks back to OpenAI tool_calls deltas, causing the
           // model to output tool calls as plain text which creates infinite loops.
