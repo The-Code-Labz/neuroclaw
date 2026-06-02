@@ -1,11 +1,12 @@
-// Deterministic snapshot of every static tool's JSON Schema. This is the gate
-// for the zod 3 -> 4 migration: zod-to-json-schema is pinned, so the output is
-// expected byte-identical across the upgrade. Any diff is a real regression.
+// Deterministic snapshot of every static tool's JSON Schema, generated with
+// zod 4's native z.toJSONSchema (draft-7) — the same call the runtime adapters
+// (openai/http-mcp/meta-tools/sub-agent-runner) use. This is the regression
+// gate for tool schemas: the committed baseline is the source of truth, and any
+// drift in a tool's generated schema fails the test, naming the exact tool.
 //
 // Covers the 71 static `registry` tools + 3 META_TOOL_DEFS. The dynamic
-// MCP-registry / MCP-backed-agent tools are intentionally excluded (DB-dependent);
-// their only zod surface is the two passthrough schemas, asserted in the
-// migration's passthrough task directly.
+// MCP-registry / MCP-backed-agent tools are excluded (DB-dependent); their only
+// zod surface is the two passthrough (z.looseObject) schemas.
 
 import { z } from 'zod';
 import { registry } from '../registry';

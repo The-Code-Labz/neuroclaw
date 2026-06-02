@@ -26,3 +26,18 @@ test('tool JSON schemas match the committed baseline (zod migration gate)', () =
     );
   }
 });
+
+test('no tool schema is empty (guards zod-4 conversion regressions)', () => {
+  // The bug that prompted the z.toJSONSchema migration: the old
+  // zod-to-json-schema library silently returned {"$schema": "..."} (an empty
+  // schema with no type/properties) for zod-4 inputs. This guards that failure
+  // mode — every generated schema must carry real content beyond $schema.
+  const live = generateToolSchemaSnapshot();
+  for (const [name, schema] of Object.entries(live)) {
+    const keys = Object.keys(schema as Record<string, unknown>).filter((k) => k !== '$schema');
+    assert.ok(
+      keys.length > 0,
+      `Tool "${name}" produced an empty JSON Schema (only $schema) — zod-4 conversion regression`,
+    );
+  }
+});
