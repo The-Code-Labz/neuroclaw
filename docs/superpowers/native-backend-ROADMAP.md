@@ -1,6 +1,6 @@
 # Native Backend Consolidation — Roadmap & Handoff
 
-**Last updated:** 2026-06-02 (Venice + VoidAI migrated onto the backbone)
+**Last updated:** 2026-06-02 (Venice + VoidAI + LiteLLM-native-models migrated onto the backbone)
 **Purpose:** Single source of truth for what's done and what's left across all phases of the
 native-backend-consolidation migration. Read this first when resuming.
 
@@ -28,7 +28,7 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 | **1** | Frozen `BackendEvent` contract + Claude mapper + cleanup (delete .bak / dead voidai-client.ts; retire redundant Anthropic SDK chat backend; SDK-free anthropic-auth) | ✅ **SHIPPED to main** (merged, 35 tests, tsc clean; HEAD `a3776bb`) |
 | **2** | `classifyProviderError` (FailoverReason) + `jitteredBackoff` + wired into `classifyApiError` and Ollama retries | ✅ **SHIPPED to main** (same merge) |
 | **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | ✅ **SHIPPED to main** (2026-06-02; forced native `z.toJSONSchema` switch — `zod-to-json-schema` is dead under zod 4; 19 commits; `--no-ff` merge) |
-| **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across: `openrouter`, `venice`, `voidai` (all validated live 2026-06-02).** Next: **`litellm`**, then `ollama`, `hermes` (forced tool-use) ← **RESUME HERE** |
+| **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across: `openrouter`, `venice`, `voidai`, `litellm` (native-tool models only, per-model gate) — all validated live 2026-06-02.** Next: **`ollama`**, then `hermes` (forced tool-use) ← **RESUME HERE** |
 | **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b (do NOT remove the live sentinel before the Agents backbone replaces it) |
 | **5** | Antigravity Python sidecar backbone (Gemini/Google) | ⛔ gated on V2 (see below) |
 | **6** | Cleanup: dead config toggles (`LITELLM_TEXT_TOOLS_ENABLED` etc.), CLAUDE.md, `src/agent/README.md`, wiki | ⛔ last |
@@ -68,12 +68,38 @@ clean deletion targets. (Residual edge cases NOT carried to the backbone: gemini
 `alfred.ts:788`, and the auto-CLI-fallback on VoidAI outage — both low-risk: no agents use the `voidai`
 provider today, and claude/codex families now have their own native backbones.)
 
-**Next: `litellm`** (watch the text-tool harness `LITELLM_TEXT_TOOLS_ENABLED` + `LITELLM_TOOLS_ENABLED`
-strip + the `stream_options` delete at `alfred.ts:794` — re-test live like VoidAI; Literouter may also
-have moved on), then `ollama` (+ retries/num_ctx, drops max_tokens, text-tool parsing), `hermes`/Grok
-last (forced/required tool-use + enum sanitization). (Direct `kimi-api`/MiniMax stay Claude-backbone,
-not this flag.) **Lesson from VoidAI: re-test each provider's quirks against the LIVE API before
-assuming the legacy workaround is still needed — several may be stale.**
+**LiteLLM migration (2026-06-02, done — PER-MODEL gate):** the user's LiteLLM is a full proxy fronting
+many upstreams, so tool-calling support varies **per model**, not per provider. Live probes through the
+proxy: `MiniMax-M2.7` emits native OpenAI `tool_calls` (backbone-ready), but
+`literouter/claude-sonnet-4.6-cheap:metered:full-context` **ignores the tools array entirely** —
+`finish_reason:"stop"`, prose only, EVEN with `tool_choice:"required"` — so it genuinely needs the
+legacy text-tool harness the backbone can't reproduce. (The text harness is NOT stale here, unlike
+VoidAI's workarounds.) → A per-provider flip would silently break live claude-literouter agents
+(Harley/Asuna/Cassandra). **Fix:** new env `OPENAI_AGENTS_LITELLM_NATIVE_MODELS` (substring allowlist,
+currently `MiniMax-M2.7`) + a gate in the `alfred.ts:622` guard (`litellmGateOk`) — only allowlisted
+litellm models route to the backbone; the rest fall through to the legacy loop. Non-litellm providers
+unaffected. Validated live: litellm-demo/MiniMax-M2.7 ran a `search_memory` tool call through the
+backbone; Asuna (claude-literouter) correctly fell through to legacy (`…not on native-tools allowlist…`
+log). Commit `8bb64d32`. **LiteLLM partially blocks Phase 4** — the text harness can't be deleted while
+any claude-literouter agent depends on it (either re-point those agents to a native-tools provider, or
+keep the harness as a permanent carve-out).
+
+**Next: `ollama`** (+ retries/num_ctx, drops max_tokens, text-tool parsing — re-test live first), then
+`hermes`/Grok last (forced/required tool-use + enum sanitization). (Direct `kimi-api`/MiniMax-direct
+stay Claude-backbone, not this flag.) **Lesson: re-test each provider's quirks against the LIVE API
+before assuming the legacy workaround is still needed.**
+
+**Two tracked follow-ups (not blocking, batch with a later slice or Phase 4):**
+1. **Backbone reports `ok:true` on a 200 error-sentinel.** When a provider returns HTTP 200 with
+   `finish_reason:"error"` + the error as content (VoidAI does this for some failing models, e.g.
+   gemini-down: `{"model":"error","choices":[{"delta":{"content":"\n\n[An error occurred. Reference:
+   …]"},"finish_reason":"error"}]}`), the backbone surfaces it as a successful reply. The legacy loop
+   catches it (`alfred.ts:1038`, `/^\s*\[An error/i.test(textAccum)`). **Fix:** in the backbone, detect
+   `finish_reason:"error"` (clean deterministic marker) and/or the `^\s*\[An error` text → return
+   `{ok:false}`. Needed before Phase 4 deletes the legacy sentinel-peek.
+2. **MiniMax `<think>…</think>` leaks into replies.** MiniMax embeds reasoning in its `content` field;
+   both legacy and backbone emit it verbatim (pre-existing, NOT a migration regression). Candidate for a
+   global output sanitizer (strip leading `<think>…</think>`), separate from the backbone work.
 
 **Deferred to Phase 4 (documented in the guard):** backbone turns skip `logSpend` / `bumpRunTokens` /
 memory `ingestExchangeAsync` / `SkillForge.evaluate` / `updateUserProfile` — these unify into one shared
