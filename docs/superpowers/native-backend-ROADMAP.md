@@ -1,6 +1,6 @@
 # Native Backend Consolidation — Roadmap & Handoff
 
-**Last updated:** 2026-06-02 (Venice migrated onto the backbone)
+**Last updated:** 2026-06-02 (Venice + VoidAI migrated onto the backbone)
 **Purpose:** Single source of truth for what's done and what's left across all phases of the
 native-backend-consolidation migration. Read this first when resuming.
 
@@ -28,7 +28,7 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 | **1** | Frozen `BackendEvent` contract + Claude mapper + cleanup (delete .bak / dead voidai-client.ts; retire redundant Anthropic SDK chat backend; SDK-free anthropic-auth) | ✅ **SHIPPED to main** (merged, 35 tests, tsc clean; HEAD `a3776bb`) |
 | **2** | `classifyProviderError` (FailoverReason) + `jitteredBackoff` + wired into `classifyApiError` and Ollama retries | ✅ **SHIPPED to main** (same merge) |
 | **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | ✅ **SHIPPED to main** (2026-06-02; forced native `z.toJSONSchema` switch — `zod-to-json-schema` is dead under zod 4; 19 commits; `--no-ff` merge) |
-| **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across so far: `openrouter` (slice 1, UAT passed), `venice` (2026-06-02, validated live).** Next: **`voidai`** (needs the shared `stream_options.include_usage` suppression — see below), then `litellm`, `ollama`, `hermes` (forced tool-use) ← **RESUME HERE** |
+| **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across: `openrouter`, `venice`, `voidai` (all validated live 2026-06-02).** Next: **`litellm`**, then `ollama`, `hermes` (forced tool-use) ← **RESUME HERE** |
 | **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b (do NOT remove the live sentinel before the Agents backbone replaces it) |
 | **5** | Antigravity Python sidecar backbone (Gemini/Google) | ⛔ gated on V2 (see below) |
 | **6** | Cleanup: dead config toggles (`LITELLM_TEXT_TOOLS_ENABLED` etc.), CLAUDE.md, `src/agent/README.md`, wiki | ⛔ last |
@@ -37,10 +37,10 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 
 ## RESUME HERE — exact next actions
 
-**Phase 3b backbone is merged to main and live. Providers across: `openrouter`, `venice`.** The flag is
-`OPENAI_AGENTS_PROVIDERS` (local `.env`, comma-separated `resolver.key`s); currently `openrouter,venice`.
-A guarded early-return in `chatStreamOpenAI` routes flagged providers to `runOpenAiAgentsBackbone`;
-everything else stays on the legacy loop byte-unchanged.
+**Phase 3b backbone is merged to main and live. Providers across: `openrouter`, `venice`, `voidai`.**
+The flag is `OPENAI_AGENTS_PROVIDERS` (local `.env`, comma-separated `resolver.key`s); currently
+`openrouter,venice,voidai`. A guarded early-return in `chatStreamOpenAI` routes flagged providers to
+`runOpenAiAgentsBackbone`; everything else stays on the legacy loop byte-unchanged.
 
 **Venice migration (2026-06-02, done):** near config-only — Venice tolerates the SDK's hardcoded
 `stream_options.include_usage`. Its one quirk (Venice prepends its own system prompt, clobbering ours)
@@ -51,17 +51,29 @@ chat.completions body at `openaiChatCompletionsModel.js:339`). Venice gets
 unchanged. Validated live on `venice-demo`/`zai-org-glm-5`: streaming + `search_memory` tool call +
 persona obeyed. Commit `31b342f3`.
 
-**Next: `voidai`.** ⚠️ Unlike Venice, VoidAI (and litellm, ollama) **hard-fails** on the SDK's
-hardcoded `stream_options: {include_usage: true}` (`openaiChatCompletionsModel.js:336`) — VoidAI aborts
-the stream and returns its error-text sentinel on *every* request. **Fix once, reuse for all three:**
-the same `providerData` passthrough can override it — `providerData: { stream_options: undefined }` (the
-`...providerData` spread comes *after* the hardcoded line, so it wins). This converges with the Phase-4
-deferred usage hook (the SDK sends `include_usage` precisely to get usage — which `mapSdkEvent` doesn't
-emit yet). VoidAI also needs its **error-sentinel detection** and **Claude/Codex CLI fallback** thought
-through (the backbone won't reproduce them); for VoidAI's *own* (gpt-5.x) models the sentinel is the
-main risk. Then `litellm` (+ text-tool harness), `ollama` (+ retries/num_ctx, drops max_tokens),
-`hermes`/Grok last (forced/required tool-use + enum sanitization). (Direct `kimi-api`/MiniMax stay
-Claude-backbone, not this flag.)
+**VoidAI migration (2026-06-02, done — PURE config-flip, zero code):** ⚠️ the legacy loop's VoidAI
+workarounds turned out to be **STALE**. Empirically re-tested the live API (curl, exact SDK request
+shape): VoidAI now **streams cleanly with `stream_options:{include_usage:true}` + tools and returns a
+real usage chunk** — no abort, no sentinel. VoidAI docs (`docs.voidai.app/guides/errors.md`,
+`/api-reference/chat/completions.md`) confirm `stream_options` is supported and that errors use proper
+HTTP codes, NOT HTTP-200 sentinels. Invalid-key probe → HTTP **500** + JSON error envelope (so the
+CLAUDE.md "500 not 401" note still holds; VoidAI's own docs are wrong there) — but it's a *proper HTTP
+error*, which the SDK throws on and the backbone's catch turns into `{ok:false,error}`. So **no
+`stream_options` suppression, no sentinel-peek, no CLI-fallback needed** on the backbone. Validated live
+on `voidai-demo`/`gpt-5.1`: streaming + `search_memory` tool call + identity correct.
+
+→ **Phase-4 implication:** the legacy `voidaiPeekState` sentinel-peek, the `delete createParams.stream_options`
+for voidai (`alfred.ts:783`), and the VoidAI→Claude/Codex CLI fallback are now **confirmed-vestigial** —
+clean deletion targets. (Residual edge cases NOT carried to the backbone: gemini-*-via-voidai tools-strip
+`alfred.ts:788`, and the auto-CLI-fallback on VoidAI outage — both low-risk: no agents use the `voidai`
+provider today, and claude/codex families now have their own native backbones.)
+
+**Next: `litellm`** (watch the text-tool harness `LITELLM_TEXT_TOOLS_ENABLED` + `LITELLM_TOOLS_ENABLED`
+strip + the `stream_options` delete at `alfred.ts:794` — re-test live like VoidAI; Literouter may also
+have moved on), then `ollama` (+ retries/num_ctx, drops max_tokens, text-tool parsing), `hermes`/Grok
+last (forced/required tool-use + enum sanitization). (Direct `kimi-api`/MiniMax stay Claude-backbone,
+not this flag.) **Lesson from VoidAI: re-test each provider's quirks against the LIVE API before
+assuming the legacy workaround is still needed — several may be stale.**
 
 **Deferred to Phase 4 (documented in the guard):** backbone turns skip `logSpend` / `bumpRunTokens` /
 memory `ingestExchangeAsync` / `SkillForge.evaluate` / `updateUserProfile` — these unify into one shared
