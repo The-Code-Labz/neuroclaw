@@ -65,12 +65,12 @@ function parseNode(raw: unknown, index: number): WorkflowNode {
   const baseResult = nodeBaseSchema.safeParse(rawObj);
   if (!baseResult.success) {
     throw new Error(
-      `Node at index ${index}: ${baseResult.error.errors.map((e: { message: string }) => e.message).join(', ')}`
+      `Node at index ${index}: ${baseResult.error.issues.map((e: { message: string }) => e.message).join(', ')}`
     );
   }
 
   // Validate type-specific fields
-  let result: z.SafeParseReturnType<unknown, unknown>;
+  let result: z.ZodSafeParseResult<unknown>;
 
   switch (nodeType) {
     case 'prompt':
@@ -97,7 +97,7 @@ function parseNode(raw: unknown, index: number): WorkflowNode {
 
   if (!result.success) {
     throw new Error(
-      `Node '${rawObj.id}' (${nodeType}): ${result.error.errors.map(e => `${e.path.join('.')}: ${e.message}`).join(', ')}`
+      `Node '${rawObj.id}' (${nodeType}): ${result.error.issues.map(e => `${e.path.map(String).join('.')}: ${e.message}`).join(', ')}`
     );
   }
 
@@ -268,7 +268,7 @@ export function loadWorkflowFromString(
 
   if (!baseResult.success) {
     throw new Error(
-      `${filePath}: ${baseResult.error.errors.map(e => `${e.path.join('.')}: ${e.message}`).join(', ')}`
+      `${filePath}: ${baseResult.error.issues.map(e => `${e.path.map(String).join('.')}: ${e.message}`).join(', ')}`
     );
   }
 
