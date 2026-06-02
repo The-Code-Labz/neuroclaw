@@ -172,9 +172,14 @@ change. Verification therefore includes a **runtime smoke test** (§8).
   universally accepted, accepted as-is); (b) `call_tool.args_json` flipped to required under zod 4
   (real regression — fixed by adding `.optional()`, restoring the zod-3 contract). No other tool
   changed.
-- Runtime smoke test: a tool call succeeds via a Claude agent and an OpenRouter agent. ⏳ **Pending**
-  (needs live providers). Adapter-level proof done: `buildOpenAiTools` emits non-empty parameter
-  schemas for all 15 core tools under zod 4.
+- Runtime smoke test. ✅ **Claude (native SDK) path verified live (2026-06-02):** a Claude agent saw
+  the full tool catalog with correct schemas and the system logged successful
+  `search_tools`/`get_tool_schema`/`call_tool` executions across agents under zod 4. Adapter-level
+  proof also done (`buildOpenAiTools` emits non-empty params for all 15 core tools). **OpenAI-path
+  deep test deferred to Phase 3b** (user decision, 2026-06-02) — a flaky Grok/Hermes agent is a poor
+  test subject; the OpenAI surface is better validated once the OpenAI Agents SDK is stood up. Note:
+  this surfaced a separate, non-zod finding — Grok/Hermes tool-USE is unreliable (declines to invoke
+  tools); tracked as a Phase 3b consideration, not a zod-migration blocker.
 - `@openai/agents` can be installed without an `ERESOLVE` zod conflict (re-run the dry-run as the
   hand-off check into Phase 3b). ✅ Verified — `npm install @openai/agents --dry-run` resolves
   cleanly ("added 76 packages", no ERESOLVE). The original V1-gate blocker is cleared.
