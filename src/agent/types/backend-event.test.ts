@@ -43,3 +43,26 @@ test('error event is terminal and emits an error meta', async () => {
   assert.equal(terminal, true);
   assert.deepEqual(metas, [{ type: 'error', error: 'boom' }]);
 });
+
+test('tool_done maps to mcp_call_done meta and is non-terminal', async () => {
+  const { metas, sink } = makeSink();
+  const terminal = await bridgeBackendEvent({ kind: 'tool_done', tool: 'fs_read', server: 'neuroclaw', ok: true }, sink);
+  assert.equal(terminal, false);
+  assert.deepEqual(metas, [{ type: 'mcp_call_done', server: 'neuroclaw', tool: 'fs_read', length: 0 }]);
+});
+
+test('thinking event emits nothing and is non-terminal', async () => {
+  const { chunks, metas, sink } = makeSink();
+  const terminal = await bridgeBackendEvent({ kind: 'thinking', delta: 'pondering' }, sink);
+  assert.equal(terminal, false);
+  assert.equal(chunks.length, 0);
+  assert.equal(metas.length, 0);
+});
+
+test('usage event emits nothing and is non-terminal', async () => {
+  const { chunks, metas, sink } = makeSink();
+  const terminal = await bridgeBackendEvent({ kind: 'usage', inputTokens: 10, outputTokens: 5, costUsd: 0.01 }, sink);
+  assert.equal(terminal, false);
+  assert.equal(chunks.length, 0);
+  assert.equal(metas.length, 0);
+});

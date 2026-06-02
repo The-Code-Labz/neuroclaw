@@ -52,6 +52,9 @@ export async function bridgeBackendEvent(ev: BackendEvent, sink: BackendEventSin
       await sink.onMeta?.({ type: 'mcp_call_start', server: ev.server ?? '', tool: ev.tool });
       return false;
     case 'tool_done':
+      // Note: the legacy `mcp_call_done` MetaEvent has no field for tool-result
+      // success/failure, so `ev.ok` is intentionally not propagated; and `length`
+      // (result byte length) is unknown at event-emit time, so it is set to 0.
       await sink.onMeta?.({ type: 'mcp_call_done', server: ev.server ?? '', tool: ev.tool, length: 0 });
       return false;
     case 'usage':
