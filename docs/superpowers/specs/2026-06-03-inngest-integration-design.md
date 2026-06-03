@@ -10,7 +10,7 @@
 
 NeuroClaw's background execution layer is built on compensating mechanisms:
 
-- `queue.ts` is an in-memory FIFO with an explicit `// TODO: Replace with BullMQ/Redis` comment. Any queued message is lost on process restart.
+- The `job_queue` SQLite table + `job-worker.ts` 200ms poll loop is the actual job queue. It has no push notification — the worker must poll constantly. Stale claims require a separate 60s recovery sweep.
 - `background-tasks.ts` documents its own gap: `// In-process SSE state — fast, but not durable across restarts.`
 - Four polling loops (200ms / 60s / 10min / 60s) scan for stuck/stale/orphaned work that a durable queue would never lose.
 - Agent tasks retry the whole run on any failure — no step-level checkpointing.
@@ -73,6 +73,7 @@ inngest:
 | `INNGEST_EVENT_KEY` | — | Required. Key NeuroClaw uses to send events |
 | `INNGEST_SIGNING_KEY` | — | Required. Used to verify Inngest callbacks |
 | `INNGEST_BASE_URL` | `http://inngest:8288` | URL of the self-hosted Inngest server |
+| `INNGEST_SERVE_URL` | `http://neuroclaw:3141/api/inngest` | **Required.** The URL the Inngest server uses to call back into NeuroClaw. In Docker Compose, `localhost` does not resolve from the Inngest container — must use the NeuroClaw service name. Pass to the `serve()` handler via `serveUrl` option. Without this, Inngest holds jobs in its queue but never executes them. |
 | `INNGEST_ENABLED` | `false` | Feature flag. `false` = legacy job_queue path. Set to `true` to start Phase 1 dual-write. Set to `dual` (optional) to dual-write during verification, then `true` to go Inngest-only. |
 
 ### New source files
@@ -87,9 +88,10 @@ inngest:
 
 | File | Reason |
 |---|---|
-| `src/queue.ts` | In-memory FIFO replaced by Inngest queue |
 | `src/system/job-worker.ts` | Poll loop replaced by Inngest push delivery |
 | `src/system/task-watchdog.ts` | Polling replaced by Inngest retry + lease expiry |
+
+> **Note:** `src/queue.ts` is **NOT** deleted. It exports `AsyncQueue` — a per-session turn serializer used by `session-queue-manager.ts` to prevent concurrent `chatStream()` calls within the same session from racing. It has no connection to the `job_queue` SQLite table. The `messageQueue` named export in that file is unused and can be removed, but the `AsyncQueue` class must stay.
 
 ### Modified files
 
@@ -98,7 +100,7 @@ inngest:
 | `src/db.ts` | `enqueueJob()` — dual-write during Phase 1, Inngest-only in Phase 2 |
 | `src/dashboard/server.ts` | Mount `/api/inngest` Hono endpoint |
 | `src/system/background-tasks.ts` | Remove in-memory `tasks` Map; keep SSE emit helpers only |
-| `src/system/stale-run-sweeper.ts` | Remove `job_queue` sweep; keep `runs` table sweep |
+| `src/system/stale-run-sweeper.ts` | No `job_queue`-related changes needed — already only sweeps `runs` table |
 | `src/workflows/executor.ts` | Approval node: replace `ApprovalPausedError` with `step.waitForEvent()` |
 | `src/system/sub-agent-runner.ts` | Replace detached promises with `step.invoke()` |
 | `src/system/run-continuation.ts` | Become an Inngest function triggered by `run/terminal.done` |
@@ -217,17 +219,18 @@ async function runApprovalNode(
   ctx: ExecCtx,
   step: InngestStep,
 ): Promise<NodeOutput> {
-  const timeout = node.timeout ?? '24h';
+  const timeout   = node.approval.timeout ?? '24h';
+  const onTimeout = node.approval.on_timeout ?? 'fail';
+  const runId     = ctx.run.id;  // pre-generated, stored in SQLite before inngest.send()
 
   const approval = await step.waitForEvent(`await-approval-${node.id}`, {
     event: 'workflow.approved',
-    match: 'data.runId',
+    match: 'data.runId',  // matches trigger event's data.runId — see Gap 2 note below
     timeout,
   });
 
   if (!approval) {
-    // Timed out
-    if (node.on_timeout === 'continue') {
+    if (onTimeout === 'continue') {
       return { output: 'approval_timeout', skipped: true };
     }
     throw new NonRetriableError(`Workflow approval timed out after ${timeout}`);
@@ -237,6 +240,21 @@ async function runApprovalNode(
 }
 ```
 
+**`runId` must be pre-generated before `inngest.send()`.**
+`match: 'data.runId'` tells Inngest to match the `workflow.approved` event's `data.runId` against the trigger event (`workflow/run.requested`) `data.runId`. This only works if `runId` is known at enqueue time. Currently `createWorkflowRun()` assigns the `runId` inside `executeWorkflow()` — after the event is sent. That must change:
+
+```typescript
+// caller (routes.ts or wherever workflows are triggered)
+const runId = randomUUID();                             // pre-generate
+createWorkflowRun(workflow.name, input, runId);         // store in SQLite with this ID
+await inngest.send({
+  name: 'workflow/run.requested',
+  data: { workflowName, input, runId },                 // include runId in trigger event
+});
+```
+
+`executeWorkflow()` receives `runId` from `ExecuteOptions` and uses it rather than generating a new one.
+
 **Dashboard "Approve" button** sends:
 ```typescript
 await inngest.send({ name: 'workflow.approved', data: { runId, userId } });
@@ -244,16 +262,27 @@ await inngest.send({ name: 'workflow.approved', data: { runId, userId } });
 
 The existing `POST /api/workflows/:id/resume` endpoint is kept as a backward-compatible wrapper that fires the same event. The `ApprovalPausedError` class and manual resume logic in `executor.ts` are removed.
 
-**New workflow schema field** (optional, `src/workflows/schema.ts`):
+**Schema changes (`src/workflows/schema.ts`):**
+
+The existing `ApprovalNode` has an `approval` sub-object (e.g. `node.approval.message`). New fields are added *inside* that sub-object — not at the top level — to match the existing access pattern in `runApprovalNode()` and `interpolate()` calls:
+
 ```typescript
-type ApprovalNode = {
-  type: 'approval';
-  id: string;
-  message: string;
-  timeout?: string;       // e.g. '24h', '7d' — defaults to '24h'
-  on_timeout?: 'fail' | 'continue';  // defaults to 'fail'
-};
+// Current shape (unchanged)
+approval: z.object({
+  message:    z.string(),
+  timeout_ms: z.number().optional(),   // deprecated — replaced by timeout string
+})
+
+// Extended shape (additive — timeout_ms kept for one release)
+approval: z.object({
+  message:    z.string(),
+  timeout_ms: z.number().optional(),   // deprecated; prefer timeout
+  timeout:    z.string().optional(),   // e.g. '24h', '7d' — defaults to '24h'
+  on_timeout: z.enum(['fail', 'continue']).optional(),  // defaults to 'fail'
+})
 ```
+
+`runApprovalNode()` reads `node.approval.timeout` and `node.approval.on_timeout`. `timeout_ms` is ignored when `timeout` is present. `timeout_ms` will be removed in the next schema version.
 
 ---
 
@@ -264,21 +293,32 @@ type ApprovalNode = {
 **New:** Sub-agent invocations become `step.invoke()` calls. The parent task is paused while sub-agents run. Results are collected when all complete. If a sub-agent fails, only that invocation retries — not the parent.
 
 ```typescript
-// Parallel fan-out of N sub-agents
+// inngest-functions.ts — agentTaskFn is exported at module level (pre-registered)
+export const agentTaskFn = inngest.createFunction(
+  { id: 'neuroclaw/agent-task', retries: 3, onFailure: markTaskFailed },
+  { event: 'agent/task.assigned' },
+  async ({ event, step }) => { /* ... */ },
+);
+
+// sub-agent-runner.ts — parallel fan-out using the exported reference
+import { agentTaskFn } from './inngest-functions';
+
 const results = await Promise.all(
   subtasks.map((task, i) =>
     step.invoke(`sub-agent-${i}`, {
-      function: inngest.createFunction(/* neuroclaw/agent-task */),
+      function: agentTaskFn,   // pre-registered reference — NOT an inline createFunction call
       data: {
-        taskId: task.id,
-        agentId: task.agentId,
-        taskTitle: task.title,
+        taskId:          task.id,
+        agentId:         task.agentId,
+        taskTitle:       task.title,
         taskDescription: task.description,
       },
     })
   )
 );
 ```
+
+> **Important:** `inngest.createFunction()` must never be called inline inside `step.invoke()`. Doing so creates an unregistered function definition at runtime that Inngest cannot resolve. Always pass an exported reference from `inngest-functions.ts`. Alternatively, for cross-file invocation without a direct import, use `referenceFunction({ functionId: 'neuroclaw/agent-task' })` (Inngest v3+).
 
 `runSubAgentAsync()` is updated to send an Inngest event and return the Inngest run ID as the handle instead of a detached Promise. Callers that only fire-and-forget still work unchanged — they just don't track results.
 
@@ -301,7 +341,16 @@ inngest.createFunction(
 );
 ```
 
-`db.endRun()` sends `inngest.send('run/terminal.done', { data: { runId, status } })` in addition to emitting on `runEvents` (kept for SSE consumers).
+`db.endRun()` sends an Inngest event alongside the existing `runEvents` emit (kept for SSE consumers). The send **must include an idempotency key** — `endRun()` can be called more than once for the same run, and without deduplication a fast restart could trigger two `run-continuation` executions producing a duplicate message:
+
+```typescript
+await inngest.send({
+  name: 'run/terminal.done',
+  id:   `continuation-${runId}`,  // idempotency key — Inngest dedupes within 24h
+  data: { runId, status },
+});
+runEvents.emit('run:terminal', { runId, status });  // kept for SSE
+```
 
 ---
 
@@ -341,7 +390,7 @@ The migration is phased with a feature flag (`INNGEST_ENABLED`) so it can be rol
 
 ### Phase 1: Infrastructure, no behavior change
 - Add `inngest` container to `docker-compose.yml`
-- Install `inngest` npm package
+- `npm install inngest` — package is not yet in `package.json`
 - Create `inngest-client.ts`, `inngest-functions.ts`, `inngest-serve.ts`
 - Mount `/api/inngest` in `server.ts`
 - `enqueueJob()` **dual-writes**: SQLite row + Inngest event
@@ -352,14 +401,15 @@ The migration is phased with a feature flag (`INNGEST_ENABLED`) so it can be rol
 ### Phase 2: Flip the queue
 - Remove SQLite write from `enqueueJob()` — Inngest event only
 - Let `job-worker.ts` drain any remaining `job_queue` rows, then stop it
-- Delete `job-worker.ts`, `task-watchdog.ts`, `queue.ts`
-- Simplify `stale-run-sweeper.ts` — remove `job_queue` recovery code
+- Delete `job-worker.ts`, `task-watchdog.ts`
+- `stale-run-sweeper.ts` needs no `job_queue`-related changes — it only operates on the `runs` table and has never touched `job_queue` directly
 - `job_queue` table kept (not dropped) for one release in case of rollback
 
 ### Phase 3: Step-level execution
 - Wrap `neuroclaw/agent-task` and `neuroclaw/background-agent` in `step.run()` checkpoints
 - Remove in-memory `tasks` Map from `background-tasks.ts`
-- Update `background-tasks.ts` SSE helpers to read from SQLite/Inngest instead of Map
+- **Remove the `if (!task) return` early-return guard** from `completeBackgroundTask()` and `failBackgroundTask()` — once the Map is gone, those guards would silently drop every call. Restructure both functions to look up task state from SQLite instead of the Map.
+- Update `background-tasks.ts` SSE helpers to read from SQLite instead of Map
 
 ### Phase 4: Workflow approval gate
 - Replace `ApprovalPausedError` + manual resume with `step.waitForEvent()`
@@ -370,6 +420,7 @@ The migration is phased with a feature flag (`INNGEST_ENABLED`) so it can be rol
 ### Phase 5: Sub-agent fan-out
 - Replace `runSubAgentAsync()` detached promises with `step.invoke()`
 - Update `run-continuation.ts` to be triggered by Inngest event
+- **`get_subtask_result` tool semantics change:** Currently this tool polls `tasks.status` by a SQLite task UUID from `insertSubAgentTask()`. When `step.invoke()` replaces detached promises, `SubAgentHandle.taskId` becomes an Inngest run ID, not a SQLite UUID. Either: (a) create the SQLite task row with the Inngest run ID as its primary key so `get_subtask_result` continues to work, or (b) update `get_subtask_result` to accept an Inngest run ID and query Inngest's run status. Decide before implementing Phase 5.
 
 ---
 
