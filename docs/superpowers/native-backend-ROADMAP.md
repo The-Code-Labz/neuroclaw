@@ -125,8 +125,19 @@ via the LiteLLM gateway (lossy translation). MiniMax (`provider='minimax'`,
 insufficient_balance** — needs credit. → Existing `kimi-api` agents (Jarvis/FRIDAY/Liese/Jibril) can now
 migrate to `provider='kimi'`, getting them off the legacy loop.
 
-**Next actions:** (1) Migrate `kimi-api` agents → native `kimi`; top up MiniMax → validate; then move
-`LogAnalyst`/`demo` off litellm-legacy → delete `chatStreamOpenAI`. (1b) **OLD plan (superseded):** Native Kimi/MiniMax via Claude SDK
+**✅ kimi-api agents migrated (2026-06-02):** Jarvis, F.R.I.D.A.Y, Liese Sherlock, Jibril flipped
+`provider: kimi-api → kimi` (kept `kimi-for-coding`, which also 200s on the native /v1/messages route).
+All validated in-persona; Jarvis ran a full tool loop. They're off the legacy loop.
+
+**Legacy `chatStreamOpenAI` loop now serves ONLY:** `LogAnalyst` (litellm `gemini-2.0-flash-lite`) and
+`demo` (litellm `abacus/claude-sonnet-4-6`) — both litellm-non-native models that fall through the
+per-model gate. (Everything else is on the backbone, a CLI path, or the Claude SDK gateways.)
+
+**Next actions:** (1) Move `LogAnalyst` + `demo` off litellm-legacy (repoint to a backbone/gateway model,
+or add their models to the native-tools allowlist if they do native tools). (2) Then **Phase 4.3**: delete
+the legacy while-loop machinery in `chatStreamOpenAI` (sentinel-peek, 6-format text parser, param-stripping,
+voidai→CLI fallbacks) — keep the backbone guard + finalization. (3) Top up MiniMax balance → validate
+`provider='minimax'`. (4) MiniMax image/speech/music as registry tools. (1b) **OLD plan (superseded):** Native Kimi/MiniMax via Claude SDK
 — generalize the `claude-gateway` mechanism to multiple named Anthropic targets (litellm/kimi/minimax),
 each with its own base URL+key+model. **NEEDS:** a Moonshot Anthropic key (the existing `KIMI_API_KEY`
 is for `api.kimi.com/coding`, which has NO `/v1/messages` route; `api.moonshot.ai/anthropic` exists but
