@@ -1,6 +1,6 @@
 # Native Backend Consolidation — Roadmap & Handoff
 
-**Last updated:** 2026-06-02 (Phase 3c: two-plane pivot — Claude Agent SDK via LiteLLM gateway shipped)
+**Last updated:** 2026-06-03 (Phase 4.3 DONE — legacy `chatStreamOpenAI` loop deleted; migration effectively complete)
 **Purpose:** Single source of truth for what's done and what's left across all phases of the
 native-backend-consolidation migration. Read this first when resuming.
 
@@ -30,7 +30,7 @@ all fed by ONE unified MCP tool registry, with an inbound event-normalization co
 | **3a** | **zod 3 → 4 migration** (prerequisite surfaced by Phase 3 V1 gate) | ✅ **SHIPPED to main** (2026-06-02; forced native `z.toJSONSchema` switch — `zod-to-json-schema` is dead under zod 4; 19 commits; `--no-ff` merge) |
 | **3b** | OpenAI Agents SDK backbone | 🟢 **IN PROGRESS** — backbone merged; behind `OPENAI_AGENTS_PROVIDERS` flag. **Across: `openrouter`, `venice`, `voidai`, `litellm` (native-tool models only, per-model gate) — all validated live 2026-06-02.** Next: **`ollama`**, then `hermes` (forced tool-use) ← **RESUME HERE** |
 | **3c** | **Two-plane pivot** — Claude Agent SDK pointed at LiteLLM's Anthropic `/v1/messages` gateway as the primary AGENTIC plane (drives ANY model via one loop); OpenAI Agents plane kept for Hermes/OpenRouter + utility | 🟢 **SHIPPED + VALIDATED** (2026-06-02) — `provider='claude-gateway'` runs the Claude SDK loop against the gateway; spike + live `gateway-demo`/gemini-2.5-flash ran a real tool loop; OAuth Claude agents unaffected. Commits `bec4c788` (spike), `a62a09b5` (integration) ← **RESUME HERE** |
-| **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ⛔ after 3b/3c (do NOT remove the live sentinel before the replacement plane covers each provider) |
+| **4** | Retire `chatStreamOpenAI` + the live sentinel-peek / 6-format text parser / param-stripping | ✅ **DONE** (4.1 finalize, 4.2 sentinel guard, **4.3 legacy loop deleted** — commit `018489aa`, −888 LOC). Langfuse-for-backbone tracing is the one remaining follow-up |
 | **5** | Antigravity Python sidecar backbone (Gemini/Google) | ⛔ gated on V2 (see below) |
 | **6** | Cleanup: dead config toggles (`LITELLM_TEXT_TOOLS_ENABLED` etc.), CLAUDE.md, `src/agent/README.md`, wiki | ⛔ last |
 
@@ -94,12 +94,28 @@ use the ollama provider, so zero blast radius. The 503-retry resilience isn't re
   those hooks had silently stopped for every OpenAI-plane agent. Validated (model_spend row logged).
 - ✅ **4.2 200-error-sentinel guard** (commit `1e9a979b`) — backbone fails the turn (no spend/memory
   pollution) when a provider returns the `[An error occurred…` envelope as HTTP-200 content.
-- ⛔ **4.3 delete `chatStreamOpenAI`** — **BLOCKED on a rollout step, not code.** The litellm per-model
-  gate FALLS THROUGH to the legacy loop for claude-literouter models (Harley/Asuna/Cassandra), which
-  genuinely need its text-tool harness. So the legacy loop is still live for them. **Path:** migrate
-  those agents from `provider='litellm'` to `provider='claude-gateway'` (the gateway drives
-  claude-via-litellm through `/v1/messages` — no text harness needed), THEN the legacy loop has no users
-  and can be deleted. Also still pending: Langfuse tracing for backbone turns (separate follow-up).
+- ✅ **4.3 delete `chatStreamOpenAI`** — **DONE (2026-06-03, commit `018489aa`, −919/+31 LOC).** Last two
+  legacy-loop agents (`LogAnalyst` gemini-2.0-flash-lite, `demo` abacus/claude-sonnet-4-6) repointed
+  litellm-legacy → `claude-gateway`/`openrouter/deepseek/deepseek-v4-pro` (validated: both ran grounded
+  `search_memory` tool loops). Then deleted the whole legacy while-loop + machinery: VoidAI sentinel-peek
+  (`voidaiPeekState`) + retry/CLI-fallback, `parseOllamaTextToolCalls` (6-format parser) + `TextFormatToolCall`,
+  per-provider param-stripping, the litellm text-mode harness (`buildTextModeToolManifest`), and the
+  VoidAI→Claude/Codex fallback helpers + maps (`maxTokensForModel`, `getVoidAi{Claude,Codex}Fallback`,
+  `canFallbackTo{Claude,Codex}Cli`). KEPT the backbone guard + `finalizeBackboneTurn`. Past-guard is now a
+  clean safety-net error (no live agent reaches it). Re-validated live post-deletion: voidai / venice /
+  hermes / litellm(MiniMax-M2.7 native gate) / ollama / openai→voidai all run grounded tool loops on the
+  backbone. tsc clean; backbone unit tests pass. Unused imports (`getLangfuse`, `logToolSpan`,
+  `sanitizeToolSchemasForGrok` in alfred) left for Phase 6 hygiene (harmless — `noUnusedLocals` is off).
+- ⚠️ **Finding (pre-existing, NOT a 4.3 regression): some `provider='openai'` agents are mis-homed.**
+  `provider='openai'` resolves to the VoidAI client (resolver default). Of the 8 active ones, **Batman +
+  Felicity (`gpt-5.5`) and Rias Gremory (`gpt-5.4`)** point at **Codex-subscription-only** models VoidAI
+  can't serve → VoidAI returns the `[An error occurred…]` HTTP-200 sentinel; the backbone's 4.2 guard
+  fails the turn cleanly but does NOT fall back (the old voidai→Codex fallback is gone — and was already
+  unreachable, since `voidai` is backbone-flagged). The 4 `claude-sonnet-4-6` ones (Akeno/Honoka/Yoimiya/
+  Yukina) depend on VoidAI's intermittent Claude proxy; Asia is on `gemini-3.5-flash`. **Proper fix
+  (separate cleanup, not 4.3):** move the gpt-5.x agents to `provider='codex'`, the sonnet ones to
+  `provider='anthropic'`, and the gemini one to `antigravity`/gateway — i.e. their native homes rather than
+  VoidAI.
 
 **Rollout progress (2026-06-02):**
 - ✅ Harley/Asuna/Cassandra Cain migrated litellm→`claude-gateway` on `openrouter/deepseek/deepseek-v4-pro`
@@ -129,15 +145,17 @@ migrate to `provider='kimi'`, getting them off the legacy loop.
 `provider: kimi-api → kimi` (kept `kimi-for-coding`, which also 200s on the native /v1/messages route).
 All validated in-persona; Jarvis ran a full tool loop. They're off the legacy loop.
 
-**Legacy `chatStreamOpenAI` loop now serves ONLY:** `LogAnalyst` (litellm `gemini-2.0-flash-lite`) and
-`demo` (litellm `abacus/claude-sonnet-4-6`) — both litellm-non-native models that fall through the
-per-model gate. (Everything else is on the backbone, a CLI path, or the Claude SDK gateways.)
+**Legacy `chatStreamOpenAI` loop: DELETED (Phase 4.3, commit `018489aa`).** `chatStreamOpenAI` is now just
+the OpenAI Agents backbone guard + a safety-net error past it. Every agent runs on a backbone provider, a
+CLI path, or a Claude SDK gateway.
 
-**Next actions:** (1) Move `LogAnalyst` + `demo` off litellm-legacy (repoint to a backbone/gateway model,
-or add their models to the native-tools allowlist if they do native tools). (2) Then **Phase 4.3**: delete
-the legacy while-loop machinery in `chatStreamOpenAI` (sentinel-peek, 6-format text parser, param-stripping,
-voidai→CLI fallbacks) — keep the backbone guard + finalization. (3) Top up MiniMax balance → validate
-`provider='minimax'`. (4) MiniMax image/speech/music as registry tools. (1b) **OLD plan (superseded):** Native Kimi/MiniMax via Claude SDK
+**Remaining native-backend follow-ups (none block the migration — it's effectively done):**
+(1) **Langfuse tracing for backbone turns** — the legacy loop owned `createChatTrace`; the backbone path
+isn't traced yet. (2) **Re-home the mis-homed `provider='openai'` agents** off the VoidAI client onto their
+native providers (codex / anthropic / antigravity — see the ⚠️ finding above). (3) Top up MiniMax balance →
+validate `provider='minimax'`. (4) MiniMax image/speech/music as registry tools. (5) Phase 5 (Antigravity
+sidecar) + Phase 6 (dead-config/doc cleanup, incl. trimming the now-unused alfred imports and the vestigial
+`OPENAI_AGENTS_PROVIDERS` / `OPENAI_AGENTS_LITELLM_NATIVE_MODELS` flags). (1b) **OLD plan (superseded):** Native Kimi/MiniMax via Claude SDK
 — generalize the `claude-gateway` mechanism to multiple named Anthropic targets (litellm/kimi/minimax),
 each with its own base URL+key+model. **NEEDS:** a Moonshot Anthropic key (the existing `KIMI_API_KEY`
 is for `api.kimi.com/coding`, which has NO `/v1/messages` route; `api.moonshot.ai/anthropic` exists but
