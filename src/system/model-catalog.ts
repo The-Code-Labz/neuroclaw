@@ -442,13 +442,30 @@ async function refreshGatewayModels(): Promise<{ added: number; updated: number;
   }
   if (candidates.length === 0) return upsertSeen('claude-gateway', fallback);
 
+  // Representative agentic probe — NOT a plain "hi". The real claude-gateway
+  // traffic (Claude Agent SDK over /v1/messages) carries tool definitions and
+  // array-content blocks (assistant tool_use, user tool_result). Some upstreams
+  // accept plain text but mistranslate those blocks (e.g. void/* → a Responses-API
+  // ZodError on the content arrays), so a plain-text probe would false-pass them.
+  // This exercises the exact content shapes that break, so a 200 means the model
+  // can actually run an agentic turn through the gateway, not just echo text.
+  const probeBody = (model: string) => JSON.stringify({
+    model,
+    max_tokens: 16,
+    tools: [{ name: 'echo', description: 'Echo the text back', input_schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } }],
+    messages: [
+      { role: 'user',      content: [{ type: 'text', text: 'Echo hello.' }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_probe1', name: 'echo', input: { text: 'hello' } }] },
+      { role: 'user',      content: [{ type: 'tool_result', tool_use_id: 'toolu_probe1', content: 'hello' }] },
+    ],
+  });
   async function onMessages(model: string): Promise<boolean> {
     try {
       const r = await fetch(`${base}/v1/messages`, {
         method:  'POST',
         headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-        body:    JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
-        signal:  AbortSignal.timeout(12000),
+        body:    probeBody(model),
+        signal:  AbortSignal.timeout(15000),
       });
       return r.status === 200;
     } catch { return false; }
