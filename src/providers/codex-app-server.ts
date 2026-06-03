@@ -4,8 +4,12 @@
 // cold-start, no in-process tools), this drives a single persistent
 // `codex app-server` JSON-RPC 2.0 server over stdio. Codex agents get full
 // NeuroClaw tool access via `dynamicTools` (registered on thread/start) +
-// `item/tool/call` server-initiated callbacks, true token streaming via
-// `item/agentMessage/delta`, and session continuity via a persistent threadId.
+// `item/tool/call` server-initiated callbacks and true token streaming via
+// `item/agentMessage/delta`. Each turn runs on a FRESH ephemeral thread whose
+// developerInstructions carry the caller's freshly-rebuilt system prompt, so the
+// dynamic prompt is never stale (NeuroClaw owns the conversation history). The
+// process is shared across all Codex agents; per-turn tool calls are routed to the
+// correct agent/session via a threadId → ToolContext map.
 //
 // Spec: docs/specs/codex-app-server-spec.md. Protocol shapes verified against
 // codex 0.136.0 via `codex app-server generate-ts`.
@@ -171,7 +175,7 @@ class CodexAppServerProcess {
     this.proc = null;
     this.initialized = false;
     // Threads + the dispatch handler die with the process — reset shared state.
-    sessionThreads.clear();
+    threadCtx.clear();
     _toolDispatchRegistered = false;
   }
 
@@ -182,7 +186,12 @@ class CodexAppServerProcess {
 
 // ── Module state ──────────────────────────────────────────────────────────
 let _instance: CodexAppServerProcess | null = null;
-const sessionThreads = new Map<string, string>();   // sessionId → threadId
+// Per-turn tool-call routing: each (ephemeral) thread maps to the ToolContext of
+// the agent/session that started it, so item/tool/call dispatches with the CORRECT
+// per-turn context even though the app-server process is shared across all Codex
+// agents. (Without this, a single shared dispatch handler would attribute every
+// agent's tool calls to whichever agent started the process first.)
+const threadCtx = new Map<string, ToolContext>();   // threadId → ToolContext
 let _toolDispatchRegistered = false;
 
 function getProcess(): CodexAppServerProcess {
@@ -191,11 +200,14 @@ function getProcess(): CodexAppServerProcess {
 }
 
 // Strip OPENAI_API_KEY so Codex uses ~/.codex/auth.json subscription tokens.
-// NOTE: the process is a singleton shared across all Codex agents, so per-agent
-// broker secrets are NOT injected into its shell environment (that would leak
-// one agent's secrets into another's turn). NeuroClaw tools invoked via
-// item/tool/call still get the correct per-agent ToolContext (and thus their own
-// broker-backed behavior); only Codex's own sandboxed shell is shared-env.
+// SECURITY POSTURE (intentional): the process is shared across all Codex agents, so
+// by design we do NOT inject any agent's broker secrets into its environment — a
+// long-lived shared process must never hold one agent's decrypted secrets where
+// another agent's sandboxed shell could read them. Codex's own native shell thus
+// runs without broker secrets (and is read-only by default). Secret-injected shell
+// work goes through the NeuroClaw `bash_run` tool, dispatched via item/tool/call
+// with the correct PER-AGENT ToolContext (threadCtx) and per-call broker injection
+// — the same model the CLI providers use.
 function buildChildEnv(): Record<string, string | undefined> {
   const env = { ...process.env };
   delete env.OPENAI_API_KEY;
@@ -215,18 +227,22 @@ function buildDynamicTools(ctx: ToolContext): DynamicToolSpec[] {
 }
 
 // ── Tool dispatcher (registered once per process lifetime) ──────────────────
-function registerToolDispatch(proc: CodexAppServerProcess, ctx: ToolContext): void {
+// The handler is ctx-AGNOSTIC: it resolves the originating agent/session per call
+// from threadCtx[params.threadId], so a shared process serves every Codex agent
+// with the correct context.
+function registerToolDispatch(proc: CodexAppServerProcess): void {
   if (_toolDispatchRegistered) return;
   _toolDispatchRegistered = true;
 
   proc.onServerRequest('item/tool/call', async (raw: unknown): Promise<DynamicToolCallResponse> => {
     const params = raw as DynamicToolCallParams;
-    logger.debug('codex app-server: item/tool/call', { tool: params.tool, agentId: ctx.agentId });
+    // Route to the agent/session that started this thread (set before turn/start).
+    // Empty fallback only if the thread is unknown (shouldn't happen).
+    const ctx = threadCtx.get(params.threadId) ?? {};
+    logger.debug('codex app-server: item/tool/call', { tool: params.tool, threadId: params.threadId, agentId: ctx.agentId });
     try {
       // dispatchOpenAiTool handles meta-tools, registry lookup, gating, and the
-      // sub-agent lockdown — and returns a JSON string result. The ctx is captured
-      // from the call that started the process (per spec; tool dispatch needs the
-      // originating agent/session context).
+      // sub-agent lockdown — and returns a JSON string result.
       const argsStr = JSON.stringify(params.arguments ?? {});
       const result = await dispatchOpenAiTool(params.tool, argsStr, ctx);
       return { success: true, contentItems: [{ type: 'inputText', text: result }] };
@@ -346,29 +362,26 @@ export async function* streamCodexAppServerChat(
   const proc = getProcess();
   if (!proc.isRunning()) await proc.start(buildChildEnv());
 
-  registerToolDispatch(proc, ctx);   // no-op after first call (guarded)
+  registerToolDispatch(proc);   // no-op after first call (guarded); ctx-agnostic
 
-  // Get or create this session's thread. The thread persists across turns and
-  // owns the conversation history; the system prompt (which on a fresh in-memory
-  // session is just activeSystemPrompt, and on a DB-restored session also carries
-  // the prior transcript) is set once as developerInstructions at thread/start.
-  const sessionKey = opts.sessionId ?? 'default';
-  let threadId = sessionThreads.get(sessionKey);
-  if (!threadId) {
-    // `dynamicTools` is accepted by the server though it's absent from the
-    // generated ThreadStartParams bindings (verified against OpenClaw). Typed
-    // loosely to pass through.
-    const startParams: Record<string, unknown> = {
-      cwd:                   opts.cwd ?? process.cwd(),
-      developerInstructions: opts.systemPrompt,
-      dynamicTools:          buildDynamicTools(ctx),
-      approvalPolicy:        'never',
-    };
-    if (opts.model) startParams.model = opts.model;
-    const res = await proc.request<{ thread: { id: string } }>('thread/start', startParams);
-    threadId = res.thread.id;
-    sessionThreads.set(sessionKey, threadId);
-  }
+  // Fresh EPHEMERAL thread per turn. developerInstructions carry the CURRENT system
+  // prompt (the caller rebuilds it every turn — team/memory/inbox + recent history),
+  // so the dynamic prompt is never stale, matching the CLI path. dynamicTools are
+  // this agent's visible tools. NeuroClaw owns conversation history; the Codex
+  // thread is transient. `dynamicTools`/`ephemeral` pass through though they are
+  // absent from the generated ThreadStartParams bindings (verified live).
+  const startParams: Record<string, unknown> = {
+    cwd:                   opts.cwd ?? process.cwd(),
+    developerInstructions: opts.systemPrompt,
+    dynamicTools:          buildDynamicTools(ctx),
+    approvalPolicy:        'never',
+    ephemeral:             true,
+  };
+  if (opts.model) startParams.model = opts.model;
+  const res = await proc.request<{ thread: { id: string } }>('thread/start', startParams);
+  const threadId = res.thread.id;
+  // Route this thread's tool calls to THIS turn's agent/session.
+  threadCtx.set(threadId, ctx);
 
   // Attach listeners BEFORE starting the turn so no agentMessage/delta is missed.
   const turnSub = createTurnSubscription(proc, threadId);
@@ -377,8 +390,15 @@ export async function* streamCodexAppServerChat(
     input: [{ type: 'text', text: opts.prompt }],
   }).catch((e: Error) => { turnSub.fail(e); });
 
-  yield* turnSub.drain(scrubber, opts.onUsage);
-  await turnPromise;
+  try {
+    yield* turnSub.drain(scrubber, opts.onUsage);
+    await turnPromise;
+  } finally {
+    threadCtx.delete(threadId);
+    // Ephemeral thread — best-effort archive so threads don't accumulate in the
+    // long-lived process. Fire-and-forget; any failure is harmless.
+    proc.request('thread/archive', { threadId }).catch(() => {});
+  }
 }
 
 // Best-effort shutdown for process exit / tests.
