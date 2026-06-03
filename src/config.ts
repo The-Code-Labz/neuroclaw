@@ -261,7 +261,10 @@ export const config = {
   },
   get codex() {
     const raw = (process.env.CODEX_BACKEND ?? 'cli').trim().toLowerCase();
-    const backend: 'cli' | 'api' = raw === 'api' ? 'api' : 'cli';
+    // 'cli' = legacy `codex exec` (default, safe). 'app-server' = persistent
+    // JSON-RPC backend with in-process NeuroClaw tools (opt-in). 'api' reserved.
+    const backend: 'cli' | 'api' | 'app-server' =
+      raw === 'api' ? 'api' : raw === 'app-server' ? 'app-server' : 'cli';
     return {
       backend,
       cliCommand:       process.env.CODEX_CLI_COMMAND?.trim() || 'codex',

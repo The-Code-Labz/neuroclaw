@@ -1173,6 +1173,14 @@ async function chatStreamCodexCli(
     userMessage,
   });
   const { streamCodexCliChat, CodexCliAuthError, CodexCliRateLimitError, CODEX_CHATGPT_MODELS } = await import('../providers/codex-cli');
+  // Backend selection: 'app-server' (opt-in via CODEX_BACKEND) drives a persistent
+  // JSON-RPC server with in-process NeuroClaw tools; otherwise the legacy `codex
+  // exec` generator. Both share this wrapper's prompt/trace/spend/history logic and
+  // the same {prompt, systemPrompt, model, agentId, sessionId, onUsage} contract.
+  const useCodexAppServer = config.codex.backend === 'app-server';
+  const streamCodexChat = useCodexAppServer
+    ? (await import('../providers/codex-app-server')).streamCodexAppServerChat
+    : streamCodexCliChat;
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
@@ -1227,7 +1235,7 @@ async function chatStreamCodexCli(
   let realOutputTokens: number | null = null;
 
   try {
-    for await (const chunk of streamCodexCliChat({
+    for await (const chunk of streamCodexChat({
       prompt:       userMessage,
       systemPrompt: finalSystemPrompt,
       model,
@@ -1243,10 +1251,13 @@ async function chatStreamCodexCli(
     }
   } catch (err) {
     generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-    if (err instanceof CodexCliAuthError) {
-      logger.error('Codex CLI auth failed — run `codex login` to refresh credentials');
-    } else if (err instanceof CodexCliRateLimitError) {
-      logger.warn('Codex CLI rate-limited');
+    const errName = (err as Error).name;
+    if (err instanceof CodexCliAuthError || errName === 'CodexAppServerAuthError') {
+      logger.error('Codex auth failed — run `codex login` to refresh credentials');
+    } else if (err instanceof CodexCliRateLimitError || errName === 'CodexAppServerRateLimitError') {
+      logger.warn('Codex rate-limited');
+    } else if (errName === 'CodexAppServerCrashError') {
+      logger.error('Codex app-server crashed — will respawn on next turn', { err: (err as Error).message });
     }
     if (ownsRun) {
       endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
