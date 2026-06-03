@@ -1758,6 +1758,15 @@ async function chatStreamClaudeCli(
       if (err instanceof ClaudeCliAuthError) {
         logger.error('Claude CLI auth failed — run `claude` to refresh credentials');
       }
+      // claude-gateway: a model that exists on LiteLLM's chat-completions endpoint
+      // but NOT on its Anthropic /v1/messages model-group returns model_not_found /
+      // 404. Surface an actionable message instead of the cryptic raw error.
+      if (isGateway && /model_not_found|not[_ ]?found|404/i.test((err as Error).message)) {
+        logger.error('claude-gateway: model not on the LiteLLM /v1/messages route', { model, agentId });
+        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `gateway model_not_found: ${model}` });
+        await onChunk(`*(The model \`${model}\` isn't available on the LiteLLM gateway's Anthropic \`/v1/messages\` route, so this \`claude-gateway\` agent can't use it. Pick a \`/v1/messages\`-registered model (e.g. \`openrouter/google/gemini-2.5-flash\`, \`openrouter/deepseek/deepseek-v4-pro\`, \`kimi-k2.6:cloud\`), or add \`${model}\` to the gateway's messages route config.)*`);
+        return;
+      }
       if (ownsRun) {
         endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
       }
