@@ -101,10 +101,29 @@ use the ollama provider, so zero blast radius. The 503-retry resilience isn't re
   claude-via-litellm through `/v1/messages` — no text harness needed), THEN the legacy loop has no users
   and can be deleted. Also still pending: Langfuse tracing for backbone turns (separate follow-up).
 
-**Next actions:** (1) Migrate claude-literouter agents (Harley/Asuna/Cassandra) onto `claude-gateway` →
-unblocks 4.3. (2) Broader rollout — move other agents onto `claude-gateway`. (3) Then delete
-`chatStreamOpenAI` + its sentinel-peek / 6-format text parser / param-stripping. UI done: `claude-gateway`
-in dropdown + LiteLLM-sourced models, provider labels fixed, opencode removed (commit `dd029ffc`).
+**Rollout progress (2026-06-02):**
+- ✅ Harley/Asuna/Cassandra Cain migrated litellm→`claude-gateway` on `openrouter/deepseek/deepseek-v4-pro`
+  (validated: tool loop + persona). They're off the legacy loop.
+- ⚠️ **kimi-k2.6:cloud is UNUSABLE via the gateway+Claude-SDK** — passes the `/v1/messages` agentic probe
+  (HTTP 200) but the SDK returns an **empty response** (`chatStreamClaudeCli: empty response from SDK`).
+  It's a reasoning model whose output comes back as thinking/reasoning content the Claude SDK doesn't
+  surface as text (likely lost in LiteLLM's translation). So "200 on the probe" still ≠ "produces
+  extractable text via the SDK" — a probe limitation the SDK exposes. deepseek-v4-pro + gemini-2.5-flash
+  are confirmed-good via the SDK.
+- The `claude-gateway` agentic gemma/grok probe gives 8 models, but kimi-k2.6 should be treated as
+  text-broken for SDK use despite being in the 8.
+
+**Still on the legacy `chatStreamOpenAI` loop (block 4.3 until moved):** `kimi-api` agents (Jarvis,
+F.R.I.D.A.Y, Liese Sherlock, Jibril), plus litellm `LogAnalyst` (gemini-2.0-flash-lite) and `demo`.
+
+**Next actions:** (1) **Native Kimi/MiniMax via Claude SDK (their OWN Anthropic endpoints, not LiteLLM)**
+— generalize the `claude-gateway` mechanism to multiple named Anthropic targets (litellm/kimi/minimax),
+each with its own base URL+key+model. **NEEDS:** a Moonshot Anthropic key (the existing `KIMI_API_KEY`
+is for `api.kimi.com/coding`, which has NO `/v1/messages` route; `api.moonshot.ai/anthropic` exists but
+needs its own key) + a MiniMax key & endpoint. Native kimi may also FIX the reasoning-empty-text issue
+(direct endpoint returns proper Anthropic text blocks vs LiteLLM's lossy translation). (2) Move
+`kimi-api` + remaining litellm agents off legacy. (3) Then delete `chatStreamOpenAI`. (MiniMax
+image/speech/music = separate generation-API tools, after chat works.)
 
 ---
 
