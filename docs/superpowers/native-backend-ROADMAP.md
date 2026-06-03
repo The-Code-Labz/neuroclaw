@@ -61,8 +61,8 @@ The agent-SDK split is settled, and it SIMPLIFIES the remaining migration:
 now just `provider='claude-gateway'` (+ a gateway model). Over time the gateway plane can absorb most
 agentic traffic; Hermes/OpenRouter/utility stay on the OpenAI plane.
 
-**OpenAI Agents plane — ALL target providers now across:** `openrouter`, `venice`, `voidai`, `litellm`
-(native-tool models via gate), and **`hermes` (done 2026-06-02)**. Hermes was a pure flag-flip: grok-4.3
+**OpenAI Agents plane — ✅ COMPLETE (2026-06-02):** `openrouter`, `venice`, `voidai`, `litellm`
+(native-tool models via gate), `hermes`, and `ollama` — all across and validated live. Hermes was a pure flag-flip: grok-4.3
 emits native `tool_calls` now (the `[TOOL_CALLS]` text parser + forced-tool-use assumptions were stale).
 The ONE real Grok quirk (NOT stale): xAI 400s on `/`-containing enum values — `sanitizeToolSchemasForGrok`
 relocated to `src/tools/adapters/openai.ts` (shared) and wired into the backbone via
@@ -75,9 +75,25 @@ client for ~12 internal subsystems (decomposer, router, vision, workflows, senti
 embeddings. Removing it is a separate deliberate cleanup (repoint the utility/embeddings client to a
 stable provider first), not part of this migration.
 
-**Next actions:** (1) **`ollama`** — last OpenAI-compat provider not flipped; decide gateway-plane (if
-registered in LiteLLM) vs OpenAI plane, re-test live first. (2) Rollout — migrate real agents onto
-`claude-gateway` (start non-critical). (3) Then Phase 4 (retire the legacy loop) once coverage is proven.
+**Ollama across (2026-06-02, pure flag-flip, zero code):** live probe of the HOSTED endpoint
+(`ollama.neurolearninglabs.com/v1`, `gemma4:31b-cloud`) with the full SDK shape → HTTP 200, NO premature
+close, NATIVE `tool_calls`. The legacy quirks (delete `stream_options`, `num_ctx` override, 503 retries)
+are stale for this cloud endpoint (they were for vanilla *local* ollama). Validated: ollama-demo ran a
+`search_memory` tool loop through the backbone with the full 17-tool registry, no truncation. (No agents
+use the ollama provider, so zero blast radius. The 503-retry resilience isn't replicated on the backbone
+— acceptable; add later if a real ollama agent appears.)
+
+**✅ OpenAI Agents plane is COMPLETE — all six providers across:** `openrouter, venice, voidai, litellm
+(native-tool gate), hermes, ollama`. Flag: `OPENAI_AGENTS_PROVIDERS=openrouter,venice,voidai,litellm,hermes,ollama`
+(+ `OPENAI_AGENTS_LITELLM_NATIVE_MODELS=MiniMax-M2.7`).
+
+**Next actions:** (1) **Phase 4** is now unblocked — every OpenAI-compat provider runs on the backbone,
+so the legacy `chatStreamOpenAI` loop (sentinel-peek, 6-format text parser, per-provider param-stripping)
+can be retired. Do it carefully behind the validated backbone (and fold in the two tracked follow-ups:
+the 200-error-sentinel `ok:true` guard, and the per-turn finalization hooks logSpend/bumpRunTokens/
+memory/SkillForge/updateUserProfile currently deferred). (2) Rollout — migrate real agents onto
+`claude-gateway` (start non-critical). (3) `claude-gateway` model dropdown now sources from the LiteLLM
+catalog; provider display labels fixed; opencode removed from the dropdown (commit `dd029ffc`).
 
 ---
 
