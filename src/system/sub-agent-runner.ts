@@ -20,7 +20,7 @@ import { getLiteLlmClient }  from '../agent/litellm-client';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
-import { findTool } from '../tools/registry';
+import { findTool, isToolBlockedForSubAgent } from '../tools/registry';
 import { dispatchOpenAiTool } from '../tools/adapters/openai';
 import type { ToolContext } from '../tools/context';
 import { z } from 'zod';
@@ -201,10 +201,20 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
     allowedToolOverrides: opts.allowedToolOverrides,
   };
 
-  const toolNames = [
+  // Only OFFER tools the sub-agent can actually use: filter the candidate list
+  // through the SAME lockdown gate that dispatch (dispatchOpenAiTool) applies.
+  // Otherwise the model is shown blocked tools (e.g. fs_write — in blockedTools
+  // and only dispatchable via an explicit parent override), calls one, gets a
+  // "blocked" error, and wastes a tool turn. After filtering, the default is
+  // read-only (fs_read/fs_list); fs_write/bash_run appear only when the parent
+  // granted them via allowedToolOverrides.
+  const candidateToolNames = [
     ...FILE_TOOL_NAMES,
-    ...(opts.allowedToolOverrides?.includes('bash_run') ? ['bash_run'] : []),
+    'bash_run',
   ];
+  const toolNames = candidateToolNames.filter(
+    (name) => !isToolBlockedForSubAgent(name, toolCtx, opts.allowedToolOverrides),
+  );
   const tools = toolNames.map(buildSubAgentTool).filter(Boolean);
 
   const client = route.provider === 'ollama' ? getOllamaClient() : getLiteLlmClient();
