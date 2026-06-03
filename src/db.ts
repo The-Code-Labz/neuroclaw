@@ -4,6 +4,7 @@ import { config } from './config';
 import { logger } from './utils/logger';
 import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
 import { runEvents, type RunTerminalEvent } from './system/event-bus';
+import { JOB_TYPE_TO_EVENT } from './system/inngest-functions';
 
 let db: Database.Database | null = null;
 
@@ -3866,7 +3867,28 @@ export function enqueueJob(
     INSERT INTO job_queue (id, type, payload, status, attempts, max_attempts, priority, run_after, created_at)
     VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
   `).run(id, type, JSON.stringify(payload), maxAttempts, priority, runAfter ? runAfter.toISOString() : null, now);
-  return getDb().prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as JobRow;
+  const job = getDb().prepare('SELECT * FROM job_queue WHERE id = ?').get(id) as JobRow;
+
+  // ── Inngest dual-write (Phase 1: fires alongside the SQLite insert) ───────────
+  // When INNGEST_ENABLED=dual|true, also emit the matching event so real job types
+  // round-trip to the Inngest stub functions. The SQLite row above is still the
+  // authoritative work item (job-worker.ts processes it) — this is observe-only
+  // until Phase 2 flips enqueueJob to Inngest-only. Fire-and-forget so enqueueJob
+  // stays synchronous and its return value/timing is unchanged.
+  if (config.inngest.dualWrite) {
+    const eventName = JOB_TYPE_TO_EVENT[type];
+    if (eventName) {
+      // Dynamic import keeps the Inngest client off db.ts's module-init path.
+      import('./system/inngest-client').then(({ inngest }) => {
+        inngest.send({ name: eventName, data: { ...payload, _sqliteJobId: id } })
+          .catch((err: unknown) => logger.warn('enqueueJob: inngest dual-write send failed', { type, error: String(err) }));
+      }).catch((err: unknown) => logger.warn('enqueueJob: inngest client load failed', { type, error: String(err) }));
+    } else {
+      logger.warn('enqueueJob: no Inngest event mapping for job type', { type });
+    }
+  }
+
+  return job;
 }
 
 export function claimNextJob(): JobRow | null {
