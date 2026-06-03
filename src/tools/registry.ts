@@ -2073,6 +2073,30 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     },
     gate: gateSubAgent,
     handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; kind?: 'code' | 'prose' }, ctx: ToolContext) => {
+      // Dedup backstop: if an IDENTICAL task is already running in this session,
+      // return that task instead of spawning a duplicate. Root cause it guards:
+      // across turns (esp. Discord, where history is restored from DB as
+      // user/assistant text only — tool results, and thus the taskId, are dropped)
+      // a parent loses the taskId and re-spawns the same subtask every turn instead
+      // of polling it. This makes that behavior return the existing task. Distinct
+      // tasks (parallel subtasks in one turn) differ in text and are unaffected.
+      if (ctx.sessionId) {
+        const norm = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, ' ');
+        const active = getDb().prepare(
+          `SELECT id, description, created_at FROM tasks
+           WHERE session_id = ? AND task_source = 'subtask' AND status = 'doing'
+           ORDER BY created_at DESC LIMIT 20`,
+        ).all(ctx.sessionId) as Array<{ id: string; description: string | null; created_at: string }>;
+        const dup = active.find(r => r.description && norm(r.description) === norm(args.task));
+        if (dup) {
+          return {
+            ok:      true,
+            taskId:  dup.id,
+            status:  'running',
+            message: `An identical subtask is already running in this session [task-id: ${dup.id}] — NOT spawning a duplicate. Call get_subtask_result('${dup.id}') to check it (on your NEXT turn, not in a loop), or tell the user it is still in progress.`,
+          };
+        }
+      }
       const handle = runSubAgentAsync({
         task:                 args.task,
         context:              args.context,
