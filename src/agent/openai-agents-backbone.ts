@@ -39,7 +39,15 @@ export interface RunBackboneOpts {
   onMeta?:      (e: MetaEvent) => void | Promise<void>;
 }
 
-export interface RunBackboneResult { text: string; ok: boolean; error?: string; }
+export interface RunBackboneResult {
+  text:      string;
+  ok:        boolean;
+  error?:    string;
+  toolCalls: number;
+  // Real token usage from the SDK run (stream_options.include_usage). Absent if
+  // the provider didn't report usage — callers fall back to estimates.
+  usage?:    { inputTokens: number; outputTokens: number };
+}
 
 export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<RunBackboneResult> {
   const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
@@ -80,14 +88,20 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
     const final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
+    // Real token usage from the SDK run state (populated by stream_options.include_usage).
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const u: any = (stream as any).state?.usage ?? (stream as any).usage;
+    const usage = (u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number')
+      ? { inputTokens: u.inputTokens, outputTokens: u.outputTokens }
+      : undefined;
     await bridgeBackendEvent({ kind: 'done' }, sink);
-    logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls });
-    return { text: final, ok: true };
+    logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls, usage });
+    return { text: final, ok: true, toolCalls, usage };
   } catch (err) {
     const message = (err as Error).message ?? String(err);
     logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
     await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);
-    return { text: acc, ok: false, error: message };
+    return { text: acc, ok: false, error: message, toolCalls };
   }
 }

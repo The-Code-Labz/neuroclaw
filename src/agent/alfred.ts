@@ -659,19 +659,36 @@ async function chatStreamOpenAI(
         onMeta,
       });
       if (result.ok) {
+        // Input-token estimate from history BEFORE appending the reply (fallback
+        // when the provider doesn't report real usage).
+        const estInput = history.reduce((s, m) => s + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
         history.push({ role: 'assistant', content: result.text });
         saveMessage(sessionId, 'assistant', result.text, agentId);
         logAnalytics('message_sent', { role: 'assistant', length: result.text.length, agentId }, sessionId);
         if (ownsRun) endRun(activeRunId, { status: 'done', final_output: result.text });
+        // Phase 4: per-turn finalization — spend / run-tokens / memory ingest /
+        // skill-forge / user-profile. Previously deferred; now that ALL OpenAI-compat
+        // providers run on the backbone, this must run here or tracking silently stops.
+        finalizeBackboneTurn({
+          providerKey:   backboneResolver.key,
+          model:         backboneModel,
+          agentId,
+          agentName:     agentRecord.name,
+          sessionId,
+          activeRunId,
+          userMessage,
+          assistantText: result.text,
+          toolCalls:     result.toolCalls,
+          inputTokens:   result.usage?.inputTokens  ?? estInput,
+          outputTokens:  result.usage?.outputTokens ?? estimateTokens(result.text),
+          suppressUserMessage,
+        });
       } else {
         if (ownsRun) endRun(activeRunId, { status: 'error', error_text: result.error ?? 'backbone error' });
       }
-      // NOTE (Phase 3b v1): the legacy path also runs logSpend / bumpRunTokens /
-      // ingestExchangeAsync (memory) / SkillForge.evaluate / updateUserProfile after
-      // a turn. Those are intentionally deferred for the flagged backbone path —
-      // spend/token hooks need usage data we don't yet surface, and duplicating the
-      // legacy finalization here would drift. They are unified into one shared
-      // finalization when the legacy loop is retired (Phase 4).
+      // NOTE: Langfuse tracing is still not wired for the backbone path (the legacy
+      // loop's createChatTrace runs after this guard). Trace coverage for backbone
+      // turns is a separate follow-up; the finalization hooks above are now restored.
       return;
       } // end if (litellmGateOk)
     }
@@ -1356,6 +1373,61 @@ async function chatStreamOpenAI(
       agentId,
       userText:      userMessage,
       assistantText: finalText,
+    }).catch(() => {});
+  }
+}
+
+// Per-turn finalization for the OpenAI Agents backbone path. Mirrors the legacy
+// chatStreamOpenAI loop's end-of-turn hooks (spend / run-tokens / memory ingest /
+// skill-forge / user-profile) so they keep running now that every OpenAI-compat
+// provider routes through the backbone. Best-effort: background hooks are
+// fire-and-forget and never block or throw into the chat path.
+function finalizeBackboneTurn(opts: {
+  providerKey: string;
+  model: string;
+  agentId?: string;
+  agentName?: string;
+  sessionId: string;
+  activeRunId: string;
+  userMessage: string;
+  assistantText: string;
+  toolCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  suppressUserMessage?: boolean;
+}): void {
+  logSpend({
+    provider:      opts.providerKey,
+    model_id:      opts.model,
+    input_tokens:  opts.inputTokens,
+    output_tokens: opts.outputTokens,
+    agent_id:      opts.agentId ?? null,
+    session_id:    opts.sessionId,
+  });
+  bumpRunTokens(opts.activeRunId, opts.inputTokens, opts.outputTokens);
+  if (!opts.suppressUserMessage) {
+    ingestExchangeAsync({
+      source:         'chat',
+      agent_id:       opts.agentId,
+      agent_name:     opts.agentName,
+      session_id:     opts.sessionId,
+      user_text:      opts.userMessage,
+      assistant_text: opts.assistantText,
+    });
+  }
+  if (opts.assistantText) {
+    SkillForge.evaluate({
+      sessionId:     opts.sessionId,
+      agentId:       opts.agentId,
+      userText:      opts.userMessage,
+      assistantText: opts.assistantText,
+      toolCallCount: opts.toolCalls,
+    }).catch(() => {});
+    updateUserProfile({
+      sessionId:     opts.sessionId,
+      agentId:       opts.agentId,
+      userText:      opts.userMessage,
+      assistantText: opts.assistantText,
     }).catch(() => {});
   }
 }
