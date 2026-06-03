@@ -13,7 +13,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'litellm'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'litellm', 'claude-gateway'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -216,7 +216,8 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'venice')      return refreshVenice();
   if (provider === 'ollama')      return refreshOllama();
-  if (provider === 'litellm')     return refreshLiteLlm();
+  if (provider === 'litellm')       return refreshLiteLlm();
+  if (provider === 'claude-gateway') return refreshGatewayModels();
   return { added: 0, updated: 0, missing: 0 };
 }
 
@@ -412,6 +413,58 @@ async function refreshLiteLlm(): Promise<{ added: number; updated: number; missi
   }
 }
 
+// The claude-gateway plane drives models through LiteLLM's Anthropic /v1/messages
+// endpoint, which registers a DIFFERENT (much smaller) model set than the OpenAI
+// chat-completions endpoint — e.g. void/* and the metered claude-literouter models
+// 404/403/500 on /v1/messages even though they list on /models. There's no metadata
+// route with our restricted key, so probe each chat model against /v1/messages
+// (max_tokens:1) and keep only those returning 200. Runs in the scheduled catalog
+// refresh; the dashboard reads the stored result (no probing on dropdown open).
+async function refreshGatewayModels(): Promise<{ added: number; updated: number; missing: number }> {
+  if (!config.litellm.enabled) return { added: 0, updated: 0, missing: 0 };
+  const base   = config.litellm.baseURL.replace(/\/$/, '');
+  const apiKey = config.litellm.apiKey;
+  const fallback = [config.claude.gateway.model].filter(Boolean);
+
+  // Candidate set = the chat-capable models on the OpenAI /models listing.
+  let candidates: string[] = [];
+  try {
+    const headers: Record<string, string> = {};
+    if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+    const res = await fetch(`${base}/models`, { headers, signal: AbortSignal.timeout(5000) });
+    if (res.ok) {
+      const data = await res.json() as { data?: Array<{ id?: string; model?: string }> };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      candidates = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
+    }
+  } catch (err) {
+    logger.warn('model-catalog: gateway candidate list failed', { error: (err as Error).message });
+  }
+  if (candidates.length === 0) return upsertSeen('claude-gateway', fallback);
+
+  async function onMessages(model: string): Promise<boolean> {
+    try {
+      const r = await fetch(`${base}/v1/messages`, {
+        method:  'POST',
+        headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+        body:    JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'hi' }] }),
+        signal:  AbortSignal.timeout(12000),
+      });
+      return r.status === 200;
+    } catch { return false; }
+  }
+
+  const working: string[] = [];
+  const CONC = 12;
+  for (let i = 0; i < candidates.length; i += CONC) {
+    const chunk = candidates.slice(i, i + CONC);
+    const results = await Promise.all(chunk.map(async (m) => ({ m, ok: await onMessages(m) })));
+    for (const { m, ok } of results) if (ok) working.push(m);
+  }
+  logger.info('model-catalog: claude-gateway /v1/messages probe', { probed: candidates.length, onMessages: working.length });
+  return upsertSeen('claude-gateway', working.length > 0 ? working : fallback);
+}
+
 // subscriptionProvider: true means the provider is billed via a flat subscription
 // (Gemini CLI, Codex CLI, Claude CLI) — tokens are tracked but cost is always $0.
 // tierOverrides: explicit tier pins applied at seed time (tier_overridden=1 is set
@@ -556,6 +609,7 @@ async function runAll(): Promise<void> {
     if (provider === 'voidai'  && !config.voidai.apiKey)   continue;
     if (provider === 'ollama'  && !config.ollama.enabled)   continue;
     if (provider === 'litellm' && !config.litellm.enabled)  continue;
+    if (provider === 'claude-gateway' && !config.litellm.enabled) continue;
     try {
       await refreshCatalog(provider);
     } catch (err) {

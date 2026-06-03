@@ -107,6 +107,9 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   ]);
   const [opencodeModels,   setOpencodeModels]    = React.useState([]);
   const [litellmModels,    setLitellmModels]     = React.useState([]);
+  // claude-gateway: only the LiteLLM models that actually work on the Anthropic
+  // /v1/messages route (a much smaller set than chat-completions — probed server-side).
+  const [gatewayModels,    setGatewayModels]     = React.useState([]);
   const [modelsErr,       setModelsErr]       = React.useState(null);
   const [modelsLoading,   setModelsLoading]   = React.useState(false);
   const [skills,    setSkillsCatalog] = React.useState([]);
@@ -140,7 +143,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll] = await Promise.all([
+      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -153,6 +156,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         window.NC_API.get('/api/models?provider=opencode').catch(() => []),
         window.NC_API.get('/api/models?provider=kimi-api').catch(() => []),
         window.NC_API.get('/api/models?provider=litellm').catch(() => []),
+        window.NC_API.get('/api/models?provider=claude-gateway').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
@@ -162,6 +166,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       if (Array.isArray(oc) && oc.length > 0) setOpencodeModels(oc);
       if (Array.isArray(kma) && kma.length > 0) setKimiApiModels(kma);
       if (Array.isArray(ll)  && ll.length  > 0) setLitellmModels(ll);
+      setGatewayModels(Array.isArray(gw) ? gw : []);
 
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
@@ -274,7 +279,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       return;
     }
     const apiProvider = provider === 'anthropic'      ? 'anthropic'
-                      : provider === 'claude-gateway' ? 'litellm'
+                      : provider === 'claude-gateway' ? 'claude-gateway'
                       : provider === 'codex'       ? 'codex'
                       : provider === 'antigravity' ? 'antigravity'
                       : provider === 'openrouter'  ? 'openrouter'
@@ -291,7 +296,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
 
   // The catalog the dropdown should currently render — switches with `provider` state.
   const activeCatalog       = provider === 'anthropic'      ? anthropicModels
-                            : provider === 'claude-gateway' ? litellmModels
+                            : provider === 'claude-gateway' ? gatewayModels
                             : provider === 'codex'       ? codexModels
                             : provider === 'antigravity' ? antigravityModels
                             : provider === 'openrouter'  ? openrouterModels
