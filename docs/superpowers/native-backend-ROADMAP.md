@@ -116,7 +116,17 @@ use the ollama provider, so zero blast radius. The 503-retry resilience isn't re
 **Still on the legacy `chatStreamOpenAI` loop (block 4.3 until moved):** `kimi-api` agents (Jarvis,
 F.R.I.D.A.Y, Liese Sherlock, Jibril), plus litellm `LogAnalyst` (gemini-2.0-flash-lite) and `demo`.
 
-**Next actions:** (1) **Native Kimi/MiniMax via Claude SDK (their OWN Anthropic endpoints, not LiteLLM)**
+**✅ Native Kimi LIVE (2026-06-02, commit `3ba28b9c` + keys):** multi-target Anthropic gateway shipped —
+`provider='kimi'` drives the Claude SDK against `https://api.kimi.com/coding/v1/messages` (the
+`/coding/v1/messages` route works — 200 + proper text). Validated end-to-end: `kimi-k2.6` agent ran a
+`search_memory` tool loop with a proper grounded reply. **Native fixes the empty-text issue** kimi had
+via the LiteLLM gateway (lossy translation). MiniMax (`provider='minimax'`,
+`https://api.minimax.io/anthropic`, `MiniMax-M3`) is wired correctly but the account is **402
+insufficient_balance** — needs credit. → Existing `kimi-api` agents (Jarvis/FRIDAY/Liese/Jibril) can now
+migrate to `provider='kimi'`, getting them off the legacy loop.
+
+**Next actions:** (1) Migrate `kimi-api` agents → native `kimi`; top up MiniMax → validate; then move
+`LogAnalyst`/`demo` off litellm-legacy → delete `chatStreamOpenAI`. (1b) **OLD plan (superseded):** Native Kimi/MiniMax via Claude SDK
 — generalize the `claude-gateway` mechanism to multiple named Anthropic targets (litellm/kimi/minimax),
 each with its own base URL+key+model. **NEEDS:** a Moonshot Anthropic key (the existing `KIMI_API_KEY`
 is for `api.kimi.com/coding`, which has NO `/v1/messages` route; `api.moonshot.ai/anthropic` exists but
