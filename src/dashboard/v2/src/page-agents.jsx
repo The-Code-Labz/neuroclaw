@@ -431,7 +431,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
@@ -443,12 +443,14 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
               <a href="#" onClick={(e) => { e.preventDefault(); refreshCatalog(); }} style={{ color: 'var(--neon-2)' }}>↻ refresh</a>
             </span>
           </label>
-          {(provider === 'openrouter' || provider === 'venice') ? (
+          {(provider === 'openrouter' || provider === 'venice' || provider === 'kimi' || provider === 'minimax') ? (
             <>
               <input
                 className="nc-input"
                 placeholder={provider === 'venice'
                   ? 'e.g. zai-org-glm-5, kimi-k2-5, qwen3-vl-235b-a22b, venice-uncensored'
+                  : provider === 'kimi'    ? 'e.g. kimi-k2.6 (leave blank for the configured default)'
+                  : provider === 'minimax' ? 'e.g. MiniMax-M2.7 (leave blank for the configured default)'
                   : 'e.g. anthropic/claude-sonnet-4, openai/gpt-4o, openai/gpt-oss-120b:free'}
                 value={model}
                 onChange={e => setModel(e.target.value)}

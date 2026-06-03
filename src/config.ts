@@ -418,6 +418,23 @@ export const config = {
         apiKey:  process.env.LITELLM_API_KEY?.trim()  || '',
         model:   process.env.CLAUDE_GATEWAY_MODEL?.trim() || 'openrouter/google/gemini-2.5-flash',
       },
+      // Native Anthropic-endpoint targets driven by the SAME Claude SDK loop but
+      // pointed at each provider's OWN /v1/messages endpoint (bypassing LiteLLM).
+      // Agents opt in via provider='kimi' / 'minimax'. Disabled until both URL+key
+      // are set (then the provider routes through the Claude SDK natively). Unlocks
+      // provider-specific features (e.g. MiniMax) without LiteLLM translation loss.
+      gateways: {
+        kimi: {
+          baseURL: process.env.KIMI_ANTHROPIC_BASE_URL?.trim() || 'https://api.moonshot.ai/anthropic',
+          apiKey:  process.env.KIMI_ANTHROPIC_KEY?.trim()      || '',
+          model:   process.env.KIMI_ANTHROPIC_MODEL?.trim()    || 'kimi-k2.6',
+        },
+        minimax: {
+          baseURL: process.env.MINIMAX_ANTHROPIC_BASE_URL?.trim() || '',
+          apiKey:  process.env.MINIMAX_ANTHROPIC_KEY?.trim()      || '',
+          model:   process.env.MINIMAX_ANTHROPIC_MODEL?.trim()    || 'MiniMax-M2.7',
+        },
+      },
     };
   },
   get vision() {

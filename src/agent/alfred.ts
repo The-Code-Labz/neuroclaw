@@ -1432,6 +1432,27 @@ function finalizeBackboneTurn(opts: {
   }
 }
 
+// Anthropic-endpoint gateway targets driven by the Claude SDK loop:
+//  - claude-gateway → LiteLLM /v1/messages (any model via translation)
+//  - kimi / minimax → each provider's OWN native Anthropic endpoint
+// All share the same query() loop + tool registry; only the env (base URL + key)
+// differs. A provider returns null here when its URL/key aren't configured.
+const GATEWAY_PROVIDERS = ['claude-gateway', 'kimi', 'minimax'] as const;
+function isGatewayProvider(p?: string | null): boolean {
+  return !!p && (GATEWAY_PROVIDERS as readonly string[]).includes(p);
+}
+function gatewayTargetFor(p?: string | null): { baseURL: string; apiKey: string; model: string } | null {
+  if (p === 'claude-gateway') {
+    const g = config.claude.gateway;
+    return g.baseURL ? g : null;
+  }
+  if (p === 'kimi' || p === 'minimax') {
+    const g = config.claude.gateways[p];
+    return (g.baseURL && g.apiKey) ? g : null;
+  }
+  return null;
+}
+
 // ── Anthropic streaming ───────────────────────────────────────────────────────
 
 async function chatStreamAnthropic(
@@ -1695,12 +1716,23 @@ async function chatStreamClaudeCli(
     ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
     : activeSystemPrompt;
 
-  // claude-gateway agents drive non-Claude models through the LiteLLM gateway;
-  // everything else uses subscription-OAuth Claude. The gateway model falls back
-  // to config.claude.gateway.model when the agent has no explicit model set.
-  const isGateway = agentRecord?.provider === 'claude-gateway';
-  const model = isGateway
-    ? (resolveAgentModel(agentRecord, userMessage, 'claude-gateway') || config.claude.gateway.model)
+  // Gateway agents (claude-gateway / kimi / minimax) drive their model through an
+  // Anthropic endpoint; everything else uses subscription-OAuth Claude. The model
+  // falls back to the target's default when the agent has no explicit model.
+  const gwTarget  = gatewayTargetFor(agentRecord?.provider);
+  const isGateway = isGatewayProvider(agentRecord?.provider);
+  if (isGateway && !gwTarget) {
+    // Provider is a gateway type but its URL/key aren't set — clear, actionable error.
+    const envHint = agentRecord?.provider === 'kimi'    ? 'KIMI_ANTHROPIC_BASE_URL + KIMI_ANTHROPIC_KEY'
+                  : agentRecord?.provider === 'minimax' ? 'MINIMAX_ANTHROPIC_BASE_URL + MINIMAX_ANTHROPIC_KEY'
+                  : 'LITELLM_BASE_URL';
+    logger.error('gateway provider not configured', { provider: agentRecord?.provider, agentId });
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `gateway not configured: ${agentRecord?.provider}` });
+    await onChunk(`*(The \`${agentRecord?.provider}\` Anthropic endpoint isn't configured — set ${envHint} in .env.)*`);
+    return;
+  }
+  const model = gwTarget
+    ? (resolveAgentModel(agentRecord, userMessage, agentRecord!.provider!) || gwTarget.model)
     : (resolveAgentModel(agentRecord, userMessage, 'anthropic') || 'claude-sonnet-4-6');
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
   const generation = trace?.generation({
@@ -1726,7 +1758,7 @@ async function chatStreamClaudeCli(
         sessionId,
         model,
         agentId,
-        gateway:      isGateway,
+        gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
         execEnabled:  !!agentRecord?.exec_enabled,
         maxTurns:     null,   // unlimited — null/undefined both mean no cap
         onUsage:      (u) => {
@@ -1758,13 +1790,17 @@ async function chatStreamClaudeCli(
       if (err instanceof ClaudeCliAuthError) {
         logger.error('Claude CLI auth failed — run `claude` to refresh credentials');
       }
-      // claude-gateway: a model that exists on LiteLLM's chat-completions endpoint
-      // but NOT on its Anthropic /v1/messages model-group returns model_not_found /
-      // 404. Surface an actionable message instead of the cryptic raw error.
+      // Gateway model not available on the target's Anthropic endpoint (LiteLLM
+      // /v1/messages model-group, or a native kimi/minimax endpoint) → model_not_found
+      // / 404. Surface an actionable message instead of the cryptic raw error.
       if (isGateway && /model_not_found|not[_ ]?found|404/i.test((err as Error).message)) {
-        logger.error('claude-gateway: model not on the LiteLLM /v1/messages route', { model, agentId });
+        const gp = agentRecord?.provider;
+        logger.error('gateway: model not available on the Anthropic endpoint', { provider: gp, model, agentId });
         if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `gateway model_not_found: ${model}` });
-        await onChunk(`*(The model \`${model}\` isn't available on the LiteLLM gateway's Anthropic \`/v1/messages\` route, so this \`claude-gateway\` agent can't use it. Pick a \`/v1/messages\`-registered model (e.g. \`openrouter/google/gemini-2.5-flash\`, \`openrouter/deepseek/deepseek-v4-pro\`, \`kimi-k2.6:cloud\`), or add \`${model}\` to the gateway's messages route config.)*`);
+        const hint = gp === 'claude-gateway'
+          ? `Pick a \`/v1/messages\`-registered model (e.g. \`openrouter/google/gemini-2.5-flash\`, \`openrouter/deepseek/deepseek-v4-pro\`), or add it to the gateway's messages route config.`
+          : `Check the model name configured for the \`${gp}\` endpoint.`;
+        await onChunk(`*(The model \`${model}\` isn't available on the \`${gp}\` Anthropic endpoint. ${hint})*`);
         return;
       }
       if (ownsRun) {
@@ -2267,7 +2303,9 @@ export async function chatStream(
   prefetchMemoryContext({ query: userMessage, agentId, limit: 5 });
 
   // Reject stale agents on removed providers — don't silently fall through to OpenAI
-  const DEPRECATED_PROVIDERS = ['gemini', 'gemini-api', 'kilo', 'kimi'] as const;
+  // NOTE: 'kimi' was an old removed provider; it's now reused as the native
+  // Anthropic-gateway provider (config.claude.gateways.kimi), so it's NOT deprecated.
+  const DEPRECATED_PROVIDERS = ['gemini', 'gemini-api', 'kilo'] as const;
   if (agentRecord?.provider && (DEPRECATED_PROVIDERS as readonly string[]).includes(agentRecord.provider)) {
     throw new Error(`Provider '${agentRecord.provider}' has been removed. Re-assign this agent to a supported provider (e.g. 'antigravity').`);
   }
@@ -2278,7 +2316,7 @@ export async function chatStream(
   // Anthropic (subscription OAuth) and claude-gateway (LiteLLM /v1/messages,
   // any model) both run the Claude Agent SDK loop. chatStreamClaudeCli detects
   // the gateway provider and flips the SDK env accordingly.
-  if (agentRecord?.provider === 'anthropic' || agentRecord?.provider === 'claude-gateway') {
+  if (agentRecord?.provider === 'anthropic' || isGatewayProvider(agentRecord?.provider)) {
     // Anthropic + Codex paths default to preprocess (descriptions inlined upstream),
     // so any attachments still here are bonus — Anthropic API can take them but
     // we'd need to extend the path. For now, drop with a warning if present.

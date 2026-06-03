@@ -74,12 +74,13 @@ export interface ClaudeCliOptions {
    */
   onUsage?:      (usage: ClaudeCliUsage) => void;
   /**
-   * When true, point the SDK at the LiteLLM Anthropic-compatible gateway
-   * (config.claude.gateway) instead of subscription OAuth — lets the same loop
-   * drive non-Claude models. Sets ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY and
-   * suppresses the Claude Code params the gateway upstreams reject.
+   * When set, point the SDK at an Anthropic-compatible gateway/endpoint (LiteLLM,
+   * or a provider's own native endpoint like Kimi/MiniMax) instead of subscription
+   * OAuth — lets the same loop drive any model. Sets ANTHROPIC_BASE_URL +
+   * ANTHROPIC_API_KEY from this target and suppresses the Claude Code params some
+   * upstreams reject. The caller resolves which target from the agent's provider.
    */
-  gateway?:      boolean;
+  gateway?:      { baseURL: string; apiKey: string };
 }
 
 export class ClaudeCliRateLimitError extends Error {
@@ -110,8 +111,8 @@ function buildChildEnv(): Record<string, string | undefined> {
 // Claude Code features (extended-thinking effort, context-management/compaction)
 // that emit params some gateway upstreams (e.g. OpenRouter) reject. Validated in
 // scripts/claude-gateway-spike.ts.
-function applyGatewayEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
-  const { baseURL, apiKey } = config.claude.gateway;
+function applyGatewayEnv(env: Record<string, string | undefined>, target: { baseURL: string; apiKey: string }): Record<string, string | undefined> {
+  const { baseURL, apiKey } = target;
   return {
     ...env,
     ANTHROPIC_BASE_URL:                       baseURL,
@@ -202,7 +203,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // SDK child env, and prepare a scrubber for the streamed deltas.
     const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
     // Gateway mode wins last so its ANTHROPIC_* overrides any broker-injected key.
-    const childEnv = opts.gateway ? applyGatewayEnv(sub.env) : sub.env;
+    const childEnv = opts.gateway ? applyGatewayEnv(sub.env, opts.gateway) : sub.env;
     const scrubber = createStreamScrubber(sub.resolved);
     const iter = query({
       prompt: opts.prompt,

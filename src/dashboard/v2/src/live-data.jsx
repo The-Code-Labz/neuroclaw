@@ -113,6 +113,8 @@ function mapAgent(a) {
   const PROVIDER_LABELS = {
     anthropic:        a.model_tier && a.model_tier !== 'pinned' ? 'Claude (auto)' : 'Anthropic',
     'claude-gateway': 'Claude Gateway',
+    kimi:             'Kimi (native)',
+    minimax:          'MiniMax (native)',
     codex:            'Codex CLI',
     gemini:           'Gemini CLI',
     'gemini-api':     'Gemini API',
