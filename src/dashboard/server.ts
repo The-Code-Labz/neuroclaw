@@ -417,6 +417,12 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   // broker hiccup never blocks catalog refresh for the other providers.
   initBrokerStorage()
     .then(() => resolveAllSecretsFromBroker())
+    .then(() => {
+      // Broker has now injected INNGEST_EVENT_KEY/INNGEST_SIGNING_KEY into
+      // process.env. The Inngest client snapshotted env at construction (before
+      // this resolved), so re-sync it now — otherwise inngest.send() has no key.
+      void import('../system/inngest-client').then(({ refreshInngestEnv }) => refreshInngestEnv());
+    })
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
     .finally(() => startCatalogRefresh());
 

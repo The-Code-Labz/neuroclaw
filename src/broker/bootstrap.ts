@@ -230,6 +230,12 @@ export async function handleSecretRotation(secretName: string): Promise<boolean>
         resetClient();
         logger.info('broker: OpenAI client cache cleared after VoidAI key rotation');
       }
+      if (entry.envVar === 'INNGEST_EVENT_KEY' || entry.envVar === 'INNGEST_SIGNING_KEY') {
+        // The Inngest client snapshots env at construction; re-sync so the rotated
+        // key takes effect without a restart (see refreshInngestEnv()).
+        void import('../system/inngest-client').then(({ refreshInngestEnv }) => refreshInngestEnv());
+        logger.info('broker: Inngest client env re-synced after key rotation');
+      }
       return true;
     }
     logger.warn(`broker: ${secretName} rotated but value is empty — ${entry.envVar} unchanged`);

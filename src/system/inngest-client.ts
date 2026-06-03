@@ -16,3 +16,17 @@ export const inngest = new Inngest({
   baseUrl: config.inngest.baseUrl,
   isDev:   false,
 });
+
+// The Inngest SDK snapshots process.env into the client's internal `_env` at
+// construction time (`new Inngest()` above) and reads INNGEST_EVENT_KEY /
+// INNGEST_SIGNING_KEY from that snapshot. But our keys arrive ~seconds AFTER boot
+// — the broker resolves INGEST_EVENT_KEY/INGEST_SIGNING_KEY from Infisical into
+// process.env asynchronously, well after this module is first imported. So the
+// snapshot is empty and inngest.send() fails with "no event key".
+//
+// setEnvVars() (public SDK API) re-reads the live process.env and merges it into
+// the client's snapshot. Call this once the broker chain has resolved the keys
+// (and again on rotation) so the client picks them up. Idempotent + cheap.
+export function refreshInngestEnv(): void {
+  inngest.setEnvVars();
+}

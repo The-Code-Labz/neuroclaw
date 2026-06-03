@@ -21,6 +21,7 @@ async function main(): Promise<void> {
   // pick up keys stored in Infisical (same as the dashboard server path).
   await initBrokerStorage()
     .then(() => resolveAllSecretsFromBroker())
+    .then(() => import('./system/inngest-client').then(({ refreshInngestEnv }) => refreshInngestEnv()))
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }));
 
   if (!config.voidai.apiKey) {
