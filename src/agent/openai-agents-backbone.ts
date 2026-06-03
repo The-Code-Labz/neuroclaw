@@ -88,6 +88,17 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
     const final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
+    // 200-error-sentinel guard: some providers (e.g. VoidAI when an upstream model
+    // is down) return HTTP 200 with finish_reason:"error" and the error envelope AS
+    // the content — the SDK surfaces it as a normal reply. Detect it and fail the
+    // turn so it isn't recorded as a successful exchange (no spend/memory pollution).
+    // The legacy loop caught this via its peek buffer (alfred.ts); deterministic
+    // text match here replaces it without reintroducing the peek machinery.
+    if (/^\s*\[An error occurred/i.test(final)) {
+      logger.warn('openai-agents-backbone: provider returned a 200 error-sentinel', { agent: opts.agentName, preview: final.trim().slice(0, 140) });
+      await bridgeBackendEvent({ kind: 'error', message: final.trim().slice(0, 300), retryable: true }, sink);
+      return { text: final, ok: false, error: final.trim().slice(0, 300), toolCalls };
+    }
     // Real token usage from the SDK run state (populated by stream_options.include_usage).
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const u: any = (stream as any).state?.usage ?? (stream as any).usage;
