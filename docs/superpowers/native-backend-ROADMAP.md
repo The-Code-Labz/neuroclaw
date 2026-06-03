@@ -87,13 +87,24 @@ use the ollama provider, so zero blast radius. The 503-retry resilience isn't re
 (native-tool gate), hermes, ollama`. Flag: `OPENAI_AGENTS_PROVIDERS=openrouter,venice,voidai,litellm,hermes,ollama`
 (+ `OPENAI_AGENTS_LITELLM_NATIVE_MODELS=MiniMax-M2.7`).
 
-**Next actions:** (1) **Phase 4** is now unblocked — every OpenAI-compat provider runs on the backbone,
-so the legacy `chatStreamOpenAI` loop (sentinel-peek, 6-format text parser, per-provider param-stripping)
-can be retired. Do it carefully behind the validated backbone (and fold in the two tracked follow-ups:
-the 200-error-sentinel `ok:true` guard, and the per-turn finalization hooks logSpend/bumpRunTokens/
-memory/SkillForge/updateUserProfile currently deferred). (2) Rollout — migrate real agents onto
-`claude-gateway` (start non-critical). (3) `claude-gateway` model dropdown now sources from the LiteLLM
-catalog; provider display labels fixed; opencode removed from the dropdown (commit `dd029ffc`).
+**Phase 4 progress:**
+- ✅ **4.1 finalization restored** (commit `c45e8e39`) — backbone turns now run logSpend / bumpRunTokens /
+  memory ingest / SkillForge / updateUserProfile again, with REAL token usage captured from the SDK run
+  state (`StreamedRunResult.state.usage`). This was a live gap: once all providers were on the backbone,
+  those hooks had silently stopped for every OpenAI-plane agent. Validated (model_spend row logged).
+- ✅ **4.2 200-error-sentinel guard** (commit `1e9a979b`) — backbone fails the turn (no spend/memory
+  pollution) when a provider returns the `[An error occurred…` envelope as HTTP-200 content.
+- ⛔ **4.3 delete `chatStreamOpenAI`** — **BLOCKED on a rollout step, not code.** The litellm per-model
+  gate FALLS THROUGH to the legacy loop for claude-literouter models (Harley/Asuna/Cassandra), which
+  genuinely need its text-tool harness. So the legacy loop is still live for them. **Path:** migrate
+  those agents from `provider='litellm'` to `provider='claude-gateway'` (the gateway drives
+  claude-via-litellm through `/v1/messages` — no text harness needed), THEN the legacy loop has no users
+  and can be deleted. Also still pending: Langfuse tracing for backbone turns (separate follow-up).
+
+**Next actions:** (1) Migrate claude-literouter agents (Harley/Asuna/Cassandra) onto `claude-gateway` →
+unblocks 4.3. (2) Broader rollout — move other agents onto `claude-gateway`. (3) Then delete
+`chatStreamOpenAI` + its sentinel-peek / 6-format text parser / param-stripping. UI done: `claude-gateway`
+in dropdown + LiteLLM-sourced models, provider labels fixed, opencode removed (commit `dd029ffc`).
 
 ---
 
