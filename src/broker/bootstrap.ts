@@ -177,6 +177,10 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
 
   // ── Dashboard ────────────────────────────────────────────────────────────
   { brokerNames: ['SHARED_DASHBOARD_TOKEN',          'NEUROCLAW_DASHBOARD_TOKEN'],          envVar: 'DASHBOARD_TOKEN' },
+
+  // ── Inngest (durable job queue) — NOTE: Infisical keys are spelled INGEST_* ─
+  { brokerNames: ['INGEST_EVENT_KEY',   'SHARED_INGEST_EVENT_KEY'],   envVar: 'INNGEST_EVENT_KEY' },
+  { brokerNames: ['INGEST_SIGNING_KEY', 'SHARED_INGEST_SIGNING_KEY'], envVar: 'INNGEST_SIGNING_KEY' },
 ];
 
 /**

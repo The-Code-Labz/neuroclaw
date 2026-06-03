@@ -678,4 +678,22 @@ export const config = {
       defaultOnTimeout: (process.env.APPROVAL_DEFAULT_ON_TIMEOUT ?? 'deny') as 'deny' | 'allow',
     };
   },
+  get inngest() {
+    // Durable job queue (self-hosted Inngest at a public URL — see the plan at
+    // docs/superpowers/plans/2026-06-03-inngest-integration.md).
+    //   INNGEST_ENABLED: 'false' = legacy SQLite queue | 'dual' = SQLite + Inngest
+    //   events (Phase 1 verification) | 'true' = Inngest-only (Phase 2).
+    // eventKey/signingKey come from process.env, populated at boot from Infisical
+    // (INGEST_EVENT_KEY / INGEST_SIGNING_KEY) via the broker SECRET_REGISTRY; the
+    // Inngest SDK reads them lazily at send/serve time.
+    const flag = (process.env.INNGEST_ENABLED ?? 'false').trim().toLowerCase();
+    return {
+      enabled:    flag === 'true',
+      dualWrite:  flag === 'dual' || flag === 'true',
+      baseUrl:    process.env.INNGEST_BASE_URL?.trim()    || 'https://inngest.neurolearninglabs.com',
+      eventKey:   process.env.INNGEST_EVENT_KEY?.trim()   || '',
+      signingKey: process.env.INNGEST_SIGNING_KEY?.trim() || '',
+      serveUrl:   process.env.INNGEST_SERVE_URL?.trim()   || 'https://neuroclaw.neurolearninglabs.com/api/inngest',
+    };
+  },
 };

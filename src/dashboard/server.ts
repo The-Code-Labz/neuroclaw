@@ -40,6 +40,7 @@ import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
+import { inngestServeHandler } from '../system/inngest-serve';
 import { startCookieSyncServer } from './cookie-sync-server';
 
 // Track server start time for uptime analytics
@@ -374,6 +375,12 @@ app.get('/api/audio/file/:filename', (c) => {
   c.header('Cache-Control', 'public, max-age=3600');
   return c.body(fs.readFileSync(abs) as unknown as ReadableStream);
 });
+
+// Inngest durable-execution webhook — no dashboard token (the Inngest server
+// authenticates via INNGEST_SIGNING_KEY). Must be registered BEFORE
+// registerApiRoutes so it stays outside the /api/* token middleware, and handles
+// PUT (sync/register), POST (execute function), and GET (introspect).
+app.all('/api/inngest', inngestServeHandler);
 
 registerApiRoutes(app);
 registerOpenAiCompatRoutes(app);
