@@ -28,6 +28,8 @@ import {
   AntigravityAuthError,
   AntigravityRateLimitError,
 } from '../providers/antigravity';
+import { AgySessions }    from '../providers/antigravity-session';
+import { waitForRespond } from '../system/agy-respond-bus';
 import { ingestExchangeAsync } from '../memory/memory-pipeline';
 import { prewarmAgentAsync } from '../system/heartbeat';
 import { buildMemoryContextBlock, prefetchMemoryContext } from '../memory/memory-tools';
@@ -1492,66 +1494,110 @@ async function chatStreamAntigravityCli(
   });
   if (skillsBlock) activeSystemPrompt += skillsBlock;
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
-  if (memoryBlock) activeSystemPrompt += memoryBlock;
+  // For the tmux path the memory block is sent per-turn in the message prefix
+  // (so it stays fresh each turn) rather than baked into the spawn-time system
+  // prompt; the --print fallback below appends it to the prompt instead.
   const secretsBlock = await buildSecretsBlock(agentId ?? null);
   if (secretsBlock) activeSystemPrompt += secretsBlock;
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 
-  const priorHistoryText = flattenAnthropicHistoryAsText(history);
-  const finalSystemPrompt = priorHistoryText
-    ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
-    : activeSystemPrompt;
-
   const model = agentRecord?.model || config.antigravity.model;
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
-  const generation = trace?.generation({
-    name:      'antigravity-cli-completion',
-    model,
-    input:     { systemPrompt: finalSystemPrompt, prompt: userMessage },
-    startTime: new Date(),
-  });
 
   let textAccum = '';
+  // Effective prompt used only for token accounting below — the tmux path sends
+  // the system prompt once at spawn, the fallback rebuilds it with history.
+  let promptForTokens = activeSystemPrompt;
 
-  try {
-    for await (const chunk of streamAntigravityChat({
-      prompt:       userMessage,
-      systemPrompt: finalSystemPrompt,
+  if (config.antigravity.tmuxEnabled) {
+    // tmux path: agy owns native conversation context — do NOT inject
+    // priorHistoryText. AgySessions reuses one detached tmux session per
+    // sessionId::agentId; agy calls the `respond` MCP tool as its final action,
+    // which resolves waitForRespond(activeRunId) via the respond bus.
+    const generation = trace?.generation({
+      name:      'antigravity-tmux-completion',
       model,
-      agentId,
-      sessionId,
-    })) {
-      await onChunk(chunk);
-      textAccum += chunk;
+      input:     { systemPrompt: activeSystemPrompt, prompt: userMessage },
+      startTime: new Date(),
+    });
+
+    const key = `${sessionId}::${agentId ?? 'default'}`;
+    try {
+      await AgySessions.send({
+        key,
+        agentId:      agentId ?? '',
+        sessionId,
+        userMessage,
+        systemPrompt: activeSystemPrompt,
+        runId:        activeRunId,
+        memoryBlock:  memoryBlock ?? undefined,
+      });
+      textAccum = await waitForRespond(activeRunId, config.antigravity.timeoutMs);
+    } catch (err) {
+      generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
+      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
+      throw err;
     }
-  } catch (err) {
-    generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-    if (err instanceof AntigravityAuthError) {
-      logger.error('Antigravity CLI auth failed — run `agy` once to authenticate via Google OAuth');
-    } else if (err instanceof AntigravityRateLimitError) {
-      logger.warn('Antigravity CLI rate-limited / quota exceeded');
+
+    await onChunk(textAccum);
+    generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
+  } else {
+    // --print fallback: stateless subprocess per turn — inject memory + history.
+    if (memoryBlock) activeSystemPrompt += memoryBlock;
+    const priorHistoryText = flattenAnthropicHistoryAsText(history);
+    const finalSystemPrompt = priorHistoryText
+      ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
+      : activeSystemPrompt;
+    promptForTokens = finalSystemPrompt;
+
+    const generation = trace?.generation({
+      name:      'antigravity-cli-completion',
+      model,
+      input:     { systemPrompt: finalSystemPrompt, prompt: userMessage },
+      startTime: new Date(),
+    });
+
+    try {
+      for await (const chunk of streamAntigravityChat({
+        prompt:       userMessage,
+        systemPrompt: finalSystemPrompt,
+        model,
+        agentId,
+        sessionId,
+      })) {
+        await onChunk(chunk);
+        textAccum += chunk;
+      }
+    } catch (err) {
+      generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
+      if (err instanceof AntigravityAuthError) {
+        logger.error('Antigravity CLI auth failed — run `agy` once to authenticate via Google OAuth');
+      } else if (err instanceof AntigravityRateLimitError) {
+        logger.warn('Antigravity CLI rate-limited / quota exceeded');
+      }
+      if (ownsRun) {
+        endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
+      }
+      throw err;
     }
-    if (ownsRun) {
-      endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
-    }
-    throw err;
+
+    generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
   }
 
   if (!suppressUserMessage) history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: textAccum });
   saveMessage(sessionId, 'assistant', textAccum, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
-  generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
   trace?.update({ output: textAccum });
   logSpend({
     provider:      'antigravity',
     model_id:      model,
-    input_tokens:  estimateTokens(finalSystemPrompt + userMessage),
+    input_tokens:  estimateTokens(promptForTokens + userMessage),
     output_tokens: estimateTokens(textAccum),
     agent_id:      agentId ?? null,
     session_id:    sessionId,
   });
-  bumpRunTokens(activeRunId, estimateTokens(finalSystemPrompt + userMessage), estimateTokens(textAccum));
+  bumpRunTokens(activeRunId, estimateTokens(promptForTokens + userMessage), estimateTokens(textAccum));
   if (!suppressUserMessage) ingestExchangeAsync({
     source:         'chat',
     agent_id:       agentId,
