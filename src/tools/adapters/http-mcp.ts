@@ -56,15 +56,13 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
   const setHandler = (server as any)['setRequestHandler'].bind(server) as (schema: unknown, handler: (req: unknown) => Promise<unknown>) => void;
 
   // Only core tools are listed upfront; everything else is reachable via
-  // search_tools + call_tool. For external surfaces, further filter to
-  // externalSurface:true tools only.
+  // search_tools + call_tool. All core tools are exposed to every MCP client
+  // (internal and external) — agy needs the full surface to act as a first-class
+  // agent. Per-agent gates (e.g. exec) still apply via visibleCoreTools(ctx).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const buildToolsList = (ctx: ToolContext = {}): Array<{ name: string; description: string; inputSchema: any }> => {
     const base = visibleCoreTools(ctx);
-    const filtered = opts.clientType === 'external'
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      ? base.filter(t => (t as any).externalSurface === true)
-      : base;
+    const filtered = base;
     const coreEntries = filtered.map(t => ({
       name:        t.name,
       description: t.description,

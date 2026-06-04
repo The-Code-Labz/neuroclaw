@@ -30,7 +30,7 @@ export class AntigravityRateLimitError extends Error {
 
 // ── Binary resolution ────────────────────────────────────────────────────────
 
-function resolveCliBinary(): string | undefined {
+export function resolveCliBinary(): string | undefined {
   const cmd = config.antigravity.cliCommand;
   if (path.isAbsolute(cmd) && fs.existsSync(cmd)) return cmd;
   const which = spawnSync('which', [cmd], { encoding: 'utf-8' });
