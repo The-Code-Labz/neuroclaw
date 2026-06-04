@@ -146,7 +146,8 @@ export type HiveAction =
   | 'sentinel_reset_agentless'
   | 'agent_file_sent'
   | 'vision_describe'
-  | 'tool_loop_break';
+  | 'tool_loop_break'
+  | 'agy_respond';
 
 export interface HiveEvent {
   id:         string;

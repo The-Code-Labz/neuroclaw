@@ -7,9 +7,15 @@ function resolveConfigDir(): string {
   return config.antigravity.settingsDir || join(homedir(), '.gemini', 'antigravity-cli');
 }
 
-function mcpConfigPath(): string { return join(resolveConfigDir(), 'mcp.json'); }
+// agy reads from ~/.gemini/config/mcp_config.json (NOT ~/.gemini/antigravity-cli/mcp.json).
+// The config directory under ~/.gemini/config/ is separate from the antigravity-cli data dir.
+function mcpConfigPath(): string {
+  return join(homedir(), '.gemini', 'config', 'mcp_config.json');
+}
 
-interface McpEntry { command: string; args?: string[]; env?: Record<string, string> }
+// agy uses the HTTP transport format: { url, headers }
+// NOT the stdio format: { command, args, env }
+interface McpEntry { url: string; headers?: Record<string, string> }
 interface McpConfig { mcpServers: Record<string, McpEntry> }
 
 async function readMcpConfig(): Promise<McpConfig> {
@@ -29,9 +35,8 @@ export async function ensureAntigravityMcpRegistered(): Promise<void> {
     const port  = process.env.DASHBOARD_PORT ?? '3141';
     const cfg   = await readMcpConfig();
     cfg.mcpServers['neuroclaw'] = {
-      command: 'node',
-      args:    [`http://127.0.0.1:${port}/mcp`],
-      env:     { 'x-dashboard-token': token },
+      url:     `http://127.0.0.1:${port}/mcp`,
+      headers: { 'x-dashboard-token': token },
     };
     await writeMcpConfig(cfg);
   } catch { /* non-fatal */ }
