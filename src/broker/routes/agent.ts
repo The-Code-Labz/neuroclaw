@@ -12,7 +12,7 @@
  *   POST /inject    — bulk env map (supervisor-only)
  */
 import { Hono } from 'hono';
-import { spawn } from 'child_process';
+import { spawnCollect } from '../../system/spawn-collect';
 import { auditLog } from '../audit';
 import { resolveScope } from '../scopeResolver';
 import { parseName, globMatch } from '../nameParser';
@@ -166,64 +166,46 @@ export function buildAgentRoutes(): Hono {
       injected[name] = v;
     }
 
-    const start = Date.now();
-    return new Promise<Response>((resolve) => {
-      const child = spawn('bash', ['-c', command], {
-        env: buildBrokerExecEnv(injected),
-        stdio: ['ignore', 'pipe', 'pipe'],
+    const OUTPUT_CAP = 200_000; // bytes — matches config.exec.outputMaxBytes default
+    // Process-group-safe runner (shared with bash_run): spawns detached, resolves
+    // on 'exit', kills the whole group on timeout/cleanup. Prevents the hang where
+    // a backgrounded grandchild holds the pipe open and the request never returns.
+    const res = await spawnCollect({
+      command,
+      env:            buildBrokerExecEnv(injected),
+      timeoutMs,
+      outputCapBytes: OUTPUT_CAP,
+      shellArgs:      ['-c'],
+    });
+
+    if (res.spawnError) {
+      auditLog({
+        event: 'exec', agent: agentName, session_id: sessionId,
+        secrets_requested: secrets, purpose, outcome: 'error', detail: res.spawnError,
       });
+      return c.json({ error: 'spawn_failed', detail: res.spawnError }, 500);
+    }
 
-      let stdout = '';
-      let stderr = '';
-      let outputTruncated = false;
-      const OUTPUT_CAP = 200_000; // bytes — matches config.exec.outputMaxBytes default
-      const killer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* gone */ }
-      }, timeoutMs);
+    const ss = scrubOutput(res.stdout, injected);
+    const se = scrubOutput(res.stderr, injected);
+    const durationMs = res.durationMs;
 
-      const appendOutput = (which: 'out' | 'err', data: string): void => {
-        if (which === 'out') stdout += data; else stderr += data;
-        if (!outputTruncated && Buffer.byteLength(stdout, 'utf8') + Buffer.byteLength(stderr, 'utf8') > OUTPUT_CAP) {
-          outputTruncated = true;
-          try { child.kill('SIGTERM'); } catch { /* gone */ }
-        }
-      };
-      child.stdout?.on('data', (d) => appendOutput('out', d.toString('utf8')));
-      child.stderr?.on('data', (d) => appendOutput('err', d.toString('utf8')));
-
-      child.on('close', (code) => {
-        clearTimeout(killer);
-        const ss = scrubOutput(stdout, injected);
-        const se = scrubOutput(stderr, injected);
-        const durationMs = Date.now() - start;
-
-        if (ss.triggered || se.triggered) {
-          auditLog({
-            event: 'scrub_triggered', agent: agentName, session_id: sessionId,
-            secrets_requested: secrets, purpose, outcome: 'ok',
-            detail: 'caller leaked a secret value into stdout/stderr',
-          });
-        }
-        auditLog({
-          event: 'exec', agent: agentName, session_id: sessionId,
-          secrets_requested: secrets, purpose, outcome: 'ok',
-          detail: `exit=${code} duration_ms=${durationMs} truncated=${outputTruncated}`,
-        });
-        resolve(c.json({
-          exit_code: code ?? -1,
-          stdout: ss.scrubbed, stderr: se.scrubbed,
-          duration_ms: durationMs, truncated: outputTruncated,
-        }));
+    if (ss.triggered || se.triggered) {
+      auditLog({
+        event: 'scrub_triggered', agent: agentName, session_id: sessionId,
+        secrets_requested: secrets, purpose, outcome: 'ok',
+        detail: 'caller leaked a secret value into stdout/stderr',
       });
-
-      child.on('error', (err) => {
-        clearTimeout(killer);
-        auditLog({
-          event: 'exec', agent: agentName, session_id: sessionId,
-          secrets_requested: secrets, purpose, outcome: 'error', detail: err.message,
-        });
-        resolve(c.json({ error: 'spawn_failed', detail: err.message }, 500));
-      });
+    }
+    auditLog({
+      event: 'exec', agent: agentName, session_id: sessionId,
+      secrets_requested: secrets, purpose, outcome: 'ok',
+      detail: `exit=${res.code} duration_ms=${durationMs} truncated=${res.truncated} timed_out=${res.timedOut}`,
+    });
+    return c.json({
+      exit_code: res.code ?? -1,
+      stdout: ss.scrubbed, stderr: se.scrubbed,
+      duration_ms: durationMs, truncated: res.truncated,
     });
   });
 

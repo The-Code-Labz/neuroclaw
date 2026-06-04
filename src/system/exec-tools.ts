@@ -7,6 +7,7 @@ import { logger } from '../utils/logger';
 import { logAudit } from '../db';
 import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
+import { spawnCollect } from './spawn-collect';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
 // with a hard-deny denylist for catastrophic commands. All calls are audited.
@@ -107,7 +108,6 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   const command = opts.command;
   const cwd = path.resolve(opts.cwd?.trim() || config.exec.defaultCwd);
   const timeoutMs = Math.min(opts.timeout_ms ?? config.exec.timeoutMs, config.exec.timeoutMs * 2);
-  const start = Date.now();
 
   const denied = isDeniedCommand(command);
   if (denied) {
@@ -134,73 +134,56 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
   if (sub.missing.length) secretsMeta.secrets_missing = sub.missing;
 
-  return new Promise<BashRunResult>(resolve => {
-    const child = spawn('bash', ['-lc', command], {
-      cwd,
-      env: sub.env,
-    });
-
-    let stdout = '';
-    let stderr = '';
-    let truncated = false;
-    const limit = config.exec.outputMaxBytes;
-
-    const append = (which: 'out' | 'err', data: string): void => {
-      if (which === 'out') stdout += data; else stderr += data;
-      if (Buffer.byteLength(stdout, 'utf8') + Buffer.byteLength(stderr, 'utf8') > limit) {
-        truncated = true;
-        try { child.kill('SIGTERM'); } catch { /* already gone */ }
-      }
-    };
-    child.stdout.on('data', d => append('out', d.toString('utf8')));
-    child.stderr.on('data', d => append('err', d.toString('utf8')));
-
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch { /* already gone */ }
-    }, timeoutMs);
-
-    child.on('error', err => {
-      clearTimeout(timer);
-      const duration_ms = Date.now() - start;
-      logAudit('exec_run', 'exec', undefined, { tool: 'bash_run', command: command.slice(0, 200), error: err.message, duration_ms, agentId: opts.agentId });
-      // `error` can fire after output was buffered (e.g. a failed kill of an
-      // already-running child), so this path is scrubbed too. It cannot be
-      // unit-tested without mocking `spawn`, which the test strategy avoids.
-      resolve({
-        ok: false, exit_code: null, signal: null,
-        stdout: scrubOutput(stdout, sub.resolved).scrubbed,
-        stderr: scrubOutput(stderr + '\n' + err.message, sub.resolved).scrubbed,
-        duration_ms, truncated, command, cwd,
-        ...secretsMeta,
-      });
-    });
-
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      const duration_ms = Date.now() - start;
-      // Scrub secret values BEFORE capping so a value split by truncation
-      // cannot survive the redaction pass.
-      const cappedOut = capBytes(scrubOutput(stdout, sub.resolved).scrubbed, Math.floor(limit / 2));
-      const cappedErr = capBytes(scrubOutput(stderr, sub.resolved).scrubbed, Math.floor(limit / 2));
-      const result: BashRunResult = {
-        ok:          code === 0,
-        exit_code:   code,
-        signal:      signal ?? null,
-        stdout:      cappedOut.text,
-        stderr:      cappedErr.text,
-        duration_ms,
-        truncated:   truncated || cappedOut.truncated || cappedErr.truncated,
-        command,
-        cwd,
-        ...secretsMeta,
-      };
-      logAudit('exec_run', 'exec', undefined, {
-        tool: 'bash_run', command: command.slice(0, 200), cwd, exit_code: code, signal,
-        duration_ms, truncated: result.truncated, agentId: opts.agentId,
-      });
-      resolve(result);
-    });
+  const limit = config.exec.outputMaxBytes;
+  // Process-group-safe runner: spawns detached, resolves on 'exit' (not 'close'),
+  // and kills the whole group on timeout/cleanup — so a backgrounded grandchild
+  // holding the stdout pipe can no longer hang the call forever.
+  const res = await spawnCollect({
+    command,
+    cwd,
+    env:            sub.env,
+    timeoutMs,
+    outputCapBytes: limit,
+    shellArgs:      ['-lc'],
   });
+  const duration_ms = res.durationMs;
+
+  if (res.spawnError) {
+    logAudit('exec_run', 'exec', undefined, { tool: 'bash_run', command: command.slice(0, 200), error: res.spawnError, duration_ms, agentId: opts.agentId });
+    return {
+      ok: false, exit_code: null, signal: null,
+      stdout: scrubOutput(res.stdout, sub.resolved).scrubbed,
+      stderr: scrubOutput(res.stderr + '\n' + res.spawnError, sub.resolved).scrubbed,
+      duration_ms, truncated: res.truncated, command, cwd,
+      ...secretsMeta,
+    };
+  }
+
+  // Scrub secret values BEFORE capping so a value split by truncation cannot
+  // survive the redaction pass.
+  const cappedOut = capBytes(scrubOutput(res.stdout, sub.resolved).scrubbed, Math.floor(limit / 2));
+  const timedNote = res.timedOut
+    ? `\n[exec: command exceeded ${timeoutMs}ms and its process group was killed. If it started a background process, that holds the shell open — run long services under a supervisor, not via '&' in bash_run.]`
+    : '';
+  const cappedErr = capBytes(scrubOutput(res.stderr, sub.resolved).scrubbed + timedNote, Math.floor(limit / 2));
+
+  const result: BashRunResult = {
+    ok:          res.code === 0 && !res.timedOut,
+    exit_code:   res.code,
+    signal:      res.signal,
+    stdout:      cappedOut.text,
+    stderr:      cappedErr.text,
+    duration_ms,
+    truncated:   res.truncated || cappedOut.truncated || cappedErr.truncated,
+    command,
+    cwd,
+    ...secretsMeta,
+  };
+  logAudit('exec_run', 'exec', undefined, {
+    tool: 'bash_run', command: command.slice(0, 200), cwd, exit_code: res.code, signal: res.signal,
+    duration_ms, truncated: result.truncated, timed_out: res.timedOut, agentId: opts.agentId,
+  });
+  return result;
 }
 
 // ── Tool: fs_read ────────────────────────────────────────────────────────────
