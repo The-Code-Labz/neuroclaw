@@ -10,7 +10,7 @@
 
 import { EventEmitter } from 'events';
 import { logger } from '../utils/logger';
-import { deactivateAgent } from '../db';
+import { deactivateAgent, getAgentById } from '../db';
 import { logHive } from './hive-mind';
 import { createTask, updateTask as dbUpdateTask, getTaskById } from './task-manager';
 
@@ -72,6 +72,19 @@ export async function createBackgroundTask(
   return task;
 }
 
+/**
+ * Persistent agents (temporary=0) must never be auto-deactivated by background
+ * task lifecycle — only ephemeral spawned agents (temporary=1) are. A missing
+ * agent row resolves to false (don't deactivate), which is the safe default.
+ */
+function isTemporaryAgent(agentId: string): boolean {
+  try {
+    return getAgentById(agentId)?.temporary === 1;
+  } catch {
+    return false;
+  }
+}
+
 export function completeBackgroundTask(
   taskId: string,
   result: string,
@@ -97,8 +110,11 @@ export function completeBackgroundTask(
     logger.warn('bg-tasks: failed to update SQLite task on completion', { taskId, error: (err as Error).message });
   }
 
-  // Auto-deactivate temp agent after task completion
-  if (deactivateAgentAfter) {
+  // Auto-deactivate temp agent after task completion. Guard on temporary=1 —
+  // persistent agents (Jarvis/Friday/Liese/etc.) run background/agent_task work
+  // too and must NEVER be deactivated by it. The auto-deactivate is only for
+  // ephemeral spawned agents.
+  if (deactivateAgentAfter && isTemporaryAgent(task.agentId)) {
     const deactivateResult = deactivateAgent(task.agentId);
     if (deactivateResult.ok) {
       logHive('agent_deactivated', `bg-tasks: Temp agent "${task.agentName}" auto-deactivated after task completion`, task.agentId);
@@ -131,9 +147,11 @@ export function failBackgroundTask(taskId: string, error: string): void {
     logger.warn('bg-tasks: failed to update SQLite task on failure', { taskId, error: (err as Error).message });
   }
 
-  // Still deactivate on failure
-  deactivateAgent(task.agentId);
-  logHive('agent_deactivated', `bg-tasks: Temp agent "${task.agentName}" deactivated after task failure`, task.agentId);
+  // Still deactivate on failure — but only temp agents (see completeBackgroundTask).
+  if (isTemporaryAgent(task.agentId)) {
+    deactivateAgent(task.agentId);
+    logHive('agent_deactivated', `bg-tasks: Temp agent "${task.agentName}" deactivated after task failure`, task.agentId);
+  }
 
   taskEvents.emit('task_failed', task);
 }

@@ -163,9 +163,13 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
       // Post-restart: in-memory map is gone; update SQLite and deactivate agent directly.
       try {
         const { updateTask: dbUpdateTask } = await import('../system/task-manager');
-        const { deactivateAgent } = await import('../db');
+        const { deactivateAgent, getAgentById: getAgent } = await import('../db');
         dbUpdateTask(payload.taskId, { status: 'failed', last_error: error.slice(0, 2000) });
-        deactivateAgent(payload.agentId);
+        // Only deactivate ephemeral spawned agents — persistent agents run
+        // background work too and must stay active. (matches background-tasks.ts)
+        if (getAgent(payload.agentId)?.temporary === 1) {
+          deactivateAgent(payload.agentId);
+        }
       } catch (innerErr) {
         logger.warn('job-worker: failed to update SQLite task on post-restart failure', {
           taskId: payload.taskId, error: (innerErr as Error).message,
