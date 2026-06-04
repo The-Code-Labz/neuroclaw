@@ -1297,8 +1297,14 @@ function runMigrations(database: Database.Database): void {
 }
 
 function migrateDeprecatedProviders(database: Database.Database): void {
+  // NOTE: 'kimi' is NOT deprecated. Commit 3ba28b9c re-introduced it as a
+  // first-class native provider routed through the Claude SDK gateway
+  // (GATEWAY_PROVIDERS in alfred.ts). It removed 'kimi' from the provider
+  // dropdown's deprecated list but missed THIS boot migration, so every
+  // restart was force-deactivating the live kimi agents (Jarvis, F.R.I.D.A.Y,
+  // Liese Sherlock, Jibril). Only genuinely-retired providers belong here.
   const stale = (database.prepare(
-    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'kilo', 'kimi')"
+    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'kilo')"
   ).get() as { n: number }).n;
   if (stale === 0) return;
 
@@ -1307,7 +1313,7 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   ).run();
 
   database.prepare(
-    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'kimi') AND status = 'active'"
+    "UPDATE agents SET status = 'inactive' WHERE provider = 'kilo' AND status = 'active'"
   ).run();
 
   console.log(`[db] migrateDeprecatedProviders: migrated ${stale} agent(s)`);
