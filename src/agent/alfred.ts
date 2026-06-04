@@ -1020,17 +1020,23 @@ async function chatStreamClaudeCli(
   let realOutputTokens: number | null = null;
 
   if (agentRecord?.provider === 'claude-interactive') {
-    // Interactive tmux REPL path (normal-pool billing). Reuses the finalSystemPrompt
-    // + model built above for parity with the SDK path; the shared persistence/
-    // finalize code below is unchanged. No SDK retry loop — a stuck turn fails via
-    // the provider's own turn timeout.
+    // Interactive tmux REPL path (normal-pool billing). This is a FULL claude
+    // TUI driven by hooks — NOT --print. The REPL persists and resumes via
+    // --session-id, so claude owns the conversation natively. We therefore pass
+    // the persona-only system prompt (activeSystemPrompt) and do NOT bake in
+    // priorHistoryText: re-injecting the whole transcript into
+    // --append-system-prompt every (re)spawn made the prompt enormous on long
+    // threads, so claude took >45s to load it and the session "did not reach
+    // ready state". History continuity comes from claude's own --session-id
+    // resume, not from us re-sending it. No SDK retry loop — a stuck turn fails
+    // via the provider's own turn timeout.
     if (!config.claudeInteractive.enabled) {
       await onChunk('*(The `claude-interactive` provider is disabled — set CLAUDE_INTERACTIVE_ENABLED=true.)*');
     } else {
       const { streamClaudeInteractiveChat } = await import('../providers/claude-interactive');
       for await (const chunk of streamClaudeInteractiveChat({
         prompt:       userMessage,
-        systemPrompt: finalSystemPrompt,
+        systemPrompt: activeSystemPrompt,
         sessionId,
         model,
         agentId:      agentId ?? '',
