@@ -41,6 +41,7 @@ import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
 import { inngestServeHandler } from '../system/inngest-serve';
+import { verifyHookSecret, resolveClaudeHook } from '../providers/claude-interactive';
 import { startCookieSyncServer } from './cookie-sync-server';
 
 // Track server start time for uptime analytics
@@ -381,6 +382,19 @@ app.get('/api/audio/file/:filename', (c) => {
 // registerApiRoutes so it stays outside the /api/* token middleware, and handles
 // PUT (sync/register), POST (execute function), and GET (introspect).
 app.all('/api/inngest', inngestServeHandler);
+
+// Claude interactive hook callback — no dashboard token (authed by per-session
+// secret embedded in the generated --settings hook command). Registered before
+// registerApiRoutes so it stays outside the /api/* token middleware.
+app.post('/api/claude-hook', async (c) => {
+  let body: { sessionId?: string; secret?: string; event?: string; text?: string; tool?: string };
+  try { body = await c.req.json(); } catch { return c.json({ ok: false }, 400); }
+  if (!body.sessionId || !body.secret || !verifyHookSecret(body.sessionId, body.secret)) {
+    return c.json({ ok: false }, 401);
+  }
+  const handled = resolveClaudeHook(body.sessionId, body.event ?? '', { text: body.text, tool: body.tool });
+  return c.json({ ok: handled });
+});
 
 registerApiRoutes(app);
 registerOpenAiCompatRoutes(app);
