@@ -460,6 +460,32 @@ function initSchema(database: Database.Database): void {
       updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
   `);
+  // Durable chat-document attachments (PDF/DOCX/EPUB/HTML uploaded via dashboard
+  // or Discord). The attachment-registry keeps a hot in-memory cache, but this
+  // table is the source of truth so uploads — and their server-side parse —
+  // survive a process restart mid-conversation (e.g. Discord follow-up turns).
+  // Bytes are stored as a BLOB; the parsed markdown is cached so re-feeding the
+  // same document on a later turn never re-parses. created_at is epoch ms.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS chat_attachments (
+      id              TEXT PRIMARY KEY,
+      session_id      TEXT NOT NULL,
+      content_hash    TEXT NOT NULL,
+      name            TEXT NOT NULL,
+      mime            TEXT NOT NULL,
+      size            INTEGER NOT NULL,
+      bytes           BLOB,
+      disk_path       TEXT,
+      parsed_title    TEXT,
+      parsed_markdown TEXT,
+      parsed_stats    TEXT,
+      parsed_at       INTEGER,
+      parse_error     TEXT,
+      created_at      INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_attachments_session_hash ON chat_attachments(session_id, content_hash);
+  `);
   logger.info('Database schema initialized');
 }
 
@@ -4319,4 +4345,93 @@ export function updateCliTool(
   if (sets.length === 0) return;
   params.push(id);
   getDb().prepare(`UPDATE cli_tools SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+}
+
+// ── Durable chat attachments ────────────────────────────────────────────────
+// Backing store for the in-memory attachment-registry. See chat_attachments
+// table in initSchema(). The registry stays the hot path; these helpers make
+// uploads + their parse survive a restart so Discord follow-up turns (and the
+// dashboard) don't lose a document mid-conversation.
+
+export interface ChatAttachmentRow {
+  id:              string;
+  session_id:      string;
+  content_hash:    string;
+  name:            string;
+  mime:            string;
+  size:            number;
+  bytes:           Buffer | null;
+  disk_path:       string | null;
+  parsed_title:    string | null;
+  parsed_markdown: string | null;
+  parsed_stats:    string | null;
+  parsed_at:       number | null;
+  parse_error:     string | null;
+  created_at:      number;
+}
+
+export function upsertChatAttachment(rec: {
+  id: string; sessionId: string; contentHash: string; name: string; mime: string;
+  size: number; bytes: Buffer; diskPath?: string | null; createdAt: number;
+}): void {
+  getDb().prepare(
+    `INSERT INTO chat_attachments (id, session_id, content_hash, name, mime, size, bytes, disk_path, created_at)
+     VALUES (@id, @sessionId, @contentHash, @name, @mime, @size, @bytes, @diskPath, @createdAt)
+     ON CONFLICT(session_id, content_hash) DO UPDATE SET created_at = excluded.created_at`
+  ).run({
+    id: rec.id, sessionId: rec.sessionId, contentHash: rec.contentHash, name: rec.name,
+    mime: rec.mime, size: rec.size, bytes: rec.bytes, diskPath: rec.diskPath ?? null, createdAt: rec.createdAt,
+  });
+}
+
+export function getChatAttachmentById(id: string): ChatAttachmentRow | undefined {
+  return getDb().prepare('SELECT * FROM chat_attachments WHERE id = ?').get(id) as ChatAttachmentRow | undefined;
+}
+
+export function getChatAttachmentBySessionHash(sessionId: string, contentHash: string): ChatAttachmentRow | undefined {
+  return getDb()
+    .prepare('SELECT * FROM chat_attachments WHERE session_id = ? AND content_hash = ?')
+    .get(sessionId, contentHash) as ChatAttachmentRow | undefined;
+}
+
+export function listChatAttachmentsBySession(sessionId: string, sinceMs: number): ChatAttachmentRow[] {
+  return getDb()
+    .prepare('SELECT * FROM chat_attachments WHERE session_id = ? AND created_at >= ? ORDER BY created_at ASC')
+    .all(sessionId, sinceMs) as ChatAttachmentRow[];
+}
+
+export function updateChatAttachmentParse(id: string, fields: {
+  parsedTitle?: string; parsedMarkdown?: string; parsedStats?: string; parsedAt?: number; parseError?: string | null;
+}): void {
+  getDb().prepare(
+    `UPDATE chat_attachments
+        SET parsed_title = COALESCE(@parsedTitle, parsed_title),
+            parsed_markdown = COALESCE(@parsedMarkdown, parsed_markdown),
+            parsed_stats = COALESCE(@parsedStats, parsed_stats),
+            parsed_at = COALESCE(@parsedAt, parsed_at),
+            parse_error = @parseError
+      WHERE id = @id`
+  ).run({
+    id,
+    parsedTitle:    fields.parsedTitle    ?? null,
+    parsedMarkdown: fields.parsedMarkdown ?? null,
+    parsedStats:    fields.parsedStats    ?? null,
+    parsedAt:       fields.parsedAt       ?? null,
+    parseError:     fields.parseError     ?? null,
+  });
+}
+
+export function refreshChatAttachmentCreatedAt(id: string, ts: number): void {
+  getDb().prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run(ts, id);
+}
+
+export function pruneChatAttachments(maxAgeMs: number): number {
+  const cutoff = Date.now() - maxAgeMs;
+  const r = getDb().prepare('DELETE FROM chat_attachments WHERE created_at < ?').run(cutoff);
+  return r.changes ?? 0;
+}
+
+export function deleteChatAttachmentsBySession(sessionId: string): number {
+  const r = getDb().prepare('DELETE FROM chat_attachments WHERE session_id = ?').run(sessionId);
+  return r.changes ?? 0;
 }

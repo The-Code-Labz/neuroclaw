@@ -48,6 +48,7 @@ import { transcribe } from '../audio/transcribe';
 import { resolveAgentVoice, chunkTextForTts } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
+import { getSessionDocuments } from '../system/attachment-registry';
 import { listSkills } from '../skills/skill-loader';
 import { agentBus, type AgentEvent } from '../system/event-bus';
 import { startPlaceholderMonitor } from '../system/discord-placeholder-monitor';
@@ -1113,14 +1114,28 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     const pendingDocs = sessionPendingDocuments.get(sessionId);
     if (pendingDocs && Date.now() - pendingDocs.storedAt <= PENDING_DOC_TTL_MS) {
       documents = pendingDocs.documents;
+    } else {
+      if (pendingDocs) sessionPendingDocuments.delete(sessionId);
+      // Durable fallback: the in-memory carryover is cold (e.g. after a server
+      // restart), but the document may still be in the durable attachment store.
+      const durable = getSessionDocuments(sessionId, PENDING_DOC_TTL_MS);
+      if (durable.length > 0) {
+        documents = durable.map(d => ({
+          name:      d.name,
+          mime_type: d.mime_type,
+          data:      d.data,
+          size:      Buffer.byteLength(Buffer.from(d.data, 'base64')),
+        }));
+        sessionPendingDocuments.set(sessionId, { documents, storedAt: Date.now() });
+      }
+    }
+    if (documents.length > 0) {
       const names = documents.map(d => d.name).join(', ');
       const note = `[Attached document${documents.length === 1 ? '' : 's'} (from earlier in this conversation): ${names}]`;
       text = text ? `${text}\n\n${note}` : note;
       logger.debug('discord-bot: injecting document(s) from previous turn', {
         sessionId, botId: bot.row.id, count: documents.length,
       });
-    } else if (pendingDocs) {
-      sessionPendingDocuments.delete(sessionId);
     }
   }
 

@@ -28,6 +28,17 @@ import { randomUUID, createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { logger } from '../utils/logger';
+import {
+  upsertChatAttachment,
+  getChatAttachmentById,
+  getChatAttachmentBySessionHash,
+  listChatAttachmentsBySession,
+  updateChatAttachmentParse,
+  refreshChatAttachmentCreatedAt,
+  pruneChatAttachments,
+  deleteChatAttachmentsBySession,
+  type ChatAttachmentRow,
+} from '../db';
 
 // Optional disk persistence mirror. Off by default — the registry was
 // originally designed to be in-memory only. Set ATTACHMENT_DISK_MIRROR=1 in
@@ -112,8 +123,13 @@ export interface AttachmentDescriptor {
   parseError?: string;     // set when parsing failed at upload time
 }
 
-const RETENTION_MS      = 30 * 60 * 1000;      // 30 minutes
+const RETENTION_MS      = 30 * 60 * 1000;      // 30 minutes (in-memory hot cache)
 const MAX_BYTES_PER_SES = 50 * 1024 * 1024;    // 50 MB per session
+// Durable rows live longer than the in-memory cache so an upload survives a
+// process restart mid-conversation. Tunable via ATTACHMENT_DB_RETENTION_HOURS.
+const DURABLE_RETENTION_MS = parseInt(process.env.ATTACHMENT_DB_RETENTION_HOURS ?? '24', 10) * 60 * 60 * 1000;
+let lastDbPrune = 0;
+const DB_PRUNE_INTERVAL_MS = 10 * 60 * 1000;   // prune the durable table at most every 10 min
 
 // id → record
 const store = new Map<string, AttachmentRecord>();
@@ -156,6 +172,51 @@ function recordToDescriptor(rec: AttachmentRecord): AttachmentDescriptor {
     isParsed:   !!rec.parsedContent,
     parseError: rec.parseError,
   };
+}
+
+// Rebuild an in-memory record from a durable row (after a restart, or a cache
+// miss). parsedContent is restored too, so a re-fed document is never re-parsed.
+function rowToRecord(row: ChatAttachmentRow): AttachmentRecord {
+  const rec: AttachmentRecord = {
+    id:          row.id,
+    sessionId:   row.session_id,
+    name:        row.name,
+    mime:        row.mime,
+    size:        row.size,
+    base64:      row.bytes ? Buffer.from(row.bytes).toString('base64') : '',
+    createdAt:   row.created_at,
+    contentHash: row.content_hash,
+    diskPath:    row.disk_path ?? undefined,
+  };
+  if (row.parsed_markdown !== null && row.parsed_markdown !== undefined) {
+    rec.parsedContent = {
+      title:    row.parsed_title ?? row.name,
+      markdown: row.parsed_markdown,
+      stats:    row.parsed_stats ?? '',
+      parsedAt: row.parsed_at ?? Date.now(),
+    };
+  } else if (row.parse_error) {
+    rec.parseError = row.parse_error;
+  }
+  return rec;
+}
+
+// Put a record into the in-memory hot cache without re-persisting it.
+function cacheRecord(rec: AttachmentRecord): void {
+  store.set(rec.id, rec);
+  let set = bySession.get(rec.sessionId);
+  if (!set) { set = new Set(); bySession.set(rec.sessionId, set); }
+  set.add(rec.id);
+  if (rec.contentHash) bySessionHash.set(dedupKey(rec.sessionId, rec.contentHash), rec.id);
+}
+
+// Prune the durable table on a throttle so a busy registry doesn't DELETE on
+// every call. Best-effort — never throws into the caller.
+function maybePruneDurable(): void {
+  const now = Date.now();
+  if (now - lastDbPrune < DB_PRUNE_INTERVAL_MS) return;
+  lastDbPrune = now;
+  try { pruneChatAttachments(DURABLE_RETENTION_MS); } catch { /* non-fatal */ }
 }
 
 function sessionBytes(sessionId: string): number {
@@ -268,9 +329,26 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     const prior = store.get(priorId);
     if (prior) {
       prior.createdAt = Date.now();   // refresh TTL — keep it alive for the conversation
+      try { refreshChatAttachmentCreatedAt(prior.id, prior.createdAt); } catch { /* non-fatal */ }
       return { ok: true, descriptor: recordToDescriptor(prior) };
     }
     bySessionHash.delete(dedupKey(input.sessionId, contentHash));
+  }
+  // Durable dedup: after a restart the in-memory index is empty, but the row
+  // (and its server-side parse) may still be in SQLite. Rehydrate it instead of
+  // re-registering + re-parsing the same document — this is what lets a Discord
+  // document carryover survive a process restart mid-conversation.
+  try {
+    const row = getChatAttachmentBySessionHash(input.sessionId, contentHash);
+    if (row) {
+      const rec = rowToRecord(row);
+      rec.createdAt = Date.now();
+      cacheRecord(rec);
+      refreshChatAttachmentCreatedAt(rec.id, rec.createdAt);
+      return { ok: true, descriptor: recordToDescriptor(rec) };
+    }
+  } catch (err) {
+    logger.warn('attachment-registry: durable dedup lookup failed', { error: (err as Error).message });
   }
 
   const existing = sessionBytes(input.sessionId);
@@ -294,11 +372,19 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     contentHash,
   };
 
-  store.set(id, rec);
-  bySessionHash.set(dedupKey(input.sessionId, contentHash), id);
-  let set = bySession.get(input.sessionId);
-  if (!set) { set = new Set(); bySession.set(input.sessionId, set); }
-  set.add(id);
+  cacheRecord(rec);
+
+  // Durable write-through: persist the bytes so the upload survives a restart.
+  // Best-effort — the in-memory record is still canonical for this process.
+  try {
+    upsertChatAttachment({
+      id, sessionId: input.sessionId, contentHash, name: input.name,
+      mime, size, bytes: Buffer.from(clean, 'base64'), createdAt: rec.createdAt,
+    });
+  } catch (err) {
+    logger.warn('attachment-registry: durable persist failed', { id, error: (err as Error).message });
+  }
+  maybePruneDurable();
 
   logger.debug('attachment-registry: registered', {
     id, sessionId: input.sessionId, name: input.name, mime, size,
@@ -310,17 +396,7 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     if (diskPath) rec.diskPath = diskPath;
   });
 
-  return {
-    ok: true,
-    descriptor: {
-      id,
-      name:      input.name,
-      mime,
-      size,
-      isLarge:   size >= LARGE_FILE_THRESHOLD,
-      isParsed:  false,    // parse hasn't run yet — routes.ts calls parseAttachment() after registration
-    },
-  };
+  return { ok: true, descriptor: recordToDescriptor(rec) };
 }
 
 /** Parse an already-registered attachment server-side via the docuflow REST API.
@@ -333,7 +409,14 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
  *    'not_found' — id not in the store (expired or invalid)
  */
 export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not_found'> {
-  const rec = store.get(id);
+  let rec = store.get(id);
+  if (!rec) {
+    // Load-on-miss from the durable store (e.g. parse requested after a restart).
+    try {
+      const row = getChatAttachmentById(id);
+      if (row) { rec = rowToRecord(row); cacheRecord(rec); }
+    } catch { /* fall through to not_found */ }
+  }
   if (!rec) return 'not_found';
 
   // Idempotent — if the record was already parsed successfully, don't overwrite it.
@@ -355,6 +438,7 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
     if (!res.ok) {
       const text = await res.text().catch(() => `HTTP ${res.status}`);
       rec.parseError = `docuflow HTTP ${res.status}: ${text.slice(0, MAX_ERR_LEN)}`.slice(0, MAX_ERR_LEN);
+      try { updateChatAttachmentParse(id, { parseError: rec.parseError }); } catch { /* non-fatal */ }
       logger.warn('attachment-registry: parseAttachment failed', { id, status: res.status, error: rec.parseError });
       return 'error';
     }
@@ -371,6 +455,17 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
       stats:    json.stats    ?? '',
       parsedAt: Date.now(),
     };
+    // Persist the parse so a re-fed document (carryover / post-restart) reuses
+    // it instead of hitting docuflow again.
+    try {
+      updateChatAttachmentParse(id, {
+        parsedTitle:    rec.parsedContent.title,
+        parsedMarkdown: rec.parsedContent.markdown,
+        parsedStats:    rec.parsedContent.stats,
+        parsedAt:       rec.parsedContent.parsedAt,
+        parseError:     null,
+      });
+    } catch { /* non-fatal — in-memory parse still serves this process */ }
 
     logger.debug('attachment-registry: parseAttachment ok', {
       id, name: rec.name, title: rec.parsedContent.title,
@@ -378,15 +473,42 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
     return 'ok';
   } catch (err) {
     rec.parseError = (err as Error).message.slice(0, MAX_ERR_LEN);
+    try { updateChatAttachmentParse(id, { parseError: rec.parseError }); } catch { /* non-fatal */ }
     logger.warn('attachment-registry: parseAttachment error', { id, name: rec.name, error: rec.parseError });
     return 'error';
   }
 }
 
-/** Look up an attachment by id. Returns the full record (including base64). */
+/** Look up an attachment by id. Returns the full record (including base64).
+ *  Falls back to the durable store on a cache miss (e.g. after a restart). */
 export function getAttachment(id: string): AttachmentRecord | null {
   sweep();
-  return store.get(id) ?? null;
+  const hot = store.get(id);
+  if (hot) return hot;
+  try {
+    const row = getChatAttachmentById(id);
+    if (row) { const rec = rowToRecord(row); cacheRecord(rec); return rec; }
+  } catch { /* fall through */ }
+  return null;
+}
+
+/** Document descriptors for re-feeding into a chat turn — name + mime + bytes.
+ *  Reads the durable store so it survives a restart. Used by the Discord
+ *  document carryover to re-attach a recently-uploaded file on a follow-up turn
+ *  when the in-memory carryover cache is cold. */
+export function getSessionDocuments(
+  sessionId: string,
+  withinMs: number = DURABLE_RETENTION_MS,
+): Array<{ name: string; mime_type: string; data: string }> {
+  try {
+    const rows = listChatAttachmentsBySession(sessionId, Date.now() - withinMs);
+    return rows
+      .filter(r => r.bytes)
+      .map(r => ({ name: r.name, mime_type: r.mime, data: Buffer.from(r.bytes as Buffer).toString('base64') }));
+  } catch (err) {
+    logger.warn('attachment-registry: getSessionDocuments failed', { sessionId, error: (err as Error).message });
+    return [];
+  }
 }
 
 /** List descriptors (no base64) for a session. */
@@ -414,13 +536,16 @@ export function listAttachments(sessionId: string): AttachmentDescriptor[] {
 /** Drop all attachments for a session (e.g. when the session is deleted). */
 export function clearSessionAttachments(sessionId: string): void {
   const set = bySession.get(sessionId);
-  if (!set) return;
-  for (const id of set) {
-    const rec = store.get(id);
-    if (rec?.contentHash) bySessionHash.delete(dedupKey(sessionId, rec.contentHash));
-    store.delete(id);
+  if (set) {
+    for (const id of set) {
+      const rec = store.get(id);
+      if (rec?.contentHash) bySessionHash.delete(dedupKey(sessionId, rec.contentHash));
+      store.delete(id);
+    }
+    bySession.delete(sessionId);
   }
-  bySession.delete(sessionId);
+  // Also drop the durable rows so a deleted session doesn't leave document bytes behind.
+  try { deleteChatAttachmentsBySession(sessionId); } catch { /* non-fatal */ }
 }
 
 /** Build the system-context block injected into the agent's prompt when
