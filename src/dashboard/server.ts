@@ -41,7 +41,7 @@ import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
 import { inngestServeHandler } from '../system/inngest-serve';
-import { verifyHookSecret, resolveClaudeHook } from '../providers/claude-interactive';
+import { verifyHookSecret, resolveClaudeHook, reapInteractiveSessions } from '../providers/claude-interactive';
 import { startCookieSyncServer } from './cookie-sync-server';
 
 // Track server start time for uptime analytics
@@ -445,6 +445,11 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startSessionCleanupScheduler();
   startAnalyticsRetentionCleanup(); // Prune old analytics/spend data (90/180 days)
   startBackupScheduler(); // Auto-backup database daily, keep last 7
+  if (config.claudeInteractive.enabled) {
+    void reapInteractiveSessions();                                  // boot orphan sweep
+    setInterval(() => { void reapInteractiveSessions(); }, 5 * 60_000);
+    logger.info('claude-interactive: reaper started (5-min interval, boot orphan sweep done)');
+  }
   seedDefaultAreas();
   startDreamScheduler();
   startHeartbeatScheduler();
