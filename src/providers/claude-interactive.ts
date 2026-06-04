@@ -88,7 +88,11 @@ export async function* streamClaudeInteractiveChat(
   if (!(await isAlive(name))) {
     const { settingsPath, mcpPath } = writeConfigFiles(opts.sessionId, secret);
     const sub   = await buildAgentScopedEnv(opts.agentId, 'claude-interactive', buildChildEnv());
-    const allow = buildAllowlist(!!opts.execEnabled).join(',');
+    // Pre-approve the in-process NeuroClaw MCP tools (mounted via mcp.json) so
+    // the interactive REPL doesn't block on a permission prompt the first time
+    // the agent calls memory/vault/spawn/etc — mirrors claude-cli.ts. Without
+    // this an MCP tool call hangs the pane and the turn times out with no Stop.
+    const allow = [...buildAllowlist(!!opts.execEnabled), 'mcp__neuroclaw__*'].join(',');
     // The persona/system prompt is large (team roster + guidance + memory +
     // Discord context + recent transcript). Passing it inline as a CLI arg makes
     // the whole `claude …` line exceed tmux send-keys' per-argument limit
@@ -99,13 +103,24 @@ export async function* streamClaudeInteractiveChat(
     const dir        = path.join(STATE_DIR, opts.sessionId);
     const promptPath = path.join(dir, 'system-prompt.txt');
     writeFileSync(promptPath, opts.systemPrompt);
+    // `claude` is the Anthropic CLI — it can ONLY run claude-* models. If the
+    // agent is configured with a non-Claude model (e.g. a gpt-* id), do NOT pass
+    // --model: claude errors on an unknown model and exits immediately, the REPL
+    // never starts, and the turn dies as "timed out / no Stop hook". Fall back to
+    // claude's own subscription default instead.
+    const modelArgs = /^claude-/i.test(opts.model) ? ['--model', sh(opts.model)] : [];
+    if (modelArgs.length === 0) {
+      logger.warn('claude-interactive: non-Claude model on a claude-interactive agent — using claude default', {
+        agentId: opts.agentId, configuredModel: opts.model,
+      });
+    }
     const launch = [
       'claude',
       '--session-id', claudeSessionId(opts.sessionId),
       '--settings', sh(settingsPath),
       '--mcp-config', sh(mcpPath),
       '--append-system-prompt', `"$(cat ${sh(promptPath)})"`,
-      '--model', sh(opts.model),
+      ...modelArgs,
       '--allowedTools', sh(allow),
     ].join(' ');
     await ensureSession({ name, command: launch, cwd: process.cwd(), env: sub.env });
