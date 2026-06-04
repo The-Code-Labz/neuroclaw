@@ -27,6 +27,7 @@ interface PendingTurn {
 const pending       = new Map<string, PendingTurn>();
 const sessionSecret = new Map<string, string>();   // sessionId → per-session hook secret
 const lastActivity  = new Map<string, number>();    // sessionId → Date.now() of last turn/event
+const lastMsgCount  = new Map<string, number>();    // sessionId → assistant-msg count at last resolve
 const STATE_DIR     = '/tmp/nc-claude';
 
 function tmuxName(sessionId: string): string { return `nc-${sessionId}`; }
@@ -115,11 +116,19 @@ export async function* streamClaudeInteractiveChat(
 }
 
 // Called by POST /api/claude-hook after secret validation.
-export function resolveClaudeHook(sessionId: string, event: string, payload: { text?: string; tool?: string }): boolean {
+export function resolveClaudeHook(sessionId: string, event: string, payload: { text?: string; tool?: string; count?: number }): boolean {
   lastActivity.set(sessionId, Date.now());
   const p = pending.get(sessionId);
   if (!p) return false;
   if (event === 'stop') {
+    // Ignore a STALE Stop that fires before this turn's assistant message is
+    // appended — it carries the previous turn's count (and its old text). Only
+    // resolve once the assistant-message count has actually advanced; otherwise
+    // keep waiting (the real Stop for this turn arrives with a higher count).
+    const count = payload.count ?? 0;
+    const seen  = lastMsgCount.get(sessionId) ?? 0;
+    if (count <= seen) return true;   // acknowledged but not this turn's result
+    lastMsgCount.set(sessionId, count);
     clearTimeout(p.timer);
     pending.delete(sessionId);
     p.resolve(payload.text ?? '');
@@ -140,6 +149,7 @@ export function killInteractiveSession(sessionId: string): void {
   if (p) { clearTimeout(p.timer); pending.delete(sessionId); }
   sessionSecret.delete(sessionId);
   lastActivity.delete(sessionId);
+  lastMsgCount.delete(sessionId);
   void killSession(tmuxName(sessionId));
 }
 

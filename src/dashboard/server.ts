@@ -387,12 +387,12 @@ app.all('/api/inngest', inngestServeHandler);
 // secret embedded in the generated --settings hook command). Registered before
 // registerApiRoutes so it stays outside the /api/* token middleware.
 app.post('/api/claude-hook', async (c) => {
-  let body: { sessionId?: string; secret?: string; event?: string; text?: string; tool?: string };
+  let body: { sessionId?: string; secret?: string; event?: string; text?: string; tool?: string; count?: number };
   try { body = await c.req.json(); } catch { return c.json({ ok: false }, 400); }
   if (!body.sessionId || !body.secret || !verifyHookSecret(body.sessionId, body.secret)) {
     return c.json({ ok: false }, 401);
   }
-  const handled = resolveClaudeHook(body.sessionId, body.event ?? '', { text: body.text, tool: body.tool });
+  const handled = resolveClaudeHook(body.sessionId, body.event ?? '', { text: body.text, tool: body.tool, count: body.count });
   return c.json({ ok: handled });
 });
 
