@@ -109,6 +109,8 @@ New route in `src/dashboard/routes.ts`, mounted **before** the dashboard-token m
 - `event:'stop'` → resolve the pending turn with `text`.
 - `event:'tool'|'notification'` → forward as an `onMeta` progress event.
 
+**Input/permission detection via the `Notification` hook (not prompt-string scraping).** When Claude needs attention (a permission decision, or it's waiting on the user), Claude Code fires the `Notification` hook — a stable event, unlike TUI prompt strings which change between versions. We surface it as an `onMeta` event and, if it represents a blocking permission request, treat it per the agent's allowlist policy (allowed → already auto-approved by `--settings`; disallowed → let the model proceed/deny, never hang the operator). The per-turn `CLAUDE_INTERACTIVE_TURN_TIMEOUT_MS` is the backstop: if no `Stop` arrives (e.g. Claude is genuinely stuck waiting), the turn fails cleanly rather than spinning forever. We do **not** pattern-match the pane for prompts.
+
 The hook command (a small shipped script, e.g. `scripts/claude-stop-hook.mjs`) reads its stdin JSON, extracts `transcript_path`, pulls the last assistant text block, and `POST`s to `http://127.0.0.1:<port>/api/claude-hook` with the secret + correlation ids (injected via env or argv in the generated settings).
 
 ### 4. Per-agent governance via generated `--settings`
@@ -135,8 +137,9 @@ New `config.claudeInteractive` getter:
 |---|---|---|
 | `CLAUDE_INTERACTIVE_ENABLED` | `false` | Master switch for the provider. |
 | `CLAUDE_INTERACTIVE_RUN_USER` | *(empty)* | Optional non-root user to run `claude` as (sandboxing alternative to allowlist). |
-| `CLAUDE_INTERACTIVE_IDLE_REAP_MIN` | `30` | Idle minutes before a tmux session is killed. |
-| `CLAUDE_INTERACTIVE_TURN_TIMEOUT_MS` | `600000` | Per-turn await timeout. |
+| `CLAUDE_INTERACTIVE_IDLE_REAP_MIN` | `10` | Idle minutes before a tmux session is killed (v1 default low to cap orphan blast radius). |
+| `CLAUDE_INTERACTIVE_TURN_TIMEOUT_MS` | `600000` | Per-turn await timeout (no `Stop` hook → fail turn). |
+| `CLAUDE_INTERACTIVE_MAX_SESSION_MS` | `3600000` | Absolute hard-kill age for any tmux session, independent of idle (orphan backstop). |
 
 `claude-interactive` is added to `MODEL_PROVIDERS` with a catalog refresher seeded from the `anthropic` model list (reuse `fetchClaudeCliModels()`), and to the agent-editor provider dropdown + `activeCatalog` (mirrors the kimi/minimax model-catalog work). The hook-post port reuses `DASHBOARD_PORT`.
 
@@ -146,9 +149,11 @@ New `config.claudeInteractive` getter:
 
 - **Create:** first turn for a NeuroClaw session → `ensureSession` launches `claude` in `nc-<sessionId>`, deterministic `--session-id`, auto-accept trust.
 - **Reuse:** subsequent turns → same live REPL, `send-keys`.
-- **Resume after NeuroClaw restart:** tmux sessions survive a NeuroClaw restart (separate process tree). If the tmux session is gone, relaunch with `--resume <uuid>` to recover Claude's own history.
-- **Idle reap:** a scheduler kills tmux sessions idle beyond `CLAUDE_INTERACTIVE_IDLE_REAP_MIN`.
+- **Resume after NeuroClaw restart:** tmux sessions survive a NeuroClaw restart (separate process tree — a feature: history is recoverable). If the tmux session is gone, relaunch with `--resume <uuid>` to recover Claude's own history.
+- **Startup orphan reconciliation (required):** because tmux sessions outlive the NeuroClaw process, a crash/forced restart leaves `nc-*` sessions with no in-memory pending-turn registry — orphans that would otherwise linger until idle-reap. On boot, enumerate `tmux list-sessions` matching `nc-*` and **kill any with no corresponding active NeuroClaw session** (re-adopt the rest lazily via `--resume` on their next turn). This is the crash-path complement to the graceful-shutdown kill.
+- **Idle reap:** a scheduler kills tmux sessions idle beyond `CLAUDE_INTERACTIVE_IDLE_REAP_MIN`. Default reduced to **10** for v1 (orphan blast-radius cap), tunable up.
 - **Concurrency:** one REPL per NeuroClaw session; multiple sessions run in parallel tmux sessions (bounded by a soft cap, logged when exceeded).
+- **tmux scrollback:** set the session `history-limit` to ~2000 lines (tmux-process memory, not Node). Capture doesn't depend on scrollback (transcript is the source of truth); this only bounds the Phase-2 watch view.
 
 ---
 
@@ -168,15 +173,18 @@ New `config.claudeInteractive` getter:
 
 - **No `bypassPermissions`/skip-permissions** (root-blocked anyway). Tool access is the generated per-agent `permissions.allow` allowlist; default-deny otherwise.
 - **`/api/claude-hook`** is unauthenticated by the dashboard token (the Inngest pattern) but requires a **per-session secret** embedded in the generated hook command; reject mismatches. Bind to `127.0.0.1`.
-- **Broker secrets** injected into the tmux/`claude` process env via `buildAgentScopedEnv` (same as the SDK path); the stream scrubber is unnecessary (we read clean text from the transcript, not raw stdout) but the hook script must avoid echoing secrets.
+- **Broker secrets** injected into the tmux/`claude` process env via `buildAgentScopedEnv` (same as the SDK path); the stream scrubber is unnecessary (we read clean text from the transcript, not raw stdout) but the hook script must avoid echoing secrets. The `claude` subprocess inherits the parent's `process.env` (incl. API keys) exactly as the existing `spawn`-based `--version`/SDK paths already do — **no new exposure**; note this in code.
 - **Optional non-root runner** (`CLAUDE_INTERACTIVE_RUN_USER`) for true sandboxing.
+- **Deployment constraint (TTY + shell tools):** an interactive REPL gives `claude` a real terminal. If the agent's allowlist includes `Bash` (or other shell/computer tools), Claude can execute arbitrary commands — intended for `exec_enabled` agents, but a real risk on an unsandboxed host. The per-agent allowlist + `CLAUDE_INTERACTIVE_TURN_TIMEOUT_MS` + `CLAUDE_INTERACTIVE_MAX_SESSION_MS` are the guards; operators **must not** enable shell tools for interactive agents outside a sandboxed deployment (non-root runner, container, or restricted host). `CLAUDE_INTERACTIVE_ENABLED=false` by default is the safe posture until this is reviewed per-deployment.
 
 ---
 
 ## Phasing
 
 - **Phase 1 — per-turn capture (the cost/ToS win):** tmux primitives, provider, generated settings/mcp-config, `/api/claude-hook`, Stop-hook capture, config + provider wiring (dispatch, catalog, editor). Progress via tool/notification hooks → `onMeta`.
-- **Phase 2 — live "watch" terminal:** stream the tmux pane to an xterm in the dashboard via the existing `terminal-ws` infra (`tmux pipe-pane`), with optional type-into-the-session passthrough.
+- **Phase 2 — live "watch" terminal:** stream the tmux pane to an xterm in the dashboard via the existing `terminal-ws` infra (`tmux pipe-pane`), with optional type-into-the-session passthrough. Phase-2-specific requirements (these *do* matter for the human-facing pane, unlike the Phase-1 capture path):
+  - **Resize:** the watch view must forward xterm cols/rows → `tmux resize-window`/`resize-pane` so Claude's TUI renders at the viewer's width (column width affects TUI markdown/table rendering — though never the captured answer). The Phase-1 tmux session launches at a fixed `-x 220` so unwatched output is well-formed.
+  - **Auth parity:** the watch WebSocket/SSE reuses `terminal-ws`'s existing dashboard-token guard (the same `/api/terminal` auth) — *not* the per-session-secret used by the unattended `/api/claude-hook` POST.
 
 ---
 
