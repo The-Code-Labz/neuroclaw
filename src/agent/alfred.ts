@@ -28,8 +28,8 @@ import {
   AntigravityAuthError,
   AntigravityRateLimitError,
 } from '../providers/antigravity';
-import { AgySessions }    from '../providers/antigravity-session';
-import { waitForRespond } from '../system/agy-respond-bus';
+import { AgySessions }      from '../providers/antigravity-session';
+import { listenForRespond } from '../system/agy-respond-bus';
 import { ingestExchangeAsync } from '../memory/memory-pipeline';
 import { prewarmAgentAsync } from '../system/heartbeat';
 import { buildMemoryContextBlock, prefetchMemoryContext } from '../memory/memory-tools';
@@ -1528,6 +1528,12 @@ async function chatStreamAntigravityCli(
     });
 
     const key = `${sessionId}::${agentId ?? 'default'}`;
+    // Start listening for agy's respond call BEFORE triggering it — agy can fire
+    // the respond MCP tool while the spawn/paste is still in flight, and the bus
+    // only delivers FUTURE emits. cancel() detaches the listener if the trigger
+    // itself fails (so the timeout timer never lingers / rejects into nowhere).
+    const { promise: respondPromise, cancel: cancelRespond } =
+      listenForRespond(activeRunId, config.antigravity.timeoutMs);
     try {
       await AgySessions.send({
         key,
@@ -1536,10 +1542,12 @@ async function chatStreamAntigravityCli(
         userMessage,
         systemPrompt: activeSystemPrompt,
         runId:        activeRunId,
+        model,
         memoryBlock:  memoryBlock ?? undefined,
       });
-      textAccum = await waitForRespond(activeRunId, config.antigravity.timeoutMs);
+      textAccum = await respondPromise;
     } catch (err) {
+      cancelRespond();
       generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
       if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
       throw err;
