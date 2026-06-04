@@ -62,11 +62,12 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // (same HTTP client interface). Cast through unknown to satisfy tsc.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const model = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
+    const tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey);
     const agent = new Agent({
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
       model,
-      tools:        buildAgentsSdkTools(opts.ctx, opts.providerKey),
+      tools,
       ...(opts.providerData ? { modelSettings: { providerData: opts.providerData } } : {}),
     });
 

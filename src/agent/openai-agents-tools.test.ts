@@ -10,8 +10,8 @@ test('backboneEnabled reflects OPENAI_AGENTS_PROVIDERS', () => {
   assert.equal(backboneEnabled('openrouter'), false);
 });
 
-test('buildAgentsSdkTools returns SDK tools for core+meta with non-empty params', () => {
-  const tools = buildAgentsSdkTools({ agentId: undefined, sessionId: 's1' } as any);
+test('buildAgentsSdkTools returns SDK tools for core+meta with non-empty params', async () => {
+  const tools = await buildAgentsSdkTools({ agentId: undefined, sessionId: 's1' } as any);
   assert.ok(tools.length > 0, 'expected at least one tool');
   const names = tools.map((t: any) => t.name);
   assert.ok(names.includes('search_tools'), `expected search_tools in ${names.join(',')}`);
