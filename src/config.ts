@@ -653,7 +653,12 @@ export const config = {
       model:            process.env.ANTIGRAVITY_MODEL?.trim()        || 'antigravity/gemini-3-5-flash-high',
       timeoutMs:        parseInt(process.env.ANTIGRAVITY_TIMEOUT_MS         ?? '900000', 10),
       concurrencyLimit: parseInt(process.env.ANTIGRAVITY_CONCURRENCY_LIMIT  ?? '0',      10),
-      tmuxEnabled:       process.env.ANTIGRAVITY_TMUX_ENABLED                  !== 'false',
+      // OPT-IN (default OFF) until the agy tmux path is reworked: agy's CLI has
+      // no --append-system-prompt and no hooks (unlike claude), so the tmux
+      // session manager's spawn currently exits immediately. Until that's fixed,
+      // antigravity agents must keep using the working --print path. Flip to
+      // 'true' only once antigravity-session.ts uses agy's real flags.
+      tmuxEnabled:       process.env.ANTIGRAVITY_TMUX_ENABLED                  === 'true',
       sessionTtlMinutes: parseInt(process.env.ANTIGRAVITY_SESSION_TTL_MINUTES  ?? '30',     10),
     };
   },
