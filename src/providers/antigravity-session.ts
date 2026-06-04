@@ -21,10 +21,21 @@ import { createHash, randomUUID } from 'crypto';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { ensureAntigravityMcpRegistered } from '../system/antigravity-config-writer';
 import { resolveCliBinary, MODEL_DISPLAY_NAMES } from './antigravity';
+import { respondBus, type RespondPayload } from '../system/agy-respond-bus';
 import { logger } from '../utils/logger';
 import { config } from '../config';
 
 const execFileAsync = promisify(execFile);
+
+// Completion poller tuning. agy has no process-exit (long-lived REPL) and no
+// hooks, so a turn ends one of three ways: (1) agy calls the respond MCP tool
+// (clean push — preferred), (2) the REPL goes back to idle without calling it
+// (we nudge, then scrape the pane), (3) the hard timeout (a genuine runaway).
+const POLL_INTERVAL_MS         = 800;
+const IDLE_TICKS_AFTER_THINKING = 3;       // ~2.4s of stable idle once we've seen it generate
+const IDLE_TICKS_COLD           = 10;      // ~8s of solid idle if we never caught a generating frame
+const COLD_SETTLE_MIN_MS        = 12_000;  // ...and only after this long, to avoid the pre-generation idle
+const NUDGE_WAIT_MS             = 60_000;  // give the nudge a minute to yield a clean respond before scraping
 
 // Folded into the FIRST interactive prompt (and thus the persona). Instructs agy
 // to call respond as its final action every turn, carrying run_id from the
@@ -180,16 +191,18 @@ class AgySessionManager {
     // Wait until the REPL is idle so the paste lands on an empty prompt rather
     // than mid-generation of the previous turn.
     await this.waitForIdle(sessionName);
+    await this.pasteIntoRepl(sessionName, buildEnvelope(runId, memoryBlock, userMessage));
+  }
 
-    const envelope = buildEnvelope(runId, memoryBlock, userMessage);
-    const msgFile  = join(tmpdir(), `nclaw-agy-msg-${sessionName}-${randomUUID().slice(0, 8)}.txt`);
-    const buf      = `nclawagy-${createHash('sha1').update(sessionName).digest('hex').slice(0, 8)}`;
-    await writeFile(msgFile, envelope, 'utf-8');
+  // Submit one (possibly multi-line) message into a live REPL via bracketed
+  // paste: load-buffer + paste-buffer -p delivers the whole text as ONE message
+  // (no premature submit), then an explicit Enter sends it. A per-session named
+  // buffer (-b) avoids cross-session races; -d frees it after pasting.
+  private async pasteIntoRepl(sessionName: string, text: string): Promise<void> {
+    const msgFile = join(tmpdir(), `nclaw-agy-msg-${sessionName}-${randomUUID().slice(0, 8)}.txt`);
+    const buf     = `nclawagy-${createHash('sha1').update(sessionName).digest('hex').slice(0, 8)}`;
+    await writeFile(msgFile, text, 'utf-8');
     try {
-      // load-buffer + paste-buffer -p (bracketed paste) submits the whole
-      // multi-line envelope as ONE message; the explicit Enter then sends it. A
-      // per-session named buffer (-b) avoids cross-session paste races. -d frees
-      // the buffer after pasting.
       await execFileAsync('tmux', ['load-buffer', '-b', buf, msgFile]);
       await execFileAsync('tmux', ['paste-buffer', '-b', buf, '-t', sessionName, '-p', '-d']);
       await execFileAsync('tmux', ['send-keys', '-t', sessionName, 'Enter']);
@@ -198,6 +211,146 @@ class AgySessionManager {
     }
   }
 
+  // ── Completion state machine ───────────────────────────────────────────────
+  // Trigger agy, then resolve the turn by whichever signal arrives first:
+  //   • agy calls the respond MCP tool        → clean push text (preferred)
+  //   • the REPL goes idle without responding  → nudge once, then scrape the pane
+  //   • the hard timeout elapses               → scrape, else throw
+  // Listens on the respond bus BEFORE triggering agy (agy can call respond
+  // mid-turn and the bus only delivers future emits).
+  async sendAndAwait(opts: SendOpts & { timeoutMs: number }): Promise<string> {
+    let respondText: string | null = null;
+    const onRespond = (p: RespondPayload) => { if (respondText === null) respondText = p.content; };
+    respondBus.once(opts.runId, onRespond);
+
+    try {
+      await this.send(opts);
+    } catch (err) {
+      respondBus.removeListener(opts.runId, onRespond);
+      throw err;
+    }
+
+    const name = this.sessions.get(opts.key)?.name;
+    if (!name) {
+      respondBus.removeListener(opts.runId, onRespond);
+      throw new Error('agy: no live session after send');
+    }
+
+    try {
+      return await this.pollCompletion(name, opts.runId, opts.userMessage, () => respondText, opts.timeoutMs);
+    } finally {
+      respondBus.removeListener(opts.runId, onRespond);
+    }
+  }
+
+  private async pollCompletion(
+    name:        string,
+    runId:       string,
+    userMessage: string,
+    getRespond:  () => string | null,
+    timeoutMs:   number,
+  ): Promise<string> {
+    const startAt  = Date.now();
+    const deadline = startAt + timeoutMs;
+    let sawThinking = false;
+    let idleTicks   = 0;
+    let nudged      = false;
+    let nudgeDeadline = 0;
+
+    while (Date.now() < deadline) {
+      // 1. Clean push path always wins, no matter the pane state.
+      const pushed = getRespond();
+      if (pushed !== null) return pushed;
+
+      // 2. Read agy's own status line to classify the turn.
+      const pane       = await this.capture(name);
+      const generating = /esc to cancel|Generating/i.test(pane);
+      const idle       = /\? for shortcuts/i.test(pane);
+      if (generating)      { sawThinking = true; idleTicks = 0; }
+      else if (idle)       { idleTicks++; }
+      else                 { idleTicks = 0; }
+
+      // Settled = agy is done but hasn't called respond. Require either a
+      // post-generation idle streak, or (if we never caught the generating
+      // frame) a long cold-idle streak after a minimum elapsed window — the
+      // latter guards against mistaking the brief pre-generation idle for "done".
+      const settled = idle && (
+        (sawThinking && idleTicks >= IDLE_TICKS_AFTER_THINKING) ||
+        (idleTicks   >= IDLE_TICKS_COLD && Date.now() - startAt > COLD_SETTLE_MIN_MS)
+      );
+
+      if (settled) {
+        if (!nudged) {
+          // First recover via the CLEAN channel: tell agy it skipped respond.
+          // A false settle here costs only a harmless extra nudge.
+          nudged = true;
+          nudgeDeadline = Date.now() + NUDGE_WAIT_MS;
+          logger.warn('agy: turn idle without respond — nudging for a clean reply', { name, runId });
+          await this.nudgeRespond(name, runId).catch(() => {});
+          sawThinking = false; idleTicks = 0;   // expect a fresh generate→idle from the nudge
+        } else if (Date.now() >= nudgeDeadline) {
+          // Nudge didn't produce a respond either — last resort: scrape the pane.
+          const scraped = this.scrapeLastReply(await this.capture(name, 400), userMessage);
+          logger.warn('agy: nudge yielded no respond — recovered from pane', { name, runId, chars: scraped.length });
+          if (scraped) return scraped;
+          throw new Error('agy: turn completed without respond and no recoverable pane output');
+        }
+      }
+      await this.sleep(POLL_INTERVAL_MS);
+    }
+
+    // Hard deadline — a genuine runaway (or a thinking model that used its whole
+    // budget). Prefer a late respond, then a scrape, before failing.
+    const late = getRespond();
+    if (late !== null) return late;
+    const scraped = this.scrapeLastReply(await this.capture(name, 400), userMessage);
+    if (scraped) return scraped;
+    throw new Error(`agy: turn did not complete within ${timeoutMs}ms`);
+  }
+
+  // Paste a one-line reminder asking agy to call respond. Used when a turn went
+  // idle without the MCP call — recovers via the clean channel before scraping.
+  private async nudgeRespond(name: string, runId: string): Promise<void> {
+    const msg = `[run_id: ${runId}] (system reminder) You finished but did not call the respond tool. ` +
+      `Call neuroclaw/respond now with run_id "${runId}" and content set to your complete previous answer.`;
+    await this.pasteIntoRepl(name, msg);
+  }
+
+  // Best-effort extraction of agy's latest assistant reply from the pane. Anchors
+  // on the last echo of our prompt's final line, then collects the indented
+  // response block, dropping borders, tool-call (●) and thought (▸) markers, and
+  // the trailing prompt/status rows. Only used as a fallback when respond is
+  // skipped, so "best effort" is acceptable.
+  private scrapeLastReply(pane: string, userMessage: string): string {
+    const lines = pane.split('\n');
+    const tail  = userMessage.split('\n').map(s => s.trim()).filter(Boolean).pop() ?? '';
+    let start = -1;
+    if (tail) {
+      for (let i = 0; i < lines.length; i++) if (lines[i].includes(tail)) start = i;
+    }
+    if (start < 0) {
+      for (let i = 0; i < lines.length; i++) if (/^\s*>\s+\S/.test(lines[i])) start = i;
+    }
+    if (start < 0) return '';
+
+    const out: string[] = [];
+    for (let i = start + 1; i < lines.length; i++) {
+      const line    = lines[i].replace(/\s+$/, '');
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (/^[─—_-]{4,}$/.test(trimmed)) continue;        // box border
+      if (/^\?\s*for shortcuts/i.test(trimmed)) break;   // status bar → end of turn
+      if (/^esc to cancel/i.test(trimmed)) break;
+      if (/^>\s*$/.test(trimmed)) continue;              // empty prompt row
+      if (/^>\s+/.test(line)) continue;                  // a later input echo
+      if (/^[●▸•]/.test(trimmed)) continue;              // tool-call / thought markers
+      out.push(line.replace(/^\s{1,2}/, ''));            // strip the block indent
+    }
+    return out.join('\n').trim().slice(0, 12_000);
+  }
+
+  private sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)); }
+
   private async isAlive(sessionName: string): Promise<boolean> {
     try {
       await execFileAsync('tmux', ['has-session', '-t', sessionName]);
@@ -205,8 +358,13 @@ class AgySessionManager {
     } catch { return false; }
   }
 
-  private async capture(sessionName: string): Promise<string> {
-    const r = await execFileAsync('tmux', ['capture-pane', '-t', sessionName, '-p']).catch(() => ({ stdout: '' }));
+  // Capture the visible pane (status detection) or, with scrollbackLines, a slice
+  // of history (so a long reply that scrolled off-screen is still scrapable).
+  private async capture(sessionName: string, scrollbackLines = 0): Promise<string> {
+    const args = scrollbackLines > 0
+      ? ['capture-pane', '-t', sessionName, '-p', '-S', `-${scrollbackLines}`]
+      : ['capture-pane', '-t', sessionName, '-p'];
+    const r = await execFileAsync('tmux', args).catch(() => ({ stdout: '' }));
     return (r.stdout as string) ?? '';
   }
 
