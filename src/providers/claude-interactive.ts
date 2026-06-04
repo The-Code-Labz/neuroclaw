@@ -1,0 +1,160 @@
+import { randomUUID } from 'crypto';
+import { writeFileSync, mkdirSync } from 'fs';
+import path from 'path';
+import { config } from '../config';
+import { logger } from '../utils/logger';
+import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
+import { ensureSession, sendLine, isAlive, killSession } from '../system/claude-tmux';
+
+export interface ClaudeInteractiveOptions {
+  prompt:       string;
+  systemPrompt: string;          // the agent's persona (static identity)
+  sessionId:    string;
+  model:        string;
+  agentId:      string;
+  execEnabled?: boolean;
+  onProgress?:  (label: string) => void;   // tool/notification labels
+}
+
+interface PendingTurn {
+  resolve:     (text: string) => void;
+  reject:      (err: Error) => void;
+  onProgress?: (label: string) => void;
+  timer:       NodeJS.Timeout;
+}
+
+// One in-flight turn per NeuroClaw session — sessionId is the correlation key.
+const pending       = new Map<string, PendingTurn>();
+const sessionSecret = new Map<string, string>();   // sessionId → per-session hook secret
+const lastActivity  = new Map<string, number>();    // sessionId → Date.now() of last turn/event
+const STATE_DIR     = '/tmp/nc-claude';
+
+function tmuxName(sessionId: string): string { return `nc-${sessionId}`; }
+
+// Deterministic claude --session-id from the NeuroClaw session id (stable across restarts).
+function claudeSessionId(sessionId: string): string {
+  return /^[0-9a-f-]{36}$/i.test(sessionId) ? sessionId : randomUUID();
+}
+
+function buildAllowlist(execEnabled: boolean): string[] {
+  return execEnabled ? ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob'] : ['Read', 'Grep', 'Glob'];
+}
+
+function writeConfigFiles(sessionId: string, secret: string): { settingsPath: string; mcpPath: string } {
+  const dir = path.join(STATE_DIR, sessionId);
+  mkdirSync(dir, { recursive: true });
+  const hook = path.resolve(process.cwd(), 'scripts/claude-stop-hook.mjs');
+  const url  = `http://127.0.0.1:${config.dashboard.port}/api/claude-hook`;
+  const cmd  = (event: string) => `node ${hook} --event ${event} --session ${sessionId} --secret ${secret} --url ${url}`;
+  const settings = {
+    hooks: {
+      Stop:         [{ hooks: [{ type: 'command', command: cmd('stop') }] }],
+      PostToolUse:  [{ hooks: [{ type: 'command', command: cmd('tool') }] }],
+      Notification: [{ hooks: [{ type: 'command', command: cmd('notification') }] }],
+    },
+  };
+  const settingsPath = path.join(dir, 'settings.json');
+  writeFileSync(settingsPath, JSON.stringify(settings));
+  // NeuroClaw HTTP MCP — agent gets memory/vault/spawn natively.
+  const mcp = {
+    mcpServers: {
+      neuroclaw: { type: 'http', url: `http://127.0.0.1:${config.dashboard.port}/mcp`, headers: { 'x-dashboard-token': config.dashboard.token } },
+    },
+  };
+  const mcpPath = path.join(dir, 'mcp.json');
+  writeFileSync(mcpPath, JSON.stringify(mcp));
+  return { settingsPath, mcpPath };
+}
+
+function sh(s: string): string { return `'${s.replace(/'/g, `'\\''`)}'`; }
+
+// Base env for the claude subprocess: strip ANTHROPIC_API_KEY so the bundled CLI
+// uses subscription OAuth (normal billing pool), not API-key billing — the whole
+// point of the interactive path. Mirrors claude-cli.ts buildChildEnv().
+function buildChildEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  return env;
+}
+
+export async function* streamClaudeInteractiveChat(
+  opts: ClaudeInteractiveOptions,
+): AsyncGenerator<string, void, void> {
+  const name   = tmuxName(opts.sessionId);
+  const secret = sessionSecret.get(opts.sessionId) ?? randomUUID();
+  sessionSecret.set(opts.sessionId, secret);
+
+  if (!(await isAlive(name))) {
+    const { settingsPath, mcpPath } = writeConfigFiles(opts.sessionId, secret);
+    const sub   = await buildAgentScopedEnv(opts.agentId, 'claude-interactive', buildChildEnv());
+    const allow = buildAllowlist(!!opts.execEnabled).join(',');
+    const launch = [
+      'claude',
+      '--session-id', claudeSessionId(opts.sessionId),
+      '--settings', sh(settingsPath),
+      '--mcp-config', sh(mcpPath),
+      '--append-system-prompt', sh(opts.systemPrompt),
+      '--model', sh(opts.model),
+      '--allowedTools', sh(allow),
+    ].join(' ');
+    await ensureSession({ name, command: launch, cwd: process.cwd(), env: sub.env });
+  }
+
+  const turn = new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(opts.sessionId);
+      reject(new Error('claude-interactive: turn timed out (no Stop hook)'));
+    }, config.claudeInteractive.turnTimeoutMs);
+    pending.set(opts.sessionId, { resolve, reject, onProgress: opts.onProgress, timer });
+  });
+
+  lastActivity.set(opts.sessionId, Date.now());
+  await sendLine(name, opts.prompt);
+  const text = await turn;
+  yield text;
+}
+
+// Called by POST /api/claude-hook after secret validation.
+export function resolveClaudeHook(sessionId: string, event: string, payload: { text?: string; tool?: string }): boolean {
+  lastActivity.set(sessionId, Date.now());
+  const p = pending.get(sessionId);
+  if (!p) return false;
+  if (event === 'stop') {
+    clearTimeout(p.timer);
+    pending.delete(sessionId);
+    p.resolve(payload.text ?? '');
+    return true;
+  }
+  if (event === 'tool')         p.onProgress?.(`${payload.tool ?? 'tool'}…`);
+  if (event === 'notification') p.onProgress?.(payload.text ?? 'waiting…');
+  return true;
+}
+
+export function verifyHookSecret(sessionId: string, secret: string): boolean {
+  const expected = sessionSecret.get(sessionId);
+  return !!expected && expected === secret;
+}
+
+export function killInteractiveSession(sessionId: string): void {
+  const p = pending.get(sessionId);
+  if (p) { clearTimeout(p.timer); pending.delete(sessionId); }
+  sessionSecret.delete(sessionId);
+  lastActivity.delete(sessionId);
+  void killSession(tmuxName(sessionId));
+}
+
+export async function reapInteractiveSessions(): Promise<void> {
+  const { listNcSessions } = await import('../system/claude-tmux');
+  const now = Date.now();
+  for (const name of await listNcSessions()) {
+    const sid    = name.replace(/^nc-/, '');
+    const last   = lastActivity.get(sid) ?? 0;
+    const idleMs = now - last;
+    if (last === 0 /* orphan from a prior process */ ||
+        idleMs > config.claudeInteractive.idleReapMin * 60_000 ||
+        idleMs > config.claudeInteractive.maxSessionMs) {
+      logger.info('claude-interactive: reaping session', { name, idleMs, orphan: last === 0 });
+      killInteractiveSession(sid);
+    }
+  }
+}
