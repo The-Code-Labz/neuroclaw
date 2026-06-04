@@ -1017,6 +1017,29 @@ async function chatStreamClaudeCli(
   let realInputTokens:  number | null = null;
   let realOutputTokens: number | null = null;
 
+  if (agentRecord?.provider === 'claude-interactive') {
+    // Interactive tmux REPL path (normal-pool billing). Reuses the finalSystemPrompt
+    // + model built above for parity with the SDK path; the shared persistence/
+    // finalize code below is unchanged. No SDK retry loop — a stuck turn fails via
+    // the provider's own turn timeout.
+    if (!config.claudeInteractive.enabled) {
+      await onChunk('*(The `claude-interactive` provider is disabled — set CLAUDE_INTERACTIVE_ENABLED=true.)*');
+    } else {
+      const { streamClaudeInteractiveChat } = await import('../providers/claude-interactive');
+      for await (const chunk of streamClaudeInteractiveChat({
+        prompt:       userMessage,
+        systemPrompt: finalSystemPrompt,
+        sessionId,
+        model,
+        agentId:      agentId ?? '',
+        execEnabled:  !!agentRecord?.exec_enabled,
+        onProgress:   (label) => _onMeta?.({ type: 'mcp_call_start', tool: label } as MetaEvent),
+      })) {
+        await onChunk(chunk);
+        textAccum += chunk;
+      }
+    }
+  } else {
   while (true) {
     try {
       textAccum = '';
@@ -1076,6 +1099,7 @@ async function chatStreamClaudeCli(
       }
       throw err;
     }
+  }
   }
 
   // Detect Claude CLI error surfaced as reply text instead of a thrown error.
@@ -1595,7 +1619,7 @@ export async function chatStream(
   // Anthropic (subscription OAuth) and claude-gateway (LiteLLM /v1/messages,
   // any model) both run the Claude Agent SDK loop. chatStreamClaudeCli detects
   // the gateway provider and flips the SDK env accordingly.
-  if (agentRecord?.provider === 'anthropic' || isGatewayProvider(agentRecord?.provider)) {
+  if (agentRecord?.provider === 'anthropic' || isGatewayProvider(agentRecord?.provider) || agentRecord?.provider === 'claude-interactive') {
     // Anthropic + Codex paths default to preprocess (descriptions inlined upstream),
     // so any attachments still here are bonus — Anthropic API can take them but
     // we'd need to extend the path. For now, drop with a warning if present.
