@@ -696,4 +696,17 @@ export const config = {
       serveUrl:   process.env.INNGEST_SERVE_URL?.trim()   || 'https://neuroclaw.neurolearninglabs.com/api/inngest',
     };
   },
+  get claudeInteractive() {
+    // Opt-in interactive-REPL path: drives a real `claude` session in tmux so
+    // billing draws from the normal subscription pool, not the post-2026-06-15
+    // metered Agent SDK credit pool. Additive — the Agent SDK path (claude-cli.ts)
+    // is unchanged. See docs/superpowers/specs/2026-06-03-claude-interactive-pty-design.md
+    return {
+      enabled:        process.env.CLAUDE_INTERACTIVE_ENABLED === 'true',
+      runUser:        process.env.CLAUDE_INTERACTIVE_RUN_USER?.trim() || '',
+      idleReapMin:    parseInt(process.env.CLAUDE_INTERACTIVE_IDLE_REAP_MIN    ?? '10',      10),
+      turnTimeoutMs:  parseInt(process.env.CLAUDE_INTERACTIVE_TURN_TIMEOUT_MS  ?? '600000',  10),
+      maxSessionMs:   parseInt(process.env.CLAUDE_INTERACTIVE_MAX_SESSION_MS   ?? '3600000', 10),
+    };
+  },
 };
