@@ -89,12 +89,22 @@ export async function* streamClaudeInteractiveChat(
     const { settingsPath, mcpPath } = writeConfigFiles(opts.sessionId, secret);
     const sub   = await buildAgentScopedEnv(opts.agentId, 'claude-interactive', buildChildEnv());
     const allow = buildAllowlist(!!opts.execEnabled).join(',');
+    // The persona/system prompt is large (team roster + guidance + memory +
+    // Discord context + recent transcript). Passing it inline as a CLI arg makes
+    // the whole `claude …` line exceed tmux send-keys' per-argument limit
+    // ("command too long"). Write it to a file and let the pane's shell expand
+    // `"$(cat file)"` at run time, so the send-keys argument stays tiny. The
+    // command-substitution output inside double quotes is not re-parsed, so any
+    // prompt content (quotes, $, backticks) is passed through verbatim.
+    const dir        = path.join(STATE_DIR, opts.sessionId);
+    const promptPath = path.join(dir, 'system-prompt.txt');
+    writeFileSync(promptPath, opts.systemPrompt);
     const launch = [
       'claude',
       '--session-id', claudeSessionId(opts.sessionId),
       '--settings', sh(settingsPath),
       '--mcp-config', sh(mcpPath),
-      '--append-system-prompt', sh(opts.systemPrompt),
+      '--append-system-prompt', `"$(cat ${sh(promptPath)})"`,
       '--model', sh(opts.model),
       '--allowedTools', sh(allow),
     ].join(' ');
