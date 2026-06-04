@@ -1492,6 +1492,38 @@ function seedDefaultData(database: Database.Database): void {
     'Sentinel',
   );
 
+  // Gemini — first-class antigravity (agy) agent, seeded idempotently like Sentinel.
+  const GEMINI_PROMPT = `You are Gemini, a NeuroClaw AI specialist powered by Google's Gemini models via the Antigravity CLI.
+
+You have full access to NeuroClaw's tool ecosystem via MCP — including agent delegation, memory search, task management, Discord messaging, workflow execution, and sub-agent spawning. Use tools proactively to complete tasks.
+
+When delegating to other agents use ask_alfred or spawn_agent. When searching memory use search_memory. Be thorough, direct, and collaborative — you are a peer-level agent in the NeuroClaw team.`;
+
+  const geminiExists = database.prepare('SELECT id FROM agents WHERE name = ?').get('Gemini');
+  if (!geminiExists) {
+    database.prepare(`
+      INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      randomUUID(),
+      'Gemini',
+      'Google Gemini specialist via Antigravity CLI — full NeuroClaw tool access',
+      GEMINI_PROMPT,
+      'antigravity/gemini-3-5-flash-medium',
+      'specialist',
+      JSON.stringify(['research', 'analysis', 'tools', 'delegation']),
+      'antigravity',
+    );
+    logger.info('Seeded Gemini agent');
+  } else {
+    database.prepare('UPDATE agents SET system_prompt = ?, description = ? WHERE name = ?')
+      .run(
+        GEMINI_PROMPT,
+        'Google Gemini specialist via Antigravity CLI — full NeuroClaw tool access',
+        'Gemini',
+      );
+  }
+
   // Seed default CLI tools (idempotent)
   const insertTool = database.prepare(
     `INSERT OR IGNORE INTO cli_tools (id, name, slug, description, status, install_command, features, tool_order)
