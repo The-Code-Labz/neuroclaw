@@ -13,7 +13,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'litellm', 'claude-gateway'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'kimi', 'minimax', 'litellm', 'claude-gateway'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -213,6 +213,8 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'anthropic')   return refreshAnthropic();
   if (provider === 'codex')       return refreshCodex();
   if (provider === 'kimi-api')    return refreshKimiApi();
+  if (provider === 'kimi')        return refreshNativeGateway('kimi');
+  if (provider === 'minimax')     return refreshNativeGateway('minimax');
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'venice')      return refreshVenice();
   if (provider === 'ollama')      return refreshOllama();
@@ -281,6 +283,37 @@ async function refreshKimiApi(): Promise<{ added: number; updated: number; missi
   } catch (err) {
     logger.warn('model-catalog: Kimi API /v1/models failed', { error: (err as Error).message });
     return { added: 0, updated: 0, missing: 0 };
+  }
+}
+
+// Native Anthropic-endpoint gateways (provider='kimi' / 'minimax') — the Claude
+// SDK drives these at each vendor's OWN /v1/messages endpoint. They each expose an
+// Anthropic-style /v1/models listing ({data:[{id}]}); pull from it so the agent
+// editor shows THEIR models, not VoidAI's. Billed via the user's subscription key,
+// so subscriptionProvider=true (tokens tracked, cost $0). Falls back to the single
+// configured default model if the listing is unreachable.
+async function refreshNativeGateway(provider: 'kimi' | 'minimax'): Promise<{ added: number; updated: number; missing: number }> {
+  const gw = config.claude.gateways[provider];
+  if (!gw.baseURL || !gw.apiKey) return { added: 0, updated: 0, missing: 0 };
+  const fallback = [gw.model].filter(Boolean);
+  const url = `${gw.baseURL.replace(/\/+$/, '')}/v1/models`;
+  try {
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${gw.apiKey}` },
+      signal:  AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      logger.warn(`model-catalog: ${provider} /v1/models failed`, { status: res.status });
+      return upsertSeen(provider, fallback, true);
+    }
+    const data = await res.json() as { data?: Array<{ id?: string; model?: string }> };
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const modelIds = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
+    if (modelIds.length === 0) return upsertSeen(provider, fallback, true);
+    return upsertSeen(provider, modelIds, true /* subscription */);
+  } catch (err) {
+    logger.warn(`model-catalog: ${provider} refresh failed`, { error: (err as Error).message });
+    return upsertSeen(provider, fallback, true);
   }
 }
 
@@ -624,6 +657,8 @@ export function stopCatalogRefresh(): void {
 async function runAll(): Promise<void> {
   for (const provider of MODEL_PROVIDERS) {
     if (provider === 'voidai'  && !config.voidai.apiKey)   continue;
+    if (provider === 'kimi'    && !config.claude.gateways.kimi.apiKey)    continue;
+    if (provider === 'minimax' && !config.claude.gateways.minimax.apiKey) continue;
     if (provider === 'ollama'  && !config.ollama.enabled)   continue;
     if (provider === 'litellm' && !config.litellm.enabled)  continue;
     if (provider === 'claude-gateway' && !config.litellm.enabled) continue;

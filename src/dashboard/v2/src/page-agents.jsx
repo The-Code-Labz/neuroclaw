@@ -105,6 +105,16 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     { model_id: 'kimi-k2',        tier: 'high', provider: 'kimi-api', is_available: true },
     { model_id: 'kimi-k2-5',      tier: 'high', provider: 'kimi-api', is_available: true },
   ]);
+  // Native Anthropic-endpoint gateways — their OWN models (pulled from each
+  // vendor's /v1/models via the catalog), NOT VoidAI's. Seeded with the configured
+  // defaults so the picker isn't empty before the first catalog fetch lands.
+  const [kimiModels,       setKimiModels]        = React.useState([
+    { model_id: 'kimi-for-coding', tier: 'high', provider: 'kimi', is_available: true },
+  ]);
+  const [minimaxModels,    setMinimaxModels]     = React.useState([
+    { model_id: 'MiniMax-M3',   tier: 'high', provider: 'minimax', is_available: true },
+    { model_id: 'MiniMax-M2.7', tier: 'high', provider: 'minimax', is_available: true },
+  ]);
   const [opencodeModels,   setOpencodeModels]    = React.useState([]);
   const [litellmModels,    setLitellmModels]     = React.useState([]);
   // claude-gateway: only the LiteLLM models that actually work on the Anthropic
@@ -143,7 +153,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw] = await Promise.all([
+      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -157,6 +167,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         window.NC_API.get('/api/models?provider=kimi-api').catch(() => []),
         window.NC_API.get('/api/models?provider=litellm').catch(() => []),
         window.NC_API.get('/api/models?provider=claude-gateway').catch(() => []),
+        window.NC_API.get('/api/models?provider=kimi').catch(() => []),
+        window.NC_API.get('/api/models?provider=minimax').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
@@ -167,6 +179,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       if (Array.isArray(kma) && kma.length > 0) setKimiApiModels(kma);
       if (Array.isArray(ll)  && ll.length  > 0) setLitellmModels(ll);
       setGatewayModels(Array.isArray(gw) ? gw : []);
+      if (Array.isArray(km) && km.length > 0) setKimiModels(km);
+      if (Array.isArray(mm) && mm.length > 0) setMinimaxModels(mm);
 
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
@@ -285,6 +299,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                       : provider === 'openrouter'  ? 'openrouter'
                       : provider === 'venice'      ? 'venice'
                       : provider === 'kimi-api'    ? 'kimi-api'
+                      : provider === 'kimi'        ? 'kimi'
+                      : provider === 'minimax'     ? 'minimax'
                       : provider === 'litellm'     ? 'litellm'
                       :                              'voidai';
     setModelsLoading(true);
@@ -304,6 +320,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'ollama'      ? ollamaModels
                             : provider === 'hermes'      ? hermesModels
                             : provider === 'kimi-api'    ? kimiApiModels
+                            : provider === 'kimi'        ? kimiModels
+                            : provider === 'minimax'     ? minimaxModels
                             : provider === 'litellm'     ? litellmModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'      ? 'Anthropic'
@@ -315,6 +333,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'ollama'      ? 'Ollama'
                             : provider === 'hermes'      ? 'Hermes/Grok'
                             : provider === 'kimi-api'    ? 'Kimi Code API'
+                            : provider === 'kimi'        ? 'Kimi (native)'
+                            : provider === 'minimax'     ? 'MiniMax (native)'
                             : provider === 'litellm'     ? 'LiteLLM'
                             :                              'VoidAI';
 
