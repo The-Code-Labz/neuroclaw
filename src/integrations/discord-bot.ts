@@ -338,6 +338,23 @@ interface PendingImageEntry {
 const sessionPendingImages = new Map<string, PendingImageEntry>();
 const PENDING_IMAGE_TTL_MS = 30 * 60 * 1000;
 
+// ── Per-session document carryover ──────────────────────────────────────────
+// Same idea as image carryover, but for binary documents (PDF/DOCX/EPUB/HTML)
+// and storing the already-downloaded BYTES rather than the Discord CDN URL.
+// Discord messages are stateless: when a user uploads a PDF and then sends a
+// text-only follow-up ("make it concise", "remove the dashes"), msg.attachments
+// is empty on that turn, so the agent lost the document entirely and bluffed
+// "the link expired, re-upload it." We cache the fetched bytes per session and
+// re-feed them on follow-up turns. Bytes (not URL) means an expired signed CDN
+// link can never break the follow-up. The attachment-registry dedups by content
+// hash, so re-feeding the same PDF reuses its server-side parse (no re-parse).
+interface PendingDocEntry {
+  documents: FetchedDocument[];
+  storedAt:  number;
+}
+const sessionPendingDocuments = new Map<string, PendingDocEntry>();
+const PENDING_DOC_TTL_MS = 30 * 60 * 1000;
+
 function isDuplicateMessage(botId: string, messageId: string): boolean {
   let seen = seenMessageIds.get(botId);
   if (!seen) { seen = new Set(); seenMessageIds.set(botId, seen); }
@@ -1081,6 +1098,29 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     } else if (pending) {
       // TTL expired — drop the stale entry
       sessionPendingImages.delete(sessionId);
+    }
+  }
+
+  // Document carryover: mirror the image logic above. If this turn carried
+  // documents, cache their bytes for later text-only turns; otherwise re-inject
+  // a recent cached set so the agent keeps the document context on follow-ups
+  // without the user re-uploading. We cache BYTES (not the Discord CDN URL), so
+  // an expired signed link can't break the follow-up — the exact failure the
+  // user hit. The registry dedups by content hash, so re-feeding is cheap.
+  if (documents.length > 0) {
+    sessionPendingDocuments.set(sessionId, { documents, storedAt: Date.now() });
+  } else {
+    const pendingDocs = sessionPendingDocuments.get(sessionId);
+    if (pendingDocs && Date.now() - pendingDocs.storedAt <= PENDING_DOC_TTL_MS) {
+      documents = pendingDocs.documents;
+      const names = documents.map(d => d.name).join(', ');
+      const note = `[Attached document${documents.length === 1 ? '' : 's'} (from earlier in this conversation): ${names}]`;
+      text = text ? `${text}\n\n${note}` : note;
+      logger.debug('discord-bot: injecting document(s) from previous turn', {
+        sessionId, botId: bot.row.id, count: documents.length,
+      });
+    } else if (pendingDocs) {
+      sessionPendingDocuments.delete(sessionId);
     }
   }
 

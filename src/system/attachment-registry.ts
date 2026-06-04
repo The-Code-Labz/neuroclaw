@@ -24,7 +24,7 @@
 // survive multi-turn tool dances but short enough not to leak. We also cap
 // total bytes per session.
 
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { logger } from '../utils/logger';
@@ -89,6 +89,7 @@ export interface AttachmentRecord {
   size:      number;       // bytes (decoded)
   base64:    string;       // raw base64, no data-URI prefix
   createdAt: number;
+  contentHash?: string;    // sha256 of the cleaned base64 — used for per-session dedup
   diskPath?: string;       // set when disk mirror is enabled — absolute path on host
   // ── eager parse fields (set by parseAttachment()) ────────────────────────
   parsedContent?: {
@@ -118,19 +119,43 @@ const MAX_BYTES_PER_SES = 50 * 1024 * 1024;    // 50 MB per session
 const store = new Map<string, AttachmentRecord>();
 // sessionId → Set<id>  (for cleanup + size accounting)
 const bySession = new Map<string, Set<string>>();
+// `${sessionId}::${sha256}` → id  (per-session content dedup — lets the Discord
+// document carryover re-feed the same bytes on follow-up turns without
+// re-registering and re-parsing the same (possibly large) PDF every turn).
+const bySessionHash = new Map<string, string>();
+
+function dedupKey(sessionId: string, hash: string): string {
+  return `${sessionId}::${hash}`;
+}
+
+function forgetRecord(id: string, rec: AttachmentRecord): void {
+  store.delete(id);
+  const set = bySession.get(rec.sessionId);
+  if (set) {
+    set.delete(id);
+    if (set.size === 0) bySession.delete(rec.sessionId);
+  }
+  if (rec.contentHash) bySessionHash.delete(dedupKey(rec.sessionId, rec.contentHash));
+}
 
 function sweep(): void {
   const cutoff = Date.now() - RETENTION_MS;
   for (const [id, rec] of store) {
-    if (rec.createdAt < cutoff) {
-      store.delete(id);
-      const set = bySession.get(rec.sessionId);
-      if (set) {
-        set.delete(id);
-        if (set.size === 0) bySession.delete(rec.sessionId);
-      }
-    }
+    if (rec.createdAt < cutoff) forgetRecord(id, rec);
   }
+}
+
+function recordToDescriptor(rec: AttachmentRecord): AttachmentDescriptor {
+  return {
+    id:         rec.id,
+    name:       rec.name,
+    mime:       rec.mime,
+    size:       rec.size,
+    diskPath:   rec.diskPath,
+    isLarge:    rec.size >= LARGE_FILE_THRESHOLD,
+    isParsed:   !!rec.parsedContent,
+    parseError: rec.parseError,
+  };
 }
 
 function sessionBytes(sessionId: string): number {
@@ -223,13 +248,30 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     return { ok: false, error: 'data does not look like valid base64' };
   }
 
+  const clean = base64.replace(/\s+/g, '');
   let size: number;
   try {
-    size = Buffer.byteLength(Buffer.from(base64.replace(/\s+/g, ''), 'base64'));
+    size = Buffer.byteLength(Buffer.from(clean, 'base64'));
   } catch (err) {
     return { ok: false, error: `base64 decode failed: ${(err as Error).message}` };
   }
   if (size === 0) return { ok: false, error: 'attachment is empty' };
+
+  // Per-session content dedup: if these exact bytes were already registered for
+  // this session (and haven't expired), reuse that record — refresh its TTL and
+  // return its descriptor (incl. any parse already done). This makes the Discord
+  // document carryover cheap: re-feeding the same PDF on every follow-up turn
+  // doesn't re-register or re-parse it.
+  const contentHash = createHash('sha256').update(clean).digest('hex');
+  const priorId = bySessionHash.get(dedupKey(input.sessionId, contentHash));
+  if (priorId) {
+    const prior = store.get(priorId);
+    if (prior) {
+      prior.createdAt = Date.now();   // refresh TTL — keep it alive for the conversation
+      return { ok: true, descriptor: recordToDescriptor(prior) };
+    }
+    bySessionHash.delete(dedupKey(input.sessionId, contentHash));
+  }
 
   const existing = sessionBytes(input.sessionId);
   if (existing + size > MAX_BYTES_PER_SES) {
@@ -247,11 +289,13 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     name:      input.name,
     mime,
     size,
-    base64:    base64.replace(/\s+/g, ''),
+    base64:    clean,
     createdAt: Date.now(),
+    contentHash,
   };
 
   store.set(id, rec);
+  bySessionHash.set(dedupKey(input.sessionId, contentHash), id);
   let set = bySession.get(input.sessionId);
   if (!set) { set = new Set(); bySession.set(input.sessionId, set); }
   set.add(id);
@@ -371,7 +415,11 @@ export function listAttachments(sessionId: string): AttachmentDescriptor[] {
 export function clearSessionAttachments(sessionId: string): void {
   const set = bySession.get(sessionId);
   if (!set) return;
-  for (const id of set) store.delete(id);
+  for (const id of set) {
+    const rec = store.get(id);
+    if (rec?.contentHash) bySessionHash.delete(dedupKey(sessionId, rec.contentHash));
+    store.delete(id);
+  }
   bySession.delete(sessionId);
 }
 
