@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
-import { writeFileSync, mkdirSync } from 'fs';
+import { writeFileSync, mkdirSync, existsSync, readdirSync } from 'fs';
+import os from 'os';
 import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -35,6 +36,24 @@ function tmuxName(sessionId: string): string { return `nc-${sessionId}`; }
 // Deterministic claude --session-id from the NeuroClaw session id (stable across restarts).
 function claudeSessionId(sessionId: string): string {
   return /^[0-9a-f-]{36}$/i.test(sessionId) ? sessionId : randomUUID();
+}
+
+// claude persists each session's transcript at
+// ~/.claude/projects/<cwd-slug>/<sessionId>.jsonl. `--session-id` is strict
+// CREATE — it errors "Session ID ... is already in use" if the session already
+// exists (e.g. on the 2nd+ turn, or after a tmux-pane reap, or across a
+// dashboard restart). So we must `--resume` an existing session and only
+// `--session-id` a brand-new one. Glob across project dirs to avoid depending
+// on the exact cwd-slug format.
+function claudeSessionExistsOnDisk(cid: string): boolean {
+  try {
+    const projectsDir = path.join(os.homedir(), '.claude', 'projects');
+    if (!existsSync(projectsDir)) return false;
+    for (const d of readdirSync(projectsDir)) {
+      if (existsSync(path.join(projectsDir, d, `${cid}.jsonl`))) return true;
+    }
+  } catch { /* fall through → treat as new */ }
+  return false;
 }
 
 function buildAllowlist(execEnabled: boolean): string[] {
@@ -122,9 +141,16 @@ export async function* streamClaudeInteractiveChat(
         agentId: opts.agentId, configuredModel: opts.model,
       });
     }
+    // Resume an already-persisted session; create only if brand-new. Using
+    // --session-id on an existing id errors "already in use" → claude exits →
+    // "did not reach ready state". --resume reattaches and keeps native context.
+    const cid = claudeSessionId(opts.sessionId);
+    const sessionFlags = claudeSessionExistsOnDisk(cid)
+      ? ['--resume', cid]
+      : ['--session-id', cid];
     const launch = [
       'claude',
-      '--session-id', claudeSessionId(opts.sessionId),
+      ...sessionFlags,
       '--settings', sh(settingsPath),
       '--mcp-config', sh(mcpPath),
       '--append-system-prompt', `"$(cat ${sh(promptPath)})"`,
