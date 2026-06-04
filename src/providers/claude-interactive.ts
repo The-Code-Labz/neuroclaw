@@ -85,6 +85,14 @@ export async function* streamClaudeInteractiveChat(
   const secret = sessionSecret.get(opts.sessionId) ?? randomUUID();
   sessionSecret.set(opts.sessionId, secret);
 
+  // Mark the session active at the VERY START of the turn — before the
+  // (up-to-45s) ensureSession spawn. Otherwise lastActivity stays unset (0)
+  // during the spawn window and the reaper's `last === 0` orphan branch kills
+  // the session mid-spawn, so ensureSession then polls a dead pane until it
+  // throws "did not reach ready state". (This was the real cause of the Discord
+  // session timeouts; setting it only after ensureSession was too late.)
+  lastActivity.set(opts.sessionId, Date.now());
+
   if (!(await isAlive(name))) {
     const { settingsPath, mcpPath } = writeConfigFiles(opts.sessionId, secret);
     const sub   = await buildAgentScopedEnv(opts.agentId, 'claude-interactive', buildChildEnv());
@@ -183,6 +191,10 @@ export async function reapInteractiveSessions(): Promise<void> {
   const now = Date.now();
   for (const name of await listNcSessions()) {
     const sid    = name.replace(/^nc-/, '');
+    // Never reap a session with a turn in flight — even a long spawn/turn that
+    // hasn't refreshed lastActivity yet. Defense-in-depth alongside the
+    // turn-start lastActivity stamp.
+    if (pending.has(sid)) continue;
     const last   = lastActivity.get(sid) ?? 0;
     const idleMs = now - last;
     if (last === 0 /* orphan from a prior process */ ||
