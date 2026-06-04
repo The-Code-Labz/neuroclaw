@@ -107,13 +107,19 @@ function paramHint(toolName: string, schema: z.ZodType): string {
 
 export async function handleSearchTools(
   { query, limit = 10 }: z.infer<typeof searchToolsSchema>,
-  _ctx: ToolContext,
+  ctx: ToolContext,
 ): Promise<unknown> {
   const q = query.toLowerCase();
   // Gather candidates from all three sources before applying the limit so that
   // agent__ and Composio tools are never starved by a large static-registry match set.
+  // Respect each static tool's gate so we never surface a tool the calling agent
+  // cannot actually invoke (e.g. bash_run/fs_* to a non-exec agent, browser tools
+  // when disabled) — otherwise the model finds it here, calls it, and gets a
+  // gate-denied error, wasting a turn.
   const candidates: Array<{ name: string; description: string }> = [
-    ...getAllTools().map(t => ({ name: t.name, description: t.description })),
+    ...getAllTools()
+      .filter(t => !t.gate || t.gate(ctx).allowed)
+      .map(t => ({ name: t.name, description: t.description })),
     ...getMcpBackedAgentTools().map(t => ({ name: t.name, description: t.description })),
     ...getCachedComposioToolSummaries(),
   ];

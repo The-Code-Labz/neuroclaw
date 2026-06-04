@@ -916,8 +916,14 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
 
   // ── exec (gated per-agent) ──────────────────────────────────────────────
+  // core:true so exec_enabled agents see these upfront on the OpenAI backbone /
+  // Codex / in-process-MCP planes (none have native shell tools). The gateExec
+  // filter in visibleCoreTools keeps them hidden from non-exec agents, so the
+  // common-case tool payload stays small. (Claude agents also get the native
+  // Bash/Read/Write/Edit built-ins via claude-cli.ts.)
   {
     name:        'bash_run',
+    core:        true,
     description: 'Run a shell command on the host. Returns stdout, stderr, exit code, duration. Output is byte-capped; some destructive patterns are hard-blocked.',
     schema:      S.bashRunSchema,
     shape:       S.bashRunShape,
@@ -948,6 +954,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'fs_read',
+    core:        true,
     description: 'Read the contents of a file on the host. Output is byte-capped; truncated if too large.',
     schema:      S.fsReadSchema,
     shape:       S.fsReadShape,
@@ -956,6 +963,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'fs_write',
+    core:        true,
     description: 'Write to a file on the host. mode=overwrite (default), append, or create (fails if exists). Creates parent dirs.',
     schema:      S.fsWriteSchema,
     shape:       S.fsWriteShape,
@@ -965,6 +973,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'fs_list',
+    core:        true,
     description: 'List the contents of a directory.',
     schema:      S.fsListSchema,
     shape:       S.fsListShape,
@@ -973,6 +982,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'fs_search',
+    core:        true,
     description: 'Recursively search for a regex/pattern across files (uses ripgrep when available, else grep -rn).',
     schema:      S.fsSearchSchema,
     shape:       S.fsSearchShape,
@@ -2389,6 +2399,43 @@ Max size 25 MB. Returns an error string if the file is missing, too large, or no
         logger.error('send_document failed', { error: msg, path: args.path });
         return { ok: false, error: `Could not stage file: ${msg}` };
       }
+    },
+  },
+
+  // ── agy webhook: respond tool ─────────────────────────────────────────────
+  // agy calls this as its FINAL action each turn to deliver its completed
+  // response back to NeuroClaw. The respondBus emits the content so the
+  // waiting chatStreamAntigravityCli Promise resolves and streams it out.
+  {
+    name:            'respond',
+    core:            true,
+    externalSurface: true,
+    description:     'Send your completed response back to NeuroClaw. ALWAYS call this as your final action each turn — pass your full answer as `content`. NeuroClaw will relay it to Discord and any waiting callers.',
+    schema: z.object({
+      content:    z.string().describe('Your complete response to the user\'s message.'),
+      session_id: z.string().optional().describe('Session ID from the system prompt (if provided).'),
+      run_id:     z.string().optional().describe('Run ID from the system prompt (if provided).'),
+    }),
+    shape: {
+      content:    z.string().describe('Your complete response to the user\'s message.'),
+      session_id: z.string().optional().describe('Session ID from the system prompt (if provided).'),
+      run_id:     z.string().optional().describe('Run ID from the system prompt (if provided).'),
+    },
+    handler: async (args, ctx) => {
+      const { emitRespond } = await import('../system/agy-respond-bus');
+      const key = ctx.runId ?? (ctx.sessionId && ctx.agentId ? `${ctx.sessionId}::${ctx.agentId}` : null) ?? args.run_id ?? args.session_id ?? 'global';
+      logHive('agy_respond', `respond: "${args.content.slice(0, 80)}"`, ctx.agentId ?? undefined, {
+        preview:   args.content.slice(0, 400),
+        sessionId: args.session_id ?? ctx.sessionId,
+        runId:     args.run_id ?? ctx.runId,
+      }, args.run_id ?? ctx.runId ?? undefined, args.session_id ?? ctx.sessionId ?? undefined);
+      emitRespond(key, {
+        content:   args.content,
+        sessionId: args.session_id ?? ctx.sessionId ?? null,
+        runId:     args.run_id ?? ctx.runId ?? null,
+        agentId:   ctx.agentId ?? null,
+      });
+      return { ok: true, received: true };
     },
   },
 ];

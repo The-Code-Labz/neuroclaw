@@ -193,12 +193,19 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       }
     }
     const hasMcpServers = Object.keys(mcpServers).length > 0;
-    // Pre-approve all mounted MCP tools so they don't trigger the permission
-    // prompt. Any server added via the dashboard or composio is included
-    // automatically. Bash/Read/Write/etc still go through the standard flow.
-    const allowedTools = hasMcpServers
-      ? Object.keys(mcpServers).map(k => `mcp__${k}__*`)
-      : undefined;
+    // Pre-approve everything we deliberately offer. This process is headless —
+    // there is no interactive permission prompt and no canUseTool handler, and
+    // settingSources is [] (no on-disk allow rules) — so the SDK's default
+    // permission mode DENIES any tool that is "available" but not in
+    // allowedTools. That silently killed Bash/Write/Edit for exec_enabled
+    // agents (they were offered via `tools` but never auto-approved). Approve:
+    //   - mcp__<server>__*  : every mounted MCP server's tools (dashboard/composio)
+    //   - the built-in tools we enabled above (Bash/Read/Write/Edit/Grep/Glob)
+    const allowedToolPatterns = [
+      ...Object.keys(mcpServers).map(k => `mcp__${k}__*`),
+      ...tools,
+    ];
+    const allowedTools = allowedToolPatterns.length > 0 ? allowedToolPatterns : undefined;
     // Inject the agent's full scoped broker secret set into the Claude Agent
     // SDK child env, and prepare a scrubber for the streamed deltas.
     const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
