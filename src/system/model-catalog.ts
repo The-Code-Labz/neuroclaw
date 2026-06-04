@@ -13,7 +13,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'kimi', 'minimax', 'litellm', 'claude-gateway'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -215,6 +215,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'kimi-api')    return refreshKimiApi();
   if (provider === 'kimi')        return refreshNativeGateway('kimi');
   if (provider === 'minimax')     return refreshNativeGateway('minimax');
+  if (provider === 'claude-interactive') return refreshClaudeInteractive();
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'venice')      return refreshVenice();
   if (provider === 'ollama')      return refreshOllama();
@@ -260,6 +261,14 @@ async function refreshAnthropic(): Promise<{ added: number; updated: number; mis
     logger.warn('model-catalog: Anthropic models.list failed', { error: (err as Error).message });
     return upsertSeen('anthropic', ['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001']);
   }
+}
+
+async function refreshClaudeInteractive(): Promise<{ added: number; updated: number; missing: number }> {
+  if (!config.claudeInteractive.enabled) return { added: 0, updated: 0, missing: 0 };
+  const { fetchClaudeCliModels } = await import('../providers/claude-cli');
+  const ids = fetchClaudeCliModels();
+  if (ids.length === 0) return upsertSeen('claude-interactive', ['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-haiku-4-5-20251001'], true);
+  return upsertSeen('claude-interactive', ids, true /* subscription */);
 }
 
 async function refreshCodex(): Promise<{ added: number; updated: number; missing: number }> {
@@ -659,6 +668,7 @@ async function runAll(): Promise<void> {
     if (provider === 'voidai'  && !config.voidai.apiKey)   continue;
     if (provider === 'kimi'    && !config.claude.gateways.kimi.apiKey)    continue;
     if (provider === 'minimax' && !config.claude.gateways.minimax.apiKey) continue;
+    if (provider === 'claude-interactive' && !config.claudeInteractive.enabled) continue;
     if (provider === 'ollama'  && !config.ollama.enabled)   continue;
     if (provider === 'litellm' && !config.litellm.enabled)  continue;
     if (provider === 'claude-gateway' && !config.litellm.enabled) continue;

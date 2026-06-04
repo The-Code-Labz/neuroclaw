@@ -115,6 +115,10 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     { model_id: 'MiniMax-M3',   tier: 'high', provider: 'minimax', is_available: true },
     { model_id: 'MiniMax-M2.7', tier: 'high', provider: 'minimax', is_available: true },
   ]);
+  const [interactiveModels, setInteractiveModels] = React.useState([
+    { model_id: 'claude-sonnet-4-6', tier: 'high', provider: 'claude-interactive', is_available: true },
+    { model_id: 'claude-opus-4-7',   tier: 'high', provider: 'claude-interactive', is_available: true },
+  ]);
   const [opencodeModels,   setOpencodeModels]    = React.useState([]);
   const [litellmModels,    setLitellmModels]     = React.useState([]);
   // claude-gateway: only the LiteLLM models that actually work on the Anthropic
@@ -153,7 +157,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm] = await Promise.all([
+      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm, ci] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -169,6 +173,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         window.NC_API.get('/api/models?provider=claude-gateway').catch(() => []),
         window.NC_API.get('/api/models?provider=kimi').catch(() => []),
         window.NC_API.get('/api/models?provider=minimax').catch(() => []),
+        window.NC_API.get('/api/models?provider=claude-interactive').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
@@ -181,6 +186,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setGatewayModels(Array.isArray(gw) ? gw : []);
       if (Array.isArray(km) && km.length > 0) setKimiModels(km);
       if (Array.isArray(mm) && mm.length > 0) setMinimaxModels(mm);
+      if (Array.isArray(ci) && ci.length > 0) setInteractiveModels(ci);
 
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
@@ -301,6 +307,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                       : provider === 'kimi-api'    ? 'kimi-api'
                       : provider === 'kimi'        ? 'kimi'
                       : provider === 'minimax'     ? 'minimax'
+                      : provider === 'claude-interactive' ? 'claude-interactive'
                       : provider === 'litellm'     ? 'litellm'
                       :                              'voidai';
     setModelsLoading(true);
@@ -322,6 +329,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'kimi-api'    ? kimiApiModels
                             : provider === 'kimi'        ? kimiModels
                             : provider === 'minimax'     ? minimaxModels
+                            : provider === 'claude-interactive' ? interactiveModels
                             : provider === 'litellm'     ? litellmModels
                             :                              voidaiModels;
   const activeProviderLabel = provider === 'anthropic'      ? 'Anthropic'
@@ -335,6 +343,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'kimi-api'    ? 'Kimi Code API'
                             : provider === 'kimi'        ? 'Kimi (native)'
                             : provider === 'minimax'     ? 'MiniMax (native)'
+                            : provider === 'claude-interactive' ? 'Claude (interactive)'
                             : provider === 'litellm'     ? 'LiteLLM'
                             :                              'VoidAI';
 
@@ -451,7 +460,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="claude-interactive">Claude (interactive / tmux REPL)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
