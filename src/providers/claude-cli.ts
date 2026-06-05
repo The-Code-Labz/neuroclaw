@@ -9,7 +9,7 @@ import { getComposioMcp, parseAgentToolkits } from '../composio/client';
 import { config as appConfig } from '../config';
 import { getAgentById } from '../db';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
-import { createStreamScrubber } from '../broker/scrubber';
+import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 
 function resolveCliBinary(): string | undefined {
   const cmd = config.claude.cliCommand;
@@ -140,7 +140,103 @@ export async function* streamClaudeCliChat(
 
 async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, void> {
   const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), config.claude.timeoutMs);
+  // Diagnostic instrumentation (claude-cli-abort-probe): the Agent SDK reports
+  // every abort — our 900s timer, an internal SDK abort, or the subprocess
+  // dying — as the same opaque "aborted by user". To tell those apart we track
+  // elapsed time, whether OUR timer fired, and a scrubbed tail of the
+  // subprocess's stderr (where MCP-connect failures and boot errors surface).
+  const startedAt = Date.now();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; abort.abort(); }, config.claude.timeoutMs);
+
+  // Stall watchdog: if no SDK message arrives for STALL_WARN_MS, log a warning
+  // naming the in-flight tool — so we see a hang the moment it happens instead
+  // of waiting the full timeout. Fires at most once per distinct stall.
+  const STALL_WARN_MS = 120_000;
+  let warnedThisStall = false;
+
+  // Scrubbed ring buffer of recent subprocess stderr, capped so a chatty
+  // process can't grow it unbounded. Logged only on the failure path.
+  const STDERR_CAP = 8192;
+  const stderrBuf: string[] = [];
+  let stderrBytes = 0;
+  let scrubSecrets: Record<string, string> = {};
+  const captureStderr = (data: string) => {
+    if (!data) return;
+    stderrBuf.push(data);
+    stderrBytes += data.length;
+    while (stderrBytes > STDERR_CAP && stderrBuf.length > 1) {
+      stderrBytes -= stderrBuf.shift()!.length;
+    }
+  };
+  const stderrTail = (): string =>
+    scrubOutput(stderrBuf.join('').slice(-STDERR_CAP), scrubSecrets).scrubbed.trim();
+
+  // Activity tracking — distinguishes a HUNG turn (no SDK messages for minutes,
+  // usually a tool call that never returns) from a RUNAWAY loop (messages keep
+  // flowing, turns never converge). lastTool names the suspected culprit when
+  // the stall happens right after a tool call with no result coming back.
+  let lastMsgAt = startedAt;
+  let msgCount = 0;
+  let assistantCount = 0;
+  let toolUseCount = 0;
+  let lastTool: string | null = null;       // most recent tool the model invoked
+  let lastToolAt = 0;                        // when that tool_use was emitted
+  let pendingTool: string | null = null;     // tool_use seen but no result yet
+  let pendingToolInput: string | null = null; // scrubbed preview of the stuck call's args
+  const trackActivity = (msg: SDKMessage) => {
+    lastMsgAt = Date.now();
+    warnedThisStall = false;   // activity resumed — re-arm the stall warning
+    msgCount++;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const m: any = msg;
+    if (m.type === 'assistant' && Array.isArray(m.message?.content)) {
+      assistantCount++;
+      for (const block of m.message.content) {
+        if (block?.type === 'tool_use') {
+          toolUseCount++;
+          lastTool = String(block.name ?? '(unnamed)');
+          lastToolAt = lastMsgAt;
+          pendingTool = lastTool;
+          // Scrubbed, truncated preview of the call's args — for Bash this is
+          // the command string, naming exactly what stalled the turn.
+          try {
+            const raw = typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? {});
+            pendingToolInput = scrubOutput(raw.slice(0, 400), scrubSecrets).scrubbed;
+          } catch { pendingToolInput = null; }
+        }
+      }
+    } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
+      // The SDK feeds tool results back as a user message — clear the pending
+      // marker so a tool that DID return isn't blamed for the stall.
+      if (m.message.content.some((b: { type?: string }) => b?.type === 'tool_result')) {
+        pendingTool = null;
+        pendingToolInput = null;
+      }
+    }
+  };
+  const activitySnapshot = () => ({
+    msgCount,
+    assistantCount,
+    toolUseCount,
+    lastTool,
+    pendingTool,                                // non-null ⇒ this tool never returned
+    pendingToolInput,                           // the stuck call's args (e.g. the Bash command)
+    idleMs:          Date.now() - lastMsgAt,    // gap since last SDK message
+    sinceLastToolMs: lastToolAt ? Date.now() - lastToolAt : null,
+  });
+  const watchdog = setInterval(() => {
+    if (warnedThisStall) return;
+    if (Date.now() - lastMsgAt < STALL_WARN_MS) return;
+    warnedThisStall = true;
+    logger.warn('claude-cli: turn stalled', {
+      agentId: opts.agentId ?? null,
+      model:   opts.model,
+      gateway: opts.gateway?.baseURL ?? '(subscription)',
+      ...activitySnapshot(),
+    });
+  }, 30_000);
+  if (typeof (watchdog as { unref?: () => void }).unref === 'function') (watchdog as unknown as { unref: () => void }).unref();
 
   try {
     const cliPath = resolveCliBinary();
@@ -212,6 +308,8 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // Gateway mode wins last so its ANTHROPIC_* overrides any broker-injected key.
     const childEnv = opts.gateway ? applyGatewayEnv(sub.env, opts.gateway) : sub.env;
     const scrubber = createStreamScrubber(sub.resolved);
+    // Redact broker-resolved secrets AND the gateway key from any logged stderr.
+    scrubSecrets = { ...sub.resolved, ...(opts.gateway?.apiKey ? { GATEWAY_KEY: opts.gateway.apiKey } : {}) };
     const iter = query({
       prompt: opts.prompt,
       options: {
@@ -224,6 +322,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         tools,
         includePartialMessages:    true,
         env:                       childEnv,
+        stderr:                    captureStderr,
         abortController:           abort,
         settingSources:            [],
         ...(hasMcpServers ? { mcpServers } : {}),
@@ -233,21 +332,45 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     });
 
     for await (const msg of iter as AsyncIterable<SDKMessage>) {
+      trackActivity(msg);
       const chunk = extractTextChunk(msg);
       if (chunk) {
         const safe = scrubber.push(chunk);
         if (safe) yield safe;
       }
 
-      // Terminal result message — extract real usage + cost.
-      if (msg.type === 'result' && opts.onUsage) {
+      // Terminal result message — extract real usage + cost, and log the full
+      // structured diagnostics so a non-success terminal state tells us WHY
+      // (subtype / errors[] / stop_reason / permission_denials / api_error).
+      if (msg.type === 'result') {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const m: any = msg;
-        opts.onUsage({
-          input_tokens:   m.usage?.input_tokens,
-          output_tokens:  m.usage?.output_tokens,
-          total_cost_usd: m.total_cost_usd,
-        });
+        if (opts.onUsage) {
+          opts.onUsage({
+            input_tokens:   m.usage?.input_tokens,
+            output_tokens:  m.usage?.output_tokens,
+            total_cost_usd: m.total_cost_usd,
+          });
+        }
+        const diag = {
+          agentId:           opts.agentId ?? null,
+          model:             opts.model,
+          gateway:           opts.gateway?.baseURL ?? '(subscription)',
+          subtype:           m.subtype,
+          is_error:          m.is_error,
+          stop_reason:       m.stop_reason ?? null,
+          api_error_status:  m.api_error_status ?? null,
+          num_turns:         m.num_turns,
+          duration_ms:       m.duration_ms,
+          permission_denials: Array.isArray(m.permission_denials) ? m.permission_denials.length : 0,
+          terminal_reason:   m.terminal_reason ?? null,
+          errors:            Array.isArray(m.errors) ? m.errors.slice(0, 5) : undefined,
+        };
+        if (m.subtype && m.subtype !== 'success') {
+          logger.warn('claude-cli: terminal result (non-success)', { ...diag, stderrTail: stderrTail(), ...activitySnapshot() });
+        } else {
+          logger.debug('claude-cli: terminal result', diag);
+        }
       }
 
       const err = detectError(msg);
@@ -255,8 +378,27 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     }
     const tail = scrubber.flush();
     if (tail) yield tail;
+  } catch (err) {
+    // The abort/death path. Log enough to tell apart: (a) our 900s timer firing,
+    // (b) an early subprocess death (elapsed << timeout), (c) a clean SDK error.
+    // stderrTail() carries the real reason (MCP-connect failure, boot error)
+    // that the SDK otherwise masks as "aborted by user".
+    const elapsedMs = Date.now() - startedAt;
+    logger.warn('claude-cli: query threw', {
+      agentId:    opts.agentId ?? null,
+      model:      opts.model,
+      gateway:    opts.gateway?.baseURL ?? '(subscription)',
+      elapsedMs,
+      timedOut,                                  // true ⇒ OUR 900s timer fired
+      timeoutMs:  config.claude.timeoutMs,
+      rawError:   err instanceof Error ? err.message : String(err),
+      stderrTail: stderrTail(),
+      ...activitySnapshot(),
+    });
+    throw err;
   } finally {
     clearTimeout(timer);
+    clearInterval(watchdog);
     // Abort the underlying SDK process immediately (no-op if already finished).
     // Without this, a caller that `break`s the for-await loop leaves the abort
     // timer running for the full timeoutMs before the subprocess is cancelled.
