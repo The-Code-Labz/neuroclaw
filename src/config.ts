@@ -411,6 +411,14 @@ export const config = {
       timeoutMs:        parseInt(process.env.CLAUDE_TIMEOUT_MS ?? '900000', 10),
       retryMax:         parseInt(process.env.CLAUDE_RETRY_MAX ?? '2', 10),
       retryBaseMs:      parseInt(process.env.CLAUDE_RETRY_BASE_MS ?? '3000', 10),
+      // Give-up condition: when a turn keeps re-running the SAME tool call this
+      // many times (a non-converging retry loop, e.g. a failing docker run), bail
+      // early and report back instead of grinding to timeoutMs. 0 disables it.
+      maxRepeatedToolCalls: parseInt(process.env.CLAUDE_MAX_REPEATED_TOOL_CALLS ?? '3', 10),
+      // Soft wall-clock budget: bail gracefully (report progress + how to resume)
+      // after this long, well before the hard timeoutMs / Discord's stream cutoff.
+      // 0 disables (rely on the repeat-detector + hard timeout only).
+      softTimeoutMs:    parseInt(process.env.CLAUDE_SOFT_TIMEOUT_MS ?? '0', 10),
       // Two-plane backbone: point the Claude Agent SDK at the LiteLLM
       // Anthropic-compatible gateway (/v1/messages) so it can drive ANY model
       // (gemini/deepseek/kimi/etc.) through one agentic loop. Agents opt in via

@@ -149,6 +149,22 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; abort.abort(); }, config.claude.timeoutMs);
 
+  // Give-up condition — bail early and report back instead of grinding to the
+  // hard timeout. Two triggers: (1) the model re-runs the SAME tool call
+  // maxRepeatedToolCalls times (a non-converging retry loop, e.g. a failing
+  // `docker compose run`), (2) an optional soft wall-clock budget. On either, we
+  // abort the SDK and the catch path yields a bail message (not an error) so the
+  // user gets the agent's progress + the blocker and can discuss before retrying.
+  let gaveUp = false;
+  let gaveUpKind: 'repeat' | 'soft-timeout' | null = null;
+  let gaveUpCmd = '';
+  let gaveUpCount = 0;
+  let lastToolResult = '';                       // scrubbed tail of the most recent tool result
+  const toolSigCounts = new Map<string, number>();
+  const softTimer = config.claude.softTimeoutMs > 0
+    ? setTimeout(() => { if (!gaveUp) { gaveUp = true; gaveUpKind = 'soft-timeout'; abort.abort(); } }, config.claude.softTimeoutMs)
+    : null;
+
   // Stall watchdog: if no SDK message arrives for STALL_WARN_MS, log a warning
   // naming the in-flight tool — so we see a hang the moment it happens instead
   // of waiting the full timeout. Fires at most once per distinct stall.
@@ -200,18 +216,42 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
           pendingTool = lastTool;
           // Scrubbed, truncated preview of the call's args — for Bash this is
           // the command string, naming exactly what stalled the turn.
+          let rawInput = '';
           try {
-            const raw = typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? {});
-            pendingToolInput = scrubOutput(raw.slice(0, 400), scrubSecrets).scrubbed;
+            rawInput = typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? {});
+            pendingToolInput = scrubOutput(rawInput.slice(0, 400), scrubSecrets).scrubbed;
           } catch { pendingToolInput = null; }
+          // Give-up: count repeats of the SAME tool call. Signature = tool name +
+          // its command (Bash) or args, whitespace-collapsed so trivial diffs
+          // still match. The expensive failing step (e.g. `docker compose run`)
+          // is byte-identical each loop, so it trips reliably.
+          const cmd = (block.input && typeof block.input === 'object' && typeof block.input.command === 'string')
+            ? block.input.command
+            : rawInput;
+          const sig = `${lastTool}:${cmd}`.replace(/\s+/g, ' ').trim().slice(0, 300);
+          const n = (toolSigCounts.get(sig) ?? 0) + 1;
+          toolSigCounts.set(sig, n);
+          if (!gaveUp && config.claude.maxRepeatedToolCalls > 0 && n >= config.claude.maxRepeatedToolCalls) {
+            gaveUp = true;
+            gaveUpKind = 'repeat';
+            gaveUpCount = n;
+            gaveUpCmd = scrubOutput(cmd.slice(0, 300), scrubSecrets).scrubbed;
+            abort.abort();
+          }
         }
       }
     } else if (m.type === 'user' && Array.isArray(m.message?.content)) {
       // The SDK feeds tool results back as a user message — clear the pending
-      // marker so a tool that DID return isn't blamed for the stall.
-      if (m.message.content.some((b: { type?: string }) => b?.type === 'tool_result')) {
-        pendingTool = null;
-        pendingToolInput = null;
+      // marker so a tool that DID return isn't blamed for the stall, and keep a
+      // scrubbed tail of the latest result so a give-up bail can show WHY.
+      for (const b of m.message.content) {
+        if (b?.type === 'tool_result') {
+          pendingTool = null;
+          pendingToolInput = null;
+          let txt = b.content;
+          if (Array.isArray(txt)) txt = txt.map((x: { text?: string }) => x?.text ?? '').join('');
+          if (typeof txt === 'string' && txt) lastToolResult = scrubOutput(txt.slice(-600), scrubSecrets).scrubbed;
+        }
       }
     }
   };
@@ -379,11 +419,37 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     const tail = scrubber.flush();
     if (tail) yield tail;
   } catch (err) {
+    const elapsedMs = Date.now() - startedAt;
+    // Give-up path: we deliberately aborted to bail early. Don't surface an error
+    // (which Discord shows as "stream closed without a response") — yield a
+    // report-back message so the user gets the agent's progress + the blocker and
+    // can decide whether to retry. The turn is treated as a normal completion.
+    if (gaveUp) {
+      logger.warn('claude-cli: gave up early', {
+        agentId: opts.agentId ?? null,
+        model:   opts.model,
+        kind:    gaveUpKind,
+        repeatedCmd: gaveUpCmd || undefined,
+        repeats:     gaveUpCount || undefined,
+        elapsedMs,
+        ...activitySnapshot(),
+      });
+      const lastOut = lastToolResult.trim().slice(-600);
+      const note = gaveUpKind === 'repeat'
+        ? `\n\n---\n🛑 **Stopping early to report back** instead of running out the ${Math.round(config.claude.timeoutMs / 60000)}-minute limit.\n\n` +
+          `I kept repeating the same step and it kept failing — ran \`${gaveUpCmd}\` ${gaveUpCount}× with no progress. This looks like a blocker I can't clear by retrying.\n\n` +
+          (lastOut ? `**Last failure:**\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
+          `Let's sort out the blocker, then tell me to continue.`
+        : `\n\n---\n🛑 **Stopping early to report back** — I hit the soft time budget (${Math.round(config.claude.softTimeoutMs / 60000)} min) before finishing, and didn't want to run out the hard limit with no reply.\n\n` +
+          (lastOut ? `Where I'm at (last step output):\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
+          `Reply to have me continue.`;
+      yield note;
+      return;
+    }
     // The abort/death path. Log enough to tell apart: (a) our 900s timer firing,
     // (b) an early subprocess death (elapsed << timeout), (c) a clean SDK error.
     // stderrTail() carries the real reason (MCP-connect failure, boot error)
     // that the SDK otherwise masks as "aborted by user".
-    const elapsedMs = Date.now() - startedAt;
     logger.warn('claude-cli: query threw', {
       agentId:    opts.agentId ?? null,
       model:      opts.model,
@@ -398,6 +464,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     throw err;
   } finally {
     clearTimeout(timer);
+    if (softTimer) clearTimeout(softTimer);
     clearInterval(watchdog);
     // Abort the underlying SDK process immediately (no-op if already finished).
     // Without this, a caller that `break`s the for-await loop leaves the abort
