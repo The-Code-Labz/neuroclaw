@@ -156,11 +156,13 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   // abort the SDK and the catch path yields a bail message (not an error) so the
   // user gets the agent's progress + the blocker and can discuss before retrying.
   let gaveUp = false;
-  let gaveUpKind: 'repeat' | 'soft-timeout' | null = null;
+  let gaveUpKind: 'failures' | 'repeat' | 'soft-timeout' | null = null;
   let gaveUpCmd = '';
   let gaveUpCount = 0;
   let lastToolResult = '';                       // scrubbed tail of the most recent tool result
-  const toolSigCounts = new Map<string, number>();
+  let failedToolCalls = 0;                        // count of is_error tool results this turn
+  const toolSigCounts  = new Map<string, number>();
+  const toolUseIdCmd   = new Map<string, string>(); // tool_use_id → command, to name a failing step
   const softTimer = config.claude.softTimeoutMs > 0
     ? setTimeout(() => { if (!gaveUp) { gaveUp = true; gaveUpKind = 'soft-timeout'; abort.abort(); } }, config.claude.softTimeoutMs)
     : null;
@@ -228,6 +230,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
           const cmd = (block.input && typeof block.input === 'object' && typeof block.input.command === 'string')
             ? block.input.command
             : rawInput;
+          if (block.id) toolUseIdCmd.set(String(block.id), cmd);
           const sig = `${lastTool}:${cmd}`.replace(/\s+/g, ' ').trim().slice(0, 300);
           const n = (toolSigCounts.get(sig) ?? 0) + 1;
           toolSigCounts.set(sig, n);
@@ -251,6 +254,20 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
           let txt = b.content;
           if (Array.isArray(txt)) txt = txt.map((x: { text?: string }) => x?.text ?? '').join('');
           if (typeof txt === 'string' && txt) lastToolResult = scrubOutput(txt.slice(-600), scrubSecrets).scrubbed;
+          // Give-up (primary): the SDK sets is_error on a non-zero exit / tool
+          // failure (verified reliable on Bash). Count them; bail once a turn has
+          // failed maxFailedToolCalls times — that's "it keeps failing".
+          if (b.is_error === true) {
+            failedToolCalls++;
+            const fc = toolUseIdCmd.get(String(b.tool_use_id));
+            if (fc) gaveUpCmd = scrubOutput(fc.slice(0, 300), scrubSecrets).scrubbed;
+            if (!gaveUp && config.claude.maxFailedToolCalls > 0 && failedToolCalls >= config.claude.maxFailedToolCalls) {
+              gaveUp = true;
+              gaveUpKind = 'failures';
+              gaveUpCount = failedToolCalls;
+              abort.abort();
+            }
+          }
         }
       }
     }
@@ -429,20 +446,30 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         agentId: opts.agentId ?? null,
         model:   opts.model,
         kind:    gaveUpKind,
-        repeatedCmd: gaveUpCmd || undefined,
-        repeats:     gaveUpCount || undefined,
+        cmd:         gaveUpCmd || undefined,
+        count:       gaveUpCount || undefined,
+        failedToolCalls,
         elapsedMs,
         ...activitySnapshot(),
       });
       const lastOut = lastToolResult.trim().slice(-600);
-      const note = gaveUpKind === 'repeat'
-        ? `\n\n---\n🛑 **Stopping early to report back** instead of running out the ${Math.round(config.claude.timeoutMs / 60000)}-minute limit.\n\n` +
-          `I kept repeating the same step and it kept failing — ran \`${gaveUpCmd}\` ${gaveUpCount}× with no progress. This looks like a blocker I can't clear by retrying.\n\n` +
+      const hardMin = Math.round(config.claude.timeoutMs / 60000);
+      let note: string;
+      if (gaveUpKind === 'failures') {
+        note = `\n\n---\n🛑 **Stopping early to report back** instead of running out the ${hardMin}-minute limit.\n\n` +
+          `A step kept failing — ${gaveUpCount} failed attempts this turn` + (gaveUpCmd ? `, most recently \`${gaveUpCmd}\`` : '') + `. This looks like a blocker I can't clear by retrying.\n\n` +
           (lastOut ? `**Last failure:**\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
-          `Let's sort out the blocker, then tell me to continue.`
-        : `\n\n---\n🛑 **Stopping early to report back** — I hit the soft time budget (${Math.round(config.claude.softTimeoutMs / 60000)} min) before finishing, and didn't want to run out the hard limit with no reply.\n\n` +
+          `Let's sort out the blocker, then tell me to continue.`;
+      } else if (gaveUpKind === 'repeat') {
+        note = `\n\n---\n🛑 **Stopping early to report back** instead of running out the ${hardMin}-minute limit.\n\n` +
+          `I kept repeating the same step with no progress — ran \`${gaveUpCmd}\` ${gaveUpCount}×.\n\n` +
+          (lastOut ? `**Last output:**\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
+          `Let's sort out the blocker, then tell me to continue.`;
+      } else {
+        note = `\n\n---\n🛑 **Stopping early to report back** — I hit the soft time budget (${Math.round(config.claude.softTimeoutMs / 60000)} min) before finishing, and didn't want to run out the hard limit with no reply.\n\n` +
           (lastOut ? `Where I'm at (last step output):\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
           `Reply to have me continue.`;
+      }
       yield note;
       return;
     }

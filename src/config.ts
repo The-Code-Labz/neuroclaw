@@ -411,10 +411,16 @@ export const config = {
       timeoutMs:        parseInt(process.env.CLAUDE_TIMEOUT_MS ?? '900000', 10),
       retryMax:         parseInt(process.env.CLAUDE_RETRY_MAX ?? '2', 10),
       retryBaseMs:      parseInt(process.env.CLAUDE_RETRY_BASE_MS ?? '3000', 10),
-      // Give-up condition: when a turn keeps re-running the SAME tool call this
-      // many times (a non-converging retry loop, e.g. a failing docker run), bail
-      // early and report back instead of grinding to timeoutMs. 0 disables it.
-      maxRepeatedToolCalls: parseInt(process.env.CLAUDE_MAX_REPEATED_TOOL_CALLS ?? '3', 10),
+      // Give-up condition (primary): bail early and report back once this many
+      // tool calls FAIL in a turn (is_error — non-zero exit / tool error). A
+      // task blocked on an external failure (e.g. a docker run that keeps exiting
+      // 1 on a Cloudflare block) trips this instead of grinding to timeoutMs. 0 off.
+      maxFailedToolCalls:   parseInt(process.env.CLAUDE_MAX_FAILED_TOOL_CALLS ?? '3', 10),
+      // Give-up condition (backstop): bail when the model re-runs the SAME tool
+      // call this many times — catches pointless looping even when calls exit 0
+      // (e.g. "completed but wrong state" retried identically). Default off; the
+      // failure counter above is the primary trigger.
+      maxRepeatedToolCalls: parseInt(process.env.CLAUDE_MAX_REPEATED_TOOL_CALLS ?? '0', 10),
       // Soft wall-clock budget: bail gracefully (report progress + how to resume)
       // after this long, well before the hard timeoutMs / Discord's stream cutoff.
       // 0 disables (rely on the repeat-detector + hard timeout only).
