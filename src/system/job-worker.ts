@@ -1,5 +1,7 @@
+import { createHash } from 'crypto';
 import {
-  claimNextJob, completeJob, failJob, recoverStaleClaims,
+  claimNextJob, completeJob, failJob, recoverStaleClaims, touchJobClaim,
+  wasTtsDelivered, markTtsDelivered,
   createSession, getAgentById,
   getCachedAudio, saveAudioCache, buildAudioCacheKey,
   type BackgroundAgentPayload, type CronRunPayload, type AgentTaskPayload,
@@ -62,6 +64,16 @@ async function _pollOnce(): Promise<void> {
 
   logHive('job_claimed', `job-worker: claimed ${job.type} job (attempt ${job.attempts})`, undefined, { jobId: job.id });
 
+  // Heartbeat the claim so recoverStaleClaims (60s) never re-claims this job
+  // while it is still running — re-running re-executes side effects (the cause
+  // of duplicate TTS voice notes). Cleared in finally.
+  const heartbeat = setInterval(() => {
+    try { touchJobClaim(job.id); } catch { /* best-effort */ }
+  }, 20_000);
+  if (typeof (heartbeat as { unref?: () => void }).unref === 'function') {
+    (heartbeat as unknown as { unref: () => void }).unref();
+  }
+
   try {
     let result: string;
     switch (job.type) {
@@ -112,6 +124,8 @@ async function _pollOnce(): Promise<void> {
       jobId: job.id, attempt: job.attempts,
     });
     logger.error('job-worker: job failed', { jobId: job.id, type: job.type, error: displayError });
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
@@ -248,6 +262,12 @@ async function _runCronJob(payload: CronRunPayload): Promise<string> {
 
 // ── New job runners ────────────────────────────────────────────────────────
 
+// Idempotency key for a Discord voice-note delivery: same channel + source
+// message + spoken text ⇒ same key, so a re-run never posts the audio twice.
+function ttsDeliveryKey(channelId: string, messageId: string | undefined, text: string): string {
+  return `${channelId}:${messageId ?? 'none'}:${createHash('md5').update(text).digest('hex')}`;
+}
+
 async function _runTtsJob(payload: TtsPayload): Promise<string> {
   const { synthesize, resolveAgentVoice } = await import('../audio/tts');
 
@@ -270,16 +290,22 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
     logger.info('job-worker: tts cache hit', { cacheKey, hits: cached.hit_count + 1 });
     // Still deliver to Discord even on a cache hit — the user expects audio.
     if (payload.discordContext?.channelId) {
-      const ctx = payload.discordContext;
-      try {
-        const { postAudioToChannel } = await import('../integrations/discord-bot');
-        await postAudioToChannel(ctx.botId, ctx.channelId,
-          Buffer.from(cached.audio_blob), {
-            replyToMessageId: ctx.messageId,
-            mimeType:         cached.mime_type,
-          });
-      } catch (err) {
-        logger.warn('job-worker: tts cache discord delivery threw', { err: (err as Error).message });
+      const ctx  = payload.discordContext;
+      const dkey = ttsDeliveryKey(ctx.channelId, ctx.messageId, payload.text);
+      if (wasTtsDelivered(dkey)) {
+        logger.info('job-worker: tts delivery skipped (already delivered)', { channelId: ctx.channelId, messageId: ctx.messageId });
+      } else {
+        try {
+          const { postAudioToChannel } = await import('../integrations/discord-bot');
+          await postAudioToChannel(ctx.botId, ctx.channelId,
+            Buffer.from(cached.audio_blob), {
+              replyToMessageId: ctx.messageId,
+              mimeType:         cached.mime_type,
+            });
+          markTtsDelivered(dkey);
+        } catch (err) {
+          logger.warn('job-worker: tts cache discord delivery threw', { err: (err as Error).message });
+        }
       }
     }
     return JSON.stringify({
@@ -307,20 +333,26 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
   // that triggered this TTS job. This is the async path: the text reply was
   // already posted before the job was enqueued; we're catching up with audio.
   if (payload.discordContext?.channelId) {
-    const ctx = payload.discordContext;
-    try {
-      const { postAudioToChannel } = await import('../integrations/discord-bot');
-      const result = await postAudioToChannel(ctx.botId, ctx.channelId, out.buffer, {
-        replyToMessageId: ctx.messageId,
-        mimeType:         out.mimeType,
-      });
-      if (!result.ok) {
-        logger.warn('job-worker: tts discord delivery failed', { channelId: ctx.channelId, err: result.error });
-      } else {
-        logger.info('job-worker: tts audio delivered to discord', { channelId: ctx.channelId });
+    const ctx  = payload.discordContext;
+    const dkey = ttsDeliveryKey(ctx.channelId, ctx.messageId, payload.text);
+    if (wasTtsDelivered(dkey)) {
+      logger.info('job-worker: tts delivery skipped (already delivered)', { channelId: ctx.channelId, messageId: ctx.messageId });
+    } else {
+      try {
+        const { postAudioToChannel } = await import('../integrations/discord-bot');
+        const result = await postAudioToChannel(ctx.botId, ctx.channelId, out.buffer, {
+          replyToMessageId: ctx.messageId,
+          mimeType:         out.mimeType,
+        });
+        if (!result.ok) {
+          logger.warn('job-worker: tts discord delivery failed', { channelId: ctx.channelId, err: result.error });
+        } else {
+          markTtsDelivered(dkey);
+          logger.info('job-worker: tts audio delivered to discord', { channelId: ctx.channelId });
+        }
+      } catch (err) {
+        logger.warn('job-worker: tts discord delivery threw', { err: (err as Error).message });
       }
-    } catch (err) {
-      logger.warn('job-worker: tts discord delivery threw', { err: (err as Error).message });
     }
   }
 

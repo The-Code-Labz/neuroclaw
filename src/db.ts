@@ -4010,6 +4010,43 @@ export function recoverStaleClaims(staleAfterMs = 60_000): number {
   return result.changes;
 }
 
+// Heartbeat a job's claim so a still-RUNNING job (e.g. TTS behind a busy synth
+// semaphore, or a multi-minute agent turn) is never treated as a stale claim and
+// re-claimed mid-execution — which would re-run its side effects (duplicate TTS
+// posts, repeated agent work). The worker calls this periodically while a job runs.
+export function touchJobClaim(id: string): void {
+  getDb().prepare(
+    `UPDATE job_queue SET claimed_at = ? WHERE id = ? AND status = 'claimed'`,
+  ).run(new Date().toISOString(), id);
+}
+
+// ── TTS delivery ledger (idempotent Discord delivery) ──────────────────────
+// A re-run of the same TTS job (stale-claim recovery, or recovery after a
+// restart that the heartbeat can't prevent) must NOT post the same voice note
+// again. Keyed by channel+message+text so identical audio is delivered once.
+let _ttsDeliveriesReady = false;
+function ensureTtsDeliveriesTable(): void {
+  if (_ttsDeliveriesReady) return;
+  getDb().prepare(`
+    CREATE TABLE IF NOT EXISTS tts_deliveries (
+      delivery_key TEXT PRIMARY KEY,
+      created_at   TEXT NOT NULL
+    )
+  `).run();
+  _ttsDeliveriesReady = true;
+}
+
+export function wasTtsDelivered(deliveryKey: string): boolean {
+  ensureTtsDeliveriesTable();
+  return !!getDb().prepare('SELECT 1 FROM tts_deliveries WHERE delivery_key = ?').get(deliveryKey);
+}
+
+export function markTtsDelivered(deliveryKey: string): void {
+  ensureTtsDeliveriesTable();
+  getDb().prepare('INSERT OR IGNORE INTO tts_deliveries (delivery_key, created_at) VALUES (?, ?)')
+    .run(deliveryKey, new Date().toISOString());
+}
+
 /**
  * On startup, find any tasks that are 'todo' with an agent assigned but have
  * no pending/claimed job_queue row. Enqueue an agent_task job for each so
