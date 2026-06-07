@@ -77,6 +77,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [model,   setModel]   = React.useState('');
   const [tier,    setTier]    = React.useState('pinned');
   const [exec,    setExec]    = React.useState(false);
+  const [chatMode,setChatMode]= React.useState(false);
   const [prompt,  setPrompt]  = React.useState('');
   const [caps,    setCaps]    = React.useState('');
   // Two separate catalog slots — one per provider. The dropdown displays
@@ -235,6 +236,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setModel(agent._raw?.model || '');
       setTier(agent._raw?.model_tier || 'pinned');
       setExec(!!agent._raw?.exec_enabled);
+      setChatMode(!!agent._raw?.chat_mode);
       setPrompt(agent._raw?.system_prompt || '');
       try { setCaps((JSON.parse(agent._raw?.capabilities || '[]') || []).join(', ')); } catch { setCaps(''); }
       try { setPickedSkills(JSON.parse(agent._raw?.skills || '[]') || []); } catch { setPickedSkills([]); }
@@ -257,7 +259,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setPendingAvatarUrl(agent._raw?.avatar_url || null);
     } else {
       setName(''); setDesc(''); setRole('specialist'); setProvider('voidai');
-      setModel(''); setTier('pinned'); setExec(false); setPrompt(''); setCaps('');
+      setModel(''); setTier('pinned'); setExec(false); setChatMode(false); setPrompt(''); setCaps('');
       setPickedSkills([]);
       setVisionMode('auto');
       setVisionProvider('');
@@ -357,6 +359,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       model: model.trim() || undefined,
       model_tier: tier,
       exec_enabled: exec,
+      chat_mode: chatMode,
       system_prompt: prompt.trim(),
       capabilities: caps.split(',').map(c => c.trim()).filter(Boolean),
       skills: pickedSkills,
@@ -554,6 +557,12 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
           <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <input type="checkbox" checked={exec} onChange={e => setExec(e.target.checked)} style={{ width: 'auto' }}/>
             <span>Exec enabled — bash_run / fs_read / fs_write</span>
+          </label>
+        </div>
+        <div className="field" style={{ marginTop: 10 }}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input type="checkbox" checked={chatMode} onChange={e => setChatMode(e.target.checked)} style={{ width: 'auto' }}/>
+            <span>Chat mode — plain completion (no tools / skills / MCP / decomposition)</span>
           </label>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

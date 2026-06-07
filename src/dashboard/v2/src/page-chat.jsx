@@ -84,6 +84,9 @@ const Chat = () => {
   const [tools, setTools] = React.useState([]);
   const [spawned, setSpawned] = React.useState([]);
   const [error, setError] = React.useState(null);
+  // Per-session chat-mode override: null = inherit the agent default, true =
+  // force plain completion (no tools/skills/MCP) for this conversation.
+  const [chatModeOverride, setChatModeOverride] = React.useState(null);
   const liveRef = React.useRef(null);
   const abortRef = React.useRef(null);
   const scrollRef = React.useRef(null);
@@ -728,6 +731,7 @@ const Chat = () => {
           agentId: activeAgent,
           ...(attachments.length > 0 ? { attachments } : {}),
           ...(documents.length > 0 ? { documents } : {}),
+          ...(chatModeOverride !== null ? { chatMode: chatModeOverride } : {}),
         }),
       });
       if (!r.body) throw new Error('no SSE stream');
@@ -1150,6 +1154,11 @@ const Chat = () => {
             </div>
             <input ref={fileInputRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.css,.sh,.sql,.pdf,.docx,.epub,.html,.htm,.xhtml" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
             <button className="nc-btn ghost" onClick={() => fileInputRef.current?.click()} disabled={streaming} title="Attach image" style={{ padding: '4px 8px', fontSize: 11 }}>📎</button>
+            <button className="nc-btn ghost" onClick={() => setChatModeOverride(v => v === true ? null : true)} disabled={streaming}
+                    title={chatModeOverride === true ? 'Chat mode ON for this session — plain completion, no tools. Click to inherit the agent default.' : 'Force plain chat mode for this session (no tools / skills / MCP)'}
+                    style={{ padding: '4px 8px', fontSize: 11, color: chatModeOverride === true ? 'var(--neon)' : undefined, borderColor: chatModeOverride === true ? 'var(--neon)' : undefined }}>
+              💬 {chatModeOverride === true ? 'CHAT' : 'chat'}
+            </button>
             <button className="nc-btn ghost" onClick={toggleRecording} disabled={streaming || transcribing}
                     title={recording ? 'Stop recording' : transcribing ? 'Transcribing…' : 'Voice input'}
                     style={{ padding: '4px 8px', fontSize: 11, color: recording ? 'var(--danger)' : undefined }}>

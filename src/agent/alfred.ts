@@ -45,10 +45,11 @@ import { config } from '../config';
 import {
   saveMessage, logAnalytics, createSession,
   getAgentByName, getAgentById, getAllAgents,
-  getSessionMessages,
+  getSessionMessages, getSessionById,
   startRun, endRun, bumpRunTokens,
   type AgentRecord,
 } from '../db';
+import { getAnthropicClient } from './anthropic-client';
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
@@ -1644,6 +1645,132 @@ export interface ChatImageAttachment {
  * per-request context the agent needs but that doesn't belong in its stored
  * prompt: the Discord turn ids the bot path threads in, etc.
  */
+// ── Chat mode: plain completion (no tools / skills / MCP / decomposition) ─────
+// Gated per-agent via agents.chat_mode, with a per-session override
+// (sessions.chat_mode wins when non-null). Two bare paths — OpenAI-compatible
+// and Anthropic-plane. CLI/external providers are unsupported and run normal.
+
+function chatModePersona(
+  agentRecord: AgentRecord | undefined,
+  systemPrompt: string,
+  extraSystemContext?: string,
+): string {
+  const base = agentRecord?.system_prompt ?? systemPrompt ?? '';
+  return extraSystemContext ? `${base}\n\n${extraSystemContext}` : base;
+}
+
+async function chatStreamPlainOpenAI(
+  userMessage: string,
+  sessionId: string,
+  onChunk: (chunk: string) => void | Promise<void>,
+  systemPrompt: string,
+  agentId?: string,
+  onMeta?: (e: MetaEvent) => void | Promise<void>,
+  extraSystemContext?: string,
+  runId?: string,
+  suppressUserMessage?: boolean,
+): Promise<void> {
+  void onMeta;
+  const ownsRun = !runId;
+  const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
+  const agentRecord = agentId ? getAgentById(agentId) : undefined;
+  const resolver = resolveProviderClient(agentRecord?.provider);
+  const model = agentRecord?.model || resolver.defaultModel;
+  const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
+
+  const history = getOrCreateHistory(sessionId, persona, agentId);
+  // Bare mode: history[0] is ALWAYS just the persona — no team / skills / tools.
+  history[0] = { role: 'system', content: persona };
+  while (history.length > 1 && history[history.length - 1].role === 'user') history.pop();
+  history.push({ role: 'user', content: userMessage });
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
+
+  let text = '';
+  try {
+    const stream = await resolver.client.chat.completions.create({ model, messages: history, stream: true });
+    for await (const part of stream) {
+      const delta = part.choices?.[0]?.delta?.content ?? '';
+      if (delta) { text += delta; await onChunk(delta); }
+    }
+  } catch (err) {
+    logger.error('chatStreamPlainOpenAI failed', { agentId, provider: agentRecord?.provider, model, err: (err as Error).message });
+    history.pop();   // drop the optimistic user turn so retries start clean
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
+    await onChunk(`⚠️ Chat mode error: ${(err as Error).message}`);
+    return;
+  }
+
+  history.push({ role: 'assistant', content: text });
+  saveMessage(sessionId, 'assistant', text, agentId);
+  logAnalytics('message_sent', { role: 'assistant', length: text.length, agentId, chat_mode: true }, sessionId);
+  if (ownsRun) endRun(activeRunId, { status: 'done', final_output: text });
+}
+
+async function chatStreamPlainAnthropic(
+  userMessage: string,
+  sessionId: string,
+  onChunk: (chunk: string) => void | Promise<void>,
+  systemPrompt: string,
+  agentId?: string,
+  onMeta?: (e: MetaEvent) => void | Promise<void>,
+  extraSystemContext?: string,
+  runId?: string,
+  suppressUserMessage?: boolean,
+): Promise<void> {
+  void onMeta;
+  const ownsRun = !runId;
+  const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
+  const agentRecord = agentId ? getAgentById(agentId) : undefined;
+  const provider = agentRecord?.provider;
+  const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
+
+  // Gateways (claude-gateway/kimi/minimax) use per-vendor API keys; plain
+  // 'anthropic' uses the shared client.
+  let client: Anthropic;
+  let model: string;
+  const gw = gatewayTargetFor(provider);
+  if (gw) {
+    client = new Anthropic({ baseURL: gw.baseURL, apiKey: gw.apiKey });
+    model = agentRecord?.model || gw.model;
+  } else {
+    client = getAnthropicClient();
+    model = agentRecord?.model || 'claude-sonnet-4-6';
+  }
+
+  const history = getOrCreateAnthropicHistory(sessionId, agentId);
+  while (history.length > 0 && history[history.length - 1].role === 'user') history.pop();
+  history.push({ role: 'user', content: userMessage });
+  if (!suppressUserMessage) {
+    saveMessage(sessionId, 'user', userMessage);
+    logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
+  }
+
+  let text = '';
+  try {
+    const stream = await client.messages.create({ model, system: persona, messages: history, max_tokens: 4096, stream: true });
+    for await (const ev of stream) {
+      if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
+        text += ev.delta.text;
+        await onChunk(ev.delta.text);
+      }
+    }
+  } catch (err) {
+    logger.error('chatStreamPlainAnthropic failed', { agentId, provider, model, err: (err as Error).message });
+    history.pop();
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
+    await onChunk(`⚠️ Chat mode error: ${(err as Error).message}`);
+    return;
+  }
+
+  history.push({ role: 'assistant', content: text });
+  saveMessage(sessionId, 'assistant', text, agentId);
+  logAnalytics('message_sent', { role: 'assistant', length: text.length, agentId, chat_mode: true }, sessionId);
+  if (ownsRun) endRun(activeRunId, { status: 'done', final_output: text });
+}
+
 export async function chatStream(
   userMessage: string,
   sessionId: string,
@@ -1673,6 +1800,29 @@ export async function chatStream(
   // they've never had one), kick a tiny ping in parallel with the chat call so
   // the MCP / provider connection is hot for the next turn.
   if (agentRecord) prewarmAgentAsync(agentRecord);
+
+  // ── Chat mode: bypass all agent machinery (tools/skills/MCP/decomposition) ──
+  // Per-agent default (agents.chat_mode) with a per-session override that wins
+  // when set (sessions.chat_mode). OpenAI-compatible and Anthropic-plane
+  // providers get bare paths; CLI/external providers fall through to normal.
+  {
+    const sessionRec = getSessionById(sessionId);
+    const effectiveChatMode = sessionRec?.chat_mode != null
+      ? sessionRec.chat_mode === 1
+      : agentRecord?.chat_mode === 1;
+    if (effectiveChatMode) {
+      const p = agentRecord?.provider;
+      if (p === 'anthropic' || isGatewayProvider(p)) {
+        return chatStreamPlainAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+      }
+      if (p === 'codex' || p === 'antigravity' || p === 'opencode' || p === 'mcp' || p === 'claude-interactive') {
+        logger.warn(`chat_mode not supported on provider '${p}'; running normal agent path`, { agentId });
+      } else {
+        return chatStreamPlainOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+      }
+    }
+  }
+
   // Anthropic (subscription OAuth) and claude-gateway (LiteLLM /v1/messages,
   // any model) both run the Claude Agent SDK loop. chatStreamClaudeCli detects
   // the gateway provider and flips the SDK env accordingly.

@@ -501,6 +501,8 @@ function runMigrations(database: Database.Database): void {
     'ALTER TABLE messages ADD COLUMN agent_id TEXT',
     "ALTER TABLE agents ADD COLUMN provider TEXT DEFAULT 'openai'",
     'ALTER TABLE agents ADD COLUMN exec_enabled INTEGER DEFAULT 0',
+    'ALTER TABLE agents ADD COLUMN chat_mode INTEGER DEFAULT 0',
+    'ALTER TABLE sessions ADD COLUMN chat_mode INTEGER',
     "ALTER TABLE agents ADD COLUMN model_tier TEXT DEFAULT 'pinned'",
     'ALTER TABLE model_catalog ADD COLUMN cost_per_1k_input REAL',
     'ALTER TABLE model_catalog ADD COLUMN cost_per_1k_output REAL',
@@ -1721,6 +1723,7 @@ export interface AgentRecord {
   expires_at:          string | null;
   provider:            string;
   exec_enabled:        number;
+  chat_mode:           number;            // 0/1 — plain-completion mode (no tools/skills/MCP)
   model_tier:          string;
   area_id:             string | null;
   skills:              string;            // JSON array of skill names
@@ -2168,6 +2171,7 @@ export function createAgentRecord(
     capabilities?: string[];
     provider?: string;
     exec_enabled?: boolean;
+    chat_mode?: boolean;
     model_tier?: string;
     skills?: string[];
     mcp_server_id?: string | null;
@@ -2186,8 +2190,8 @@ export function createAgentRecord(
         ? config.openrouter.model
         : config.voidai.model;
   db.prepare(`
-    INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider, exec_enabled, model_tier, skills, mcp_server_id, mcp_tool_name, mcp_input_field)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO agents (id, name, description, system_prompt, model, role, capabilities, provider, exec_enabled, chat_mode, model_tier, skills, mcp_server_id, mcp_tool_name, mcp_input_field)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     name,
@@ -2198,6 +2202,7 @@ export function createAgentRecord(
     JSON.stringify(opts.capabilities ?? []),
     provider,
     opts.exec_enabled ? 1 : 0,
+    opts.chat_mode ? 1 : 0,
     opts.model_tier ?? 'pinned',
     JSON.stringify(opts.skills ?? []),
     opts.mcp_server_id ?? null,
@@ -2221,6 +2226,7 @@ export function updateAgentRecord(
     status?: string;
     provider?: string;
     exec_enabled?: boolean;
+    chat_mode?: boolean;
     model_tier?: string;
     skills?: string[];
     vision_mode?: string;
@@ -2252,6 +2258,7 @@ export function updateAgentRecord(
   if (fields.status        !== undefined) { sets.push('status = ?');        params.push(fields.status); }
   if (fields.provider      !== undefined) { sets.push('provider = ?');      params.push(fields.provider); }
   if (fields.exec_enabled  !== undefined) { sets.push('exec_enabled = ?');  params.push(fields.exec_enabled ? 1 : 0); }
+  if (fields.chat_mode     !== undefined) { sets.push('chat_mode = ?');     params.push(fields.chat_mode ? 1 : 0); }
   if (fields.model_tier    !== undefined) { sets.push('model_tier = ?');    params.push(fields.model_tier); }
   if (fields.skills        !== undefined) { sets.push('skills = ?');        params.push(JSON.stringify(fields.skills)); }
   if (fields.vision_mode   !== undefined) {
@@ -2376,6 +2383,9 @@ export interface SessionRecord {
   external_id:   string | null;
   // v3.2: per-session turn budget override. null = use agent's budget.
   max_turns_override: number | null;
+  // Per-session chat-mode override. null = inherit agent.chat_mode; 1 = force
+  // plain; 0 = force full agent mode.
+  chat_mode:     number | null;
   created_at:    string;
   updated_at:    string;
 }
@@ -2428,6 +2438,20 @@ export function getSessionById(id: string): SessionRecord | undefined {
   const db = getDb();
   return (db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) ??
           db.prepare('SELECT * FROM sessions WHERE external_id = ?').get(id)) as SessionRecord | undefined;
+}
+
+/**
+ * Set (or clear) the per-session chat-mode override. value:
+ *   true  → force plain completion for this conversation
+ *   false → force full agent mode for this conversation
+ *   null  → clear the override (inherit the agent's chat_mode default)
+ * Resolves external_id → internal id so Discord/CLI sessions work too.
+ */
+export function setSessionChatMode(sessionId: string, value: boolean | null): void {
+  const db = getDb();
+  const resolved = (db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(sessionId) as { id: string } | undefined)?.id ?? sessionId;
+  db.prepare("UPDATE sessions SET chat_mode = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?")
+    .run(value === null ? null : (value ? 1 : 0), resolved);
 }
 
 export function getSessions(limit = 50): SessionRecord[] {

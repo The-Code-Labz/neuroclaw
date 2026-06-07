@@ -4,7 +4,7 @@ import { streamSSE } from 'hono/streaming';
 import {
   getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
-  getSessions, getSessionsWithPreviews, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions,
+  getSessions, getSessionsWithPreviews, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions, setSessionChatMode,
   getAgentMessages, createAgentMessage, updateAgentMessageResponse,
   createCommsNote, getCommsNotes, deleteCommsNote, updateCommsNote,
   getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
@@ -1177,7 +1177,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/agents', (c) => c.json(getAllAgents()));
 
   app.post('/api/agents', async (c) => {
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; provider?: string; exec_enabled?: boolean; model_tier?: string; skills?: string[]; mcp_server_id?: string; mcp_tool_name?: string; mcp_input_field?: string };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; mcp_server_id?: string; mcp_tool_name?: string; mcp_input_field?: string };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     const name = (body.name ?? '').trim();
@@ -1210,6 +1210,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       capabilities: Array.isArray(body.capabilities) ? body.capabilities : [],
       provider,
       exec_enabled: !!body.exec_enabled,
+      chat_mode:    !!body.chat_mode,
       model_tier:   body.model_tier,
       skills:       Array.isArray(body.skills) ? body.skills : undefined,
       mcp_server_id:   body.mcp_server_id ?? null,
@@ -1225,7 +1226,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const agent = getAgentById(id);
     if (!agent) return c.json({ error: 'Agent not found' }, 404);
 
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
@@ -1251,6 +1252,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       status:        body.status,
       provider:      body.provider,
       exec_enabled:  body.exec_enabled,
+      chat_mode:     body.chat_mode,
       model_tier:    body.model_tier,
       skills:        Array.isArray(body.skills) ? body.skills : undefined,
       vision_mode:   body.vision_mode,
@@ -4037,6 +4039,10 @@ export function registerApiRoutes(app: Hono<any>): void {
         voice_reply_enabled?: boolean;
       };
       context?: string;
+      /** Per-session chat-mode override. true=force plain completion,
+       *  false=force full agent mode, null=clear (inherit agent default).
+       *  Omit to leave the session's setting unchanged. */
+      chatMode?: boolean | null;
     };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON body' }, 400); }
 
@@ -4081,6 +4087,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     const { agent } = resolved;
     let { message } = resolved;
     const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat', 'dashboard');
+    // Per-session chat-mode override (wins over the agent default in chatStream).
+    if (body.chatMode !== undefined) setSessionChatMode(sessionId, body.chatMode);
     const systemPrompt = agent.system_prompt ?? 'You are a helpful AI assistant.';
 
     // ── Register document attachments in the per-session registry ──────────
