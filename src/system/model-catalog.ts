@@ -609,7 +609,22 @@ export function stopCatalogRefresh(): void {
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
 }
 
+// Drop catalog rows for providers that are no longer in MODEL_PROVIDERS (e.g.
+// venice/kimi-api/opencode/gemini after being pruned). Otherwise stale rows keep
+// the removed provider visible on the Providers status page and in model lists.
+// MODEL_PROVIDERS values are fixed literals — safe to inline in the SQL.
+function pruneRemovedProviders(): void {
+  const valid = MODEL_PROVIDERS.map(p => `'${p}'`).join(', ');
+  try {
+    const res = getDb().prepare(`DELETE FROM model_catalog WHERE provider NOT IN (${valid})`).run();
+    if (res.changes > 0) logger.info('model-catalog: pruned rows for removed providers', { removed: res.changes });
+  } catch (err) {
+    logger.warn('model-catalog: prune removed-providers failed', { err: (err as Error).message });
+  }
+}
+
 async function runAll(): Promise<void> {
+  pruneRemovedProviders();
   for (const provider of MODEL_PROVIDERS) {
     if (provider === 'voidai'  && !config.voidai.apiKey)   continue;
     if (provider === 'kimi'    && !config.claude.gateways.kimi.apiKey)    continue;
