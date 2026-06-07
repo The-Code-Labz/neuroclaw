@@ -8,7 +8,6 @@ import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 import { getClient } from './openai-client';
 import { getOllamaClient } from './ollama-client';
-import { getVeniceClient } from './venice-client';
 import { getOpenRouterClient } from './openrouter-client';
 import { getHermesProxyClient } from './hermes-proxy-client';
 import { getKimiApiClient } from './kimi-api-client';
@@ -240,8 +239,6 @@ interface ProviderClientResolution {
 // everything else (voidai, openrouter, etc.) uses the VoidAI client by default.
 function resolveProviderClient(provider: string | null | undefined): ProviderClientResolution {
   switch (provider) {
-    case 'venice':
-      return { client: getVeniceClient(),     key: 'venice',     label: 'Venice',     defaultModel: config.venice.model };
     case 'openrouter':
       return { client: getOpenRouterClient(), key: 'openrouter', label: 'OpenRouter', defaultModel: config.openrouter.model };
     case 'ollama':
@@ -561,13 +558,6 @@ async function chatStreamOpenAI(
       }
       if (litellmGateOk) {
       const sys = typeof history[0]?.content === 'string' ? history[0].content : systemPrompt;
-      // Provider-specific body params the SDK won't emit itself (passthrough via
-      // modelSettings.providerData). Venice prepends its own system prompt by
-      // default — suppress it so it doesn't clobber NeuroClaw's rebuilt prompt,
-      // mirroring the legacy loop's venice_parameters handling.
-      const backboneProviderData = backboneResolver.key === 'venice'
-        ? { venice_parameters: { include_venice_system_prompt: false } }
-        : undefined;
       const result = await runOpenAiAgentsBackbone({
         client:        backboneResolver.client,
         model:         backboneModel,
@@ -576,7 +566,6 @@ async function chatStreamOpenAI(
         history,
         ctx:           toolCtx,
         agentName:     agentRecord.name,
-        providerData:  backboneProviderData,
         onChunk,
         onMeta,
       });

@@ -1332,8 +1332,11 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   //   gemini / gemini-api → antigravity (Google moved behind the agy gateway)
   //   openai              → voidai      (same VoidAI client; collapse the duplicate string)
   //   kilo / opencode / kimi-api → deactivate (provider pruned 2026-06-06; 0 live agents, redundant)
+  //   venice → deactivate as a CHAT provider (pruned 2026-06-07). The Venice image
+  //            API/tool is KEPT (generate_image_venice + config.venice) — only the
+  //            chat-roster entry is removed.
   const stale = (database.prepare(
-    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'openai', 'kilo', 'opencode', 'kimi-api')"
+    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'openai', 'kilo', 'opencode', 'kimi-api', 'venice')"
   ).get() as { n: number }).n;
   if (stale === 0) return;
 
@@ -1346,7 +1349,7 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   ).run();
 
   database.prepare(
-    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'opencode', 'kimi-api') AND status = 'active'"
+    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'opencode', 'kimi-api', 'venice') AND status = 'active'"
   ).run();
 
   console.log(`[db] migrateDeprecatedProviders: migrated ${stale} agent(s)`);
