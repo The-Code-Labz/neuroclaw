@@ -49,7 +49,6 @@ import {
   startRun, endRun, bumpRunTokens,
   type AgentRecord,
 } from '../db';
-import { getAnthropicClient } from './anthropic-client';
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
@@ -1725,46 +1724,60 @@ async function chatStreamPlainAnthropic(
   const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   const provider = agentRecord?.provider;
-  const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
 
-  // Gateways (claude-gateway/kimi/minimax) use per-vendor API keys; plain
-  // 'anthropic' uses the shared client.
-  let client: Anthropic;
-  let model: string;
-  const gw = gatewayTargetFor(provider);
-  if (gw) {
-    client = new Anthropic({ baseURL: gw.baseURL, apiKey: gw.apiKey });
-    model = agentRecord?.model || gw.model;
-  } else {
-    client = getAnthropicClient();
-    model = agentRecord?.model || 'claude-sonnet-4-6';
+  // Reuse the SAME transport as agent mode (the Claude Agent SDK CLI) so the
+  // working credential is used — subscription OAuth for plain 'anthropic' (NOT
+  // the rate-limited raw /v1/messages API), or the gateway key for
+  // claude-gateway/kimi/minimax — but with tools (execEnabled) AND all MCP
+  // servers (noMcp) suppressed for a plain conversational turn.
+  const gwTarget  = gatewayTargetFor(provider);
+  const isGateway = isGatewayProvider(provider);
+  if (isGateway && !gwTarget) {
+    logger.error('gateway provider not configured (chat mode)', { provider, agentId });
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `gateway not configured: ${provider}` });
+    await onChunk(`*(The \`${provider}\` Anthropic endpoint isn't configured.)*`);
+    return;
   }
+  const model = gwTarget ? (agentRecord?.model || gwTarget.model) : (agentRecord?.model || 'claude-sonnet-4-6');
 
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   while (history.length > 0 && history[history.length - 1].role === 'user') history.pop();
-  history.push({ role: 'user', content: userMessage });
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
   }
 
+  // Persona only (+ per-turn context + flattened prior turns). No team roster,
+  // skills, or memory — those are the agent machinery chat mode bypasses. The
+  // CLI takes a single prompt + systemPrompt, so prior history is flattened in.
+  let sys = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
+  const priorText = flattenAnthropicHistoryAsText(history);
+  if (priorText) sys += `\n\n## Recent conversation\n${priorText}`;
+
   let text = '';
   try {
-    const stream = await client.messages.create({ model, system: persona, messages: history, max_tokens: 4096, stream: true });
-    for await (const ev of stream) {
-      if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') {
-        text += ev.delta.text;
-        await onChunk(ev.delta.text);
-      }
+    for await (const chunk of streamClaudeCliChat({
+      prompt:       userMessage,
+      systemPrompt: sys,
+      sessionId,
+      model,
+      agentId,
+      gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
+      execEnabled:  false,   // no built-in Bash/Read/Write/… tools
+      noMcp:        true,    // no NeuroClaw / Composio / user MCP servers
+      maxTurns:     1,       // single conversational turn (no tool loop anyway)
+    })) {
+      text += chunk;
+      await onChunk(chunk);
     }
   } catch (err) {
     logger.error('chatStreamPlainAnthropic failed', { agentId, provider, model, err: (err as Error).message });
-    history.pop();
     if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
     await onChunk(`⚠️ Chat mode error: ${(err as Error).message}`);
     return;
   }
 
+  history.push({ role: 'user', content: userMessage });
   history.push({ role: 'assistant', content: text });
   saveMessage(sessionId, 'assistant', text, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: text.length, agentId, chat_mode: true }, sessionId);
