@@ -1665,10 +1665,15 @@ async function chatStreamPlainOpenAI(
   const resolver = resolveProviderClient(agentRecord?.provider);
   const model = agentRecord?.model || resolver.defaultModel;
   const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
+  // Passive memory (read): auto-inject relevant long-term memories. Reuses the
+  // warm prefetchMemoryContext cache from chatStream() → ~no added latency.
+  // Self-gates to '' when memory/embeddings are disabled. No memory TOOLS —
+  // chat mode stays tool-less; this is injection-only.
+  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
 
   const history = getOrCreateHistory(sessionId, persona, agentId);
-  // Bare mode: history[0] is ALWAYS just the persona — no team / skills / tools.
-  history[0] = { role: 'system', content: persona };
+  // Bare mode: history[0] is ALWAYS just persona (+ memory) — no team / skills / tools.
+  history[0] = { role: 'system', content: persona + memoryBlock };
   while (history.length > 1 && history[history.length - 1].role === 'user') history.pop();
   history.push({ role: 'user', content: userMessage });
   if (!suppressUserMessage) {
@@ -1694,6 +1699,9 @@ async function chatStreamPlainOpenAI(
   history.push({ role: 'assistant', content: text });
   saveMessage(sessionId, 'assistant', text, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: text.length, agentId, chat_mode: true }, sessionId);
+  // Passive memory (write): ingest the exchange. Enqueue-only — the extraction
+  // LLM call runs later in the throttled job runner, so no per-turn cost.
+  if (text) ingestExchangeAsync({ source: 'chat', agent_id: agentId, agent_name: agentRecord?.name, session_id: sessionId, user_text: userMessage, assistant_text: text });
   if (ownsRun) endRun(activeRunId, { status: 'done', final_output: text });
 }
 
@@ -1736,10 +1744,13 @@ async function chatStreamPlainAnthropic(
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
   }
 
-  // Persona only (+ per-turn context + flattened prior turns). No team roster,
-  // skills, or memory — those are the agent machinery chat mode bypasses. The
-  // CLI takes a single prompt + systemPrompt, so prior history is flattened in.
+  // Persona + passive memory (+ per-turn context + flattened prior turns). No
+  // team roster, skills, or tools — those are the agent machinery chat mode
+  // bypasses; memory is passive (injection-only, no memory tools). The CLI takes
+  // a single prompt + systemPrompt, so memory and prior history flatten in.
   let sys = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
+  const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
+  if (memoryBlock) sys += memoryBlock;
   const priorText = flattenAnthropicHistoryAsText(history);
   if (priorText) sys += `\n\n## Recent conversation\n${priorText}`;
 
@@ -1770,6 +1781,8 @@ async function chatStreamPlainAnthropic(
   history.push({ role: 'assistant', content: text });
   saveMessage(sessionId, 'assistant', text, agentId);
   logAnalytics('message_sent', { role: 'assistant', length: text.length, agentId, chat_mode: true }, sessionId);
+  // Passive memory (write): ingest the exchange (enqueue-only, background extraction).
+  if (text) ingestExchangeAsync({ source: 'chat', agent_id: agentId, agent_name: agentRecord?.name, session_id: sessionId, user_text: userMessage, assistant_text: text });
   if (ownsRun) endRun(activeRunId, { status: 'done', final_output: text });
 }
 
