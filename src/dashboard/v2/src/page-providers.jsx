@@ -239,7 +239,7 @@ const Providers = () => {
             <span className="neonc">{a.provider}</span>
             <span style={{ color: 'var(--text-soft)' }}>{a.model}</span>
             <span style={{ display: 'flex', gap: 3, flexWrap: 'wrap' }}>{a.caps.slice(0,3).map(c => <span key={c} className="tag" style={{ fontSize: 8, padding: '0 4px' }}>{c}</span>)}</span>
-            <span className="muted">{a._raw?.provider || 'openai'}</span>
+            <span className="muted">{a._raw?.provider || 'voidai'}</span>
             <span><span className={`dot ${a.status === 'live' ? 'green' : a.status === 'busy' ? 'amber' : 'muted'} pulse`}/></span>
           </div>
         ))}

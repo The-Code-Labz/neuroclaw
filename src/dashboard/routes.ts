@@ -1190,7 +1190,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       return c.json({ error: 'provider=mcp requires mcp_server_id and mcp_tool_name' }, 400);
     }
 
-    const provider    = body.provider ?? 'openai';
+    const provider    = body.provider ?? 'voidai';
     const defaultModel = provider === 'anthropic'
       ? 'claude-sonnet-4-6'
       : provider === 'kimi-api'

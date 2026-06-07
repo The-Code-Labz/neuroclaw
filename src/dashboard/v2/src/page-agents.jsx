@@ -73,7 +73,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [name,    setName]    = React.useState('');
   const [desc,    setDesc]    = React.useState('');
   const [role,    setRole]    = React.useState('specialist');
-  const [provider,setProvider]= React.useState('openai');
+  const [provider,setProvider]= React.useState('voidai');
   const [model,   setModel]   = React.useState('');
   const [tier,    setTier]    = React.useState('pinned');
   const [exec,    setExec]    = React.useState(false);
@@ -231,7 +231,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     if (agent) {
       setName(agent.name || ''); setDesc(agent._raw?.description || '');
       setRole(agent._raw?.role || 'specialist');
-      setProvider(agent._raw?.provider || 'openai');
+      setProvider(agent._raw?.provider || 'voidai');
       setModel(agent._raw?.model || '');
       setTier(agent._raw?.model_tier || 'pinned');
       setExec(!!agent._raw?.exec_enabled);
@@ -256,7 +256,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setMcpInputField(agent._raw?.mcp_input_field || '');
       setPendingAvatarUrl(agent._raw?.avatar_url || null);
     } else {
-      setName(''); setDesc(''); setRole('specialist'); setProvider('openai');
+      setName(''); setDesc(''); setRole('specialist'); setProvider('voidai');
       setModel(''); setTier('pinned'); setExec(false); setPrompt(''); setCaps('');
       setPickedSkills([]);
       setVisionMode('auto');
@@ -460,7 +460,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="openai">OpenAI / VoidAI</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="claude-interactive">Claude (interactive / tmux REPL)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="kimi-api">Kimi Code API</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="voidai">VoidAI (OpenAI-compatible)</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="claude-interactive">Claude (interactive / tmux REPL)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="venice">Venice</option><option value="ollama">Ollama (Local)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

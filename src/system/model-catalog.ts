@@ -2,7 +2,6 @@ import { getDb, logAudit } from '../db';
 import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getVeniceClient } from '../agent/venice-client';
-import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { ANTIGRAVITY_MODELS, MODEL_DISPLAY_NAMES, fetchAntigravityModels, slugifyAntigravityModel } from '../providers/antigravity';
 import { config } from '../config';
@@ -13,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'opencode', 'openrouter', 'venice', 'ollama', 'kimi-api', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'venice', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -199,20 +198,11 @@ async function refreshAntigravity(): Promise<{ added: number; updated: number; m
   return upsertSeen('antigravity', modelIds, false, tierOverrides);
 }
 
-async function refreshOpencode(): Promise<{ added: number; updated: number; missing: number }> {
-  const { fetchOpencodeModels } = await import('../providers/opencode-cli');
-  const models = await fetchOpencodeModels();
-  if (models.length === 0) return { added: 0, updated: 0, missing: 0 };
-  return upsertSeen('opencode', models, true /* subscription */);
-}
-
 export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
   if (provider === 'antigravity') return refreshAntigravity();
-  if (provider === 'opencode')    return refreshOpencode();
   if (provider === 'voidai')      return refreshVoidAi();
   if (provider === 'anthropic')   return refreshAnthropic();
   if (provider === 'codex')       return refreshCodex();
-  if (provider === 'kimi-api')    return refreshKimiApi();
   if (provider === 'kimi')        return refreshNativeGateway('kimi');
   if (provider === 'minimax')     return refreshNativeGateway('minimax');
   if (provider === 'claude-interactive') return refreshClaudeInteractive();
@@ -278,22 +268,6 @@ async function refreshCodex(): Promise<{ added: number; updated: number; missing
   return upsertSeen('codex', ids, true /* subscription */);
 }
 
-
-async function refreshKimiApi(): Promise<{ added: number; updated: number; missing: number }> {
-  if (!config.kimiApi.enabled) return { added: 0, updated: 0, missing: 0 };
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const result: any = await getKimiApiClient().models.list();
-    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
-    if (modelIds.length === 0) throw new Error('empty model list');
-    return upsertSeen('kimi-api', modelIds);
-  } catch (err) {
-    logger.warn('model-catalog: Kimi API /v1/models failed', { error: (err as Error).message });
-    return { added: 0, updated: 0, missing: 0 };
-  }
-}
 
 // Native Anthropic-endpoint gateways (provider='kimi' / 'minimax') — the Claude
 // SDK drives these at each vendor's OWN /v1/messages endpoint. They each expose an

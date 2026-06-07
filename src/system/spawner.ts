@@ -206,7 +206,7 @@ function finalizeSpawn(
       req.parentAgentId,
       req.parentAgentId,
       expiresAt,
-      triage.resolvedProvider ?? parent.provider ?? 'openai',
+      triage.resolvedProvider ?? parent.provider ?? 'voidai',
       tierForSpawn,
     );
 
