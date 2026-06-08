@@ -51,6 +51,7 @@ import {
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
+import { resolveEquivalentApiModel } from '../system/model-catalog';
 import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
@@ -271,6 +272,32 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
+}
+
+// CLI providers have no plain-completion transport (agy even delivers output via a
+// tool), so they can't host chat mode directly. Map their model to the equivalent
+// API model (VoidAI preferred, OpenRouter fallback) and run a normal plain turn.
+const CLI_CHATMODE_FALLBACK_PROVIDERS = new Set(['codex', 'antigravity', 'claude-interactive']);
+
+function resolveChatModeFallback(rawModel: string): { client: ReturnType<typeof getClient>; model: string } {
+  const eq = resolveEquivalentApiModel(rawModel);
+  if (eq?.provider === 'openrouter') return { client: getOpenRouterClient(), model: eq.model };
+  if (eq?.provider === 'voidai')     return { client: getClient(),           model: eq.model };
+  // No equivalent found — chat mode still works on the VoidAI default model.
+  logger.warn('chat mode: no API equivalent for CLI model; using VoidAI default', { rawModel, fallback: config.voidai.model });
+  return { client: getClient(), model: config.voidai.model };
+}
+
+// Resolve the OpenAI-compatible client + model a plain chat-mode turn should use:
+// OpenAI-compatible providers use their own client; CLI providers map to an
+// equivalent API model via resolveChatModeFallback.
+function resolveChatModeClient(agentRecord: AgentRecord | undefined): { client: ReturnType<typeof getClient>; model: string } {
+  const provider = agentRecord?.provider;
+  if (provider && CLI_CHATMODE_FALLBACK_PROVIDERS.has(provider)) {
+    return resolveChatModeFallback(agentRecord?.model ?? '');
+  }
+  const r = resolveProviderClient(provider);
+  return { client: r.client, model: agentRecord?.model || r.defaultModel };
 }
 
 function buildMemorySection(): string {
@@ -1681,8 +1708,9 @@ async function chatStreamPlainOpenAI(
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  const resolver = resolveProviderClient(agentRecord?.provider);
-  const model = agentRecord?.model || resolver.defaultModel;
+  // OpenAI-compatible providers use their own client; CLI providers
+  // (codex/antigravity/claude-interactive) map to the equivalent API model.
+  const { client, model } = resolveChatModeClient(agentRecord);
   const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
   // Passive memory (read): auto-inject relevant long-term memories. Reuses the
   // warm prefetchMemoryContext cache from chatStream() → ~no added latency.
@@ -1702,7 +1730,7 @@ async function chatStreamPlainOpenAI(
 
   let text = '';
   try {
-    const stream = await resolver.client.chat.completions.create({ model, messages: history, stream: true });
+    const stream = await client.chat.completions.create({ model, messages: history, stream: true });
     for await (const part of stream) {
       const delta = part.choices?.[0]?.delta?.content ?? '';
       if (delta) { text += delta; await onChunk(delta); }
@@ -1849,9 +1877,12 @@ export async function chatStream(
       if (p === 'anthropic' || isGatewayProvider(p)) {
         return chatStreamPlainAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
       }
-      if (p === 'codex' || p === 'antigravity' || p === 'opencode' || p === 'mcp' || p === 'claude-interactive') {
+      if (p === 'mcp') {
+        // MCP-backed agents have no local model to map — chat mode can't apply.
         logger.warn(`chat_mode not supported on provider '${p}'; running normal agent path`, { agentId });
       } else {
+        // OpenAI-compatible providers AND CLI providers (codex/antigravity/
+        // claude-interactive — mapped to an equivalent API model inside).
         return chatStreamPlainOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
       }
     }

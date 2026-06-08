@@ -554,6 +554,56 @@ export function listCatalog(opts: ListCatalogOpts = {}): ModelCatalogRow[] {
   return getDb().prepare(sql).all(...args) as ModelCatalogRow[];
 }
 
+// Effort/reasoning suffixes some CLIs append to a model id (notably agy, e.g.
+// "gemini-3-5-flash-medium"). Stripped before a normalized equivalence match.
+const EFFORT_SUFFIXES = ['-thinking-lite', '-thinking', '-medium', '-minimal', '-low', '-high', '-max'];
+
+function stripEffortSuffix(id: string): string {
+  const lower = id.toLowerCase();
+  for (const s of EFFORT_SUFFIXES) {
+    if (lower.endsWith(s)) return id.slice(0, id.length - s.length);
+  }
+  return id;
+}
+
+// Separator-insensitive key so agy's dash-versioned slug (gemini-3-5-flash)
+// matches the catalog's dot-versioned id (gemini-3.5-flash).
+function modelKey(id: string): string {
+  return id.toLowerCase().replace(/[-.]/g, '');
+}
+
+/**
+ * Resolve any model id (e.g. a CLI provider's model) to the equivalent model on
+ * an API provider, for chat-mode fallback. VoidAI is preferred, OpenRouter is the
+ * backup. Strategy: strip a provider prefix, try an exact catalog match, then a
+ * normalized match (effort suffix removed, dash/dot-insensitive). Returns null
+ * when nothing matches.
+ *
+ *   gpt-5.4                              -> { voidai, gpt-5.4 }
+ *   claude-sonnet-4-6                    -> { voidai, claude-sonnet-4-6 }
+ *   antigravity/gemini-3-5-flash-medium  -> { voidai, gemini-3.5-flash }
+ */
+export function resolveEquivalentApiModel(rawModel: string): { provider: 'voidai' | 'openrouter'; model: string } | null {
+  if (!rawModel) return null;
+  const bare = rawModel.includes('/') ? rawModel.split('/').pop()! : rawModel;
+  const voidaiRows = listCatalog({ provider: 'voidai' }).map(r => r.model_id);
+  const orRows     = listCatalog({ provider: 'openrouter' }).map(r => r.model_id);
+
+  // 1. Exact id match (VoidAI preferred, then OpenRouter family-prefixed).
+  if (voidaiRows.includes(bare)) return { provider: 'voidai', model: bare };
+  const orExact = orRows.find(m => m === bare || m.endsWith('/' + bare));
+  if (orExact) return { provider: 'openrouter', model: orExact };
+
+  // 2. Normalized match: drop the effort suffix, compare separator-insensitively.
+  const key = modelKey(stripEffortSuffix(bare));
+  const vKey = voidaiRows.find(m => modelKey(m) === key);
+  if (vKey) return { provider: 'voidai', model: vKey };
+  const oKey = orRows.find(m => modelKey(m.split('/').pop()!) === key);
+  if (oKey) return { provider: 'openrouter', model: oKey };
+
+  return null;
+}
+
 export function setPriceOverride(provider: string, modelId: string, input: number | null, output: number | null): void {
   const id = `${provider}:${modelId}`;
   if (input === null && output === null) {
