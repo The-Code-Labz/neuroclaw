@@ -1430,6 +1430,29 @@ function buildAlfredPersona(): string {
   );
 }
 
+// Refresh a seeded agent's system_prompt ONLY when it's still the unmodified code
+// default (or empty) — so dashboard edits to a seeded agent's persona survive a
+// restart instead of being clobbered. The description (a short label, not the
+// persona) is always kept current. No-op if the agent isn't seeded yet (the
+// caller's INSERT handles first creation).
+function refreshSeededAgentDefaults(
+  database: Database.Database,
+  name: string,
+  defaultPrompt: string,
+  defaultDescription?: string,
+): void {
+  const row = database.prepare('SELECT system_prompt FROM agents WHERE name = ?')
+    .get(name) as { system_prompt: string | null } | undefined;
+  if (!row) return;
+  const sp = row.system_prompt;
+  if (sp == null || sp.trim() === '' || sp === defaultPrompt) {
+    database.prepare('UPDATE agents SET system_prompt = ? WHERE name = ?').run(defaultPrompt, name);
+  }
+  if (defaultDescription !== undefined) {
+    database.prepare('UPDATE agents SET description = ? WHERE name = ?').run(defaultDescription, name);
+  }
+}
+
 function seedDefaultData(database: Database.Database): void {
   // Alfred
   const alfredExists = database.prepare('SELECT id FROM agents WHERE name = ?').get('Alfred');
@@ -1496,9 +1519,8 @@ function seedDefaultData(database: Database.Database): void {
       );
       logger.info(`Seeded sub-agent: ${agent.name}`);
     } else {
-      // Keep system prompt current
-      database.prepare('UPDATE agents SET system_prompt = ?, description = ? WHERE id = ?')
-        .run(agent.systemPrompt, agent.description, row.id);
+      // Preserve dashboard edits — only refresh the prompt if still the default.
+      refreshSeededAgentDefaults(database, agent.name, agent.systemPrompt, agent.description);
     }
   }
 
@@ -1519,11 +1541,8 @@ function seedDefaultData(database: Database.Database): void {
     );
     logger.info('Seeded Sentinel agent');
   }
-  database.prepare('UPDATE agents SET system_prompt = ?, description = ? WHERE name = ?').run(
-    SENTINEL_PROMPT,
-    'Background task manager — monitors stalled tasks and escalates intelligently',
-    'Sentinel',
-  );
+  refreshSeededAgentDefaults(database, 'Sentinel', SENTINEL_PROMPT,
+    'Background task manager — monitors stalled tasks and escalates intelligently');
 
   // Gemini — first-class antigravity (agy) agent, seeded idempotently like Sentinel.
   const GEMINI_PROMPT = `You are Gemini, a NeuroClaw AI specialist powered by Google's Gemini models via the Antigravity CLI.
@@ -1549,12 +1568,8 @@ When delegating to other agents use ask_alfred or spawn_agent. When searching me
     );
     logger.info('Seeded Gemini agent');
   } else {
-    database.prepare('UPDATE agents SET system_prompt = ?, description = ? WHERE name = ?')
-      .run(
-        GEMINI_PROMPT,
-        'Google Gemini specialist via Antigravity CLI — full NeuroClaw tool access',
-        'Gemini',
-      );
+    refreshSeededAgentDefaults(database, 'Gemini', GEMINI_PROMPT,
+      'Google Gemini specialist via Antigravity CLI — full NeuroClaw tool access');
   }
 
   // Seed default CLI tools (idempotent)
