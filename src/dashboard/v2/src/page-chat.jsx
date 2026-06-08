@@ -84,8 +84,10 @@ const Chat = () => {
   const [tools, setTools] = React.useState([]);
   const [spawned, setSpawned] = React.useState([]);
   const [error, setError] = React.useState(null);
-  // Per-session chat-mode override: null = inherit the agent default, true =
-  // force plain completion (no tools/skills/MCP) for this conversation.
+  // This session's chat-mode override: null = inherit the agent default,
+  // true = force plain (no tools/skills/MCP), false = force full agent mode.
+  // Loaded from the session row on switch; an explicit true/false is what the
+  // pill always sends, so toggling OFF actually clears a plain session.
   const [chatModeOverride, setChatModeOverride] = React.useState(null);
   const liveRef = React.useRef(null);
   const abortRef = React.useRef(null);
@@ -283,13 +285,18 @@ const Chat = () => {
   // Load session messages whenever the active session changes; if the session
   // has a still-running (detached) generation, re-attach by polling the run.
   React.useEffect(() => {
-    if (!activeSession) { setMessages([]); return; }
+    if (!activeSession) { setMessages([]); setChatModeOverride(null); return; }
     if (skipSessionReloadRef.current === activeSession) {
       skipSessionReloadRef.current = null;
       return;
     }
     let cancelled = false;
     setError(null);
+
+    // Reflect the session's stored chat-mode so the 💬 pill shows the real state.
+    window.NC_API.get('/api/sessions/' + activeSession)
+      .then(s => { if (!cancelled) setChatModeOverride(s && s.chat_mode != null ? s.chat_mode === 1 : null); })
+      .catch(() => {});
 
     window.NC_API.get('/api/sessions/' + activeSession + '/messages')
       .then(rows => {
@@ -809,6 +816,11 @@ const Chat = () => {
   };
 
   const session = SESSIONS.find(s => s.id === activeSession) || (activeSession ? { id: activeSession, title: activeSession.slice(0, 8), msgs: messages.length, agents: [] } : null);
+  // Effective chat mode for this conversation = session override (if set) else
+  // the active agent's chat_mode default. Drives the 💬 pill's on/off state.
+  const activeAgentRaw  = (window.NC_DATA.AGENTS || []).find(a => (a._raw?.id || a.id) === activeAgent);
+  const agentDefaultPlain = !!(activeAgentRaw?._raw?.chat_mode);
+  const effectivePlain  = chatModeOverride !== null ? chatModeOverride : agentDefaultPlain;
   const [mobSessionsOpen, setMobSessionsOpen] = React.useState(false);
 
   return (
@@ -1154,10 +1166,12 @@ const Chat = () => {
             </div>
             <input ref={fileInputRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.css,.sh,.sql,.pdf,.docx,.epub,.html,.htm,.xhtml" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
             <button className="nc-btn ghost" onClick={() => fileInputRef.current?.click()} disabled={streaming} title="Attach image" style={{ padding: '4px 8px', fontSize: 11 }}>📎</button>
-            <button className="nc-btn ghost" onClick={() => setChatModeOverride(v => v === true ? null : true)} disabled={streaming}
-                    title={chatModeOverride === true ? 'Chat mode ON for this session — plain completion, no tools. Click to inherit the agent default.' : 'Force plain chat mode for this session (no tools / skills / MCP)'}
-                    style={{ padding: '4px 8px', fontSize: 11, color: chatModeOverride === true ? 'var(--neon)' : undefined, borderColor: chatModeOverride === true ? 'var(--neon)' : undefined }}>
-              💬 {chatModeOverride === true ? 'CHAT' : 'chat'}
+            <button className="nc-btn ghost" onClick={() => setChatModeOverride(effectivePlain ? false : true)} disabled={streaming}
+                    title={effectivePlain
+                      ? 'Chat mode ON for this conversation — plain completion (no tools/skills/MCP). Click to switch to full agent mode.'
+                      : 'Full agent mode. Click to switch this conversation to plain chat mode.'}
+                    style={{ padding: '4px 8px', fontSize: 11, color: effectivePlain ? 'var(--neon)' : undefined, borderColor: effectivePlain ? 'var(--neon)' : undefined }}>
+              💬 {effectivePlain ? 'CHAT' : 'chat'}
             </button>
             <button className="nc-btn ghost" onClick={toggleRecording} disabled={streaming || transcribing}
                     title={recording ? 'Stop recording' : transcribing ? 'Transcribing…' : 'Voice input'}
