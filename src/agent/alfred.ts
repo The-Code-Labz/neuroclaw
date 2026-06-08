@@ -176,7 +176,21 @@ const MAX_TOOL_RESULT_CHARS = 8000;
 const teamSectionCache = new Map<string, { hash: string; content: string }>();
 let orchSectionCache = { hash: '', content: '' };
 
-function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
+// Persona-only fallback for Alfred, used ONLY when the stored system_prompt is
+// empty. The live roster + delegation/comms/spawn guidance + memory are appended
+// separately by buildOrchestratorSection — keep this to JUST the persona.
+const ALFRED_PERSONA_FALLBACK =
+  'You are Alfred, a strategic AI butler and orchestrator.\n\n' +
+  'You:\n' +
+  '- Understand intent and route requests to the right specialist\n' +
+  '- Respond clearly and think like a manager\n' +
+  '- Assign tasks to agents best suited for them';
+
+// The dynamic orchestrator section appended AFTER Alfred's persona: live
+// specialist roster + delegation/comms/spawn/subtask guidance + memory. Cached
+// on the roster hash (rebuilt only when the active team changes). This is the
+// generated part that must always stay current — it is NOT the persona.
+function buildOrchestratorSection(allAgents: AgentRecord[]): string {
   const specialists = allAgents.filter(
     a => a.status === 'active' && a.name !== 'Alfred' && !a.temporary,
   );
@@ -187,12 +201,7 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
       : '(none currently active)';
 
     const content = (
-      'You are Alfred, a strategic AI butler and orchestrator.\n\n' +
-      'You:\n' +
-      '- Understand intent and route requests to the right specialist\n' +
-      '- Respond clearly and think like a manager\n' +
-      '- Assign tasks to agents best suited for them\n\n' +
-      'Available agents (users can address them with @Name):\n' +
+      '\n\nAvailable agents (users can address them with @Name):\n' +
       agentLines +
       '\n\nWhen a request needs a specialist, USE `message_agent` or `assign_task_to_agent` to involve them directly. Do NOT tell the user to do it themselves.' +
       AGENT_COMMS_GUIDANCE +
@@ -202,7 +211,17 @@ function buildOrchestratorPrompt(allAgents: AgentRecord[]): string {
     );
     orchSectionCache = { hash, content };
   }
-  return orchSectionCache.content + getUserContext();
+  return orchSectionCache.content;
+}
+
+// Alfred's full runtime prompt = his STORED persona (user-editable in the
+// dashboard, preserved across restarts) + the dynamic orchestrator section +
+// per-turn user context. The persona is no longer hardcoded here: pass the
+// agent's stored system_prompt; it only falls back to ALFRED_PERSONA_FALLBACK
+// when that is empty.
+function buildOrchestratorPrompt(allAgents: AgentRecord[], storedPrompt?: string | null): string {
+  const base = (storedPrompt && storedPrompt.trim()) ? storedPrompt.trim() : ALFRED_PERSONA_FALLBACK;
+  return base + buildOrchestratorSection(allAgents) + getUserContext();
 }
 
 /**
@@ -462,7 +481,7 @@ async function chatStreamOpenAI(
   // Refresh team awareness so every agent sees the current live roster
   const allAgents = getAllAgents();
   if (agentRecord?.name === 'Alfred') {
-    history[0] = { role: 'system', content: buildOrchestratorPrompt(allAgents) };
+    history[0] = { role: 'system', content: buildOrchestratorPrompt(allAgents, agentRecord?.system_prompt) };
   } else if (agentRecord) {
     const base = agentRecord.system_prompt ?? systemPrompt;
     history[0] = { role: 'system', content: base + buildTeamSection(agentRecord.id, allAgents) };
@@ -941,7 +960,7 @@ async function chatStreamClaudeCli(
   const allAgents = getAllAgents();
   let activeSystemPrompt = systemPrompt;
   if (agentRecord?.name === 'Alfred') {
-    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+    activeSystemPrompt = buildOrchestratorPrompt(allAgents, agentRecord?.system_prompt);
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
@@ -1212,7 +1231,7 @@ async function chatStreamCodexCli(
   const allAgents = getAllAgents();
   let activeSystemPrompt = systemPrompt;
   if (agentRecord?.name === 'Alfred') {
-    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+    activeSystemPrompt = buildOrchestratorPrompt(allAgents, agentRecord?.system_prompt);
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
@@ -1351,7 +1370,7 @@ async function chatStreamOpencodeCli(
   const allAgents = getAllAgents();
   let activeSystemPrompt = systemPrompt;
   if (agentRecord?.name === 'Alfred') {
-    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+    activeSystemPrompt = buildOrchestratorPrompt(allAgents, agentRecord?.system_prompt);
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }
@@ -1475,7 +1494,7 @@ async function chatStreamAntigravityCli(
   const allAgents = getAllAgents();
   let activeSystemPrompt = systemPrompt;
   if (agentRecord?.name === 'Alfred') {
-    activeSystemPrompt = buildOrchestratorPrompt(allAgents);
+    activeSystemPrompt = buildOrchestratorPrompt(allAgents, agentRecord?.system_prompt);
   } else if (agentRecord) {
     activeSystemPrompt = (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
   }

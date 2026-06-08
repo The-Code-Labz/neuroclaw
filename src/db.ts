@@ -1416,6 +1416,20 @@ function buildAlfredPrompt(): string {
   );
 }
 
+// Persona-only default for Alfred. The live specialist roster + spawn/comms
+// guidance are appended at RUNTIME by buildOrchestratorPrompt() (alfred.ts), so
+// they are intentionally NOT baked in here — this stays the user-editable persona
+// that the dashboard exposes and that the runtime now actually uses.
+function buildAlfredPersona(): string {
+  return (
+    'You are Alfred, a strategic AI butler and orchestrator.\n\n' +
+    'You:\n' +
+    '- Understand intent and route requests to the right specialist\n' +
+    '- Respond clearly and think like a manager\n' +
+    '- Assign tasks to agents best suited for them'
+  );
+}
+
 function seedDefaultData(database: Database.Database): void {
   // Alfred
   const alfredExists = database.prepare('SELECT id FROM agents WHERE name = ?').get('Alfred');
@@ -1428,7 +1442,7 @@ function seedDefaultData(database: Database.Database): void {
       alfredId,
       'Alfred',
       'Strategic AI butler and orchestrator',
-      buildAlfredPrompt(),
+      buildAlfredPersona(),
       config.voidai.model,
       'orchestrator',
       JSON.stringify(['orchestrate', 'delegate', 'plan', 'respond']),
@@ -1448,9 +1462,18 @@ function seedDefaultData(database: Database.Database): void {
     logger.info('Seeded default Alfred agent');
   }
 
-  // Always keep seeded agent prompts current (idempotent update)
   database.exec("UPDATE agents SET role = 'orchestrator' WHERE name = 'Alfred'");
-  database.prepare('UPDATE agents SET system_prompt = ? WHERE name = ?').run(buildAlfredPrompt(), 'Alfred');
+  // Alfred's system_prompt is NO LONGER overwritten on every boot — dashboard
+  // edits now persist. One-time migration: the legacy default baked the roster +
+  // spawn guidance into the stored prompt; those are now appended at runtime by
+  // buildOrchestratorPrompt(), so collapse an UNMODIFIED legacy default to the
+  // persona-only form. Any customization (prompt != the legacy default) is left
+  // untouched.
+  const alfredPrompt = (database.prepare("SELECT system_prompt FROM agents WHERE name = 'Alfred'")
+    .get() as { system_prompt: string | null } | undefined)?.system_prompt;
+  if (alfredPrompt == null || alfredPrompt.trim() === '' || alfredPrompt === buildAlfredPrompt()) {
+    database.prepare("UPDATE agents SET system_prompt = ? WHERE name = 'Alfred'").run(buildAlfredPersona());
+  }
 
   for (const agent of SUB_AGENTS) {
     const suppressed = (database.prepare("SELECT value FROM config_items WHERE key = ?")
