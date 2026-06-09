@@ -279,18 +279,18 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
 // API model (VoidAI preferred, OpenRouter fallback) and run a normal plain turn.
 const CLI_CHATMODE_FALLBACK_PROVIDERS = new Set(['codex', 'antigravity', 'claude-interactive']);
 
-type ChatModeCandidate = { client: ReturnType<typeof getClient>; model: string };
+type ChatModeCandidate = { client: ReturnType<typeof getClient>; model: string; provider: string };
 
 function resolveChatModeFallback(rawModel: string): ChatModeCandidate[] {
   const out: ChatModeCandidate[] = resolveEquivalentApiModels(rawModel).map(eq =>
     eq.provider === 'openrouter'
-      ? { client: getOpenRouterClient(), model: eq.model }
-      : { client: getClient(),           model: eq.model },
+      ? { client: getOpenRouterClient(), model: eq.model, provider: 'openrouter' }
+      : { client: getClient(),           model: eq.model, provider: 'voidai' },
   );
   if (out.length === 0) {
     // No equivalent found — chat mode still works on the VoidAI default model.
     logger.warn('chat mode: no API equivalent for CLI model; using VoidAI default', { rawModel, fallback: config.voidai.model });
-    out.push({ client: getClient(), model: config.voidai.model });
+    out.push({ client: getClient(), model: config.voidai.model, provider: 'voidai' });
   }
   return out;
 }
@@ -305,7 +305,7 @@ function resolveChatModeClient(agentRecord: AgentRecord | undefined): ChatModeCa
     return resolveChatModeFallback(agentRecord?.model ?? '');
   }
   const r = resolveProviderClient(provider);
-  return [{ client: r.client, model: agentRecord?.model || r.defaultModel }];
+  return [{ client: r.client, model: agentRecord?.model || r.defaultModel, provider: r.key }];
 }
 
 // Some providers (notably VoidAI's gemini) return their failure as the completion
