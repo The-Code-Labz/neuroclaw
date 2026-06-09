@@ -1788,9 +1788,15 @@ async function chatStreamPlainOpenAI(
     let guardBuffer = '';   // accumulates the un-flushed prefix while inconclusive
     let released = false;   // true once the prefix is cleared and we stream live
     let sawError = false;   // true if the error marker was detected mid-stream
+    let usageCapture: { prompt_tokens?: number; completion_tokens?: number } | null = null;  // OpenAI CompletionUsage (structural subset)
     try {
-      const stream = await cand.client.chat.completions.create({ model: cand.model, messages: history, stream: true });
+      const stream = await cand.client.chat.completions.create({ model: cand.model, messages: history, stream: true, stream_options: { include_usage: true } });
       for await (const part of stream) {
+        // Usage rides the final chunk, which has no content delta — read it
+        // BEFORE the `!delta` skip below or it's lost. (Providers that ignore
+        // stream_options never send it → usageCapture stays null and we log
+        // nothing rather than fabricate an estimate.)
+        if (part.usage) usageCapture = part.usage;
         const delta = part.choices?.[0]?.delta?.content ?? '';
         if (!delta) continue;
         attempt += delta;
@@ -1816,6 +1822,17 @@ async function chatStreamPlainOpenAI(
     // Short clean reply that ended before the guard released → flush it now.
     if (!released) { await onChunk(guardBuffer); released = true; }
     text = attempt;
+    // Real token usage from the winning candidate's final chunk (attributed to
+    // the actual upstream API — voidai/openrouter for CLI-fallback agents).
+    if (usageCapture?.prompt_tokens != null) {
+      logSpend({
+        provider: cand.provider, model_id: cand.model,
+        input_tokens: usageCapture.prompt_tokens,
+        output_tokens: usageCapture.completion_tokens ?? 0,
+        agent_id: agentId ?? null, session_id: sessionId,
+      });
+      bumpRunTokens(activeRunId, usageCapture.prompt_tokens, usageCapture.completion_tokens ?? 0);
+    }
     break;
   }
 
