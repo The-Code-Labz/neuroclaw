@@ -58,9 +58,11 @@ function fmtCost(usd, provider) {
 // ── Subscription quota panel ─────────────────────────────────────────────────
 
 const QUOTA_PROVIDERS = [
-  { key: 'antigravity', label: 'Antigravity', color: '#34d399', endpoint: '/api/providers/antigravity/usage' },
-  { key: 'claude',      label: 'Claude CLI',  color: '#7dd3fc', endpoint: '/api/providers/claude/usage'      },
-  { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage' },
+  { key: 'antigravity', label: 'Antigravity', color: '#34d399',     endpoint: '/api/providers/antigravity/usage', style: 'antigravity' },
+  { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows' },
+  { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows' },
+  { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
+  { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: null, style: 'note', note: 'Limit window not available for coding-plan keys — see token usage below.' },
 ];
 
 function QuotaPanel({ providerCfg }) {
@@ -68,6 +70,7 @@ function QuotaPanel({ providerCfg }) {
   const [loading, setLoading] = React.useState(true);
 
   React.useEffect(() => {
+    if (!providerCfg.endpoint) { setLoading(false); return; }  // note-only panel (e.g. Kimi)
     window.NC_API.get(providerCfg.endpoint)
       .then(d => setData(d))
       .catch(() => setData({ ok: false, error: 'fetch failed' }))
@@ -92,8 +95,8 @@ function QuotaPanel({ providerCfg }) {
 
       {!loading && !data && <span className="mono muted" style={{ fontSize: 11 }}>unavailable</span>}
 
-      {/* Codex — quota windows */}
-      {!loading && data && providerCfg.key === 'codex' && (
+      {/* Windows-style providers (codex / claude / minimax) */}
+      {!loading && data && providerCfg.style === 'windows' && (
         <div>
           {data.ok && data.windows?.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -159,11 +162,9 @@ function QuotaPanel({ providerCfg }) {
         </div>
       )}
 
-      {/* Claude — subscription text */}
-      {!loading && data && providerCfg.key === 'claude' && (
-        <span className="mono" style={{ fontSize: 10, color: data.ok ? color : 'var(--muted)', lineHeight: 1.5 }}>
-          {data.text || (data.error ?? 'no data')}
-        </span>
+      {/* Note-only providers (e.g. Kimi) */}
+      {providerCfg.style === 'note' && (
+        <span className="mono muted" style={{ fontSize: 10, lineHeight: 1.5 }}>{providerCfg.note}</span>
       )}
     </div>
   );
