@@ -997,6 +997,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/minimax/usage', async (c) => {
+    try {
+      const { fetchMinimaxUsage } = await import('../infra/minimax-usage');
+      return c.json(await fetchMinimaxUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'minimax', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   app.get('/api/providers/antigravity/usage', async (c) => {
     try {
       const { probeAntigravity } = await import('../providers/antigravity');
@@ -1022,47 +1031,10 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.get('/api/providers/claude/usage', async (c) => {
     try {
-      const { spawn: spawnAsync, spawnSync } = await import('child_process');
-      const fs   = await import('fs');
-      const path = await import('path');
-      const home = process.env.HOME ?? '';
-      let cmd = config.claude.cliCommand;
-      if (!path.isAbsolute(cmd) || !fs.existsSync(cmd)) {
-        const which = spawnSync('which', [cmd], { encoding: 'utf-8' });
-        const found = which.stdout?.trim();
-        if (found) {
-          cmd = found;
-        } else {
-          const candidates = [
-            home && path.join(home, '.local/bin', cmd),
-            home && path.join(home, '.claude/local', cmd),
-            `/usr/local/bin/${cmd}`,
-            `/opt/homebrew/bin/${cmd}`,
-          ].filter(Boolean) as string[];
-          cmd = candidates.find(p => fs.existsSync(p)) ?? cmd;
-        }
-      }
-      const text = await new Promise<string>((resolve, reject) => {
-        const child = spawnAsync(cmd, ['--print', '/usage'], {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, PATH: `${home}/.local/bin:${process.env.PATH}` },
-        });
-        let stdout = '', stderr = '';
-        child.stdout!.on('data', (d: Buffer) => { stdout += d.toString(); });
-        child.stderr!.on('data', (d: Buffer) => { stderr += d.toString(); });
-        const timer = setTimeout(() => {
-          try { child.kill('SIGKILL'); } catch { /* ignore */ }
-          reject(new Error('claude --print /usage timed out'));
-        }, 15_000);
-        child.on('error', (err) => { clearTimeout(timer); reject(err); });
-        child.on('close', () => {
-          clearTimeout(timer);
-          resolve(stdout.trim() || stderr.trim() || 'no output');
-        });
-      });
-      return c.json({ ok: !!text && text !== 'no output', provider: 'claude', text });
+      const { fetchClaudeUsage } = await import('../infra/claude-usage');
+      return c.json(await fetchClaudeUsage());
     } catch (err) {
-      return c.json({ ok: false, provider: 'claude', text: (err as Error).message }, 500);
+      return c.json({ ok: false, provider: 'claude', windows: [], error: (err as Error).message }, 500);
     }
   });
 
