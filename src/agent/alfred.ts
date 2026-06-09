@@ -318,6 +318,24 @@ function isErrorReply(text: string): boolean {
   return /^\[An error occurred\.\s*Reference:/i.test(t);
 }
 
+// Longest the error-as-content marker can be ("[An error occurred. Reference:"
+// is 30 chars); once a buffer that starts with '[' exceeds this without matching
+// the marker, it's provably NOT the error prefix and can be released live.
+const ERROR_GUARD_LEN = 48;
+
+// Decide, from the bytes streamed so far, whether the reply can still turn out to
+// be VoidAI's error-as-content. Lets the happy path go live with ~zero buffering
+// (anything not starting with '[' is cleared immediately) while withholding only
+// a '['-leading prefix until the marker is confirmed or ruled out.
+function guardDecision(buf: string): 'clean' | 'error' | 'pending' {
+  const ts = buf.trimStart();
+  if (ts === '') return 'pending';                 // only whitespace so far
+  if (ts[0] !== '[') return 'clean';               // marker must start with '['
+  if (isErrorReply(buf)) return 'error';           // full marker matched → fail fast
+  if (buf.trim().length >= ERROR_GUARD_LEN) return 'clean';  // long enough, not the marker
+  return 'pending';                                // '['-leading but inconclusive — keep buffering
+}
+
 function buildMemorySection(): string {
   if (!config.mcp.enabled) return '';
   return (
@@ -1718,6 +1736,7 @@ async function chatStreamPlainOpenAI(
   systemPrompt: string,
   agentId?: string,
   onMeta?: (e: MetaEvent) => void | Promise<void>,
+  attachments?: ChatImageAttachment[],
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
@@ -1740,38 +1759,63 @@ async function chatStreamPlainOpenAI(
   // Bare mode: history[0] is ALWAYS just persona (+ memory) — no team / skills / tools.
   history[0] = { role: 'system', content: persona + memoryBlock };
   while (history.length > 1 && history[history.length - 1].role === 'user') history.pop();
-  history.push({ role: 'user', content: userMessage });
+  // Native multi-modal: when the route resolved vision_mode='native', images
+  // arrive as data-URI attachments — send them as image_url content parts so the
+  // (vision-capable) model sees them directly. Mirrors chatStreamOpenAI.
+  if (attachments && attachments.length > 0) {
+    const content: any[] = [];
+    if (userMessage) content.push({ type: 'text', text: userMessage });
+    for (const a of attachments) content.push({ type: 'image_url', image_url: { url: a.url } });
+    history.push({ role: 'user', content });
+  } else {
+    history.push({ role: 'user', content: userMessage });
+  }
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
   }
 
-  // Try each candidate in order. Single-candidate (OpenAI-compat) streams live;
-  // multi-candidate (CLI fallback) buffers each attempt so a flaky primary that
-  // returns an error-as-content can be retried on the backup without leaking it.
+  // Try each candidate in order with PREFIX-GUARDED streaming: stream live, but
+  // withhold only a '['-leading prefix until VoidAI's error-as-content marker
+  // ([An error occurred. Reference: …]) is confirmed or ruled out. The happy path
+  // releases on the first non-'[' byte (~zero buffering); a flaky primary that
+  // returns the error is aborted mid-stream — before anything is emitted — and
+  // retried on the backup candidate without ever leaking the error to the user.
   let text = '';
   let lastErr = '';
-  const streamLive = candidates.length === 1;
   for (const cand of candidates) {
     let attempt = '';
+    let guardBuffer = '';   // accumulates the un-flushed prefix while inconclusive
+    let released = false;   // true once the prefix is cleared and we stream live
+    let sawError = false;   // true if the error marker was detected mid-stream
     try {
       const stream = await cand.client.chat.completions.create({ model: cand.model, messages: history, stream: true });
       for await (const part of stream) {
         const delta = part.choices?.[0]?.delta?.content ?? '';
-        if (delta) { attempt += delta; if (streamLive) await onChunk(delta); }
+        if (!delta) continue;
+        attempt += delta;
+        if (released) { await onChunk(delta); continue; }
+        guardBuffer += delta;
+        const decision = guardDecision(guardBuffer);
+        if (decision === 'error') { sawError = true; break; }   // fail fast: abort the primary
+        if (decision === 'clean') { await onChunk(guardBuffer); released = true; }
+        // 'pending' → keep buffering, emit nothing yet
       }
     } catch (err) {
       lastErr = (err as Error).message;
       logger.warn('chatStreamPlainOpenAI attempt failed', { agentId, provider: agentRecord?.provider, model: cand.model, err: lastErr });
       continue;
     }
-    if (isErrorReply(attempt)) {
-      lastErr = attempt.trim().slice(0, 200) || 'empty response';
+    // Mid-stream error marker, or a stream that ended while still buffering an
+    // error/empty reply → suppress and try the next candidate.
+    if (sawError || (!released && isErrorReply(guardBuffer))) {
+      lastErr = guardBuffer.trim().slice(0, 200) || 'empty response';
       logger.warn('chatStreamPlainOpenAI: provider returned error-as-content', { agentId, model: cand.model, snippet: lastErr });
       continue;
     }
+    // Short clean reply that ended before the guard released → flush it now.
+    if (!released) { await onChunk(guardBuffer); released = true; }
     text = attempt;
-    if (!streamLive) await onChunk(text);   // emit the validated reply (buffered path)
     break;
   }
 
@@ -1798,6 +1842,7 @@ async function chatStreamPlainAnthropic(
   systemPrompt: string,
   agentId?: string,
   onMeta?: (e: MetaEvent) => void | Promise<void>,
+  attachments?: ChatImageAttachment[],
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
@@ -1807,6 +1852,28 @@ async function chatStreamPlainAnthropic(
   const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   const provider = agentRecord?.provider;
+
+  // The Claude Agent SDK CLI transport takes a plain-string prompt — it can't
+  // carry native image blocks — so any 'native'-mode attachments would be
+  // silently dropped here. Describe them via the vision service and inline the
+  // descriptions (the universal fallback the route uses for preprocess mode).
+  if (attachments && attachments.length > 0) {
+    try {
+      const { describeImages } = await import('../vision/vision-service');
+      const descriptions = await describeImages(attachments, {
+        userPrompt: userMessage,
+        provider:   agentRecord?.vision_provider ?? undefined,
+        agentName:  agentRecord?.name,
+        mode:       'preprocess',
+      });
+      const block = descriptions
+        .map((d, i) => `[Image ${i + 1}${attachments[i].name ? ` "${attachments[i].name}"` : ''}: ${d}]`)
+        .join('\n');
+      userMessage = (userMessage ? `${block}\n\n${userMessage}` : block).trim();
+    } catch (err) {
+      userMessage = `[image attached but description failed: ${(err as Error).message.slice(0, 120)}]\n\n${userMessage}`.trim();
+    }
+  }
 
   // Reuse the SAME transport as agent mode (the Claude Agent SDK CLI) so the
   // working credential is used — subscription OAuth for plain 'anthropic' (NOT
@@ -1914,7 +1981,7 @@ export async function chatStream(
     if (effectiveChatMode) {
       const p = agentRecord?.provider;
       if (p === 'anthropic' || isGatewayProvider(p)) {
-        return chatStreamPlainAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+        return chatStreamPlainAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage);
       }
       if (p === 'mcp') {
         // MCP-backed agents have no local model to map — chat mode can't apply.
@@ -1922,7 +1989,7 @@ export async function chatStream(
       } else {
         // OpenAI-compatible providers AND CLI providers (codex/antigravity/
         // claude-interactive — mapped to an equivalent API model inside).
-        return chatStreamPlainOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+        return chatStreamPlainOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage);
       }
     }
   }
