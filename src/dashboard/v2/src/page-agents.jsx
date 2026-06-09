@@ -55,6 +55,7 @@ const AgentCard = ({ a, onEdit, onDelete, onActivate, onHardDelete }) => {
         <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginBottom: 10 }}>
           {a.caps.map((c, i) => <span key={i} className="tag" style={{ fontSize: 9, padding: '1px 6px' }}>{c}</span>)}
           {a.exec && <span className="tag amber" style={{ fontSize: 9, padding: '1px 6px' }}>exec</span>}
+          {a._raw?.chat_mode === 1 && <span className="tag cyan" style={{ fontSize: 9, padding: '1px 6px' }}>chat</span>}
         </div>
 
         <div style={{ display: 'flex', gap: 6, paddingTop: 10, borderTop: '1px dashed rgba(0,183,255,0.1)' }}>
@@ -358,7 +359,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       provider,
       model: model.trim() || undefined,
       model_tier: tier,
-      exec_enabled: exec,
+      // Chat mode has no tools, so exec is meaningless there — never persist both.
+      exec_enabled: chatMode ? false : exec,
       chat_mode: chatMode,
       system_prompt: prompt.trim(),
       capabilities: caps.split(',').map(c => c.trim()).filter(Boolean),
@@ -554,14 +556,14 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         )}
         <div className="field" style={{ marginTop: 10 }}><label>Capabilities (comma-sep)</label><input className="nc-input" value={caps} onChange={e => setCaps(e.target.value)} placeholder="research, summarize"/></div>
         <div className="field" style={{ marginTop: 10 }}>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input type="checkbox" checked={exec} onChange={e => setExec(e.target.checked)} style={{ width: 'auto' }}/>
-            <span>Exec enabled — bash_run / fs_read / fs_write</span>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, opacity: chatMode ? 0.45 : 1 }}>
+            <input type="checkbox" checked={exec} disabled={chatMode} onChange={e => setExec(e.target.checked)} style={{ width: 'auto' }}/>
+            <span>Exec enabled — bash_run / fs_read / fs_write{chatMode ? ' (disabled in chat mode)' : ''}</span>
           </label>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input type="checkbox" checked={chatMode} onChange={e => setChatMode(e.target.checked)} style={{ width: 'auto' }}/>
+            <input type="checkbox" checked={chatMode} onChange={e => { const on = e.target.checked; setChatMode(on); if (on) setExec(false); }} style={{ width: 'auto' }}/>
             <span>Chat mode — plain completion (no tools / skills / MCP / decomposition)</span>
           </label>
         </div>
