@@ -1936,6 +1936,17 @@ async function chatStreamPlainAnthropic(
       execEnabled:  false,   // no built-in Bash/Read/Write/… tools
       noMcp:        true,    // no NeuroClaw / Composio / user MCP servers
       maxTurns:     1,       // single conversational turn (no tool loop anyway)
+      onUsage: u => {
+        // ClaudeCliUsage fields are optional — guard before logging or we write NULL/0.
+        if (u.input_tokens != null && u.output_tokens != null) {
+          logSpend({
+            provider: provider ?? 'anthropic', model_id: model,
+            input_tokens: u.input_tokens, output_tokens: u.output_tokens,
+            agent_id: agentId ?? null, session_id: sessionId,
+          });
+          bumpRunTokens(activeRunId, u.input_tokens, u.output_tokens);
+        }
+      },
     })) {
       text += chunk;
       await onChunk(chunk);
