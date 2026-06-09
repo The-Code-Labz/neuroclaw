@@ -51,7 +51,7 @@ import {
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
-import { resolveEquivalentApiModel } from '../system/model-catalog';
+import { resolveEquivalentApiModels } from '../system/model-catalog';
 import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
@@ -279,25 +279,43 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
 // API model (VoidAI preferred, OpenRouter fallback) and run a normal plain turn.
 const CLI_CHATMODE_FALLBACK_PROVIDERS = new Set(['codex', 'antigravity', 'claude-interactive']);
 
-function resolveChatModeFallback(rawModel: string): { client: ReturnType<typeof getClient>; model: string } {
-  const eq = resolveEquivalentApiModel(rawModel);
-  if (eq?.provider === 'openrouter') return { client: getOpenRouterClient(), model: eq.model };
-  if (eq?.provider === 'voidai')     return { client: getClient(),           model: eq.model };
-  // No equivalent found — chat mode still works on the VoidAI default model.
-  logger.warn('chat mode: no API equivalent for CLI model; using VoidAI default', { rawModel, fallback: config.voidai.model });
-  return { client: getClient(), model: config.voidai.model };
+type ChatModeCandidate = { client: ReturnType<typeof getClient>; model: string };
+
+function resolveChatModeFallback(rawModel: string): ChatModeCandidate[] {
+  const out: ChatModeCandidate[] = resolveEquivalentApiModels(rawModel).map(eq =>
+    eq.provider === 'openrouter'
+      ? { client: getOpenRouterClient(), model: eq.model }
+      : { client: getClient(),           model: eq.model },
+  );
+  if (out.length === 0) {
+    // No equivalent found — chat mode still works on the VoidAI default model.
+    logger.warn('chat mode: no API equivalent for CLI model; using VoidAI default', { rawModel, fallback: config.voidai.model });
+    out.push({ client: getClient(), model: config.voidai.model });
+  }
+  return out;
 }
 
-// Resolve the OpenAI-compatible client + model a plain chat-mode turn should use:
-// OpenAI-compatible providers use their own client; CLI providers map to an
-// equivalent API model via resolveChatModeFallback.
-function resolveChatModeClient(agentRecord: AgentRecord | undefined): { client: ReturnType<typeof getClient>; model: string } {
+// Resolve the candidate client+model list a plain chat-mode turn should try, in
+// order. OpenAI-compatible providers use their own client (single candidate); CLI
+// providers map to the equivalent API model(s) — VoidAI then OpenRouter — so a
+// flaky primary (e.g. VoidAI's gemini) is retried on the backup.
+function resolveChatModeClient(agentRecord: AgentRecord | undefined): ChatModeCandidate[] {
   const provider = agentRecord?.provider;
   if (provider && CLI_CHATMODE_FALLBACK_PROVIDERS.has(provider)) {
     return resolveChatModeFallback(agentRecord?.model ?? '');
   }
   const r = resolveProviderClient(provider);
-  return { client: r.client, model: agentRecord?.model || r.defaultModel };
+  return [{ client: r.client, model: agentRecord?.model || r.defaultModel }];
+}
+
+// Some providers (notably VoidAI's gemini) return their failure as the completion
+// TEXT (HTTP 200) instead of throwing — e.g. "[An error occurred. Reference: …]".
+// Treat that, and an empty completion, as a failed attempt so it isn't persisted
+// or ingested and the next candidate can be tried.
+function isErrorReply(text: string): boolean {
+  const t = text.trim();
+  if (t === '') return true;
+  return /^\[An error occurred\.\s*Reference:/i.test(t);
 }
 
 function buildMemorySection(): string {
@@ -1708,9 +1726,9 @@ async function chatStreamPlainOpenAI(
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  // OpenAI-compatible providers use their own client; CLI providers
-  // (codex/antigravity/claude-interactive) map to the equivalent API model.
-  const { client, model } = resolveChatModeClient(agentRecord);
+  // OpenAI-compatible providers use their own client (single candidate); CLI
+  // providers map to equivalent API model(s) — VoidAI then OpenRouter — to retry.
+  const candidates = resolveChatModeClient(agentRecord);
   const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
   // Passive memory (read): auto-inject relevant long-term memories. Reuses the
   // warm prefetchMemoryContext cache from chatStream() → ~no added latency.
@@ -1728,18 +1746,39 @@ async function chatStreamPlainOpenAI(
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
   }
 
+  // Try each candidate in order. Single-candidate (OpenAI-compat) streams live;
+  // multi-candidate (CLI fallback) buffers each attempt so a flaky primary that
+  // returns an error-as-content can be retried on the backup without leaking it.
   let text = '';
-  try {
-    const stream = await client.chat.completions.create({ model, messages: history, stream: true });
-    for await (const part of stream) {
-      const delta = part.choices?.[0]?.delta?.content ?? '';
-      if (delta) { text += delta; await onChunk(delta); }
+  let lastErr = '';
+  const streamLive = candidates.length === 1;
+  for (const cand of candidates) {
+    let attempt = '';
+    try {
+      const stream = await cand.client.chat.completions.create({ model: cand.model, messages: history, stream: true });
+      for await (const part of stream) {
+        const delta = part.choices?.[0]?.delta?.content ?? '';
+        if (delta) { attempt += delta; if (streamLive) await onChunk(delta); }
+      }
+    } catch (err) {
+      lastErr = (err as Error).message;
+      logger.warn('chatStreamPlainOpenAI attempt failed', { agentId, provider: agentRecord?.provider, model: cand.model, err: lastErr });
+      continue;
     }
-  } catch (err) {
-    logger.error('chatStreamPlainOpenAI failed', { agentId, provider: agentRecord?.provider, model, err: (err as Error).message });
+    if (isErrorReply(attempt)) {
+      lastErr = attempt.trim().slice(0, 200) || 'empty response';
+      logger.warn('chatStreamPlainOpenAI: provider returned error-as-content', { agentId, model: cand.model, snippet: lastErr });
+      continue;
+    }
+    text = attempt;
+    if (!streamLive) await onChunk(text);   // emit the validated reply (buffered path)
+    break;
+  }
+
+  if (!text) {
     history.pop();   // drop the optimistic user turn so retries start clean
-    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
-    await onChunk(`⚠️ Chat mode error: ${(err as Error).message}`);
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: lastErr || 'chat mode: no response' });
+    await onChunk(`⚠️ Chat mode error: ${lastErr || 'no response'}`);
     return;
   }
 
@@ -1748,7 +1787,7 @@ async function chatStreamPlainOpenAI(
   logAnalytics('message_sent', { role: 'assistant', length: text.length, agentId, chat_mode: true }, sessionId);
   // Passive memory (write): ingest the exchange. Enqueue-only — the extraction
   // LLM call runs later in the throttled job runner, so no per-turn cost.
-  if (text) ingestExchangeAsync({ source: 'chat', agent_id: agentId, agent_name: agentRecord?.name, session_id: sessionId, user_text: userMessage, assistant_text: text });
+  ingestExchangeAsync({ source: 'chat', agent_id: agentId, agent_name: agentRecord?.name, session_id: sessionId, user_text: userMessage, assistant_text: text });
   if (ownsRun) endRun(activeRunId, { status: 'done', final_output: text });
 }
 

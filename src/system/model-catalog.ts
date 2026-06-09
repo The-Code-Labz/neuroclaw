@@ -573,35 +573,38 @@ function modelKey(id: string): string {
 }
 
 /**
- * Resolve any model id (e.g. a CLI provider's model) to the equivalent model on
- * an API provider, for chat-mode fallback. VoidAI is preferred, OpenRouter is the
- * backup. Strategy: strip a provider prefix, try an exact catalog match, then a
- * normalized match (effort suffix removed, dash/dot-insensitive). Returns null
- * when nothing matches.
+ * Resolve any model id (e.g. a CLI provider's model) to the equivalent model(s)
+ * on an API provider, for chat-mode fallback. Returns an ORDERED list of
+ * candidates — VoidAI preferred, OpenRouter as the resilience fallback (so a
+ * flaky VoidAI model, e.g. its gemini, can be retried on OpenRouter). Strategy
+ * per provider: strip a provider prefix, try an exact catalog match, then a
+ * normalized match (effort suffix removed, dash/dot-insensitive). Empty when
+ * nothing matches.
  *
- *   gpt-5.4                              -> { voidai, gpt-5.4 }
- *   claude-sonnet-4-6                    -> { voidai, claude-sonnet-4-6 }
- *   antigravity/gemini-3-5-flash-medium  -> { voidai, gemini-3.5-flash }
+ *   gpt-5.4                              -> [voidai gpt-5.4, openrouter openai/gpt-5.4]
+ *   claude-sonnet-4-6                    -> [voidai claude-sonnet-4-6]
+ *   antigravity/gemini-3-5-flash-medium  -> [voidai gemini-3.5-flash, openrouter google/gemini-3.5-flash]
  */
-export function resolveEquivalentApiModel(rawModel: string): { provider: 'voidai' | 'openrouter'; model: string } | null {
-  if (!rawModel) return null;
+export function resolveEquivalentApiModels(rawModel: string): Array<{ provider: 'voidai' | 'openrouter'; model: string }> {
+  const out: Array<{ provider: 'voidai' | 'openrouter'; model: string }> = [];
+  if (!rawModel) return out;
   const bare = rawModel.includes('/') ? rawModel.split('/').pop()! : rawModel;
   const voidaiRows = listCatalog({ provider: 'voidai' }).map(r => r.model_id);
   const orRows     = listCatalog({ provider: 'openrouter' }).map(r => r.model_id);
+  const push = (provider: 'voidai' | 'openrouter', model: string | undefined) => {
+    if (model && !out.some(o => o.provider === provider && o.model === model)) out.push({ provider, model });
+  };
 
   // 1. Exact id match (VoidAI preferred, then OpenRouter family-prefixed).
-  if (voidaiRows.includes(bare)) return { provider: 'voidai', model: bare };
-  const orExact = orRows.find(m => m === bare || m.endsWith('/' + bare));
-  if (orExact) return { provider: 'openrouter', model: orExact };
+  if (voidaiRows.includes(bare)) push('voidai', bare);
+  push('openrouter', orRows.find(m => m === bare || m.endsWith('/' + bare)));
 
   // 2. Normalized match: drop the effort suffix, compare separator-insensitively.
   const key = modelKey(stripEffortSuffix(bare));
-  const vKey = voidaiRows.find(m => modelKey(m) === key);
-  if (vKey) return { provider: 'voidai', model: vKey };
-  const oKey = orRows.find(m => modelKey(m.split('/').pop()!) === key);
-  if (oKey) return { provider: 'openrouter', model: oKey };
+  push('voidai', voidaiRows.find(m => modelKey(m) === key));
+  push('openrouter', orRows.find(m => modelKey(m.split('/').pop()!) === key));
 
-  return null;
+  return out;
 }
 
 export function setPriceOverride(provider: string, modelId: string, input: number | null, output: number | null): void {
