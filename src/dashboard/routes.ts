@@ -50,7 +50,7 @@ import { getOpenRouterClient } from '../agent/openrouter-client';
 import { probeClaudeCli } from '../providers/claude-cli';
 import { getCodexCliQueueLength, probeCodexCli } from '../providers/codex-cli';
 import { fetchCodexUsage } from '../infra/codex-usage';
-import { probeAntigravity, getAntigravityQueueLength, fetchAntigravityUsage } from '../providers/antigravity';
+import { probeAntigravity, getAntigravityQueueLength } from '../providers/antigravity';
 import { probeOpencodeCli, getOpencodeCliQueueLength } from '../providers/opencode-cli';
 import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
@@ -1017,24 +1017,23 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.get('/api/providers/antigravity/usage', async (c) => {
     try {
-      const { probeAntigravity } = await import('../providers/antigravity');
-      const fs = await import('fs');
-      const os = await import('os');
-      const path = await import('path');
-      const probe = await probeAntigravity();
-      // Read current model from settings.json
-      let currentModel: string | null = null;
-      let subscriptionExpiry: string | null = null;
+      // Per-model quota windows from Google Code Assist (cloudcode-pa). The old
+      // `agy --print /usage` CLI scrape hangs (agy is interactive-only now), so
+      // we hit the same backend agy does. See src/infra/antigravity-usage.ts.
+      const { fetchAntigravityUsage } = await import('../infra/antigravity-usage');
+      const result = await fetchAntigravityUsage();
+      // Enrich with the active model as the panel sub-line, when readable.
       try {
+        const fs = await import('fs');
+        const os = await import('os');
+        const path = await import('path');
         const settingsDir = config.antigravity.settingsDir || path.join(os.homedir(), '.gemini', 'antigravity-cli');
-        const raw = fs.readFileSync(path.join(settingsDir, 'settings.json'), 'utf-8');
-        const settings = JSON.parse(raw) as { model?: string };
-        currentModel = settings.model ?? null;
+        const settings = JSON.parse(fs.readFileSync(path.join(settingsDir, 'settings.json'), 'utf-8')) as { model?: string };
+        if (settings.model) (result as { plan?: string }).plan = settings.model;
       } catch { /* non-fatal */ }
-      const usageRows = probe.ok ? await fetchAntigravityUsage() : [];
-      return c.json({ ok: probe.ok, provider: 'antigravity', version: probe.model, currentModel, subscriptionExpiry, usageRows, error: probe.error });
+      return c.json(result);
     } catch (err) {
-      return c.json({ ok: false, provider: 'antigravity', error: (err as Error).message }, 500);
+      return c.json({ ok: false, provider: 'antigravity', windows: [], error: (err as Error).message }, 500);
     }
   });
 

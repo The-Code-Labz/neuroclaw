@@ -58,7 +58,7 @@ function fmtCost(usd, provider) {
 // ── Subscription quota panel ─────────────────────────────────────────────────
 
 const QUOTA_PROVIDERS = [
-  { key: 'antigravity', label: 'Antigravity', color: '#34d399',     endpoint: '/api/providers/antigravity/usage', style: 'antigravity' },
+  { key: 'antigravity', label: 'Antigravity', color: '#34d399',     endpoint: '/api/providers/antigravity/usage', style: 'windows' },
   { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows' },
   { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows' },
   { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
@@ -122,42 +122,6 @@ function QuotaPanel({ providerCfg }) {
             </div>
           ) : (
             <span className="mono muted" style={{ fontSize: 11 }}>{data.error || 'run `codex login`'}</span>
-          )}
-        </div>
-      )}
-
-      {/* Antigravity — probe status + active model + usage rows */}
-      {!loading && data && providerCfg.key === 'antigravity' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <span style={{ fontSize: 9, color: data.ok ? '#34d399' : '#f87171' }}>
-              {data.ok ? '● AUTHENTICATED' : '○ NOT AUTHENTICATED'}
-            </span>
-            {data.ok && data.version && (
-              <span className="mono muted" style={{ fontSize: 9 }}>agy {data.version}</span>
-            )}
-          </div>
-          {data.currentModel && (
-            <div>
-              <span className="mono muted" style={{ fontSize: 9 }}>ACTIVE MODEL</span>
-              <div className="mono" style={{ fontSize: 11, color, marginTop: 2 }}>{data.currentModel}</div>
-            </div>
-          )}
-          {data.ok && data.usageRows && data.usageRows.length > 0 && (
-            <div style={{ marginTop: 4 }}>
-              <span className="mono muted" style={{ fontSize: 9 }}>USAGE</span>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 3, marginTop: 4 }}>
-                {data.usageRows.map((row, i) => (
-                  <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span className="mono muted" style={{ fontSize: 9, maxWidth: '60%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{row.provider}</span>
-                    <span className="mono" style={{ fontSize: 9, color }}>{row.totalTokens >= 1000 ? (row.totalTokens / 1000).toFixed(1) + 'K' : row.totalTokens}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-          {!data.ok && (
-            <span className="mono muted" style={{ fontSize: 11 }}>{data.error || 'run `agy` once to authenticate'}</span>
           )}
         </div>
       )}
