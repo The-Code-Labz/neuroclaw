@@ -1211,8 +1211,13 @@ async function chatStreamClaudeCli(
   logAnalytics('message_sent', { role: 'assistant', length: textAccum.length, agentId }, sessionId);
   generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
   trace?.update({ output: textAccum });
+  // Gateway-routed turns (kimi / minimax / claude-gateway) hit a NON-Anthropic
+  // upstream through this same loop — attribute spend to the real provider, not
+  // 'anthropic'. Subscription Claude / claude-cli / VoidAI-fallback keep
+  // 'anthropic' (that IS their real upstream).
+  const spendProvider = (isGateway && agentRecord?.provider) ? agentRecord.provider : 'anthropic';
   logSpend({
-    provider:      'anthropic',
+    provider:      spendProvider,
     model_id:      model,
     input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
     output_tokens: realOutputTokens ?? estimateTokens(textAccum),
