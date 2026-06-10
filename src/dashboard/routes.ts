@@ -1006,6 +1006,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/kimi/usage', async (c) => {
+    try {
+      const { fetchKimiUsage } = await import('../infra/kimi-usage');
+      return c.json(await fetchKimiUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'kimi', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   app.get('/api/providers/antigravity/usage', async (c) => {
     try {
       const { probeAntigravity } = await import('../providers/antigravity');

@@ -62,7 +62,7 @@ const QUOTA_PROVIDERS = [
   { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows' },
   { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows' },
   { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
-  { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: null, style: 'note', note: 'Limit window not available for coding-plan keys — see token usage below.' },
+  { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: '/api/providers/kimi/usage',        style: 'windows' },
 ];
 
 function QuotaPanel({ providerCfg }) {
