@@ -10,14 +10,12 @@ import type { ToolContext } from '../tools/context';
 import { bridgeBackendEvent } from './types/backend-event';
 import { mapSdkEvent, toAgentInput } from './openai-agents-events';
 import { buildAgentsSdkTools } from './openai-agents-tools';
+import { config } from '../config';
 import { logger } from '../utils/logger';
 
 // Without this the SDK tries to export OpenAI tracing spans and warns/errors
 // when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
 setTracingDisabled(true);
-
-// Bound the internal LLM→tool→LLM cycles per user turn (SDK default is 10).
-const MAX_TURNS = 10;
 
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
@@ -53,6 +51,32 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
   let acc = '';
   let toolCalls = 0;
+  // Give-up condition (mirrors the claude-cli plane's CLAUDE_MAX_FAILED_TOOL_CALLS):
+  // count FAILED tool calls this turn and bail early with a report-back note
+  // instead of letting the model grind to the maxTurns backstop. Dispatchers
+  // never throw — failure means the result JSON carries a truthy `error` or
+  // `ok: false`, both of which only the dispatch error envelopes emit.
+  const abort = new AbortController();
+  let gaveUp = false;
+  let failedToolCalls = 0;
+  let lastFailedTool = '';
+  let lastFailure = '';
+  const onToolResult = (name: string, result: string) => {
+    let parsed: unknown;
+    try { parsed = JSON.parse(result); } catch { return; }
+    if (!parsed || typeof parsed !== 'object') return;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const p = parsed as any;
+    if (!p.error && p.ok !== false) return;
+    failedToolCalls++;
+    lastFailedTool = name;
+    lastFailure = String(p.error ?? '').slice(0, 600);
+    const cap = config.openaiAgents.maxFailedToolCalls;
+    if (!gaveUp && cap > 0 && failedToolCalls >= cap) {
+      gaveUp = true;
+      abort.abort();
+    }
+  };
   // Routing breadcrumb: makes it obvious in the logs when a turn runs on the
   // Agents SDK backbone (vs the legacy chatStreamOpenAI loop).
   logger.info('openai-agents-backbone: turn start', { agent: opts.agentName, model: opts.model });
@@ -62,7 +86,7 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // (same HTTP client interface). Cast through unknown to satisfy tsc.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const model = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
-    const tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey);
+    const tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey, onToolResult);
     const agent = new Agent({
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
@@ -75,7 +99,11 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // — the SDK accepts these simple message shapes at runtime even though the
     // union type also includes richer variants.
     const input = toAgentInput(opts.history) as unknown as AgentInputItem[];
-    const stream = await run(agent, input, { stream: true, maxTurns: MAX_TURNS });
+    // maxTurns is only a pathological-loop backstop (0/negative = unlimited —
+    // the SDK treats null as no cap); the give-up condition above is the real
+    // stop signal, delivered through the abort signal.
+    const maxTurns = config.openaiAgents.maxTurns > 0 ? config.openaiAgents.maxTurns : null;
+    const stream = await run(agent, input, { stream: true, maxTurns, signal: abort.signal });
 
     for await (const ev of stream) {
       const mapped = mapSdkEvent(ev);
@@ -111,6 +139,37 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     return { text: final, ok: true, toolCalls, usage };
   } catch (err) {
     const message = (err as Error).message ?? String(err);
+    // Give-up path: WE aborted deliberately after repeated tool failures. Don't
+    // surface an error (Discord shows that as a dead turn) — stream a report-back
+    // note and treat it as a normal completion, mirroring the claude-cli plane.
+    if (gaveUp) {
+      logger.warn('openai-agents-backbone: gave up early after failed tool calls', {
+        agent: opts.agentName, failedToolCalls, lastFailedTool, toolCalls,
+      });
+      const note = `\n\n---\n🛑 **Stopping early to report back.**\n\n` +
+        `A step kept failing — ${failedToolCalls} failed tool calls this turn` +
+        (lastFailedTool ? `, most recently \`${lastFailedTool}\`` : '') +
+        `. This looks like a blocker I can't clear by retrying.\n\n` +
+        (lastFailure ? `**Last failure:**\n\`\`\`\n${lastFailure}\n\`\`\`\n\n` : '') +
+        `Let's sort out the blocker, then tell me to continue.`;
+      await opts.onChunk(note);
+      await bridgeBackendEvent({ kind: 'done' }, sink);
+      return { text: acc + note, ok: true, toolCalls };
+    }
+    // MaxTurnsExceeded backstop: the model did real (non-failing) work but blew
+    // through the turn cap. Also a report-back completion, not an error — the
+    // partial progress is real and the user can say "continue".
+    if (/max turns \(\d+\) exceeded/i.test(message)) {
+      logger.warn('openai-agents-backbone: hit maxTurns backstop', {
+        agent: opts.agentName, maxTurns: config.openaiAgents.maxTurns, toolCalls,
+      });
+      const note = `\n\n---\n🛑 **Stopping early to report back** — I hit the ` +
+        `${config.openaiAgents.maxTurns}-step limit for a single turn before finishing.\n\n` +
+        `Reply to have me continue from here.`;
+      await opts.onChunk(note);
+      await bridgeBackendEvent({ kind: 'done' }, sink);
+      return { text: acc + note, ok: true, toolCalls };
+    }
     logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
     await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);

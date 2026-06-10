@@ -345,6 +345,15 @@ export const config = {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
+      // Hard backstop on internal LLM→tool→LLM cycles per user turn (SDK default
+      // is 10, which legitimate multi-step work blows through). 0 or negative =
+      // unlimited (SDK accepts maxTurns: null). The FAIL-based give-up below is
+      // the primary stop condition; this only catches pathological loops.
+      maxTurns: parseInt(process.env.OPENAI_AGENTS_MAX_TURNS ?? '50', 10),
+      // Give-up condition (primary), mirroring CLAUDE_MAX_FAILED_TOOL_CALLS on
+      // the claude-cli plane: bail early and report back once this many tool
+      // calls have FAILED this turn. 0 disables.
+      maxFailedToolCalls: parseInt(process.env.OPENAI_AGENTS_MAX_FAILED_TOOL_CALLS ?? '3', 10),
     };
   },
   get decomposer() {

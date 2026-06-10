@@ -26,7 +26,16 @@ export function backboneEnabled(key: string): boolean {
  * silently lost all Composio access. Re-add it here.
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function buildAgentsSdkTools(ctx: ToolContext, providerKey?: string): Promise<any[]> {
+export async function buildAgentsSdkTools(
+  ctx: ToolContext,
+  providerKey?: string,
+  // Called with every tool's name + raw result string after it executes. The
+  // backbone uses this to count failed tool calls for its give-up condition —
+  // dispatchers never throw, they return JSON error envelopes, so this is the
+  // only place failures are visible.
+  onToolResult?: (name: string, result: string) => void,
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any[]> {
   const base = buildOpenAiTools(ctx);
   // Composio surfaces its lazy meta-tools (COMPOSIO_SEARCH_TOOLS,
   // COMPOSIO_MULTI_EXECUTE_TOOL, …) when the agent is opted-in; [] otherwise.
@@ -49,11 +58,13 @@ export async function buildAgentsSdkTools(ctx: ToolContext, providerKey?: string
       // (COMPOSIO_*) route through dispatchComposioTool (hosted MCP); everything
       // else through dispatchOpenAiTool (registry + meta-tools, incl. call_tool
       // which itself can reach Composio).
-      execute: (args: unknown) => {
+      execute: async (args: unknown) => {
         const argsStr = JSON.stringify(args ?? {});
-        return t.function.name.startsWith('COMPOSIO_')
+        const result = await (t.function.name.startsWith('COMPOSIO_')
           ? dispatchComposioTool(t.function.name, argsStr, ctx)
-          : dispatchOpenAiTool(t.function.name, argsStr, ctx);
+          : dispatchOpenAiTool(t.function.name, argsStr, ctx));
+        try { onToolResult?.(t.function.name, result); } catch { /* observer must never break the tool */ }
+        return result;
       },
     }),
   );
