@@ -354,6 +354,12 @@ export const config = {
       // the claude-cli plane: bail early and report back once this many tool
       // calls have FAILED this turn. 0 disables.
       maxFailedToolCalls: parseInt(process.env.OPENAI_AGENTS_MAX_FAILED_TOOL_CALLS ?? '3', 10),
+      // Inactivity watchdog: abort a turn that produces NO stream event for this
+      // many ms — a stalled upstream (provider hung mid-generation) otherwise
+      // leaves the run heartbeating 'thinking' forever, never terminating, so
+      // nothing is ever delivered ("she won't reply"). Re-armed on every SDK
+      // event, so it only fires on genuine silence. 0 disables.
+      streamIdleMs: parseInt(process.env.OPENAI_AGENTS_STREAM_IDLE_MS ?? '120000', 10),
     };
   },
   get decomposer() {

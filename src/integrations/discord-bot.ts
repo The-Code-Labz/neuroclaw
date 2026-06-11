@@ -440,8 +440,10 @@ export interface DiscordTurnContext {
   voice_reply_enabled?: boolean;
 }
 
-// Hard cap on a single Discord turn. Defaults to 5 minutes — enough headroom
-// for multi-agent orchestration on large messages. Override with
+// Inactivity window for a single Discord turn. Defaults to 5 minutes. This is
+// NOT an absolute cap — streamChatResponse re-arms it on every SSE event, so a
+// turn only aborts after STREAM_TIMEOUT_MS of *silence* (a genuinely hung
+// stream), never mid-flight on a slow-but-healthy generation. Override with
 // DISCORD_STREAM_TIMEOUT_MS in env (value in milliseconds).
 const STREAM_TIMEOUT_MS = parseInt(process.env.DISCORD_STREAM_TIMEOUT_MS ?? '300000', 10);
 
@@ -456,7 +458,18 @@ async function streamChatResponse(
 ): Promise<ChatStreamResult> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), STREAM_TIMEOUT_MS);
+  // INACTIVITY timeout — not an absolute wall-clock cap. Re-armed on every SSE
+  // event so a healthy stream that keeps producing output never aborts; only a
+  // stream that goes *silent* for STREAM_TIMEOUT_MS is treated as hung. The old
+  // absolute cap aborted slow-but-healthy turns mid-stream (e.g. a 5m43s essay),
+  // which the placeholder monitor then re-delivered on top of what the inline
+  // live-edit had already posted — the "replied the same thing twice" bug.
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => controller.abort(), STREAM_TIMEOUT_MS);
+  };
+  armIdle();
 
   // Captured outside the try so the catch wrapper below can attach them to
   // the AbortError on timeout — liveEditLoop reads err.runId to hand off the
@@ -506,6 +519,7 @@ async function streamChatResponse(
     outer: while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      armIdle(); // liveness: bytes arrived — push the inactivity deadline forward
       buf += decoder.decode(value, { stream: true });
       let nl: number;
       while ((nl = buf.indexOf('\n\n')) !== -1) {
@@ -593,7 +607,7 @@ async function streamChatResponse(
     }
     throw err;
   } finally {
-    clearTimeout(timeoutId);
+    clearTimeout(idleTimer);
   }
 }
 

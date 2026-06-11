@@ -61,6 +61,22 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   let failedToolCalls = 0;
   let lastFailedTool = '';
   let lastFailure = '';
+  // Inactivity watchdog: a provider that stalls mid-generation otherwise leaves
+  // the turn streaming nothing forever — the run heartbeats 'thinking' and never
+  // reaches a terminal state, so nothing is ever delivered. Re-armed on every SDK
+  // event below; fires only on genuine silence. Distinct from gaveUp so the catch
+  // can report back with the right message.
+  let idleAborted = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const idleMs = config.openaiAgents.streamIdleMs;
+  const armIdle = () => {
+    if (idleMs <= 0) return;
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      if (!gaveUp) { idleAborted = true; abort.abort(); }
+    }, idleMs);
+  };
+  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
   const onToolResult = (name: string, result: string) => {
     let parsed: unknown;
     try { parsed = JSON.parse(result); } catch { return; }
@@ -105,7 +121,9 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     const maxTurns = config.openaiAgents.maxTurns > 0 ? config.openaiAgents.maxTurns : null;
     const stream = await run(agent, input, { stream: true, maxTurns, signal: abort.signal });
 
+    armIdle();
     for await (const ev of stream) {
+      armIdle(); // liveness: an event arrived — push the inactivity deadline forward
       const mapped = mapSdkEvent(ev);
       if (!mapped) continue;
       if (mapped.kind === 'text') acc += mapped.delta;
@@ -113,6 +131,7 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       await bridgeBackendEvent(mapped, sink);
     }
     await stream.completed;
+    clearIdle();
 
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
@@ -138,7 +157,25 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls, usage });
     return { text: final, ok: true, toolCalls, usage };
   } catch (err) {
+    clearIdle();
     const message = (err as Error).message ?? String(err);
+    // Inactivity path: WE aborted because the stream went silent past the idle
+    // window. Terminate the turn with an actionable report-back (not a dead/error
+    // turn) so the run reaches a terminal state and gets delivered — instead of
+    // heartbeating 'thinking' forever. Preserve any partial text already streamed.
+    if (idleAborted) {
+      logger.warn('openai-agents-backbone: aborted on stream inactivity', {
+        agent: opts.agentName, idleMs, chars: acc.length, toolCalls,
+      });
+      const note = `\n\n---\n🛑 **Stopping — the response stalled.**\n\n` +
+        `The model went quiet for ${Math.round(idleMs / 1000)}s mid-reply, so I'm ` +
+        `cutting the turn rather than hanging. ` +
+        (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
+        `Tell me to continue and I'll pick it back up.`;
+      await opts.onChunk(note);
+      await bridgeBackendEvent({ kind: 'done' }, sink);
+      return { text: acc + note, ok: true, toolCalls };
+    }
     // Give-up path: WE aborted deliberately after repeated tool failures. Don't
     // surface an error (Discord shows that as a dead turn) — stream a report-back
     // note and treat it as a normal completion, mirroring the claude-cli plane.
