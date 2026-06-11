@@ -93,6 +93,38 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       abort.abort();
     }
   };
+  // Shared terminal path for OUR deliberate aborts (give-up / idle watchdog).
+  // The SDK is inconsistent about signal aborts on streamed runs: sometimes the
+  // iterator throws, sometimes the loop just ends and `.completed` resolves
+  // (verified live — a give-up abort completed "successfully" with an empty
+  // reply). Both the success path and the catch funnel through here so the
+  // report-back note is emitted either way.
+  const bailReportBack = async (): Promise<RunBackboneResult> => {
+    let note: string;
+    if (gaveUp) {
+      logger.warn('openai-agents-backbone: gave up early after failed tool calls', {
+        agent: opts.agentName, failedToolCalls, lastFailedTool, toolCalls,
+      });
+      note = `\n\n---\n🛑 **Stopping early to report back.**\n\n` +
+        `A step kept failing — ${failedToolCalls} failed tool calls this turn` +
+        (lastFailedTool ? `, most recently \`${lastFailedTool}\`` : '') +
+        `. This looks like a blocker I can't clear by retrying.\n\n` +
+        (lastFailure ? `**Last failure:**\n\`\`\`\n${lastFailure}\n\`\`\`\n\n` : '') +
+        `Let's sort out the blocker, then tell me to continue.`;
+    } else {
+      logger.warn('openai-agents-backbone: aborted on stream inactivity', {
+        agent: opts.agentName, idleMs, chars: acc.length, toolCalls,
+      });
+      note = `\n\n---\n🛑 **Stopping — the response stalled.**\n\n` +
+        `The model went quiet for ${Math.round(idleMs / 1000)}s mid-reply, so I'm ` +
+        `cutting the turn rather than hanging. ` +
+        (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
+        `Tell me to continue and I'll pick it back up.`;
+    }
+    await opts.onChunk(note);
+    await bridgeBackendEvent({ kind: 'done' }, sink);
+    return { text: acc + note, ok: true, toolCalls };
+  };
   // Routing breadcrumb: makes it obvious in the logs when a turn runs on the
   // Agents SDK backbone (vs the legacy chatStreamOpenAI loop).
   logger.info('openai-agents-backbone: turn start', { agent: opts.agentName, model: opts.model });
@@ -133,6 +165,10 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     await stream.completed;
     clearIdle();
 
+    // Our deliberate aborts can land here instead of the catch — the SDK often
+    // ends a signal-aborted streamed run gracefully rather than throwing.
+    if (gaveUp || idleAborted) return bailReportBack();
+
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
     const final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
@@ -159,40 +195,9 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   } catch (err) {
     clearIdle();
     const message = (err as Error).message ?? String(err);
-    // Inactivity path: WE aborted because the stream went silent past the idle
-    // window. Terminate the turn with an actionable report-back (not a dead/error
-    // turn) so the run reaches a terminal state and gets delivered — instead of
-    // heartbeating 'thinking' forever. Preserve any partial text already streamed.
-    if (idleAborted) {
-      logger.warn('openai-agents-backbone: aborted on stream inactivity', {
-        agent: opts.agentName, idleMs, chars: acc.length, toolCalls,
-      });
-      const note = `\n\n---\n🛑 **Stopping — the response stalled.**\n\n` +
-        `The model went quiet for ${Math.round(idleMs / 1000)}s mid-reply, so I'm ` +
-        `cutting the turn rather than hanging. ` +
-        (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
-        `Tell me to continue and I'll pick it back up.`;
-      await opts.onChunk(note);
-      await bridgeBackendEvent({ kind: 'done' }, sink);
-      return { text: acc + note, ok: true, toolCalls };
-    }
-    // Give-up path: WE aborted deliberately after repeated tool failures. Don't
-    // surface an error (Discord shows that as a dead turn) — stream a report-back
-    // note and treat it as a normal completion, mirroring the claude-cli plane.
-    if (gaveUp) {
-      logger.warn('openai-agents-backbone: gave up early after failed tool calls', {
-        agent: opts.agentName, failedToolCalls, lastFailedTool, toolCalls,
-      });
-      const note = `\n\n---\n🛑 **Stopping early to report back.**\n\n` +
-        `A step kept failing — ${failedToolCalls} failed tool calls this turn` +
-        (lastFailedTool ? `, most recently \`${lastFailedTool}\`` : '') +
-        `. This looks like a blocker I can't clear by retrying.\n\n` +
-        (lastFailure ? `**Last failure:**\n\`\`\`\n${lastFailure}\n\`\`\`\n\n` : '') +
-        `Let's sort out the blocker, then tell me to continue.`;
-      await opts.onChunk(note);
-      await bridgeBackendEvent({ kind: 'done' }, sink);
-      return { text: acc + note, ok: true, toolCalls };
-    }
+    // Deliberate-abort paths (give-up after repeated tool failures, or the idle
+    // watchdog). Report back as a normal completion — never an error turn.
+    if (gaveUp || idleAborted) return bailReportBack();
     // MaxTurnsExceeded backstop: the model did real (non-failing) work but blew
     // through the turn cap. Also a report-back completion, not an error — the
     // partial progress is real and the user can say "continue".
