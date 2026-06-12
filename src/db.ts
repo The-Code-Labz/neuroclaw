@@ -3875,7 +3875,17 @@ export function saveAudioCache(
   return getDb().prepare('SELECT * FROM audio_cache WHERE id = ?').get(id) as AudioCacheRow;
 }
 
+// minHits <= 0 → pure age-based sweep (delete every entry older than the TTL
+// regardless of hit count). With the old `hit_count < minHits` clause, passing 0
+// would have matched nothing (hit_count is never negative), so the guard is
+// dropped entirely in that case.
 export function pruneAudioCache(maxAgeDays = 30, minHits = 1): number {
+  if (minHits <= 0) {
+    return getDb().prepare(`
+      DELETE FROM audio_cache
+      WHERE created_at < datetime('now', ?)
+    `).run(`-${maxAgeDays} day`).changes;
+  }
   const result = getDb().prepare(`
     DELETE FROM audio_cache
     WHERE created_at < datetime('now', ?)
