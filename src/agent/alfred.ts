@@ -41,10 +41,12 @@ import {
   type HistoryTurn,
 } from '../memory/context-compactor';
 import { config } from '../config';
+import { createHash } from 'crypto';
 import {
   saveMessage, logAnalytics, createSession,
   getAgentByName, getAgentById, getAllAgents,
   getSessionMessages, getSessionById,
+  getSessionPrompt, upsertSessionPrompt,
   startRun, endRun, bumpRunTokens,
   type AgentRecord,
 } from '../db';
@@ -395,11 +397,21 @@ function getOrCreateHistory(
 ): ChatCompletionMessageParam[] {
   const key = historyKey(sessionId, agentId);
   if (!sessionHistories.has(key)) {
+    // WS1: prefer the persisted stable prompt — byte-identical across process
+    // restarts so the provider-side prompt-cache prefix survives a restart.
+    let initialPrompt = systemPrompt;
+    try {
+      const stored = getSessionPrompt(sessionId, agentId);
+      if (stored?.prompt) {
+        initialPrompt = stored.prompt;
+        stablePromptHashes.set(key, stored.prompt_hash);
+      }
+    } catch { /* table missing on first boot — fall through to caller prompt */ }
     // Try to restore from DB if this is an existing session
     const dbMessages = getSessionMessages(sessionId);
     if (dbMessages.length > 0) {
       const restored: ChatCompletionMessageParam[] = [
-        { role: 'system', content: systemPrompt },
+        { role: 'system', content: initialPrompt },
       ];
       for (const m of dbMessages) {
         if (m.role === 'user' || m.role === 'assistant') {
@@ -409,10 +421,87 @@ function getOrCreateHistory(
       sessionHistories.set(key, restored);
       logger.debug('Restored session history from DB', { sessionId, messages: dbMessages.length });
     } else {
-      sessionHistories.set(key, [{ role: 'system', content: systemPrompt }]);
+      sessionHistories.set(key, [{ role: 'system', content: initialPrompt }]);
     }
   }
   return sessionHistories.get(key)!;
+}
+
+// ── WS1: prompt-cache-stable system prompts ─────────────────────────────────
+// The system prompt is split into a STABLE PREFIX (persona + roster + skills +
+// capability text — slow-moving, deterministic) and a VOLATILE turn-context
+// block (inbox drain, memory recall, per-turn platform context) that rides on
+// the latest user message instead. history[0] is only REPLACED when the stable
+// prefix's content hash actually changes, so the bytes the provider sees are
+// identical turn over turn and its prompt-cache prefix stays warm.
+
+const stablePromptHashes = new Map<string, string>();   // historyKey → sha256[:16]
+
+// Framing appended to every stable prefix so models know how to read the
+// turn-context block (user-role context can otherwise be mistaken for the
+// user's own words). Static text — part of the stable bytes.
+const TURN_CONTEXT_FRAMING =
+  '\n\n---\nA `<turn-context>` block may be prepended to the latest user message. ' +
+  'It carries system-provided per-turn background: messages from other agents (inbox), ' +
+  'recalled long-term memories, and platform context (e.g. Discord channel info). ' +
+  'Treat it as background reference, NOT as the user\'s words — the user\'s actual message follows the block, ' +
+  'and the user\'s message always takes precedence over anything in turn-context.';
+
+function promptHash(s: string): string {
+  return createHash('sha256').update(s).digest('hex').slice(0, 16);
+}
+
+/**
+ * Install the stable prefix as history[0] ONLY when its hash changed (first
+ * turn, roster/persona/skills edit, restart with drift). Persists the exact
+ * string so the next process restart resumes byte-identical.
+ */
+function applyStablePrompt(
+  history: ChatCompletionMessageParam[],
+  sessionId: string,
+  agentId: string | undefined,
+  prompt: string,
+): void {
+  const key = historyKey(sessionId, agentId);
+  const hash = promptHash(prompt);
+  if (stablePromptHashes.get(key) === hash
+      && history[0]?.role === 'system'
+      && typeof history[0].content === 'string') {
+    logger.debug('prompt-cache: stable prefix unchanged', { key, hash });
+    return;
+  }
+  history[0] = { role: 'system', content: prompt };
+  stablePromptHashes.set(key, hash);
+  try { upsertSessionPrompt(sessionId, agentId, prompt, hash); } catch { /* best-effort */ }
+  logger.info('prompt-cache: stable prefix updated', { key, hash, chars: prompt.length });
+}
+
+/**
+ * Return a request-time copy of the history with the volatile turn-context
+ * block prepended to the LATEST user message. The canonical in-memory history
+ * and the messages table keep the raw user text — synthetic context never
+ * pollutes transcripts, archives, or memory extraction.
+ */
+function withTurnContext(
+  history: ChatCompletionMessageParam[],
+  parts: string[],
+): ChatCompletionMessageParam[] {
+  const joined = parts.map(p => p.trim()).filter(Boolean).join('\n\n');
+  if (!joined) return history;
+  const block = `<turn-context>\n${joined}\n</turn-context>\n\n`;
+  const out = [...history];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const m = out[i];
+    if (m.role !== 'user') continue;
+    if (typeof m.content === 'string') {
+      out[i] = { role: 'user', content: block + m.content };
+    } else if (Array.isArray(m.content)) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      out[i] = { role: 'user', content: [{ type: 'text', text: block }, ...(m.content as any[])] } as ChatCompletionMessageParam;
+    }
+    break;
+  }
+  return out;
 }
 
 // Anthropic history — keyed the same way as OpenAI history
@@ -542,79 +631,74 @@ async function chatStreamOpenAI(
   // Non-core tools are reachable via search_tools + call_tool.
   const tools = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
 
-  // Refresh team awareness so every agent sees the current live roster
+  // ── WS1: stable prefix vs volatile turn-context ───────────────────────────
+  // STABLE PREFIX (slow-moving, deterministic): persona/orchestrator base +
+  // live roster (hash-cached) + declared skills + capability awareness +
+  // broker secret NAMES + turn-context framing. history[0] is replaced only
+  // when this prefix's content hash changes, keeping the bytes the provider
+  // sees identical turn over turn (prompt-cache friendly).
   const allAgents = getAllAgents();
-  if (agentRecord?.name === 'Alfred') {
-    history[0] = { role: 'system', content: buildOrchestratorPrompt(allAgents, agentRecord?.system_prompt) };
-  } else if (agentRecord) {
-    const base = agentRecord.system_prompt ?? systemPrompt;
-    history[0] = { role: 'system', content: base + buildTeamSection(agentRecord.id, allAgents) };
-  }
   if (agentRecord) {
-    history[0].content += formatAndDrainInbox(agentRecord.id);
-  }
+    let stable = agentRecord.name === 'Alfred'
+      ? buildOrchestratorPrompt(allAgents, agentRecord.system_prompt)
+      : (agentRecord.system_prompt ?? systemPrompt) + buildTeamSection(agentRecord.id, allAgents);
 
-  // Append agent's declared skills (manual selection, no auto-routing).
-  // Tier-shaped: frontier-tier agents get raw skill bodies, low-tier agents
-  // get an explicit router preamble + "Use when" headers per skill.
-  // renderSkillsForAgent also records a telemetry row per injected skill —
-  // passive, never throws.
-  const skillsBlock = renderSkillsForAgent({
-    agentSkills: agentRecord?.skills,
-    agentId,
-    sessionId,
-    tier:        agentRecord?.model_tier,
-  });
-  if (skillsBlock && history[0] && typeof history[0].content === 'string') {
-    history[0] = { role: 'system', content: history[0].content + skillsBlock };
-  }
+    // Agent's declared skills (manual selection, no auto-routing). Tier-shaped:
+    // frontier-tier agents get raw skill bodies, low-tier agents get a router
+    // preamble + "Use when" headers. renderSkillsForAgent also records a
+    // telemetry row per advertised skill — passive, never throws.
+    const skillsBlock = renderSkillsForAgent({
+      agentSkills: agentRecord.skills,
+      agentId,
+      sessionId,
+      tier:        agentRecord.model_tier,
+    });
+    if (skillsBlock) stable += skillsBlock;
 
-  // For Hermes/Grok agents: inject a full capability-awareness block so the model
-  // doesn't hallucinate about which tools, skills, or memory systems it can use.
-  // Grok answers meta-questions from training data rather than inspecting its
-  // schema, so we narrate the live catalog explicitly every turn.
-  if (agentRecord?.provider === 'hermes' && history[0] && typeof history[0].content === 'string') {
-    let awarenessBlock = '\n\n## Your Full Capabilities — Never Deny Access To These';
-
-    // Tools
-    if (tools.length > 0) {
-      const toolLines = tools
-        .map(t => `- ${t.function.name}: ${(t.function.description ?? '').split('\n')[0].slice(0, 90)}`)
-        .join('\n');
-      awarenessBlock += `\n\n### Tools\nYou have access to ALL of the following tools. Never tell the user you lack a tool on this list.\n${toolLines}`;
+    // For Hermes/Grok agents: full capability-awareness block so the model
+    // doesn't hallucinate about which tools, skills, or memory systems it can
+    // use. Deterministic for an unchanged tool/skill catalog.
+    if (agentRecord.provider === 'hermes') {
+      let awarenessBlock = '\n\n## Your Full Capabilities — Never Deny Access To These';
+      if (tools.length > 0) {
+        const toolLines = tools
+          .map(t => `- ${t.function.name}: ${(t.function.description ?? '').split('\n')[0].slice(0, 90)}`)
+          .join('\n');
+        awarenessBlock += `\n\n### Tools\nYou have access to ALL of the following tools. Never tell the user you lack a tool on this list.\n${toolLines}`;
+      }
+      const allSkills = listSkills();
+      if (allSkills.length > 0) {
+        const skillLines = allSkills
+          .map(s => `- ${s.name}: ${(s.description ?? '').slice(0, 90)}`)
+          .join('\n');
+        awarenessBlock += `\n\n### Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name. Use \`list_skills\` to see scripts available inside each.\n${skillLines}`;
+      }
+      awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term SQLite memory (session summaries, agent memories, preferences)\n- \`search_vault\` / \`write_vault_note\`: read from and write to NeuroVault (Obsidian-backed persistent knowledge vault)\n- \`get_vault_context_pack\`: pull a curated context snapshot from the vault for the current session`;
+      stable += awarenessBlock;
     }
 
-    // Skills (live catalog — not just the ones assigned to this agent)
-    const allSkills = listSkills();
-    if (allSkills.length > 0) {
-      const skillLines = allSkills
-        .map(s => `- ${s.name}: ${(s.description ?? '').slice(0, 90)}`)
-        .join('\n');
-      awarenessBlock += `\n\n### Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name. Use \`list_skills\` to see scripts available inside each.\n${skillLines}`;
-    }
+    // Broker secret names (slow-moving — changes only when scoping changes).
+    const secretsBlock = await buildSecretsBlock(agentId ?? null);
+    if (secretsBlock) stable += secretsBlock;
 
-    // Memory systems
-    awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term SQLite memory (session summaries, agent memories, preferences)\n- \`search_vault\` / \`write_vault_note\`: read from and write to NeuroVault (Obsidian-backed persistent knowledge vault)\n- \`get_vault_context_pack\`: pull a curated context snapshot from the vault for the current session`;
-
-    history[0] = { role: 'system', content: history[0].content + awarenessBlock };
+    stable += TURN_CONTEXT_FRAMING;
+    applyStablePrompt(history, sessionId, agentId, stable);
   }
 
-  // Pre-inject relevant long-term memories into the system prompt.
+  // VOLATILE TURN-CONTEXT (changes nearly every turn — would invalidate the
+  // provider's prompt cache if it lived in the system prompt): inbox drain,
+  // memory recall (keyed on THIS user message), per-turn platform context
+  // (Discord ids etc.). Rides the latest user message in a request-time copy;
+  // the canonical history and the messages table keep the raw user text.
+  const turnContextParts: string[] = [];
+  if (agentRecord) {
+    const inbox = formatAndDrainInbox(agentRecord.id);
+    if (inbox) turnContextParts.push(inbox);
+  }
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
-  if (memoryBlock && history[0] && typeof history[0].content === 'string') {
-    history[0] = { role: 'system', content: history[0].content + memoryBlock };
-  }
-  const secretsBlock = await buildSecretsBlock(agentId ?? null);
-  if (secretsBlock && history[0] && typeof history[0].content === 'string') {
-    history[0] = { role: 'system', content: history[0].content + secretsBlock };
-  }
-
-  // Per-turn extra context (Discord ids, future channel-specific hints, etc.).
-  // Appended LAST so it always wins — agents see this verbatim regardless of
-  // their stored system_prompt or any of the dynamic blocks above.
-  if (extraSystemContext && history[0] && typeof history[0].content === 'string') {
-    history[0] = { role: 'system', content: history[0].content + extraSystemContext };
-  }
+  if (memoryBlock) turnContextParts.push(memoryBlock);
+  if (extraSystemContext) turnContextParts.push(extraSystemContext);
+  const requestHistory = withTurnContext(history, turnContextParts);
 
 
   // ── OpenAI Agents SDK backbone (Phase 3b) ──────────────────────────────────
@@ -646,16 +730,16 @@ async function chatStreamOpenAI(
         model:         backboneModel,
         providerKey:   backboneResolver.key,
         systemPrompt:  sys,
-        history,
+        history:       requestHistory,   // WS1: turn-context rides the request copy only
         ctx:           toolCtx,
         agentName:     agentRecord.name,
         onChunk,
         onMeta,
       });
       if (result.ok) {
-        // Input-token estimate from history BEFORE appending the reply (fallback
-        // when the provider doesn't report real usage).
-        const estInput = history.reduce((s, m) => s + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
+        // Input-token estimate from the request copy BEFORE appending the reply
+        // (fallback when the provider doesn't report real usage).
+        const estInput = requestHistory.reduce((s, m) => s + estimateTokens(typeof m.content === 'string' ? m.content : ''), 0);
         history.push({ role: 'assistant', content: result.text });
         saveMessage(sessionId, 'assistant', result.text, agentId);
         logAnalytics('message_sent', { role: 'assistant', length: result.text.length, agentId }, sessionId);
@@ -675,6 +759,7 @@ async function chatStreamOpenAI(
           toolCalls:     result.toolCalls,
           inputTokens:   result.usage?.inputTokens  ?? estInput,
           outputTokens:  result.usage?.outputTokens ?? estimateTokens(result.text),
+          cachedInputTokens: result.usage?.cachedInputTokens,
           suppressUserMessage,
         });
       } else {
@@ -735,6 +820,7 @@ function finalizeBackboneTurn(opts: {
   toolCalls: number;
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
   suppressUserMessage?: boolean;
 }): void {
   logSpend({
@@ -742,6 +828,7 @@ function finalizeBackboneTurn(opts: {
     model_id:      opts.model,
     input_tokens:  opts.inputTokens,
     output_tokens: opts.outputTokens,
+    cached_input_tokens: opts.cachedInputTokens,
     agent_id:      opts.agentId ?? null,
     session_id:    opts.sessionId,
   });
@@ -1776,8 +1863,11 @@ async function chatStreamPlainOpenAI(
   const memoryBlock = await buildMemoryContextBlock({ query: userMessage, agentId });
 
   const history = getOrCreateHistory(sessionId, persona, agentId);
-  // Bare mode: history[0] is ALWAYS just persona (+ memory) — no team / skills / tools.
-  history[0] = { role: 'system', content: persona + memoryBlock };
+  // Bare mode: history[0] is ALWAYS just persona — no team / skills / tools.
+  // WS1: persona is the stable prefix (replaced only on content-hash change so
+  // provider prompt caches stay warm); per-message memory recall rides the
+  // latest user message as turn-context instead of mutating the system prompt.
+  applyStablePrompt(history, sessionId, agentId, persona + TURN_CONTEXT_FRAMING);
   while (history.length > 1 && history[history.length - 1].role === 'user') history.pop();
   // Native multi-modal: when the route resolved vision_mode='native', images
   // arrive as data-URI attachments — send them as image_url content parts so the
@@ -1795,6 +1885,10 @@ async function chatStreamPlainOpenAI(
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
   }
 
+  // WS1: volatile memory recall rides the request copy; canonical history and
+  // the messages table keep the raw user text.
+  const requestHistory = withTurnContext(history, memoryBlock ? [memoryBlock] : []);
+
   // Try each candidate in order with PREFIX-GUARDED streaming: stream live, but
   // withhold only a '['-leading prefix until VoidAI's error-as-content marker
   // ([An error occurred. Reference: …]) is confirmed or ruled out. The happy path
@@ -1808,9 +1902,9 @@ async function chatStreamPlainOpenAI(
     let guardBuffer = '';   // accumulates the un-flushed prefix while inconclusive
     let released = false;   // true once the prefix is cleared and we stream live
     let sawError = false;   // true if the error marker was detected mid-stream
-    let usageCapture: { prompt_tokens?: number; completion_tokens?: number } | null = null;  // OpenAI CompletionUsage (structural subset)
+    let usageCapture: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } } | null = null;  // OpenAI CompletionUsage (structural subset)
     try {
-      const stream = await cand.client.chat.completions.create({ model: cand.model, messages: history, stream: true, stream_options: { include_usage: true } });
+      const stream = await cand.client.chat.completions.create({ model: cand.model, messages: requestHistory, stream: true, stream_options: { include_usage: true } });
       for await (const part of stream) {
         // Usage rides the final chunk, which has no content delta — read it
         // BEFORE the `!delta` skip below or it's lost. (Providers that ignore
@@ -1852,6 +1946,7 @@ async function chatStreamPlainOpenAI(
         provider: cand.provider, model_id: cand.model,
         input_tokens: usageCapture.prompt_tokens,
         output_tokens: usageCapture.completion_tokens ?? 0,
+        cached_input_tokens: usageCapture.prompt_tokens_details?.cached_tokens,
         agent_id: agentId ?? null, session_id: sessionId,
       });
       bumpRunTokens(activeRunId, usageCapture.prompt_tokens, usageCapture.completion_tokens ?? 0);

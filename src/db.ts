@@ -405,6 +405,19 @@ function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_audio_cache_key ON audio_cache(cache_key);
 
+    -- WS1 prompt-cache stability: the frozen "stable prefix" system prompt per
+    -- session::agent pair, replayed byte-identical every turn (and across
+    -- restarts) so provider-side prompt caches stay warm. One row per pair,
+    -- UPSERT-replaced only when the prompt content hash actually changes.
+    CREATE TABLE IF NOT EXISTS session_prompts (
+      session_id  TEXT NOT NULL,
+      agent_id    TEXT NOT NULL DEFAULT '',
+      prompt      TEXT NOT NULL,
+      prompt_hash TEXT NOT NULL,
+      updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      PRIMARY KEY (session_id, agent_id)
+    );
+
     CREATE TABLE IF NOT EXISTS nclaw_workflow_runs (
       id              TEXT PRIMARY KEY,
       workflow_name   TEXT NOT NULL,
@@ -506,6 +519,9 @@ function runMigrations(database: Database.Database): void {
     "ALTER TABLE agents ADD COLUMN model_tier TEXT DEFAULT 'pinned'",
     'ALTER TABLE model_catalog ADD COLUMN cost_per_1k_input REAL',
     'ALTER TABLE model_catalog ADD COLUMN cost_per_1k_output REAL',
+    // WS1: provider-reported prompt-cache hits per call. Lets the usage page
+    // show whether the stable-prefix work is actually producing cache reads.
+    'ALTER TABLE model_spend ADD COLUMN cached_input_tokens INTEGER DEFAULT 0',
     'ALTER TABLE model_catalog ADD COLUMN price_overridden INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE agents ADD COLUMN area_id TEXT',
     "ALTER TABLE agents ADD COLUMN skills TEXT DEFAULT '[]'",
@@ -2545,9 +2561,29 @@ export function deleteSession(sessionId: string): void {
   const db = getDb();
   db.transaction(() => {
     db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    db.prepare('DELETE FROM session_prompts WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
   })();
   logAudit('session_deleted', 'session', sessionId);
+}
+
+// ── Session prompts (WS1 prompt-cache stability) ───────────────────────────
+
+export function getSessionPrompt(sessionId: string, agentId: string | undefined): { prompt: string; prompt_hash: string } | undefined {
+  return getDb().prepare(
+    'SELECT prompt, prompt_hash FROM session_prompts WHERE session_id = ? AND agent_id = ?',
+  ).get(sessionId, agentId ?? '') as { prompt: string; prompt_hash: string } | undefined;
+}
+
+export function upsertSessionPrompt(sessionId: string, agentId: string | undefined, prompt: string, promptHash: string): void {
+  getDb().prepare(`
+    INSERT INTO session_prompts (session_id, agent_id, prompt, prompt_hash, updated_at)
+    VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    ON CONFLICT(session_id, agent_id) DO UPDATE SET
+      prompt = excluded.prompt,
+      prompt_hash = excluded.prompt_hash,
+      updated_at = excluded.updated_at
+  `).run(sessionId, agentId ?? '', prompt, promptHash);
 }
 
 /**

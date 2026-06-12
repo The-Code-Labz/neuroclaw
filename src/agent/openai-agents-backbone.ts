@@ -46,7 +46,9 @@ export interface RunBackboneResult {
   toolCalls: number;
   // Real token usage from the SDK run (stream_options.include_usage). Absent if
   // the provider didn't report usage — callers fall back to estimates.
-  usage?:    { inputTokens: number; outputTokens: number };
+  // cachedInputTokens: provider-reported prompt-cache hits (WS1 metric) —
+  // present only when the provider exposes prompt_tokens_details.cached_tokens.
+  usage?:    { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
 }
 
 export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<RunBackboneResult> {
@@ -196,8 +198,18 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // numbers suddenly look estimated, check here first.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const u: any = (stream as any).state?.usage ?? (stream as any).usage;
+    // Prompt-cache hits (WS1): shape varies by provider/SDK version — check the
+    // Agents-SDK camelCase detail object and the raw OpenAI snake_case one.
+    const cachedRaw = u?.inputTokensDetails?.cached_tokens
+      ?? u?.inputTokensDetails?.cachedTokens
+      ?? u?.promptTokensDetails?.cachedTokens
+      ?? u?.prompt_tokens_details?.cached_tokens;
     const usage = (u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number')
-      ? { inputTokens: u.inputTokens, outputTokens: u.outputTokens }
+      ? {
+          inputTokens:  u.inputTokens,
+          outputTokens: u.outputTokens,
+          ...(typeof cachedRaw === 'number' && cachedRaw > 0 ? { cachedInputTokens: cachedRaw } : {}),
+        }
       : undefined;
     await bridgeBackendEvent({ kind: 'done' }, sink);
     logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls, usage });

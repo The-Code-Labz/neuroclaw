@@ -83,6 +83,7 @@ export function deleteSessionWithRelated(sessionId: string): { messagesDeleted: 
 
     // Delete transient data tied to the session (messages, approvals, notes)
     db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
+    db.prepare('DELETE FROM session_prompts WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM comms_notes WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM agent_user_messages WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM approvals WHERE session_id = ?').run(sessionId);

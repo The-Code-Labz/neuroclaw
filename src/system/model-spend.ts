@@ -12,6 +12,8 @@ export interface SpendInput {
   tier?:         string;
   input_tokens:  number;
   output_tokens: number;
+  /** Provider-reported prompt-cache hits (subset of input_tokens). WS1 metric. */
+  cached_input_tokens?: number;
   agent_id?:     string | null;
   session_id?:   string | null;
 }
@@ -21,8 +23,8 @@ export function logSpend(input: SpendInput): void {
     const tier = input.tier ?? classifyTier(input.model_id);
     getDb().prepare(`
       INSERT INTO model_spend
-        (id, provider, model_id, tier, input_tokens, output_tokens, agent_id, session_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        (id, provider, model_id, tier, input_tokens, output_tokens, cached_input_tokens, agent_id, session_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       randomUUID(),
       input.provider,
@@ -30,6 +32,7 @@ export function logSpend(input: SpendInput): void {
       tier,
       input.input_tokens,
       input.output_tokens,
+      input.cached_input_tokens ?? 0,
       input.agent_id ?? null,
       input.session_id ?? null,
     );
