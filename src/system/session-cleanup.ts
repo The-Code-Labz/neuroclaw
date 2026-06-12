@@ -330,6 +330,13 @@ export function stopSessionCleanupScheduler(): void {
 
 const ANALYTICS_RETENTION_DAYS = 90; // Keep analytics data for 90 days
 const SPEND_RETENTION_DAYS = 180;    // Keep spend data for 180 days (billing records)
+// hive_mind was previously never pruned (session deletion only nulled
+// session_id) and is the highest-volume table after audio_cache — every
+// routing decision, tool call, spawn, and heartbeat lands here.
+const HIVE_RETENTION_DAYS = parseInt(process.env.HIVE_RETENTION_DAYS ?? '90', 10);
+// Idempotency ledger for Discord TTS posts — keys are only consulted within
+// minutes of synthesis; 30 days is generous.
+const TTS_DELIVERY_RETENTION_DAYS = 30;
 
 let analyticsCleanupTimer: NodeJS.Timeout | null = null;
 
@@ -338,37 +345,52 @@ let analyticsCleanupTimer: NodeJS.Timeout | null = null;
  * Unlike session cleanup, this is purely time-based - data older than
  * the retention period is removed regardless of session state.
  */
-export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number } {
+export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number; hiveDeleted: number; ttsDeliveriesDeleted: number } {
   const db = getDb();
+  const result = { analyticsDeleted: 0, spendDeleted: 0, hiveDeleted: 0, ttsDeliveriesDeleted: 0 };
 
+  // Each sweep is independent — one failing table must not stop the others.
   try {
-    // Delete analytics_events older than retention period
-    const analyticsResult = db.prepare(`
+    result.analyticsDeleted = db.prepare(`
       DELETE FROM analytics_events
       WHERE created_at < datetime('now', '-${ANALYTICS_RETENTION_DAYS} days')
-    `).run();
+    `).run().changes;
+  } catch (err) {
+    logger.warn('cleanup: failed to prune analytics_events', { error: err instanceof Error ? err.message : String(err) });
+  }
 
-    // Delete model_spend older than retention period
-    const spendResult = db.prepare(`
+  try {
+    result.spendDeleted = db.prepare(`
       DELETE FROM model_spend
       WHERE created_at < datetime('now', '-${SPEND_RETENTION_DAYS} days')
-    `).run();
-
-    const result = {
-      analyticsDeleted: analyticsResult.changes,
-      spendDeleted: spendResult.changes,
-    };
-
-    if (result.analyticsDeleted > 0 || result.spendDeleted > 0) {
-      logger.info('cleanup: pruned old analytics/spend data', result);
-      logAudit('analytics_pruned', 'system', undefined, result);
-    }
-
-    return result;
+    `).run().changes;
   } catch (err) {
-    logger.warn('cleanup: failed to prune analytics data', { error: err instanceof Error ? err.message : String(err) });
-    return { analyticsDeleted: 0, spendDeleted: 0 };
+    logger.warn('cleanup: failed to prune model_spend', { error: err instanceof Error ? err.message : String(err) });
   }
+
+  try {
+    result.hiveDeleted = db.prepare(`
+      DELETE FROM hive_mind
+      WHERE created_at < datetime('now', '-${HIVE_RETENTION_DAYS} days')
+    `).run().changes;
+  } catch (err) {
+    logger.warn('cleanup: failed to prune hive_mind', { error: err instanceof Error ? err.message : String(err) });
+  }
+
+  try {
+    // Table is created on demand by the TTS delivery ledger — may not exist yet.
+    result.ttsDeliveriesDeleted = db.prepare(`
+      DELETE FROM tts_deliveries
+      WHERE created_at < datetime('now', '-${TTS_DELIVERY_RETENTION_DAYS} days')
+    `).run().changes;
+  } catch { /* tts_deliveries not created yet — nothing to prune */ }
+
+  if (result.analyticsDeleted > 0 || result.spendDeleted > 0 || result.hiveDeleted > 0 || result.ttsDeliveriesDeleted > 0) {
+    logger.info('cleanup: pruned old analytics/spend/hive/tts-ledger data', result);
+    try { logAudit('analytics_pruned', 'system', undefined, result); } catch { /* best-effort */ }
+  }
+
+  return result;
 }
 
 /**
@@ -386,6 +408,8 @@ export function startAnalyticsRetentionCleanup(): void {
   logger.info('cleanup: analytics retention started', {
     analyticsRetentionDays: ANALYTICS_RETENTION_DAYS,
     spendRetentionDays: SPEND_RETENTION_DAYS,
+    hiveRetentionDays: HIVE_RETENTION_DAYS,
+    ttsDeliveryRetentionDays: TTS_DELIVERY_RETENTION_DAYS,
   });
 }
 
