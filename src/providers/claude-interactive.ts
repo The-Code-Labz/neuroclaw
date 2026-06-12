@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { writeFileSync, mkdirSync, existsSync, readdirSync } from 'fs';
+import { writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { config } from '../config';
@@ -56,6 +56,33 @@ function claudeSessionExistsOnDisk(cid: string): boolean {
   return false;
 }
 
+// Count assistant text blocks in the persisted transcript — MUST match the
+// counting in scripts/claude-stop-hook.mjs, because this value seeds the
+// stale-Stop guard (lastMsgCount) that the hook's `count` is compared against.
+function countTranscriptTextBlocks(cid: string): number {
+  try {
+    const projectsDir = path.join(os.homedir(), '.claude', 'projects');
+    if (!existsSync(projectsDir)) return 0;
+    for (const d of readdirSync(projectsDir)) {
+      const tp = path.join(projectsDir, d, `${cid}.jsonl`);
+      if (!existsSync(tp)) continue;
+      let n = 0;
+      for (const line of readFileSync(tp, 'utf-8').split('\n')) {
+        if (!line.trim()) continue;
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let ev: any; try { ev = JSON.parse(line); } catch { continue; }
+        if (ev.type === 'assistant') {
+          for (const b of (ev.message?.content ?? [])) {
+            if (b && b.type === 'text') n++;
+          }
+        }
+      }
+      return n;
+    }
+  } catch { /* unreadable → 0, fail-open to prior behavior */ }
+  return 0;
+}
+
 function buildAllowlist(execEnabled: boolean): string[] {
   return execEnabled ? ['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob'] : ['Read', 'Grep', 'Glob'];
 }
@@ -103,6 +130,18 @@ export async function* streamClaudeInteractiveChat(
   const name   = tmuxName(opts.sessionId);
   const secret = sessionSecret.get(opts.sessionId) ?? randomUUID();
   sessionSecret.set(opts.sessionId, secret);
+
+  // Seed the stale-Stop guard across process restarts. lastMsgCount is
+  // in-memory only — a resumed session would otherwise start at seen=0 while
+  // the on-disk transcript already holds N assistant messages, so the first
+  // flush-race Stop (carrying the OLD count > 0) would resolve this turn with
+  // the PREVIOUS session's text.
+  if (!lastMsgCount.has(opts.sessionId)) {
+    const cidSeed = claudeSessionId(opts.sessionId);
+    if (claudeSessionExistsOnDisk(cidSeed)) {
+      lastMsgCount.set(opts.sessionId, countTranscriptTextBlocks(cidSeed));
+    }
+  }
 
   // Mark the session active at the VERY START of the turn — before the
   // (up-to-45s) ensureSession spawn. Otherwise lastActivity stays unset (0)

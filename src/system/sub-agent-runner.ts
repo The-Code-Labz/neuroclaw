@@ -270,10 +270,15 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
     return stripThinkBlocks(msg.content ?? '');
   }
 
-  // Exhausted turns — return last assistant text if any
+  // Exhausted turns — return last assistant text if any. Never return ''
+  // silently: an empty string used to be written to the task as a successful
+  // result, giving the parent no signal that the sub-agent ran out of turns.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const last = [...messages].reverse().find((m: any) => m.role === 'assistant' && typeof m.content === 'string');
-  return stripThinkBlocks((last?.content as string | undefined) ?? '');
+  const lastText = stripThinkBlocks((last?.content as string | undefined) ?? '');
+  if (lastText.trim()) return lastText;
+  logger.warn('sub-agent-runner: exhausted tool turns with no final text', { family: route.family, model });
+  return `[sub-agent incomplete: exhausted ${MAX_TOOL_TURNS} tool turns without producing a final answer — re-run with a narrower task or fewer required tool calls]`;
 }
 
 async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<typeof triageSubAgentModel>): Promise<string> {
