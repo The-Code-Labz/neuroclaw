@@ -309,18 +309,25 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
       logger.info('sub-agent-runner: attempting route', { family: route.family, model: route.model });
       return await runOnRoute(opts, route, ctx, systemPrompt);
     } catch (err) {
-      if (isQuotaError(err)) {
-        markQuotaExhausted(route.family);
-        const nextFamily = routes[routes.indexOf(route) + 1]?.family ?? 'none';
-        logger.warn('sub-agent-runner: provider fallback', { from: route.family, to: nextFamily, reason: '429 quota exhausted' });
-        lastError = err;
-        continue;
-      }
-      throw err;
+      // ANY provider error fails over to the next route, not just 429s.
+      // Rationale: the native Kimi /coding endpoint returns 403 for an
+      // unrecognized User-Agent, and transient 5xx/network errors are common —
+      // none of those should kill the task while a healthy fallback exists.
+      // Only genuine quota errors poison the 60s exhaustion cache; everything
+      // else retries the family fresh on the next task.
+      lastError = err;
+      if (isQuotaError(err)) markQuotaExhausted(route.family);
+      const nextFamily = routes[routes.indexOf(route) + 1]?.family ?? 'none';
+      logger.warn('sub-agent-runner: provider fallback', {
+        from:   route.family,
+        to:     nextFamily,
+        reason: err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200),
+        quota:  isQuotaError(err),
+      });
     }
   }
 
-  throw new Error(`sub-agent-runner: all providers quota-exhausted — last error: ${String(lastError)}`);
+  throw new Error(`sub-agent-runner: all routes failed — last error: ${String(lastError)}`);
 }
 
 export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
