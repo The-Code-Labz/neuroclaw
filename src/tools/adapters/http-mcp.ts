@@ -58,19 +58,24 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
   const setHandler = (server as any)['setRequestHandler'].bind(server) as (schema: unknown, handler: (req: unknown) => Promise<unknown>) => void;
 
   // Only core tools are listed upfront; everything else is reachable via
-  // search_tools + call_tool. All core tools are exposed to every MCP client
-  // (internal and external) — agy needs the full surface to act as a first-class
-  // agent. Per-agent gates (e.g. exec) still apply via visibleCoreTools(ctx).
+  // search_tools + call_tool. Internal clients (agy, Codex — no external
+  // marker) get the full surface to act as first-class agents. Clients that
+  // mark themselves external (x-neuroclaw-client: external) get ONLY the
+  // curated externalSurface:true set, and no meta-tools — search_tools +
+  // call_tool would otherwise tunnel straight past the curation. Per-agent
+  // gates (e.g. exec) still apply via visibleCoreTools(ctx).
+  const isExternalClient = opts.clientType === 'external';
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const buildToolsList = (ctx: ToolContext = {}): Array<{ name: string; description: string; inputSchema: any }> => {
     const base = visibleCoreTools(ctx);
-    const filtered = base;
+    const filtered = isExternalClient ? base.filter(t => t.externalSurface === true) : base;
     const coreEntries = filtered.map(t => ({
       name:        t.name,
       description: t.description,
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       inputSchema: stripMeta(z.toJSONSchema(t.schema as any, { target: 'draft-7' })),
     }));
+    if (isExternalClient) return coreEntries;
     const metaEntries = (Object.entries(META_TOOL_DEFS) as [string, typeof META_TOOL_DEFS[keyof typeof META_TOOL_DEFS]][]).map(([name, def]) => ({
       name,
       description: def.description,
@@ -87,8 +92,16 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
     const request = req as any;
     const name: string = request.params.name;
 
+    // External clients are limited to the curated surface at DISPATCH too —
+    // listing alone doesn't stop a client from calling an unlisted name.
+    const externalDeny = (toolName: string) => ({
+      content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `tool '${toolName}' is not available on the external surface` }) }],
+      isError: true,
+    });
+
     // Meta-tools (search_tools, call_tool) handle their own dispatch.
     if (META_TOOL_NAMES.has(name)) {
+      if (isExternalClient) return externalDeny(name);
       const ctx: ToolContext = opts.resolveContext?.() ?? {};
       const argsStr = JSON.stringify(request.params.arguments ?? {});
       const result = await dispatchMetaTool(name, argsStr, ctx);
@@ -105,8 +118,10 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
     // an mcp__<server>__<tool> or COMPOSIO_* name must not bounce as "unknown"
     // when search_tools just advertised them.
     const tool = findTool(name) ?? findMcpBackedAgentTool(name) ?? findMcpRegistryTool(name);
+    if (tool && isExternalClient && tool.externalSurface !== true) return externalDeny(name);
     if (!tool) {
       if (name.startsWith('COMPOSIO_')) {
+        if (isExternalClient) return externalDeny(name);
         const argsStr = JSON.stringify(request.params.arguments ?? {});
         try {
           const result = await dispatchComposioTool(name, argsStr, ctx);
