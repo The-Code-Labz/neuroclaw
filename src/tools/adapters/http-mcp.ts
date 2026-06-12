@@ -134,6 +134,15 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
       }
     }
 
+    // Sub-agent tool lockdown — same gate dispatchOpenAiTool applies. No-op
+    // unless the resolved context carries spawnDepth >= 1.
+    if (isToolBlockedForSubAgent(name, ctx, ctx.allowedToolOverrides)) {
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `Tool '${name}' is not available inside a sub-agent. Return your result as text — the parent agent handles writes and actions.` }) }],
+        isError: true,
+      };
+    }
+
     const validation = tool.schema.safeParse(request.params.arguments ?? {});
     if (!validation.success) {
       return {

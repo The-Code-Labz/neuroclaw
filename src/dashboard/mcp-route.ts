@@ -55,12 +55,19 @@ export async function handleMcpRequest(c: C): Promise<Response> {
     c.req.header('x-neuroclaw-client') === 'external' ||
     c.req.query('client') === 'external';
 
+  // Optional sub-agent marker — when a caller runs a sub-agent through this
+  // surface, a positive spawn depth activates the tool lockdown in dispatch.
+  const spawnDepthRaw = c.req.header('x-neuroclaw-spawn-depth') ?? c.req.query('spawnDepth');
+  const spawnDepthNum = spawnDepthRaw ? parseInt(spawnDepthRaw, 10) : NaN;
+  const callerSpawnDepth = Number.isFinite(spawnDepthNum) && spawnDepthNum > 0 ? spawnDepthNum : undefined;
+
   const server = createNeuroclawHttpMcpServer({
     clientType: isExternal ? 'external' : 'internal',
     resolveContext: (): ToolContext => ({
-      agentId:   callerAgent,
-      sessionId: callerSession,
-      runId:     callerRun,
+      agentId:    callerAgent,
+      sessionId:  callerSession,
+      runId:      callerRun,
+      spawnDepth: callerSpawnDepth,
     }),
   });
 

@@ -7,13 +7,18 @@
 
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import { logger } from '../../utils/logger';
-import { visibleCoreTools } from '../registry';
+import { visibleCoreTools, isToolBlockedForSubAgent } from '../registry';
 import { META_TOOL_DEFS, handleSearchTools, handleGetToolSchema, handleCallTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 
 export interface NeuroclawMcpOptions {
   agentId?:   string | null;
   sessionId?: string | null;
+  /** Set >= 1 when this server is built for a sub-agent context — enforces the
+   *  sub-agent tool lockdown (config.subAgent.blockedTools) on this plane the
+   *  same way dispatchOpenAiTool does. Omitted/0 = full agent, no restriction. */
+  spawnDepth?:           number;
+  allowedToolOverrides?: string[];
 }
 
 function ok(payload: unknown)  { return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] }; }
@@ -21,16 +26,26 @@ function err(message: string)   { return { content: [{ type: 'text' as const, te
 
 export function createNeuroclawMcpServer(opts: NeuroclawMcpOptions = {}) {
   const ctx: ToolContext = {
-    agentId:   opts.agentId   ?? null,
-    sessionId: opts.sessionId ?? null,
+    agentId:              opts.agentId   ?? null,
+    sessionId:            opts.sessionId ?? null,
+    spawnDepth:           opts.spawnDepth,
+    allowedToolOverrides: opts.allowedToolOverrides,
   };
 
-  const coreTools = visibleCoreTools(ctx).map(t =>
-    tool(t.name, t.description, t.shape, async (args) => {
-      try { return ok(await t.handler(args as never, ctx)); }
-      catch (e) { return err((e as Error).message); }
-    }),
-  );
+  // Sub-agent tool lockdown — same gate dispatchOpenAiTool applies. Blocked
+  // tools are both excluded from the upfront list (don't waste the model's
+  // turn) and refused at dispatch (defense against stale tool lists).
+  const coreTools = visibleCoreTools(ctx)
+    .filter(t => !isToolBlockedForSubAgent(t.name, ctx, ctx.allowedToolOverrides))
+    .map(t =>
+      tool(t.name, t.description, t.shape, async (args) => {
+        if (isToolBlockedForSubAgent(t.name, ctx, ctx.allowedToolOverrides)) {
+          return err(`Tool '${t.name}' is not available inside a sub-agent. Return your result as text — the parent agent handles writes and actions.`);
+        }
+        try { return ok(await t.handler(args as never, ctx)); }
+        catch (e) { return err((e as Error).message); }
+      }),
+    );
 
   const metaTools = [
     tool('search_tools', META_TOOL_DEFS.search_tools.description, META_TOOL_DEFS.search_tools.shape, async (args) => {
