@@ -19,8 +19,10 @@ import { z } from 'zod';
 // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-var-requires
 const { CallToolRequestSchema, ListToolsRequestSchema } = require('@modelcontextprotocol/sdk/types.js') as { CallToolRequestSchema: unknown; ListToolsRequestSchema: unknown };
 import { logger } from '../../utils/logger';
-import { registry, findTool, visibleCoreTools } from '../registry';
+import { registry, findTool, visibleCoreTools, isToolBlockedForSubAgent } from '../registry';
 import { findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
+import { findMcpRegistryTool } from './mcp-registry-adapter';
+import { dispatchComposioTool } from './composio';
 import { META_TOOL_DEFS, META_TOOL_NAMES, dispatchMetaTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 
@@ -93,19 +95,34 @@ export function createNeuroclawHttpMcpServer(opts: McpHttpOptions = {}): Server 
       return { content: [{ type: 'text', text: result }] };
     }
 
-    const tool = findTool(name) ?? findMcpBackedAgentTool(name);
-    if (!tool) {
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `unknown tool: ${name}` }) }],
-        isError: true,
-      };
-    }
-
     // resolveContext is called with no arguments — it's a closure that captures
     // the context from HTTP headers (agentId, sessionId, runId) set up in mcp-route.ts.
     // Previously this incorrectly passed request.params.arguments which are the
     // tool's input args, not context metadata.
     const ctx: ToolContext = opts.resolveContext?.() ?? {};
+
+    // All four tool sources, same as the call_tool meta-tool — direct calls to
+    // an mcp__<server>__<tool> or COMPOSIO_* name must not bounce as "unknown"
+    // when search_tools just advertised them.
+    const tool = findTool(name) ?? findMcpBackedAgentTool(name) ?? findMcpRegistryTool(name);
+    if (!tool) {
+      if (name.startsWith('COMPOSIO_')) {
+        const argsStr = JSON.stringify(request.params.arguments ?? {});
+        try {
+          const result = await dispatchComposioTool(name, argsStr, ctx);
+          return { content: [{ type: 'text', text: result }] };
+        } catch (e) {
+          return {
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: (e as Error).message }) }],
+            isError: true,
+          };
+        }
+      }
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: false, error: `unknown tool: ${name}` }) }],
+        isError: true,
+      };
+    }
 
     if (tool.gate) {
       const g = tool.gate(ctx);

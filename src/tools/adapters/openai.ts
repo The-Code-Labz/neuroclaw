@@ -7,6 +7,8 @@ import type { ChatCompletionTool } from 'openai/resources';
 import { z } from 'zod';
 import { visibleCoreTools, findTool, isToolBlockedForSubAgent } from '../registry';
 import { findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
+import { findMcpRegistryTool } from './mcp-registry-adapter';
+import { dispatchComposioTool } from './composio';
 import { META_TOOL_NAMES, buildMetaChatCompletionTools, dispatchMetaTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 import { logger } from '../../utils/logger';
@@ -63,8 +65,14 @@ export async function dispatchOpenAiTool(
   // Meta-tools (search_tools, call_tool) handle their own dispatch.
   if (META_TOOL_NAMES.has(name)) return dispatchMetaTool(name, argsStr, ctx);
 
-  const tool = findTool(name) ?? findMcpBackedAgentTool(name);
-  if (!tool) return JSON.stringify({ error: `Unknown tool: ${name}. Use search_tools to find available tools.` });
+  // All four tool sources, same as the call_tool meta-tool — direct calls to
+  // an mcp__<server>__<tool> or COMPOSIO_* name must not bounce as "unknown"
+  // when search_tools just advertised them.
+  const tool = findTool(name) ?? findMcpBackedAgentTool(name) ?? findMcpRegistryTool(name);
+  if (!tool) {
+    if (name.startsWith('COMPOSIO_')) return dispatchComposioTool(name, argsStr, ctx);
+    return JSON.stringify({ error: `Unknown tool: ${name}. Use search_tools to find available tools.` });
+  }
 
   if (tool.gate) {
     const g = tool.gate(ctx);
