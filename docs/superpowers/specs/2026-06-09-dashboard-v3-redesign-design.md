@@ -1,7 +1,7 @@
 # NeuroClaw Dashboard v3 — Redesign, Consolidation & Performance
 
 **Date:** 2026-06-09
-**Status:** Approved (brainstormed with visual companion; user picked Hybrid style + Balanced 11-tab nav, approved design preview). Review 2026-06-09 applied: SSE endpoint name fixed, `lazyPage()` wrapper + Suspense, NC_DATA key-ownership audit added as pre-Phase-2 gate, boot limits matched to current fetches, `/api/boot` auth specified. Re-verified against code 2026-06-11 (post usage-tracking): tab count now 29, `providerUsage` joined the 28 secondary keys, all other claims still hold.
+**Status:** Approved (brainstormed with visual companion; user picked Hybrid style + Balanced 11-tab nav, approved design preview). Review 2026-06-09 applied: SSE endpoint name fixed, `lazyPage()` wrapper + Suspense, NC_DATA key-ownership audit added as pre-Phase-2 gate, boot limits matched to current fetches, `/api/boot` auth specified. Re-verified against code 2026-06-11 (post usage-tracking): tab count now 29, `providerUsage` joined the 28 secondary keys, all other claims still hold. Second pass same day for the usage-tab overhaul + chat-mode work: Usage's page-owned quota fetches documented in §3.2, provider-color/glow rule added to §2; chat-mode UI (agent-card badge, editor toggle, 💬 session pill) is page-internal and moves with its pages; Venice is image-only now (not a chat provider).
 **Scope:** `src/dashboard/v2/` SPA (+ one new backend aggregation endpoint). No agent/runtime behavior changes.
 
 ## Goals
@@ -71,7 +71,7 @@ Legacy variable names (`--neon`, `--panel-2`, etc.) are kept as aliases pointing
 ### Rules
 
 - **Flat panels:** 1px `--line` borders, 6px radius, no box-shadow glow. Glow allowed in exactly two places: brand logo, active nav item.
-- **Accent discipline:** cyan only for active states, key metric values, links/CTAs. Status semantics use green/amber/red/violet.
+- **Accent discipline:** cyan only for active states, key metric values, links/CTAs. Status semantics use green/amber/red/violet. **Provider identity colors** (Usage tab's per-provider hex colors on quota panels, breakdown dots, share bars) count as data-viz and stay — but their glowing dots (`box-shadow: 0 0 5px <color>`) violate the two-glow rule: the restyle sweep drops the shadows, keeps the colored dots. `page-usage.jsx` also reads legacy tokens (`--neon`, `--neon-2`) — covered by the alias-then-sweep plan.
 - **Typography:** JetBrains Mono (data/labels) + Space Grotesk (headings) stay. VT323 ("pixel") is dropped.
 - **FX defaults:** scanlines and grid overlay default **off** (tweaks panel toggles remain). Note: flipping `TWEAK_DEFAULTS` only affects fresh clients — users with stored tweak values keep their FX on. This is intended; do not migrate stored values.
 - **Topbar:** breadcrumb `page / subtab`, 3 status chips max (SYS · MCP · 429s), notification bell, ⌘K search.
@@ -108,6 +108,8 @@ const d = usePageData({ providers:'/api/providers', spend:'/api/models/spend' })
 2. Assign each key exactly one owner: the `/api/boot` payload, a shell-level subscription (for cross-page readers like the footer stats, topbar chips, NotificationBell, command palette), or a specific page's `usePageData` spec.
 
 Known cross-page readers to check explicitly: shell footer system stats (which keys beyond core/status?), Overview tiles (spend/provider/health summaries are secondary keys today), the topbar MCP status chip (`mcpServers` is a secondary key), and the command palette / modals that read agents/models/skills from any page. Without this table, Phase 2 ships invisible regressions that only surface as "this panel never updates."
+
+**Existing page-owned fetches (keep as-is).** The Usage tab already follows the target pattern: `page-usage.jsx` fetches `/api/analytics/usage?hours=N` (range-parameterized: 1H/24H/7D/30D) plus five per-provider subscription-quota endpoints (`/api/providers/{antigravity,claude,codex,minimax,kimi}/usage`) directly on mount via `NC_API.get` — none of these are NC_DATA keys, so they're untouched by the sweep deletion. The Observability merge must carry these direct fetches into the Usage sub-view unchanged (they don't need converting to `usePageData` unless caching is wanted). Note `/api/analytics/usage?hours=1` *also* exists as the `providerUsage` secondary key (feeds Overview); the audit assigns that key separately from the page's own range-driven fetch.
 
 ### 3.3 Scoped re-renders
 
