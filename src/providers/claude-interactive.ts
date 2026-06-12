@@ -209,7 +209,26 @@ export async function* streamClaudeInteractiveChat(
 
   lastActivity.set(opts.sessionId, Date.now());
   await sendLine(name, opts.prompt);
-  const text = await turn;
+  let text: string;
+  try {
+    text = await turn;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Give-up parity with claude-cli/codex: a turn timeout used to throw,
+    // which Discord renders as "stream closed without a response". The tmux
+    // session stays alive (the REPL may still be mid-generation), so report
+    // back instead — the user can follow up to collect the result.
+    if (msg.includes('turn timed out')) {
+      const min = Math.round(config.claudeInteractive.turnTimeoutMs / 60000);
+      logger.warn('claude-interactive: turn timed out — yielding report-back instead of error', {
+        sessionId: opts.sessionId, agentId: opts.agentId ?? null,
+      });
+      yield `🛑 **No reply within ${min} min** — the Claude session is still alive and may still be working on it. ` +
+            `Send a follow-up message to check on it or continue.`;
+      return;
+    }
+    throw err;
+  }
   yield text;
 }
 

@@ -1621,9 +1621,21 @@ async function chatStreamAntigravityCli(
         timeoutMs:    config.antigravity.timeoutMs,
       });
     } catch (err) {
-      generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
-      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: (err as Error).message });
-      throw err;
+      const errMsg = (err as Error).message ?? '';
+      // Give-up parity with claude-cli/codex/claude-interactive: a pure hard
+      // timeout used to throw (→ Discord "stream closed"). The agy tmux
+      // session persists, so report back as a normal completion instead —
+      // the user can follow up to collect or continue the turn.
+      if (/agy: turn did not complete within/.test(errMsg)) {
+        const min = Math.round(config.antigravity.timeoutMs / 60000);
+        logger.warn('antigravity: hard timeout — yielding report-back instead of error', { runId: activeRunId, key });
+        textAccum = `🛑 **No reply within ${min} min** — the Gemini (agy) session is still alive and may still be working on it. ` +
+                    `Send a follow-up message to check on it or continue.`;
+      } else {
+        generation?.end({ output: '[error]', metadata: { error: errMsg } });
+        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: errMsg });
+        throw err;
+      }
     }
 
     await onChunk(textAccum);
