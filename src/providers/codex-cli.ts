@@ -56,16 +56,21 @@ export interface CodexCliOptions {
 let inflight = 0;
 const queue: Array<() => void> = [];
 
+// Proper semaphore handoff: a releaser passes its slot DIRECTLY to the next
+// waiter without decrementing inflight. The old decrement-then-wake pattern
+// let a fresh acquire() slip in between the decrement and the woken waiter's
+// re-increment, over-admitting past the limit whenever concurrencyLimit > 1.
 async function acquire(): Promise<void> {
   const limit = Math.max(1, config.codex.concurrencyLimit);
   if (inflight < limit) { inflight++; return; }
+  // Waiter path: inflight is NOT incremented here — release() hands us the
+  // releaser's still-counted slot.
   await new Promise<void>(resolve => queue.push(resolve));
-  inflight++;
 }
 function release(): void {
-  inflight--;
   const next = queue.shift();
-  if (next) next();
+  if (next) { next(); return; } // slot transfers to the waiter, count unchanged
+  inflight--;
 }
 
 export function getCodexCliQueueLength(): number { return queue.length; }
@@ -208,7 +213,8 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
   const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'codex-cli', buildChildEnv());
   const scrubber = createStreamScrubber(sub.resolved);
   const child: ChildProcess = spawn(cmd, args, { env: sub.env });
-  const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* ignore */ } }, config.codex.timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch { /* ignore */ } }, config.codex.timeoutMs);
 
   // Write the prompt and close stdin.
   child.stdin?.write(fullPrompt);
@@ -275,6 +281,18 @@ async function* runQuery(opts: CodexCliOptions): AsyncGenerator<string, void, vo
 
     // Wait for child to actually close so we can read exit code.
     await new Promise<void>(resolve => child.on('close', () => resolve()));
+
+    // Timeout SIGKILL leaves exitCode === null, which the non-zero check below
+    // deliberately skips — so a timed-out run used to END SILENTLY with
+    // truncated output and no signal to the user. Report back instead.
+    if (timedOut) {
+      const min = Math.round(config.codex.timeoutMs / 60000);
+      logger.warn('codex exec hit hard timeout — yielding report-back', { model: opts.model, timeoutMs: config.codex.timeoutMs, lastEvent });
+      yield `\n\n---\n🛑 **Stopping early to report back** — the codex run hit its ${min}-minute limit before finishing. ` +
+            `Partial progress (if any) is shown above. Narrow the task or reply to have me continue.`;
+      return;
+    }
+
     if (child.exitCode !== 0 && child.exitCode !== null) {
       const stderrTrimmed = stderrAccum.trim();
       // The error payload is nested several layers deep:
