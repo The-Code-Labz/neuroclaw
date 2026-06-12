@@ -36,6 +36,20 @@ export function translateClaudeError(err: unknown): string {
   if (msg.includes('authentication') || msg.includes('401')) {
     return 'Claude CLI auth failure';
   }
+  // SDK error kinds that previously fell through as raw strings, leaving
+  // triage unable to tell retriable from permanent (audit blue-4).
+  if (msg.includes('billing_error') || msg.includes('credit balance')) {
+    return 'Claude billing error — check plan/credits (non-retriable)';
+  }
+  if (msg.includes('server_error') || msg.includes('overloaded') || msg.includes('529')) {
+    return 'Claude API server error (transient — retriable)';
+  }
+  if (msg.includes('max_output_tokens')) {
+    return 'Claude hit max_output_tokens — response truncated (shorten the task or raise the cap)';
+  }
+  if (msg.includes('invalid_request')) {
+    return 'Claude invalid request (non-retriable — likely malformed input or unsupported option)';
+  }
 
   // No translation needed — return the original message untouched.
   return msg;

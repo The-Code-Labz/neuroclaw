@@ -184,6 +184,10 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       return { text: final, ok: false, error: final.trim().slice(0, 300), toolCalls };
     }
     // Real token usage from the SDK run state (populated by stream_options.include_usage).
+    // FRAGILE: neither path is part of the SDK's public typed surface — an SDK
+    // upgrade can silently empty both, in which case `usage` is undefined and
+    // alfred falls back to token ESTIMATION (no error). If dashboard usage
+    // numbers suddenly look estimated, check here first.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const u: any = (stream as any).state?.usage ?? (stream as any).usage;
     const usage = (u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number')

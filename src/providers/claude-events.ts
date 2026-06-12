@@ -5,6 +5,14 @@
 
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { BackendEvent } from '../agent/types/backend-event';
+import { logger } from '../utils/logger';
+
+// Message types we KNOW carry nothing we stream (returning null is correct).
+// Anything outside this set is a new/changed SDK message kind — warn once per
+// type so an SDK upgrade that silently drops content is visible immediately
+// instead of presenting as a wedged "thinking" placeholder.
+const KNOWN_PASSTHROUGH_TYPES = new Set(['system', 'user', 'assistant', 'stream_event', 'result']);
+const warnedUnknownTypes = new Set<string>();
 
 export function mapClaudeSdkMessage(msg: SDKMessage): BackendEvent | null {
   // Text deltas.
@@ -43,5 +51,10 @@ export function mapClaudeSdkMessage(msg: SDKMessage): BackendEvent | null {
     };
   }
 
+  const t = (msg as { type?: string }).type ?? '(undefined)';
+  if (!KNOWN_PASSTHROUGH_TYPES.has(t) && !warnedUnknownTypes.has(t)) {
+    warnedUnknownTypes.add(t);
+    logger.warn('claude-events: unhandled SDK message type — dropped (new SDK event kind?)', { type: t });
+  }
   return null;
 }
