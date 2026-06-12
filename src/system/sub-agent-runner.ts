@@ -174,11 +174,22 @@ const MAX_TOOL_TURNS  = 8;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function buildSubAgentTool(name: string): any | null {
   const t = findTool(name);
-  if (!t) return null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const schema = z.toJSONSchema(t.schema as any, { target: 'draft-7' }) as any;
-  delete schema.$schema;
-  return { type: 'function', function: { name: t.name, description: t.description, parameters: schema } };
+  if (!t) {
+    logger.warn('sub-agent-runner: candidate tool not in registry — dropped', { tool: name });
+    return null;
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const schema = z.toJSONSchema(t.schema as any, { target: 'draft-7' }) as any;
+    delete schema.$schema;
+    return { type: 'function', function: { name: t.name, description: t.description, parameters: schema } };
+  } catch (err) {
+    // A schema-conversion failure must drop ONE tool, not crash the whole run.
+    logger.warn('sub-agent-runner: tool schema conversion failed — dropped', {
+      tool: name, error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
 }
 
 // MiniMax (and some reasoning models) emit <think>...</think> before the answer.
@@ -252,7 +263,13 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
     if (!msg) break;
 
     if (choice.finish_reason === 'tool_calls' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
-      messages.push({ role: 'assistant', content: msg.content ?? null, tool_calls: msg.tool_calls });
+      // Strip <think> blocks from INTERMEDIATE assistant messages too — they
+      // otherwise stay in the transcript fed back to the model every turn,
+      // wasting context and sometimes confusing the next completion.
+      const intermediate = typeof msg.content === 'string'
+        ? (msg.content.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\/?think>/gi, '').trim() || null)
+        : null;
+      messages.push({ role: 'assistant', content: intermediate, tool_calls: msg.tool_calls });
 
       const results = await Promise.all(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any

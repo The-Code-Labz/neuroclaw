@@ -377,7 +377,11 @@ export const config = {
   get subAgent() {
     return {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
-      contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '2000', 10),
+      // Parent-supplied context cap (tokens, ~4 chars/token heuristic). 2000
+      // (~8KB) silently starved code tasks of the context they were handed;
+      // both native sub-agent models carry large windows, so 8000 (~32KB) is
+      // still cheap while fitting a real file or diff.
+      contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '8000', 10),
       maxConcurrent:      parseInt(process.env.SUB_AGENT_MAX_CONCURRENT ?? '20', 10),
       // Ollama Cloud model for the (legacy) coding sub-agent route.
       // Retained for back-compat; the live routes are subAgent.kimi/.minimax below.
