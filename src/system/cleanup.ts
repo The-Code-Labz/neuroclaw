@@ -2,6 +2,7 @@ import { getDb, logAudit } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { cleanupOldTasks } from './background-tasks';
+import { isSessionCleanupRunning } from './session-cleanup';
 
 export function expireTemporaryAgents(): number {
   const db  = getDb();
@@ -50,6 +51,13 @@ export function startCleanupScheduler(): void {
 
   // Every 5 minutes
   cleanupTimer = setInterval(() => {
+    // Don't pile a second table sweep onto the connection while the hourly
+    // stale-session sweep (which can run for minutes) is mid-flight — this
+    // tick simply defers to the next 5-minute slot.
+    if (isSessionCleanupRunning()) {
+      logger.debug('cleanup: session-cleanup sweep in progress — deferring this tick');
+      return;
+    }
     const count = expireTemporaryAgents();
     if (count > 0) logger.info(`cleanup: expired ${count} temp agent(s)`);
     purgeOldDebugLogs();

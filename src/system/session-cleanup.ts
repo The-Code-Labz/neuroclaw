@@ -227,6 +227,13 @@ export function getSessionStats(): {
 let cleanupTimer: NodeJS.Timeout | null = null;
 let cleanupRunning = false;
 let lastRunAt: string | null = null;
+
+/** True while the (potentially minutes-long) stale-session sweep is running.
+ *  Other maintenance schedulers (cleanup.ts) consult this to avoid piling
+ *  concurrent table sweeps onto the same SQLite connection. */
+export function isSessionCleanupRunning(): boolean {
+  return cleanupRunning;
+}
 let lifetimeSessionsCleaned = 0;
 let lifetimeMessagesCleaned = 0;
 
