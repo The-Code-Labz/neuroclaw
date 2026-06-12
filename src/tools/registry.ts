@@ -146,6 +146,11 @@ function gateBrowser(_ctx: ToolContext): GateResult {
     ? ALLOW
     : { allowed: false, reason: 'browser tools disabled (set BROWSERLESS_URL and BROWSERLESS_TOKEN in .env)' };
 }
+function gateSearch(_ctx: ToolContext): GateResult {
+  return config.searxng.enabled && !!config.searxng.baseUrl
+    ? ALLOW
+    : { allowed: false, reason: 'web search disabled (SEARXNG_ENABLED=false or SEARXNG_BASE_URL unset)' };
+}
 function gateHermes(ctx: ToolContext): GateResult {
   const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
   if ((agent?.spawn_depth ?? 0) >= 3) {
@@ -1620,6 +1625,72 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     },
   },
 
+  // ── Web search (SearXNG metasearch) ──────────────────────────────────────
+  {
+    name:        'web_search',
+    core:        true,
+    description: 'Search the live web via the NeuroClaw SearXNG metasearch instance (aggregates Google, Bing, Brave, DuckDuckGo, Wikipedia, arXiv, GitHub, and more). Returns result list with {title, url, snippet, engine} plus instant answers when available. Use category="it" for programming/dev queries, "science" for academic papers, "news" with time_range="day" for current events. To read the full rendered content of a specific URL, use browserless_fetch instead.',
+    schema:      S.webSearchSchema,
+    shape:       S.webSearchShape,
+    gate:        gateSearch,
+    handler: async (args, ctx) => {
+      const { baseUrl, timeoutMs, fallbackEngines } = config.searxng;
+      const maxResults = args.max_results ?? 8;
+      const category   = args.category ?? 'general';
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const doSearch = async (engines?: string): Promise<any> => {
+        const params = new URLSearchParams({ q: args.query, format: 'json', categories: category });
+        if (args.time_range) params.set('time_range', args.time_range);
+        if (engines) params.set('engines', engines);
+        const res = await fetch(`${baseUrl}/search?${params.toString()}`, {
+          signal:  AbortSignal.timeout(timeoutMs),
+          headers: { 'Accept': 'application/json' },
+        });
+        if (!res.ok) throw new Error(`SearXNG returned HTTP ${res.status}`);
+        return res.json();
+      };
+
+      try {
+        let data = await doSearch();
+        let usedFallback = false;
+        // The default general engine set (brave/ddg/startpage/…) is frequently
+        // blocked from datacenter IPs (CAPTCHA, timeouts). When general search
+        // comes back empty, retry once pinned to known-reachable engines.
+        if ((data.results?.length ?? 0) === 0 && category === 'general' && fallbackEngines) {
+          data = await doSearch(fallbackEngines);
+          usedFallback = true;
+        }
+
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const results = (data.results ?? []).slice(0, maxResults).map((r: any) => ({
+          title:   r.title ?? '',
+          url:     r.url ?? '',
+          snippet: typeof r.content === 'string' ? r.content.slice(0, 300) : '',
+          engine:  r.engine ?? '',
+          ...(r.publishedDate ? { published: r.publishedDate } : {}),
+        }));
+
+        const out: Record<string, unknown> = { ok: true, query: args.query, category, count: results.length, results };
+        if (Array.isArray(data.answers) && data.answers.length > 0)         out.answers     = data.answers.slice(0, 3);
+        if (Array.isArray(data.suggestions) && data.suggestions.length > 0) out.suggestions = data.suggestions.slice(0, 5);
+        if (usedFallback) out.note = `default engines returned nothing; retried with engines=${fallbackEngines}`;
+        if (results.length === 0) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const dead = (data.unresponsive_engines ?? []).map((e: any) => (Array.isArray(e) ? e.join(':') : String(e)));
+          out.note = `no results${dead.length > 0 ? ` — unresponsive engines: ${dead.join(', ')}` : ''}. Try category="it"/"science"/"news" or different keywords.`;
+        }
+
+        logHive('web_search', `registry: web_search "${args.query.slice(0, 80)}"`, ctx.agentId ?? undefined, {
+          query: args.query, category, count: results.length, usedFallback,
+        });
+        return out;
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+  },
+
   // ── Browserless (hosted Chromium) ──────────────────────────────────────
   // Hosted Chromium over plain HTTP — no local Chrome, no Rust daemon. Enabled
   // by setting BROWSERLESS_URL + BROWSERLESS_TOKEN. Each handler gates on
@@ -2436,6 +2507,126 @@ Max size 25 MB. Returns an error string if the file is missing, too large, or no
         agentId:   ctx.agentId ?? null,
       });
       return { ok: true, received: true };
+    },
+  },
+
+  {
+    name:            'generate_carbone_document',
+    core:            false,
+    externalSurface: true,
+    description:     'Generate a structured document (PDF, DOCX, XLSX, ODT, ODS) by compiling dynamic data into an Office template (HTML or local path) using Carbone.io.',
+    schema:          z.object({
+      templateHtml: z.string().optional().describe('Raw HTML template content containing Carbone tags like {d.name}. Optional if templatePath is provided.'),
+      templatePath: z.string().optional().describe('Absolute path to a local template file (DOCX, XLSX, ODT, ODS, HTML) on the host. Optional if templateHtml is provided.'),
+      data:         z.record(z.string(), z.any()).describe('JSON data payload representing the fields to merge into the template.'),
+      convertTo:    z.enum(['pdf', 'html', 'docx', 'xlsx', 'odt', 'ods']).default('pdf').describe('The output document format. Default is pdf.'),
+    }),
+    shape: {
+      templateHtml: z.string().optional().describe('Raw HTML template content containing Carbone tags like {d.name}. Optional if templatePath is provided.'),
+      templatePath: z.string().optional().describe('Absolute path to a local template file (DOCX, XLSX, ODT, ODS, HTML) on the host. Optional if templateHtml is provided.'),
+      data:         z.record(z.string(), z.any()).describe('JSON data payload representing the fields to merge into the template.'),
+      convertTo:    z.enum(['pdf', 'html', 'docx', 'xlsx', 'odt', 'ods']).default('pdf').describe('The output document format. Default is pdf.'),
+    },
+    handler: async (args, ctx) => {
+      if (!args.templateHtml && !args.templatePath) {
+        throw new Error('Either templateHtml or templatePath must be provided.');
+      }
+
+      if (args.templatePath) {
+        checkFsBoundary(path.resolve(args.templatePath));
+      }
+
+      let templateBuffer: Buffer;
+      let filename = 'template.html';
+
+      if (args.templateHtml) {
+        templateBuffer = Buffer.from(args.templateHtml, 'utf8');
+      } else {
+        const absolutePath = path.resolve(args.templatePath!);
+        templateBuffer = fs.readFileSync(absolutePath);
+        filename = path.basename(absolutePath);
+      }
+
+      try {
+        const formData = new FormData();
+        const blob = new Blob([new Uint8Array(templateBuffer)], { type: DOC_MIME_BY_EXT[path.extname(filename)] || 'application/octet-stream' });
+        formData.append('template', blob, filename);
+
+        const uploadRes = await fetch('http://127.0.0.1:8020/template', {
+          method: 'POST',
+          body:   formData,
+          headers: { 'carbone-version': '5' },
+        });
+
+        if (!uploadRes.ok) {
+          throw new Error(`Carbone template upload failed: ${uploadRes.statusText} (${await uploadRes.text()})`);
+        }
+
+        const uploadJson = await uploadRes.json() as any;
+        if (!uploadJson.success || !uploadJson.data?.templateId) {
+          throw new Error(`Carbone template upload returned error: ${JSON.stringify(uploadJson)}`);
+        }
+
+        const templateId = uploadJson.data.templateId;
+
+        const renderRes = await fetch(`http://127.0.0.1:8020/render/${templateId}`, {
+          method:  'POST',
+          headers: {
+            'Content-Type':    'application/json',
+            'carbone-version': '5',
+          },
+          body: JSON.stringify({
+            data:      args.data,
+            convertTo: args.convertTo,
+          }),
+        });
+
+        if (!renderRes.ok) {
+          throw new Error(`Carbone render request failed: ${renderRes.statusText} (${await renderRes.text()})`);
+        }
+
+        const renderJson = await renderRes.json() as any;
+        if (!renderJson.success || !renderJson.data?.renderId) {
+          throw new Error(`Carbone render request returned error: ${JSON.stringify(renderJson)}`);
+        }
+
+        const renderId = renderJson.data.renderId;
+
+        const downloadRes = await fetch(`http://127.0.0.1:8020/render/${renderId}`);
+        if (!downloadRes.ok) {
+          throw new Error(`Carbone download failed: ${downloadRes.statusText}`);
+        }
+
+        const arrayBuffer = await downloadRes.arrayBuffer();
+        const outputBuffer = Buffer.from(arrayBuffer);
+
+        const outDir = path.join('/home/neuroclaw-v1/uploads', 'carbone_renders');
+        if (!fs.existsSync(outDir)) {
+          fs.mkdirSync(outDir, { recursive: true });
+        }
+
+        const baseName = path.parse(filename).name;
+        const outFilename = `${baseName}_${randomUUID().slice(0, 8)}.${args.convertTo}`;
+        const outPath = path.join(outDir, outFilename);
+        fs.writeFileSync(outPath, outputBuffer);
+
+        logHive('tool_result', `Generated Carbone document: ${outFilename}`, ctx.agentId ?? undefined, {
+          templateId,
+          renderId,
+          convertTo: args.convertTo,
+        }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+
+        return {
+          ok:         true,
+          outputPath: outPath,
+          filename:   outFilename,
+          sizeBytes:  outputBuffer.length,
+          message:    'Document generated successfully.',
+        };
+      } catch (err: any) {
+        logger.error('Carbone generation failed:', err);
+        return { ok: false, error: err.message };
+      }
     },
   },
 ];

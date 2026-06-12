@@ -82,6 +82,7 @@ export type HiveAction =
   | 'review_passed'
   | 'review_failed'
   | 'browser_action'
+  | 'web_search'
   | 'tool_call'
   | 'tool_start'
   | 'tool_end'

@@ -8,6 +8,7 @@ import { resetAnthropicClient } from '../agent/anthropic-client';
 import { resetKimiApiClient } from '../agent/kimi-api-client';
 import { resetLiteLlmClient } from '../agent/litellm-client';
 import { resetHeartbeatOllamaClient } from '../agent/heartbeat-ollama-client';
+import { resetSubAgentClients } from '../agent/subagent-clients';
 import { logger } from '../utils/logger';
 
 // Subscribers (dashboard SSE connections) listen on this emitter
@@ -67,6 +68,7 @@ export function startConfigWatcher(): void {
         resetKimiApiClient();   // force new Kimi Code API client with updated key
         resetLiteLlmClient();   // force new LiteLLM proxy client with updated key
         resetHeartbeatOllamaClient(); // force new heartbeat Ollama client with updated key
+        resetSubAgentClients();  // force new native Kimi/MiniMax sub-agent clients with updated keys
         configEvents.emit('change');
         logger.info('.env changed — config reloaded and client reset');
       }

@@ -15,8 +15,7 @@ import { logger }     from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
-import { getOllamaClient }   from '../agent/ollama-client';
-import { getLiteLlmClient }  from '../agent/litellm-client';
+import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../agent/subagent-clients';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
@@ -53,16 +52,14 @@ interface SubAgentRoute {
   family:   string;
 }
 
-// Two-provider fallback chain: ollama ↔ litellm.
+// Two-provider fallback chain: kimi ↔ minimax (native gateways).
 // If the primary quota-exhausts, the other picks up; no other providers are used.
-// NOTE: kimi-api (Moonshot direct) is intentionally absent — it's reserved for
-// main-agent traffic (Jarvis, FRIDAY) and must not be drained by sub-agent volume.
 const PROVIDER_FALLBACK_MAP: Record<string, SubAgentRoute[]> = {
-  'ollama': [
-    { provider: 'litellm', model: '', family: 'litellm' },  // model resolved at runtime
+  'kimi': [
+    { provider: 'minimax', model: '', family: 'minimax' },  // model resolved at runtime
   ],
-  'litellm': [
-    { provider: 'ollama',  model: '', family: 'ollama'  },  // model resolved at runtime
+  'minimax': [
+    { provider: 'kimi',    model: '', family: 'kimi'    },  // model resolved at runtime
   ],
 };
 
@@ -184,6 +181,17 @@ function buildSubAgentTool(name: string): any | null {
   return { type: 'function', function: { name: t.name, description: t.description, parameters: schema } };
 }
 
+// MiniMax (and some reasoning models) emit <think>...</think> before the answer.
+// Keep only the final answer (everything after the last </think>); strip stray
+// tags. Falls back to the original text if stripping would empty the output.
+function stripThinkBlocks(text: string): string {
+  if (!text || !/<\/?think>/i.test(text)) return text;
+  const close = text.toLowerCase().lastIndexOf('</think>');
+  let out = close >= 0 ? text.slice(close + '</think>'.length) : text;
+  out = out.replace(/<\/?think>/gi, '').trim();
+  return out || text.trim();
+}
+
 async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: string, systemPrompt: string): Promise<string> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const messages: any[] = [
@@ -193,7 +201,7 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
   ];
 
   const resolveModel = (r: SubAgentRoute): string =>
-    r.model || (r.provider === 'ollama' ? config.subAgent.ollamaModel : config.litellm.model);
+    r.model || (r.provider === 'kimi' ? config.subAgent.kimi.model : config.subAgent.minimax.model);
 
   const toolCtx: ToolContext = {
     agentId:              opts.parentAgentId ?? null,
@@ -206,18 +214,27 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
   // Otherwise the model is shown blocked tools (e.g. fs_write — in blockedTools
   // and only dispatchable via an explicit parent override), calls one, gets a
   // "blocked" error, and wastes a tool turn. After filtering, the default is
-  // read-only (fs_read/fs_list); fs_write/bash_run appear only when the parent
-  // granted them via allowedToolOverrides.
+  // read-only (fs_read/fs_list) + web research (web_search/browserless_fetch);
+  // fs_write/bash_run appear only when the parent granted them via
+  // allowedToolOverrides.
   const candidateToolNames = [
     ...FILE_TOOL_NAMES,
     'bash_run',
+    'web_search',
+    'browserless_fetch',
   ];
-  const toolNames = candidateToolNames.filter(
-    (name) => !isToolBlockedForSubAgent(name, toolCtx, opts.allowedToolOverrides),
-  );
+  const toolNames = candidateToolNames.filter((name) => {
+    if (isToolBlockedForSubAgent(name, toolCtx, opts.allowedToolOverrides)) return false;
+    // Don't offer tools whose gate would refuse dispatch anyway (e.g.
+    // browserless_fetch with no BROWSERLESS_URL, web_search disabled).
+    const t = findTool(name);
+    if (!t) return false;
+    if (t.gate && !t.gate(toolCtx).allowed) return false;
+    return true;
+  });
   const tools = toolNames.map(buildSubAgentTool).filter(Boolean);
 
-  const client = route.provider === 'ollama' ? getOllamaClient() : getLiteLlmClient();
+  const client = route.provider === 'kimi' ? getSubAgentKimiClient() : getSubAgentMinimaxClient();
   const model  = resolveModel(route);
 
   for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
@@ -250,13 +267,13 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
       continue;
     }
 
-    return msg.content ?? '';
+    return stripThinkBlocks(msg.content ?? '');
   }
 
   // Exhausted turns — return last assistant text if any
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const last = [...messages].reverse().find((m: any) => m.role === 'assistant' && typeof m.content === 'string');
-  return (last?.content as string | undefined) ?? '';
+  return stripThinkBlocks((last?.content as string | undefined) ?? '');
 }
 
 async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<typeof triageSubAgentModel>): Promise<string> {

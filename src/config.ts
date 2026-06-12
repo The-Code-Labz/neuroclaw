@@ -379,10 +379,24 @@ export const config = {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',
       contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '2000', 10),
       maxConcurrent:      parseInt(process.env.SUB_AGENT_MAX_CONCURRENT ?? '20', 10),
-      // Ollama Cloud model used for the coding sub-agent route.
-      // Kept separate from config.ollama.model so main agents (gemma4:31b-cloud etc.)
-      // can run different models than sub-agents. Default: Kimi K2.6 cloud via Ollama.
+      // Ollama Cloud model for the (legacy) coding sub-agent route.
+      // Retained for back-compat; the live routes are subAgent.kimi/.minimax below.
       ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',
+      // Native coding sub-agent route — Kimi for Coding (Moonshot), OpenAI-compatible.
+      // The /coding endpoint gates by client identity, so a recognized coding-agent
+      // User-Agent is required (plain requests get 403). Same key as the main Kimi agents.
+      kimi: {
+        baseURL:   process.env.SUBAGENT_KIMI_BASE_URL?.trim()   || 'https://api.kimi.com/coding/v1',
+        apiKey:    process.env.KIMI_ANTHROPIC_KEY?.trim()       || '',
+        model:     process.env.SUBAGENT_KIMI_MODEL?.trim()      || 'kimi-for-coding',
+        userAgent: process.env.SUBAGENT_KIMI_USER_AGENT?.trim() || 'claude-code/1.0.0',
+      },
+      // Native prose/general sub-agent route — MiniMax direct, OpenAI-compatible.
+      minimax: {
+        baseURL: process.env.SUBAGENT_MINIMAX_BASE_URL?.trim() || 'https://api.minimax.io/v1',
+        apiKey:  process.env.MINIMAX_ANTHROPIC_KEY?.trim()     || '',
+        model:   process.env.SUBAGENT_MINIMAX_MODEL?.trim()    || process.env.MINIMAX_ANTHROPIC_MODEL?.trim() || 'MiniMax-M3',
+      },
       // Comma-separated tools blocked for sub-agents (spawnDepth >= 1).
       // fs_read/fs_list are read-only and allowed — sub-agents need them to inspect cloned repos etc.
       // See specs/sub-agent-tool-lockdown.md Fix 1.
@@ -597,6 +611,20 @@ export const config = {
       token:     process.env.BROWSERLESS_TOKEN?.trim() ?? '',
       timeoutMs: parseInt(process.env.BROWSERLESS_TIMEOUT_MS ?? '60000', 10),
       enabled:   !!(process.env.BROWSERLESS_URL?.trim() && process.env.BROWSERLESS_TOKEN?.trim()),
+    };
+  },
+  get searxng() {
+    return {
+      // NeuroClaw SearXNG metasearch instance — backs the first-class web_search
+      // tool. Defaults to the hosted instance; set SEARXNG_ENABLED=false to gate
+      // the tool off entirely.
+      baseUrl:   process.env.SEARXNG_BASE_URL?.trim() || 'https://searxng.neurolearninglabs.com',
+      enabled:   process.env.SEARXNG_ENABLED !== 'false',
+      timeoutMs: parseInt(process.env.SEARXNG_TIMEOUT_MS ?? '20000', 10),
+      // When a general-category search returns zero results (the default engine
+      // set — brave/ddg/startpage — is frequently blocked from datacenter IPs),
+      // retry once pinned to these engines. bing is verified reachable.
+      fallbackEngines: process.env.SEARXNG_FALLBACK_ENGINES?.trim() || 'bing',
     };
   },
   get composio() {

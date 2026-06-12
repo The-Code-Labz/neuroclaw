@@ -347,6 +347,17 @@ export const listSkillsShape = {
 export const listSkillsSchema = z.object(listSkillsShape);
 
 // ── Browserless tools (hosted Chromium) ──────────────────────────────────
+// SearXNG metasearch — the first-class web_search tool. Gated by
+// config.searxng.enabled (SEARXNG_ENABLED, defaults on).
+
+export const webSearchShape = {
+  query:       z.string().describe('Search query. 2-8 keywords work better than full sentences.'),
+  category:    z.enum(['general', 'news', 'images', 'videos', 'it', 'science', 'files', 'social media', 'map']).optional().describe('Search category (default general). Use "it" for programming/dev queries, "science" for academic papers, "news" with time_range=day for fresh news.'),
+  time_range:  z.enum(['day', 'month', 'year']).optional().describe('Restrict results to this recency window.'),
+  max_results: z.number().int().min(1).max(25).optional().describe('Max results to return (default 8).'),
+};
+export const webSearchSchema = z.object(webSearchShape);
+
 // Hosted Chromium (https://www.browserless.io/) gives us rendered HTML,
 // screenshots, PDFs, and arbitrary JS-in-page eval over plain HTTP — no
 // local Chrome install. All four tools are gated by config.browser.enabled

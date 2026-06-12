@@ -1,20 +1,20 @@
 // src/system/sub-agent-triage.ts
-// Sub-agent model triage — two-provider system:
+// Sub-agent model triage — two-provider system (NATIVE gateways):
 //
-//   code tasks  → ollama   (Kimi K2.6 cloud via Ollama, model from SUBAGENT_OLLAMA_MODEL)
-//   everything  → litellm  (MiniMax 2.7, model from LITELLM_MODEL)
+//   code tasks  → kimi     (Kimi for Coding, Moonshot — OpenAI-compatible)
+//   everything  → minimax  (MiniMax direct  — OpenAI-compatible)
 //
-// NOTE: kimi-api (Moonshot direct) is a *main-provider* path used by Jarvis,
-// FRIDAY, and other top-level agents — it is intentionally NOT used here.
-// The sub-agent system routes coding tasks through the Ollama Cloud client
-// so it can share the existing main-Ollama infrastructure (retry policy,
-// numCtx tuning, fail-over) without competing for Moonshot quota.
+// Both reuse the existing main-agent keys (KIMI_ANTHROPIC_KEY / MINIMAX_ANTHROPIC_KEY).
+// This replaces the prior ollama (Kimi K2.6 cloud) + litellm (MiniMax via proxy)
+// routing: native is fewer hops, more reliable tool-calling, and trackable via the
+// Kimi/MiniMax 5h/weekly usage panels. Trade-off: coding sub-agents now share the
+// Moonshot quota with the main Kimi agents (Jarvis/FRIDAY) — watch the Kimi window.
 
 import { logger } from '../utils/logger';
 import { config } from '../config';
 import { getDb } from '../db';
 
-export type SubAgentProvider  = 'ollama' | 'litellm';
+export type SubAgentProvider  = 'kimi' | 'minimax';
 export type SubAgentComplexity = 'simple' | 'complex' | 'frontier';
 
 export interface SubAgentTriage {
@@ -78,11 +78,11 @@ function resolveComplexity(text: string, override?: string): SubAgentComplexity 
 }
 
 /**
- * LiteLLM (MiniMax) model string — also used as the quota-fallback model
- * when the ollama sub-agent route is exhausted.
+ * MiniMax model string — also used as the quota-fallback model when the Kimi
+ * sub-agent route is exhausted.
  */
-export function getLiteLlmFallbackModel(_complexity?: SubAgentComplexity): string {
-  return config.litellm.model;
+export function getMinimaxFallbackModel(_complexity?: SubAgentComplexity): string {
+  return config.subAgent.minimax.model;
 }
 
 /**
@@ -113,46 +113,46 @@ export function triageSubAgentModel(
   // If caller supplied kind, skip keyword scoring entirely — caller's intent wins.
   if (kindOverride === 'code') {
     return {
-      provider:   'ollama',
-      model:      config.subAgent.ollamaModel,
+      provider:   'kimi',
+      model:      config.subAgent.kimi.model,
       complexity,
-      family:     'ollama',
+      family:     'kimi',
       codeScore:  0,
       proseScore: 0,
     };
   }
   if (kindOverride === 'prose') {
     return {
-      provider:   'litellm',
-      model:      config.litellm.model,
+      provider:   'minimax',
+      model:      config.subAgent.minimax.model,
       complexity,
-      family:     'litellm',
+      family:     'minimax',
       codeScore:  0,
       proseScore: 0,
     };
   }
 
   // No override — dual-score keyword routing.
-  // Tie (including both-zero) → litellm: cheaper, broader, safer default.
+  // Tie (including both-zero) → minimax: broader, safer default.
   const codeScore  = score(taskText, CODE_KEYWORDS);
   const proseScore = score(taskText, PROSE_KEYWORDS);
 
   let provider: SubAgentProvider;
   let model: string;
   if (codeScore > proseScore) {
-    provider = 'ollama';
-    model    = config.subAgent.ollamaModel;
+    provider = 'kimi';
+    model    = config.subAgent.kimi.model;
   } else {
-    provider = 'litellm';
-    model    = config.litellm.model;
+    provider = 'minimax';
+    model    = config.subAgent.minimax.model;
   }
 
   // Guard: if model_catalog explicitly marks this model as non-chat, fall back
-  // to litellm rather than sending a request that will fail at the API layer.
+  // to minimax rather than sending a request that will fail at the API layer.
   if (!isChatCapableModel(model)) {
-    logger.warn('sub-agent-triage: selected model is not chat_capable — falling back to litellm', { model, provider });
-    provider = 'litellm';
-    model    = config.litellm.model;
+    logger.warn('sub-agent-triage: selected model is not chat_capable — falling back to minimax', { model, provider });
+    provider = 'minimax';
+    model    = config.subAgent.minimax.model;
   }
 
   logger.debug('sub-agent triage', { provider, model, complexity, codeScore, proseScore });
