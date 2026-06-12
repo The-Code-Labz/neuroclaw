@@ -2276,7 +2276,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       status_filter: z.enum(['all', 'active', 'done']).optional().describe("Filter by status group: 'active' = currently running, 'done' = completed/failed/blocked, 'all' = everything (default: 'all')"),
     }),
     shape: {
-      status_filter: z.enum(['all', 'active', 'done']).optional().describe("Filter by status group"),
+      status_filter: z.enum(['all', 'active', 'done']).optional().describe("Filter by status group: 'active' = currently running, 'done' = completed/failed/blocked, 'all' = everything (default: 'all')"),
     },
     gate: (ctx: ToolContext): GateResult => {
       if (!ctx.sessionId) return { allowed: false, reason: 'list_my_subtasks requires a session context' };
@@ -2701,4 +2701,32 @@ export function getAllTools(): ToolDef[] {
  *  model. Non-core tools are accessible via search_tools + call_tool. */
 export function visibleCoreTools(ctx: ToolContext): ToolDef[] {
   return registry.filter(t => t.core && (!t.gate || t.gate(ctx).allowed));
+}
+
+/**
+ * Startup sanity check: every ToolDef carries BOTH `schema` (used by the
+ * OpenAI/MCP planes via z.toJSONSchema) and `shape` (used by the Claude SDK's
+ * tool() helper). Tools defined inline duplicate the two by hand, and a
+ * drift means the tool validates differently per plane — works on one,
+ * fails on another, with nothing to flag it. Compare their derived JSON
+ * Schemas and warn loudly on any mismatch. Called once at server boot.
+ */
+export function validateRegistryShapes(): number {
+  let mismatches = 0;
+  for (const t of registry) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const fromSchema = JSON.stringify(z.toJSONSchema(t.schema as any, { target: 'draft-7' }));
+      const fromShape  = JSON.stringify(z.toJSONSchema(z.object(t.shape), { target: 'draft-7' }));
+      if (fromSchema !== fromShape) {
+        mismatches++;
+        logger.warn('registry: schema/shape DRIFT — tool validates differently per plane', { tool: t.name });
+      }
+    } catch (err) {
+      mismatches++;
+      logger.warn('registry: schema/shape validation threw', { tool: t.name, error: (err as Error).message });
+    }
+  }
+  if (mismatches === 0) logger.info(`registry: schema/shape validation passed for ${registry.length} tools`);
+  return mismatches;
 }

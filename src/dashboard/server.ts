@@ -37,6 +37,7 @@ import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
+import { validateRegistryShapes } from '../tools/registry';
 import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
@@ -440,6 +441,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
     .finally(() => startCatalogRefresh());
 
+  validateRegistryShapes(); // warn on schema/shape drift (tools validating differently per plane)
   startConfigWatcher();
   startCleanupScheduler();
   startSessionCleanupScheduler();
