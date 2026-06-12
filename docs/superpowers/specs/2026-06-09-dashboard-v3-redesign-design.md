@@ -1,12 +1,12 @@
 # NeuroClaw Dashboard v3 — Redesign, Consolidation & Performance
 
 **Date:** 2026-06-09
-**Status:** Approved (brainstormed with visual companion; user picked Hybrid style + Balanced 11-tab nav, approved design preview). Review 2026-06-09 applied: SSE endpoint name fixed, `lazyPage()` wrapper + Suspense, NC_DATA key-ownership audit added as pre-Phase-2 gate, boot limits matched to current fetches, `/api/boot` auth specified.
+**Status:** Approved (brainstormed with visual companion; user picked Hybrid style + Balanced 11-tab nav, approved design preview). Review 2026-06-09 applied: SSE endpoint name fixed, `lazyPage()` wrapper + Suspense, NC_DATA key-ownership audit added as pre-Phase-2 gate, boot limits matched to current fetches, `/api/boot` auth specified. Re-verified against code 2026-06-11 (post usage-tracking): tab count now 29, `providerUsage` joined the 28 secondary keys, all other claims still hold.
 **Scope:** `src/dashboard/v2/` SPA (+ one new backend aggregation endpoint). No agent/runtime behavior changes.
 
 ## Goals
 
-1. **Consolidate** 28 nav tabs into 11 pages. No feature is removed — merged pages become sub-tabs inside a parent page.
+1. **Consolidate** 29 nav tabs into 11 pages (was 28 when first drafted; the usage-tracking work added the `usage` tab, already accounted for in the consolidation table under Observability). No feature is removed — merged pages become sub-tabs inside a parent page.
 2. **Restyle** to the approved "Hybrid" visual direction: odysseus-inspired calm flat panels on a near-black slate base, with NeuroClaw cyan as the single accent. All colors move into a CSS-variable token layer.
 3. **Performance:** cut time-to-interactive and per-tick overhead.
    - Boot: 1 aggregated snapshot call instead of 36 parallel endpoint fetches.
@@ -186,7 +186,7 @@ Each phase leaves the dashboard fully working; `npm run build:dashboard` + `npx 
 
 ## 7. Risks & constraints
 
-- **Branch hygiene:** the provider-usage-tracking work has uncommitted WIP touching `shell.jsx` (plus `src/tools/registry.ts`). Phase 1 of this redesign touches `shell.jsx` immediately, so the redesign must start from a branch cut **after** that work lands (or rebase on it). Do not rebuild `dist/` over uncommitted WIP (known gotcha).
+- **Branch hygiene:** the provider-usage-tracking work has **landed** (237067f2 and earlier) — that blocker is cleared. As of 2026-06-11 the only dashboard WIP is an uncommitted RestartButton addition in `shell.jsx`; land or commit it before cutting the redesign branch, since Phase 1 touches `shell.jsx` immediately. Do not rebuild `dist/` over uncommitted WIP (known gotcha).
 - **Window-global convention:** pages depend on load order (`Icon`, `Section`, etc. from shell). Lazy chunks must still see shell globals — shell stays in the entry chunk.
 - **Old SQLite timestamp format** handling (parseTS) must survive the live-data refactor.
 - **Service worker caching:** bump SW cache version with the new asset names so clients don't serve a stale shell against new chunk URLs.
