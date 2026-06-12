@@ -160,6 +160,14 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
           dbUpdateTask(payload.taskId, { status: 'done', output: response.slice(0, 10_000) });
           logger.info('job-worker: updated SQLite task status to done (post-restart)', { taskId: payload.taskId });
         }
+        // Mirror completeBackgroundTask: an ephemeral spawned agent must not
+        // stay active until TTL reap just because the in-memory map was lost
+        // across a restart. (matches the post-restart failure path below)
+        const { deactivateAgent, getAgentById: getAgent } = await import('../db');
+        if (getAgent(payload.agentId)?.temporary === 1) {
+          deactivateAgent(payload.agentId);
+          logHive('agent_deactivated', 'temp agent deactivated after post-restart background task completion', payload.agentId);
+        }
       } catch (err) {
         logger.warn('job-worker: failed to update SQLite task on post-restart completion', {
           taskId: payload.taskId, error: (err as Error).message,
@@ -238,6 +246,26 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
       const currentTask = getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?').get(payload.taskId) as { failure_count: number } | undefined;
       const newFailureCount = (currentTask?.failure_count ?? 0) + 1;
       updateTask(payload.taskId, { status: 'failed', failure_count: newFailureCount, last_error: displayError });
+      // Temp-agent leak fix: a permanently-failed agent_task previously left
+      // its ephemeral agent active until TTL reap, eating spawn-limit slots.
+      // Deactivate only when no other open work is assigned to it.
+      try {
+        if (agent.temporary === 1) {
+          const open = getDb().prepare(
+            `SELECT COUNT(*) AS n FROM tasks
+             WHERE agent_id = ? AND status IN ('todo', 'doing', 'review') AND id != ?`,
+          ).get(payload.agentId, payload.taskId) as { n: number };
+          if (open.n === 0) {
+            const { deactivateAgent } = await import('../db');
+            deactivateAgent(payload.agentId);
+            logHive('agent_deactivated', 'temp agent deactivated after permanent agent_task failure', payload.agentId);
+          }
+        }
+      } catch (deactErr) {
+        logger.warn('job-worker: temp agent deactivation after failed agent_task threw', {
+          agentId: payload.agentId, error: (deactErr as Error).message,
+        });
+      }
     } else {
       updateTask(payload.taskId, { status: 'todo' });
     }
@@ -425,8 +453,12 @@ async function _runMaintenanceJob(payload: MaintenancePayload): Promise<string> 
       const { cleanupStaleSessions } = await import('../system/session-cleanup');
       const { pruneAudioCache } = await import('../db');
       const result = await cleanupStaleSessions();
-      const pruned = pruneAudioCache(30, 1);
-      if (pruned > 0) logger.info(`job-worker: pruned ${pruned} stale audio cache entries`);
+      // Pure age-based sweep (minHits=0): audio_cache holds multi-MB TTS blobs and
+      // is by far the largest table; keeping frequently-hit-but-old entries let it
+      // grow to >half the DB. Blobs regenerate on demand, so age alone governs.
+      const ttlDays = parseInt(process.env.AUDIO_CACHE_TTL_DAYS ?? '7', 10);
+      const pruned = pruneAudioCache(ttlDays, 0);
+      if (pruned > 0) logger.info(`job-worker: pruned ${pruned} audio cache entries older than ${ttlDays}d`);
       return JSON.stringify(result);
     }
     default:
