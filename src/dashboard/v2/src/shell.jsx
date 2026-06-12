@@ -38,6 +38,57 @@ const refreshAge = () => {
   return secs < 60 ? `${secs}s ago` : `${Math.round(secs / 60)}m ago`;
 };
 
+const RestartButton = ({ iconOnly = false }) => {
+  const [state, setState] = React.useState('idle'); // idle | confirm | restarting
+
+  const handleClick = async () => {
+    if (state === 'idle') { setState('confirm'); return; }
+    if (state === 'confirm') {
+      setState('restarting');
+      try {
+        await window.NC_API.post('/api/system/restart');
+      } catch { /* server exits before responding */ }
+      // Poll until the server comes back up
+      const poll = setInterval(async () => {
+        try {
+          await window.NC_API.get('/api/status');
+          clearInterval(poll);
+          window.location.reload();
+        } catch { /* still restarting */ }
+      }, 1500);
+    }
+  };
+
+  const handleBlur = () => { if (state === 'confirm') setState('idle'); };
+
+  if (state === 'restarting') {
+    return (
+      <span className="mono muted" style={{ fontSize: 9, whiteSpace: 'nowrap' }}>restarting…</span>
+    );
+  }
+
+  const label = state === 'confirm' ? (iconOnly ? '✓' : 'confirm?') : (iconOnly ? null : 'restart');
+  const tone = state === 'confirm' ? 'var(--amber)' : 'var(--muted)';
+
+  return (
+    <button
+      className="nc-btn ghost"
+      style={{ padding: iconOnly ? 6 : '4px 8px', color: tone, fontSize: iconOnly ? undefined : 9, whiteSpace: 'nowrap' }}
+      title={state === 'confirm' ? 'Click again to confirm restart' : 'Restart server'}
+      onClick={handleClick}
+      onBlur={handleBlur}
+    >
+      {/* Restart / power icon */}
+      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+        <path d="M3 3v5h5"/>
+      </svg>
+      {!iconOnly && <span style={{ marginLeft: 4 }}>{label}</span>}
+      {iconOnly && state === 'confirm' && <span style={{ marginLeft: 2, fontSize: 9 }}>✓</span>}
+    </button>
+  );
+};
+
 const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
   const { NAV, CORE, STATUS } = window.NC_DATA;
   const state = CORE?.state || STATUS?.status || 'loading';
@@ -115,16 +166,21 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
       {/* Footer collapse + health */}
       <div style={{ position: 'sticky', bottom: 0, padding: isCollapsed ? 8 : 12, borderTop: '1px solid var(--line-soft)', background: 'rgba(2,6,23,0.9)' }}>
         {!isCollapsed ? (
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span className={`dot ${tone} ${tone !== 'muted' ? 'pulse' : ''}`} /> CORE · v{version}
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <span className={`dot ${tone} ${tone !== 'muted' ? 'pulse' : ''}`} /> CORE · v{version}
+                </div>
+                <div style={{ marginTop: 3, color: 'var(--neon-2)' }}>uptime {uptime} · {coreLabel(state).toLowerCase()}</div>
               </div>
-              <div style={{ marginTop: 3, color: 'var(--neon-2)' }}>uptime {uptime} · {coreLabel(state).toLowerCase()}</div>
+              <button className="nc-btn ghost" onClick={() => setCollapsed(true)} title="Collapse">
+                <Icon name="menu" size={14} />
+              </button>
             </div>
-            <button className="nc-btn ghost" onClick={() => setCollapsed(true)} title="Collapse">
-              <Icon name="menu" size={14} />
-            </button>
+            <div style={{ marginTop: 8, display: 'flex', justifyContent: 'flex-end' }}>
+              <RestartButton />
+            </div>
           </div>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
@@ -135,6 +191,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
                 <Icon name="menu" size={14} />
               </button>
             )}
+            <RestartButton iconOnly />
           </div>
         )}
       </div>
