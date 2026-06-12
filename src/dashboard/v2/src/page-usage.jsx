@@ -134,6 +134,75 @@ function QuotaPanel({ providerCfg }) {
   );
 }
 
+// ── Provider health chips (WS2 cooldown layer) ──────────────────────────────
+
+function fmtCountdown(untilMs) {
+  const left = Math.max(0, untilMs - Date.now());
+  const m = Math.round(left / 60000);
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m >= 1)  return `${m}m`;
+  return `${Math.round(left / 1000)}s`;
+}
+
+function HealthChips() {
+  const [rows, setRows] = React.useState([]);
+
+  const load = React.useCallback(() => {
+    window.NC_API.get('/api/providers/health')
+      .then(d => setRows(d.providers || []))
+      .catch(() => setRows([]));
+  }, []);
+
+  React.useEffect(() => {
+    load();
+    const t = setInterval(load, 30000);
+    return () => clearInterval(t);
+  }, [load]);
+
+  function resetProvider(p) {
+    window.NC_API.post(`/api/providers/health/${encodeURIComponent(p)}/reset`, {})
+      .then(load)
+      .catch(() => {});
+  }
+
+  if (rows.length === 0) {
+    return <span className="mono muted" style={{ fontSize: 11 }}>No provider traffic recorded yet.</span>;
+  }
+
+  const stateColor = s => s === 'ok' ? '#4ade80' : s === 'cooldown' ? '#f59e0b' : '#ef4444';
+
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+      {rows.map(r => (
+        <div
+          key={r.provider}
+          title={r.lastErrorClass ? `last error: ${r.lastErrorClass}${r.lastErrorAt ? ' @ ' + new Date(r.lastErrorAt).toLocaleTimeString() : ''} · ${r.requestCount} reqs` : `${r.requestCount} reqs`}
+          style={{
+            display: 'flex', alignItems: 'center', gap: 6,
+            border: `1px solid ${stateColor(r.state)}44`,
+            background: `${stateColor(r.state)}0d`,
+            borderRadius: 4, padding: '4px 8px',
+          }}
+        >
+          <span style={{ width: 7, height: 7, borderRadius: '50%', background: stateColor(r.state), boxShadow: `0 0 5px ${stateColor(r.state)}`, display: 'inline-block' }}/>
+          <span className="mono" style={{ fontSize: 11 }}>{providerLabel(r.provider)}</span>
+          {r.state === 'cooldown' && r.cooldownUntil && (
+            <span className="mono" style={{ fontSize: 10, color: '#f59e0b' }}>cooldown {fmtCountdown(r.cooldownUntil)}</span>
+          )}
+          {r.state === 'dead' && <span className="mono" style={{ fontSize: 10, color: '#ef4444' }}>dead</span>}
+          {r.state !== 'ok' && (
+            <button
+              className="nc-btn"
+              style={{ fontSize: 9, padding: '1px 5px', minWidth: 0 }}
+              onClick={() => resetProvider(r.provider)}
+            >reset</button>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 const Usage = () => {
   const [range, setRange]     = React.useState(24);
   const [data,  setData]      = React.useState(null);
@@ -197,6 +266,11 @@ const Usage = () => {
         <StatCard label="TOP PROVIDER" value={topProvider} sub={byProvider[0] ? fmtTokens(byProvider[0].total_tokens, byProvider[0].provider) + ' tokens' : '—'} tone="cyan"/>
         <StatCard label="PROVIDERS ACTIVE" value={byProvider.length} sub={`in last ${range >= 168 ? Math.round(range/24) + 'd' : range + 'h'}`} tone="cyan"/>
       </div>
+
+      {/* Provider health chips (cooldown layer) */}
+      <Section title="PROVIDER HEALTH" style={{ marginBottom: 16 }}>
+        <HealthChips/>
+      </Section>
 
       {/* Subscription quota cards */}
       <Section title="SUBSCRIPTION QUOTA" style={{ marginBottom: 16 }}>

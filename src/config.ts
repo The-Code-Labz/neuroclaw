@@ -617,6 +617,17 @@ export const config = {
       enabled:   !!(process.env.BROWSERLESS_URL?.trim() && process.env.BROWSERLESS_TOKEN?.trim()),
     };
   },
+  get providerHealth() {
+    return {
+      // WS2 provider health & cooldown layer. Disable to restore the old
+      // memoryless routing (candidates always tried in declared order).
+      enabled:                 process.env.PROVIDER_HEALTH_ENABLED !== 'false',
+      // Usage-limit windows at/over this % set a soft cooldown until reset.
+      windowThresholdPercent:  parseInt(process.env.PROVIDER_HEALTH_WINDOW_THRESHOLD ?? '95', 10),
+      // How often to poll the claude/minimax limit-window fetchers.
+      pollMinutes:             parseInt(process.env.PROVIDER_HEALTH_POLL_MINUTES ?? '15', 10),
+    };
+  },
   get searxng() {
     return {
       // NeuroClaw SearXNG metasearch instance — backs the first-class web_search

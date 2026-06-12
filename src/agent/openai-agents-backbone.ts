@@ -12,6 +12,8 @@ import { mapSdkEvent, toAgentInput } from './openai-agents-events';
 import { buildAgentsSdkTools } from './openai-agents-tools';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { classifyProviderError } from './provider-error';
+import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 
 // Without this the SDK tries to export OpenAI tracing spans and warns/errors
 // when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
@@ -180,9 +182,13 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // text match here replaces it without reintroducing the peek machinery.
     if (/^\s*\[An error occurred/i.test(final)) {
       logger.warn('openai-agents-backbone: provider returned a 200 error-sentinel', { agent: opts.agentName, preview: final.trim().slice(0, 140) });
+      if (opts.providerKey) {
+        reportProviderFailure(opts.providerKey, { reason: 'server_error', httpStatus: null, retryable: true, shouldCompress: false, shouldFallback: true, message: final.trim().slice(0, 300) });
+      }
       await bridgeBackendEvent({ kind: 'error', message: final.trim().slice(0, 300), retryable: true }, sink);
       return { text: final, ok: false, error: final.trim().slice(0, 300), toolCalls };
     }
+    if (opts.providerKey) reportProviderSuccess(opts.providerKey);
     // Real token usage from the SDK run state (populated by stream_options.include_usage).
     // FRAGILE: neither path is part of the SDK's public typed surface — an SDK
     // upgrade can silently empty both, in which case `usage` is undefined and
@@ -217,6 +223,11 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       return { text: acc + note, ok: true, toolCalls };
     }
     logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
+    // Genuine provider failure (give-up/idle/maxTurns all returned above) —
+    // feed the health layer so the next turn demotes this provider.
+    if (opts.providerKey) {
+      reportProviderFailure(opts.providerKey, classifyProviderError(err), extractRetryAfterMs(err));
+    }
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
     await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);
     return { text: acc, ok: false, error: message, toolCalls };

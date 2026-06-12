@@ -64,6 +64,7 @@ import { formatAndDrainInbox } from './agent-inbox';
 import * as SkillForge from '../system/skill-forge';
 import { update as updateUserProfile, getContext as getUserContext } from '../system/user-profiler';
 import { classifyProviderError, reasonToLegacyAction, jitteredBackoff, type LegacyLlmAction } from './provider-error';
+import { orderByHealth, reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 import { runOpenAiAgentsBackbone } from './openai-agents-backbone';
 import { backboneEnabled } from './openai-agents-tools';
 
@@ -1764,7 +1765,9 @@ async function chatStreamPlainOpenAI(
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
   // OpenAI-compatible providers use their own client (single candidate); CLI
   // providers map to equivalent API model(s) — VoidAI then OpenRouter — to retry.
-  const candidates = resolveChatModeClient(agentRecord);
+  // Health-aware ordering: providers in cooldown sink to the END of the chain
+  // (never removed) so a recent 429/5xx doesn't burn the first attempt again.
+  const candidates = orderByHealth(resolveChatModeClient(agentRecord), c => c.provider);
   const persona = chatModePersona(agentRecord, systemPrompt, extraSystemContext);
   // Passive memory (read): auto-inject relevant long-term memories. Reuses the
   // warm prefetchMemoryContext cache from chatStream() → ~no added latency.
@@ -1827,6 +1830,7 @@ async function chatStreamPlainOpenAI(
     } catch (err) {
       lastErr = (err as Error).message;
       logger.warn('chatStreamPlainOpenAI attempt failed', { agentId, provider: agentRecord?.provider, model: cand.model, err: lastErr });
+      reportProviderFailure(cand.provider, classifyProviderError(err), extractRetryAfterMs(err));
       continue;
     }
     // Mid-stream error marker, or a stream that ended while still buffering an
@@ -1834,8 +1838,10 @@ async function chatStreamPlainOpenAI(
     if (sawError || (!released && isErrorReply(guardBuffer))) {
       lastErr = guardBuffer.trim().slice(0, 200) || 'empty response';
       logger.warn('chatStreamPlainOpenAI: provider returned error-as-content', { agentId, model: cand.model, snippet: lastErr });
+      reportProviderFailure(cand.provider, { reason: 'server_error', httpStatus: null, retryable: true, shouldCompress: false, shouldFallback: true, message: lastErr });
       continue;
     }
+    reportProviderSuccess(cand.provider);
     // Short clean reply that ended before the guard released → flush it now.
     if (!released) { await onChunk(guardBuffer); released = true; }
     text = attempt;

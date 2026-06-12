@@ -38,6 +38,7 @@ import { startTaskArchivist } from '../system/task-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { validateRegistryShapes } from '../tools/registry';
+import { startProviderHealthPolling } from '../infra/provider-health';
 import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
@@ -442,6 +443,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     .finally(() => startCatalogRefresh());
 
   validateRegistryShapes(); // warn on schema/shape drift (tools validating differently per plane)
+  startProviderHealthPolling(); // WS2: usage-window → soft cooldown bridge
   startConfigWatcher();
   startCleanupScheduler();
   startSessionCleanupScheduler();

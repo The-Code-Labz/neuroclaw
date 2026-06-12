@@ -1046,6 +1046,26 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
+  app.get('/api/providers/health', async (c) => {
+    try {
+      const { getAllProviderHealth } = await import('../infra/provider-health');
+      return c.json({ ok: true, providers: getAllProviderHealth() });
+    } catch (err) {
+      return c.json({ ok: false, providers: [], error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/providers/health/:provider/reset', async (c) => {
+    try {
+      const { resetProviderHealth } = await import('../infra/provider-health');
+      resetProviderHealth(c.req.param('provider'));
+      return c.json({ ok: true });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
   // ── CLI Tools ────────────────────────────────────────────────────────────
   app.get('/api/cli-tools', (c) => {
     const status = c.req.query('status');
