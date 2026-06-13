@@ -395,6 +395,19 @@ export const config = {
       // can all hit Kimi/MiniMax at once and trip the 429s the quota cache
       // then reacts to. This bounds in-flight requests per family proactively.
       providerMaxConcurrent: parseInt(process.env.SUB_AGENT_PROVIDER_MAX_CONCURRENT ?? '6', 10),
+      // Sub-agents now get the same search_tools/call_tool surface as main
+      // agents (full registry + MCP research servers + skills), so they need
+      // more tool turns: discovery (search_tools → get_tool_schema → call_tool)
+      // costs turns before any real work. Bumped from the old hardcoded 8.
+      maxToolTurns: parseInt(process.env.SUB_AGENT_MAX_TOOL_TURNS ?? '16', 10),
+      // "Don't go overboard" guardrails on the broadened surface: sub-agents may
+      // reach the full tool registry + MCP research tools + skills, but by
+      // default may NOT delegate to other agents (agent__*) — prevents fan-out /
+      // recursion — nor invoke Composio (COMPOSIO_*) external side effects. The
+      // registry blockedTools list (writes/management/spawn/schedule) still
+      // applies on top. Flip these to relax.
+      blockAgentDelegation: process.env.SUB_AGENT_BLOCK_AGENT_DELEGATION !== 'false',
+      blockComposio:        process.env.SUB_AGENT_BLOCK_COMPOSIO !== 'false',
       // Ollama Cloud model for the (legacy) coding sub-agent route.
       // Retained for back-compat; the live routes are subAgent.kimi/.minimax below.
       ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',

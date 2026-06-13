@@ -65,6 +65,24 @@ export async function dispatchOpenAiTool(
   // Meta-tools (search_tools, call_tool) handle their own dispatch.
   if (META_TOOL_NAMES.has(name)) return dispatchMetaTool(name, argsStr, ctx);
 
+  // Sub-agent tool lockdown — checked BEFORE resolution so it covers every
+  // source uniformly (registry, agent-delegation, MCP-registry, Composio). MCP
+  // research tools (mcp__*) are not in the block set and pass through.
+  if (isToolBlockedForSubAgent(name, ctx, ctx.allowedToolOverrides)) {
+    logger.warn('tool-gate: blocked for sub-agent', {
+      tool:       name,
+      spawnDepth: ctx.spawnDepth,
+      agentId:    ctx.agentId,
+    });
+    try {
+      logAnalytics('sub_agent_tool_blocked', { tool: name, spawnDepth: ctx.spawnDepth }, ctx.sessionId ?? undefined);
+    } catch { /* non-critical */ }
+    return JSON.stringify({
+      error: `Tool '${name}' is not available inside a sub-agent. ` +
+             `Return your result as text — the parent agent handles writes, external actions, and delegation.`,
+    });
+  }
+
   // All four tool sources, same as the call_tool meta-tool — direct calls to
   // an mcp__<server>__<tool> or COMPOSIO_* name must not bounce as "unknown"
   // when search_tools just advertised them.
@@ -77,22 +95,6 @@ export async function dispatchOpenAiTool(
   if (tool.gate) {
     const g = tool.gate(ctx);
     if (!g.allowed) return JSON.stringify({ error: g.reason ?? 'tool gated' });
-  }
-
-  // Sub-agent tool lockdown — block dangerous tools for spawnDepth >= 1.
-  if (isToolBlockedForSubAgent(name, ctx, ctx.allowedToolOverrides)) {
-    logger.warn('tool-gate: blocked for sub-agent', {
-      tool:       name,
-      spawnDepth: ctx.spawnDepth,
-      agentId:    ctx.agentId,
-    });
-    try {
-      logAnalytics('sub_agent_tool_blocked', { tool: name, spawnDepth: ctx.spawnDepth }, ctx.sessionId ?? undefined);
-    } catch { /* non-critical */ }
-    return JSON.stringify({
-      error: `Tool '${name}' is not available inside a sub-agent. ` +
-             `Return your result as text — the parent agent handles writes and actions.`,
-    });
   }
 
   let parsed: unknown;

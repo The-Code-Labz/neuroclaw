@@ -181,6 +181,16 @@ export async function handleCallTool(
     return { error: 'Cannot call meta-tools recursively.' };
   }
 
+  // Sub-agent lockdown applied to EVERY resolution path below (registry,
+  // agent-delegation, MCP-registry, Composio) — call_tool must not be a
+  // backdoor around the restrictions. MCP research tools pass (not blocked).
+  if (isToolBlockedForSubAgent(name, ctx, ctx.allowedToolOverrides)) {
+    return {
+      error: `Tool '${name}' is not available inside a sub-agent. ` +
+             `Return your result as text — the parent agent handles writes, external actions, and delegation.`,
+    };
+  }
+
   const resolved = resolveArgs(args_json);
   if (!resolved.ok) {
     return { error: `${resolved.error} — use get_tool_schema("${name}") to see expected parameters` };
@@ -193,9 +203,6 @@ export async function handleCallTool(
     if (staticTool.gate) {
       const g = staticTool.gate(ctx);
       if (!g.allowed) return { error: g.reason ?? 'tool gated' };
-    }
-    if (isToolBlockedForSubAgent(name, ctx, ctx.allowedToolOverrides)) {
-      return { error: `Tool '${name}' is not available inside a sub-agent.` };
     }
     const v = staticTool.schema.safeParse(parsed);
     if (!v.success) {

@@ -19,11 +19,10 @@ import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../agent/subage
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
-import { findTool, isToolBlockedForSubAgent } from '../tools/registry';
-import { dispatchOpenAiTool } from '../tools/adapters/openai';
+import { isToolBlockedForSubAgent } from '../tools/registry';
+import { dispatchOpenAiTool, buildOpenAiTools } from '../tools/adapters/openai';
 import type { ToolContext } from '../tools/context';
 import { KeyedSemaphore } from '../utils/keyed-semaphore';
-import { z } from 'zod';
 
 // Per-provider-family concurrency gate (P2). Bounds simultaneous sub-agent LLM
 // requests to each family (kimi/minimax) so a burst of fire-and-forget
@@ -111,9 +110,17 @@ function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: 
       sanitized = sanitized.replace(pattern, '[not available in text-only sub-agent mode]');
     }
   }
+  const toolNote =
+    '\n\nTOOLS: You have the same tool surface as a main agent. Use `search_tools(query)` to find a capability, ' +
+    '`get_tool_schema(name)` to inspect its parameters, then `call_tool(name, args)` to invoke it. This reaches the full ' +
+    'registry, the MCP research servers (web_search, browserless_fetch, perplexity, crawl4ai, deep_research, web_research, ' +
+    'browser_agent, etc.), and skills. PREFER a real research tool over guessing — if one search tool returns junk or times ' +
+    'out, try another (e.g. perplexity / crawl4ai / deep_research) before falling back to your own knowledge. You may NOT ' +
+    'write files, run shell, spawn further sub-agents, delegate to other agents, or take external (Composio) actions — those ' +
+    'are blocked; return your result as text and the parent agent performs any writes or actions.';
   const note = bashAllowed
-    ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.'
-    : '\n\nNOTE: You are running as a text-only sub-agent — you cannot write to disk or run shell commands. OUTPUT CONTRACT: return complete file content in fenced code blocks annotated with the target path (e.g. ```typescript src/foo.ts\n...\n```). For multiple files, stack the blocks. The parent agent will apply the changes using fs_write. Do NOT summarize or describe changes — return the actual full content.';
+    ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.' + toolNote
+    : '\n\nNOTE: You are a sub-agent. You cannot write to disk or run shell commands. OUTPUT CONTRACT for code tasks: return complete file content in fenced code blocks annotated with the target path (e.g. ```typescript src/foo.ts\n...\n```), stacked for multiple files — the parent applies them. For research/analysis tasks, return the actual findings/answer as text.' + toolNote;
   return sanitized + note;
 }
 
@@ -213,31 +220,13 @@ function notifyParentInbox(
   }
 }
 
-// Tools always available to sub-agents (safe read/write ops).
-// bash_run is added only when the parent explicitly permits it via allowedToolOverrides.
-const FILE_TOOL_NAMES = ['fs_read', 'fs_write', 'fs_list'] as const;
-const MAX_TOOL_TURNS  = 8;
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function buildSubAgentTool(name: string): any | null {
-  const t = findTool(name);
-  if (!t) {
-    logger.warn('sub-agent-runner: candidate tool not in registry — dropped', { tool: name });
-    return null;
-  }
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const schema = z.toJSONSchema(t.schema as any, { target: 'draft-7' }) as any;
-    delete schema.$schema;
-    return { type: 'function', function: { name: t.name, description: t.description, parameters: schema } };
-  } catch (err) {
-    // A schema-conversion failure must drop ONE tool, not crash the whole run.
-    logger.warn('sub-agent-runner: tool schema conversion failed — dropped', {
-      tool: name, error: err instanceof Error ? err.message : String(err),
-    });
-    return null;
-  }
-}
+// Sub-agents now get the SAME upfront tool surface as main agents — core tools
+// plus the search_tools/call_tool/get_tool_schema meta-tools — so they can
+// discover and invoke the full registry, the MCP research servers, and skills.
+// The lockdown is enforced centrally at dispatch (isToolBlockedForSubAgent),
+// not by withholding the offer. MAX_TOOL_TURNS is raised (config) to cover the
+// extra turns that tool discovery costs.
+const MAX_TOOL_TURNS = config.subAgent.maxToolTurns;
 
 // MiniMax (and some reasoning models) emit <think>...</think> before the answer.
 // Keep only the final answer (everything after the last </think>); strip stray
@@ -263,34 +252,20 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
 
   const toolCtx: ToolContext = {
     agentId:              opts.parentAgentId ?? null,
+    sessionId:            opts.parentSessionId ?? null,
     spawnDepth:           1,
     allowedToolOverrides: opts.allowedToolOverrides,
   };
 
-  // Only OFFER tools the sub-agent can actually use: filter the candidate list
-  // through the SAME lockdown gate that dispatch (dispatchOpenAiTool) applies.
-  // Otherwise the model is shown blocked tools (e.g. fs_write — in blockedTools
-  // and only dispatchable via an explicit parent override), calls one, gets a
-  // "blocked" error, and wastes a tool turn. After filtering, the default is
-  // read-only (fs_read/fs_list) + web research (web_search/browserless_fetch);
-  // fs_write/bash_run appear only when the parent granted them via
-  // allowedToolOverrides.
-  const candidateToolNames = [
-    ...FILE_TOOL_NAMES,
-    'bash_run',
-    'web_search',
-    'browserless_fetch',
-  ];
-  const toolNames = candidateToolNames.filter((name) => {
-    if (isToolBlockedForSubAgent(name, toolCtx, opts.allowedToolOverrides)) return false;
-    // Don't offer tools whose gate would refuse dispatch anyway (e.g.
-    // browserless_fetch with no BROWSERLESS_URL, web_search disabled).
-    const t = findTool(name);
-    if (!t) return false;
-    if (t.gate && !t.gate(toolCtx).allowed) return false;
-    return true;
-  });
-  const tools = toolNames.map(buildSubAgentTool).filter(Boolean);
+  // Offer the same upfront surface main agents get (visibleCoreTools +
+  // search_tools/call_tool/get_tool_schema). The sub-agent reaches everything
+  // else — full registry, MCP research servers, skills — by searching and
+  // calling through the meta-tools, with the lockdown enforced at dispatch.
+  // We still filter the UPFRONT list so we don't advertise a core tool the
+  // sub-agent can't use (e.g. fs_write, run_subtask), which would just burn a
+  // turn on a guaranteed "blocked"/"gated" error.
+  const tools = buildOpenAiTools(toolCtx)
+    .filter(t => !isToolBlockedForSubAgent(t.function.name, toolCtx, opts.allowedToolOverrides));
 
   const client = route.provider === 'kimi' ? getSubAgentKimiClient() : getSubAgentMinimaxClient();
   const model  = resolveModel(route);

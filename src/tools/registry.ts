@@ -170,6 +170,12 @@ export function isToolBlockedForSubAgent(
 ): boolean {
   if ((ctx.spawnDepth ?? 0) < 1) return false; // top-level — no restriction
   if (allowedOverrides?.includes(toolName)) return false; // parent explicitly permitted
+  // Prefix guards on the broadened sub-agent surface: agent-to-agent delegation
+  // (fan-out / recursion risk) and Composio external side effects are off by
+  // default. MCP research tools (mcp__server__tool) are intentionally NOT
+  // blocked here — sub-agents should reach them.
+  if (config.subAgent.blockAgentDelegation && toolName.startsWith('agent__')) return true;
+  if (config.subAgent.blockComposio && toolName.startsWith('COMPOSIO_')) return true;
   return config.subAgent.blockedTools.includes(toolName);
 }
 
