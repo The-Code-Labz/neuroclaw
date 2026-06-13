@@ -17,10 +17,11 @@
 // run:terminal — they finish via taskEvents — so they need this separate path.
 
 import {
-  getDb, startRun, endRun, getAgentById, getLatestRunForSession,
+  getDb, startRun, endRun, getAgentById, getRun, getLatestRunForSession,
   sessionHasActiveRun, markRunDelivered, type RunRecord,
 } from '../db';
 import { taskEvents } from './background-tasks';
+import { runEvents, type RunTerminalEvent } from './event-bus';
 import { chatStream } from '../agent/alfred';
 import { postToChannel } from '../integrations/discord-bot';
 import { logger } from '../utils/logger';
@@ -47,6 +48,11 @@ interface TaskRow {
 const debounceTimers = new Map<string, NodeJS.Timeout>();
 const inFlight       = new Set<string>();
 const windowCounts   = new Map<string, { count: number; windowStart: number }>();
+// Sessions whose subtasks settled while a turn was still live. The trigger is
+// the completion EVENT, so without this a skipped session would never retry
+// once the turn ends — the common case where a quick subtask finishes before
+// the agent's own turn does. We re-arm these on the next run:terminal.
+const pendingSessions = new Set<string>();
 
 function loadTask(taskId: string): TaskRow | undefined {
   try {
@@ -128,13 +134,6 @@ function parseDeliveryTarget(run: RunRecord | null): { botId?: string; channelId
 
 async function runContinuation(sessionId: string): Promise<void> {
   if (inFlight.has(sessionId)) return;
-
-  // Don't interrupt a live turn — if the user is actively chatting, the inbox
-  // note will surface on their next message and a proactive post would collide.
-  if (sessionHasActiveRun(sessionId)) {
-    logger.info('subtask-continuation: skipped — session has an active run', { sessionId });
-    return;
-  }
 
   const results = recentSubtaskResults(sessionId);
   if (results.length === 0) return; // nothing to report
@@ -219,6 +218,34 @@ async function runContinuation(sessionId: string): Promise<void> {
   inFlight.delete(sessionId);
 }
 
+// Decide whether to fire now, defer (siblings still running), or park the
+// session as pending (a live turn is in the way — retry when it ends).
+function attempt(sessionId: string): void {
+  if (anyDoingSubtask(sessionId)) return;            // a later completion reschedules
+  if (sessionHasActiveRun(sessionId)) {
+    // Don't collide with a live turn. Park it — the run:terminal listener
+    // re-arms this session the moment the blocking run finishes.
+    pendingSessions.add(sessionId);
+    logger.info('subtask-continuation: deferred — session has an active run (re-arm on terminal)', { sessionId });
+    return;
+  }
+  pendingSessions.delete(sessionId);
+  runContinuation(sessionId).catch(err =>
+    logger.warn('subtask-continuation: runContinuation threw', { sessionId, err: String(err) }),
+  );
+}
+
+function scheduleAttempt(sessionId: string, delayMs: number): void {
+  const existing = debounceTimers.get(sessionId);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    debounceTimers.delete(sessionId);
+    attempt(sessionId);
+  }, delayMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  debounceTimers.set(sessionId, timer);
+}
+
 function schedule(taskId: string): void {
   const task = loadTask(taskId);
   if (!task) return;
@@ -226,19 +253,7 @@ function schedule(taskId: string): void {
   if (task.notify_policy === 'never') return;         // user opted this subtask out
   const sessionId = task.session_id;
   if (!sessionId || !task.agent_id) return;
-
-  const existing = debounceTimers.get(sessionId);
-  if (existing) clearTimeout(existing);
-  const timer = setTimeout(() => {
-    debounceTimers.delete(sessionId);
-    // Only fire once ALL of the session's subtasks have settled.
-    if (anyDoingSubtask(sessionId)) return; // a later completion will reschedule
-    runContinuation(sessionId).catch(err =>
-      logger.warn('subtask-continuation: runContinuation threw', { sessionId, err: String(err) }),
-    );
-  }, DEBOUNCE_MS);
-  if (typeof timer.unref === 'function') timer.unref();
-  debounceTimers.set(sessionId, timer);
+  scheduleAttempt(sessionId, DEBOUNCE_MS);
 }
 
 /**
@@ -251,6 +266,20 @@ export function startSubtaskContinuation(): void {
   taskEvents.on('task_complete', onDone);
   taskEvents.on('task_failed', onDone);
   taskEvents.on('task_blocked', onDone);
+
+  // Re-arm parked sessions when the run blocking them finishes. Without this, a
+  // subtask that completed mid-turn (skipped above) would never produce a
+  // proactive continuation — exactly the gap testing surfaced.
+  runEvents.on('run:terminal', (e: RunTerminalEvent) => {
+    const run = getRun(e.runId);
+    if (!run?.session_id) return;
+    // Ignore our own / wrap-up runs — only USER turns gate us.
+    if (run.origin === 'subtask-continuation' || run.origin === 'continuation') return;
+    if (!pendingSessions.has(run.session_id)) return;
+    // Small delay so the run's status has fully committed before we re-check.
+    scheduleAttempt(run.session_id, 1500);
+  });
+
   logger.info('subtask-continuation: subscribed to subtask terminal events', {
     debounceMs: DEBOUNCE_MS, maxPerWindow: MAX_PER_WINDOW,
   });
