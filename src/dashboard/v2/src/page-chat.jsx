@@ -91,6 +91,10 @@ const Chat = () => {
   const [chatModeOverride, setChatModeOverride] = React.useState(null);
   const liveRef = React.useRef(null);
   const abortRef = React.useRef(null);
+  // Set by the ⏏ BG button just before aborting the fetch: distinguishes a
+  // deliberate "continue in background" detach from a hard ■ STOP, so the
+  // AbortError handler re-attaches via resume instead of freezing the bubble.
+  const detachRequestedRef = React.useRef(false);
   const scrollRef = React.useRef(null);
   // Sticky-bottom behaviour: follow the stream while the user is parked at the
   // bottom, but bail out the moment they scroll up to read history so we don't
@@ -277,6 +281,71 @@ const Chat = () => {
     return () => { cancelled = true; if (pollTimer) clearTimeout(pollTimer); };
   };
 
+  // Re-attach to a live run via the SSE resume endpoint. The server mirrors
+  // chunks + terminal events onto its agent bus, so this streams tokens in
+  // real time — startBackgroundPoll is kept as the fallback when resume
+  // 404s or the stream dies before a terminal event. Returns a cleanup fn.
+  const attachViaResume = (run, bubbleIdx, sessionId) => {
+    const ctrl = new AbortController();
+    let cancelled = false;
+    let innerCleanup = null;
+    let sawTerminal = false;
+
+    const setBubble = (patch) => setMessages(m => m.map((msg, i) => i === bubbleIdx ? { ...msg, ...patch } : msg));
+    const finishWithCanonical = () => {
+      window.NC_API.get('/api/sessions/' + sessionId + '/messages')
+        .then(rows2 => { if (!cancelled) setMessages(mapSessionRows(rows2)); })
+        .catch(() => setBubble({ streaming: false, activity: null }));
+    };
+
+    (async () => {
+      try {
+        const rr = await fetch('/api/chat/resume/' + sessionId, { credentials: 'same-origin', signal: ctrl.signal });
+        if (rr.status === 404 || !rr.ok || !rr.body) throw new Error('not resumable');
+        const reader = rr.body.getReader();
+        const dec = new TextDecoder();
+        let buf = '';
+        let body = '';
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf('\n\n')) !== -1) {
+            const chunk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const line = chunk.split('\n').find(l => l.startsWith('data: '));
+            if (!line) continue;
+            let evt;
+            try { evt = JSON.parse(line.slice(6)); } catch { continue; }
+            if (evt.type === 'replay') {
+              body = evt.content; setBubble({ body });
+            } else if (evt.type === 'chunk') {
+              body += evt.content; setBubble({ body });
+            } else if (evt.type === 'heartbeat') {
+              const sec = Math.round((evt.elapsedMs || 0) / 1000);
+              setBubble({ activity: `working… turn ${evt.turn || 0} · ${evt.currentActivity || 'thinking'} · ${sec}s` });
+            } else if (evt.type === 'done' || evt.type === 'paused' || evt.type === 'error') {
+              sawTerminal = true;
+              finishWithCanonical();
+            }
+          }
+        }
+        if (!sawTerminal && !cancelled) throw new Error('resume stream ended early');
+      } catch {
+        if (!cancelled && !sawTerminal) {
+          innerCleanup = startBackgroundPoll(run, bubbleIdx, sessionId);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      try { ctrl.abort(); } catch { /* already closed */ }
+      if (innerCleanup) innerCleanup();
+    };
+  };
+
   // Load built-in slash commands once on mount.
   React.useEffect(() => {
     window.NC_API.get('/api/commands').then(setBuiltinCmds).catch(() => {});
@@ -326,7 +395,7 @@ const Chat = () => {
           }];
         });
 
-        const pollCleanup = startBackgroundPoll(run, bubbleIdx, activeSession);
+        const pollCleanup = attachViaResume(run, bubbleIdx, activeSession);
         return pollCleanup;
       })
       .then(pollCleanup => {
@@ -541,6 +610,7 @@ const Chat = () => {
     };
     setMessages(m => [...m, userMsg]);
     setStreaming(true);
+    detachRequestedRef.current = false;  // fresh turn — clear any stale ⏏ BG intent
 
     // Reserve a "live" assistant bubble we'll append chunks to.
     const liveIdx = -1;  // placeholder
@@ -775,8 +845,18 @@ const Chat = () => {
       }
     } catch (err) {
       if (err.name === 'AbortError') {
-        // User-initiated stop; do nothing further.
-        setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+        if (detachRequestedRef.current && currentSessionId && !terminal) {
+          // Deliberate backgrounding (⏏ BG): the run keeps going server-side
+          // (detach-on-disconnect). Keep the bubble streaming via the resume
+          // SSE while the composer is freed for other work.
+          detachRequestedRef.current = false;
+          pushLog('backgrounded — run continues', true);
+          setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, activity: 'continuing in background…' } : msg));
+          attachViaResume({ id: currentRunId }, liveRef.current, currentSessionId);
+        } else {
+          // User-initiated stop; do nothing further.
+          setMessages(m => m.map((msg, i) => i === liveRef.current ? { ...msg, streaming: false, activity: null } : msg));
+        }
       } else if (!terminal) {
         // v3.2: connection error — try resume before surfacing as failure.
         const resumed = await attemptResume();
@@ -1179,6 +1259,15 @@ const Chat = () => {
               {recording ? '● REC' : transcribing ? '…' : '🎤'}
             </button>
             {streaming && <span className="blink neonc">▌</span>}
+            {streaming && (
+              <button className="nc-btn ghost" title="Continue in background — the run keeps going server-side and output keeps streaming into the bubble while you do other things"
+                onClick={() => {
+                  detachRequestedRef.current = true;
+                  abortRef.current?.abort();
+                }} style={{ marginLeft: 6 }}>
+                ⏏ BG
+              </button>
+            )}
             {streaming && (
               <button className="nc-btn ghost" onClick={() => {
                 abortRef.current?.abort();
