@@ -137,6 +137,7 @@ export type HiveAction =
   | 'subtask_blocked'
   | 'subtask_global_limit_hit'
   | 'subtask_overflow_sequential'
+  | 'subtask_continuation'
   // NC Broker / MCP supervisor lifecycle (see src/mcp/mcpSpawner.ts)
   | 'mcp_spawned'
   | 'mcp_exited'

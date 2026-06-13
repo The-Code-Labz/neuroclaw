@@ -3038,6 +3038,36 @@ export function findResumableRun(sessionId: string): RunRecord | null {
 }
 
 /**
+ * Most recent run for a session regardless of status — used by the subtask
+ * continuation to recover the origin + Discord delivery_target so a proactive
+ * follow-up lands on the same surface the user is on.
+ */
+export function getLatestRunForSession(sessionId: string): RunRecord | null {
+  try {
+    const row = getDb().prepare(
+      `SELECT * FROM runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1`,
+    ).get(sessionId) as RunRecord | undefined;
+    return row ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** True if the session has a run currently mid-flight (a live turn the user is
+ *  watching / interacting with). The subtask continuation skips proactive
+ *  follow-ups while one is active to avoid colliding with a live reply. */
+export function sessionHasActiveRun(sessionId: string): boolean {
+  try {
+    const row = getDb().prepare(
+      `SELECT 1 FROM runs WHERE session_id = ? AND status IN ('running','detached') LIMIT 1`,
+    ).get(sessionId) as { 1: number } | undefined;
+    return !!row;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * v3.2: mark a run as dropped (the heartbeat went stale — the host process
  * almost certainly died mid-run). Called by the sentinel sweep.
  */

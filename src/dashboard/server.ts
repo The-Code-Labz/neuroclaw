@@ -28,6 +28,7 @@ import { startSentinel } from '../system/sentinel';
 import { startStaleRunSweeper } from '../system/stale-run-sweeper';
 import { startRunDelivery } from '../system/run-delivery';
 import { startRunContinuation } from '../system/run-continuation';
+import { startSubtaskContinuation } from '../system/subtask-continuation';
 import { startLogAnalyzer } from '../system/log-analyzer';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
@@ -460,6 +461,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startSentinel();
   startRunDelivery();      // v3.x: deliver finished background runs to their origin surface
   startRunContinuation();  // v3.x: fire follow-up agent turn after a background run completes
+  startSubtaskContinuation(); // proactively continue when fire-and-forget sub-agents finish
   startStaleRunSweeper();  // v3.2: flip mid-flight runs to 'dropped' if heartbeat goes silent
   startLogAnalyzer();
   startTaskHealthMonitor();
