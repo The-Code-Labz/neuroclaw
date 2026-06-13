@@ -30,6 +30,14 @@ import { runEvents, type RunTerminalEvent, agentBus, type AgentEvent } from './e
 import { getRun, markRunDelivered } from '../db';
 import { logger } from '../utils/logger';
 
+/** Throttle for live-token placeholder edits while streaming. ~1.5s keeps us
+ *  comfortably under Discord's 5 edits/sec per-route limit. */
+const STREAM_THROTTLE_MS = 1500;
+/** Max chars to show in the streaming placeholder before we stop growing it
+ *  (Discord's message limit is 2000). The terminal handler delivers the full,
+ *  properly-split output; this is just the live preview. */
+const STREAM_PREVIEW_CAP = 1900;
+
 // Discord API error codes we want to treat as "give up cleanly, don't retry".
 const DISCORD_PERMANENT_ERRORS = new Set([
   10003, // Unknown Channel
@@ -152,6 +160,24 @@ export function startPlaceholderMonitor(handoff: PlaceholderMonitorHandoff): () 
   let settled = false;
   let lastHeartbeatEdit = Date.now();
 
+  // Live-stream state. Seed from whatever the run has already accumulated at
+  // handoff time so the preview is continuous with what streamed before the
+  // timeout; live chunks append from there. seedLen lets us drop chunk events
+  // already contained in the seed (matched by their partial_output offset),
+  // mirroring the dashboard resume dedup.
+  let streamed   = '';
+  let seedLen    = 0;
+  let lastStreamEdit = 0;
+  let streamTimer: NodeJS.Timeout | undefined;
+  // Set the instant a terminal event arrives so no in-flight stream-preview
+  // edit can land on top of (and clobber) the final delivered output.
+  let streamingStopped = false;
+  try {
+    const seed = getRun(runId)?.partial_output ?? '';
+    streamed = seed;
+    seedLen  = seed.length;
+  } catch { /* best-effort seed */ }
+
   // Optimistic claim: mark delivered=1 immediately so deliverRun (which fires
   // on run:terminal before this monitor's listener) sees delivered≠0 and bails.
   // If our placeholder edit later fails transiently, we reset to 0 so the
@@ -173,41 +199,81 @@ export function startPlaceholderMonitor(handoff: PlaceholderMonitorHandoff): () 
     if (settled) return;
     settled = true;
     runEvents.off('run:terminal', onTerminal);
-    agentBus.off('agent', onHeartbeat);
+    agentBus.off('agent', onProgress);
+    if (streamTimer) clearTimeout(streamTimer);
     clearTimeout(hardCapTimer);
     logger.info('placeholder-monitor: end', {
       botId, sessionId, runId, outcome, ...detail,
     });
   };
 
-  // ── Heartbeat edits ─────────────────────────────────────────────────────
-  // Reuses the same agentBus subscription pattern liveEditLoop had inline.
-  // Keeps the "still working" placeholder feeling alive between abort and
-  // terminal. Throttled to one edit / 10 s.
-  const onHeartbeat = (e: AgentEvent) => {
-    if (settled) return;
-    if (e.sessionId !== sessionId) return;
-    if (e.type !== 'heartbeat') return;
-    const now = Date.now();
-    if (now - lastHeartbeatEdit < HEARTBEAT_THROTTLE_MS) return;
-    lastHeartbeatEdit = now;
-    const label = `*(⏳ Working on it… [${e.currentActivity}])*`;
-    placeholderMsg.edit({ content: label }).catch(err => {
+  // Edit the placeholder with the current live preview (head-capped + cursor).
+  // Shared by the throttled stream timer and the immediate-flush path.
+  const flushStreamPreview = () => {
+    if (settled || streamingStopped) return;
+    lastStreamEdit = Date.now();
+    const tail    = streamed.length > STREAM_PREVIEW_CAP ? ' …' : ' ▌';
+    const content = (streamed.slice(0, STREAM_PREVIEW_CAP) || '​') + tail;
+    placeholderMsg.edit({ content }).catch(err => {
       if (isPermanentDiscordError(err)) {
-        // Placeholder was deleted mid-run. Stop trying to edit and mark
-        // delivered so the sweeper doesn't loop forever.
         try { markRunDelivered(runId, 1); } catch { /* best-effort */ }
-        settle('deletion', { reason: 'placeholder gone during heartbeat', code: (err as { code?: number }).code });
+        settle('deletion', { reason: 'placeholder gone during stream', code: (err as { code?: number }).code });
       }
-      // Transient errors (rate limit, network blip): swallow — next heartbeat will retry.
+      // Transient errors: swallow — the next tick retries.
     });
   };
-  agentBus.on('agent', onHeartbeat);
+
+  // ── Live progress: stream tokens, fall back to activity label ────────────
+  // The agent bus now carries the run's chunks (with the partial_output offset
+  // each was appended at) AND heartbeats. Stream the actual answer into the
+  // placeholder so a backgrounded Discord turn shows the reply being written —
+  // not a frozen "still working" notice. Heartbeats only drive the label while
+  // no tokens have arrived yet (e.g. a long tool call), so they never clobber
+  // streamed text.
+  const onProgress = (e: AgentEvent) => {
+    if (settled) return;
+    if (e.runId !== runId) return;
+    if (e.type === 'chunk') {
+      // Drop chunks already contained in the seed (offset before seedLen).
+      if (typeof e.offset === 'number' && e.offset < seedLen) return;
+      streamed += e.content;
+      // Throttle edits: flush immediately if the window elapsed, else schedule
+      // a trailing flush so the final tokens of a burst still render.
+      const now = Date.now();
+      if (now - lastStreamEdit >= STREAM_THROTTLE_MS) {
+        if (streamTimer) { clearTimeout(streamTimer); streamTimer = undefined; }
+        flushStreamPreview();
+      } else if (!streamTimer) {
+        streamTimer = setTimeout(() => { streamTimer = undefined; flushStreamPreview(); },
+          STREAM_THROTTLE_MS - (now - lastStreamEdit));
+      }
+      return;
+    }
+    if (e.type === 'heartbeat') {
+      if (streamed.length > 0) return; // tokens are flowing — don't overwrite
+      const now = Date.now();
+      if (now - lastHeartbeatEdit < HEARTBEAT_THROTTLE_MS) return;
+      lastHeartbeatEdit = now;
+      const label = `*(⏳ Working on it… [${e.currentActivity}])*`;
+      placeholderMsg.edit({ content: label }).catch(err => {
+        if (isPermanentDiscordError(err)) {
+          try { markRunDelivered(runId, 1); } catch { /* best-effort */ }
+          settle('deletion', { reason: 'placeholder gone during heartbeat', code: (err as { code?: number }).code });
+        }
+      });
+    }
+  };
+  agentBus.on('agent', onProgress);
 
   // ── Terminal handler ────────────────────────────────────────────────────
   const onTerminal = async (e: RunTerminalEvent) => {
     if (settled) return;
     if (e.runId !== runId) return;
+
+    // Stop live-preview edits before the (awaited) final delivery so a pending
+    // throttled flush can't overwrite the final output.
+    streamingStopped = true;
+    if (streamTimer) { clearTimeout(streamTimer); streamTimer = undefined; }
 
     // Pull the fresh row — endRun has committed by now.
     const run = getRun(runId);
