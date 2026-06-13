@@ -31,17 +31,26 @@ import { logHive } from './hive-mind';
 // run_subtask calls in one turn), wait this long after the last completion
 // before firing a single continuation — never one per subtask.
 const DEBOUNCE_MS = parseInt(process.env.SUBTASK_CONTINUATION_DEBOUNCE_MS ?? '4000', 10);
-// Runaway guard: cap auto-continuations per session in a rolling window so a
-// continuation that itself spawns subtasks can't loop forever.
-const MAX_PER_WINDOW = parseInt(process.env.SUBTASK_CONTINUATION_MAX_PER_WINDOW ?? '4', 10);
-// Spin guard: once a session has fired this many continuations in the window,
-// switch the prompt to "wrap up now, stop spawning" so a flaky-tool loop (the
-// agent keeps re-spawning research that never returns a clean result) gets
-// forced to deliver its best answer instead of iterating. Must be < cap.
+// Absolute runaway backstop: max auto-continuations per session in a rolling
+// window, regardless of progress. Generous, because a legitimate deep-research
+// task can do many productive rounds (each sub-agent takes minutes). This only
+// catches true runaway; the progress-based spin guard below is the real
+// control.
+const MAX_PER_WINDOW = parseInt(process.env.SUBTASK_CONTINUATION_MAX_PER_WINDOW ?? '12', 10);
+// Spin guard, PROGRESS-BASED (not count-based): after this many CONSECUTIVE
+// UNPRODUCTIVE rounds — sub-agents returned only failures / blocked / empty /
+// stub output, i.e. no new usable data — flip the prompt to "wrap up now, stop
+// spawning". A productive round (a real new `done` result) RESETS the streak,
+// so a deep-research task that keeps surfacing data is never cut off; only a
+// flaky-tool loop that keeps coming back empty trips it.
 const SPIN_GUARD_AFTER = parseInt(process.env.SUBTASK_CONTINUATION_SPIN_GUARD_AFTER ?? '2', 10);
 const WINDOW_MS = 10 * 60_000;
 // How far back to pull finished subtask outputs to feed the continuation.
 const RESULT_LOOKBACK_MIN = 15;
+// A `done` subtask counts as "productive" only if its output clears this many
+// chars and isn't the exhausted-tool-turns sentinel — a stub or sentinel is no
+// real progress.
+const PRODUCTIVE_MIN_CHARS = 80;
 
 interface TaskRow {
   session_id:   string | null;
@@ -52,7 +61,14 @@ interface TaskRow {
 
 const debounceTimers = new Map<string, NodeJS.Timeout>();
 const inFlight       = new Set<string>();
-const windowCounts   = new Map<string, { count: number; windowStart: number }>();
+
+interface SessionState {
+  windowStart:        number;  // rolling-window anchor
+  total:              number;  // continuations fired this window (runaway backstop)
+  unproductiveStreak: number;  // consecutive rounds with no new usable data
+  lastConsumedAt:     string;  // max subtask updated_at already assessed (ISO; '' = none)
+}
+const sessionStates = new Map<string, SessionState>();
 // Sessions whose subtasks settled while a turn was still live. The trigger is
 // the completion EVENT, so without this a skipped session would never retry
 // once the turn ends — the common case where a quick subtask finishes before
@@ -111,21 +127,75 @@ function recentSubtaskResults(sessionId: string): Array<{ title: string; status:
 }
 
 /**
- * Record this continuation against the session's rolling window and return its
- * 1-based attempt number, or null if the per-window cap is exceeded (caller
- * skips). The attempt number drives the spin guard: low = normal prompt,
- * >= SPIN_GUARD_AFTER = "wrap up, stop spawning".
+ * Did any subtask settle with NEW usable data since `sinceIso`? Returns whether
+ * the round was productive and the new high-water timestamp to remember. Only a
+ * `done` subtask (terminal_outcome NULL → not progress-only/blocked) with
+ * substantial, non-sentinel output counts as progress.
  */
-function bumpWindowCount(sessionId: string): number | null {
-  const now = Date.now();
-  const rec = windowCounts.get(sessionId);
-  if (!rec || now - rec.windowStart > WINDOW_MS) {
-    windowCounts.set(sessionId, { count: 1, windowStart: now });
-    return 1;
+function assessProgress(sessionId: string, sinceIso: string): { productive: boolean; maxUpdatedAt: string } {
+  try {
+    const rows = getDb().prepare(
+      `SELECT status, output, terminal_outcome, updated_at
+         FROM tasks
+        WHERE session_id = ? AND task_source = 'subtask'
+          AND status IN ('done','failed','blocked')
+          AND updated_at > ?
+        ORDER BY updated_at`,
+    ).all(sessionId, sinceIso) as Array<{
+      status: string; output: string | null; terminal_outcome: string | null; updated_at: string;
+    }>;
+    let productive = false;
+    let maxUpdatedAt = sinceIso;
+    for (const r of rows) {
+      if (r.updated_at > maxUpdatedAt) maxUpdatedAt = r.updated_at;
+      const out = (r.output ?? '').trim();
+      if (
+        r.status === 'done' &&
+        r.terminal_outcome === null &&
+        out.length >= PRODUCTIVE_MIN_CHARS &&
+        !out.includes('[sub-agent incomplete')
+      ) {
+        productive = true;
+      }
+    }
+    return { productive, maxUpdatedAt };
+  } catch {
+    // Fail toward "productive" so a query hiccup never wrongly forces wrap-up on
+    // a legitimate deep-research session.
+    return { productive: true, maxUpdatedAt: sinceIso };
   }
-  if (rec.count >= MAX_PER_WINDOW) return null;
-  rec.count++;
-  return rec.count;
+}
+
+/**
+ * Roll the session window, record this continuation, and decide the prompt mode.
+ * Returns the 1-based attempt number, whether the spin guard should engage (too
+ * many CONSECUTIVE UNPRODUCTIVE rounds), and the current unproductive streak —
+ * or null if the absolute per-window backstop is exceeded (caller skips).
+ *
+ * Progress-based, so a deep-research task that keeps surfacing new data resets
+ * its streak every productive round and is never prematurely wrapped up; only a
+ * flaky-tool loop returning empties trips the guard.
+ */
+function evaluateRound(sessionId: string): { attemptNo: number; spinGuard: boolean; streak: number } | null {
+  const now = Date.now();
+  let st = sessionStates.get(sessionId);
+  if (!st || now - st.windowStart > WINDOW_MS) {
+    st = { windowStart: now, total: 0, unproductiveStreak: 0, lastConsumedAt: '' };
+    sessionStates.set(sessionId, st);
+  }
+  if (st.total >= MAX_PER_WINDOW) return null;
+  st.total++;
+
+  const { productive, maxUpdatedAt } = assessProgress(sessionId, st.lastConsumedAt);
+  st.lastConsumedAt = maxUpdatedAt;
+  if (productive) st.unproductiveStreak = 0;
+  else st.unproductiveStreak++;
+
+  return {
+    attemptNo: st.total,
+    spinGuard: st.unproductiveStreak >= SPIN_GUARD_AFTER,
+    streak:    st.unproductiveStreak,
+  };
 }
 
 function parseDeliveryTarget(run: RunRecord | null): { botId?: string; channelId: string; userId?: string } | null {
@@ -159,11 +229,12 @@ async function runContinuation(sessionId: string): Promise<void> {
   if (!agentRecord || agentRecord.status !== 'active') return;
   if (agentRecord.provider === 'mcp') return; // MCP agents proxy externally
 
-  const attemptNo = bumpWindowCount(sessionId);
-  if (attemptNo === null) {
-    logger.warn('subtask-continuation: window cap hit — not auto-continuing', { sessionId, maxPerWindow: MAX_PER_WINDOW });
+  const round = evaluateRound(sessionId);
+  if (round === null) {
+    logger.warn('subtask-continuation: window backstop hit — not auto-continuing', { sessionId, maxPerWindow: MAX_PER_WINDOW });
     return;
   }
+  const { attemptNo, spinGuard, streak } = round;
 
   inFlight.add(sessionId);
 
@@ -171,11 +242,10 @@ async function runContinuation(sessionId: string): Promise<void> {
     `Subtask ${i + 1} [${r.status}] "${r.title}":\n${r.output || '(no output)'}`,
   ).join('\n\n');
 
-  // Spin guard: after repeated re-engagements in this window, stop inviting
-  // more research and force a best-effort delivery. This is the lever that
-  // breaks the flaky-tool loop (search/fetch returns nothing → agent keeps
-  // re-spawning) — exactly what the live Discord test exhibited.
-  const spinGuard = attemptNo >= SPIN_GUARD_AFTER;
+  // Spin guard (progress-based): only after consecutive UNPRODUCTIVE rounds do
+  // we stop inviting more research and force a best-effort delivery. A
+  // deep-research task making real progress resets the streak and keeps going;
+  // a flaky-tool loop (search/fetch returns nothing → agent re-spawns) trips it.
   const continuationContext = spinGuard
     ? '[SUB-AGENTS FINISHED — WRAP UP NOW] You have already re-engaged on this goal several times in this session ' +
       'and the research/sub-agent tools are clearly not getting you a clean result. STOP — do NOT call run_subtask ' +
@@ -236,8 +306,8 @@ async function runContinuation(sessionId: string): Promise<void> {
   // second follow-up on top of this one.
   try { markRunDelivered(continuationRunId, 1); } catch { /* best-effort */ }
 
-  logHive('subtask_continuation', `proactive continuation fired (attempt ${attemptNo}${spinGuard ? ', spin-guard: wrap-up' : ''}, ${results.length} result(s))`, agentId, {
-    sessionId, continuationRunId, origin: sourceRun?.origin ?? 'unknown', resultCount: results.length, attemptNo, spinGuard,
+  logHive('subtask_continuation', `proactive continuation fired (attempt ${attemptNo}, unproductive streak ${streak}${spinGuard ? ' → spin-guard: wrap-up' : ''}, ${results.length} result(s))`, agentId, {
+    sessionId, continuationRunId, origin: sourceRun?.origin ?? 'unknown', resultCount: results.length, attemptNo, spinGuard, unproductiveStreak: streak,
   });
   inFlight.delete(sessionId);
 }
