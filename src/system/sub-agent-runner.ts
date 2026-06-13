@@ -22,7 +22,16 @@ import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
 import { findTool, isToolBlockedForSubAgent } from '../tools/registry';
 import { dispatchOpenAiTool } from '../tools/adapters/openai';
 import type { ToolContext } from '../tools/context';
+import { KeyedSemaphore } from '../utils/keyed-semaphore';
 import { z } from 'zod';
+
+// Per-provider-family concurrency gate (P2). Bounds simultaneous sub-agent LLM
+// requests to each family (kimi/minimax) so a burst of fire-and-forget
+// run_subtask calls can't stampede a single provider into 429s. Excess calls
+// queue and admit as slots free up; the gate wraps only the network request,
+// not the between-turn tool dispatch, so slow browser/web tools don't hold a
+// provider slot hostage.
+const providerGate = new KeyedSemaphore(config.subAgent.providerMaxConcurrent);
 
 export interface RunSubAgentOptions {
   task:                  string;
@@ -288,12 +297,12 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
 
   for (let turn = 0; turn < MAX_TOOL_TURNS; turn++) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const response: any = await client.chat.completions.create({
+    const response: any = await providerGate.run(route.family, () => client.chat.completions.create({
       model,
       messages,
       stream: false,
       ...(tools.length > 0 ? { tools, tool_choice: 'auto' } : {}),
-    });
+    }));
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const choice = (response as any).choices?.[0];

@@ -8,6 +8,8 @@ import { z } from 'zod';
 import type { ToolDef } from '../registry';
 import { getAllAgents, getMcpServer, parseMcpHeaders } from '../../db';
 import { callTool } from '../../mcp/mcp-client';
+import { config } from '../../config';
+import { logger } from '../../utils/logger';
 
 // Zod can't reasonably mirror an arbitrary remote JSON Schema, so the
 // synthesized ToolDef uses an open object as the schema and lets the OpenAI
@@ -62,14 +64,39 @@ export function getMcpBackedAgentTools(): SynthesizedBackedAgentTool[] {
         const value = input[inputField];
         const message = typeof value === 'string' ? value : JSON.stringify(value);
         const headers = parseMcpHeaders(server.headers);
-        const result = await callTool(
-          server.url,
-          a.mcp_tool_name!,
-          { [inputField]: message },
-          Object.keys(headers).length > 0 ? headers : undefined,
-          (server.transport as 'auto' | 'http' | 'sse' | undefined) ?? 'auto',
-        );
-        return result;
+        // P1: cap the delegation so a wedged MCP server can't freeze the parent
+        // agent's tool loop. On timeout, return a plain tool-result string (NOT
+        // a throw) so the parent sees a normal result it can act on — re-try
+        // directly or route around the dead delegate — instead of stalling.
+        const timeoutMs = config.mcp.agentDelegationTimeoutMs;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const result = await Promise.race([
+            callTool(
+              server.url,
+              a.mcp_tool_name!,
+              { [inputField]: message },
+              Object.keys(headers).length > 0 ? headers : undefined,
+              (server.transport as 'auto' | 'http' | 'sse' | undefined) ?? 'auto',
+            ),
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(
+                () => reject(new Error(`__delegation_timeout__:${timeoutMs}`)),
+                timeoutMs,
+              );
+            }),
+          ]);
+          return result;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.startsWith('__delegation_timeout__')) {
+            logger.warn('mcp-backed-agent: delegation timed out', { agent: a.name, tool: a.mcp_tool_name, timeoutMs });
+            return `The ${a.name} agent did not respond within ${Math.round(timeoutMs / 1000)}s — the delegation timed out. Do NOT retry it blindly; either handle this part of the task yourself or route around it, and tell the user ${a.name} was unresponsive.`;
+          }
+          throw err;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
       },
     });
   }

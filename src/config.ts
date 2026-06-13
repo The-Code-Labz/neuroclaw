@@ -98,6 +98,12 @@ export const config = {
       //   InsightsLM:        'insightslm_search_sources' or whatever your server exposes
       researchlmSearchTool:  process.env.RESEARCHLM_SEARCH_TOOL?.trim() ?? '',
       insightslmSearchTool:  process.env.INSIGHTSLM_SEARCH_TOOL?.trim() ?? '',
+      // Wall-clock cap (ms) on a single agent__<name> MCP delegation call. The
+      // MCP client's own 300s ceiling covers slow image gen, but when an agent
+      // delegates to another agent mid-turn a wedged server would otherwise
+      // freeze the PARENT agent's tool loop for the full 5 min. 120s lets a
+      // genuinely slow delegate finish while bailing cleanly on a hang.
+      agentDelegationTimeoutMs: parseInt(process.env.MCP_AGENT_DELEGATION_TIMEOUT_MS ?? '120000', 10),
     };
   },
   get dream() {
@@ -383,6 +389,12 @@ export const config = {
       // still cheap while fitting a real file or diff.
       contextLimitTokens: parseInt(process.env.SUB_AGENT_CONTEXT_LIMIT ?? '8000', 10),
       maxConcurrent:      parseInt(process.env.SUB_AGENT_MAX_CONCURRENT ?? '20', 10),
+      // Per-provider-family ceiling on concurrent sub-agent LLM requests. The
+      // global maxConcurrent caps orchestration *steps*, but fire-and-forget
+      // run_subtask calls have no per-family limit — N concurrent sub-agents
+      // can all hit Kimi/MiniMax at once and trip the 429s the quota cache
+      // then reacts to. This bounds in-flight requests per family proactively.
+      providerMaxConcurrent: parseInt(process.env.SUB_AGENT_PROVIDER_MAX_CONCURRENT ?? '6', 10),
       // Ollama Cloud model for the (legacy) coding sub-agent route.
       // Retained for back-compat; the live routes are subAgent.kimi/.minimax below.
       ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',
