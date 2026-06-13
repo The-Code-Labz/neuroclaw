@@ -52,9 +52,13 @@ async function recoverOrphanedTasks(): Promise<void> {
 }
 
 async function recoverStuckTasks(): Promise<void> {
-  const threshold = new Date(Date.now() - STUCK_THRESHOLD_MS).toISOString();
   const db = getDb();
 
+  // Age check in SQL via julianday(): parses both timestamp formats present in
+  // tasks ('YYYY-MM-DD HH:MM:SS' and ISO-T/Z) as UTC. The previous comparison
+  // against a JS ISO string matched every space-format 'doing' task instantly
+  // (space sorts below 'T'), so fresh tasks were yanked back to 'todo' with a
+  // failure_count bump and force-failed after 3 watchdog cycles.
   const stuck = db.prepare(`
     SELECT t.id, t.title, t.description, t.agent_id, t.assignee, t.failure_count,
            a.name AS agent_name, a.status AS agent_status
@@ -62,13 +66,13 @@ async function recoverStuckTasks(): Promise<void> {
     LEFT JOIN agents a ON a.id = t.agent_id
     WHERE t.status  = 'doing'
       AND t.archived = 0
-      AND t.updated_at < ?
+      AND (julianday('now') - julianday(t.updated_at)) * 86400000 >= ?
       AND NOT EXISTS (
         SELECT 1 FROM job_queue jq
         WHERE jq.status IN ('pending', 'claimed')
           AND json_extract(jq.payload, '$.taskId') = t.id
       )
-  `).all(threshold) as StuckTaskRow[];
+  `).all(STUCK_THRESHOLD_MS) as StuckTaskRow[];
 
   if (stuck.length === 0) return;
   logger.info(`task-watchdog: found ${stuck.length} stuck task(s)`);

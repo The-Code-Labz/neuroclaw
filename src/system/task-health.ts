@@ -10,23 +10,31 @@ import { logger } from '../utils/logger';
 import { sendAlert } from './alert-dispatcher';
 
 interface StuckTask {
-  id:         string;
-  title:      string;
-  updated_at: string;
-  agent_name: string | null;
+  id:            string;
+  title:         string;
+  updated_at:    string;
+  agent_name:    string | null;
+  minutes_stuck: number;
 }
 
 function findStuckTasks(minMinutes: number): StuckTask[] {
-  const threshold = new Date(Date.now() - minMinutes * 60_000).toISOString();
+  // Age math lives in SQL via julianday(), which parses BOTH timestamp formats
+  // present in tasks ('YYYY-MM-DD HH:MM:SS' from datetime('now') writers and
+  // the ISO-T/Z schema default) as UTC. The previous JS comparison broke two
+  // ways: the ISO threshold string ('...T...Z') sorts above every space-format
+  // timestamp on the same date (space < 'T'), matching every 'doing' task
+  // instantly; and new Date('YYYY-MM-DD HH:MM:SS') parses as LOCAL time, so on
+  // a UTC-offset host the age came out negative ("Task stuck for -420m").
   return getDb().prepare(`
-    SELECT t.id, t.title, t.updated_at, a.name AS agent_name
+    SELECT t.id, t.title, t.updated_at, a.name AS agent_name,
+           CAST((julianday('now') - julianday(t.updated_at)) * 1440 AS INTEGER) AS minutes_stuck
     FROM tasks t
     LEFT JOIN agents a ON t.agent_id = a.id
     WHERE t.status  = 'doing'
       AND t.archived = 0
-      AND t.updated_at < ?
+      AND (julianday('now') - julianday(t.updated_at)) * 1440 >= ?
     ORDER BY t.updated_at ASC
-  `).all(threshold) as StuckTask[];
+  `).all(minMinutes) as StuckTask[];
 }
 
 export async function runTaskHealthScan(): Promise<{ checked: number }> {
@@ -34,7 +42,7 @@ export async function runTaskHealthScan(): Promise<{ checked: number }> {
   const stuckTasks = findStuckTasks(warnMin);
 
   for (const task of stuckTasks) {
-    const minutesStuck  = Math.round((Date.now() - new Date(task.updated_at).getTime()) / 60_000);
+    const minutesStuck  = task.minutes_stuck;
     const agentSuffix   = task.agent_name ? ` (assigned: ${task.agent_name})` : '';
 
     let severity: 'warn' | 'error' | 'critical';

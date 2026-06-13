@@ -2142,6 +2142,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
       allow_bash:    z.boolean().optional().describe('Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
+      force:         z.boolean().optional().describe('Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.'),
     }),
     shape: {
       task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
@@ -2151,9 +2152,10 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
       allow_bash:    z.boolean().optional().describe('Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
+      force:         z.boolean().optional().describe('Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.'),
     },
     gate: gateSubAgent,
-    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; kind?: 'code' | 'prose' }, ctx: ToolContext) => {
+    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; kind?: 'code' | 'prose'; force?: boolean }, ctx: ToolContext) => {
       // Dedup backstop: if an IDENTICAL task is already running in this session,
       // return that task instead of spawning a duplicate. Root cause it guards:
       // across turns (esp. Discord, where history is restored from DB as
@@ -2161,7 +2163,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       // a parent loses the taskId and re-spawns the same subtask every turn instead
       // of polling it. This makes that behavior return the existing task. Distinct
       // tasks (parallel subtasks in one turn) differ in text and are unaffected.
-      if (ctx.sessionId) {
+      if (ctx.sessionId && !args.force) {
         const norm = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, ' ');
         const active = getDb().prepare(
           `SELECT id, description, created_at FROM tasks
@@ -2176,6 +2178,59 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
             status:  'running',
             message: `An identical subtask is already running in this session [task-id: ${dup.id}] — NOT spawning a duplicate. Call get_subtask_result('${dup.id}') to check it (on your NEXT turn, not in a loop), or tell the user it is still in progress.`,
           };
+        }
+
+        // Terminal dedup: an identical task that already FINISHED recently gets
+        // its result returned instead of spawning again. This is the second half
+        // of the repeat-loop guard — once a subtask completes, the 'doing' check
+        // above no longer matches, so a parent that lost the taskId across turns
+        // would re-spawn the same task on every user nudge ("did you finish?").
+        // julianday() parses both timestamp formats in tasks as UTC, so the age
+        // window is immune to the datetime('now') vs strftime-Z format mix.
+        const recent = getDb().prepare(
+          `SELECT id, description, status, output, terminal_outcome, block_reason,
+                  CAST((julianday('now') - julianday(updated_at)) * 1440 AS INTEGER) AS minutes_ago
+           FROM tasks
+           WHERE session_id = ? AND task_source = 'subtask'
+             AND status IN ('done', 'failed', 'blocked')
+             AND (julianday('now') - julianday(updated_at)) * 1440 <= 30
+           ORDER BY updated_at DESC LIMIT 20`,
+        ).all(ctx.sessionId) as Array<{ id: string; description: string | null; status: string; output: string | null; terminal_outcome: string | null; block_reason: string | null; minutes_ago: number }>;
+        const dupT = recent.find(r => r.description && norm(r.description) === norm(args.task));
+        if (dupT) {
+          const isBlocked = dupT.status === 'blocked' || (dupT.status === 'done' && dupT.terminal_outcome === 'blocked');
+          if (dupT.status === 'done' && !isBlocked) {
+            return {
+              ok:      true,
+              taskId:  dupT.id,
+              status:  'done',
+              result:  dupT.output ?? '',
+              message: `An identical subtask already completed ${dupT.minutes_ago}m ago — returning its result instead of re-spawning. Use this result to answer NOW. Pass force: true only if the user explicitly asked to run it again.`,
+            };
+          }
+          if (isBlocked) {
+            return {
+              ok:             true,
+              taskId:         dupT.id,
+              status:         'blocked',
+              reason:         dupT.block_reason ?? 'Sub-agent returned progress-only output — no actionable result was produced',
+              partial_output: dupT.output ?? '',
+              message:        `An identical subtask finished ${dupT.minutes_ago}m ago but was blocked. Fix the blocker (e.g. allow_bash: true) or pass force: true to retry as-is.`,
+            };
+          }
+          // status === 'failed' — only suppress rapid retries; allow a retry
+          // after 10 minutes (transient provider failures are common).
+          if (dupT.minutes_ago <= 10) {
+            let errText = dupT.output ?? 'unknown error';
+            try { errText = (JSON.parse(errText) as { error?: string }).error ?? errText; } catch { /* raw string */ }
+            return {
+              ok:      false,
+              taskId:  dupT.id,
+              status:  'failed',
+              error:   errText,
+              message: `An identical subtask failed ${dupT.minutes_ago}m ago. Change the approach (different task wording, allow_bash, kind) or pass force: true to retry the same task.`,
+            };
+          }
         }
       }
       const handle = runSubAgentAsync({

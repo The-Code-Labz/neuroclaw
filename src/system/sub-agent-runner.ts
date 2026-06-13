@@ -8,7 +8,7 @@
 //   3. taskEvents emitter → SSE stream → dashboard
 
 import { randomUUID } from 'crypto';
-import { getDb }      from '../db';
+import { getDb, createAgentMessage, getAgentById } from '../db';
 import { logHive }    from './hive-mind';
 import { taskEvents } from './background-tasks';
 import { logger }     from '../utils/logger';
@@ -119,7 +119,7 @@ function insertSubAgentTask(taskId: string, opts: RunSubAgentOptions, provider: 
   db.prepare(
     `INSERT OR IGNORE INTO tasks
       (id, title, description, status, notify_policy, agent_id, session_id, task_source, created_at, updated_at)
-     VALUES (?, ?, ?, 'doing', ?, ?, ?, 'subtask', datetime('now'), datetime('now'))`,
+     VALUES (?, ?, ?, 'doing', ?, ?, ?, 'subtask', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`,
   ).run(
     taskId,
     opts.task.slice(0, 120),
@@ -142,7 +142,7 @@ export function resolveSubAgentTask(
 ): void {
   getDb().prepare(
     `UPDATE tasks
-     SET status='done', output=?, terminal_outcome=?, updated_at=datetime('now')
+     SET status='done', output=?, terminal_outcome=?, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
      WHERE id=?`,
   ).run(output, terminalOutcome, taskId);
 }
@@ -153,7 +153,7 @@ export function resolveSubAgentTask(
  */
 export function failSubAgentTask(taskId: string, error: string): void {
   getDb().prepare(
-    `UPDATE tasks SET status='failed', output=?, terminal_outcome=NULL, updated_at=datetime('now') WHERE id=?`,
+    `UPDATE tasks SET status='failed', output=?, terminal_outcome=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
   ).run(JSON.stringify({ error }), taskId);
 }
 
@@ -162,8 +162,46 @@ export function failSubAgentTask(taskId: string, error: string): void {
  */
 export function cancelTask(taskId: string, reason: string): void {
   getDb().prepare(
-    `UPDATE tasks SET status='cancelled', block_reason=?, updated_at=datetime('now') WHERE id=?`,
+    `UPDATE tasks SET status='cancelled', block_reason=?, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
   ).run(reason, taskId);
+}
+
+/**
+ * Surface a subtask's terminal state into the parent agent's inbox
+ * (agent_messages → drained into the parent's next turn by agent-inbox).
+ *
+ * Root cause this fixes: chat history is restored from DB as user/assistant
+ * text only, so across turns the parent loses the taskId that run_subtask
+ * returned. When the user asks "is it done?", the parent has no idea a
+ * subtask ever ran and spawns the same one again — the repeat-sub-agent
+ * loop. The inbox note puts the taskId back in the parent's context.
+ *
+ * Keep content under the inbox's 240-char per-message truncation, with the
+ * taskId early so it can never be cut off. Best-effort: must never throw.
+ */
+function notifyParentInbox(
+  taskId: string,
+  opts: RunSubAgentOptions,
+  status: 'done' | 'blocked' | 'failed',
+  detail?: string,
+): void {
+  if (!opts.parentAgentId) return;
+  try {
+    const parent = getAgentById(opts.parentAgentId);
+    if (!parent) return;
+    const title = opts.task.replace(/\s+/g, ' ').slice(0, 40);
+    let content: string;
+    if (status === 'done') {
+      content = `Subtask done [task-id: ${taskId}] "${title}". Call get_subtask_result('${taskId}') and use its result — do NOT re-spawn this subtask.`;
+    } else if (status === 'blocked') {
+      content = `Subtask blocked [task-id: ${taskId}] "${title}". ${(detail ?? 'No actionable output.').slice(0, 90)}`;
+    } else {
+      content = `Subtask FAILED [task-id: ${taskId}] "${title}". ${(detail ?? '').slice(0, 90)}`;
+    }
+    createAgentMessage(null, 'SubAgent Runner', opts.parentAgentId, parent.name, content, opts.parentSessionId ?? undefined);
+  } catch (err) {
+    logger.warn('sub-agent-runner: parent inbox notify failed', { taskId, error: (err as Error).message });
+  }
 }
 
 // Tools always available to sub-agents (safe read/write ops).
@@ -423,6 +461,7 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
         // Spec 7: honour notifyPolicy — thread it in the event payload
         if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {
           taskEvents.emit('task_blocked', { taskId, partialOutput: result, provider: triage.provider, notifyPolicy: policy });
+          notifyParentInbox(taskId, opts, 'blocked', blockReason ?? undefined);
         }
       } else {
         logHive('subtask_complete',
@@ -432,6 +471,7 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
         );
         if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {
           taskEvents.emit('task_complete', { taskId, result, provider: triage.provider, model: triage.model, notifyPolicy: policy });
+          notifyParentInbox(taskId, opts, 'done');
         }
       }
     } catch (err) {
@@ -448,6 +488,7 @@ export function runSubAgentAsync(opts: RunSubAgentOptions): SubAgentHandle {
       logHive('subtask_failed', `sub-agent failed: ${displayMsg}`, opts.parentAgentId ?? undefined, { taskId, error: displayMsg });
       if (shouldDeliverTaskUpdate({ notifyPolicy: policy }, 'terminal')) {
         taskEvents.emit('task_failed', { taskId, error: displayMsg, provider: triage.provider, notifyPolicy: policy });
+        notifyParentInbox(taskId, opts, 'failed', displayMsg);
       }
       logger.error('sub-agent-runner: task failed', { taskId, error: displayMsg });
     }
