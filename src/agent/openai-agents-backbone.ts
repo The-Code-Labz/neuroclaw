@@ -198,17 +198,22 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // numbers suddenly look estimated, check here first.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const u: any = (stream as any).state?.usage ?? (stream as any).usage;
-    // Prompt-cache hits (WS1): shape varies by provider/SDK version — check the
-    // Agents-SDK camelCase detail object and the raw OpenAI snake_case one.
-    const cachedRaw = u?.inputTokensDetails?.cached_tokens
-      ?? u?.inputTokensDetails?.cachedTokens
-      ?? u?.promptTokensDetails?.cachedTokens
-      ?? u?.prompt_tokens_details?.cached_tokens;
+    // Prompt-cache hits (WS1): the SDK's Usage.inputTokensDetails is an ARRAY
+    // of per-request detail records ({cached_tokens: N} per LLM call in the
+    // run) — sum across them. Fall back to object/raw shapes defensively.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const detailEntries: Array<Record<string, any>> = Array.isArray(u?.inputTokensDetails)
+      ? u.inputTokensDetails
+      : (u?.inputTokensDetails ? [u.inputTokensDetails] : (u?.prompt_tokens_details ? [u.prompt_tokens_details] : []));
+    const cachedRaw = detailEntries.reduce((s, d) => {
+      const v = d?.cached_tokens ?? d?.cachedTokens;
+      return s + (typeof v === 'number' ? v : 0);
+    }, 0);
     const usage = (u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number')
       ? {
           inputTokens:  u.inputTokens,
           outputTokens: u.outputTokens,
-          ...(typeof cachedRaw === 'number' && cachedRaw > 0 ? { cachedInputTokens: cachedRaw } : {}),
+          ...(cachedRaw > 0 ? { cachedInputTokens: cachedRaw } : {}),
         }
       : undefined;
     await bridgeBackendEvent({ kind: 'done' }, sink);
