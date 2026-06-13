@@ -15,6 +15,21 @@ export type AgentEvent =
       sessionId: string;
       runId:     string;
       content:   string;
+      /** Length of runs.partial_output BEFORE this chunk was appended. Lets a
+       *  resuming client (which replays partial_output as a snapshot) drop
+       *  chunks already contained in its snapshot instead of duplicating them. */
+      offset?:   number;
+    }
+  | {
+      /** Passthrough for the chat handler's meta SSE events (step_chunk,
+       *  spawn_chunk, plan, tool_start, agent_image, …). `event` is the exact
+       *  client-facing SSE payload; resume forwards it verbatim so a
+       *  re-attached tab sees the same sub-agent/step activity as the
+       *  primary stream. */
+      type:      'meta';
+      sessionId: string;
+      runId:     string;
+      event:     Record<string, unknown>;
     }
   | {
       type:            'heartbeat';

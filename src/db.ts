@@ -3,7 +3,7 @@ import { randomUUID, createHash } from 'crypto';
 import { config } from './config';
 import { logger } from './utils/logger';
 import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
-import { runEvents, type RunTerminalEvent } from './system/event-bus';
+import { runEvents, agentBus, type RunTerminalEvent } from './system/event-bus';
 import { JOB_TYPE_TO_EVENT } from './system/inngest-functions';
 
 let db: Database.Database | null = null;
@@ -2913,6 +2913,23 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
         // Event emission must never crash the chat path.
       }
     }
+    // Also announce on the live agent bus so attached SSE watchers (resume
+    // connections, secondary tabs) learn about the terminal state instantly.
+    // The primary /api/chat stream skips its 'done' SSE write when the client
+    // disconnected mid-run — without this emit, those watchers only caught up
+    // via the resume endpoint's 1.5s DB poll (or showed "thinking" forever).
+    try {
+      const row = getDb().prepare('SELECT session_id FROM runs WHERE id = ?').get(runId) as { session_id: string | null } | undefined;
+      if (row?.session_id) {
+        if (finalStatus === 'error' || finalStatus === 'dropped') {
+          agentBus.emitAgent({ type: 'error', sessionId: row.session_id, runId, message: patch.error_text ?? `run ended (${finalStatus})` });
+        } else {
+          agentBus.emitAgent({ type: 'thought_end', sessionId: row.session_id, runId, signal: finalStatus });
+        }
+      }
+    } catch {
+      // Bus emission must never crash the chat path.
+    }
   } catch (err) {
     logger.warn('endRun: update failed', { runId, error: (err as Error).message });
   }
@@ -3026,7 +3043,7 @@ export function findResumableRun(sessionId: string): RunRecord | null {
  */
 export function markRunDropped(runId: string, reason: string): void {
   try {
-    getDb().prepare(`
+    const res = getDb().prepare(`
       UPDATE runs
          SET status     = 'dropped',
              error_text = ?,
@@ -3035,6 +3052,16 @@ export function markRunDropped(runId: string, reason: string): void {
        WHERE id = ?
          AND status IN ('running','detached','paused')
     `).run(reason, runId);
+    // Unstick any live watchers immediately (resume connections would
+    // otherwise wait for their next DB poll to notice the drop).
+    if (res.changes > 0) {
+      try {
+        const row = getDb().prepare('SELECT session_id FROM runs WHERE id = ?').get(runId) as { session_id: string | null } | undefined;
+        if (row?.session_id) {
+          agentBus.emitAgent({ type: 'error', sessionId: row.session_id, runId, message: reason });
+        }
+      } catch { /* best-effort */ }
+    }
   } catch (err) {
     logger.warn('markRunDropped: update failed', { runId, error: (err as Error).message });
   }

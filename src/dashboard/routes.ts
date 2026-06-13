@@ -4351,48 +4351,56 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         }
 
         const onMeta = async (e: MetaEvent) => {
+          // Build the client-facing payload once, then fan out: ALWAYS to the
+          // agent bus (so resume connections / secondary tabs see sub-agent
+          // and step activity even while the primary client is gone), and to
+          // this stream's SSE only while the client is still attached.
+          let payload: Record<string, unknown> | null = null;
+          if (e.type === 'spawn') {
+            payload = { type: 'spawn', agentName: e.event.agentName, agentId: e.event.agentId };
+          } else if (e.type === 'spawn_started') {
+            payload = { type: 'spawn_started', agentName: e.agentName, taskId: e.taskId };
+          } else if (e.type === 'spawn_chunk') {
+            payload = { type: 'spawn_chunk', agentName: e.agentName, content: e.content };
+          } else if (e.type === 'spawn_done') {
+            payload = { type: 'spawn_done', agentName: e.agentName, result: e.result };
+          } else if (e.type === 'plan') {
+            payload = { type: 'plan', steps: e.steps };
+          } else if (e.type === 'step_start') {
+            payload = { type: 'step_start', stepIndex: e.stepIndex, task: e.task, agentName: e.agentName };
+          } else if (e.type === 'step_chunk') {
+            payload = { type: 'step_chunk', stepIndex: e.stepIndex, agentName: e.agentName, content: e.content };
+          } else if (e.type === 'step_done') {
+            payload = { type: 'step_done', stepIndex: e.stepIndex, agentName: e.agentName };
+          } else if (e.type === 'merge_start') {
+            payload = { type: 'merge_start' };
+          } else if (e.type === 'spawn_eval') {
+            payload = { type: 'spawn_eval', task: e.task, shouldSpawn: e.shouldSpawn, benefit: e.benefit, reason: e.reason };
+          } else if (e.type === 'agent_message') {
+            payload = { type: 'agent_message', fromName: e.fromName, toName: e.toName, preview: e.preview };
+          } else if (e.type === 'agent_task_assigned') {
+            payload = { type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing };
+          } else if (e.type === 'agent_image') {
+            // Agent-produced image (send_image_to_user tool). Live event so the
+            // image appears in the bubble before the next LLM token; the markdown
+            // tag returned by the tool gets persisted into messages.content for
+            // the reload path.
+            payload = { type: 'agent_image', fromName: e.fromName, url: e.url, alt: e.alt, caption: e.caption, mime: e.mime };
+          } else if (e.type === 'agent_file') {
+            // Agent-produced file (send_document tool). Live event so the file
+            // card appears in the bubble immediately; Discord handles it via
+            // postAgentFiles() at end-of-turn.
+            payload = { type: 'agent_file', fromName: e.fromName, url: e.url, filename: e.filename, mime: e.mime, size: e.size, caption: e.caption };
+          } else if (e.type === 'mcp_call_start') {
+            payload = { type: 'tool_start', tool: e.tool };
+          } else if (e.type === 'mcp_call_done') {
+            payload = { type: 'tool_done', tool: e.tool };
+          }
+          if (!payload) return;
+          try { agentBus.emitAgent({ type: 'meta', sessionId, runId, event: payload }); } catch { /* best-effort */ }
           if (clientGone) return;
           try {
-            if (e.type === 'spawn') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn', agentName: e.event.agentName, agentId: e.event.agentId }) });
-            } else if (e.type === 'spawn_started') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_started', agentName: e.agentName, taskId: e.taskId }) });
-            } else if (e.type === 'spawn_chunk') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_chunk', agentName: e.agentName, content: e.content }) });
-            } else if (e.type === 'spawn_done') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_done', agentName: e.agentName, result: e.result }) });
-            } else if (e.type === 'plan') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'plan', steps: e.steps }) });
-            } else if (e.type === 'step_start') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'step_start', stepIndex: e.stepIndex, task: e.task, agentName: e.agentName }) });
-            } else if (e.type === 'step_chunk') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'step_chunk', stepIndex: e.stepIndex, agentName: e.agentName, content: e.content }) });
-            } else if (e.type === 'step_done') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'step_done', stepIndex: e.stepIndex, agentName: e.agentName }) });
-            } else if (e.type === 'merge_start') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'merge_start' }) });
-            } else if (e.type === 'spawn_eval') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'spawn_eval', task: e.task, shouldSpawn: e.shouldSpawn, benefit: e.benefit, reason: e.reason }) });
-            } else if (e.type === 'agent_message') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_message', fromName: e.fromName, toName: e.toName, preview: e.preview }) });
-            } else if (e.type === 'agent_task_assigned') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_task_assigned', fromName: e.fromName, toName: e.toName, title: e.title, taskId: e.taskId, executing: e.executing }) });
-            } else if (e.type === 'agent_image') {
-              // Agent-produced image (send_image_to_user tool). Live event so the
-              // image appears in the bubble before the next LLM token; the markdown
-              // tag returned by the tool gets persisted into messages.content for
-              // the reload path.
-              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_image', fromName: e.fromName, url: e.url, alt: e.alt, caption: e.caption, mime: e.mime }) });
-            } else if (e.type === 'agent_file') {
-              // Agent-produced file (send_document tool). Live event so the file
-              // card appears in the bubble immediately; Discord handles it via
-              // postAgentFiles() at end-of-turn.
-              await stream.writeSSE({ data: JSON.stringify({ type: 'agent_file', fromName: e.fromName, url: e.url, filename: e.filename, mime: e.mime, size: e.size, caption: e.caption }) });
-            } else if (e.type === 'mcp_call_start') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'tool_start', tool: e.tool }) });
-            } else if (e.type === 'mcp_call_done') {
-              await stream.writeSSE({ data: JSON.stringify({ type: 'tool_done', tool: e.tool }) });
-            }
+            await stream.writeSSE({ data: JSON.stringify(payload) });
           } catch { markGone(); /* stream closed */ }
         };
 
@@ -4401,8 +4409,14 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         // text via /api/chat/resume. The SSE write itself is best-effort.
         let finalText = '';
         const writeChunk = async (chunk: string) => {
+          const offset = finalText.length;
           finalText += chunk;
           try { appendPartialOutput(runId, chunk); } catch { /* best-effort */ }
+          // Live bus emit so resume connections / secondary tabs stream tokens
+          // in real time instead of freezing at their replay snapshot. The
+          // offset (partial_output length before this chunk) lets a resuming
+          // client drop chunks its snapshot already contained.
+          try { agentBus.emitAgent({ type: 'chunk', sessionId, runId, content: chunk, offset }); } catch { /* best-effort */ }
           if (clientGone) return;
           try {
             await stream.writeSSE({ data: JSON.stringify({ type: 'chunk', content: chunk }) });
@@ -4532,87 +4546,130 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       let clientGone = false;
       c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
 
-      // 1. Replay the run's identity + accumulated text.
-      try {
-        await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
-        await stream.writeSSE({ data: JSON.stringify({ type: 'run', runId: run.id, status: run.status }) });
-        if (run.partial_output) {
-          await stream.writeSSE({ data: JSON.stringify({ type: 'replay', content: run.partial_output }) });
+      // 1. Subscribe to the live bus BEFORE reading the replay snapshot so no
+      //    event can fall into the gap between the DB read and the
+      //    subscription. Events are buffered until the snapshot is written,
+      //    then flushed in order. Chunk events carry the partial_output
+      //    offset they were appended at, so anything already contained in
+      //    the snapshot is dropped instead of duplicated.
+      let replayLen    = 0;
+      let ready        = false;
+      let terminalSeen = false;
+      const buffered: AgentEvent[] = [];
+
+      const forward = (e: AgentEvent) => {
+        if (clientGone || terminalSeen) return;
+        let payload: unknown = e;
+        if (e.type === 'chunk') {
+          if (typeof e.offset === 'number' && e.offset < replayLen) return; // already in snapshot
+        } else if (e.type === 'meta') {
+          payload = e.event; // unwrap to the exact client-facing shape
+        } else if (e.type === 'thought_end') {
+          terminalSeen = true;
+          payload = e.signal === 'paused'
+            ? { type: 'paused', reason: e.reason ?? 'soft_cap' }
+            : e.signal === 'stopped'
+              ? { type: 'error', message: 'run ended (stopped)', status: 'stopped' }
+              : { type: 'done' };
+        } else if (e.type === 'error') {
+          terminalSeen = true;
+          payload = { type: 'error', message: e.message, status: 'error' };
         }
-      } catch {
-        return; // client already gone
-      }
-
-      // 2. If the run is already terminal, emit the final state and exit.
-      if (run.status === 'done') {
-        try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch {}
-        return;
-      }
-      if (run.status === 'error' || run.status === 'dropped' || run.status === 'stopped') {
         try {
-          await stream.writeSSE({
-            data: JSON.stringify({
-              type:    'error',
-              message: run.error_text ?? `run ended (${run.status})`,
-              status:  run.status,
-            }),
-          });
-        } catch {}
-        return;
-      }
-
-      // 3. Run is still 'running', 'detached', or 'paused' — subscribe to
-      //    live events for its sessionId and forward until thought_end fires.
-      //    NB: agentBus is process-local — clustered deployments would need a
-      //    different mechanism (Redis pubsub) but that's out of scope.
-      const onEvent = (e: AgentEvent) => {
-        if (clientGone) return;
-        // Filter to events for THIS session only.
-        if (e.sessionId !== sessionId) return;
-        try {
-          stream.writeSSE({ data: JSON.stringify(e) });
+          stream.writeSSE({ data: JSON.stringify(payload) });
         } catch {
           clientGone = true;
         }
       };
+
+      const onEvent = (e: AgentEvent) => {
+        if (e.sessionId !== sessionId) return; // events for THIS session only
+        if (!ready) { buffered.push(e); return; }
+        forward(e);
+      };
       agentBus.on('agent', onEvent);
 
-      // 4. Wait until the run terminates (or the client goes away). We poll
-      //    runs.status because the bus may miss a 'thought_end' if the agent
-      //    crashed; the DB is the source of truth.
-      const startedWaiting = Date.now();
-      const MAX_WAIT_MS = 30 * 60_000;  // 30 min absolute ceiling for one resume connection
-      while (!clientGone) {
-        await new Promise(r => setTimeout(r, 1500));
-        if (Date.now() - startedWaiting > MAX_WAIT_MS) break;
-        const fresh = findResumableRun(sessionId);
-        // If it's a NEWER run, we attached too early — bail; client should reconnect.
-        if (!fresh || fresh.id !== run.id) break;
-        if (fresh.status === 'done') {
-          if (!clientGone) {
-            try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch {}
+      try {
+        // 2. Replay the run's identity + accumulated text. Re-read the row
+        //    inside the subscription window — the copy fetched for the 404
+        //    check predates it.
+        const snap = findResumableRun(sessionId) ?? run;
+        replayLen = snap.partial_output?.length ?? 0;
+        try {
+          await stream.writeSSE({ data: JSON.stringify({ type: 'session', sessionId }) });
+          await stream.writeSSE({ data: JSON.stringify({ type: 'run', runId: snap.id, status: snap.status }) });
+          if (snap.partial_output) {
+            await stream.writeSSE({ data: JSON.stringify({ type: 'replay', content: snap.partial_output }) });
           }
-          break;
+        } catch {
+          return; // client already gone
         }
-        if (fresh.status === 'error' || fresh.status === 'dropped' || fresh.status === 'stopped') {
-          if (!clientGone) {
-            try {
-              await stream.writeSSE({
-                data: JSON.stringify({ type: 'error', message: fresh.error_text ?? `run ended (${fresh.status})`, status: fresh.status }),
-              });
-            } catch {}
-          }
-          break;
-        }
-        if (fresh.status === 'paused') {
-          if (!clientGone) {
-            try { await stream.writeSSE({ data: JSON.stringify({ type: 'paused', reason: 'soft_cap' }) }); } catch {}
-          }
-          break;
-        }
-      }
 
-      agentBus.off('agent', onEvent);
+        // 3. If the run is already terminal, emit the final state and exit.
+        if (snap.status === 'done') {
+          try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch {}
+          return;
+        }
+        if (snap.status === 'error' || snap.status === 'dropped' || snap.status === 'stopped') {
+          try {
+            await stream.writeSSE({
+              data: JSON.stringify({
+                type:    'error',
+                message: snap.error_text ?? `run ended (${snap.status})`,
+                status:  snap.status,
+              }),
+            });
+          } catch {}
+          return;
+        }
+
+        // 4. Run is still 'running', 'detached', or 'paused' — flush events
+        //    buffered during the replay, then forward live until a terminal
+        //    bus event (thought_end/error, emitted by endRun) arrives.
+        //    NB: agentBus is process-local — clustered deployments would need
+        //    a different mechanism (Redis pubsub) but that's out of scope.
+        for (const e of buffered) forward(e);
+        buffered.length = 0;
+        ready = true;
+
+        // 5. Poll runs.status as a BACKSTOP (the bus emit could be missed if
+        //    the process restarted mid-run and a sweeper finalized the row,
+        //    or under clustering); the DB is the source of truth.
+        const startedWaiting = Date.now();
+        const MAX_WAIT_MS = 30 * 60_000;  // 30 min absolute ceiling for one resume connection
+        while (!clientGone && !terminalSeen) {
+          await new Promise(r => setTimeout(r, 1500));
+          if (terminalSeen) break;
+          if (Date.now() - startedWaiting > MAX_WAIT_MS) break;
+          const fresh = findResumableRun(sessionId);
+          // If it's a NEWER run, we attached too early — bail; client should reconnect.
+          if (!fresh || fresh.id !== snap.id) break;
+          if (fresh.status === 'done') {
+            if (!clientGone) {
+              try { await stream.writeSSE({ data: JSON.stringify({ type: 'done' }) }); } catch {}
+            }
+            break;
+          }
+          if (fresh.status === 'error' || fresh.status === 'dropped' || fresh.status === 'stopped') {
+            if (!clientGone) {
+              try {
+                await stream.writeSSE({
+                  data: JSON.stringify({ type: 'error', message: fresh.error_text ?? `run ended (${fresh.status})`, status: fresh.status }),
+                });
+              } catch {}
+            }
+            break;
+          }
+          if (fresh.status === 'paused') {
+            if (!clientGone) {
+              try { await stream.writeSSE({ data: JSON.stringify({ type: 'paused', reason: 'soft_cap' }) }); } catch {}
+            }
+            break;
+          }
+        }
+      } finally {
+        agentBus.off('agent', onEvent);
+      }
     });
   });
 
