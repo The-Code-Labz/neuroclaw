@@ -34,6 +34,11 @@ const DEBOUNCE_MS = parseInt(process.env.SUBTASK_CONTINUATION_DEBOUNCE_MS ?? '40
 // Runaway guard: cap auto-continuations per session in a rolling window so a
 // continuation that itself spawns subtasks can't loop forever.
 const MAX_PER_WINDOW = parseInt(process.env.SUBTASK_CONTINUATION_MAX_PER_WINDOW ?? '4', 10);
+// Spin guard: once a session has fired this many continuations in the window,
+// switch the prompt to "wrap up now, stop spawning" so a flaky-tool loop (the
+// agent keeps re-spawning research that never returns a clean result) gets
+// forced to deliver its best answer instead of iterating. Must be < cap.
+const SPIN_GUARD_AFTER = parseInt(process.env.SUBTASK_CONTINUATION_SPIN_GUARD_AFTER ?? '2', 10);
 const WINDOW_MS = 10 * 60_000;
 // How far back to pull finished subtask outputs to feed the continuation.
 const RESULT_LOOKBACK_MIN = 15;
@@ -105,16 +110,22 @@ function recentSubtaskResults(sessionId: string): Array<{ title: string; status:
   }
 }
 
-function withinWindowCap(sessionId: string): boolean {
+/**
+ * Record this continuation against the session's rolling window and return its
+ * 1-based attempt number, or null if the per-window cap is exceeded (caller
+ * skips). The attempt number drives the spin guard: low = normal prompt,
+ * >= SPIN_GUARD_AFTER = "wrap up, stop spawning".
+ */
+function bumpWindowCount(sessionId: string): number | null {
   const now = Date.now();
   const rec = windowCounts.get(sessionId);
   if (!rec || now - rec.windowStart > WINDOW_MS) {
     windowCounts.set(sessionId, { count: 1, windowStart: now });
-    return true;
+    return 1;
   }
-  if (rec.count >= MAX_PER_WINDOW) return false;
+  if (rec.count >= MAX_PER_WINDOW) return null;
   rec.count++;
-  return true;
+  return rec.count;
 }
 
 function parseDeliveryTarget(run: RunRecord | null): { botId?: string; channelId: string; userId?: string } | null {
@@ -148,7 +159,8 @@ async function runContinuation(sessionId: string): Promise<void> {
   if (!agentRecord || agentRecord.status !== 'active') return;
   if (agentRecord.provider === 'mcp') return; // MCP agents proxy externally
 
-  if (!withinWindowCap(sessionId)) {
+  const attemptNo = bumpWindowCount(sessionId);
+  if (attemptNo === null) {
     logger.warn('subtask-continuation: window cap hit — not auto-continuing', { sessionId, maxPerWindow: MAX_PER_WINDOW });
     return;
   }
@@ -159,12 +171,24 @@ async function runContinuation(sessionId: string): Promise<void> {
     `Subtask ${i + 1} [${r.status}] "${r.title}":\n${r.output || '(no output)'}`,
   ).join('\n\n');
 
-  const continuationContext =
-    '[SUB-AGENTS FINISHED] The background sub-agent task(s) you delegated in this session have completed. ' +
-    'Their results are below. The user is waiting on these and has NOT sent a new message — proactively continue: ' +
-    'use these results to complete the original request and deliver the actual answer (not just an acknowledgement). ' +
-    'If a subtask was blocked or failed, work around it or say clearly what you need. Be concise.\n\n' +
-    '=== SUBTASK RESULTS ===\n' + resultsBlock;
+  // Spin guard: after repeated re-engagements in this window, stop inviting
+  // more research and force a best-effort delivery. This is the lever that
+  // breaks the flaky-tool loop (search/fetch returns nothing → agent keeps
+  // re-spawning) — exactly what the live Discord test exhibited.
+  const spinGuard = attemptNo >= SPIN_GUARD_AFTER;
+  const continuationContext = spinGuard
+    ? '[SUB-AGENTS FINISHED — WRAP UP NOW] You have already re-engaged on this goal several times in this session ' +
+      'and the research/sub-agent tools are clearly not getting you a clean result. STOP — do NOT call run_subtask ' +
+      'again. Deliver your best, complete answer to the user RIGHT NOW using the results below plus your own knowledge, ' +
+      'and be honest about any gaps or which tools failed. A confident best-effort answer is what the user wants; ' +
+      'more waiting or more searching is not. Be concise.\n\n' +
+      '=== SUBTASK RESULTS ===\n' + resultsBlock
+    : '[SUB-AGENTS FINISHED] The sub-agent task(s) you delegated in this session have completed — results below. ' +
+      'The user is waiting and has NOT sent a new message, so proactively DELIVER the actual answer now using these ' +
+      'results plus your own knowledge where they are thin. Prefer delivering a complete answer over launching more ' +
+      'research — only spawn another sub-agent if a specific, essential piece is genuinely missing AND a sub-agent can ' +
+      'realistically get it. Do not just acknowledge or say you are "working on it" — give the answer. Be concise.\n\n' +
+      '=== SUBTASK RESULTS ===\n' + resultsBlock;
 
   const continuationRunId = startRun({
     origin:            'subtask-continuation',
@@ -212,8 +236,8 @@ async function runContinuation(sessionId: string): Promise<void> {
   // second follow-up on top of this one.
   try { markRunDelivered(continuationRunId, 1); } catch { /* best-effort */ }
 
-  logHive('subtask_continuation', `proactive continuation fired (${results.length} subtask result(s))`, agentId, {
-    sessionId, continuationRunId, origin: sourceRun?.origin ?? 'unknown', resultCount: results.length,
+  logHive('subtask_continuation', `proactive continuation fired (attempt ${attemptNo}${spinGuard ? ', spin-guard: wrap-up' : ''}, ${results.length} result(s))`, agentId, {
+    sessionId, continuationRunId, origin: sourceRun?.origin ?? 'unknown', resultCount: results.length, attemptNo, spinGuard,
   });
   inFlight.delete(sessionId);
 }
