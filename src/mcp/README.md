@@ -5,7 +5,7 @@ Model Context Protocol client and server implementations.
 ## Overview
 
 NeuroClaw integrates with MCP (Model Context Protocol) in two ways:
-1. **As a client** — Connects to external MCP servers (NeuroVault, ResearchLM, etc.)
+1. **As a client** — Connects to external MCP servers (NeuroVault, InsightsLM, etc.)
 2. **As a server** — Exposes NeuroClaw tools via MCP for external clients
 
 ## Architecture
@@ -84,7 +84,6 @@ const server = createNeuroclawHttpMcpServer({
 | `MCP_ENABLED` | Enable MCP integrations |
 | `NEUROVAULT_MCP_URL` | NeuroVault server URL |
 | `NEUROVAULT_DEFAULT_VAULT` | Default vault name |
-| `RESEARCHLM_MCP_URL` | Optional ResearchLM server |
 | `INSIGHTSLM_MCP_URL` | Optional InsightsLM server |
 
 ## Protocol Support

@@ -8,7 +8,7 @@ import { rankScore, clamp01 } from './memory-scorer';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-export type RetrievalSource = 'sqlite' | 'vault' | 'researchlm' | 'insightslm';
+export type RetrievalSource = 'sqlite' | 'vault' | 'insightslm';
 
 export interface RetrievalHit {
   source:   RetrievalSource;
@@ -29,7 +29,6 @@ export interface RetrieveOptions {
   agentId?:  string | null;
   sessionId?: string | null;
   includeVault?:      boolean;  // default: config.mcp.enabled
-  includeResearchLM?: boolean;  // default: !!config.mcp.researchlmUrl
   includeInsightsLM?: boolean;  // default: !!config.mcp.insightslmUrl
 }
 
@@ -182,7 +181,7 @@ function inferTypeFromPath(p: string | undefined): string | undefined {
   }
 }
 
-// ── Source: ResearchLM / InsightsLM (best-effort, optional) ──────────────────
+// ── Source: InsightsLM (best-effort, optional) ───────────────────────────────
 // Fan-out is OFF unless the user names a tool that actually exists on the
 // configured server. We cache "tool not found" per (url, tool) so the warning
 // only fires once instead of every retrieve.
@@ -240,14 +239,12 @@ export async function retrieve(opts: RetrieveOptions): Promise<CategorizedRetrie
   // Only fan out to the optional knowledge MCPs when BOTH the URL and the
   // search-tool name are configured. Without a tool name we have no way to
   // know what to call, so silent-skip is correct.
-  const includeResearchLM = opts.includeResearchLM ?? !!(config.mcp.researchlmUrl && config.mcp.researchlmSearchTool);
   const includeInsightsLM = opts.includeInsightsLM ?? !!(config.mcp.insightslmUrl && config.mcp.insightslmSearchTool);
 
   const tasks: Promise<RetrievalHit[]>[] = [
     searchSqlite(opts.query, limit),
   ];
   if (includeVault)      tasks.push(searchVault(opts.query, limit));
-  if (includeResearchLM) tasks.push(searchExternalMcp(config.mcp.researchlmUrl, config.mcp.researchlmSearchTool, opts.query, limit, 'researchlm'));
   if (includeInsightsLM) tasks.push(searchExternalMcp(config.mcp.insightslmUrl, config.mcp.insightslmSearchTool, opts.query, limit, 'insightslm'));
 
   const groups = await Promise.all(tasks);

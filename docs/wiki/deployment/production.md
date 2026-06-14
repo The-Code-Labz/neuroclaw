@@ -180,7 +180,7 @@ NeuroClaw is designed for single-node deployment. For higher loads:
 
 2. **Concurrency** — Tune `CLAUDE_CONCURRENCY_LIMIT` and `VOIDAI_CONCURRENCY_LIMIT` for your API quotas.
 
-3. **MCP servers** — Run external MCP servers (NeuroVault, ResearchLM) on separate processes/machines.
+3. **MCP servers** — Run external MCP servers (NeuroVault, InsightsLM) on separate processes/machines.
 
 4. **Database** — SQLite handles most workloads. For very high write volumes, consider periodic vacuuming:
    ```bash

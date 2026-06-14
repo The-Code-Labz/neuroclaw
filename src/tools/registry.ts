@@ -256,7 +256,7 @@ export const registry: ToolDef[] = [
     name:            'search_memory',
     core:            true,
     externalSurface: true,
-    description: 'Search across memory_index + NeuroVault (and ResearchLM if configured). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
+    description: 'Search across memory_index + NeuroVault. Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
     schema:      S.searchMemorySchema,
     shape:       S.searchMemoryShape,
     gate:        gateMcp,
