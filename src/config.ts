@@ -631,6 +631,14 @@ export const config = {
       token:     process.env.BROWSERLESS_TOKEN?.trim() ?? '',
       timeoutMs: parseInt(process.env.BROWSERLESS_TIMEOUT_MS ?? '60000', 10),
       enabled:   !!(process.env.BROWSERLESS_URL?.trim() && process.env.BROWSERLESS_TOKEN?.trim()),
+      // Optional upstream proxy for the headless Chromium. Set to a residential
+      // SOCKS5/HTTP proxy (e.g. socks5://100.x.x.x:1080 over NetBird) to escape
+      // the datacenter-IP bot-walls (Cloudflare "Just a moment", etc.) that
+      // block direct fetches. NOTE: Chromium cannot authenticate to a SOCKS5
+      // proxy — the proxy MUST be no-auth (gate access at the network layer,
+      // e.g. bind to the NetBird interface only). Applied per-request via
+      // Browserless's `launch` query param. Empty = no proxy (direct).
+      proxyUrl:  process.env.BROWSERLESS_PROXY_URL?.trim() ?? '',
     };
   },
   get providerHealth() {
