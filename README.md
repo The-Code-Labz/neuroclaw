@@ -158,10 +158,9 @@ systemctl disable neuroclaw-dashboard
 | `CLAUDE_RETRY_MAX` | No | `2` | Max retries on 429 |
 | `CLAUDE_RETRY_BASE_MS` | No | `3000` | Exponential-backoff base for 429 retries |
 | `ANTHROPIC_API_KEY` | Conditional | — | Required only when `CLAUDE_BACKEND=anthropic-api` |
-| `MCP_ENABLED` | No | `false` | Master switch for MCP integrations (NeuroVault / InsightsLM) |
+| `MCP_ENABLED` | No | `false` | Master switch for MCP integrations (NeuroVault) |
 | `NEUROVAULT_MCP_URL` | When MCP_ENABLED | — | Streamable-HTTP MCP endpoint for NeuroVault |
 | `NEUROVAULT_DEFAULT_VAULT` | No | `neuroclaw` | Vault NAME (resolved to UUID at runtime via `list_vaults`) |
-| `INSIGHTSLM_MCP_URL` | No | — | Optional InsightsLM MCP endpoint |
 | `DREAM_ENABLED` | No | `false` | Nightly memory consolidation cycle (P3) |
 | `DREAM_RUN_TIME` | No | `03:00` | Local-clock HH:MM to run the dream cycle |
 | `DREAM_LOOKBACK_HOURS` | No | `24` | Hours of session history to consolidate |
@@ -507,7 +506,7 @@ memory_index(id, type, title, summary, tags, importance, salience,
              created_at, last_accessed)
 ```
 
-Helpers: `indexMemory()`, `searchMemoryIndex()`, `listMemoryIndex()`, `touchMemoryAccess()`, `attachVaultNote()` in `src/memory/memory-service.ts`. The retriever (`src/memory/memory-retriever.ts`) currently runs SQLite-only; vault and InsightsLM fan-out are scheduled for P2.
+Helpers: `indexMemory()`, `searchMemoryIndex()`, `listMemoryIndex()`, `touchMemoryAccess()`, `attachVaultNote()` in `src/memory/memory-service.ts`. The retriever (`src/memory/memory-retriever.ts`) currently runs SQLite-only; vault fan-out is scheduled for P2.
 
 ### Status
 
@@ -564,7 +563,7 @@ EXTRACTOR (LLM)        →  classifies into episodic | semantic | procedural | p
   ↓                       scores 5 importance components, drops if score < threshold
 WRITE PIPELINE         →  dedupe (title+type+agent within 7d) → indexMemory() → vault mirror
   ↓                       per-session and per-hour vault caps; over cap stays local-only
-RETRIEVER (fan-out)    →  SQLite memory_index ∪ Vault MCP ∪ InsightsLM, ranked
+RETRIEVER (fan-out)    →  SQLite memory_index ∪ Vault MCP, ranked
   ↓                       categorized → { memory, procedures, insights, preferences }
 PRE-INJECTION          →  top-N relevant memories grouped + cited into every system prompt
                           → reaches all SDKs (OpenAI / Anthropic API / Claude CLI)
@@ -857,7 +856,7 @@ Reports the active Claude backend, binary path/version, OAuth/API-key auth sourc
 |---|---|
 | `memory_index INSERT` | SQLite write helper |
 | `searchMemoryIndex direct hit` | Direct SQLite LIKE search |
-| `retrieve() fan-out` | Merged ranking across SQLite + Vault MCP + (optional) InsightsLM |
+| `retrieve() fan-out` | Merged ranking across SQLite + Vault MCP |
 | `buildMemoryContextBlock` | Pre-injection block format & length |
 | `vault write (MCP)` | NeuroVault `create_file` round-trip |
 | `vault search` | NeuroVault `search_vault` returns the just-written note |
@@ -1324,7 +1323,7 @@ NeuroClaw is built to *absorb* memory / agent / RAG / channel patterns from what
 **Memory Intelligence**
 - **Auto-extractor** — every assistant turn ≥200 chars runs an LLM-backed classifier into `episodic` / `semantic` / `procedural` / `preference` / `insight`, with a 5-component importance score. Drops below `MEMORY_IMPORTANCE_THRESHOLD` or when not "memorable."
 - **Write pipeline** — dedupe (title+type+agent within 7d) → `memory_index` → vault mirror; per-session and per-hour caps with no data loss (over-cap stays in SQLite).
-- **Retriever fan-out** — SQLite + Vault MCP + optional InsightsLM merged, dedup'd, ranked by `salience × decay × 0.6 + importance × 0.4` (14d half-life decay).
+- **Retriever fan-out** — SQLite + Vault MCP merged, dedup'd, ranked by `salience × decay × 0.6 + importance × 0.4` (14d half-life decay).
 - **Memory pre-injection** — every chat turn gets the top-N relevant memories pasted into the system prompt before the model sees the user message. Works on every backend including Claude CLI.
 - **Auto context compaction** — at 30 turns / 8k tokens, prior turns are summarized via LLM, persisted as a `session_summary` memory, and replaced in-place with summary + relevant memories.
 - **Memory tab on dashboard v1** — full `memory_index` viewer with importance/salience badges, vault path, type filter, recent extraction events feed.
@@ -1516,7 +1515,6 @@ Right now option B is enough — you can attach `deploy-checklist` to your DevOp
 | Memory evolution | Mostly stubbed (`memory-consolidator.ts`) | Salience decay scheduler, semantic dedupe (currently title+type+agent within 7d), promotion of repeating episodic→procedural after 3+ recurrences |
 | PARA Map page (real wiring) | Backend ready; v2 page still mock | `areas` table + `agent.area_id` + CRUD endpoints all live. The 412-line `page-para.jsx` was never rewritten to consume `NC_DATA.AREAS` — ~2 hour rewrite |
 | Settings tab → real config edit | Read-only via "Live .env" tab | Tabs 1-8 still display mock toggles. Wiring each setting through to a write endpoint is per-tab work, ~30 min each |
-| InsightsLM tool wiring | URL set in `.env` but tool name mismatch | Live `/api/memory/hive` shows the warn; need to either remove the URL or update the retriever's tool name to match what the server exposes |
 | v1 → v2 dashboard cutover | Both alive | Once you've used v2 for a few sessions and feel good about it: rename routes (D7) and delete v1 |
 
 ### Already-planned expansions

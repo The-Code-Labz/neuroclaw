@@ -89,12 +89,6 @@ export const config = {
       enabled:               process.env.MCP_ENABLED === 'true',
       neurovaultUrl:         process.env.NEUROVAULT_MCP_URL?.trim() ?? '',
       neurovaultDefaultVault:process.env.NEUROVAULT_DEFAULT_VAULT?.trim() || 'neuroclaw',
-      insightslmUrl:         process.env.INSIGHTSLM_MCP_URL?.trim() ?? '',
-      // The fan-out tool name is configurable per-server. Default to '' which
-      // means: skip the fan-out entirely. Set explicitly when you've confirmed
-      // the live server actually exposes that tool. Common choice:
-      //   InsightsLM: 'insightslm_search_sources' or whatever your server exposes
-      insightslmSearchTool:  process.env.INSIGHTSLM_SEARCH_TOOL?.trim() ?? '',
       // Wall-clock cap (ms) on a single agent__<name> MCP delegation call. The
       // MCP client's own 300s ceiling covers slow image gen, but when an agent
       // delegates to another agent mid-turn a wedged server would otherwise

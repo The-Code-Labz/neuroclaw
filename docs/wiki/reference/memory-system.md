@@ -72,7 +72,6 @@ Pre-injection means every agent — regardless of provider or backend — gets b
   - Pass 2 (lexical): FTS5 full-text search with BM25 ranking blended with salience and importance signals. Falls back to a `LIKE %query%` scan when FTS5 is unavailable or returns nothing.
   - Hits from both passes are merged; lexical-only rows are appended after vector hits.
 - **NeuroVault** — Full-text search via the `search_vault` MCP tool, when `MCP_ENABLED=true` and `NEUROVAULT_MCP_URL` is set.
-- **InsightsLM** — Optional fan-out to an external knowledge MCP when `INSIGHTSLM_MCP_URL` and `INSIGHTSLM_SEARCH_TOOL` are both set.
 
 Salience decays over time with a ~14-day half-life (`timeDecayMultiplier()` in the scorer). Every retrieval hit bumps `last_accessed` on the SQLite row, which resets the decay clock.
 
@@ -175,8 +174,6 @@ All endpoints require the `?token=` query parameter or `x-dashboard-token` heade
 | `MCP_ENABLED` | `false` | Enables NeuroVault and other MCP integrations. |
 | `NEUROVAULT_MCP_URL` | — | URL of the NeuroVault MCP server. |
 | `NEUROVAULT_DEFAULT_VAULT` | `neuroclaw` | Vault name to write to when no vault is specified. |
-| `INSIGHTSLM_MCP_URL` | — | Optional InsightsLM MCP server URL for retrieval fan-out. |
-| `INSIGHTSLM_SEARCH_TOOL` | — | Tool name to call on the InsightsLM server. |
 | `COMPACT_ENABLED` | `true` | Enable automatic context compaction. |
 | `COMPACT_TOKEN_THRESHOLD` | `8000` | Estimated token count that triggers compaction. |
 | `COMPACT_TURN_THRESHOLD` | `30` | Turn count that triggers compaction (either threshold fires compaction). |

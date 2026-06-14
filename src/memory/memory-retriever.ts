@@ -1,6 +1,5 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { callTool } from '../mcp/mcp-client';
 import { searchMemoryIndex, touchMemoryAccess, listEmbeddedMemoryIndex, type MemoryIndexRow } from './memory-service';
 import { embedText, unpackVector, cosine } from './embeddings';
 import { vaultSearch } from './vault-client';
@@ -8,7 +7,7 @@ import { rankScore, clamp01 } from './memory-scorer';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-export type RetrievalSource = 'sqlite' | 'vault' | 'insightslm';
+export type RetrievalSource = 'sqlite' | 'vault';
 
 export interface RetrievalHit {
   source:   RetrievalSource;
@@ -29,7 +28,6 @@ export interface RetrieveOptions {
   agentId?:  string | null;
   sessionId?: string | null;
   includeVault?:      boolean;  // default: config.mcp.enabled
-  includeInsightsLM?: boolean;  // default: !!config.mcp.insightslmUrl
 }
 
 export interface CategorizedRetrieval {
@@ -181,71 +179,16 @@ function inferTypeFromPath(p: string | undefined): string | undefined {
   }
 }
 
-// ── Source: InsightsLM (best-effort, optional) ───────────────────────────────
-// Fan-out is OFF unless the user names a tool that actually exists on the
-// configured server. We cache "tool not found" per (url, tool) so the warning
-// only fires once instead of every retrieve.
-
-const toolNotFoundCache = new Set<string>();
-
-async function searchExternalMcp(url: string, toolName: string | '', query: string, limit: number, source: RetrievalSource): Promise<RetrievalHit[]> {
-  if (!url || !toolName) return [];                 // not configured
-  const key = `${url}::${toolName}`;
-  if (toolNotFoundCache.has(key)) return [];        // already known broken — silent skip
-
-  try {
-    // We send several common arg shapes so the same setting works for
-    // search-shaped tools (`{ query, limit }`), QA-shaped tools (`{ q }`),
-    // and rag_chat-shaped tools (`{ message, notebook_id? }`).
-    const result = await callTool(url, toolName, { query, q: query, message: query, limit });
-    if (!result) return [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const items: any[] = Array.isArray(result) ? result :
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (Array.isArray((result as any).results) ? (result as any).results :
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (Array.isArray((result as any).items) ? (result as any).items :
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (Array.isArray((result as any).sources) ? (result as any).sources :
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (Array.isArray((result as any).matches) ? (result as any).matches : []))));
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return items.slice(0, limit).map((item: any): RetrievalHit => ({
-      source,
-      type:    String(item?.type ?? 'reference'),
-      title:   String(item?.title ?? item?.name ?? item?.heading ?? 'untitled').slice(0, 120),
-      summary: String(item?.summary ?? item?.snippet ?? item?.text ?? item?.content ?? '').slice(0, 400),
-      score:   clamp01(typeof item?.score === 'number' ? item.score : 0.5),
-      raw:     item,
-    }));
-  } catch (err) {
-    const msg = (err as Error).message;
-    // Permanently disable on "Tool not found" so every retrieve doesn't spam.
-    if (/Tool not found/i.test(msg) || /-32601/.test(msg) || /-32603/.test(msg)) {
-      toolNotFoundCache.add(key);
-      logger.warn(`memory-retriever: ${source} tool '${toolName}' not found on server — fan-out disabled until restart`, { url });
-    } else {
-      logger.warn(`memory-retriever: ${source} search failed`, { error: msg });
-    }
-    return [];
-  }
-}
-
 // ── Public retrieve() ────────────────────────────────────────────────────────
 
 export async function retrieve(opts: RetrieveOptions): Promise<CategorizedRetrieval> {
   const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
-  const includeVault      = opts.includeVault      ?? config.mcp.enabled;
-  // Only fan out to the optional knowledge MCPs when BOTH the URL and the
-  // search-tool name are configured. Without a tool name we have no way to
-  // know what to call, so silent-skip is correct.
-  const includeInsightsLM = opts.includeInsightsLM ?? !!(config.mcp.insightslmUrl && config.mcp.insightslmSearchTool);
+  const includeVault = opts.includeVault ?? config.mcp.enabled;
 
   const tasks: Promise<RetrievalHit[]>[] = [
     searchSqlite(opts.query, limit),
   ];
-  if (includeVault)      tasks.push(searchVault(opts.query, limit));
-  if (includeInsightsLM) tasks.push(searchExternalMcp(config.mcp.insightslmUrl, config.mcp.insightslmSearchTool, opts.query, limit, 'insightslm'));
+  if (includeVault) tasks.push(searchVault(opts.query, limit));
 
   const groups = await Promise.all(tasks);
   const merged: RetrievalHit[] = ([] as RetrievalHit[]).concat(...groups);
