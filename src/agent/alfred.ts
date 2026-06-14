@@ -6,6 +6,7 @@ import type {
 } from 'openai/resources';
 import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
+import { RESEARCH_DISCIPLINE } from './prompt-fragments';
 import { getClient } from './openai-client';
 import { getOllamaClient } from './ollama-client';
 import { getOpenRouterClient } from './openrouter-client';
@@ -682,6 +683,7 @@ async function chatStreamOpenAI(
     if (secretsBlock) stable += secretsBlock;
 
     stable += TURN_CONTEXT_FRAMING;
+    stable += RESEARCH_DISCIPLINE;
     applyStablePrompt(history, sessionId, agentId, stable);
   }
 
@@ -1867,7 +1869,7 @@ async function chatStreamPlainOpenAI(
   // WS1: persona is the stable prefix (replaced only on content-hash change so
   // provider prompt caches stay warm); per-message memory recall rides the
   // latest user message as turn-context instead of mutating the system prompt.
-  applyStablePrompt(history, sessionId, agentId, persona + TURN_CONTEXT_FRAMING);
+  applyStablePrompt(history, sessionId, agentId, persona + TURN_CONTEXT_FRAMING + RESEARCH_DISCIPLINE);
   while (history.length > 1 && history[history.length - 1].role === 'user') history.pop();
   // Native multi-modal: when the route resolved vision_mode='native', images
   // arrive as data-URI attachments — send them as image_url content parts so the

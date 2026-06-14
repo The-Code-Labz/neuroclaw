@@ -8,6 +8,7 @@
 //   3. taskEvents emitter → SSE stream → dashboard
 
 import { randomUUID } from 'crypto';
+import { RESEARCH_DISCIPLINE } from '../agent/prompt-fragments';
 import { getDb, createAgentMessage, getAgentById } from '../db';
 import { logHive }    from './hive-mind';
 import { taskEvents } from './background-tasks';
@@ -114,10 +115,10 @@ function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: 
     '\n\nTOOLS: You have the same tool surface as a main agent. Use `search_tools(query)` to find a capability, ' +
     '`get_tool_schema(name)` to inspect its parameters, then `call_tool(name, args)` to invoke it. This reaches the full ' +
     'registry, the MCP research servers (web_search, browserless_fetch, perplexity, crawl4ai, deep_research, web_research, ' +
-    'browser_agent, etc.), and skills. PREFER a real research tool over guessing — if one search tool returns junk or times ' +
-    'out, try another (e.g. perplexity / crawl4ai / deep_research) before falling back to your own knowledge. You may NOT ' +
+    'browser_agent, etc.), and skills. You may NOT ' +
     'write files, run shell, spawn further sub-agents, delegate to other agents, or take external (Composio) actions — those ' +
-    'are blocked; return your result as text and the parent agent performs any writes or actions.';
+    'are blocked; return your result as text and the parent agent performs any writes or actions.' +
+    RESEARCH_DISCIPLINE;
   const note = bashAllowed
     ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.' + toolNote
     : '\n\nNOTE: You are a sub-agent. You cannot write to disk or run shell commands. OUTPUT CONTRACT for code tasks: return complete file content in fenced code blocks annotated with the target path (e.g. ```typescript src/foo.ts\n...\n```), stacked for multiple files — the parent applies them. For research/analysis tasks, return the actual findings/answer as text.' + toolNote;
