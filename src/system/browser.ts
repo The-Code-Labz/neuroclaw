@@ -90,3 +90,63 @@ export async function browserlessRequest(
     return raw;
   }
 }
+
+export interface WebResult { title: string; url: string; snippet: string; engine: string }
+
+/**
+ * Last-resort web search for hosts on a blocked datacenter IP. SearXNG's
+ * scraper engines (google/bing/brave/ddg/startpage) get CAPTCHA'd or
+ * rate-limited from such IPs, but Bing's *HTML results page* rendered through
+ * a real headless Chromium is not challenged. We drive Browserless's
+ * `/function` endpoint to load bing.com/search, wait for the organic results,
+ * and extract {title,url,snippet} — decoding Bing's `ck/a` redirect links back
+ * to the real destination URL. Returns [] (never throws) so the caller can
+ * treat it as a best-effort tier. Requires config.browser.enabled.
+ */
+export async function bingSearchViaBrowser(query: string, maxResults = 8): Promise<WebResult[]> {
+  if (!config.browser.enabled) return [];
+  const target = `https://www.bing.com/search?q=${encodeURIComponent(query)}`;
+  // ES-module body (Browserless /function runs code as ESM). Retries internally
+  // because Bing intermittently serves an empty layout to automated browsers.
+  const code = `export default async function ({page, context}) {
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36');
+    let rows = [];
+    for (let attempt = 0; attempt < 3 && rows.length === 0; attempt++) {
+      await page.goto(context.url + (attempt ? '&_r=' + attempt : ''), {waitUntil: 'domcontentloaded', timeout: 25000});
+      await page.waitForSelector('li.b_algo h2 a', {timeout: 8000}).catch(()=>{});
+      await new Promise(r => setTimeout(r, 800));
+      rows = await page.$$eval('li.b_algo', els => els.slice(0, 12).map(el => {
+        const a = el.querySelector('h2 a'); if (!a) return null;
+        let url = a.href;
+        try {
+          if (url.includes('/ck/a')) {
+            const u = new URL(url).searchParams.get('u');
+            if (u && u.length > 2) url = decodeURIComponent(escape(atob(u.slice(2).replace(/-/g, '+').replace(/_/g, '/'))));
+          }
+        } catch (e) { /* keep redirect url */ }
+        const sn = el.querySelector('.b_lineclamp2,.b_lineclamp3,.b_lineclamp4,.b_caption p,.b_algoSlug,p');
+        return { title: (a.textContent || '').trim(), url, snippet: sn ? (sn.textContent || '').trim().slice(0, 300) : '' };
+      }).filter(r => r && r.title && r.url && !r.url.includes('/ck/a')));
+    }
+    return { data: rows, type: 'application/json' };
+  }`;
+
+  // One outer retry too: a cold Browserless container can 400 the first call.
+  for (let i = 0; i < 2; i++) {
+    try {
+      const resp = await browserlessRequest('/function', { code, context: { url: target } }, { responseType: 'json', timeoutMs: 60000 });
+      const data = resp && typeof resp === 'object' && 'data' in (resp as Record<string, unknown>)
+        ? (resp as Record<string, unknown>).data
+        : resp;
+      if (Array.isArray(data) && data.length > 0) {
+        return (data as Array<Record<string, string>>).slice(0, maxResults).map(r => ({
+          title: r.title ?? '', url: r.url ?? '', snippet: r.snippet ?? '', engine: 'bing-browser',
+        }));
+      }
+      if (Array.isArray(data)) return []; // valid empty result — don't retry
+    } catch (err) {
+      logger.warn('bingSearchViaBrowser attempt failed', { attempt: i, error: (err as Error).message });
+    }
+  }
+  return [];
+}

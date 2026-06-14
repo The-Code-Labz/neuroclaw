@@ -653,6 +653,18 @@ export const config = {
       pollMinutes:             parseInt(process.env.PROVIDER_HEALTH_POLL_MINUTES ?? '15', 10),
     };
   },
+  get brave() {
+    // Brave Search API — datacenter-resilient JSON web search. Used as the
+    // PRIMARY backend for web_search when a key is present; the SearXNG +
+    // headless-browser ladder remains the fallback. Free tier: 2k queries/mo.
+    const apiKey = process.env.BRAVE_SEARCH_API_KEY?.trim() ?? '';
+    return {
+      apiKey,
+      enabled:   !!apiKey,
+      baseUrl:   process.env.BRAVE_SEARCH_BASE_URL?.trim() || 'https://api.search.brave.com/res/v1',
+      timeoutMs: parseInt(process.env.BRAVE_SEARCH_TIMEOUT_MS ?? '15000', 10),
+    };
+  },
   get searxng() {
     return {
       // NeuroClaw SearXNG metasearch instance — backs the first-class web_search
@@ -663,8 +675,11 @@ export const config = {
       timeoutMs: parseInt(process.env.SEARXNG_TIMEOUT_MS ?? '20000', 10),
       // When a general-category search returns zero results (the default engine
       // set — brave/ddg/startpage — is frequently blocked from datacenter IPs),
-      // retry once pinned to these engines. bing is verified reachable.
-      fallbackEngines: process.env.SEARXNG_FALLBACK_ENGINES?.trim() || 'bing',
+      // retry once pinned to these engines. Reachability is time-varying, so we
+      // fan out across several known-survivable engines instead of betting on a
+      // single one (bing alone times out intermittently).
+      fallbackEngines: process.env.SEARXNG_FALLBACK_ENGINES?.trim()
+        || 'bing,google,brave,duckduckgo,mojeek,wikipedia,stackoverflow',
     };
   },
   get composio() {

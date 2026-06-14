@@ -59,7 +59,8 @@ import {
 } from '../system/background-tasks';
 import { bashRun, fsRead, fsWrite, fsList, fsSearch, checkFsBoundary } from '../system/exec-tools';
 import { listAccessible } from '../broker/agentSecrets';
-import { browserlessRequest } from '../system/browser';
+import { browserlessRequest, bingSearchViaBrowser } from '../system/browser';
+import { braveSearch } from '../system/brave-search';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
@@ -1658,6 +1659,24 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       };
 
       try {
+        // Tier 0 (primary, when keyed): Brave Search API — an official JSON
+        // endpoint that isn't bot-challenged from datacenter IPs, unlike the
+        // SearXNG scraper engines below. Falls through to the SearXNG +
+        // headless-browser ladder on error or empty result.
+        if (config.brave.enabled && ['general', 'news', 'it', 'science'].includes(category)) {
+          try {
+            const braveRows = await braveSearch(args.query, { count: maxResults, timeRange: args.time_range });
+            if (braveRows.length > 0) {
+              logHive('web_search', `registry: web_search "${args.query.slice(0, 80)}"`, ctx.agentId ?? undefined, {
+                query: args.query, category, count: braveRows.length, engine: 'brave-api',
+              });
+              return { ok: true, query: args.query, category, count: braveRows.length, results: braveRows };
+            }
+          } catch (err) {
+            logger.warn('web_search: Brave primary failed, falling back to SearXNG', { error: (err as Error).message });
+          }
+        }
+
         let data = await doSearch();
         let usedFallback = false;
         // The default general engine set (brave/ddg/startpage/…) is frequently
@@ -1669,7 +1688,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         }
 
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const results = (data.results ?? []).slice(0, maxResults).map((r: any) => ({
+        let results = (data.results ?? []).slice(0, maxResults).map((r: any) => ({
           title:   r.title ?? '',
           url:     r.url ?? '',
           snippet: typeof r.content === 'string' ? r.content.slice(0, 300) : '',
@@ -1677,18 +1696,29 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
           ...(r.publishedDate ? { published: r.publishedDate } : {}),
         }));
 
+        // Final tier: when SearXNG's whole engine set is blocked (every engine
+        // CAPTCHA'd/timed-out → 0 results), drive a real headless Chromium over
+        // Bing's HTML results page, which is not bot-challenged from the same IP.
+        // Only for general queries, and only when Browserless is configured.
+        let usedBrowserFallback = false;
+        if (results.length === 0 && category === 'general' && config.browser.enabled) {
+          const browserRows = await bingSearchViaBrowser(args.query, maxResults);
+          if (browserRows.length > 0) { results = browserRows; usedBrowserFallback = true; }
+        }
+
         const out: Record<string, unknown> = { ok: true, query: args.query, category, count: results.length, results };
         if (Array.isArray(data.answers) && data.answers.length > 0)         out.answers     = data.answers.slice(0, 3);
         if (Array.isArray(data.suggestions) && data.suggestions.length > 0) out.suggestions = data.suggestions.slice(0, 5);
-        if (usedFallback) out.note = `default engines returned nothing; retried with engines=${fallbackEngines}`;
+        if (usedBrowserFallback) out.note = 'SearXNG engines were all blocked; results come from Bing via headless browser';
+        else if (usedFallback) out.note = `default engines returned nothing; retried with engines=${fallbackEngines}`;
         if (results.length === 0) {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const dead = (data.unresponsive_engines ?? []).map((e: any) => (Array.isArray(e) ? e.join(':') : String(e)));
-          out.note = `no results${dead.length > 0 ? ` — unresponsive engines: ${dead.join(', ')}` : ''}. Try category="it"/"science"/"news" or different keywords.`;
+          out.note = `no results${dead.length > 0 ? ` — unresponsive engines: ${dead.join(', ')}` : ''}. Try category="it"/"science"/"news", different keywords, or browserless_fetch on a known source URL.`;
         }
 
         logHive('web_search', `registry: web_search "${args.query.slice(0, 80)}"`, ctx.agentId ?? undefined, {
-          query: args.query, category, count: results.length, usedFallback,
+          query: args.query, category, count: results.length, usedFallback, usedBrowserFallback,
         });
         return out;
       } catch (err) {
@@ -1838,16 +1868,21 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'browserless_run_js',
-    description: 'Run an arbitrary async Puppeteer script against a loaded page via Browserless. The page is navigated to `url` with networkidle2, then `script` runs with `page` and `context` in scope. Use `await page.$eval(selector, el => el.innerText)` to extract DOM data, `return ...` to return JSON. Use when browserless_fetch + readability is not enough for complex site-specific scraping.',
+    description: 'Run an arbitrary async Puppeteer script against a loaded page via Browserless. The page is navigated to `url` (waitUntil domcontentloaded), then `script` runs with `page` and `context` in scope. For content that loads late, `await page.waitForSelector(...)` inside your script. Use `await page.$eval(selector, el => el.innerText)` to extract DOM data, `return ...` to return JSON. Use when browserless_fetch + readability is not enough for complex site-specific scraping.',
     schema:      S.browserlessRunJsSchema,
     shape:       S.browserlessRunJsShape,
     gate:        gateBrowser,
     handler: async (args, ctx) => {
       try {
-        const wrapped = `module.exports = async ({page, context}) => {
-  await page.goto(context.url, {waitUntil: 'networkidle2'});
+        // Browserless's /function endpoint runs the code as an ES module —
+        // `module.exports` throws "module is not defined". Use `export default`.
+        // `domcontentloaded` (not networkidle2) avoids hard timeouts on modern
+        // sites that never go network-idle (ads/telemetry keep sockets open);
+        // scripts that need late content should `await page.waitForSelector(...)`.
+        const wrapped = `export default async function ({page, context}) {
+  await page.goto(context.url, {waitUntil: 'domcontentloaded'});
   ${args.script}
-};`;
+}`;
         const resp = await browserlessRequest('/function', {
           code:    wrapped,
           context: { url: args.url },
