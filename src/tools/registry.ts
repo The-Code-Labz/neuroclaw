@@ -1736,7 +1736,13 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   // HTML, PDFs, and DOM scraping — not for finding information via a search engine.
   {
     name:        'browserless_fetch',
-    description: 'Render a web page through a hosted Chromium (Browserless) and return the post-JS HTML. Use this — NOT web_search — when you need the actual rendered page content, article text, or a screenshot of a specific URL. Works for SPAs. Set include_main_text=true for article extraction via @mozilla/readability. Set include_screenshot=true for a base64 JPEG of the full page.',
+    // core:true — surfaced upfront alongside web_search so every agent sees the
+    // "open and read a specific URL" capability without needing search_tools to
+    // discover it. Agents were falsely telling users "no browser tool available"
+    // because this was discovery-only. gateBrowser still hides it when
+    // Browserless is unconfigured (visibleCoreTools filters by gate).
+    core:        true,
+    description: 'Render a web page through a hosted Chromium (Browserless) and return the post-JS HTML. Use this — NOT web_search — when you need the actual rendered page content, article text, or a screenshot of a specific URL. Works for SPAs. Set include_main_text=true for article extraction via @mozilla/readability. Set include_screenshot=true for a base64 JPEG of the full page. NOTE: some sites (Cloudflare-protected wikis, aggressive bot-walls) block datacenter IPs and return a challenge/near-empty page — if the result looks like "Just a moment" or is suspiciously tiny, fall back to web_search snippets or perplexity_search for the data.',
     schema:      S.browserlessFetchSchema,
     shape:       S.browserlessFetchShape,
     gate:        gateBrowser,
