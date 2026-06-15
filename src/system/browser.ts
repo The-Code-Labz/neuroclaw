@@ -19,6 +19,11 @@ export interface BrowserlessOpts {
   responseType?: 'json' | 'text' | 'binary';
   /** Optional override for the per-request timeout in ms. */
   timeoutMs?:    number;
+  /** Route this request's Chromium through config.browser.proxyUrl (residential
+   *  egress to escape datacenter bot-walls). Opt-in per call — NOT global —
+   *  because the proxy path is slow; callers use it only as a fallback when a
+   *  direct fetch is blocked. No-op when no proxyUrl is configured. */
+  useProxy?:     boolean;
 }
 
 export type BrowserlessResult = string | Buffer | Record<string, unknown> | unknown[];
@@ -40,13 +45,15 @@ export async function browserlessRequest(
   const base = config.browser.url.replace(/\/+$/, '');
   let url    = `${base}${path.startsWith('/') ? path : '/' + path}?token=${encodeURIComponent(config.browser.token)}`;
 
-  // Route the headless Chromium through an upstream proxy when configured, so
-  // fetches leave from a residential IP and clear the Cloudflare/bot-walls that
-  // block this server's datacenter IP. Browserless honours Chromium launch
-  // flags via the `launch` query param (verified: a dead proxy yields
-  // net::ERR_PROXY_CONNECTION_FAILED). The proxy must be no-auth — Chromium
-  // can't authenticate SOCKS5.
-  if (config.browser.proxyUrl) {
+  // Route the headless Chromium through an upstream residential proxy when the
+  // caller opts in (useProxy) AND a proxy is configured — so the fetch leaves
+  // from a residential IP and escapes the datacenter bot-walls that block this
+  // server's IP. Opt-in per call (not global) because the proxy path is slow;
+  // browserless_fetch only uses it as a fallback when a direct fetch is blocked.
+  // Browserless honours Chromium launch flags via the `launch` query param
+  // (verified: a dead proxy yields net::ERR_PROXY_CONNECTION_FAILED). The proxy
+  // must be no-auth — Chromium can't authenticate SOCKS5.
+  if (opts.useProxy && config.browser.proxyUrl) {
     const launch = JSON.stringify({ args: [`--proxy-server=${config.browser.proxyUrl}`] });
     url += `&launch=${encodeURIComponent(launch)}`;
   }

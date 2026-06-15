@@ -1748,14 +1748,58 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     gate:        gateBrowser,
     handler: async (args, ctx) => {
       try {
-        const body: Record<string, unknown> = {
-          url:         args.url,
-          gotoOptions: { waitUntil: 'networkidle2' },
-        };
-        if (args.wait_for !== undefined) body.waitFor = args.wait_for;
+        const proxyAvailable = !!config.browser.proxyUrl;
+        // A result is "blocked" if it's a recognizable bot-wall challenge page.
+        // (We don't use a size heuristic: legit pages can be tiny, and the
+        // datacenter-IP "bot-empty 200" pages a size check would catch are
+        // fingerprint-blocked and don't clear via proxy anyway. Hard errors /
+        // connection blocks throw and are handled by the empty-html path below.)
+        const isBlocked = (h: string): boolean =>
+          /just a moment|attention required|cf-browser-verification|enable javascript and cookies|verifying you are human/i.test(h);
 
-        const htmlRaw = await browserlessRequest('/content', body, { responseType: 'text' });
-        let html = typeof htmlRaw === 'string' ? htmlRaw : String(htmlRaw);
+        const fetchContent = async (useProxy: boolean): Promise<string> => {
+          const body: Record<string, unknown> = {
+            url:         args.url,
+            gotoOptions: { waitUntil: 'networkidle2' },
+          };
+          if (args.wait_for !== undefined) body.waitFor = args.wait_for;
+          // The residential proxy path is slow — give it a far longer ceiling.
+          const timeoutMs = useProxy ? Math.max(config.browser.timeoutMs, 120_000) : undefined;
+          const raw = await browserlessRequest('/content', body, { responseType: 'text', useProxy, timeoutMs });
+          return typeof raw === 'string' ? raw : String(raw);
+        };
+
+        // 1) Direct fetch (fast). 2) If it's blocked or errors AND a residential
+        //    proxy is configured, retry through it (residential egress beats the
+        //    datacenter bot-walls). Keep whichever result is usable.
+        let html = '';
+        let usedProxy = false;
+        let proxyNote: string | undefined;
+        try {
+          html = await fetchContent(false);
+        } catch (err) {
+          if (!proxyAvailable) throw err;   // no fallback to try
+        }
+
+        if (proxyAvailable && (html === '' || isBlocked(html))) {
+          try {
+            const viaProxy = await fetchContent(true);
+            if (viaProxy && !isBlocked(viaProxy)) {
+              html = viaProxy; usedProxy = true;
+              proxyNote = 'direct fetch was blocked; succeeded via residential proxy';
+            } else if (!html && viaProxy) {
+              html = viaProxy; usedProxy = true;
+              proxyNote = 'page appears bot-walled — even the residential proxy did not clear it; use web_search/perplexity_search for the data';
+            } else if (html) {
+              proxyNote = 'page appears bot-walled — even the residential proxy did not clear it; use web_search/perplexity_search for the data';
+            } else {
+              proxyNote = 'both direct and proxy fetch returned nothing';
+            }
+          } catch (perr) {
+            if (!html) throw perr;          // both paths failed → surface the error
+            proxyNote = `proxy retry failed (${(perr as Error).message.slice(0, 80)}); returning the blocked direct result`;
+          }
+        }
 
         // Cap raw HTML to keep agent contexts sane (browserless can return MBs).
         const HTML_CAP = 500_000;
@@ -1765,11 +1809,11 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
           html_truncated = true;
         }
 
-        const out: Record<string, unknown> = { ok: true, url: args.url, html, bytes: html.length };
-        if (html_truncated) {
-          out.html_truncated = true;
-          out.note = `HTML truncated to ${HTML_CAP} bytes (original was larger).`;
-        }
+        const out: Record<string, unknown> = { ok: true, url: args.url, html, bytes: html.length, ...(usedProxy ? { via_proxy: true } : {}) };
+        const notes: string[] = [];
+        if (html_truncated) { out.html_truncated = true; notes.push(`HTML truncated to ${HTML_CAP} bytes (original was larger).`); }
+        if (proxyNote) notes.push(proxyNote);
+        if (notes.length) out.note = notes.join(' ');
 
         if (args.include_main_text) {
           try {
@@ -1797,7 +1841,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
             const shotBuf = await browserlessRequest('/screenshot', {
               url:     args.url,
               options: { fullPage: true, type: 'jpeg', quality: 70 },
-            }, { responseType: 'binary' }) as Buffer;
+            }, { responseType: 'binary', useProxy: usedProxy, timeoutMs: usedProxy ? 120_000 : undefined }) as Buffer;
             out.screenshot = {
               base64: shotBuf.toString('base64'),
               bytes:  shotBuf.length,
@@ -1809,7 +1853,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         }
 
         logHive('browser_action', `registry: browser_fetch ${args.url}`, ctx.agentId ?? undefined, {
-          tool: 'browser_fetch', url: args.url, html_bytes: html.length, html_truncated,
+          tool: 'browser_fetch', url: args.url, html_bytes: html.length, html_truncated, via_proxy: usedProxy,
           included: { main_text: !!args.include_main_text, screenshot: !!args.include_screenshot },
         });
         return out;
