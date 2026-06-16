@@ -43,16 +43,22 @@ export async function browserlessRequest(
     throw new Error('browser tools disabled (set BROWSERLESS_URL and BROWSERLESS_TOKEN in .env)');
   }
   const base = config.browser.url.replace(/\/+$/, '');
+  const effTimeoutMs = opts.timeoutMs ?? config.browser.timeoutMs;
   let url    = `${base}${path.startsWith('/') ? path : '/' + path}?token=${encodeURIComponent(config.browser.token)}`;
+  // Align Browserless's SERVER-side session timeout with our client timeout.
+  // Without this, Browserless caps a session at its 30s default and 408s long
+  // renders (e.g. waiting out a Cloudflare challenge) even though our client
+  // would happily wait longer.
+  url += `&timeout=${effTimeoutMs}`;
 
   // Route the headless Chromium through an upstream residential proxy when the
   // caller opts in (useProxy) AND a proxy is configured — so the fetch leaves
   // from a residential IP and escapes the datacenter bot-walls that block this
-  // server's IP. Opt-in per call (not global) because the proxy path is slow;
-  // browserless_fetch only uses it as a fallback when a direct fetch is blocked.
-  // Browserless honours Chromium launch flags via the `launch` query param
-  // (verified: a dead proxy yields net::ERR_PROXY_CONNECTION_FAILED). The proxy
-  // must be no-auth — Chromium can't authenticate SOCKS5.
+  // server's IP. Opt-in per call (not global) because the proxy path is a
+  // fallback used only when a direct fetch is blocked. Browserless honours
+  // Chromium launch flags via the `launch` query param (verified: a dead proxy
+  // yields net::ERR_PROXY_CONNECTION_FAILED). The proxy must be no-auth —
+  // Chromium can't authenticate SOCKS5.
   if (opts.useProxy && config.browser.proxyUrl) {
     const launch = JSON.stringify({ args: [`--proxy-server=${config.browser.proxyUrl}`] });
     url += `&launch=${encodeURIComponent(launch)}`;
@@ -65,7 +71,7 @@ export async function browserlessRequest(
        : 'json');
 
   const controller = new AbortController();
-  const timeoutMs  = opts.timeoutMs ?? config.browser.timeoutMs;
+  const timeoutMs  = effTimeoutMs;
   const timer      = setTimeout(() => controller.abort(), timeoutMs);
 
   let res: Response;
@@ -167,4 +173,40 @@ export async function bingSearchViaBrowser(query: string, maxResults = 8): Promi
     }
   }
   return [];
+}
+
+/**
+ * Fetch a page's fully-rendered HTML through the residential proxy, waiting out
+ * Cloudflare-style JS interstitials ("Just a moment") that a plain /content
+ * fetch would return before they clear. Residential egress (useProxy) gets past
+ * the IP filter; the in-page loop then waits for the challenge JS to redirect to
+ * the real document (tolerating the frame-detach that the redirect causes).
+ * Returns the cleared HTML, or '' if it never cleared / errored. Never throws.
+ * Used by browserless_fetch's proxy-retry path. Verified live: clears Fandom and
+ * returns the real 578KB page + full roster in ~49s.
+ */
+export async function renderViaProxyClearingChallenge(url: string, timeoutMs = 110_000): Promise<string> {
+  if (!config.browser.enabled || !config.browser.proxyUrl) return '';
+  const code = `export default async function ({page, context}) {
+    await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36');
+    await page.goto(context.url, {waitUntil:'domcontentloaded', timeout: 45000}).catch(()=>{});
+    for (let i=0;i<12;i++){
+      let title='';
+      try { title = await page.title(); } catch (e) { await new Promise(r=>setTimeout(r,2500)); continue; }
+      if (title && !/just a moment|verification|attention required/i.test(title)) break;
+      await new Promise(r=>setTimeout(r,2500));
+    }
+    let html=''; try { html = await page.content(); } catch (e) {}
+    return { data: html, type: 'application/json' };
+  }`;
+  try {
+    const resp = await browserlessRequest('/function', { code, context: { url } }, { responseType: 'json', useProxy: true, timeoutMs });
+    const data = resp && typeof resp === 'object' && !Array.isArray(resp) && 'data' in (resp as Record<string, unknown>)
+      ? (resp as Record<string, unknown>).data
+      : resp;
+    return typeof data === 'string' ? data : '';
+  } catch (err) {
+    logger.warn('renderViaProxyClearingChallenge failed', { url, error: (err as Error).message });
+    return '';
+  }
 }

@@ -59,7 +59,7 @@ import {
 } from '../system/background-tasks';
 import { bashRun, fsRead, fsWrite, fsList, fsSearch, checkFsBoundary } from '../system/exec-tools';
 import { listAccessible } from '../broker/agentSecrets';
-import { browserlessRequest, bingSearchViaBrowser } from '../system/browser';
+import { browserlessRequest, bingSearchViaBrowser, renderViaProxyClearingChallenge } from '../system/browser';
 import { braveSearch } from '../system/brave-search';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
@@ -1783,7 +1783,11 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
 
         if (proxyAvailable && (html === '' || isBlocked(html))) {
           try {
-            const viaProxy = await fetchContent(true);
+            // Retry through the residential proxy, waiting out Cloudflare-style
+            // JS interstitials (a plain /content fetch returns the challenge page
+            // before it clears). Verified live: this reads Cloudflare-walled
+            // Fandom and returns the real page.
+            const viaProxy = await renderViaProxyClearingChallenge(args.url, Math.max(config.browser.timeoutMs, 120_000));
             if (viaProxy && !isBlocked(viaProxy)) {
               html = viaProxy; usedProxy = true;
               proxyNote = 'direct fetch was blocked; succeeded via residential proxy';
