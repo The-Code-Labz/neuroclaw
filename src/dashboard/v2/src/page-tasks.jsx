@@ -621,7 +621,7 @@ const ACTION_META = {
 };
 
 const TONE_COLOR = {
-  cyan: 'var(--neon)', blue: 'var(--neon-2)', violet: 'var(--violet)',
+  cyan: 'var(--accent)', blue: 'var(--accent-2)', violet: 'var(--violet)',
   amber: 'var(--amber)', green: 'var(--green)', red: 'var(--danger)', muted: 'var(--muted)',
 };
 
@@ -723,7 +723,7 @@ const AgentActivityPanel = () => {
         cursor: 'pointer', userSelect: 'none',
         borderBottom: open ? '1px solid var(--line-soft)' : 'none',
       }}>
-        <span className="label-tiny" style={{ color: 'var(--neon)' }}>AGENT ACTIVITY</span>
+        <span className="label-tiny" style={{ color: 'var(--accent)' }}>AGENT ACTIVITY</span>
         <span className="tag cyan" style={{ fontSize: 9, padding: '1px 5px' }}>{entries.length}</span>
         {loading && <span className="dot cyan pulse" style={{ width: 6, height: 6 }}/>}
         {!paused && open && <span className="dot cyan pulse" style={{ width: 5, height: 5 }}/>}
@@ -756,7 +756,7 @@ const AgentActivityPanel = () => {
                 <span style={{ color, fontSize: 10, fontFamily: 'var(--mono)', flexShrink: 0, width: 12, textAlign: 'center' }}>{meta.icon}</span>
                 <span className="mono" style={{ fontSize: 9, color: 'var(--muted)', flexShrink: 0, width: 70 }}>{e.t}</span>
                 <span className="mono" style={{ fontSize: 10, color, flexShrink: 0 }}>{meta.label}</span>
-                <span className="mono" style={{ fontSize: 10, color: 'var(--neon)', flexShrink: 0 }}>{e.agent}</span>
+                <span className="mono" style={{ fontSize: 10, color: 'var(--accent)', flexShrink: 0 }}>{e.agent}</span>
                 {e.summary && (
                   <span className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     · {e.summary.slice(0, 120)}

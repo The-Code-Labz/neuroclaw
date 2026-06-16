@@ -108,7 +108,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
   
   return (
     <aside className="sidebar nc-sidebar" style={{
-      background: 'linear-gradient(180deg, rgba(7,17,31,0.95), rgba(2,6,23,0.95))',
+      background: 'var(--bg-0)',
       borderRight: '1px solid var(--line)',
       overflowY: 'auto',
       position: 'relative',
@@ -121,7 +121,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
         {!isCollapsed && (
           <div style={{ lineHeight: 1.05 }}>
             <div style={{ fontFamily: 'var(--display)', fontWeight: 700, letterSpacing: '0.18em', fontSize: 13 }}>NEUROCLAW</div>
-            <div className="label-tiny" style={{ color: 'var(--neon-2)', letterSpacing: '0.24em', fontSize: 9 }}>AI · COMMAND · OS</div>
+            <div className="label-tiny" style={{ color: 'var(--accent-2)', letterSpacing: '0.24em', fontSize: 9 }}>AI · COMMAND · OS</div>
           </div>
         )}
       </div>
@@ -164,7 +164,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
       </div>
 
       {/* Footer collapse + health */}
-      <div style={{ position: 'sticky', bottom: 0, padding: isCollapsed ? 8 : 12, borderTop: '1px solid var(--line-soft)', background: 'rgba(2,6,23,0.9)' }}>
+      <div style={{ position: 'sticky', bottom: 0, padding: isCollapsed ? 8 : 12, borderTop: '1px solid var(--line-soft)', background: 'var(--bg-0)' }}>
         {!isCollapsed ? (
           <div>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -172,7 +172,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                   <span className={`dot ${tone} ${tone !== 'muted' ? 'pulse' : ''}`} /> CORE · v{version}
                 </div>
-                <div style={{ marginTop: 3, color: 'var(--neon-2)' }}>uptime {uptime} · {coreLabel(state).toLowerCase()}</div>
+                <div style={{ marginTop: 3, color: 'var(--accent-2)' }}>uptime {uptime} · {coreLabel(state).toLowerCase()}</div>
               </div>
               <button className="nc-btn ghost" onClick={() => setCollapsed(true)} title="Collapse">
                 <Icon name="menu" size={14} />
@@ -244,7 +244,7 @@ const NotificationBell = () => {
 
   const count = alerts.length;
   const badgeTone = alerts.some(a => a.severity === 'critical') ? 'var(--danger)'
-    : alerts.some(a => a.severity === 'warn') ? 'var(--amber)' : 'var(--neon)';
+    : alerts.some(a => a.severity === 'warn') ? 'var(--amber)' : 'var(--accent)';
   const sevColor = (s) => s === 'critical' ? 'red' : s === 'warn' ? 'amber' : 'cyan';
 
   return (
@@ -275,14 +275,14 @@ const NotificationBell = () => {
         <div style={{
           position: 'absolute', right: 0, top: 'calc(100% + 4px)',
           width: 360, maxHeight: 420, overflow: 'auto',
-          background: '#07111f', border: '1px solid var(--line)',
-          borderRadius: 4, zIndex: 9000,
+          background: 'var(--panel)', border: '1px solid var(--line)',
+          borderRadius: 6, zIndex: 9000,
           boxShadow: '0 8px 32px rgba(0,0,0,0.9)',
         }}>
           <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <div className="label-tiny neonc">STEPHANIE · TEAM INTEL</div>
             <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 6px' }}
-              onClick={() => { window.location.hash = 'sentinel'; setOpen(false); }}>View all →</button>
+              onClick={() => { window.dispatchEvent(new CustomEvent('nc-goto', { detail: { page: 'sentinel' } })); setOpen(false); }}>View all →</button>
           </div>
           {count === 0 ? (
             <div className="mono muted" style={{ padding: '18px 14px', fontSize: 11, textAlign: 'center' }}>// all clear</div>
@@ -333,14 +333,14 @@ const TopBar = ({ activeLabel, onCmd }) => {
   return (
     <header className="topbar" style={{
       borderBottom: '1px solid var(--line)',
-      background: 'linear-gradient(180deg, rgba(7,17,31,0.92), rgba(2,6,23,0.7))',
+      background: 'var(--bg-1)',
       display: 'flex', alignItems: 'center', gap: 14, padding: '0 16px',
     }}>
       {/* Crumbs */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--mono)', fontSize: 11, minWidth: 0, flex: '0 1 auto' }}>
         <span className="muted hide-mobile">NEUROCLAW</span>
         <span className="muted hide-mobile">/</span>
-        <span style={{ color: 'var(--neon)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeLabel}</span>
+        <span style={{ color: 'var(--accent)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{activeLabel}</span>
         <span className="blink neonc hide-mobile" style={{ marginLeft: 2 }}>_</span>
       </div>
 
@@ -395,7 +395,7 @@ const FooterTerminal = () => {
   return (
     <footer className="footer mono" style={{
       borderTop: '1px solid var(--line)',
-      background: 'rgba(0,8,20,0.85)',
+      background: 'var(--bg-0)',
       display: 'flex', alignItems: 'center', gap: 14, padding: '0 14px',
       fontSize: 10, color: 'var(--muted)',
       letterSpacing: '0.06em',
@@ -407,7 +407,7 @@ const FooterTerminal = () => {
       <span className="hide-tablet">heap {mem.heapUsedMb || '—'}mb</span>
       <span className="hide-tablet">rss {mem.rssMb || '—'}mb</span>
       <span className="hide-tablet">calls/h {spend.call_count ?? '—'}</span>
-      <span style={{ color: 'var(--neon-2)' }}>● refresh {refreshAge()}</span>
+      <span style={{ color: 'var(--accent-2)' }}>● refresh {refreshAge()}</span>
       <span style={{ color: 'var(--green)' }}>● {new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })} PT</span>
     </footer>
   );
@@ -416,7 +416,7 @@ const FooterTerminal = () => {
 const PageHeader = ({ title, subtitle, right }) => (
   <div className="page-header">
     <div style={{ minWidth: 0 }}>
-      <div className="label-tiny hide-mobile" style={{ color: 'var(--neon-2)' }}>// section</div>
+      <div className="label-tiny hide-mobile" style={{ color: 'var(--accent-2)' }}>// section</div>
       <h1 style={{ margin: '4px 0 6px', fontFamily: 'var(--display)', fontWeight: 600, fontSize: 'clamp(20px, 5vw, 28px)', letterSpacing: '-0.01em', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
         {title}
         <span className="blink neonc hide-mobile" style={{ marginLeft: 8, fontSize: 22 }}>_</span>
@@ -431,7 +431,7 @@ const Section = ({ title, right, children, padded = true }) => (
   <div className="nc-panel glow" style={{ padding: padded ? 16 : 0, marginBottom: 16 }}>
     {(title || right) && (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: padded ? 14 : 0, padding: padded ? 0 : '12px 14px', borderBottom: padded ? 'none' : '1px solid var(--line-soft)' }}>
-        <div className="label-tiny" style={{ color: 'var(--neon)' }}>{title}</div>
+        <div className="label-tiny" style={{ color: 'var(--accent)' }}>{title}</div>
         <div style={{ display: 'flex', gap: 8 }}>{right}</div>
       </div>
     )}
@@ -447,7 +447,7 @@ const StatCard = ({ label, value, sub, tone = 'cyan', icon }) => (
         <div className="label-tiny">{label}</div>
         {icon && <Icon name={icon} size={14} className={tone === 'cyan' ? 'neonc' : tone === 'violet' ? 'violetc' : 'amberc'} />}
       </div>
-      <div className="stat-value" style={{ fontFamily: 'var(--mono)', fontSize: 28, fontWeight: 600, marginTop: 6, color: 'var(--text)', textShadow: '0 0 12px rgba(0,183,255,0.35)' }}>
+      <div className="stat-value" style={{ fontFamily: 'var(--mono)', fontSize: 28, fontWeight: 600, marginTop: 6, color: 'var(--accent)' }}>
         {value}
       </div>
       <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>{sub}</div>
@@ -455,4 +455,49 @@ const StatCard = ({ label, value, sub, tone = 'cyan', icon }) => (
   </div>
 );
 
-Object.assign(window, { Sidebar, TopBar, FooterTerminal, PageHeader, Section, StatCard, StatusChip });
+// ── SubTabs (Dashboard v3 §1) ───────────────────────────────────────────────
+// Flat segmented bar under a merged page. Owns the second hash segment
+// (#page/subtab), defaulting to the first tab. Renders only the active tab's
+// body so sub-views mount lazily (e.g. the Logs EventSource opens only when
+// its tab is shown). tabs = [{ id, label, render: () => <Comp/> }].
+const SubTabs = ({ pageId, tabs }) => {
+  const readSub = () => {
+    const parts = location.hash.replace(/^#/, '').split('/');
+    const sub = parts[0] === pageId ? parts[1] : null;
+    return tabs.some(t => t.id === sub) ? sub : tabs[0].id;
+  };
+  const [active, setActive] = React.useState(readSub);
+  React.useEffect(() => {
+    const onHash = () => setActive(readSub());
+    window.addEventListener('hashchange', onHash);
+    window.addEventListener('popstate', onHash);
+    return () => { window.removeEventListener('hashchange', onHash); window.removeEventListener('popstate', onHash); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pageId]);
+  const go = (id) => {
+    setActive(id);
+    history.pushState(null, '', '/dashboard#' + pageId + '/' + id);
+  };
+  const current = tabs.find(t => t.id === active) || tabs[0];
+  return (
+    <>
+      <div className="subtabs mono" style={{ display: 'flex', gap: 2, borderBottom: '1px solid var(--line)', marginBottom: 18, overflowX: 'auto' }}>
+        {tabs.map(t => (
+          <button key={t.id} onClick={() => go(t.id)}
+            style={{
+              background: 'transparent', border: 'none', cursor: 'pointer',
+              padding: '8px 16px', fontSize: 11, letterSpacing: '0.12em', textTransform: 'uppercase',
+              color: active === t.id ? 'var(--accent)' : 'var(--muted)',
+              borderBottom: active === t.id ? '2px solid var(--accent)' : '2px solid transparent',
+              marginBottom: -1, whiteSpace: 'nowrap', transition: 'color .15s ease',
+            }}>
+            {t.label}
+          </button>
+        ))}
+      </div>
+      {current.render()}
+    </>
+  );
+};
+
+Object.assign(window, { Sidebar, TopBar, FooterTerminal, PageHeader, Section, StatCard, StatusChip, SubTabs });

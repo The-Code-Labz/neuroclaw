@@ -33,7 +33,7 @@ const AvatarDisplay = ({ agent, size = 56 }) => {
   }
   const svg = BG_AVATARS[agent.key] ?? BG_AVATARS.sentinel;
   return (
-    <div style={{ width: size, height: size, borderRadius: '50%', border: '2px solid var(--line)', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,183,255,0.06)', color: 'var(--neon)', padding: 10 }}
+    <div style={{ width: size, height: size, borderRadius: '50%', border: '2px solid var(--line)', flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,183,255,0.06)', color: 'var(--accent)', padding: 10 }}
          dangerouslySetInnerHTML={{ __html: svg }} />
   );
 };
@@ -80,7 +80,7 @@ const AvatarEditor = ({ agentKey, onSaved }) => {
 
   return (
     <div style={{ marginTop: 8, padding: 10, background: 'rgba(0,183,255,0.06)', borderRadius: 6, border: '1px solid var(--line-soft)' }}>
-      <div style={{ marginBottom: 6, fontSize: 11, color: 'var(--neon)' }}>Set avatar</div>
+      <div style={{ marginBottom: 6, fontSize: 11, color: 'var(--accent)' }}>Set avatar</div>
       <input
         className="nc-input"
         placeholder="Paste image URL..."
@@ -223,7 +223,7 @@ const StephanieAlerts = () => {
 
   return (
     <div style={{ marginTop: 24 }}>
-      <div className="label-tiny" style={{ color: 'var(--neon)', marginBottom: 10 }}>
+      <div className="label-tiny" style={{ color: 'var(--accent)', marginBottom: 10 }}>
         STEPHANIE · TEAM INTEL
         {unread.length > 0 && <span className="tag amber" style={{ fontSize: 9, marginLeft: 8 }}>{unread.length} OPEN</span>}
       </div>
@@ -330,23 +330,23 @@ const Sentinel = () => {
         <div className="nc-panel glow" style={{ padding: '10px 14px', marginBottom: 16, display: 'flex', gap: 24, flexWrap: 'wrap' }}>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">last run: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.lastRun ? new Date(status.lastRun).toLocaleTimeString() : '—'}</span>
+            <span style={{ color: 'var(--accent-2)' }}>{status.lastRun ? new Date(status.lastRun).toLocaleTimeString() : '—'}</span>
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">next run: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.nextRun ? new Date(status.nextRun).toLocaleTimeString() : '—'}</span>
+            <span style={{ color: 'var(--accent-2)' }}>{status.nextRun ? new Date(status.nextRun).toLocaleTimeString() : '—'}</span>
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">interval: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.intervalSec != null ? `${status.intervalSec}s` : '—'}</span>
+            <span style={{ color: 'var(--accent-2)' }}>{status.intervalSec != null ? `${status.intervalSec}s` : '—'}</span>
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">stale threshold: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.staleMinutes != null ? `${status.staleMinutes}m` : '—'}</span>
+            <span style={{ color: 'var(--accent-2)' }}>{status.staleMinutes != null ? `${status.staleMinutes}m` : '—'}</span>
           </div>
           <div className="mono" style={{ fontSize: 11 }}>
             <span className="muted">model: </span>
-            <span style={{ color: 'var(--neon-2)' }}>{status.model}</span>
+            <span style={{ color: 'var(--accent-2)' }}>{status.model}</span>
           </div>
         </div>
       )}
@@ -374,7 +374,7 @@ const Sentinel = () => {
                       {ESCALATION_LABELS[e.escalationLevel] ?? e.escalationLevel}
                     </span>
                   </td>
-                  <td className="mono" style={{ padding: '6px 8px', color: 'var(--neon-2)' }}>{e.assignedAgentName ?? '—'}</td>
+                  <td className="mono" style={{ padding: '6px 8px', color: 'var(--accent-2)' }}>{e.assignedAgentName ?? '—'}</td>
                   <td className="mono muted" style={{ padding: '6px 8px', fontSize: 10 }}>
                     {e.lastCheckInAt ? new Date(e.lastCheckInAt).toLocaleTimeString() : '—'}
                   </td>
@@ -388,7 +388,7 @@ const Sentinel = () => {
         )}
       </Section>
 
-      <div className="label-tiny" style={{ color: 'var(--neon)', marginBottom: 10 }}>BACKGROUND AGENTS</div>
+      <div className="label-tiny" style={{ color: 'var(--accent)', marginBottom: 10 }}>BACKGROUND AGENTS</div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 10 }}>
         {bgAgents.map(a => <BgAgentCard key={a.key} agent={a} onRefresh={load} />)}
       </div>

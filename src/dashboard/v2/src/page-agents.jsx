@@ -1,7 +1,7 @@
 /* Agents page (live-wired) */
 
 const AgentCard = ({ a, onEdit, onDelete, onActivate, onHardDelete }) => {
-  const accent = a.temp ? 'var(--violet)' : a.color === 'neon2' ? 'var(--neon-2)' : 'var(--neon)';
+  const accent = a.temp ? 'var(--violet)' : a.color === 'neon2' ? 'var(--accent-2)' : 'var(--accent)';
   const inactive = (a._raw?.status === 'inactive');
   return (
     <div className="nc-panel glow tilt" style={{ padding: 14, position: 'relative', overflow: 'hidden', borderColor: a.temp ? 'rgba(139,92,246,0.35)' : 'var(--line)', opacity: inactive ? 0.5 : 1 }}>
@@ -409,7 +409,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 14 }}>
           <div
             onClick={() => avatarFileRef.current && avatarFileRef.current.click()}
-            style={{ width: 72, height: 72, flex: 'none', borderRadius: '50%', background: 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.3), transparent 30%), radial-gradient(circle, var(--neon), rgba(0,0,0,0))', border: '2px solid var(--neon)', boxShadow: '0 0 14px var(--neon)66', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 26, color: '#fff', textShadow: '0 0 6px var(--neon)' }}
+            style={{ width: 72, height: 72, flex: 'none', borderRadius: '50%', background: 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.3), transparent 30%), radial-gradient(circle, var(--accent), rgba(0,0,0,0))', border: '2px solid var(--accent)', boxShadow: '0 0 14px var(--accent)66', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 26, color: '#fff', textShadow: '0 0 6px var(--accent)' }}
             title="Click to upload avatar"
           >
             {pendingAvatarUrl
@@ -474,7 +474,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
             <span className="muted" style={{ fontSize: 10 }}>
               {modelsLoading ? 'loading…' : `${activeProviderLabel}: ${activeCatalog.length} models`}
               {' · '}
-              <a href="#" onClick={(e) => { e.preventDefault(); refreshCatalog(); }} style={{ color: 'var(--neon-2)' }}>↻ refresh</a>
+              <a href="#" onClick={(e) => { e.preventDefault(); refreshCatalog(); }} style={{ color: 'var(--accent-2)' }}>↻ refresh</a>
             </span>
           </label>
           {(provider === 'openrouter' || provider === 'venice' || provider === 'kimi' || provider === 'minimax') ? (
@@ -571,7 +571,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
           <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <span>Skills <span className="muted" style={{ fontSize: 10 }}>(bodies appended to system prompt)</span></span>
             {pickedSkills.length > 0 && (
-              <a href="#" onClick={e => { e.preventDefault(); setPickedSkills([]); }} style={{ color: 'var(--neon-2)', fontSize: 10 }}>clear all</a>
+              <a href="#" onClick={e => { e.preventDefault(); setPickedSkills([]); }} style={{ color: 'var(--accent-2)', fontSize: 10 }}>clear all</a>
             )}
           </label>
           {skills.length === 0
@@ -643,7 +643,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                 <span className="muted" style={{ fontSize: 10 }}>
                   {composioCatalog.length} in catalog
                   {' · '}
-                  <a href="#" onClick={e => { e.preventDefault(); setPickedToolkits(null); }} style={{ color: 'var(--neon-2)' }}>reset to all</a>
+                  <a href="#" onClick={e => { e.preventDefault(); setPickedToolkits(null); }} style={{ color: 'var(--accent-2)' }}>reset to all</a>
                 </span>
               </label>
               {composioCatalog.length === 0
@@ -690,7 +690,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
             </div>
             {composioUserId.trim() && (
               <div className="mono muted" style={{ fontSize: 10 }}>
-                ↗ Connect this user_id's accounts at <a href="https://platform.composio.dev/developers" target="_blank" style={{ color: 'var(--neon-2)' }}>platform.composio.dev/developers</a> — agents need OAuth-connected accounts to actually call apps.
+                ↗ Connect this user_id's accounts at <a href="https://platform.composio.dev/developers" target="_blank" style={{ color: 'var(--accent-2)' }}>platform.composio.dev/developers</a> — agents need OAuth-connected accounts to actually call apps.
               </div>
             )}
           </div>

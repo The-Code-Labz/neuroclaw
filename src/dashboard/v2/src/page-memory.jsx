@@ -338,7 +338,7 @@ const Memory = () => {
           ))}
           <hr className="nc-hr" style={{ margin: '12px 0' }}/>
           <div className="label-tiny" style={{ marginBottom: 8 }}>LOADED</div>
-          <div className="mono" style={{ fontSize: 11, padding: '4px 6px', color: 'var(--neon-2)' }}>{memories.length} / {totalCount}</div>
+          <div className="mono" style={{ fontSize: 11, padding: '4px 6px', color: 'var(--accent-2)' }}>{memories.length} / {totalCount}</div>
         </div>
 
         {/* Cards */}
@@ -346,7 +346,7 @@ const Memory = () => {
           {list.map(m => {
             const dim = m.decay;
             return (
-              <div key={m._raw?.id || m.id} className="nc-panel glow tilt" onClick={() => setActive(m)} style={{ padding: 12, cursor: 'pointer', opacity: dim ? 0.55 : 1, position: 'relative', boxShadow: m.salience > 0.7 ? '0 0 0 1px var(--neon), 0 0 20px rgba(0,183,255,0.25)' : undefined }}>
+              <div key={m._raw?.id || m.id} className="nc-panel glow tilt" onClick={() => setActive(m)} style={{ padding: 12, cursor: 'pointer', opacity: dim ? 0.55 : 1, position: 'relative', boxShadow: m.salience > 0.7 ? '0 0 0 1px var(--accent), 0 0 20px rgba(0,183,255,0.25)' : undefined }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
                   <span className={`tag ${m.type === 'preference' ? 'violet' : m.type === 'insight' ? 'cyan' : m.type === 'procedural' ? 'blue' : 'muted'}`} style={{ fontSize: 9 }}>{m.type}</span>
                   <span className="mono muted" style={{ fontSize: 9 }}>{m.id}</span>
@@ -363,7 +363,7 @@ const Memory = () => {
                   </div>
                   <div>
                     <div className="label-tiny" style={{ fontSize: 8 }}>SALIENCE</div>
-                    <div className="bar-track" style={{ marginTop: 3 }}><div className="bar-fill" style={{ width: `${m.salience*100}%`, background: 'linear-gradient(90deg, var(--neon-2), var(--violet))' }}/></div>
+                    <div className="bar-track" style={{ marginTop: 3 }}><div className="bar-fill" style={{ width: `${m.salience*100}%`, background: 'linear-gradient(90deg, var(--accent-2), var(--violet))' }}/></div>
                   </div>
                 </div>
                 <div className="mono muted" style={{ fontSize: 9, display: 'flex', justifyContent: 'space-between' }}>
@@ -395,12 +395,12 @@ const Memory = () => {
               {active.tags.map(t => <span key={t} className="tag" style={{ fontSize: 9 }}>#{t}</span>)}
             </div>
             {[
-              ['IMPORTANCE', active.importance, 'var(--neon)'],
-              ['SALIENCE', active.salience, 'var(--neon-2)'],
+              ['IMPORTANCE', active.importance, 'var(--accent)'],
+              ['SALIENCE', active.salience, 'var(--accent-2)'],
             ].map(([l, v, c], i) => (
               <div key={i} style={{ marginBottom: 8 }}>
                 <div className="mono" style={{ fontSize: 10, display: 'flex', justifyContent: 'space-between', color: 'var(--text-soft)' }}><span>{l}</span><span>{(v*100).toFixed(0)}%</span></div>
-                <div className="bar-track" style={{ marginTop: 3 }}><div className="bar-fill" style={{ width: `${v*100}%`, background: `linear-gradient(90deg, ${c}, var(--neon-2))` }}/></div>
+                <div className="bar-track" style={{ marginTop: 3 }}><div className="bar-fill" style={{ width: `${v*100}%`, background: `linear-gradient(90deg, ${c}, var(--accent-2))` }}/></div>
               </div>
             ))}
             <hr className="nc-hr" style={{ margin: '12px 0' }}/>

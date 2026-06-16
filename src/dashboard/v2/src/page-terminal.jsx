@@ -4,7 +4,7 @@ const CliToolCard = ({ tool }) => {
   const [copied, setCopied] = React.useState(false);
 
   const statusDot = {
-    available: { char: '●', color: 'var(--neon-2)' },
+    available: { char: '●', color: 'var(--accent-2)' },
     building:  { char: '●', color: 'var(--amber)'  },
     planned:   { char: '○', color: 'var(--muted)'  },
   }[tool.status] || { char: '○', color: 'var(--muted)' };
@@ -36,7 +36,7 @@ const CliToolCard = ({ tool }) => {
       {/* Name + status */}
       <div style={{ display: 'flex' }}>
         <span style={{ color: borderColor }}>│ </span>
-        <span style={{ color: 'var(--neon)', fontWeight: 600 }}>{tool.name}</span>
+        <span style={{ color: 'var(--accent)', fontWeight: 600 }}>{tool.name}</span>
         <span style={{ flex: 1 }} />
         <span style={{ color: statusDot.color }}>{statusDot.char} {tool.status}</span>
         <span style={{ color: borderColor }}> │</span>
@@ -81,7 +81,7 @@ const CliToolCard = ({ tool }) => {
           title="Click to copy"
         >
           <span style={{ color: borderColor }}>│ </span>
-          <span style={{ color: copied ? 'var(--neon-2)' : 'var(--neon)', transition: 'color 0.15s' }}>
+          <span style={{ color: copied ? 'var(--accent-2)' : 'var(--accent)', transition: 'color 0.15s' }}>
             $ {tool.install}
           </span>
           <span style={{ color: borderColor }}>{' │'}</span>
@@ -124,7 +124,7 @@ const CliToolsPanel = () => {
               padding: '2px 10px', borderRadius: 3, cursor: 'pointer',
               fontFamily: 'var(--mono)', fontSize: 10,
               background: filter === f ? 'rgba(0,183,255,0.18)' : 'rgba(255,255,255,0.04)',
-              color: filter === f ? 'var(--neon)' : 'var(--muted)',
+              color: filter === f ? 'var(--accent)' : 'var(--muted)',
               border: filter === f ? '1px solid rgba(0,183,255,0.3)' : '1px solid var(--line-soft)',
             }}>
             {f}
@@ -136,7 +136,7 @@ const CliToolsPanel = () => {
       </div>
       {error && (
         <div style={{ color: 'var(--danger)', fontFamily: 'var(--mono)', fontSize: 11, marginBottom: 12 }}>
-          {error} — <span style={{ cursor: 'pointer', color: 'var(--neon)' }} onClick={load}>retry</span>
+          {error} — <span style={{ cursor: 'pointer', color: 'var(--accent)' }} onClick={load}>retry</span>
         </div>
       )}
       {!loading && visible.length === 0 && !error && (
@@ -177,7 +177,7 @@ const InstallAppButton = () => {
       <div onClick={install}
         style={{
           padding: '4px 10px', fontFamily: 'var(--mono)', fontSize: 10, cursor: 'pointer',
-          color: 'var(--neon)', border: '1px solid rgba(0,183,255,0.3)', borderRadius: 3,
+          color: 'var(--accent)', border: '1px solid rgba(0,183,255,0.3)', borderRadius: 3,
           background: 'rgba(0,183,255,0.08)',
         }}>
         ⬇ install app
@@ -218,7 +218,7 @@ const TerminalMessage = ({ msg, agentName }) => {
   if (msg.role === 'user') {
     return (
       <div style={{ display: 'flex', gap: 8, alignItems: 'baseline', marginTop: 10 }}>
-        <span style={{ color: 'var(--neon-2)', flexShrink: 0 }}>you</span>
+        <span style={{ color: 'var(--accent-2)', flexShrink: 0 }}>you</span>
         <span className="muted" style={{ fontSize: 10 }}>{msg.time} ›</span>
         <span style={{ color: 'var(--text)' }}>{msg.content}</span>
       </div>
@@ -400,7 +400,7 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
   };
 
   const waiting = messages.length > 0 && messages[messages.length - 1].role === 'agent' && !messages[messages.length - 1].done;
-  const dotColor = wsState === 'open' ? 'var(--neon-2)' : (wsState === 'connecting' || wsState === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
+  const dotColor = wsState === 'open' ? 'var(--accent-2)' : (wsState === 'connecting' || wsState === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
   const placeholder = waiting ? 'waiting...' : wsState !== 'open' ? `${wsState}...` : `message ${agentName.toLowerCase()}...`;
 
   return (
@@ -418,12 +418,12 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
         {messages.map(msg => <TerminalMessage key={msg.id} msg={msg} agentName={agentName} />)}
         {messages.length === 0 && wsState === 'open' && (
           <div className="muted" style={{ fontSize: 11 }}>
-            Connected to {agentName}. Type a message below, or try <span style={{ color: 'var(--neon)' }}>@AgentName</span> to delegate.
+            Connected to {agentName}. Type a message below, or try <span style={{ color: 'var(--accent)' }}>@AgentName</span> to delegate.
           </div>
         )}
       </div>
       <div style={{ borderTop: '1px solid var(--line)', padding: '8px 14px', display: 'flex', alignItems: 'center', gap: 10, background: 'rgba(0,8,20,0.6)', flexShrink: 0 }}>
-        <span style={{ color: 'var(--neon)', fontSize: 14 }}>›</span>
+        <span style={{ color: 'var(--accent)', fontSize: 14 }}>›</span>
         <input
           ref={inputRef}
           value={draft}
@@ -529,7 +529,7 @@ const SessionPicker = ({ onClose, onResume }) => {
                 </div>
               </div>
               {isActive(s) && (
-                <span style={{ padding: '2px 6px', background: 'rgba(0,183,255,0.12)', color: 'var(--neon)', borderRadius: 3, fontSize: 9 }}>active</span>
+                <span style={{ padding: '2px 6px', background: 'rgba(0,183,255,0.12)', color: 'var(--accent)', borderRadius: 3, fontSize: 9 }}>active</span>
               )}
               <button className="nc-btn" onClick={() => onResume(s)}
                 style={{ padding: '4px 10px', fontSize: 10, flexShrink: 0 }}>
@@ -614,7 +614,7 @@ const Terminal = () => {
 
   const dotColor = (tabId) => {
     const s = wsStates[tabId] ?? 'connecting';
-    return s === 'open' ? 'var(--neon-2)' : (s === 'connecting' || s === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
+    return s === 'open' ? 'var(--accent-2)' : (s === 'connecting' || s === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
   };
 
   return (
@@ -630,7 +630,7 @@ const Terminal = () => {
           <div style={{ background: '#060f1e', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'stretch', flexShrink: 0, overflowX: 'auto' }}>
             {tabs.map(tab => (
               <div key={tab.id} onClick={() => setActiveTabId(tab.id)}
-                style={{ padding: '8px 14px', borderBottom: `2px solid ${activeTabId === tab.id ? 'var(--neon)' : 'transparent'}`, color: activeTabId === tab.id ? 'var(--text)' : 'var(--muted)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', whiteSpace: 'nowrap', userSelect: 'none' }}>
+                style={{ padding: '8px 14px', borderBottom: `2px solid ${activeTabId === tab.id ? 'var(--accent)' : 'transparent'}`, color: activeTabId === tab.id ? 'var(--text)' : 'var(--muted)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', whiteSpace: 'nowrap', userSelect: 'none' }}>
                 <span style={{ width: 6, height: 6, borderRadius: '50%', background: dotColor(tab.id), display: 'inline-block', flexShrink: 0 }} />
                 {tab.agentName.toLowerCase()}
                 {tabs.length > 1 && (
@@ -639,12 +639,12 @@ const Terminal = () => {
               </div>
             ))}
             <div onClick={() => setPickerOpen(true)}
-              style={{ padding: '8px 12px', color: 'var(--neon)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
+              style={{ padding: '8px 12px', color: 'var(--accent)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
               + new
             </div>
             {window.__ncServer && (
               <div onClick={() => setSessionPickerOpen(true)}
-                style={{ padding: '8px 12px', color: 'var(--neon-2)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
+                style={{ padding: '8px 12px', color: 'var(--accent-2)', fontFamily: 'var(--mono)', fontSize: 11, display: 'flex', alignItems: 'center', cursor: 'pointer', borderBottom: '2px solid transparent' }}>
                 sessions
               </div>
             )}
@@ -681,7 +681,7 @@ const Terminal = () => {
 
         {/* DIVIDER */}
         <div style={{ flexShrink: 0, display: 'flex', alignItems: 'center', gap: 10, padding: '0 16px', height: 28, background: '#060f1e', borderBottom: '1px solid var(--line-soft)' }}>
-          <span style={{ fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--neon-2)', letterSpacing: '0.06em' }}>› nrclw --list-tools</span>
+          <span style={{ fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--accent-2)', letterSpacing: '0.06em' }}>› nrclw --list-tools</span>
           <div style={{ flex: 1, height: 1, background: 'var(--line-soft)' }} />
         </div>
 

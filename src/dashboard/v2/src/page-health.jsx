@@ -226,7 +226,7 @@ const Health = () => {
             </div>
           )}
           {chatMsgs.map((m, i) => (
-            <div key={i} style={{ borderLeft: `2px solid ${m.role === 'user' ? 'var(--neon)' : 'var(--violet)'}`, padding: '4px 8px', marginBottom: 6, background: 'rgba(255,255,255,0.02)' }}>
+            <div key={i} style={{ borderLeft: `2px solid ${m.role === 'user' ? 'var(--accent)' : 'var(--violet)'}`, padding: '4px 8px', marginBottom: 6, background: 'rgba(255,255,255,0.02)' }}>
               <span className="mono muted" style={{ fontSize: 9 }}>{m.role === 'user' ? 'you' : 'loganalyst'} · </span>
               <span className="mono" style={{ fontSize: 11 }}>{m.text}{m.role === 'assistant' && chatBusy && i === chatMsgs.length - 1 && <span className="blink">▌</span>}</span>
             </div>

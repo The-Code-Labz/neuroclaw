@@ -75,7 +75,7 @@ const MCP = () => {
   };
 
   const statusColor = (s) => ({
-    ready:      'var(--neon-2)',
+    ready:      'var(--accent-2)',
     connecting: 'var(--amber)',
     error:      'var(--danger)',
     unknown:    'var(--muted)',
@@ -241,7 +241,7 @@ const McpToolRow = ({ serverId, tool }) => {
         <div className="muted" style={{ fontSize: 10, marginTop: 3 }}>{tool.description}</div>
       )}
       {open && (
-        <pre className="mono" style={{ fontSize: 10, background: 'var(--bg-2)', padding: 8, borderRadius: 3, marginTop: 6, maxHeight: 240, overflow: 'auto' }}>
+        <pre className="mono" style={{ fontSize: 10, background: 'var(--bg-1)', padding: 8, borderRadius: 3, marginTop: 6, maxHeight: 240, overflow: 'auto' }}>
           {JSON.stringify(schema ?? {}, null, 2)}
         </pre>
       )}

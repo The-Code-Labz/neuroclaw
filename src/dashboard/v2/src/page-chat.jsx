@@ -63,7 +63,13 @@ const Chat = () => {
   // data before live-data.jsx populates real UUIDs, which caused a cold-load
   // GET /api/sessions/<bad-id>/messages → 404. Let the user pick, or let the
   // first /api/chat send synthesize a new session id.
-  const [activeSession, setActiveSession] = React.useState(null);
+  // Exception: an explicit cross-page "open session" jump (nc-goto sets
+  // NC_PENDING_SESSION to a real DB id) — honor it once and clear the flag.
+  const [activeSession, setActiveSession] = React.useState(() => {
+    const pending = window.NC_PENDING_SESSION;
+    if (pending) { window.NC_PENDING_SESSION = null; return pending; }
+    return null;
+  });
   // Default to A.S.A.G.I; fall back to Alfred, then first agent.
   const [activeAgent, setActiveAgent] = React.useState(() => {
     const agents = window.NC_DATA.AGENTS || [];
@@ -903,6 +909,29 @@ const Chat = () => {
   const effectivePlain  = chatModeOverride !== null ? chatModeOverride : agentDefaultPlain;
   const [mobSessionsOpen, setMobSessionsOpen] = React.useState(false);
 
+  // Session-rail management (absorbed from the old standalone Sessions page).
+  const [sessFilter, setSessFilter] = React.useState('');
+  const onRenameSession = async (e, s) => {
+    e.stopPropagation();
+    const next = prompt('Rename session', s.title);
+    if (!next || next === s.title) return;
+    try {
+      await fetch('/api/sessions/' + s.id, { method: 'PATCH', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: next }) });
+      await window.NC_LIVE.refresh();
+    } catch (err) { alert('Failed: ' + err.message); }
+  };
+  const onDeleteSession = async (e, s) => {
+    e.stopPropagation();
+    if (!confirm(`Delete session "${s.title}" and all its messages?`)) return;
+    try {
+      await fetch('/api/sessions/' + s.id, { method: 'DELETE', credentials: 'same-origin' });
+      if (activeSession === s.id) setActiveSession(null);
+      await window.NC_LIVE.refresh();
+    } catch (err) { alert('Failed: ' + err.message); }
+  };
+  const railSessions = (SESSIONS || []).filter(s =>
+    !sessFilter || (s.title || '').toLowerCase().includes(sessFilter.toLowerCase()) || s.id.includes(sessFilter));
+
   return (
     <div className="chat-layout" style={{ height: 'var(--chat-h)', minHeight: 'var(--chat-min-h)' }}>
       {/* Mobile toggle for sessions panel */}
@@ -925,24 +954,40 @@ const Chat = () => {
             }} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>
           </div>
         </div>
+        <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--line-soft)' }}>
+          <input className="nc-input" placeholder="filter sessions…" value={sessFilter}
+                 onChange={e => setSessFilter(e.target.value)} style={{ width: '100%', fontSize: 11 }}/>
+        </div>
         <div style={{ flex: 1, overflow: 'auto' }}>
-          {SESSIONS.map(s => (
-            <div key={s.id} onClick={() => setActiveSession(s.id)} style={{
+          {railSessions.map(s => (
+            <div key={s.id} onClick={() => setActiveSession(s.id)} className="chat-sess-row" style={{
               padding: '10px 14px',
-              borderLeft: `2px solid ${activeSession === s.id ? 'var(--neon)' : 'transparent'}`,
+              borderLeft: `2px solid ${activeSession === s.id ? 'var(--accent)' : 'transparent'}`,
               background: activeSession === s.id ? 'rgba(0,183,255,0.08)' : 'transparent',
               borderBottom: '1px dashed rgba(0,183,255,0.06)',
               cursor: 'pointer',
             }}>
-              <div className="mono" style={{ fontSize: 11, color: activeSession === s.id ? '#fff' : 'var(--text-soft)', display: 'flex', justifyContent: 'space-between' }}>
+              <div className="mono" style={{ fontSize: 11, color: activeSession === s.id ? '#fff' : 'var(--text-soft)', display: 'flex', justifyContent: 'space-between', gap: 6 }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.title}</span>
                 {s.active && <span className="dot cyan pulse"/>}
               </div>
-              <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>
-                {s.last}
+              <div className="mono muted" style={{ fontSize: 10, marginTop: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                <span style={{ display: 'flex', gap: 6 }}>
+                  <span>{s.last}</span>
+                  {s.msgs != null && <span className="neonc">{s.msgs} msgs</span>}
+                </span>
+                <span className="chat-sess-actions" style={{ display: 'flex', gap: 4 }}>
+                  <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 5px' }} onClick={e => onRenameSession(e, s)} title="Rename">ren</button>
+                  <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 5px', color: 'var(--danger)' }} onClick={e => onDeleteSession(e, s)} title="Delete">del</button>
+                </span>
               </div>
             </div>
           ))}
+          {railSessions.length === 0 && (
+            <div className="mono muted" style={{ padding: 20, textAlign: 'center', fontSize: 10 }}>
+              {sessFilter ? '// no match' : '// no sessions yet'}
+            </div>
+          )}
         </div>
       </div>
 
@@ -954,7 +999,7 @@ const Chat = () => {
             <div className="mono muted" style={{ fontSize: 10, marginTop: 2, display: 'flex', gap: 10 }}>
               <span>{messages.length} msgs</span>
               <span>·</span>
-              <span style={{ color: streaming ? 'var(--amber)' : 'var(--neon-2)' }}>{streaming ? '● streaming' : '● live'}</span>
+              <span style={{ color: streaming ? 'var(--amber)' : 'var(--accent-2)' }}>{streaming ? '● streaming' : '● live'}</span>
             </div>
           </div>
           <select className="nc-select" value={activeAgent || ''} onChange={e => setActiveAgent(e.target.value)} style={{ width: 160 }}>
@@ -994,7 +1039,7 @@ const Chat = () => {
               return (
                 <div key={i} style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 14 }}>
                   <div style={{ maxWidth: '70%', padding: '10px 14px', background: 'linear-gradient(180deg, rgba(0,183,255,0.18), rgba(0,183,255,0.08))', border: '1px solid rgba(0,183,255,0.4)', borderRadius: '8px 8px 2px 8px' }}>
-                    <div style={{ display: 'flex', gap: 8, fontSize: 10, fontFamily: 'var(--mono)', color: 'var(--neon-2)', marginBottom: 4, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', gap: 8, fontSize: 10, fontFamily: 'var(--mono)', color: 'var(--accent-2)', marginBottom: 4, alignItems: 'center' }}>
                       <span>@{m.who}</span><span className="muted">·</span><span className="muted">{m.t}</span>
                       {m.slashSkill && <span className="tag cyan" style={{ fontSize: 9, padding: '1px 5px' }}>/{m.slashSkill}</span>}
                     </div>
@@ -1004,7 +1049,7 @@ const Chat = () => {
                           <img key={ai} src={a.url} alt={a.name} style={{ height: 48, borderRadius: 4, border: '1px solid rgba(0,183,255,0.3)' }} />
                         ))}
                         {(m.docs || []).map((d, di) => (
-                          <span key={di} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(0,183,255,0.2)', borderRadius: 4, padding: '2px 6px', fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--neon-2)' }}>
+                          <span key={di} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, background: 'rgba(255,255,255,0.06)', border: '1px solid rgba(0,183,255,0.2)', borderRadius: 4, padding: '2px 6px', fontFamily: 'var(--mono)', fontSize: 10, color: 'var(--accent-2)' }}>
                             📄 {d}
                           </span>
                         ))}
@@ -1027,7 +1072,7 @@ const Chat = () => {
                 </div>
                 <div style={{ maxWidth: '78%', padding: '10px 14px', background: 'linear-gradient(180deg, rgba(7,17,31,0.9), rgba(2,6,23,0.6))', border: '1px solid var(--line)', borderRadius: '8px 8px 8px 2px' }}>
                   <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }}>
-                    <span className="mono" style={{ color: isTemp ? 'var(--violet)' : 'var(--neon)', fontSize: 11 }}>@{m.agent}</span>
+                    <span className="mono" style={{ color: isTemp ? 'var(--violet)' : 'var(--accent)', fontSize: 11 }}>@{m.agent}</span>
                     {m.model && <span className="tag muted" style={{ fontSize: 9, padding: '1px 5px' }}>{m.model}</span>}
                     <span className="mono muted" style={{ fontSize: 10, marginLeft: 'auto' }}>{m.t}</span>
                     {m.body && !m.streaming && (
@@ -1041,7 +1086,7 @@ const Chat = () => {
                   {m.body === '' && m.streaming && (m.activityLog?.length ?? 0) > 0 && (
                     <div style={{ borderLeft: '2px solid rgba(0,183,255,0.2)', paddingLeft: 8, marginBottom: 4 }}>
                       {m.activityLog.map((entry, ei) => (
-                        <div key={ei} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '2px 0', fontFamily: 'var(--mono)', fontSize: 10, color: entry.done ? 'rgba(255,255,255,0.25)' : 'var(--neon)' }}>
+                        <div key={ei} style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '2px 0', fontFamily: 'var(--mono)', fontSize: 10, color: entry.done ? 'rgba(255,255,255,0.25)' : 'var(--accent)' }}>
                           <span style={{ width: 14, textAlign: 'center', display: 'inline-block', animation: entry.done ? 'none' : 'spin 0.8s linear infinite' }}>
                             {entry.done ? '✓' : '◌'}
                           </span>
@@ -1090,7 +1135,7 @@ const Chat = () => {
                   {m.streaming && (m.activity || '').trim() && !(m.body === '' && (m.activityLog?.length ?? 0) > 0) && (
                     <div style={{
                       fontFamily: 'var(--mono)', fontSize: 10,
-                      color: 'var(--neon)', opacity: 0.7,
+                      color: 'var(--accent)', opacity: 0.7,
                       marginTop: 4, display: 'flex', alignItems: 'center', gap: 6,
                     }}>
                       <span style={{ display: 'inline-block', animation: 'spin 0.8s linear infinite' }}>◌</span>
@@ -1176,7 +1221,7 @@ const Chat = () => {
                 <div className="nc-panel" style={{ position: 'absolute', bottom: 'calc(100% + 6px)', left: 0, right: 0, padding: 4, maxHeight: 280, overflow: 'auto', boxShadow: '0 6px 20px rgba(0,0,0,0.5)', zIndex: 5 }}>
                   {slashState.cmdMatches.length > 0 && (
                     <>
-                      <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--neon)' }}>COMMANDS · tab/enter to insert</div>
+                      <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--accent)' }}>COMMANDS · tab/enter to insert</div>
                       {slashState.cmdMatches.map(c => (
                         <div key={c.name}
                              onMouseDown={e => { e.preventDefault(); acceptSlash(c.name); }}
@@ -1192,7 +1237,7 @@ const Chat = () => {
                   )}
                   {slashState.skillMatches.length > 0 && (
                     <>
-                      <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--neon)', borderTop: slashState.cmdMatches.length > 0 ? '1px solid var(--line)' : 'none', marginTop: slashState.cmdMatches.length > 0 ? 4 : 0 }}>SKILLS · tab/enter to insert</div>
+                      <div className="label-tiny" style={{ padding: '4px 8px', color: 'var(--accent)', borderTop: slashState.cmdMatches.length > 0 ? '1px solid var(--line)' : 'none', marginTop: slashState.cmdMatches.length > 0 ? 4 : 0 }}>SKILLS · tab/enter to insert</div>
                       {slashState.skillMatches.map(s => (
                         <div key={s.name}
                              onMouseDown={e => { e.preventDefault(); acceptSlash(s.name); }}
@@ -1250,7 +1295,7 @@ const Chat = () => {
                     title={effectivePlain
                       ? 'Chat mode ON for this conversation — plain completion (no tools/skills/MCP). Click to switch to full agent mode.'
                       : 'Full agent mode. Click to switch this conversation to plain chat mode.'}
-                    style={{ padding: '4px 8px', fontSize: 11, color: effectivePlain ? 'var(--neon)' : undefined, borderColor: effectivePlain ? 'var(--neon)' : undefined }}>
+                    style={{ padding: '4px 8px', fontSize: 11, color: effectivePlain ? 'var(--accent)' : undefined, borderColor: effectivePlain ? 'var(--accent)' : undefined }}>
               💬 {effectivePlain ? 'CHAT' : 'chat'}
             </button>
             <button className="nc-btn ghost" onClick={toggleRecording} disabled={streaming || transcribing}
@@ -1295,7 +1340,7 @@ const Chat = () => {
         </div>
         <div style={{ padding: 14, flex: 1, overflow: 'auto' }}>
           <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.7 }}>
-            <div style={{ color: 'var(--neon)' }}># last route</div>
+            <div style={{ color: 'var(--accent)' }}># last route</div>
             {route ? (
               <>
                 <div>winner: <span className="neonc">{route.winner || '—'}</span></div>

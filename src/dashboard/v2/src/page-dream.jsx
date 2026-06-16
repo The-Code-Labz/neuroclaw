@@ -67,7 +67,7 @@ const LiveTab = ({ running, events, lastEntry }) => {
 
   const stepColor = (state) =>
     state === 'done'   ? 'var(--green)'  :
-    state === 'active' ? 'var(--neon)'   : 'var(--muted)';
+    state === 'active' ? 'var(--accent)'   : 'var(--muted)';
 
   return (
     <div>
@@ -117,7 +117,7 @@ const LiveTab = ({ running, events, lastEntry }) => {
               <span className="mono" style={{ flex: 1, fontSize: 11, color: stepColor(state) }}>
                 {step.num} {step.label}
               </span>
-              <span className="mono" style={{ fontSize: 10, color: state === 'idle' ? 'var(--muted)' : 'var(--neon-2)', textAlign: 'right', minWidth: 160 }}>
+              <span className="mono" style={{ fontSize: 10, color: state === 'idle' ? 'var(--muted)' : 'var(--accent-2)', textAlign: 'right', minWidth: 160 }}>
                 {state === 'idle' ? '—' : meta}
               </span>
             </div>
@@ -132,13 +132,13 @@ const LiveTab = ({ running, events, lastEntry }) => {
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 6 }}>
             {(vp.procedures ?? []).map((p, i) => (
               <div key={i} className="nc-panel" style={{ padding: '7px 10px' }}>
-                <div className="mono" style={{ fontSize: 7, color: 'var(--neon)', letterSpacing: '.1em', marginBottom: 3 }}>PROCEDURAL</div>
+                <div className="mono" style={{ fontSize: 7, color: 'var(--accent)', letterSpacing: '.1em', marginBottom: 3 }}>PROCEDURAL</div>
                 <div className="mono" style={{ fontSize: 10, color: '#fff' }}>{p.split('/').pop()?.replace(/_/g, ' ') ?? p}</div>
               </div>
             ))}
             {(vp.insights ?? []).map((ins, i) => (
               <div key={i} className="nc-panel" style={{ padding: '7px 10px' }}>
-                <div className="mono" style={{ fontSize: 7, color: 'var(--neon-2)', letterSpacing: '.1em', marginBottom: 3 }}>INSIGHT</div>
+                <div className="mono" style={{ fontSize: 7, color: 'var(--accent-2)', letterSpacing: '.1em', marginBottom: 3 }}>INSIGHT</div>
                 <div className="mono" style={{ fontSize: 10, color: '#fff' }}>{ins.split('/').pop()?.replace(/_/g, ' ') ?? ins}</div>
               </div>
             ))}
@@ -229,7 +229,7 @@ const JournalEntry = ({ entry }) => {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6, marginBottom: 12 }}>
         {stats.map(({ label, val }) => (
           <div key={label} className="nc-panel" style={{ padding: '6px 8px', textAlign: 'center' }}>
-            <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--neon)' }}>{val}</div>
+            <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--accent)' }}>{val}</div>
             <div className="label-tiny" style={{ fontSize: 7 }}>{label}</div>
           </div>
         ))}
@@ -239,7 +239,7 @@ const JournalEntry = ({ entry }) => {
         {steps.map(({ name, val }) => (
           <div key={name} className="mono" style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', borderBottom: '1px solid var(--line)', fontSize: 10 }}>
             <span style={{ color: 'var(--text)' }}>{name}</span>
-            <span style={{ color: 'var(--neon-2)' }}>{val}</span>
+            <span style={{ color: 'var(--accent-2)' }}>{val}</span>
           </div>
         ))}
       </div>
@@ -374,8 +374,8 @@ const Dream = () => {
 
   const tabStyle = (id) => ({
     padding: '9px 16px', fontFamily: 'var(--mono)', fontSize: 10, letterSpacing: '.1em',
-    color: activeTab === id ? 'var(--neon)' : 'var(--muted)',
-    borderBottom: activeTab === id ? '2px solid var(--neon)' : '2px solid transparent',
+    color: activeTab === id ? 'var(--accent)' : 'var(--muted)',
+    borderBottom: activeTab === id ? '2px solid var(--accent)' : '2px solid transparent',
     background: 'transparent', border: 'none',
     cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6,
   });
@@ -409,21 +409,21 @@ const Dream = () => {
 
       <Section title="WASH PIPELINE">
         <div style={{ position: 'relative', padding: '20px 0', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ position: 'absolute', left: '6%', right: '6%', top: '50%', height: 2, background: 'linear-gradient(90deg, rgba(0,183,255,0.2), var(--neon), var(--neon-2), var(--violet), rgba(139,92,246,0.4))', boxShadow: '0 0 10px rgba(0,183,255,0.4)' }}/>
+          <div style={{ position: 'absolute', left: '6%', right: '6%', top: '50%', height: 2, background: 'linear-gradient(90deg, rgba(0,183,255,0.2), var(--accent), var(--accent-2), var(--violet), rgba(139,92,246,0.4))', boxShadow: '0 0 10px rgba(0,183,255,0.4)' }}/>
           {pipeline.map((s, i) => {
             const nodeState = pipelineNodeState(i);
             return (
               <div key={i} style={{ position: 'relative', textAlign: 'center', flex: 1 }}>
                 <div style={{
                   width: 50, height: 50, borderRadius: '50%', margin: '0 auto',
-                  border: `1.5px solid ${nodeState === 'done' ? 'var(--green)' : nodeState === 'active' ? 'var(--neon)' : 'var(--line-hard)'}`,
-                  boxShadow: nodeState === 'done' ? '0 0 14px rgba(16,185,129,0.35)' : nodeState === 'active' ? '0 0 18px var(--neon)' : '0 0 8px rgba(0,183,255,0.3)',
+                  border: `1.5px solid ${nodeState === 'done' ? 'var(--green)' : nodeState === 'active' ? 'var(--accent)' : 'var(--line-hard)'}`,
+                  boxShadow: nodeState === 'done' ? '0 0 14px rgba(16,185,129,0.35)' : nodeState === 'active' ? '0 0 18px var(--accent)' : '0 0 8px rgba(0,183,255,0.3)',
                   display: 'flex', alignItems: 'center', justifyContent: 'center',
                   fontFamily: 'var(--mono)', fontWeight: 700,
-                  color: nodeState === 'done' ? 'var(--green)' : nodeState === 'active' ? 'var(--neon)' : '#fff',
+                  color: nodeState === 'done' ? 'var(--green)' : nodeState === 'active' ? 'var(--accent)' : '#fff',
                   fontSize: 12, background: '#020617', position: 'relative', zIndex: 1,
                 }}>{i + 1}</div>
-                <div className="mono" style={{ fontSize: 10, marginTop: 8, color: nodeState === 'done' ? 'var(--green)' : nodeState === 'active' ? 'var(--neon)' : 'var(--text-soft)', letterSpacing: '0.06em' }}>
+                <div className="mono" style={{ fontSize: 10, marginTop: 8, color: nodeState === 'done' ? 'var(--green)' : nodeState === 'active' ? 'var(--accent)' : 'var(--text-soft)', letterSpacing: '0.06em' }}>
                   {s.toUpperCase()}
                 </div>
               </div>

@@ -66,7 +66,7 @@ const HiveMind = () => {
                 return (
                   <div key={i} className="mono" style={{ display: 'grid', gridTemplateColumns: '90px 22px 110px 200px 1fr', gap: 12, padding: '8px 16px', borderBottom: '1px dashed rgba(0,183,255,0.06)', alignItems: 'center', fontSize: 11 }}>
                     <span className="muted">{e.t}</span>
-                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: e.tone === 'blue' ? 'var(--neon)' : e.tone === 'cyan' ? 'var(--neon-2)' : e.tone === 'violet' ? 'var(--violet)' : e.tone === 'amber' ? 'var(--amber)' : e.tone === 'red' ? 'var(--danger)' : 'var(--green)', boxShadow: `0 0 6px currentColor` }}/>
+                    <span style={{ width: 8, height: 8, borderRadius: '50%', background: e.tone === 'blue' ? 'var(--accent)' : e.tone === 'cyan' ? 'var(--accent-2)' : e.tone === 'violet' ? 'var(--violet)' : e.tone === 'amber' ? 'var(--amber)' : e.tone === 'red' ? 'var(--danger)' : 'var(--green)', boxShadow: `0 0 6px currentColor` }}/>
                     <span style={{ color: 'var(--text)' }}>@{e.agent}</span>
                     <span className={`tag ${toneCls}`} style={{ fontSize: 9, justifySelf: 'start' }}>{e.action}</span>
                     <span style={{ color: 'var(--text-soft)' }}>{e.summary}</span>
@@ -155,7 +155,7 @@ const TracesPanel = ({ search }) => {
               style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px', cursor: 'pointer', background: isOpen ? 'rgba(0,183,255,0.04)' : 'transparent' }}
             >
               <span className="dot cyan pulse" style={{ flexShrink: 0 }}/>
-              <span className="mono" style={{ fontWeight: 700, color: 'var(--neon-2)', fontSize: 12 }}>@{run.agent_name || 'unknown'}</span>
+              <span className="mono" style={{ fontWeight: 700, color: 'var(--accent-2)', fontSize: 12 }}>@{run.agent_name || 'unknown'}</span>
               <span className="mono muted" style={{ fontSize: 11 }}>{(() => { const iso = (run.started_at || '').includes('T') ? run.started_at : (run.started_at || '').replace(' ', 'T') + 'Z'; const d = new Date(iso); return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true, hour: 'numeric', minute: '2-digit', second: '2-digit' }); })()}</span>
               {durationMs !== null && <span className="tag cyan" style={{ fontSize: 9 }}>{(durationMs / 1000).toFixed(1)}s</span>}
               <span className="tag" style={{ fontSize: 9 }}>{run.event_count ?? '?'} events</span>
@@ -193,12 +193,12 @@ const TraceEventRow = ({ ev }) => {
     tool_call:         { glyph: '⚙',  color: 'var(--amber)',   label: 'TOOL CALL' },
     tool_result:       { glyph: '✓',  color: 'var(--green)',   label: 'RESULT' },
     tool_error:        { glyph: '✗',  color: 'var(--danger)',  label: 'ERROR' },
-    agent_response:    { glyph: '◀',  color: 'var(--neon)',    label: 'RESPONSE' },
-    auto_route:        { glyph: '→',  color: 'var(--neon-2)',  label: 'ROUTE' },
-    manual_delegation: { glyph: '→',  color: 'var(--neon-2)',  label: 'DELEGATE' },
-    task_decomposed:   { glyph: '⊕',  color: 'var(--neon-2)',  label: 'DECOMPOSE' },
-    multi_agent_step:  { glyph: '⊕',  color: 'var(--neon-2)',  label: 'STEP' },
-    result_merged:     { glyph: '⊕',  color: 'var(--neon-2)',  label: 'MERGE' },
+    agent_response:    { glyph: '◀',  color: 'var(--accent)',    label: 'RESPONSE' },
+    auto_route:        { glyph: '→',  color: 'var(--accent-2)',  label: 'ROUTE' },
+    manual_delegation: { glyph: '→',  color: 'var(--accent-2)',  label: 'DELEGATE' },
+    task_decomposed:   { glyph: '⊕',  color: 'var(--accent-2)',  label: 'DECOMPOSE' },
+    multi_agent_step:  { glyph: '⊕',  color: 'var(--accent-2)',  label: 'STEP' },
+    result_merged:     { glyph: '⊕',  color: 'var(--accent-2)',  label: 'MERGE' },
   })[ev.action] || { glyph: '·', color: 'var(--muted)', label: ev.action };
 
   let primary = ev.summary || '';
@@ -236,7 +236,7 @@ const TraceEventRow = ({ ev }) => {
           <span
             onClick={() => setShowFull(s => !s)}
             className="mono"
-            style={{ fontSize: 9, color: 'var(--neon)', cursor: 'pointer', flexShrink: 0, paddingTop: 2 }}
+            style={{ fontSize: 9, color: 'var(--accent)', cursor: 'pointer', flexShrink: 0, paddingTop: 2 }}
           >{showFull ? 'collapse' : 'expand'}</span>
         )}
       </div>

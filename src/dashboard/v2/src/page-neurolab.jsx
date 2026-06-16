@@ -246,7 +246,7 @@ const FloorCanvas = ({ rooms, agents, agentRooms, agentBehavior = {}, beams = []
   <div className="nc-panel glow" style={{ padding: 0, background: '#060610', overflow: 'hidden', position: 'relative' }}>
     <div className="scan-line"/>
     <div style={{ padding: '8px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-      <div className="pixel" style={{ fontSize: 12, color: 'var(--neon)', letterSpacing: '.2em', textShadow: '0 0 8px var(--neon)' }}>NEUROCLAW HQ · LAB FLOOR</div>
+      <div className="pixel" style={{ fontSize: 12, color: 'var(--accent)', letterSpacing: '.2em', textShadow: '0 0 8px var(--accent)' }}>NEUROCLAW HQ · LAB FLOOR</div>
       <div className="mono muted" style={{ fontSize: 9 }}>T+{String(tick).padStart(5,'0')} <span className="blink">▌</span></div>
     </div>
     <div style={{ overflowX: 'auto', overflowY: 'hidden' }}>
@@ -334,7 +334,7 @@ const RightPanel = ({ rooms, agents, agentRooms, selectedId, agentBehavior = {},
               <div>STATUS · <span style={{ color: '#fff' }}>{selectedAgent.status}</span></div>
               <div>HOME · <span style={{ color: homeRoom?.color || 'var(--muted)' }}>{homeRoom?.name || 'unassigned'}</span></div>
               {visitRoom && <div>VISITING · <span style={{ color: visitRoom.color }}>{visitRoom.name}</span></div>}
-              <div>BEHAVIOR · <span style={{ color: 'var(--neon)' }}>{beh?.state || 'desk'}</span></div>
+              <div>BEHAVIOR · <span style={{ color: 'var(--accent)' }}>{beh?.state || 'desk'}</span></div>
               <div>MODEL · <span style={{ color: '#fff' }}>{selectedAgent.model}</span></div>
             </div>
           </div>

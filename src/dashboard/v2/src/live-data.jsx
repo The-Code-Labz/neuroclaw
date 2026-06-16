@@ -332,6 +332,17 @@ let lastError = null;
 let lastCpuSample = null;
 window.NC_LAST_REFRESH = null;
 
+// ── Keyed ticks ─────────────────────────────────────────────────────────────
+// nc-data-tick carries `detail.keys` — the *result keys* (the first element of
+// each _PRIMARY_CALLS/_SECONDARY_CALLS entry, e.g. 'agents', 'providers') that
+// just changed. usePageData() uses this to re-render only when its own keys
+// change (§3.3 scoped re-renders). The legacy App-level listener ignores
+// `keys` and re-renders globally, so this metadata is fully backward-compatible.
+const BOOT_KEYS = ['status', 'core', 'claude', 'agents', 'sessions', 'tasks', 'hive', 'notifications'];
+function emitTick(detail = {}) {
+  window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now(), ...detail } }));
+}
+
 function mapStatus(status) {
   const cpu = status?.process?.cpuMicros;
   let cpuLoadPct = window.NC_DATA.STATUS?.process?.cpuLoadPct ?? null;
@@ -377,18 +388,17 @@ const _PRIMARY_CALLS = [
 ];
 
 const _SECONDARY_CALLS = [
+  // NC_DATA key-ownership audit (2026-06-16): dropped 4 dead fetches with no
+  // live consumer — logs/config (page-logs & page-settings self-fetch),
+  // areas (page-para deleted), memHive (never applied). See the audit note.
   ['memory',        '/api/memory/index?limit=500'],
   ['comms',         '/api/agent-messages?limit=80'],
   ['commsNotes',    '/api/comms/notes?limit=80'],
-  ['logs',          '/api/logs'],
   ['providers',     '/api/providers'],
   ['models',        '/api/models'],
   ['spend',         '/api/models/spend'],
-  ['memHive',       '/api/memory/hive?limit=40'],
   ['memStats',      '/api/memory/index/stats'],
   ['vaultTree',     '/api/vault/tree'],
-  ['config',        '/api/config'],
-  ['areas',         '/api/areas'],
   ['heartbeat',     '/api/heartbeat/status'],
   ['mcpServers',    '/api/mcp/servers'],
   ['projects',      '/api/projects'],
@@ -612,8 +622,8 @@ function applyResults(r) {
     const lh = r.spend.lastHour || { total_tokens: 0, est_cost_usd: 0, call_count: 0 };
     const totalTokens = lh.total_tokens || 1;
     const providerColors = {
-      voidai:      'var(--neon)',
-      anthropic:   'var(--neon-2)',
+      voidai:      'var(--accent)',
+      anthropic:   'var(--accent-2)',
       'claude-cli':'#7dd3fc',
       codex:       'var(--violet)',
       gemini:      '#4ade80',
@@ -645,7 +655,7 @@ function applyResults(r) {
       : (r.spend.byTier || []).map(t => ({
           name:  (t.tier || '').toUpperCase(),
           share: t.total_tokens / totalTokens,
-          color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--neon-2)' : 'var(--neon)',
+          color: t.tier === 'high' ? 'var(--violet)' : t.tier === 'mid' ? 'var(--accent-2)' : 'var(--accent)',
         }));
 
     // Build message sparkline from real data
@@ -749,7 +759,7 @@ async function refreshAll() {
     primaryPromises[coreIdx].then(([k, data]) => {
       if (data && data.checks) {
         applyResults({ [k]: data });
-        window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now(), partial: true } }));
+        emitTick({ partial: true, keys: ['core'] });
       }
     }).catch(() => {});
   }
@@ -763,7 +773,7 @@ async function refreshAll() {
   applyResults(r1);
   window.NC_DATA.LIVE_META = { refreshedAt: Date.now(), loaded: Object.keys(r1).filter(k => r1[k] != null), failed: [], partial: true };
   window.NC_LAST_REFRESH = Date.now();
-  window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH, partial: true } }));
+  emitTick({ partial: true, keys: _PRIMARY_CALLS.map(([k]) => k) });
 
   // ── Wave 2: full dataset ───────────────────────────────────────────────
   const secondarySettled = await Promise.allSettled(secondaryPromises);
@@ -781,7 +791,7 @@ async function refreshAll() {
   window.NC_DATA.LIVE_META = { refreshedAt: Date.now(), loaded, failed };
   window.NC_LAST_REFRESH = Date.now();
   lastError = null;
-  window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH } }));
+  emitTick({ keys: Object.keys(r) });
 
   // Persist CORE state so new tabs restore it instantly (no BOOTING flash).
   const core = window.NC_DATA.CORE;
@@ -833,7 +843,7 @@ async function refreshSecondary() {
   applyResults(r);
   window.NC_DATA.LIVE_META = { ...window.NC_DATA.LIVE_META, refreshedAt: Date.now() };
   window.NC_LAST_REFRESH = Date.now();
-  window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: window.NC_LAST_REFRESH } }));
+  emitTick({ keys: Object.keys(r) });
 }
 
 window.NC_LIVE = {
@@ -846,7 +856,7 @@ window.NC_LIVE = {
       applyResults(msg);
       window.NC_DATA.LIVE_META = { refreshedAt: Date.now(), loaded: ['core','agents','sessions','tasks','hive','notifications','status'], failed: [], partial: false };
       window.NC_LAST_REFRESH = Date.now();
-      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      emitTick({ keys: BOOT_KEYS });
       // Persist CORE so subsequent tabs start with real state
       const core = window.NC_DATA.CORE;
       if (core && core.state && core.state !== 'booting') {
@@ -855,22 +865,22 @@ window.NC_LIVE = {
       setStatus(`LIVE · ${window.NC_DATA.AGENTS?.length ?? 0} agents · stream`, '#00f5d4');
     } else if (msg.type === 'agents') {
       applyResults({ agents: msg.agents, tasks: window.NC_DATA.TASKS });
-      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      emitTick({ keys: ['agents'] });
     } else if (msg.type === 'tasks') {
       applyResults({ tasks: msg.tasks });
-      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      emitTick({ keys: ['tasks', 'agents'] });
     } else if (msg.type === 'hive_event') {
       if (msg.event) window.NC_DATA.HIVE_EVENTS = [msg.event, ...(window.NC_DATA.HIVE_EVENTS || [])].slice(0, 120);
-      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      emitTick({ keys: ['hive'] });
     } else if (msg.type === 'notification') {
       if (msg.notification) {
         window.NC_DATA.NOTIFICATIONS = [msg.notification, ...(window.NC_DATA.NOTIFICATIONS || [])].slice(0, 80);
         window.NC_DATA.NOTIFICATIONS_UNREAD = (window.NC_DATA.NOTIFICATIONS_UNREAD || 0) + 1;
-        window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+        emitTick({ keys: ['notifications'] });
       }
     } else if (msg.type === 'core_update') {
       applyResults({ core: msg.core, status: msg.status });
-      window.dispatchEvent(new CustomEvent('nc-data-tick', { detail: { ts: Date.now() } }));
+      emitTick({ keys: ['core', 'status'] });
     }
   },
 
@@ -916,6 +926,30 @@ window.NC_LIVE = {
     } catch { /**/ }
 
     setStatus('LIVE · connecting…');
+
+    // ── Boot snapshot: one aggregated call for instant first paint (§3.1) ──
+    // The SSE stream takes over for ongoing updates the moment it connects.
+    // If /api/boot is unavailable (older server), fall back to the 8 individual
+    // primary calls — so this is always safe and never blocks the stream.
+    try {
+      const boot = await window.NC_API.get('/api/boot');
+      applyResults(boot);
+      window.NC_DATA.LIVE_META = {
+        refreshedAt: Date.now(),
+        loaded: Object.keys(boot).filter(k => boot[k] != null),
+        failed: [], partial: true,
+      };
+      window.NC_LAST_REFRESH = Date.now();
+      emitTick({ partial: true, keys: BOOT_KEYS });
+      const core = window.NC_DATA.CORE;
+      if (core && core.state && core.state !== 'booting') {
+        try { localStorage.setItem('nc_core_cache', JSON.stringify({ core, savedAt: Date.now() })); } catch { /* quota */ }
+      }
+    } catch (err) {
+      console.warn('[NC_LIVE] /api/boot unavailable, falling back to individual primaries:', err.message);
+      await refreshAll().catch(() => {});
+    }
+
     this._startSSE();
 
     // Secondary data (analytics, memory, vault…) — not pushed by SSE, poll every 120s.
@@ -928,6 +962,63 @@ window.NC_LIVE = {
   stop() { if (this._timer) { clearInterval(this._timer); this._timer = null; } },
   lastError() { return lastError; },
 };
+
+// ── usePageData — page-owned data fetching (Dashboard v3 §3.2) ──────────────
+// A page declares the endpoints it needs (keyed by *result key* — the same
+// names applyResults() and _SECONDARY_CALLS use, e.g. 'providers', 'spend'):
+//
+//   const d = usePageData({ providers: '/api/providers', spend: '/api/models/spend' });
+//   // read d.PROVIDERS, d.SPEND ...
+//
+// Behaviour:
+//   • fetches on mount, runs each result through the existing applyResults mapper
+//   • serves the NC_DATA cache instantly on revisit; re-fetches only if stale
+//     (>refreshMs, default 60s) so tab-switching is instant
+//   • re-renders when ITS keys change (keyed nc-data-tick) — falls back to
+//     re-rendering on every tick when a tick carries no `keys` (back-compat)
+//
+// Until Phase 4 wires pages to this + deletes the 120s secondary sweep, the
+// sweep keeps these keys fresh too; the two coexist safely (cache de-dupes).
+window.NC_DATA._pageMeta = window.NC_DATA._pageMeta || {};
+function usePageData(spec, opts = {}) {
+  const refreshMs = opts.refreshMs ?? 60000;
+  const resultKeys = Object.keys(spec);
+  const [, force] = React.useReducer((x) => x + 1, 0);
+
+  React.useEffect(() => {
+    let alive = true;
+    const meta = window.NC_DATA._pageMeta;
+
+    async function load(forceFresh) {
+      await Promise.all(Object.entries(spec).map(async ([k, url]) => {
+        if (!forceFresh && meta[k] && Date.now() - meta[k] < refreshMs) return; // fresh cache
+        try {
+          const d = await window.NC_API.get(url);
+          applyResults({ [k]: d });
+          meta[k] = Date.now();
+        } catch (e) { console.warn('[usePageData]', k, e.message); }
+      }));
+      if (alive) force();
+    }
+    load(false);
+
+    const onTick = (e) => {
+      const keys = e.detail && e.detail.keys;
+      if (!keys || keys.some((x) => resultKeys.includes(x))) force();
+    };
+    window.addEventListener('nc-data-tick', onTick);
+    const timer = refreshMs ? setInterval(() => load(true), refreshMs) : null;
+    return () => {
+      alive = false;
+      window.removeEventListener('nc-data-tick', onTick);
+      if (timer) clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify(spec), refreshMs]);
+
+  return window.NC_DATA;
+}
+window.usePageData = usePageData;
 
 // Auto-start on script load. Defer until DOM ready so the badge can attach.
 if (document.readyState === 'loading') {

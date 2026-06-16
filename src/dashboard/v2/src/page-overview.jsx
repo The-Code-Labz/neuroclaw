@@ -10,13 +10,13 @@ const Overview = () => {
   const coreChecks = core.checks || {};
   const coreActions = core.actions || {};
   const stateTone = (state) => ({
-    awake: 'var(--neon-2)',
+    awake: 'var(--accent-2)',
     degraded: 'var(--amber)',
-    booting: 'var(--neon)',
+    booting: 'var(--accent)',
     offline: 'var(--danger)',
   }[state] || 'var(--text-soft)');
   const checkTone = (state) => ({
-    ok: 'var(--neon-2)',
+    ok: 'var(--accent-2)',
     warn: 'var(--amber)',
     fail: 'var(--danger)',
     off: 'var(--muted)',
@@ -83,11 +83,11 @@ const Overview = () => {
         {/* CORE orb */}
         <div className="nc-panel glow" style={{ padding: 18, display: 'flex', flexDirection: 'column', alignItems: 'center', overflow: 'hidden', position: 'relative' }}>
           <div className="scan-line" />
-          <div className="label-tiny" style={{ alignSelf: 'flex-start', color: 'var(--neon)' }}>NEUROCLAW · CORE</div>
+          <div className="label-tiny" style={{ alignSelf: 'flex-start', color: 'var(--accent)' }}>NEUROCLAW · CORE</div>
           <div className="orb-container" style={{ flex: 1, position: 'relative' }}>
             <div className="orb" />
             <div style={{ position: 'absolute', textAlign: 'center', fontFamily: 'var(--mono)' }}>
-              <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>CORE STATE</div>
+              <div className="label-tiny" style={{ color: 'var(--accent-2)' }}>CORE STATE</div>
               <div style={{ fontSize: 22, fontWeight: 700, color: stateTone(core.state), textShadow: `0 0 10px ${stateTone(core.state)}` }}>{String(core.state || 'booting').toUpperCase()}</div>
               <div style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 2 }}>// {Number(core.score || 0).toFixed(3)} health</div>
               <div style={{ fontSize: 9, color: 'var(--muted)', marginTop: 3 }}>{core.checkedAt ? new Date(core.checkedAt).toLocaleTimeString('en-US', { hour12: true }) : 'waiting for probe'}</div>
@@ -148,7 +148,7 @@ const Overview = () => {
                   <span>{k}</span><span style={{ color: 'var(--muted)', fontSize: 9 }}>{sub}</span>
                 </div>
                 <div className="bar-track">
-                  <div className="bar-fill" title={check?.detail || ''} style={{ width: `${v*100}%`, background: `linear-gradient(90deg, ${c}, var(--neon-2))` }} />
+                  <div className="bar-fill" title={check?.detail || ''} style={{ width: `${v*100}%`, background: `linear-gradient(90deg, ${c}, var(--accent-2))` }} />
                 </div>
               </div>
               );
@@ -185,10 +185,10 @@ const Overview = () => {
         <div className="nc-panel glow" style={{ padding: 0, overflow: 'hidden' }}>
           <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between' }}>
             <div className="label-tiny neonc">HIVE MIND · LIVE</div>
-            <div className="mono" style={{ fontSize: 10, color: 'var(--neon-2)' }}><span className="dot cyan pulse" style={{ marginRight: 4 }} />tx</div>
+            <div className="mono" style={{ fontSize: 10, color: 'var(--accent-2)' }}><span className="dot cyan pulse" style={{ marginRight: 4 }} />tx</div>
           </div>
           <div style={{ maxHeight: 240, overflow: 'auto' }}>
-            {HIVE_EVENTS.slice(0, 8).map((e, i) => (
+            {(HIVE_EVENTS || []).slice(0, 8).map((e, i) => (
               <div key={i} style={{ padding: '8px 14px', borderBottom: '1px dashed rgba(0,183,255,0.06)', display: 'grid', gridTemplateColumns: '60px 1fr', gap: 8, alignItems: 'flex-start' }}>
                 <span className="mono muted" style={{ fontSize: 10 }}>{e.t.slice(0, 5)}</span>
                 <div>
@@ -206,7 +206,7 @@ const Overview = () => {
         {/* Agents quick */}
         <div className="nc-panel glow" style={{ padding: 16 }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>AGENT ROSTER</div>
-          {AGENTS.slice(0, 6).map(a => (
+          {(AGENTS || []).slice(0, 6).map(a => (
             <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 4px', borderBottom: '1px dashed rgba(0,183,255,0.06)' }}>
               <div style={{ width: 28, height: 28, borderRadius: 6, background: a.temp ? 'radial-gradient(circle, rgba(139,92,246,0.5), rgba(139,92,246,0.1))' : 'radial-gradient(circle, rgba(0,183,255,0.5), rgba(0,183,255,0.1))', border: `1px solid ${a.temp ? 'rgba(139,92,246,0.5)' : 'var(--line-hard)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 11, fontWeight: 700, overflow: 'hidden' }}>
                 {a._raw?.avatar_url

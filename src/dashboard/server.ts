@@ -229,7 +229,7 @@ app.get('/icon.svg', (c) => {
 app.get('/sw.js', (c) => {
   c.header('Content-Type', 'application/javascript; charset=utf-8');
   c.header('Cache-Control', 'no-cache');
-  return c.body(`const CACHE='neuroclaw-v1';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg','/chat-mode'];
+  return c.body(`const CACHE='neuroclaw-v3-dash';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg','/chat-mode'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)));self.skipWaiting();});
 self.addEventListener('activate',e=>{e.waitUntil(Promise.all([clients.claim(),caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))]));});
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/api/')||u.origin!==location.origin||u.pathname.endsWith('.jsx'))return;e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).catch(()=>new Response('',{status:503}))));});`);

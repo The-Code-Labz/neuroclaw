@@ -266,7 +266,7 @@ const Skills = () => {
           {expanded[s.name] && (
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <div className="label-tiny" style={{ marginBottom: 6 }}>SKILL.md body</div>
-              <pre className="mono" style={{ fontSize: 11, background: 'var(--bg-2)', padding: 10, borderRadius: 3, maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
+              <pre className="mono" style={{ fontSize: 11, background: 'var(--bg-1)', padding: 10, borderRadius: 3, maxHeight: 320, overflow: 'auto', whiteSpace: 'pre-wrap' }}>
                 {s.body || s.bodyPreview || '// (empty)'}
               </pre>
 
@@ -444,7 +444,7 @@ const SkillEditor = ({ editing, setEditing, submit, cancel, busy }) => {
         </div>
 
         {editing.output && (
-          <pre className="mono" style={{ fontSize: 11, background: 'var(--bg-2)', padding: 10, borderRadius: 3, maxHeight: 360, overflow: 'auto', marginTop: 14, whiteSpace: 'pre-wrap' }}>
+          <pre className="mono" style={{ fontSize: 11, background: 'var(--bg-1)', padding: 10, borderRadius: 3, maxHeight: 360, overflow: 'auto', marginTop: 14, whiteSpace: 'pre-wrap' }}>
             {editing.output}
           </pre>
         )}
@@ -562,7 +562,7 @@ const SkillEditor = ({ editing, setEditing, submit, cancel, busy }) => {
             existing skills whose descriptions look similar to what's being typed,
             so the author can decide whether to merge or sharpen. */}
         {collisions.length > 0 && (
-          <div className="mono" style={{ fontSize: 10, marginTop: 6, padding: '6px 8px', background: 'var(--bg-2)', borderLeft: '2px solid var(--warning, #d4a017)', borderRadius: 2 }}>
+          <div className="mono" style={{ fontSize: 10, marginTop: 6, padding: '6px 8px', background: 'var(--bg-1)', borderLeft: '2px solid var(--warning, #d4a017)', borderRadius: 2 }}>
             <div className="muted" style={{ marginBottom: 3 }}>// description overlaps with existing skill{collisions.length === 1 ? '' : 's'} — sharpen, merge, or ignore:</div>
             {collisions.map(h => (
               <div key={h.name} style={{ display: 'flex', gap: 8 }}>

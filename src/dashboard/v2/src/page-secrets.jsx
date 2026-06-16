@@ -16,8 +16,8 @@
 const SECRET_TYPES = ['PAT', 'KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'URL', 'CUSTOM'];
 
 const SCOPE_BADGE_COLOR = {
-  SHARED: 'var(--neon)',
-  NEUROCLAW: 'var(--neon-2)',
+  SHARED: 'var(--accent)',
+  NEUROCLAW: 'var(--accent-2)',
 };
 
 const TYPE_BADGE_COLOR = {
@@ -309,8 +309,8 @@ const Secrets = () => {
 
       {/* Status bar */}
       <div style={{ display: 'flex', gap: 12, marginBottom: 14, flexWrap: 'wrap' }}>
-        <StatChip label="MANAGED"      value={totalManaged}        color="var(--neon)" />
-        <StatChip label="SCOPES"       value={allScopes.length}    color="var(--neon-2)" />
+        <StatChip label="MANAGED"      value={totalManaged}        color="var(--accent)" />
+        <StatChip label="SCOPES"       value={allScopes.length}    color="var(--accent-2)" />
         <StatChip label="UNMANAGED"    value={orphans.length}      color="#ffb86c" />
         <StatChip label="AGENT PREFIXES" value={agentPrefixes.length} color="#bd93f9" />
         <StorageBackendChip storage={storage} />
@@ -323,7 +323,7 @@ const Secrets = () => {
         </div>
       )}
       {okMsg && (
-        <div className="mono" style={{ color: 'var(--neon-2)', fontSize: 11, marginBottom: 10, padding: '8px 12px', background: 'rgba(0,245,212,0.08)', border: '1px solid rgba(0,245,212,0.3)', borderRadius: 4 }}>
+        <div className="mono" style={{ color: 'var(--accent-2)', fontSize: 11, marginBottom: 10, padding: '8px 12px', background: 'rgba(0,245,212,0.08)', border: '1px solid rgba(0,245,212,0.3)', borderRadius: 4 }}>
           // {okMsg}
         </div>
       )}
@@ -353,7 +353,7 @@ const Secrets = () => {
         <div className="nc-panel" style={{ padding: 16, marginBottom: 16 }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>AGENT CANONICAL PREFIXES</div>
           <div className="mono muted" style={{ fontSize: 10, marginBottom: 12 }}>
-            // Each agent owns one prefix (e.g. ORACLE, JARVIS). Used by the broker scope resolver to gate access to <code style={{ color: 'var(--neon-2)' }}>&lt;PREFIX&gt;_*</code> secrets.
+            // Each agent owns one prefix (e.g. ORACLE, JARVIS). Used by the broker scope resolver to gate access to <code style={{ color: 'var(--accent-2)' }}>&lt;PREFIX&gt;_*</code> secrets.
             <br/>// Strip dots, replace spaces with underscores, uppercase. SHARED and NEUROCLAW are reserved.
           </div>
           {agents.length === 0 ? (
@@ -370,7 +370,7 @@ const Secrets = () => {
 
       {/* Add form */}
       {showAdd && (
-        <div className="nc-panel" style={{ padding: 16, marginBottom: 16, borderColor: 'var(--neon)' }}>
+        <div className="nc-panel" style={{ padding: 16, marginBottom: 16, borderColor: 'var(--accent)' }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>NEW SECRET</div>
 
           {/* Scope picker */}
@@ -454,8 +454,8 @@ const Secrets = () => {
               fontSize: 12,
               padding: '6px 10px',
               background: 'rgba(2,6,23,0.7)',
-              border: `1px solid ${resolveErrs.length || resolveCollision ? 'var(--danger)' : 'var(--neon)'}`,
-              color: resolveErrs.length || resolveCollision ? 'var(--danger)' : 'var(--neon)',
+              border: `1px solid ${resolveErrs.length || resolveCollision ? 'var(--danger)' : 'var(--accent)'}`,
+              color: resolveErrs.length || resolveCollision ? 'var(--danger)' : 'var(--accent)',
               borderRadius: 2,
             }}>
               {resolvedName || <span className="muted">// fill out scope, service, and type</span>}
@@ -571,11 +571,11 @@ const Secrets = () => {
       <div className="nc-panel" style={{ marginTop: 16, padding: 14 }}>
         <div className="label-tiny neonc" style={{ marginBottom: 8 }}>NAMING CONVENTION</div>
         <div className="mono muted" style={{ fontSize: 10, lineHeight: 1.6 }}>
-          // <code style={{ color: 'var(--neon)' }}>&lt;SCOPE&gt;_&lt;SERVICE&gt;_&lt;TYPE&gt;</code> — the name IS the access policy.<br/>
-          &nbsp;&nbsp;• <code style={{ color: 'var(--neon-2)' }}>SHARED_*</code> — every agent (external service keys)<br/>
-          &nbsp;&nbsp;• <code style={{ color: 'var(--neon-2)' }}>NEUROCLAW_*</code> — project infra (database URLs, JWT secrets)<br/>
-          &nbsp;&nbsp;• <code style={{ color: 'var(--neon-2)' }}>&lt;AGENT&gt;_*</code> — that agent only (uses canonical prefix)<br/>
-          // Agents access values via <code style={{ color: 'var(--neon)' }}>broker.use(name)</code> or <code style={{ color: 'var(--neon)' }}>broker.exec(...)</code> — values never enter agent context when <code>exec</code> is used.
+          // <code style={{ color: 'var(--accent)' }}>&lt;SCOPE&gt;_&lt;SERVICE&gt;_&lt;TYPE&gt;</code> — the name IS the access policy.<br/>
+          &nbsp;&nbsp;• <code style={{ color: 'var(--accent-2)' }}>SHARED_*</code> — every agent (external service keys)<br/>
+          &nbsp;&nbsp;• <code style={{ color: 'var(--accent-2)' }}>NEUROCLAW_*</code> — project infra (database URLs, JWT secrets)<br/>
+          &nbsp;&nbsp;• <code style={{ color: 'var(--accent-2)' }}>&lt;AGENT&gt;_*</code> — that agent only (uses canonical prefix)<br/>
+          // Agents access values via <code style={{ color: 'var(--accent)' }}>broker.use(name)</code> or <code style={{ color: 'var(--accent)' }}>broker.exec(...)</code> — values never enter agent context when <code>exec</code> is used.
         </div>
       </div>
     </>
@@ -604,7 +604,7 @@ const StorageBackendChip = ({ storage }) => {
   }
   const isInfisical = storage.backend === 'infisical';
   const color = !storage.ok          ? 'var(--danger)' :
-                isInfisical          ? 'var(--neon-2)' :
+                isInfisical          ? 'var(--accent-2)' :
                 /* env-manager */      '#ffb86c';
   const label = isInfisical ? 'INFISICAL' : 'ENV-MANAGER';
   return (
@@ -801,7 +801,7 @@ const OrphansSection = ({ orphans }) => {
           <span className="mono muted" style={{ fontSize: 10 }}>{orphans.length} legacy entr{orphans.length === 1 ? 'y' : 'ies'}</span>
         </div>
         <div className="mono muted" style={{ fontSize: 10, marginTop: 6 }}>
-          // entries in <code style={{ color: 'var(--neon-2)' }}>.env</code> that don't match the broker naming convention. Migrate them to <code>SCOPE_SERVICE_TYPE</code> form to bring them under broker scope control.
+          // entries in <code style={{ color: 'var(--accent-2)' }}>.env</code> that don't match the broker naming convention. Migrate them to <code>SCOPE_SERVICE_TYPE</code> form to bring them under broker scope control.
         </div>
       </div>
       {orphans.map((o, i) => (
@@ -820,7 +820,7 @@ const OrphansSection = ({ orphans }) => {
 
 const AuditRow = ({ row }) => {
   const outcomeColor =
-    row.outcome === 'ok'    ? 'var(--neon-2)' :
+    row.outcome === 'ok'    ? 'var(--accent-2)' :
     row.outcome === 'denied' ? 'var(--danger)' :
     row.outcome === 'error'  ? 'var(--danger)' :
     'var(--muted)';

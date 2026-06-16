@@ -1,8 +1,8 @@
 /* Automation — cron jobs, outbound webhooks, and inbound webhook triggers */
 
 const JOB_TYPES = [
-  { id: 'agent_message',    label: 'Agent',   color: 'var(--neon)' },
-  { id: 'outbound_webhook', label: 'Webhook', color: 'var(--neon-2)' },
+  { id: 'agent_message',    label: 'Agent',   color: 'var(--accent)' },
+  { id: 'outbound_webhook', label: 'Webhook', color: 'var(--accent-2)' },
   { id: 'shell_command',    label: 'Shell',   color: '#f59e0b' },
   { id: 'n8n_workflow',     label: 'n8n',     color: 'var(--violet)' },
 ];
@@ -16,7 +16,7 @@ function jobTypeLabel(type) {
 
 function RunStatusIcon({ status }) {
   if (status === 'running') return <span style={{ color: '#f59e0b', animation: 'blink 1s step-end infinite' }}>●</span>;
-  if (status === 'success') return <span style={{ color: 'var(--neon-2)' }}>✓</span>;
+  if (status === 'success') return <span style={{ color: 'var(--accent-2)' }}>✓</span>;
   if (status === 'error')   return <span style={{ color: '#ef4444' }}>✗</span>;
   return <span style={{ color: 'var(--muted)' }}>—</span>;
 }
@@ -135,7 +135,7 @@ function JobModal({ job, agents, onSave, onClose }) {
   }
 
   const inputStyle = { fontFamily: 'var(--mono)', fontSize: 12, background: 'rgba(0,183,255,0.04)', border: '1px solid rgba(0,183,255,0.2)', borderRadius: 4, padding: '6px 10px', color: '#fff', width: '100%', boxSizing: 'border-box' };
-  const labelStyle = { fontSize: 10, color: 'var(--neon)', fontFamily: 'var(--mono)', textTransform: 'uppercase', letterSpacing: 1, display: 'block', marginBottom: 4 };
+  const labelStyle = { fontSize: 10, color: 'var(--accent)', fontFamily: 'var(--mono)', textTransform: 'uppercase', letterSpacing: 1, display: 'block', marginBottom: 4 };
   const rowStyle   = { marginBottom: 14 };
 
   return (
@@ -143,7 +143,7 @@ function JobModal({ job, agents, onSave, onClose }) {
       <div className="nc-panel glow" onClick={e => e.stopPropagation()}
            style={{ width: 560, maxHeight: '88vh', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <span className="mono" style={{ fontSize: 13, color: 'var(--neon)' }}>{isEdit ? 'EDIT JOB' : 'NEW JOB'}</span>
+          <span className="mono" style={{ fontSize: 13, color: 'var(--accent)' }}>{isEdit ? 'EDIT JOB' : 'NEW JOB'}</span>
           <button className="nc-btn ghost" style={{ fontSize: 16, padding: '0 6px' }} onClick={onClose}>×</button>
         </div>
 
@@ -422,15 +422,15 @@ function Automation() {
       {/* ── Left pane: job list ── */}
       <div style={{ width: 300, minWidth: 220, flexShrink: 0, borderRight: '1px solid var(--line-soft)', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ padding: '14px 16px 10px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontFamily: 'var(--mono)', fontSize: 10, letterSpacing: 2, color: 'var(--neon)', textTransform: 'uppercase' }}>AUTOMATION</span>
-          <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--neon-2)', flexShrink: 0, boxShadow: '0 0 4px var(--neon-2)' }} />
+          <span style={{ fontFamily: 'var(--mono)', fontSize: 10, letterSpacing: 2, color: 'var(--accent)', textTransform: 'uppercase' }}>AUTOMATION</span>
+          <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--accent-2)', flexShrink: 0, boxShadow: '0 0 4px var(--accent-2)' }} />
         </div>
 
         {/* Filter tabs */}
         <div style={{ display: 'flex', gap: 4, padding: '8px 10px', borderBottom: '1px solid var(--line-soft)', flexWrap: 'wrap' }}>
           {[{ id: 'all', label: 'All' }, ...JOB_TYPES.map(t => ({ id: t.id, label: t.label }))].map(f => (
             <button key={f.id} onClick={() => setFilter(f.id)}
-              style={{ fontSize: 9, fontFamily: 'var(--mono)', padding: '2px 7px', borderRadius: 3, border: `1px solid ${filter === f.id ? 'var(--neon)' : 'rgba(255,255,255,0.1)'}`, background: filter === f.id ? 'rgba(0,183,255,0.12)' : 'transparent', color: filter === f.id ? 'var(--neon)' : 'rgba(255,255,255,0.45)', cursor: 'pointer', textTransform: 'uppercase', letterSpacing: 1 }}>
+              style={{ fontSize: 9, fontFamily: 'var(--mono)', padding: '2px 7px', borderRadius: 3, border: `1px solid ${filter === f.id ? 'var(--accent)' : 'rgba(255,255,255,0.1)'}`, background: filter === f.id ? 'rgba(0,183,255,0.12)' : 'transparent', color: filter === f.id ? 'var(--accent)' : 'rgba(255,255,255,0.45)', cursor: 'pointer', textTransform: 'uppercase', letterSpacing: 1 }}>
               {f.label}
             </button>
           ))}
@@ -446,12 +446,12 @@ function Automation() {
             const isRunning  = runningJobId === job.id;
             return (
               <div key={job.id} onClick={() => setSelectedJobId(job.id)}
-                style={{ padding: '10px 14px', cursor: 'pointer', borderLeft: `2px solid ${isSelected ? 'var(--neon)' : 'transparent'}`, background: isSelected ? 'rgba(0,183,255,0.06)' : 'transparent', position: 'relative' }}
+                style={{ padding: '10px 14px', cursor: 'pointer', borderLeft: `2px solid ${isSelected ? 'var(--accent)' : 'transparent'}`, background: isSelected ? 'rgba(0,183,255,0.06)' : 'transparent', position: 'relative' }}
                 onMouseOver={e => { if (!isSelected) e.currentTarget.style.background = 'rgba(255,255,255,0.03)'; }}
                 onMouseOut={e =>  { if (!isSelected) e.currentTarget.style.background = 'transparent'; }}>
 
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, marginBottom: 4 }}>
-                  <span style={{ width: 7, height: 7, borderRadius: '50%', background: isRunning ? '#f59e0b' : job.enabled ? 'var(--neon-2)' : 'rgba(255,255,255,0.2)', flexShrink: 0, boxShadow: isRunning ? '0 0 5px #f59e0b' : job.enabled ? '0 0 4px var(--neon-2)' : 'none' }} />
+                  <span style={{ width: 7, height: 7, borderRadius: '50%', background: isRunning ? '#f59e0b' : job.enabled ? 'var(--accent-2)' : 'rgba(255,255,255,0.2)', flexShrink: 0, boxShadow: isRunning ? '0 0 5px #f59e0b' : job.enabled ? '0 0 4px var(--accent-2)' : 'none' }} />
                   <span style={{ fontFamily: 'var(--mono)', fontSize: 12, color: '#fff', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{job.name}</span>
                   <TypeBadge type={job.job_type} />
                 </div>
@@ -466,7 +466,7 @@ function Automation() {
                 <div className="job-hover-actions" style={{ position: 'absolute', right: 8, top: '50%', transform: 'translateY(-50%)', display: 'flex', gap: 4, opacity: isSelected ? 1 : 0, transition: 'opacity 0.15s' }}>
                   <button title={job.enabled ? 'Disable' : 'Enable'}
                     onClick={e => handleToggle(job, e)}
-                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 11, color: job.enabled ? 'var(--neon-2)' : 'rgba(255,255,255,0.3)', padding: '2px 4px' }}>
+                    style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 11, color: job.enabled ? 'var(--accent-2)' : 'rgba(255,255,255,0.3)', padding: '2px 4px' }}>
                     {job.enabled ? '⏸' : '▶'}
                   </button>
                   <button title="Delete" onClick={e => handleDelete(job, e)}
@@ -526,7 +526,7 @@ function Automation() {
               <div style={{ display: 'flex', gap: 4, padding: '8px 18px', borderBottom: '1px solid var(--line-soft)', overflowX: 'auto', flexShrink: 0 }}>
                 {runs.map((run, i) => (
                   <button key={run.id} onClick={() => setSelectedRunId(run.id)}
-                    style={{ fontFamily: 'var(--mono)', fontSize: 10, padding: '3px 9px', borderRadius: 3, border: `1px solid ${selectedRunId === run.id ? 'var(--neon)' : 'rgba(255,255,255,0.1)'}`, background: selectedRunId === run.id ? 'rgba(0,183,255,0.1)' : 'transparent', color: selectedRunId === run.id ? 'var(--neon)' : 'rgba(255,255,255,0.45)', cursor: 'pointer', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 4 }}>
+                    style={{ fontFamily: 'var(--mono)', fontSize: 10, padding: '3px 9px', borderRadius: 3, border: `1px solid ${selectedRunId === run.id ? 'var(--accent)' : 'rgba(255,255,255,0.1)'}`, background: selectedRunId === run.id ? 'rgba(0,183,255,0.1)' : 'transparent', color: selectedRunId === run.id ? 'var(--accent)' : 'rgba(255,255,255,0.45)', cursor: 'pointer', whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 4 }}>
                     <RunStatusIcon status={run.status} />
                     #{runs.length - i}
                   </button>
@@ -554,7 +554,7 @@ function Automation() {
               <div style={{ padding: '8px 18px', borderTop: '1px solid var(--line-soft)', display: 'flex', gap: 16, fontSize: 10, fontFamily: 'var(--mono)', color: 'rgba(255,255,255,0.4)', flexWrap: 'wrap' }}>
                 <span>triggered: <span style={{ color: 'rgba(255,255,255,0.6)' }}>{selectedRun.triggered_by}</span></span>
                 {selectedRun.duration_ms != null && <span>duration: <span style={{ color: 'rgba(255,255,255,0.6)' }}>{selectedRun.duration_ms}ms</span></span>}
-                {selectedRun.outbound_webhook_status != null && <span>webhook: <span style={{ color: selectedRun.outbound_webhook_status < 300 ? 'var(--neon-2)' : '#ef4444' }}>{selectedRun.outbound_webhook_status}</span></span>}
+                {selectedRun.outbound_webhook_status != null && <span>webhook: <span style={{ color: selectedRun.outbound_webhook_status < 300 ? 'var(--accent-2)' : '#ef4444' }}>{selectedRun.outbound_webhook_status}</span></span>}
                 <span>started: <span style={{ color: 'rgba(255,255,255,0.6)' }}>{selectedRun.started_at?.replace('T', ' ').slice(0, 19)}</span></span>
               </div>
             )}

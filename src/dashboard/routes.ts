@@ -855,12 +855,14 @@ export function registerApiRoutes(app: Hono<any>): void {
   registerBrokerRoutes(app);
 
   // ── Status ───────────────────────────────────────────────────────────────
-  app.get('/api/status', (c) => {
+  // Builders shared by the individual routes and the /api/boot aggregation so
+  // the snapshot can never drift from what the standalone endpoints return.
+  const buildStatusPayload = () => {
     const db = getDb();
     const anthropic = getAnthropicAuthStatus();
     const memory = process.memoryUsage();
     const cpu = process.cpuUsage();
-    return c.json({
+    return {
       status:     'online',
       version:    process.env.npm_package_version || '1.0.0',
       checkedAt:  new Date().toISOString(),
@@ -885,8 +887,33 @@ export function registerApiRoutes(app: Hono<any>): void {
         },
       },
       anthropic,
-    });
-  });
+    };
+  };
+
+  const buildClaudeStatusPayload = async () => {
+    const probe = await probeClaudeCli();
+    const apiKey = process.env.ANTHROPIC_API_KEY?.trim() ?? '';
+    const recent429 = (getDb().prepare(
+      "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')"
+    ).get() as { n: number }).n;
+    return {
+      backend:           config.claude.backend,
+      cliCommand:        config.claude.cliCommand,
+      cliBinaryFound:    probe.ok,
+      cliVersion:        probe.version,
+      cliError:          probe.error,
+      maxTurns:          'unlimited',
+      timeoutMs:         config.claude.timeoutMs,
+      queueLength:       0,
+      retryMax:          config.claude.retryMax,
+      retryBaseMs:       config.claude.retryBaseMs,
+      anthropicApiKeySet: !!apiKey,
+      auth:              getAnthropicAuthStatus(),
+      throttled1h:       recent429,
+    };
+  };
+
+  app.get('/api/status', (c) => c.json(buildStatusPayload()));
 
   app.get('/api/core/status', async (c) => {
     try {
@@ -920,26 +947,32 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   // ── Claude backend status ────────────────────────────────────────────────
-  app.get('/api/claude/status', async (c) => {
-    const probe = await probeClaudeCli();
-    const apiKey = process.env.ANTHROPIC_API_KEY?.trim() ?? '';
-    const recent429 = (getDb().prepare(
-      "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')"
-    ).get() as { n: number }).n;
+  app.get('/api/claude/status', async (c) => c.json(await buildClaudeStatusPayload()));
+
+  // ── Boot snapshot (Dashboard v3 §3.1) ─────────────────────────────────────
+  // One aggregated call that returns exactly what the shell + Overview need on
+  // first paint — the server-side join of the 8 primary endpoints. Reuses the
+  // same functions/builders the individual routes call, so it can't drift.
+  // Limits match today's primary fetches (hive 120, notifications 80) so the
+  // bell's unread count and Hive Mind first render see identical windows.
+  // Inherits the global /api/* auth guard (?token= / x-dashboard-token).
+  app.get('/api/boot', async (c) => {
+    const [core, claude] = await Promise.all([
+      getCachedCoreStatus().catch(() => null),
+      buildClaudeStatusPayload().catch(() => null),
+    ]);
     return c.json({
-      backend:           config.claude.backend,
-      cliCommand:        config.claude.cliCommand,
-      cliBinaryFound:    probe.ok,
-      cliVersion:        probe.version,
-      cliError:          probe.error,
-      maxTurns:          'unlimited',
-      timeoutMs:         config.claude.timeoutMs,
-      queueLength:       0,
-      retryMax:          config.claude.retryMax,
-      retryBaseMs:       config.claude.retryBaseMs,
-      anthropicApiKeySet: !!apiKey,
-      auth:              getAnthropicAuthStatus(),
-      throttled1h:       recent429,
+      status:        buildStatusPayload(),
+      core,
+      agents:        getAllAgents(),
+      sessions:      getSessionsWithPreviews(100),
+      tasks:         getTasks(),
+      hive:          getHiveEvents(120),
+      notifications: {
+        notifications: getAgentUserMessages({ limit: 80, unreadOnly: false, undismissedOnly: true }),
+        unreadCount:   getUnreadAgentUserMessageCount(),
+      },
+      claude,
     });
   });
 
@@ -4837,6 +4870,26 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     const updated = getApproval(c.req.param('id'));
     if (updated) approvalEvents.emit('resolved', updated);
     return c.json({ ok: true });
+  });
+
+  // Bulk-resolve every currently-pending approval in one shot (powers the
+  // dashboard "Approve all" button). Resolves the pending set as of NOW —
+  // approvals created after this call remain pending.
+  app.post('/api/approvals/resolve-all', async (c) => {
+    let body: { status?: 'approved' | 'denied'; reason?: string } = {};
+    try { body = await c.req.json() as typeof body; }
+    catch { /* empty body → default to approved */ }
+    const status = body.status ?? 'approved';
+    if (status !== 'approved' && status !== 'denied') {
+      return c.json({ error: 'status must be "approved" or "denied"' }, 400);
+    }
+    const pending = listApprovals('pending', 200);
+    for (const a of pending) {
+      resolveApproval(a.id, status, body.reason);
+      const updated = getApproval(a.id);
+      if (updated) approvalEvents.emit('resolved', updated);
+    }
+    return c.json({ ok: true, resolved: pending.length, status });
   });
 
   // ── Config watcher (SSE) ──────────────────────────────────────────────────

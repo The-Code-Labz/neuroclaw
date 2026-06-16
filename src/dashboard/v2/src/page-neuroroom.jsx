@@ -1,5 +1,11 @@
 /* Neuro Room — shared group voice + chat with all agents */
 
+// livekit-client is bundled into THIS chunk (not the entry bundle) so the heavy
+// voice dep only loads when the Neuro Room page is opened (Dashboard v3 §3.4).
+// Code below still reads the global `LivekitClient` (guarded), so we expose it.
+import * as LivekitClient from 'livekit-client';
+window.LivekitClient = LivekitClient;
+
 const NeuroRoom = () => {
   const [liveAgents,      setLiveAgents]      = React.useState([]);
   const [targetAgentIds,  setTargetAgentIds]  = React.useState(['all']);
@@ -311,7 +317,7 @@ const NeuroRoom = () => {
         {/* LEFT: Agent panel */}
         <div style={{ width:164, flexShrink:0, background:'rgba(6,14,28,0.9)', borderRight:'1px solid var(--line)', display:'flex', flexDirection:'column' }}>
           <div style={{ padding:'12px 14px 10px', borderBottom:'1px solid var(--line-soft)' }}>
-            <div className="label-tiny" style={{ color:'var(--neon)', letterSpacing:'2px' }}>NEURO ROOM</div>
+            <div className="label-tiny" style={{ color:'var(--accent)', letterSpacing:'2px' }}>NEURO ROOM</div>
             <div style={{ display:'flex', alignItems:'center', gap:6, marginTop:5 }}>
               {livekitConnected
                 ? <><span className="dot green" style={{width:6,height:6}}/><span style={{color:'var(--green)',fontSize:9}}>LIVE</span></>
@@ -334,7 +340,7 @@ const NeuroRoom = () => {
             }}>
               <div style={{ width:24, height:24, background:'rgba(0,183,255,0.15)', border:'1px solid rgba(0,183,255,0.3)', borderRadius:6, display:'flex', alignItems:'center', justifyContent:'center', fontSize:13 }}>⬡</div>
               <div>
-                <div style={{ color: isSelected('all') ? 'var(--neon)' : 'var(--fg)', fontSize:11, fontWeight:600 }}>All Agents</div>
+                <div style={{ color: isSelected('all') ? 'var(--accent)' : 'var(--fg)', fontSize:11, fontWeight:600 }}>All Agents</div>
                 <div style={{ color:'var(--muted)', fontSize:9 }}>broadcast</div>
               </div>
             </div>
@@ -382,7 +388,7 @@ const NeuroRoom = () => {
           {messages.length === 0 && (
             <div style={{ display:'flex', flexDirection:'column', alignItems:'center', justifyContent:'center', height:'100%', gap:12 }}>
               <div style={{ fontSize:32, filter:'drop-shadow(0 0 10px rgba(0,183,255,0.5))' }}>⬡</div>
-              <div style={{ color:'var(--neon)', fontFamily:'var(--display)', letterSpacing:'0.2em', fontSize:13 }}>NEURO ROOM</div>
+              <div style={{ color:'var(--accent)', fontFamily:'var(--display)', letterSpacing:'0.2em', fontSize:13 }}>NEURO ROOM</div>
               <div style={{ color:'var(--muted)', fontSize:12, textAlign:'center', maxWidth:280, lineHeight:1.6 }}>Select an agent or broadcast to All. Type or hold Space to speak.</div>
               {!livekitEnabled && (
                 <div style={{ background:'rgba(255,170,0,0.08)', border:'1px solid rgba(255,170,0,0.3)', borderRadius:6, padding:'8px 14px', fontSize:11, color:'#ffaa00', textAlign:'center' }}>
@@ -397,7 +403,7 @@ const NeuroRoom = () => {
               <div key={msg.id} style={{ display:'flex', justifyContent:'flex-end' }}>
                 <div style={{ maxWidth:'72%' }}>
                   <div style={{ background:'rgba(0,183,255,0.08)', border:'1px solid rgba(0,183,255,0.2)', borderRadius:'8px 2px 8px 8px', padding:'8px 12px' }}>
-                    {msg.isVoice && <span style={{ fontSize:10, color:'var(--neon)', marginRight:6 }}>🎤</span>}
+                    {msg.isVoice && <span style={{ fontSize:10, color:'var(--accent)', marginRight:6 }}>🎤</span>}
                     <span style={{ color:'var(--fg)', fontSize:13 }}>{msg.content}</span>
                   </div>
                   <div style={{ color:'var(--muted)', fontSize:9, textAlign:'right', marginTop:3 }}>
@@ -452,7 +458,7 @@ const NeuroRoom = () => {
               width:36, height:36, borderRadius:'50%', cursor:'pointer', border:'none',
               background: isRecording ? 'rgba(255,60,60,0.2)' : 'rgba(0,183,255,0.12)',
               outline: `1px solid ${isRecording ? 'rgba(255,60,60,0.5)' : 'rgba(0,183,255,0.35)'}`,
-              color: isRecording ? '#ff4444' : 'var(--neon)',
+              color: isRecording ? '#ff4444' : 'var(--accent)',
               fontSize:15, flexShrink:0, display:'flex', alignItems:'center', justifyContent:'center',
             }}>
             {transcribing ? '⏳' : isRecording ? '⏹' : '🎤'}
@@ -485,14 +491,14 @@ const NeuroRoom = () => {
               width:32, height:32, borderRadius:6, cursor: draft.trim() ? 'pointer' : 'default',
               border:`1px solid ${draft.trim() ? 'rgba(0,183,255,0.4)' : 'var(--line)'}`,
               background: draft.trim() ? 'rgba(0,183,255,0.15)' : 'rgba(0,183,255,0.04)',
-              color: draft.trim() ? 'var(--neon)' : 'var(--muted)',
+              color: draft.trim() ? 'var(--accent)' : 'var(--muted)',
               fontSize:14, flexShrink:0,
             }}>↑</button>
         </div>
 
         <div style={{ display:'flex', alignItems:'center', gap:8, marginTop:6 }}>
           <span style={{ color:'var(--muted)', fontSize:9 }}>Speaking to:</span>
-          <span style={{ background:'rgba(0,183,255,0.08)', border:'1px solid rgba(0,183,255,0.25)', borderRadius:10, padding:'2px 8px', fontSize:9, color:'var(--neon)' }}>{targetLabel()}</span>
+          <span style={{ background:'rgba(0,183,255,0.08)', border:'1px solid rgba(0,183,255,0.25)', borderRadius:10, padding:'2px 8px', fontSize:9, color:'var(--accent)' }}>{targetLabel()}</span>
           <span style={{ color:'var(--muted)', fontSize:9, marginLeft:'auto' }}>
             {voiceMode === 'ptt' ? 'click mic or hold Space' : 'click mic or VAD'} · Enter = send
           </span>

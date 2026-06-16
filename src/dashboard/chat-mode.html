@@ -17,7 +17,7 @@
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
 <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
-<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
 <script src="https://cdn.jsdelivr.net/npm/marked@9/marked.min.js"></script>
 <style>
 :root {
@@ -218,6 +218,11 @@ html,body{height:100%;background:var(--bg-dark);color:var(--text);font-family:va
 <body>
 <div id="root"></div>
 <script type="text/babel">
+/* @jsxRuntime classic */
+// Force the classic JSX runtime so Babel emits React.createElement (using the
+// global React UMD) instead of injecting `import {jsx} from "react/jsx-runtime"`,
+// which would throw "Cannot use import statement outside a module" in this
+// non-module in-browser script. Version is pinned for the same reason.
 const { useState, useEffect, useRef } = React;
 
 // ── Auth token ───────────────────────────────────────────────────────────────

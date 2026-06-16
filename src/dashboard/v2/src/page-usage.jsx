@@ -28,8 +28,8 @@ function providerLabel(p) {
 
 function providerColor(p) {
   const colors = {
-    voidai:        'var(--neon)',
-    anthropic:     'var(--neon-2)',
+    voidai:        'var(--accent)',
+    anthropic:     'var(--accent-2)',
     'claude-cli':  '#7dd3fc',
     codex:         'var(--violet)',
     gemini:        '#4ade80',

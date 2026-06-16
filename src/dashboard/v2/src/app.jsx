@@ -28,44 +28,63 @@ const MobileBottomNav = ({ active, setActive }) => {
   );
 };
 
+// ── Per-page code-splitting (Dashboard v3 §3.4) ─────────────────────────────
+// Page modules have NO default export — they are side-effect modules that set a
+// window global (e.g. window.Overview). So a bare React.lazy(() => import()) is
+// wrong. lazyPage() evaluates the chunk (which assigns the global), then resolves
+// to a component reading that global. A <React.Suspense> boundary wraps <Page/>.
+// On a stale-deploy chunk 404 it auto-reloads once (sessionStorage guard), then
+// shows the existing "module failed to load — refresh" panel.
+const ChunkFail = ({ name }) => (
+  <div className="mono muted" style={{ padding: 32 }}>{name} module failed to load — refresh the page.</div>
+);
+const lazyPage = (loader, globalName) =>
+  React.lazy(async () => {
+    const guard = 'nc_chunk_reload_' + globalName;
+    try {
+      await loader(); // evaluates the chunk → assigns window[globalName]
+      if (typeof window[globalName] === 'undefined') throw new Error('global ' + globalName + ' not assigned');
+      sessionStorage.removeItem(guard); // healthy load — re-arm the reload guard
+      return { default: () => React.createElement(window[globalName]) };
+    } catch (err) {
+      if (!sessionStorage.getItem(guard)) {
+        // Likely a stale deploy (chunk URL 404s). Reload once to fetch fresh assets.
+        sessionStorage.setItem(guard, '1');
+        location.reload();
+        return { default: () => null };
+      }
+      console.error('[lazyPage]', globalName, err);
+      return { default: () => React.createElement(ChunkFail, { name: globalName }) };
+    }
+  });
+
+// PAGES = the 11 consolidated nav pages (v3 §1). Merged parents bundle their
+// sub-views into their own chunk and own the #page/subtab hash via SubTabs.
+// Sessions folded into Chat as a left rail; #sessions redirects to #chat.
 const PAGES = {
-  overview: { label: 'Overview', cmp: () => <Overview/> },
-  chat: { label: 'Chat', cmp: () => <Chat/> },
-  agents: { label: 'Agents', cmp: () => <Agents/> },
-  canvas: { label: 'Canvas', cmp: () => typeof Canvas !== 'undefined' ? <Canvas/> : <div className="mono muted" style={{padding:32}}>Canvas module failed to load — refresh the page.</div> },
-  neurolab: { label: 'NeuroLab', cmp: () => <NeuroLab/> },
-  neuroroom: { label: 'Neuro Room', cmp: () => <NeuroRoom /> },
-  tasks: { label: 'Mission Control', cmp: () => <Tasks/> },
-  sessions: { label: 'Sessions', cmp: () => <Sessions/> },
-  terminal: { label: 'Terminal', cmp: () => typeof Terminal !== 'undefined' ? <Terminal/> : <div className="mono muted" style={{padding:32}}>Terminal module failed to load — refresh the page.</div> },
-  memory: { label: 'Memory', cmp: () => <Memory/> },
-  vault: { label: 'NeuroVault', cmp: () => <Vault/> },
-  dream: { label: 'Dream Cycle', cmp: () => <Dream/> },
-  sentinel:   { label: 'Sentinel',   cmp: () => <Sentinel/>   },
-  automation: { label: 'Automation', cmp: () => typeof Automation !== 'undefined' ? <Automation/> : <div className="mono muted" style={{padding:32}}>Automation module failed to load — refresh the page.</div> },
-  hivemind:   { label: 'Hive Mind',  cmp: () => <HiveMind/>   },
-  comms: { label: 'Comms', cmp: () => <Comms/> },
-  channels: { label: 'Channels', cmp: () => <Channels/> },
-  mcp: { label: 'MCP Tools', cmp: () => <MCP/> },
-  skills: { label: 'Skills', cmp: () => <Skills/> },
-  providers: { label: 'Providers', cmp: () => <Providers/> },
-  connections: { label: 'Connections', cmp: () => typeof Connections !== 'undefined' ? <Connections/> : <div className="mono muted" style={{padding:32}}>Connections module failed to load — refresh the page.</div> },
-  analytics: { label: 'Analytics', cmp: () => typeof Analytics !== 'undefined' ? <Analytics/> : <div className="mono muted" style={{padding:32}}>Analytics module failed to load — refresh the page.</div> },
-  usage: { label: 'Usage', cmp: () => typeof Usage !== 'undefined' ? <Usage/> : <div className="mono muted" style={{padding:32}}>Usage module failed to load.</div> },
-  logs: { label: 'Logs', cmp: () => <Logs/> },
-  health: { label: 'Health', cmp: () => typeof Health !== 'undefined' ? <Health/> : <div className="mono muted" style={{padding:32}}>Health module failed to load.</div> },
-  settings: { label: 'Settings', cmp: () => <Settings/> },
-  secrets: { label: 'Secrets', cmp: () => typeof Secrets !== 'undefined' ? <Secrets/> : <div className="mono muted" style={{padding:32}}>Secrets module failed to load — refresh the page.</div> },
-  docs: { label: 'Docs', cmp: () => <Docs/> },
-  approvals: { label: 'Approvals', cmp: () => <Approvals/> },
+  // ── CORE ──
+  overview:    { label: 'Overview',        cmp: lazyPage(() => import('./page-overview.jsx'),     'Overview')    },
+  chat:        { label: 'Chat',            cmp: lazyPage(() => import('./page-chat.jsx'),         'Chat')        },
+  agents:      { label: 'Agents',          cmp: lazyPage(() => import('./page-agents-hub.jsx'),   'AgentsHub')   }, // Agents · Comms · Hive Mind
+  tasks:       { label: 'Mission Control', cmp: lazyPage(() => import('./page-tasks-hub.jsx'),    'TasksHub')    }, // Tasks · Automation
+  studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · NeuroLab · Terminal · Neuro Room
+  // ── MIND ──
+  memory:      { label: 'Memory',          cmp: lazyPage(() => import('./page-memory-hub.jsx'),   'MemoryHub')   }, // Memory · Vault · Dream
+  // ── SYSTEM ──
+  connect:     { label: 'Connect',         cmp: lazyPage(() => import('./page-connect-hub.jsx'),  'ConnectHub')  }, // Providers · MCP · Skills · Channels · Composio
+  security:    { label: 'Security',        cmp: lazyPage(() => import('./page-security.jsx'),     'Security')    }, // Sentinel · Approvals · Secrets
+  // ── OBSERVE ──
+  observability: { label: 'Observability', cmp: lazyPage(() => import('./page-observability.jsx'), 'Observability') }, // Analytics · Usage · Health · Logs
+  settings:    { label: 'Settings',        cmp: lazyPage(() => import('./page-settings.jsx'),     'Settings')    },
+  docs:        { label: 'Docs',            cmp: lazyPage(() => import('./page-docs.jsx'),         'Docs')        },
 };
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
   "accent": "#00b7ff",
   "accent2": "#00f5d4",
-  "violet": "#8b5cf6",
-  "scanlines": true,
-  "gridOverlay": true,
+  "violet": "#a78bfa",
+  "scanlines": false,
+  "gridOverlay": false,
   "density": "comfy",
   "page": "overview"
 }/*EDITMODE-END*/;
@@ -112,11 +131,76 @@ const CommandPalette = ({ open, onClose, setActive }) => {
   );
 };
 
+// ── Hash routing: #page/subtab + back-compat redirects (Dashboard v3 §1) ────
+// As pages merge, old single-segment hashes redirect to their new parent/subtab
+// home so bookmarks, nc-goto events, and hardcoded hash jumps keep working.
+const REDIRECTS = {
+  // Chat (Sessions folded into the Chat left rail)
+  sessions:  'chat',
+  // Observability
+  analytics: 'observability/analytics',
+  usage:     'observability/usage',
+  health:    'observability/health',
+  logs:      'observability/logs',
+  // Memory
+  vault:     'memory/vault',
+  dream:     'memory/dream',
+  // Agents
+  comms:     'agents/comms',
+  hivemind:  'agents/hivemind',
+  // Mission Control
+  automation: 'tasks/automation',
+  // Studio
+  canvas:    'studio/canvas',
+  neurolab:  'studio/neurolab',
+  terminal:  'studio/terminal',
+  neuroroom: 'studio/neuroroom',
+  // Connect
+  providers:   'connect/providers',
+  mcp:         'connect/mcp',
+  skills:      'connect/skills',
+  channels:    'connect/channels',
+  connections: 'connect/composio',
+  // Security
+  sentinel:  'security/sentinel',
+  approvals: 'security/approvals',
+  secrets:   'security/secrets',
+};
+// Resolve location.hash → a known top-level page id (first segment), applying
+// redirects (and rewriting the hash in place). Returns null if unknown.
+const resolvePage = () => {
+  const raw = location.hash.replace(/^#/, '');
+  if (!raw) return null;
+  let page = raw.split('/')[0];
+  if (REDIRECTS[page]) {
+    history.replaceState(null, '', '/dashboard#' + REDIRECTS[page]);
+    page = REDIRECTS[page].split('/')[0];
+  }
+  return PAGES[page] ? page : null;
+};
+
+// Catches render-time throws in a page so one bad page never blanks the whole
+// app (React.lazy/Suspense only handle chunk *load* errors, not render errors).
+// Keyed by the active page in App, so navigating away clears the error state.
+class PageErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { err: null }; }
+  static getDerivedStateFromError(err) { return { err }; }
+  componentDidCatch(err) { console.error('[page render error]', err); }
+  render() {
+    if (this.state.err) {
+      return (
+        <div className="mono muted" style={{ padding: 32 }}>
+          This page hit an error — switch tabs or refresh.
+          <div style={{ marginTop: 8, fontSize: 11, opacity: 0.7 }}>{String(this.state.err?.message || this.state.err)}</div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const App = () => {
-  const initialPage = (() => {
-    const hash = location.hash.replace('#', '');
-    return (hash && PAGES[hash]) ? hash : (TWEAK_DEFAULTS.page || 'overview');
-  })();
+  const initialPage = resolvePage() || (TWEAK_DEFAULTS.page || 'overview');
   const [active, setActiveState] = React.useState(initialPage);
   const setActive = React.useCallback((page) => {
     setActiveState(page);
@@ -162,17 +246,26 @@ const App = () => {
   // Back/forward button support.
   React.useEffect(() => {
     const onPop = () => {
-      const hash = location.hash.replace('#', '');
-      if (hash && PAGES[hash]) setActiveState(hash);
+      const p = resolvePage();
+      if (p) setActiveState(p);
     };
     window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
+    window.addEventListener('hashchange', onPop); // catch location.hash= jumps + apply redirects
+    return () => { window.removeEventListener('popstate', onPop); window.removeEventListener('hashchange', onPop); };
   }, []);
 
   // Cross-page nav (e.g. Sessions "open" button jumps to Chat).
   React.useEffect(() => {
     const onGoto = (e) => {
-      if (e?.detail?.page) setActive(e.detail.page);
+      if (e?.detail?.page) {
+        const page = e.detail.page;
+        if (REDIRECTS[page]) {
+          history.pushState(null, '', '/dashboard#' + REDIRECTS[page]);
+          setActiveState(REDIRECTS[page].split('/')[0]);
+        } else {
+          setActive(page);
+        }
+      }
       if (e?.detail?.sessionId) window.NC_PENDING_SESSION = e.detail.sessionId;
     };
     window.addEventListener('nc-goto', onGoto);
@@ -208,8 +301,9 @@ const App = () => {
 
   React.useEffect(() => {
     const r = document.documentElement;
-    r.style.setProperty('--neon', tweaks.accent);
-    r.style.setProperty('--neon-2', tweaks.accent2);
+    // Write the new token names (canonical) plus legacy aliases for unmigrated styles.
+    r.style.setProperty('--accent', tweaks.accent);
+    r.style.setProperty('--accent-2', tweaks.accent2);
     r.style.setProperty('--violet', tweaks.violet);
   }, [tweaks.accent, tweaks.accent2, tweaks.violet]);
 
@@ -231,7 +325,11 @@ const App = () => {
         <Sidebar active={active} setActive={setActive} collapsed={collapsed} setCollapsed={setCollapsed}/>
         <TopBar activeLabel={label} onCmd={() => setCmd(true)}/>
         <main className="main" style={{ padding: tweaks.density === 'compact' ? 14 : 22 }}>
-          <Page/>
+          <PageErrorBoundary key={active}>
+            <React.Suspense fallback={<div className="mono muted" style={{ padding: 32, opacity: 0.6 }}>loading…</div>}>
+              <Page/>
+            </React.Suspense>
+          </PageErrorBoundary>
         </main>
         <FooterTerminal/>
       </div>

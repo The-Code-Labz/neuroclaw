@@ -63,7 +63,7 @@ const BotLogPanel = ({ botId, botName }) => {
 
   const clear = () => { setLines([]); bufRef.current = []; setBufLen(0); };
 
-  const levelColor = (lvl) => ({ ERROR: 'var(--danger)', WARN: 'var(--amber)', DEBUG: 'var(--muted)' }[lvl] || 'var(--neon-2)');
+  const levelColor = (lvl) => ({ ERROR: 'var(--danger)', WARN: 'var(--amber)', DEBUG: 'var(--muted)' }[lvl] || 'var(--accent-2)');
 
   const cleanMsg = (msg) => {
     const j = msg.lastIndexOf(' {');
@@ -312,7 +312,7 @@ const Channels = () => {
   };
 
   const statusColor = (s) => ({
-    ready:      'var(--neon-2)',
+    ready:      'var(--accent-2)',
     connecting: 'var(--amber)',
     error:      'var(--danger)',
     idle:       'var(--muted)',
@@ -361,7 +361,7 @@ const Channels = () => {
         <div className="nc-panel" style={{ padding: 24, textAlign: 'center' }}>
           <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>// no Discord bots configured</div>
           <div className="muted" style={{ fontSize: 10 }}>
-            Create a bot at <a href="https://discord.com/developers/applications" target="_blank" rel="noopener" style={{ color: 'var(--neon-2)' }}>discord.com/developers/applications</a>, then click "Add bot" above.<br/>
+            Create a bot at <a href="https://discord.com/developers/applications" target="_blank" rel="noopener" style={{ color: 'var(--accent-2)' }}>discord.com/developers/applications</a>, then click "Add bot" above.<br/>
             Or just ask Alfred — agents can register bots directly via the <code>discord_register_bot</code> tool.
           </div>
         </div>
@@ -390,7 +390,7 @@ const Channels = () => {
               <button className="nc-btn ghost" onClick={() => toggleSkills(bot.id)}>
                 {skillsOpen[bot.id] ? 'Slash skills ▲' : 'Slash skills ▼'}
               </button>
-              <button className="nc-btn ghost" style={{ fontSize: 10, color: logsOpen[bot.id] ? 'var(--neon-2)' : undefined }} onClick={() => setLogsOpen(p => ({ ...p, [bot.id]: !p[bot.id] }))}>
+              <button className="nc-btn ghost" style={{ fontSize: 10, color: logsOpen[bot.id] ? 'var(--accent-2)' : undefined }} onClick={() => setLogsOpen(p => ({ ...p, [bot.id]: !p[bot.id] }))}>
                 {logsOpen[bot.id] ? 'Logs ▲' : 'Logs ▼'}
               </button>
               <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => toggleEnabled(bot)}>
@@ -407,12 +407,12 @@ const Channels = () => {
                 {restarting[bot.id] ? '↺ …' : '↺ Restart'}
               </button>
               <span style={{ width: 1, height: 16, background: 'var(--border)', margin: '0 2px' }}/>
-              <button className="nc-btn ghost" style={{ fontSize: 10, color: bot.voice_enabled ? 'var(--neon-2)' : undefined }}
+              <button className="nc-btn ghost" style={{ fontSize: 10, color: bot.voice_enabled ? 'var(--accent-2)' : undefined }}
                       title="Voice: when on, replies attach a synthesized .mp3 for any agent that has TTS enabled. Inbound voice notes are always transcribed."
                       onClick={() => toggleVoice(bot)}>
                 🔊 {bot.voice_enabled ? 'Voice on' : 'Voice off'}
               </button>
-              <button className="nc-btn ghost" style={{ fontSize: 10, color: bot.voice_channel_enabled ? 'var(--neon-2)' : undefined }}
+              <button className="nc-btn ghost" style={{ fontSize: 10, color: bot.voice_channel_enabled ? 'var(--accent-2)' : undefined }}
                       title="Voice channels: when on, this bot listens and responds in routed voice channels."
                       onClick={() => toggleVoiceChannel(bot)}>
                 🎙️ {bot.voice_channel_enabled ? 'VC on' : 'VC off'}
@@ -455,7 +455,7 @@ const Channels = () => {
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                 <div className="label-tiny">AUTO-REPLY SERVERS <span className="muted" style={{ fontSize: 10 }}>(no @mention required)</span></div>
-                <a href="#" onClick={e => { e.preventDefault(); loadGuilds(bot.id); }} style={{ color: 'var(--neon-2)', fontSize: 10 }}>↻ load servers</a>
+                <a href="#" onClick={e => { e.preventDefault(); loadGuilds(bot.id); }} style={{ color: 'var(--accent-2)', fontSize: 10 }}>↻ load servers</a>
               </div>
               {guildErr[bot.id] && <div className="mono" style={{ color: 'var(--amber)', fontSize: 10, marginBottom: 8 }}>// {guildErr[bot.id]}</div>}
               {!guildLists[bot.id] && !guildErr[bot.id] && bot.status === 'ready' && (

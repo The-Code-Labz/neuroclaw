@@ -441,7 +441,7 @@ const NotificationItem = ({ notif, onRead, onDismiss }) => {
           {isUnread && (
             <span style={{
               width: 6, height: 6, borderRadius: '50%',
-              background: 'var(--neon)', boxShadow: '0 0 6px var(--neon)',
+              background: 'var(--accent)', boxShadow: '0 0 6px var(--accent)',
             }}/>
           )}
           <span className="neonc" style={{ fontWeight: 600 }}>@{notif.from_name}</span>

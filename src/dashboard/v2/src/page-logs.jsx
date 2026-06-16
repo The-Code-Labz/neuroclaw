@@ -116,7 +116,7 @@ const Logs = () => {
       ERROR: 'var(--danger)',
       WARN:  'var(--amber)',
       DEBUG: 'var(--muted)',
-    }[lv] || 'var(--neon-2)');
+    }[lv] || 'var(--accent-2)');
   };
 
   const activeLines = lvl === 'DEBUG' ? debugLines : lines;

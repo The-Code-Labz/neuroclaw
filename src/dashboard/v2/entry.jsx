@@ -19,51 +19,30 @@ import ReactDOM from 'react-dom/client';
 window.React    = React;
 window.ReactDOM = ReactDOM;
 
-// marked — used as window.marked.parse() in page-chat.jsx and page-docs.jsx
+// marked — used as window.marked.parse() in page-chat.jsx and page-docs.jsx.
+// Kept eager (shared) so both the chat and docs chunks can use window.marked.
 import * as markedModule from 'marked';
 window.marked = markedModule;
 
-// livekit-client — used as global `LivekitClient` in page-neuroroom.jsx
-// (guarded with `typeof LivekitClient === 'undefined'` check so it's safe
-// even if the import is empty or the room feature is unused)
-import * as LivekitClient from 'livekit-client';
-window.LivekitClient = LivekitClient;
+// NOTE: livekit-client is NO LONGER imported here. It is heavy (~hundreds of KB)
+// and used only by page-neuroroom.jsx, which now imports it itself so Vite emits
+// it inside the neuroroom chunk (loaded on demand). See §3.4.
 
-// ── All page modules in original script-tag order ──────────────────────────
-// Order matters: each module may read globals set by an earlier module.
+// ── Eager shell + infra (the entry chunk) ──────────────────────────────────
+// These set window globals (Icon, NC_DATA, NC_API, Section, useTweaks, etc.) that
+// every lazily-loaded page chunk reads via the global object. They MUST stay in
+// the entry chunk and load before any page renders. page-connect.jsx stays eager
+// too: it defines ConnectScreen, which app.jsx references directly (not via the
+// window-global convention), so they must share the entry chunk's scope.
+// Order matters: each module may read globals set by an earlier one.
 import './src/icons.jsx';
 import './src/data.jsx';
 import './src/live-data.jsx';
 import './src/shell.jsx';
-import './src/page-overview.jsx';
-import './src/page-chat.jsx';
-import './src/page-agents.jsx';
-import './src/page-canvas.jsx';
-import './src/page-neurolab.jsx';
-import './src/page-sentinel.jsx';
-import './src/page-automation.jsx';
-import './src/page-tasks.jsx';
-import './src/page-sessions.jsx';
 import './src/page-connect.jsx';
-import './src/page-terminal.jsx';
-import './src/page-memory.jsx';
-import './src/page-vault.jsx';
-import './src/page-dream.jsx';
-import './src/page-hivemind.jsx';
-import './src/page-comms.jsx';
-import './src/page-channels.jsx';
-import './src/page-mcp.jsx';
-import './src/page-skills.jsx';
-import './src/page-providers.jsx';
-import './src/page-connections.jsx';
-import './src/page-analytics.jsx';
-import './src/page-usage.jsx';
-import './src/page-logs.jsx';
-import './src/page-health.jsx';
-import './src/page-settings.jsx';
-import './src/page-secrets.jsx';
-import './src/page-docs.jsx';
-import './src/page-approvals.jsx';
-import './src/page-neuroroom.jsx';
 import './tweaks-panel.jsx';
+
+// ── Pages are code-split ────────────────────────────────────────────────────
+// app.jsx's PAGES map lazy-loads each page chunk on first navigation via
+// lazyPage(). No eager page imports here — that is the whole point of §3.4.
 import './src/app.jsx';

@@ -105,8 +105,8 @@ const Docs = () => {
                      style={{
                        padding: '6px 16px', fontSize: 12, cursor: 'pointer',
                        background: isActive ? 'rgba(0,183,255,0.10)' : 'transparent',
-                       color: isActive ? 'var(--neon)' : 'var(--text-soft)',
-                       borderLeft: isActive ? '2px solid var(--neon)' : '2px solid transparent',
+                       color: isActive ? 'var(--accent)' : 'var(--text-soft)',
+                       borderLeft: isActive ? '2px solid var(--accent)' : '2px solid transparent',
                      }}
                 >{a.title}</div>
               );

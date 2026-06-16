@@ -80,7 +80,7 @@ const Analytics = () => {
           {topTools.map((t, i) => (
             <div key={i} style={{ marginBottom: 8 }}>
               <div className="mono" style={{ fontSize: 11, display: 'flex', justifyContent: 'space-between', marginBottom: 3 }}><span>{t.name}</span><span className="neon2">{(t.share*100).toFixed(0)}%</span></div>
-              <div className="bar-track"><div className="bar-fill" style={{ width: `${t.share*100}%`, background: 'linear-gradient(90deg, var(--neon-2), var(--violet))' }}/></div>
+              <div className="bar-track"><div className="bar-fill" style={{ width: `${t.share*100}%`, background: 'linear-gradient(90deg, var(--accent-2), var(--violet))' }}/></div>
             </div>
           ))}
         </Section>
@@ -88,7 +88,7 @@ const Analytics = () => {
           <div style={{ display: 'flex', alignItems: 'flex-end', gap: 6, height: 160 }}>
             {[34,52,28,71,46,84,62].map((v, i) => (
               <div key={i} style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4 }}>
-                <div className="chart-bar" style={{ height: `${(v/84)*100}%`, width: '100%', background: 'linear-gradient(180deg, var(--neon-2), rgba(0,245,212,0.2))' }}/>
+                <div className="chart-bar" style={{ height: `${(v/84)*100}%`, width: '100%', background: 'linear-gradient(180deg, var(--accent-2), rgba(0,245,212,0.2))' }}/>
                 <span className="mono muted" style={{ fontSize: 9 }}>{['M','T','W','T','F','S','S'][i]}</span>
               </div>
             ))}

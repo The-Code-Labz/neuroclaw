@@ -1,40 +1,25 @@
 /* Mock data for NeuroClaw */
+// 11-tab consolidated nav (v3 §1). Merged pages expose their old views as
+// sub-tabs (SubTabs) inside the parent. Sessions folded into the Chat left rail.
 const NAV = [
   { group: 'CORE', items: [
-    { id: 'overview', label: 'Overview', icon: 'overview' },
-    { id: 'chat',     label: 'Chat',     icon: 'chat' },
-    { id: 'agents',   label: 'Agents',   icon: 'agents' },
-    { id: 'canvas',   label: 'Canvas',   icon: 'canvas' },
-    { id: 'neurolab', label: 'NeuroLab', icon: 'para' },
-    { id: 'tasks',    label: 'Tasks',    icon: 'tasks' },
-    { id: 'sessions', label: 'Sessions', icon: 'sessions' },
-    { id: 'terminal', label: 'Terminal', icon: 'terminal' },
-    { id: 'neuroroom', label: 'Neuro Room', icon: 'voice' },
+    { id: 'overview', label: 'Overview',        icon: 'overview' },
+    { id: 'chat',     label: 'Chat',            icon: 'chat' },
+    { id: 'agents',   label: 'Agents',          icon: 'agents' },
+    { id: 'tasks',    label: 'Mission Control',  icon: 'tasks' },
+    { id: 'studio',   label: 'Studio',          icon: 'canvas' },
   ]},
-  { group: 'MEMORY', items: [
-    { id: 'memory',   label: 'Memory',     icon: 'memory' },
-    { id: 'vault',    label: 'The Vault', icon: 'vault' },
-    { id: 'dream',    label: 'Dream Cycle',icon: 'dream' },
+  { group: 'MIND', items: [
+    { id: 'memory',   label: 'Memory',          icon: 'memory' },
   ]},
   { group: 'SYSTEM', items: [
-    { id: 'sentinel',   label: 'Sentinel',   icon: 'shield' },
-    { id: 'automation', label: 'Automation', icon: 'cron'   },
-    { id: 'hivemind',   label: 'Hive Mind',  icon: 'hive'   },
-    { id: 'comms',    label: 'Comms',      icon: 'comms' },
-    { id: 'channels', label: 'Channels',   icon: 'discord' },
-    { id: 'mcp',      label: 'MCP Tools',  icon: 'mcp' },
-    { id: 'skills',   label: 'Skills',     icon: 'skills' },
-    { id: 'providers',label: 'Providers',  icon: 'providers' },
+    { id: 'connect',  label: 'Connect',         icon: 'providers' },
+    { id: 'security', label: 'Security',        icon: 'shield' },
   ]},
   { group: 'OBSERVE', items: [
-    { id: 'analytics',label: 'Analytics',  icon: 'analytics' },
-    { id: 'usage',    label: 'Usage',      icon: 'analytics' },
-    { id: 'health',   label: 'Health',     icon: 'shield' },
-    { id: 'logs',     label: 'Logs',       icon: 'logs' },
-    { id: 'approvals',label: 'Approvals',  icon: 'shield' },
-    { id: 'settings', label: 'Settings',   icon: 'settings' },
-    { id: 'secrets',  label: 'Secrets',    icon: 'key' },
-    { id: 'docs',     label: 'Docs',       icon: 'docs' },
+    { id: 'observability', label: 'Observability', icon: 'analytics' },
+    { id: 'settings', label: 'Settings',        icon: 'settings' },
+    { id: 'docs',     label: 'Docs',            icon: 'docs' },
   ]},
 ];
 
@@ -168,8 +153,8 @@ const ANALYTICS = {
     { name: 'vault_update_note', share: 0.06 },
   ],
   providerSplit: [
-    { name: 'Claude CLI', share: 0.55, color: 'var(--neon)' },
-    { name: 'VoidAI', share: 0.28, color: 'var(--neon-2)' },
+    { name: 'Claude CLI', share: 0.55, color: 'var(--accent)' },
+    { name: 'VoidAI', share: 0.28, color: 'var(--accent-2)' },
     { name: 'Anthropic API', share: 0.17, color: 'var(--violet)' },
   ],
   taskStats: { ok: 142, fail: 8, retry: 4 },

@@ -77,7 +77,7 @@ const ConnectScreen = ({ onConnected }) => {
             onClick={connect}
             disabled={!url || !token || checking}
             style={{
-              padding: '9px 0', background: 'var(--neon)', color: '#000',
+              padding: '9px 0', background: 'var(--accent)', color: '#000',
               fontFamily: 'var(--mono)', fontSize: 12, fontWeight: 600,
               border: 0, borderRadius: 4, cursor: (!url || !token || checking) ? 'not-allowed' : 'pointer',
               opacity: (!url || !token || checking) ? 0.6 : 1,

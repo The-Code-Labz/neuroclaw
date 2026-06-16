@@ -12,9 +12,9 @@ const SettingRow = ({ label, hint, children }) => (
 const InteractiveToggle = ({ value, onChange }) => (
   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => onChange(!value)}>
     <span style={{ width: 32, height: 16, borderRadius: 999, background: value ? 'rgba(0,183,255,0.4)' : 'rgba(100,116,139,0.3)', border: '1px solid var(--line)', position: 'relative', boxShadow: value ? '0 0 8px rgba(0,183,255,0.5)' : 'none' }}>
-      <span style={{ position: 'absolute', top: 1, left: value ? 17 : 2, width: 12, height: 12, borderRadius: '50%', background: value ? 'var(--neon)' : '#334155', boxShadow: value ? '0 0 6px var(--neon)' : 'none', transition: 'left 0.15s' }}/>
+      <span style={{ position: 'absolute', top: 1, left: value ? 17 : 2, width: 12, height: 12, borderRadius: '50%', background: value ? 'var(--accent)' : '#334155', boxShadow: value ? '0 0 6px var(--accent)' : 'none', transition: 'left 0.15s' }}/>
     </span>
-    <span className="mono" style={{ fontSize: 10, color: value ? 'var(--neon-2)' : 'var(--muted)' }}>{value ? 'ENABLED' : 'DISABLED'}</span>
+    <span className="mono" style={{ fontSize: 10, color: value ? 'var(--accent-2)' : 'var(--muted)' }}>{value ? 'ENABLED' : 'DISABLED'}</span>
   </span>
 );
 
@@ -162,7 +162,7 @@ const SpawnTab = () => {
             {exemptAgents.map(a => (
               <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px dashed rgba(0,183,255,0.06)' }}>
                 <span className="dot green" style={{ flexShrink: 0 }}/>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--neon-2)', flex: 1 }}>{a.name}</span>
+                <span className="mono" style={{ fontSize: 12, color: 'var(--accent-2)', flex: 1 }}>{a.name}</span>
                 <span className="tag" style={{ fontSize: 9 }}>{a.role}</span>
                 <button className="nc-btn" style={{ fontSize: 10, padding: '3px 8px', color: 'var(--danger)', borderColor: 'rgba(251,59,95,0.4)' }}
                   onClick={() => toggleExempt(a, false)}>Remove</button>

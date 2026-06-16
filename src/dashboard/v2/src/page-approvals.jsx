@@ -3,6 +3,7 @@ const Approvals = () => {
   const [pending,  setPending]  = React.useState([]);
   const [resolved, setResolved] = React.useState([]);
   const [busy,     setBusy]     = React.useState({});
+  const [bulkBusy, setBulkBusy] = React.useState(false);
   const [err,      setErr]      = React.useState(null);
 
   const load = React.useCallback(async () => {
@@ -48,6 +49,20 @@ const Approvals = () => {
     }
   };
 
+  const approveAll = async () => {
+    if (bulkBusy || pending.length === 0) return;
+    if (!window.confirm(`Approve all ${pending.length} pending request${pending.length === 1 ? '' : 's'}?`)) return;
+    setBulkBusy(true);
+    try {
+      await window.NC_API.post('/api/approvals/resolve-all', { status: 'approved' });
+      await load();
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const fmtInput = (raw) => {
     try {
       const obj = typeof raw === 'string' ? JSON.parse(raw) : raw;
@@ -87,7 +102,17 @@ const Approvals = () => {
             PENDING · {pending.length}
           </div>
           {pending.length > 0 && (
-            <div className="mono muted" style={{ fontSize: 10 }}>agents are waiting for your decision</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="mono muted" style={{ fontSize: 10 }}>agents are waiting for your decision</span>
+              <button
+                className="nc-btn primary"
+                style={{ fontSize: 10, padding: '4px 10px' }}
+                disabled={bulkBusy}
+                onClick={approveAll}
+              >
+                {bulkBusy ? '…' : `✓ Approve all (${pending.length})`}
+              </button>
+            </div>
           )}
         </div>
 
@@ -104,7 +129,7 @@ const Approvals = () => {
               return (
                 <div key={a.id} style={{ padding: '14px 16px', borderBottom: '1px dashed rgba(0,183,255,0.08)', display: 'grid', gridTemplateColumns: '80px 120px 100px 1fr auto', gap: 12, alignItems: 'center' }}>
                   <span className="mono muted" style={{ fontSize: 10 }}>{fmtTime(a.created_at)}</span>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--neon-2)' }}>@{a.agent_name || a.agent_id?.slice(0, 8) || '—'}</span>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--accent-2)' }}>@{a.agent_name || a.agent_id?.slice(0, 8) || '—'}</span>
                   <span className="tag amber" style={{ fontSize: 9, justifySelf: 'start' }}>{a.tool_name}</span>
                   <span className="mono" style={{ fontSize: 11, color: 'var(--text-soft)' }} title={fullInput}>{inputPreview}</span>
                   <div style={{ display: 'flex', gap: 6 }}>

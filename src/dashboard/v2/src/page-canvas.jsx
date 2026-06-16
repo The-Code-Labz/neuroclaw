@@ -122,7 +122,7 @@ function activityLineFor(evt) {
 // ─── Brief / Discovery / Direction (left panel) ──────────────────────────
 const BriefPanel = ({ form, setForm, onSubmit, busy }) => (
   <div className="nc-panel glow" style={{ padding: 14 }}>
-    <div className="label-tiny" style={{ color: 'var(--neon)' }}>// BRIEF</div>
+    <div className="label-tiny" style={{ color: 'var(--accent)' }}>// BRIEF</div>
     <textarea
       value={form.brief}
       onChange={e => setForm(f => ({ ...f, brief: e.target.value }))}
@@ -180,7 +180,7 @@ const BriefPanel = ({ form, setForm, onSubmit, busy }) => (
       disabled={busy || !form.brief?.trim()}
       style={{
         marginTop: 14, width: '100%', padding: '10px',
-        background: busy ? 'rgba(0,183,255,0.2)' : 'var(--neon)',
+        background: busy ? 'rgba(0,183,255,0.2)' : 'var(--accent)',
         color: '#000', border: 0, borderRadius: 3,
         fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 12,
         letterSpacing: '0.08em', cursor: busy ? 'wait' : 'pointer',
@@ -192,7 +192,7 @@ const BriefPanel = ({ form, setForm, onSubmit, busy }) => (
 
 const DirectionPicker = ({ directions, active, onPick }) => (
   <div className="nc-panel" style={{ padding: 12, marginTop: 12 }}>
-    <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>// DIRECTION</div>
+    <div className="label-tiny" style={{ color: 'var(--accent-2)' }}>// DIRECTION</div>
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
       {directions.map(d => (
         <button key={d.id}
@@ -201,10 +201,10 @@ const DirectionPicker = ({ directions, active, onPick }) => (
             textAlign: 'left',
             padding: '8px 10px',
             background: active === d.id ? 'rgba(0,183,255,0.12)' : 'rgba(2,6,23,0.55)',
-            border: '1px solid ' + (active === d.id ? 'var(--neon)' : 'var(--line)'),
+            border: '1px solid ' + (active === d.id ? 'var(--accent)' : 'var(--line)'),
             borderRadius: 3, cursor: 'pointer', color: 'var(--text)',
           }}>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--neon)' }}>{d.name}</div>
+          <div className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>{d.name}</div>
           <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>{d.philosophy}</div>
         </button>
       ))}
@@ -228,7 +228,7 @@ const LivePlanCard = ({ todos, status, errors }) => (
             display: 'inline-block', width: 12, height: 12, borderRadius: 2,
             border: '1px solid var(--line)',
             background:
-              t.status === 'completed'   ? 'var(--neon-2)' :
+              t.status === 'completed'   ? 'var(--accent-2)' :
               t.status === 'in_progress' ? 'var(--amber)'  : 'transparent',
           }} />
           <span style={{ color: t.status === 'completed' ? 'var(--muted)' : 'var(--text)', textDecoration: t.status === 'completed' ? 'line-through' : 'none' }}>
@@ -336,7 +336,7 @@ const ExpandedOverlay = ({ artifact, onClose }) => {
       background: 'rgba(0,4,12,0.92)', display: 'flex', flexDirection: 'column', padding: 16,
     }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-        <span className="label-tiny" style={{ color: 'var(--neon)' }}>// PREVIEW · {artifact.title || 'artifact'}</span>
+        <span className="label-tiny" style={{ color: 'var(--accent)' }}>// PREVIEW · {artifact.title || 'artifact'}</span>
         <button className="nc-btn" onClick={onClose} style={{ fontSize: 11 }}>✕ close</button>
       </div>
       {artifact.type === 'html' ? (
@@ -381,14 +381,14 @@ const CritiqueRadar = ({ critique }) => {
           const [x, y] = pt(i, 10);
           return <line key={d} x1={cx} y1={cy} x2={x} y2={y} stroke="rgba(0,183,255,0.18)" strokeWidth="1" />;
         })}
-        <polygon points={poly} fill="rgba(0,245,212,0.18)" stroke="var(--neon-2)" strokeWidth="1.5" />
+        <polygon points={poly} fill="rgba(0,245,212,0.18)" stroke="var(--accent-2)" strokeWidth="1.5" />
         {dims.map((d, i) => {
           const [x, y] = pt(i, 11);
           return <text key={d} x={x} y={y} fontSize="9" fill="var(--text-soft)" fontFamily="var(--mono)" textAnchor="middle">{labels[d]}</text>;
         })}
       </svg>
       <div style={{ flex: 1 }}>
-        <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>// NOTES</div>
+        <div className="label-tiny" style={{ color: 'var(--accent-2)' }}>// NOTES</div>
         <ul className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 6, paddingLeft: 16, lineHeight: 1.5 }}>
           {(critique.notes || []).map((n, i) => <li key={i} style={{ marginBottom: 4 }}>{n}</li>)}
         </ul>
@@ -409,14 +409,14 @@ const IterateChat = ({ artifact, onIterate, busy, messages }) => {
   };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-      <div className="label-tiny" style={{ color: 'var(--neon)' }}>// ASIA · ITERATE</div>
+      <div className="label-tiny" style={{ color: 'var(--accent)' }}>// ASIA · ITERATE</div>
       <div style={{ maxHeight: 120, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 4 }}>
         {messages.map((m, i) => (
           <div key={i} className="mono" style={{
             fontSize: 10, padding: '4px 8px', borderRadius: 3,
             background: m.role === 'user' ? 'rgba(0,183,255,0.08)' : 'rgba(139,92,246,0.08)',
             color: m.role === 'user' ? 'var(--text)' : 'var(--text-soft)',
-            borderLeft: `2px solid ${m.role === 'user' ? 'var(--neon)' : 'var(--violet)'}`,
+            borderLeft: `2px solid ${m.role === 'user' ? 'var(--accent)' : 'var(--violet)'}`,
           }}>
             <span style={{ color: 'var(--muted)' }}>{m.role}:</span> {m.text}
           </div>
@@ -515,7 +515,7 @@ const ActivityLog = ({ entries, open, onToggle }) => {
   React.useEffect(() => {
     if (open && bottomRef.current) bottomRef.current.scrollIntoView({ behavior: 'smooth' });
   }, [entries, open]);
-  const colorOf = (k) => k === 'error' ? 'var(--danger)' : k === 'ok' ? 'var(--neon-2)' : 'var(--text-soft)';
+  const colorOf = (k) => k === 'error' ? 'var(--danger)' : k === 'ok' ? 'var(--accent-2)' : 'var(--text-soft)';
   return (
     <div className="nc-panel" style={{ marginTop: 12, padding: 0, overflow: 'hidden' }}>
       <div onClick={onToggle} style={{
@@ -523,7 +523,7 @@ const ActivityLog = ({ entries, open, onToggle }) => {
         justifyContent: 'space-between', alignItems: 'center',
         borderBottom: open ? '1px solid var(--line-soft)' : 'none',
       }}>
-        <span className="label-tiny" style={{ color: 'var(--neon)' }}>// ACTIVITY · {entries.length} events</span>
+        <span className="label-tiny" style={{ color: 'var(--accent)' }}>// ACTIVITY · {entries.length} events</span>
         <span className="mono muted" style={{ fontSize: 11 }}>{open ? '▾' : '▸'}</span>
       </div>
       {open && (

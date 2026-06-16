@@ -142,7 +142,7 @@ const Vault = () => {
                 cursor: 'pointer',
                 color: isActive ? '#fff' : 'var(--text-soft)',
                 background: isActive ? 'rgba(0,183,255,0.12)' : 'transparent',
-                borderLeft: isActive ? '2px solid var(--neon)' : '2px solid transparent',
+                borderLeft: isActive ? '2px solid var(--accent)' : '2px solid transparent',
                 display: 'flex',
                 alignItems: 'center',
                 gap: 6,
@@ -153,7 +153,7 @@ const Vault = () => {
               {isDir
                 ? <span className="neonc" style={{ width: 10, display: 'inline-block', textAlign: 'center' }}>{isOpen ? '▾' : '▸'}</span>
                 : <span className="muted" style={{ width: 10, display: 'inline-block', textAlign: 'center' }}>·</span>}
-              <span style={{ color: isDir ? 'var(--neon-2)' : undefined, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              <span style={{ color: isDir ? 'var(--accent-2)' : undefined, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {isDir ? it.name.replace(/\/$/, '') : it.name}
               </span>
             </div>
@@ -197,7 +197,7 @@ const Vault = () => {
               cursor: 'pointer',
               color: active === r.path ? '#fff' : 'var(--text-soft)',
               background: active === r.path ? 'rgba(0,183,255,0.12)' : 'transparent',
-              borderLeft: active === r.path ? '2px solid var(--neon)' : '2px solid transparent',
+              borderLeft: active === r.path ? '2px solid var(--accent)' : '2px solid transparent',
               borderBottom: '1px dashed rgba(0,183,255,0.06)',
             }}
             title={r.path}
@@ -299,7 +299,7 @@ const Vault = () => {
               style={{ fontSize: 11 }}
             />
             <div style={{ display: 'flex', gap: 6, justifyContent: 'space-between', alignItems: 'center' }}>
-              <div className="label-tiny" style={{ color: 'var(--neon-2)' }}>
+              <div className="label-tiny" style={{ color: 'var(--accent-2)' }}>
                 {searchResults ? `${searchResults.length} hits` : 'tree'}
               </div>
               {!searchResults && (
@@ -321,7 +321,7 @@ const Vault = () => {
         {/* Preview / Editor */}
         <div className="nc-panel glow" style={{ padding: 0, display: 'flex', flexDirection: 'column', height: 580, overflow: 'hidden' }}>
           <div style={{ padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <div className="mono" style={{ fontSize: 11, color: 'var(--neon-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>{active || '— no file selected —'}</div>
+            <div className="mono" style={{ fontSize: 11, color: 'var(--accent-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1 }}>{active || '— no file selected —'}</div>
             <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
               {savedFlash && <span className="tag green" style={{ fontSize: 9 }}>saved</span>}
               {error && !editing && <span className="tag red" style={{ fontSize: 9 }} title={error}>error</span>}
