@@ -1793,7 +1793,7 @@ export interface AgentRecord {
   composio_tool_allowlist: string | null; // JSON string[] of glob patterns; null = no filter
   composio_token_budget:   number | null; // per-agent cap; null = env COMPOSIO_MAX_TOOLS (40)
   vision_mode:         string;            // 'auto' | 'native' | 'preprocess'
-  vision_provider:     string | null;     // null=inherit global VISION_PROVIDER; 'openrouter'|'hermes'|'voidai'
+  vision_provider:     string | null;     // null=inherit global VISION_PROVIDER; 'openrouter'|'hermes'
   mcp_server_id:       string | null;
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
@@ -2324,7 +2324,7 @@ export function updateAgentRecord(
   }
   if (fields.vision_provider !== undefined) {
     // null/empty/unknown all collapse to NULL = inherit global VISION_PROVIDER.
-    const allowed = ['openrouter', 'hermes', 'voidai'];
+    const allowed = ['openrouter', 'hermes'];
     const v = fields.vision_provider && allowed.includes(fields.vision_provider) ? fields.vision_provider : null;
     sets.push('vision_provider = ?'); params.push(v);
   }
@@ -3091,6 +3091,14 @@ export function markRunDropped(runId: string, reason: string): void {
           agentBus.emitAgent({ type: 'error', sessionId: row.session_id, runId, message: reason });
         }
       } catch { /* best-effort */ }
+      // Re-arm the subtask continuation for any session parked 'pending' behind
+      // this run. A dropped run is NOT a clean terminal, so it does NOT fire
+      // 'run:terminal' (that would also wake run-delivery / run-continuation and
+      // double-deliver). This dedicated signal is consumed ONLY by the subtask
+      // continuation's re-arm listener.
+      try {
+        runEvents.emit('run:dropped', { runId, status: 'dropped' } as RunTerminalEvent);
+      } catch { /* event emission must never crash */ }
     }
   } catch (err) {
     logger.warn('markRunDropped: update failed', { runId, error: (err as Error).message });

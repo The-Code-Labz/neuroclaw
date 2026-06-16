@@ -363,8 +363,12 @@ export function startSubtaskContinuation(): void {
 
   // Re-arm parked sessions when the run blocking them finishes. Without this, a
   // subtask that completed mid-turn (skipped above) would never produce a
-  // proactive continuation — exactly the gap testing surfaced.
-  runEvents.on('run:terminal', (e: RunTerminalEvent) => {
+  // proactive continuation — exactly the gap testing surfaced. We listen on
+  // BOTH the clean-terminal channel AND the dedicated 'run:dropped' channel:
+  // a run swept to 'dropped' by the stale-run sweeper is a non-clean terminal
+  // that does NOT fire 'run:terminal', so a session parked behind it would
+  // otherwise stay stranded forever.
+  const reArm = (e: RunTerminalEvent) => {
     const run = getRun(e.runId);
     if (!run?.session_id) return;
     // Ignore our own / wrap-up runs — only USER turns gate us.
@@ -372,7 +376,9 @@ export function startSubtaskContinuation(): void {
     if (!pendingSessions.has(run.session_id)) return;
     // Small delay so the run's status has fully committed before we re-check.
     scheduleAttempt(run.session_id, 1500);
-  });
+  };
+  runEvents.on('run:terminal', reArm);
+  runEvents.on('run:dropped', reArm);
 
   logger.info('subtask-continuation: subscribed to subtask terminal events', {
     debounceMs: DEBOUNCE_MS, maxPerWindow: MAX_PER_WINDOW,

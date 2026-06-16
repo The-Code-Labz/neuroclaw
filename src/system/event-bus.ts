@@ -83,7 +83,10 @@ agentBus.setMaxListeners(200);
 // module subscribes to push finished results back to their origin surface.
 export interface RunTerminalEvent {
   runId:  string;
-  status: 'done' | 'error' | 'stopped';
+  // 'dropped' is emitted only on the dedicated 'run:dropped' channel (by
+  // db.markRunDropped) for the subtask-continuation re-arm — the main
+  // 'run:terminal' channel only ever carries done/error/stopped.
+  status: 'done' | 'error' | 'stopped' | 'dropped';
 }
 
 export const runEvents = new EventEmitter();

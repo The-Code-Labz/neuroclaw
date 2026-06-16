@@ -2228,7 +2228,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   {
     name:        'run_subtask',
     core:        true,
-    description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents.',
+    description: 'Spawn a sub-agent for a discrete, independent task. CALL THIS in parallel (multiple times per turn) when your task has independent components across different domains. Sub-agents return structured output (JSON, diffs, summaries) — not prose. Only the primary agent may call this; sub-agents cannot spawn further sub-agents. AUTO-CONTINUATION: when the sub-agent(s) finish you are brought back automatically with the results (unless notify_policy is "never") — so end your turn telling the user you will report back, and never ask them to reply or check in to get the result.',
     schema: z.object({
       task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
       context:       z.string().describe('Relevant context the sub-agent needs (max ~2000 tokens). Do NOT paste the full conversation — summarize what matters.'),
@@ -2271,7 +2271,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
             ok:      true,
             taskId:  dup.id,
             status:  'running',
-            message: `An identical subtask is already running in this session [task-id: ${dup.id}] — NOT spawning a duplicate. Call get_subtask_result('${dup.id}') to check it (on your NEXT turn, not in a loop), or tell the user it is still in progress.`,
+            message: `An identical subtask is already running in this session [task-id: ${dup.id}] — NOT spawning a duplicate. You'll be brought back automatically when it finishes; just tell the user it's still in progress and you'll report back. Do NOT ask them to reply or poll get_subtask_result in a loop.`,
           };
         }
 
@@ -2343,12 +2343,21 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       const shellWarning = !args.allow_bash && SHELL_HINT_RE.test(args.task)
         ? 'WARNING: This task appears to need shell/git access but allow_bash is not set. If the sub-agent returns blocked status, re-call run_subtask with allow_bash: true.'
         : undefined;
+      // Auto-continuation: unless notify_policy is 'never', the system brings
+      // this agent back automatically when the sub-agent(s) finish, with the
+      // results in hand. The agent must NOT tell the user to reply/check back —
+      // that's the behaviour that made reattach look broken and caused the
+      // user's reply to race the auto-continuation.
+      const autoContinue = (args.notify_policy ?? 'done_only') !== 'never';
+      const guidance = autoContinue
+        ? `You will be brought back AUTOMATICALLY with the result the moment the sub-agent finishes — you do NOT need the user to do anything. End your turn now by telling the user you'll report back as soon as it's done. Do NOT ask them to "reply", "check back", or "say anything", and do NOT poll get_subtask_result in a loop.`
+        : `notify_policy is 'never' — you will NOT be auto-notified. Retrieve the result with get_subtask_result on a later turn.`;
       return {
         ok:       true,
         taskId:   handle.taskId,
         provider: handle.provider,
         model:    handle.model,
-        message:  `SubAgent spawned [task-id: ${handle.taskId}] using ${handle.provider}/${handle.model} — tracking in Hive Mind`,
+        message:  `SubAgent spawned [task-id: ${handle.taskId}] using ${handle.provider}/${handle.model}. ${guidance}`,
         ...(shellWarning ? { warning: shellWarning } : {}),
       };
     },
@@ -2356,7 +2365,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   {
     name:        'get_subtask_result',
     core:        true,
-    description: 'Retrieve the output of a previously spawned run_subtask call. Call on your NEXT TURN after spawning — do NOT poll in a loop. Returns status: running | done | failed. If you have lost the taskId (e.g. after a restart), call list_my_subtasks first to recover it.',
+    description: 'Retrieve the output of a previously spawned run_subtask call. You normally do NOT need to call this — when a sub-agent finishes you are brought back automatically with its result. Use this only to check a specific taskId on a later turn (never poll in a loop). Returns status: running | done | failed. If you have lost the taskId (e.g. after a restart), call list_my_subtasks first to recover it.',
     schema: z.object({
       task_id: z.string().describe('The taskId returned by a prior run_subtask call'),
     }),
@@ -2381,7 +2390,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
         return {
           ok:      true,
           status:  'running',
-          message: "Sub-agent still working — wait for the user's next message before retrying",
+          message: "Sub-agent still working. You'll be brought back automatically with the result when it finishes — do NOT poll in a loop and do NOT ask the user to reply. Just tell the user it's still in progress and you'll report back when it's done.",
         };
       }
       if (row.status === 'failed') {
