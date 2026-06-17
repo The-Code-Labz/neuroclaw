@@ -238,6 +238,7 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
       last_check_in_at: new Date().toISOString(),
       agent_response:   reply.slice(0, 2000),
     });
+    clearEscalation(task.id);
     logger.info('sentinel: agent acted on check-in — resetting escalation', { taskId: task.id, agentName: agent.name });
     return;
   }
@@ -499,6 +500,15 @@ export async function runSentinelScan(): Promise<{ checked: number; actedOn: num
 
   let checked = 0;
   let actedOn = 0;
+
+  // Prune cooldown entries for tasks that are no longer 'doing' (completed,
+  // failed, reassigned-to-todo). Bounds the in-memory escalatedTasks Map.
+  if (escalatedTasks.size > 0) {
+    for (const taskId of [...escalatedTasks.keys()]) {
+      const row = getDb().prepare(`SELECT status FROM tasks WHERE id = ?`).get(taskId) as { status: string } | undefined;
+      if (!row || row.status !== 'doing') escalatedTasks.delete(taskId);
+    }
+  }
 
   try {
     const staleTasks = findStaleTasks();
