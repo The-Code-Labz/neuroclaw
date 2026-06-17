@@ -10,11 +10,10 @@
 
 import { randomUUID } from 'crypto';
 import {
-  getDb, createSession, getAllAgents, getAgentById,
+  getDb, getAllAgents, getAgentById,
   getAlfredAgent, getSentinelAgent, enqueueJob,
   type AgentRecord,
 } from '../db';
-import { chatStream } from '../agent/alfred';
 import { logHive } from './hive-mind';
 import { updateTask } from './task-manager';
 import { logger } from '../utils/logger';
@@ -29,14 +28,6 @@ const STALE_MINUTES  = parseInt(process.env.SENTINEL_STALE_MINUTES ?? '15',  10)
 const SENTINEL_MODEL = process.env.SENTINEL_MODEL?.trim()
   || process.env.HEARTBEAT_MODEL?.trim()
   || 'gpt-4o-mini';
-// When true, Sentinel check-in LLM calls route through VoidAI (OpenAI-compat)
-// instead of the Claude CLI path. This isolates Sentinel from the global
-// Claude concurrency gate and timeout ceiling so live user sessions don't
-// queue behind background check-ins — and so Sentinel itself doesn't get
-// aborted by `config.claude.timeoutMs` during high load.
-// See specs/claude-code-abort-fix.md Fix 2 (Option B).
-const SENTINEL_USE_VOIDAI = process.env.SENTINEL_USE_VOIDAI === 'true';
-
 const CFG_ENABLED   = 'sentinel_enabled';
 const CFG_LAST_RUN  = 'sentinel_last_run';
 const CFG_ALERTS    = 'sentinel_alerts_sent';
@@ -83,6 +74,29 @@ function markEscalated(taskId: string): void {
 }
 function clearEscalation(taskId: string): void {
   escalatedTasks.delete(taskId);
+}
+
+// ── Lightweight LLM (SENTINEL_MODEL only — never chatStream) ─────────────────────
+// Used for the optional courtesy nudge and the Alfred reassignment pick. Routes
+// through the OpenAI-compat client so Sentinel never queues behind live Claude
+// turns and is never aborted by config.claude.timeoutMs.
+async function sentinelLlm(systemPrompt: string, userMsg: string): Promise<string> {
+  try {
+    const { getClient } = await import('../agent/openai-client');
+    const client = getClient();
+    const resp = await client.chat.completions.create({
+      model:    SENTINEL_MODEL,
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user',   content: userMsg },
+      ],
+      stream: false,
+    });
+    return resp.choices?.[0]?.message?.content?.trim() ?? '';
+  } catch (err) {
+    logger.warn('sentinel: SENTINEL_MODEL call failed', { error: translateClaudeError(err) });
+    return '';
+  }
 }
 
 // ── Sentinel task state helpers ───────────────────────────────────────────────
@@ -174,7 +188,6 @@ function findStaleTasks(): StaleTask[] {
 
 async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: SentinelTaskState): Promise<void> {
   const sentinelAgent = getSentinelAgent();
-  const sessionId = createSession(agent.id, `[sentinel] check-in: ${task.title.slice(0, 50)}`, 'sentinel');
 
   const minutesStale = Math.round((Date.now() - new Date(task.updated_at).getTime()) / 60_000);
   const priorContext = state.agent_response
@@ -200,48 +213,14 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     `After the status update, briefly summarize progress.`;
 
   const preCheckUpdatedAt = task.updated_at;
+  // Optional courtesy nudge. Informational only — escalation is decided by
+  // liveness, not by whether the agent replies. Disable with SENTINEL_SEND_NUDGE=false.
   let reply = '';
-  try {
-    if (SENTINEL_USE_VOIDAI) {
-      // VoidAI / OpenAI-compat path — no Claude CLI concurrency contention,
-      // no shared timeout. Lightweight non-streamed completion is sufficient
-      // for a check-in: we only need the agent's status update + summary.
-      // The dynamic import avoids pulling openai-client into the sentinel
-      // module graph when the flag is off.
-      const { getClient } = await import('../agent/openai-client');
-      let client;
-      try { client = getClient(); } catch (initErr) {
-        throw new Error(`sentinel: VoidAI client init failed — ${(initErr as Error).message}`);
-      }
-      const resp = await client.chat.completions.create({
-        model:    SENTINEL_MODEL,
-        messages: [
-          { role: 'system', content: agent.system_prompt ?? `You are ${agent.name}. Respond concisely.` },
-          { role: 'user',   content: msg },
-        ],
-        stream: false,
-      });
-      reply = resp.choices?.[0]?.message?.content?.trim() ?? '';
-    } else {
-      // Existing Claude CLI path — kept for fallback / agents that need the
-      // full toolchain. Routes through claude-cli.ts acquire() and shares the
-      // global Claude concurrency gate. This is the path that produces the
-      // misleading "Claude Code process aborted by user" errors during load.
-      await chatStream(
-        msg,
-        sessionId,
-        (chunk) => { reply += chunk; },
-        agent.system_prompt ?? `You are ${agent.name}. Respond concisely.`,
-        agent.id,
-      );
-    }
-  } catch (err) {
-    logger.warn('sentinel: check-in LLM call failed', {
-      taskId: task.id, agentId: agent.id,
-      provider: SENTINEL_USE_VOIDAI ? 'voidai' : 'claude-cli',
-      error: translateClaudeError(err),
-    });
-    reply = '[no response — LLM error]';
+  if (process.env.SENTINEL_SEND_NUDGE !== 'false') {
+    reply = await sentinelLlm(
+      agent.system_prompt ?? `You are ${agent.name}. Respond concisely.`,
+      msg,
+    );
   }
 
   const freshState = getState(task.id);
@@ -307,7 +286,6 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   let newAgentId: string = candidates[0].id;
 
   if (alfred) {
-    const sessionId = createSession(alfred.id, `[sentinel] reassign: ${task.title.slice(0, 50)}`, 'sentinel');
     const candidateList = candidates
       .map(a => `- ${a.name} (${a.role}): ${a.description ?? 'no description'}`)
       .join('\n');
@@ -329,23 +307,11 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
       `Respond with ONLY the agent's exact name, nothing else.`;
 
     let reply = '';
-    try {
-      await chatStream(
-        msg,
-        sessionId,
-        (chunk) => { reply += chunk; },
-        alfred.system_prompt ?? '',
-        alfred.id,
-      );
-      // Sort longest name first so e.g. "BackendCoder" is checked before
-      // "Coder" — prevents a shorter name that is a substring of the intended
-      // longer name from matching first via String.includes().
-      const sorted = [...candidates].sort((a, b) => b.name.length - a.name.length);
-      const picked = sorted.find(a => reply.trim().toLowerCase().includes(a.name.toLowerCase()));
-      if (picked) newAgentId = picked.id;
-    } catch (err) {
-      logger.warn('sentinel: Alfred reassignment call failed, using fallback', { error: (err as Error).message });
-    }
+    reply = await sentinelLlm(alfred.system_prompt ?? '', msg);
+    // Sort longest name first so e.g. "BackendCoder" is checked before "Coder".
+    const sorted = [...candidates].sort((a, b) => b.name.length - a.name.length);
+    const picked = sorted.find(a => reply.trim().toLowerCase().includes(a.name.toLowerCase()));
+    if (picked) newAgentId = picked.id;
   }
 
   const newAgent = getAgentById(newAgentId);
@@ -654,7 +620,6 @@ export function startSentinel(): void {
     intervalSec:   INTERVAL_MS / 1000,
     staleMinutes:  STALE_MINUTES,
     model:         SENTINEL_MODEL,
-    provider:      SENTINEL_USE_VOIDAI ? 'voidai' : 'claude-cli',
   });
 }
 
