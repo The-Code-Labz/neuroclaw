@@ -4201,6 +4201,18 @@ export function touchJobClaim(id: string): void {
   ).run(new Date().toISOString(), id);
 }
 
+/**
+ * Stamp a task's liveness heartbeat (epoch-ms). Called periodically by the job
+ * worker while a task is actively running so monitors can tell a busy task from
+ * a dead one. Only touches 'doing' rows — a completed/failed task should not be
+ * resurrected as "live".
+ */
+export function touchTaskHeartbeat(taskId: string): void {
+  getDb().prepare(
+    `UPDATE tasks SET last_heartbeat_at = ? WHERE id = ? AND status = 'doing'`,
+  ).run(Date.now(), taskId);
+}
+
 // ── TTS delivery ledger (idempotent Discord delivery) ──────────────────────
 // A re-run of the same TTS job (stale-claim recovery, or recovery after a
 // restart that the heartbeat can't prevent) must NOT post the same voice note
