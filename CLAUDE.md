@@ -186,6 +186,10 @@ Copy `.env.example` → `.env`:
 | `CLEANUP_HARD_CAP_HOURS` | `54` | Force-delete age for bloat sessions, even if not ended |
 | `CLEANUP_MAX_EXTRACT_PER_RUN` | `25` | Cap on fresh memory extractions per hourly cleanup pass |
 | `AGENT_INBOX_ENABLED` | `true` | Drain pending agent_messages into an agent's next turn (Herald intros + async messages) |
+| `TASK_LIVENESS_WINDOW_MIN` | `3` | Minutes; how recent a heartbeat counts as a task being "live" (used by every monitor) |
+| `SENTINEL_USE_LIVENESS_READ` | `true` | Kill-switch; `false` reverts Sentinel to the legacy LLM check-in path |
+| `SENTINEL_ESCALATION_COOLDOWN_MS` | `900000` | Min gap (ms) between escalations/alerts per task |
+| `SENTINEL_SEND_NUDGE` | `true` | Send an optional `SENTINEL_MODEL` courtesy nudge before reassign |
 
 ## SQLite Schema
 
