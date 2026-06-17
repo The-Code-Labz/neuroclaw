@@ -11,7 +11,7 @@
 import { randomUUID } from 'crypto';
 import {
   getDb, createSession, getAllAgents, getAgentById,
-  getAlfredAgent, getSentinelAgent,
+  getAlfredAgent, getSentinelAgent, enqueueJob,
   type AgentRecord,
 } from '../db';
 import { chatStream } from '../agent/alfred';
@@ -20,6 +20,7 @@ import { updateTask } from './task-manager';
 import { logger } from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { sendAlert } from './alert-dispatcher';
+import { isTaskLive } from './task-liveness';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -47,6 +48,15 @@ const ESCALATION_GRACE_INTERVALS = parseInt(process.env.SENTINEL_GRACE_INTERVALS
 // Max total escalation cycles (check-in → reassign → blocked) before abandoning.
 const MAX_ESCALATIONS = parseInt(process.env.SENTINEL_MAX_ESCALATIONS ?? '3', 10);
 
+// Liveness-first behavior (default on). Kill-switch: set SENTINEL_USE_LIVENESS_READ=false
+// to fall back to the legacy LLM check-in path during canary.
+const USE_LIVENESS = process.env.SENTINEL_USE_LIVENESS_READ !== 'false';
+// Min gap between escalations/alerts for one task — deterministic liveness reads
+// would otherwise re-fire identically every scan.
+const ESCALATION_COOLDOWN_MS = parseInt(
+  process.env.SENTINEL_ESCALATION_COOLDOWN_MS ?? String(15 * 60_000), 10,
+);
+
 // ── DB helpers ────────────────────────────────────────────────────────────────
 
 function cfgGet(key: string): string | undefined {
@@ -59,6 +69,20 @@ function cfgSet(key: string, value: string, description?: string): void {
      VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`,
   ).run(key, value, description ?? key);
+}
+
+// ── Escalation cooldown (anti-spam) ─────────────────────────────────────────────
+const escalatedTasks = new Map<string, number>(); // taskId → last escalation ts (ms)
+
+function inCooldown(taskId: string): boolean {
+  const last = escalatedTasks.get(taskId) ?? 0;
+  return Date.now() - last < ESCALATION_COOLDOWN_MS;
+}
+function markEscalated(taskId: string): void {
+  escalatedTasks.set(taskId, Date.now());
+}
+function clearEscalation(taskId: string): void {
+  escalatedTasks.delete(taskId);
 }
 
 // ── Sentinel task state helpers ───────────────────────────────────────────────
@@ -108,30 +132,42 @@ function updateState(taskId: string, patch: Partial<Omit<SentinelTaskState, 'id'
 }
 
 function taskWasActedOn(taskId: string, beforeUpdatedAt: string): boolean {
-  const row = getDb().prepare('SELECT status, updated_at FROM tasks WHERE id = ?').get(taskId) as { status: string; updated_at: string } | undefined;
+  const row = getDb().prepare(
+    'SELECT status, updated_at, agent_id, last_heartbeat_at FROM tasks WHERE id = ?',
+  ).get(taskId) as { status: string; updated_at: string; agent_id: string | null; last_heartbeat_at: number | null } | undefined;
   if (!row) return false;
   if (row.status !== 'doing') return true;
   if (row.updated_at !== beforeUpdatedAt) return true;
+  // A task that has become live again (agent resumed work) counts as acted-on.
+  if (isTaskLive({ id: taskId, agent_id: row.agent_id, last_heartbeat_at: row.last_heartbeat_at })) return true;
   return false;
 }
 
 // ── Stale task finder ─────────────────────────────────────────────────────────
 
 interface StaleTask {
-  id:          string;
-  title:       string;
-  description: string | null;
-  agent_id:    string | null;
-  updated_at:  string;
+  id:                string;
+  title:             string;
+  description:       string | null;
+  agent_id:          string | null;
+  updated_at:        string;
+  last_heartbeat_at: number | null;
 }
 
 function findStaleTasks(): StaleTask[] {
-  return getDb().prepare(`
-    SELECT id, title, description, agent_id, updated_at FROM tasks
+  // Allowlist task_source — this IS the subtask/background exclusion: only
+  // 'dashboard' and 'archon' tasks are ever monitored; 'subtask', 'background',
+  // and any future source are excluded by construction.
+  const rows = getDb().prepare(`
+    SELECT id, title, description, agent_id, updated_at, last_heartbeat_at FROM tasks
     WHERE status = 'doing'
       AND datetime(updated_at) < datetime('now', ?)
       AND task_source IN ('dashboard', 'archon')
   `).all(`-${STALE_MINUTES} minutes`) as StaleTask[];
+
+  if (!USE_LIVENESS) return rows; // kill-switch: legacy behavior
+  // Drop any task that is actually being worked on right now.
+  return rows.filter(t => !isTaskLive({ id: t.id, agent_id: t.agent_id, last_heartbeat_at: t.last_heartbeat_at }));
 }
 
 // ── Escalation steps ──────────────────────────────────────────────────────────
@@ -418,6 +454,9 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     state = createState(task.id, task.agent_id);
   }
 
+  // Anti-spam: at most one escalation action per task per cooldown window.
+  if (USE_LIVENESS && inCooldown(task.id)) return false;
+
   // Escalation cap — task is truly stuck, mark failed and stop monitoring.
   if (state.escalation_level >= MAX_ESCALATIONS) {
     updateTask(task.id, {
@@ -425,6 +464,7 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
       last_error: `Sentinel: max escalations (${MAX_ESCALATIONS}) reached with no agent response. Task abandoned.`,
     });
     getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
+    clearEscalation(task.id);
     logger.warn('sentinel: task abandoned after max escalations', { taskId: task.id, title: task.title });
     sendAlert({
       severity: 'critical',
@@ -462,16 +502,19 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
       return false;
     }
     await checkInWithAgent(task, agent, state);
+    if (USE_LIVENESS) markEscalated(task.id);
     return true;
   }
 
   if (state.escalation_level === 1) {
     await requestReassignment(task, state);
+    if (USE_LIVENESS) markEscalated(task.id);
     return true;
   }
 
   if (state.escalation_level === 2) {
     await markBlocked(task, state);
+    if (USE_LIVENESS) markEscalated(task.id);
     return true;
   }
 
