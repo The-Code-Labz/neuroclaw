@@ -212,7 +212,8 @@ function buildOrchestratorSection(allAgents: AgentRecord[]): string {
       AGENT_COMMS_GUIDANCE +
       SPAWN_GUIDANCE_TEXT +
       RUN_SUBTASK_GUIDANCE +
-      buildMemorySection()
+      buildMemorySection() +
+      TASK_MANAGEMENT_DIRECTIVE
     );
     orchSectionCache = { hash, content };
   }
@@ -352,6 +353,21 @@ function buildMemorySection(): string {
   );
 }
 
+// Appended to EVERY agent's runtime prompt — specialists via buildTeamSection,
+// Alfred via buildOrchestratorSection — so the orchestrator is no longer the one
+// agent blind to the task board.
+const TASK_MANAGEMENT_DIRECTIVE = `
+
+## Task Management
+
+The dashboard SQLite task store is the single source of truth for all tasks in NeuroClaw.
+
+When creating or updating tasks, use either:
+- \`manage_task()\` — direct dashboard tool
+- \`mcp__archon__manage_task()\` — routes to the same system
+
+Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` or \`mcp__archon__find_tasks()\` first — both return the same data.`;
+
 function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): string {
   const peers = allAgents.filter(
     a => a.status === 'active' && a.id !== currentAgentId && !a.temporary,
@@ -365,19 +381,7 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  const taskDirective = `
-
-## Task Management
-
-The dashboard SQLite task store is the single source of truth for all tasks in NeuroClaw.
-
-When creating or updating tasks, use either:
-- \`manage_task()\` — direct dashboard tool
-- \`mcp__archon__manage_task()\` — routes to the same system
-
-Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` or \`mcp__archon__find_tasks()\` first — both return the same data.`;
-
-  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + taskDirective;
+  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE;
   teamSectionCache.set(currentAgentId, { hash, content });
   return content;
 }
