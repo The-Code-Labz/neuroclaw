@@ -351,68 +351,52 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   const newAgent = getAgentById(newAgentId);
   if (!newAgent) return;
 
-  // Reassign the task
-  getDb().prepare(`UPDATE tasks SET agent_id = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(newAgentId, task.id);
-
-  // Onboard the new agent with full context
-  const onboardSessionId = createSession(newAgentId, `[sentinel] reassigned: ${task.title.slice(0, 50)}`, 'sentinel');
-  const onboardMsg =
-    `[Sentinel — Task Assigned to You]\n\n` +
-    `Task: ${task.title}\n` +
-    (task.description ? `Description: ${task.description}\n` : '') +
-    `\nThe previous agent was stalled. Their last response: "${(state.agent_response ?? 'none').slice(0, 400)}"\n\n` +
-    `You are now assigned to this task. Start working on it immediately.\n` +
-    `You have access to all tools — read files, run commands, write code, etc.\n` +
-    `Update the task status as you begin using either:\n` +
-    `  - manage_task(action="update", task_id="${task.id}", status="doing")\n` +
-    `  - mcp__archon__manage_task(action="update", task_id="${task.id}", status="doing")\n\n` +
-    `Both tools write to the same system. If you finish or hit a blocker, update the status to "review" or "blocked".\n\n` +
-    `Do not just describe a plan — take action now.`;
-
-  const preReassignUpdatedAt = getDb().prepare('SELECT updated_at FROM tasks WHERE id = ?').get(task.id) as { updated_at: string } | undefined;
-  const preReassignTimestamp = preReassignUpdatedAt?.updated_at ?? task.updated_at;
-
-  let onboardReply = '';
+  // Cancel the original in-flight job for this task so the stalled agent's run
+  // can't keep executing (and can't overwrite the new agent's work — see the
+  // stale-write guard in job-worker._runAgentTask).
   try {
-    await chatStream(onboardMsg, onboardSessionId, (chunk) => { onboardReply += chunk; }, newAgent.system_prompt ?? '', newAgentId);
-  } catch { /* best-effort */ }
-
-  const freshState = getState(task.id);
-  if (!freshState || freshState.escalation_level !== state.escalation_level) {
-    logger.warn('sentinel: state changed during LLM call, skipping update', { taskId: task.id });
-    return;
+    getDb().prepare(`
+      UPDATE job_queue
+      SET status = 'failed', error = 'cancelled: reassigned by Sentinel'
+      WHERE status IN ('pending','claimed')
+        AND json_extract(payload,'$.taskId') = ?
+    `).run(task.id);
+  } catch (err) {
+    logger.warn('sentinel: failed to cancel original job before reassign', { taskId: task.id, error: (err as Error).message });
   }
 
-  const acted = taskWasActedOn(task.id, preReassignTimestamp);
-  if (acted) {
-    updateState(task.id, {
-      escalation_level:       0,
-      reassigned_to_agent_id: newAgentId,
-      agent_response:         onboardReply.slice(0, 2000),
-      last_check_in_at:       new Date().toISOString(),
-    });
-    logger.info('sentinel: new agent acted on reassignment — resetting escalation', { taskId: task.id, agentName: newAgent.name });
-    return;
-  }
+  // Reassign + reset to 'todo', then re-enqueue through the normal job pipeline.
+  // _runAgentTask will set it back to 'doing' with a fresh heartbeat (→ live).
+  getDb().prepare(
+    `UPDATE tasks SET agent_id = ?, status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(newAgentId, task.id);
+
+  enqueueJob('agent_task', {
+    taskId:          task.id,
+    agentId:         newAgentId,
+    agentName:       newAgent.name,
+    taskTitle:       task.title,
+    taskDescription: task.description ?? '',
+  });
 
   updateState(task.id, {
     escalation_level:       2,
     reassigned_to_agent_id: newAgentId,
-    agent_response:         onboardReply.slice(0, 2000),
+    agent_response:         `reassigned to ${newAgent.name}; original run cancelled`,
     last_check_in_at:       new Date().toISOString(),
   });
 
   lifetimeReassigns++;
   cfgSet(CFG_REASSIGNS, String(lifetimeReassigns));
 
-  logHive('sentinel_reassign', `sentinel: Sentinel reassigned "${task.title}" from previous agent to ${newAgent.name}`, sentinelAgent?.id, { taskId: task.id, newAgentId, newAgentName: newAgent.name, onboardReplyLen: onboardReply.length });
+  logHive('sentinel_reassign', `sentinel: Sentinel reassigned "${task.title}" to ${newAgent.name} (original job cancelled, re-enqueued)`, sentinelAgent?.id, { taskId: task.id, newAgentId, newAgentName: newAgent.name });
 
-  logger.info('sentinel: task reassigned', { taskId: task.id, newAgentName: newAgent.name });
+  logger.info('sentinel: task reassigned + re-enqueued', { taskId: task.id, newAgentName: newAgent.name });
   sendAlert({
     severity: 'warn',
     source:   'sentinel',
     title:    `Sentinel reassigned "${task.title}" to ${newAgent.name}`,
-    body:     `Previous agent was stalled. ${newAgent.name} has been onboarded with task context.\nOnboard reply: "${onboardReply.slice(0, 200)}"`,
+    body:     `Previous agent was stalled and unresponsive. Original run cancelled; task re-queued for ${newAgent.name}.`,
     dedupKey: `sentinel_reassign_${task.id}`,
   }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
 }
