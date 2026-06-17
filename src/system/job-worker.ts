@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import {
-  claimNextJob, completeJob, failJob, recoverStaleClaims, touchJobClaim,
+  claimNextJob, completeJob, failJob, recoverStaleClaims, touchJobClaim, touchTaskHeartbeat,
   wasTtsDelivered, markTtsDelivered,
   createSession, getAgentById,
   getCachedAudio, saveAudioCache, buildAudioCacheKey,
@@ -67,8 +67,20 @@ async function _pollOnce(): Promise<void> {
   // Heartbeat the claim so recoverStaleClaims (60s) never re-claims this job
   // while it is still running — re-running re-executes side effects (the cause
   // of duplicate TTS voice notes). Cleared in finally.
+  // Also stamp the task's liveness heartbeat (if this job runs a task) so
+  // Sentinel/watchdog can tell a busy task from a dead one — fixes the
+  // false-stale reassignment loop. Pure timer: fires through long tool calls.
+  let heartbeatTaskId: string | null = null;
+  try {
+    const p = JSON.parse(job.payload) as { taskId?: string };
+    if (typeof p.taskId === 'string') heartbeatTaskId = p.taskId;
+  } catch { /* non-task payloads have no taskId */ }
+
   const heartbeat = setInterval(() => {
     try { touchJobClaim(job.id); } catch { /* best-effort */ }
+    if (heartbeatTaskId) {
+      try { touchTaskHeartbeat(heartbeatTaskId); } catch { /* best-effort */ }
+    }
   }, 20_000);
   if (typeof (heartbeat as { unref?: () => void }).unref === 'function') {
     (heartbeat as unknown as { unref: () => void }).unref();
