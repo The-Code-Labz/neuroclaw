@@ -24,6 +24,7 @@ import { getOpenRouterClient } from '../agent/openrouter-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { getKimiApiClient } from '../agent/kimi-api-client';
 import { getVeniceClient } from '../agent/venice-client';
+import { getAbacusClient } from '../agent/abacus-client';
 import { getHermesProxyClient } from '../agent/hermes-proxy-client';
 import { getHeartbeatOllamaClient } from '../agent/heartbeat-ollama-client';
 import { probeAntigravity } from '../providers/antigravity';
@@ -159,6 +160,24 @@ async function pingViaVenice(model: string): Promise<{ ok: true } | { ok: false;
   }
 }
 
+async function pingViaAbacus(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
+  try {
+    await withTimeout(
+      getAbacusClient().chat.completions.create({
+        model,
+        max_tokens: 1,
+        temperature: 0,
+        messages: [{ role: 'user', content: 'ping' }],
+      }),
+      HEARTBEAT_TIMEOUT_MS,
+      `abacus ping (${model})`,
+    );
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, reason: (err as Error).message };
+  }
+}
+
 async function pingViaKimiApi(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
     await withTimeout(
@@ -235,6 +254,7 @@ let cachedCheapAnthropicModel:   string | null = null;
 let cachedCheapOpenRouterModel:  string | null = null;
 let cachedCheapOllamaModel:      string | null = null;
 let cachedCheapVeniceModel:      string | null = null;
+let cachedCheapAbacusModel:      string | null = null;
 let cachedCheapPollinationsModel: string | null = null;
 let cachedCheapKimiApiModel:     string | null = null;
 const HEARTBEAT_CHEAP_OPENAI_FALLBACK      = 'gpt-4o-mini';
@@ -294,6 +314,22 @@ function firstAvailable(provider: string, candidates: string[]): string | null {
   return null;
 }
 
+// Pick the cheapest chat-capable model for a provider straight from the catalog.
+// Used by media-heavy providers (e.g. Abacus) where most models are non-chat and
+// we have no curated PREFERRED list — pinging a media model would false-fail.
+function firstChatCapable(provider: string): string | null {
+  try {
+    const tierRank = `CASE tier WHEN 'low' THEN 0 WHEN 'mid' THEN 1 ELSE 2 END`;
+    const row = getDb().prepare(`
+      SELECT model_id FROM model_catalog
+      WHERE provider = ? AND is_available = 1 AND chat_capable = 1
+      ORDER BY ${tierRank} ASC, model_id ASC
+      LIMIT 1
+    `).get(provider) as { model_id: string } | undefined;
+    return row?.model_id ?? null;
+  } catch { return null; }
+}
+
 function pickCheapModel(provider: string): string {
   // HEARTBEAT_MODEL is a VoidAI/OpenAI override — don't apply it to providers
   // with their own model routing (OpenRouter has its own preferred-model list).
@@ -339,6 +375,7 @@ export function clearHeartbeatModelCache(): void {
   cachedCheapOpenRouterModel = null;
   cachedCheapOllamaModel = null;
   cachedCheapVeniceModel = null;
+  cachedCheapAbacusModel = null;
   cachedCheapPollinationsModel = null;
   cachedCheapKimiApiModel = null;
   _pollinationsClient = null;
@@ -355,6 +392,11 @@ function pickModelFor(agent: AgentRecord): string {
     if (cachedCheapVeniceModel) return cachedCheapVeniceModel;
     cachedCheapVeniceModel = firstAvailable('venice', PREFERRED_VENICE) ?? HEARTBEAT_CHEAP_VENICE_FALLBACK;
     return cachedCheapVeniceModel;
+  }
+  if (agent.provider === 'abacus') {
+    if (cachedCheapAbacusModel) return cachedCheapAbacusModel;
+    cachedCheapAbacusModel = firstChatCapable('abacus') ?? config.abacus.model;
+    return cachedCheapAbacusModel;
   }
   // Providers with dedicated pickCheapModel branches keep their own model selection.
   if (agent.provider === 'anthropic' || agent.provider === 'openrouter' || agent.provider === 'ollama') {
@@ -426,6 +468,8 @@ export async function pingAgent(agent: AgentRecord): Promise<HeartbeatResult> {
     result = await pingViaAnthropic(model);
   } else if (agent.provider === 'venice') {
     result = await pingViaVenice(model);
+  } else if (agent.provider === 'abacus') {
+    result = await pingViaAbacus(model);
   } else if (agent.provider === 'openrouter' && !config.heartbeat.openrouterViaVoidai) {
     result = await pingViaOpenRouter(model);
   } else if (agent.provider === 'kimi-api') {

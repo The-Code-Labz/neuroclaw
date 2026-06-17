@@ -163,6 +163,9 @@ Copy `.env.example` → `.env`:
 | `VENICE_API_KEY` | — | Enables the Venice provider; OpenAI-compatible |
 | `VENICE_BASE_URL` | `https://api.venice.ai/api/v1` | Venice API base URL |
 | `VENICE_MODEL` | `zai-org-glm-5` | Default model for Venice agents |
+| `ABACUS_API_KEY` | — | Enables the Abacus AI (RouteLLM) provider; OpenAI-compatible. Used for its media models |
+| `ABACUS_BASE_URL` | `https://routellm.abacus.ai/v1` | Abacus AI API base URL |
+| `ABACUS_MODEL` | `gpt-5` | Default chat model for Abacus agents |
 | `DASHBOARD_PORT` | `3141` | |
 | `DASHBOARD_TOKEN` | `change-me` | Protects all dashboard routes |
 | `DB_PATH` | `./neuroclaw.db` | SQLite file path |

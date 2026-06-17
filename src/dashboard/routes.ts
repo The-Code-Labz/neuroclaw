@@ -419,6 +419,7 @@ function providerName(provider: string): string {
   if (provider === 'openrouter') return 'OpenRouter';
   if (provider === 'venice') return 'Venice';
   if (provider === 'ollama') return 'Ollama';
+  if (provider === 'abacus') return 'Abacus AI';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
 }
@@ -433,6 +434,7 @@ function providerBackend(provider: string): string {
   if (provider === 'openrouter') return 'openai-compatible';
   if (provider === 'venice') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
+  if (provider === 'abacus') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
 }
@@ -554,6 +556,11 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = config.ollama.model || model;
       status = (agentCounts.get(provider) ?? 0) > 0 ? 'online' : 'idle';
       detail = config.ollama.baseURL;
+    } else if (provider === 'abacus') {
+      configured = config.abacus.enabled;
+      model = config.abacus.model || model;
+      status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
+      detail = configured ? config.abacus.baseURL : 'ABACUS_API_KEY not set';
     } else if (provider === 'mcp') {
       configured = (agentCounts.get(provider) ?? 0) > 0;
       status = configured ? 'online' : 'idle';
@@ -1234,7 +1241,9 @@ export function registerApiRoutes(app: Hono<any>): void {
               ? config.venice.model
               : provider === 'ollama'
                 ? config.ollama.model
-                : config.voidai.model;
+                : provider === 'abacus'
+                  ? config.abacus.model
+                  : config.voidai.model;
     const agent = createAgentRecord(name, {
       description:  body.description?.trim(),
       systemPrompt: body.system_prompt?.trim(),

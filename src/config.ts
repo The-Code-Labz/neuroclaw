@@ -289,6 +289,14 @@ export const config = {
       enabled: !!(process.env.VENICE_API_KEY?.trim()),
     };
   },
+  get abacus() {
+    return {
+      apiKey:  process.env.ABACUS_API_KEY?.trim() ?? '',
+      baseURL: process.env.ABACUS_BASE_URL?.trim() || 'https://routellm.abacus.ai/v1',
+      model:   process.env.ABACUS_MODEL?.trim()   || 'gpt-5',
+      enabled: !!(process.env.ABACUS_API_KEY?.trim()),
+    };
+  },
   get pollinations() {
     return {
       apiKey:  process.env.POLLINATIONS_API_KEY?.trim() || undefined,

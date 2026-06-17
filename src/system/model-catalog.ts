@@ -1,6 +1,7 @@
 import { getDb, logAudit } from '../db';
 import { getClient } from '../agent/openai-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
+import { getAbacusClient } from '../agent/abacus-client';
 import { getAnthropicClient } from '../agent/anthropic-client';
 import { ANTIGRAVITY_MODELS, MODEL_DISPLAY_NAMES, fetchAntigravityModels, slugifyAntigravityModel } from '../providers/antigravity';
 import { config } from '../config';
@@ -11,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway', 'abacus'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -209,6 +210,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'ollama')      return refreshOllama();
   if (provider === 'litellm')       return refreshLiteLlm();
   if (provider === 'claude-gateway') return refreshGatewayModels();
+  if (provider === 'abacus')        return refreshAbacus();
   return { added: 0, updated: 0, missing: 0 };
 }
 
@@ -351,6 +353,29 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
   }
 
   return upsertSeen('openrouter', modelIds);
+}
+
+// Abacus AI (RouteLLM) — OpenAI-compatible; /v1/models is the standard list
+// endpoint. Unlike the other refreshers we DO NOT pre-filter via isChatCapable:
+// the whole point of this provider is its media models (image/video/audio gen),
+// so we pull EVERY model id and let upsertSeen() flag each with chat_capable=0/1.
+// Media models are stored + visible but excluded from the chat/triage pool.
+async function refreshAbacus(): Promise<{ added: number; updated: number; missing: number }> {
+  if (!config.abacus.enabled) return { added: 0, updated: 0, missing: 0 };
+  let modelIds: string[] = [];
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const result: any = await getAbacusClient().models.list();
+    const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
+  } catch (err) {
+    logger.warn('model-catalog: Abacus /v1/models failed', { error: (err as Error).message });
+    // Fall back to seeding only the configured default model so the catalog
+    // isn't left empty on a transient error.
+    modelIds = [config.abacus.model].filter(Boolean);
+  }
+  return upsertSeen('abacus', modelIds);
 }
 
 async function refreshOllama(): Promise<{ added: number; updated: number; missing: number }> {
@@ -686,6 +711,7 @@ async function runAll(): Promise<void> {
     if (provider === 'ollama'  && !config.ollama.enabled)   continue;
     if (provider === 'litellm' && !config.litellm.enabled)  continue;
     if (provider === 'claude-gateway' && !config.litellm.enabled) continue;
+    if (provider === 'abacus'  && !config.abacus.apiKey)    continue;
     try {
       await refreshCatalog(provider);
     } catch (err) {

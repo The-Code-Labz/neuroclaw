@@ -13,6 +13,7 @@ import { getOpenRouterClient } from './openrouter-client';
 import { getHermesProxyClient } from './hermes-proxy-client';
 import { getKimiApiClient } from './kimi-api-client';
 import { getLiteLlmClient } from './litellm-client';
+import { getAbacusClient } from './abacus-client';
 import {
   streamClaudeCliChat,
   ClaudeCliRateLimitError,
@@ -274,6 +275,8 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getKimiApiClient(),    key: 'kimi-api',   label: 'Kimi Code',   defaultModel: config.kimiApi.model };
     case 'litellm':
       return { client: getLiteLlmClient(),    key: 'litellm',    label: 'LiteLLM',     defaultModel: config.litellm.model };
+    case 'abacus':
+      return { client: getAbacusClient(),     key: 'abacus',     label: 'Abacus AI',   defaultModel: config.abacus.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
@@ -366,7 +369,9 @@ When creating or updating tasks, use either:
 - \`manage_task()\` — direct dashboard tool
 - \`mcp__archon__manage_task()\` — routes to the same system
 
-Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` or \`mcp__archon__find_tasks()\` first — both return the same data.`;
+Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` or \`mcp__archon__find_tasks()\` first — both return the same data.
+
+If you finish your current work and want more from the board, call \`claim_next_task\` — it atomically pulls the next available task and assigns it to you. When you complete a task you claimed or were assigned, set it to \`review\` (not \`done\`) via \`manage_task\` — a holdout reviewer verifies the work and advances it to \`done\`.`;
 
 function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): string {
   const peers = allAgents.filter(
