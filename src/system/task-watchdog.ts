@@ -2,20 +2,22 @@ import { getDb, getAgentByName, enqueueJob } from '../db';
 import { updateTask } from './task-manager';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
+import { isTaskLive } from './task-liveness';
 
 const STUCK_THRESHOLD_MS = 2 * 60 * 60 * 1000;
 const MAX_RECOVERIES     = 3;
 const POLL_INTERVAL_MS   = 10 * 60 * 1000;
 
 interface StuckTaskRow {
-  id:            string;
-  title:         string;
-  description:   string | null;
-  agent_id:      string | null;
-  assignee:      string;
-  failure_count: number;
-  agent_name:    string | null;
-  agent_status:  string | null;
+  id:                string;
+  title:             string;
+  description:       string | null;
+  agent_id:          string | null;
+  assignee:          string;
+  failure_count:     number;
+  agent_name:        string | null;
+  agent_status:      string | null;
+  last_heartbeat_at: number | null;
 }
 
 interface OrphanedTaskRow {
@@ -61,6 +63,7 @@ async function recoverStuckTasks(): Promise<void> {
   // failure_count bump and force-failed after 3 watchdog cycles.
   const stuck = db.prepare(`
     SELECT t.id, t.title, t.description, t.agent_id, t.assignee, t.failure_count,
+           t.last_heartbeat_at,
            a.name AS agent_name, a.status AS agent_status
     FROM tasks t
     LEFT JOIN agents a ON a.id = t.agent_id
@@ -74,10 +77,15 @@ async function recoverStuckTasks(): Promise<void> {
       )
   `).all(STUCK_THRESHOLD_MS) as StuckTaskRow[];
 
-  if (stuck.length === 0) return;
-  logger.info(`task-watchdog: found ${stuck.length} stuck task(s)`);
+  const live = stuck.filter(t => isTaskLive({ id: t.id, agent_id: t.agent_id, last_heartbeat_at: t.last_heartbeat_at }));
+  const dead = stuck.filter(t => !live.includes(t));
+  if (live.length > 0) logger.info(`task-watchdog: skipped ${live.length} live task(s) past 2h threshold (still heartbeating)`);
 
-  for (const task of stuck) {
+  if (stuck.length === 0) return;
+  if (dead.length === 0) return;
+  logger.info(`task-watchdog: found ${dead.length} stuck task(s)`);
+
+  for (const task of dead) {
     const newFailureCount = task.failure_count + 1;
 
     if (newFailureCount >= MAX_RECOVERIES) {
