@@ -225,6 +225,12 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
   const sessionId = createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`, 'agent_task');
   updateTask(payload.taskId, { status: 'doing' });
 
+  const { getDb } = await import('../db');
+  const stillOwner = (): boolean => {
+    const row = getDb().prepare('SELECT agent_id FROM tasks WHERE id = ?').get(payload.taskId) as { agent_id: string | null } | undefined;
+    return !!row && row.agent_id === payload.agentId;
+  };
+
   const userMessage = payload.taskDescription
     ? `${payload.taskTitle}\n\n${payload.taskDescription}`
     : payload.taskTitle;
@@ -240,7 +246,11 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     );
     // Route through 'review' — applyHoldoutVerdict() fires automatically via
     // setImmediate in task-manager.ts and will advance to done/todo/failed.
-    updateTask(payload.taskId, { status: 'review', output: response });
+    if (stillOwner()) {
+      updateTask(payload.taskId, { status: 'review', output: response });
+    } else {
+      logger.warn('job-worker: task reassigned mid-run — skipping stale success write', { taskId: payload.taskId, agentId: payload.agentId });
+    }
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     const displayError = translateClaudeError(err);
@@ -254,10 +264,13 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     // to 'todo' for retry, leave the count as-is so the holdout reviewer's own
     // increment on the review-gate path doesn't double-count this attempt.
     if (shouldFail) {
-      const { getDb } = await import('../db');
       const currentTask = getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?').get(payload.taskId) as { failure_count: number } | undefined;
       const newFailureCount = (currentTask?.failure_count ?? 0) + 1;
-      updateTask(payload.taskId, { status: 'failed', failure_count: newFailureCount, last_error: displayError });
+      if (stillOwner()) {
+        updateTask(payload.taskId, { status: 'failed', failure_count: newFailureCount, last_error: displayError });
+      } else {
+        logger.warn('job-worker: task reassigned mid-run — skipping stale failure write', { taskId: payload.taskId });
+      }
       // Temp-agent leak fix: a permanently-failed agent_task previously left
       // its ephemeral agent active until TTL reap, eating spawn-limit slots.
       // Deactivate only when no other open work is assigned to it.
@@ -279,7 +292,7 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
         });
       }
     } else {
-      updateTask(payload.taskId, { status: 'todo' });
+      if (stillOwner()) updateTask(payload.taskId, { status: 'todo' });
     }
     if (isAbort) {
       logger.warn('job-worker: aborting retry — abort error is non-retriable', {
