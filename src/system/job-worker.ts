@@ -223,7 +223,11 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
   if (!agent) throw new Error(`agent_task: agent ${payload.agentId} not found`);
 
   const sessionId = createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`, 'agent_task');
-  updateTask(payload.taskId, { status: 'doing' });
+  // Link the work session to the task so the holdout reviewer (buildArtifact in
+  // holdout-reviewer.ts reads task.session_id) grades THIS run's actual output.
+  // Without this link, task.session_id stayed empty → the reviewer saw "(no
+  // session output)" and bounced real, completed work back to 'todo'.
+  updateTask(payload.taskId, { status: 'doing', session_id: sessionId });
 
   const { getDb } = await import('../db');
   const stillOwner = (): boolean => {
@@ -244,6 +248,18 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
       agent.system_prompt ?? '',
       payload.agentId,
     );
+    // Some provider planes (e.g. codex, kimi) persist the assistant turn to the
+    // session but don't feed this streamed accumulator, leaving `response` empty.
+    // That made the holdout reviewer grade an empty string and bounce real work
+    // back to 'todo'. Recover the actual output from the session before review.
+    if (!response.trim()) {
+      const { getSessionMessages } = await import('../db');
+      const lastAssistant = getSessionMessages(sessionId).reverse().find(m => m.role === 'assistant');
+      if (lastAssistant?.content?.trim()) {
+        response = lastAssistant.content;
+        logger.info('job-worker: recovered empty agent_task output from session', { taskId: payload.taskId, agentId: payload.agentId, len: response.length });
+      }
+    }
     // Route through 'review' — applyHoldoutVerdict() fires automatically via
     // setImmediate in task-manager.ts and will advance to done/todo/failed.
     if (stillOwner()) {

@@ -304,6 +304,88 @@ const TaskCard = ({ task, agents, onEdit, onDragStart }) => {
   );
 };
 
+// Autonomous Mission Control loop control. Polls /api/autonomous/status and
+// lets the user start/stop the self-driving task-drainer. Self-contained so it
+// can live above the board without threading state through Tasks.
+const AutonomousBar = () => {
+  const [status, setStatus] = React.useState(null);
+  const [maxTasks, setMaxTasks] = React.useState(''); // blank = drain the whole board
+  const [busy, setBusy] = React.useState(false);
+  const [err, setErr] = React.useState(null);
+
+  const load = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/autonomous/status', { credentials: 'same-origin' });
+      if (res.ok) setStatus(await res.json());
+    } catch { /* keep prior status */ }
+  }, []);
+
+  React.useEffect(() => {
+    load();
+    const id = setInterval(load, 4000);
+    return () => clearInterval(id);
+  }, [load]);
+
+  const start = async () => {
+    setBusy(true); setErr(null);
+    try {
+      const res = await fetch('/api/autonomous/start', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ maxTasks: Number(maxTasks) || undefined }),
+      });
+      const r = await res.json().catch(() => ({}));
+      if (!res.ok || r.ok === false) throw new Error(r.error || r.reason || `start failed (${res.status})`);
+      await load();
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  const stop = async () => {
+    setBusy(true); setErr(null);
+    try {
+      await fetch('/api/autonomous/stop', { method: 'POST', credentials: 'same-origin' });
+      await load();
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
+  };
+
+  const running = !!status?.running;
+  const worked  = status?.worked || [];
+  const done    = worked.filter(w => w.outcome === 'done').length;
+
+  return (
+    <div className="nc-panel" style={{ padding: '9px 14px', marginBottom: 12, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', borderColor: running ? 'var(--accent)' : 'var(--line)' }}>
+      <span className="label-tiny neonc" style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
+        <span className={`dot ${running ? 'cyan pulse' : 'muted'}`}/> <Icon name="bolt" size={12}/> AUTONOMOUS MODE
+      </span>
+      {running ? (
+        <>
+          <span className="mono" style={{ fontSize: 11, color: 'var(--text-soft)' }}>
+            working {worked.length} · {done} done · {status.skipped || 0} skipped{status.currentTaskId ? ' · running a task…' : ''}
+          </span>
+          <button className="nc-btn" disabled={busy} onClick={stop} style={{ marginLeft: 'auto' }}>
+            <Icon name="pause" size={12}/> Stop
+          </button>
+        </>
+      ) : (
+        <>
+          <span className="mono muted" style={{ fontSize: 11 }}>
+            {status?.stopReason
+              ? `last run: ${worked.length} worked · ${done} done (${status.stopReason})`
+              : 'idle — works the whole todo board until done, parks finished tasks at review'}
+          </span>
+          <span style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+            <label className="mono muted" style={{ fontSize: 10 }}>limit</label>
+            <input className="nc-input" type="number" min="1" placeholder="all" value={maxTasks} onChange={e => setMaxTasks(e.target.value)} title="Optional — leave blank to drain the whole board" style={{ width: 52, fontSize: 11 }}/>
+            <button className="nc-btn primary" disabled={busy} onClick={start}><Icon name="play" size={12}/> Start</button>
+          </span>
+        </>
+      )}
+      {err && <span className="mono dangerc" style={{ fontSize: 10, width: '100%' }}>{err}</span>}
+    </div>
+  );
+};
+
 const Tasks = () => {
   const data = window.NC_DATA;
   const projects = data.PROJECTS || [];
@@ -418,6 +500,30 @@ const Tasks = () => {
 
   const activeProjectObj = projects.find(p => p.id === activeProject);
 
+  // Bulk-archive (soft delete → recoverable from the Archive view). status='done'
+  // sweeps completed work; status=null clears every active task. Scoped to the
+  // project currently in view so it matches what the user sees.
+  const [archiving, setArchiving] = React.useState(false);
+  const archiveAll = async (status) => {
+    const what  = status === 'done' ? 'completed (done) tasks' : 'ALL active tasks';
+    const scope = activeProject ? ' in this project' : ' across all projects';
+    const matching = visibleTasks.filter(t => !status || t.status === status).length;
+    if (matching === 0) { alert(`No ${status === 'done' ? 'done' : 'active'} tasks to archive.`); return; }
+    if (!confirm(`Archive ${matching} ${what}${scope}? They move to the Archive view (recoverable), clearing the board.`)) return;
+    setArchiving(true);
+    try {
+      const res = await fetch('/api/tasks/archive-all', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...(status ? { status } : {}), ...(activeProject ? { project_id: activeProject } : {}) }),
+      });
+      const r = await res.json().catch(() => ({}));
+      if (!res.ok || r.ok === false) throw new Error(r.error || `${res.status}`);
+      await window.NC_LIVE.refresh();
+    } catch (err) { alert('Archive failed: ' + err.message); }
+    finally { setArchiving(false); }
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 'calc(100vh - 56px - 32px - 44px)' }}>
       <PageHeader
@@ -428,10 +534,14 @@ const Tasks = () => {
           <span className="tag blue">{counts.doing} doing</span>
           <span className="tag amber">{counts.review} review</span>
           <span className="tag green">{counts.done} done</span>
+          <button className="nc-btn" disabled={archiving} onClick={() => archiveAll('done')} title="Archive completed (done) tasks">Sweep Done</button>
+          <button className="nc-btn" disabled={archiving} onClick={() => archiveAll(null)} title="Archive ALL active tasks (clears the board)" style={{ color: 'var(--danger)', borderColor: 'rgba(251,59,95,0.4)' }}><Icon name="close" size={12}/> Archive All</button>
           <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh</button>
           <button className="nc-btn primary" onClick={() => setTaskModal({ open: true, task: null })}><Icon name="plus" size={12}/> New Task</button>
         </>}
       />
+
+      <AutonomousBar />
 
       {/* Project switcher + view toggle */}
       <div className="nc-panel" style={{ padding: 12, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>

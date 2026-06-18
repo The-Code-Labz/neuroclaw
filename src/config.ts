@@ -152,6 +152,22 @@ export const config = {
       enabled: (process.env.AGENT_INBOX_ENABLED ?? 'true').toLowerCase() !== 'false',
     };
   },
+  get autonomous() {
+    return {
+      // Autonomous Mission Control loop (src/system/autonomous-loop.ts).
+      // Default behaviour = drain the WHOLE board: maxTasks/maxMinutes of 0 mean
+      // "unlimited", so the loop runs until no todo task remains. The real
+      // runaway guard is the consecutive-failure streak (systemic-breakage stop),
+      // not a task count. maxTasks/maxMinutes are optional caps for short runs.
+      maxTasks:               Math.max(0, parseInt(process.env.AUTONOMOUS_MAX_TASKS ?? '0', 10)),
+      maxMinutes:             Math.max(0, parseInt(process.env.AUTONOMOUS_MAX_MINUTES ?? '0', 10)),
+      maxConsecutiveFailures: Math.max(1, parseInt(process.env.AUTONOMOUS_MAX_CONSECUTIVE_FAILURES ?? '3', 10)),
+      perTaskTimeoutMs:       Math.max(60_000, parseInt(process.env.AUTONOMOUS_PER_TASK_TIMEOUT_MS ?? '1200000', 10)),
+      // Stale guard: skip todo tasks created more than N days ago. 0 = no limit.
+      maxTaskAgeDays:         Math.max(0, parseInt(process.env.AUTONOMOUS_MAX_TASK_AGE_DAYS ?? '0', 10)),
+      defaultAgentName:       process.env.AUTONOMOUS_DEFAULT_AGENT?.trim() || 'Alfred',
+    };
+  },
   get cleanup() {
     return {
       commsMinHours:    parseInt(process.env.CLEANUP_COMMS_MIN_HOURS ?? '24', 10),
@@ -350,11 +366,15 @@ export const config = {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
-      // Hard backstop on internal LLM→tool→LLM cycles per user turn (SDK default
-      // is 10, which legitimate multi-step work blows through). 0 or negative =
-      // unlimited (SDK accepts maxTurns: null). The FAIL-based give-up below is
-      // the primary stop condition; this only catches pathological loops.
-      maxTurns: parseInt(process.env.OPENAI_AGENTS_MAX_TURNS ?? '50', 10),
+      // Hard backstop on internal LLM→tool→LLM cycles per user turn — a guard
+      // against a model that loops while every tool call SUCCEEDS (the FAIL-based
+      // give-up and idle watchdog can't catch that case). It must NOT double as a
+      // work limiter: keep it high enough that only pathological loops hit it.
+      // 50 was too low — legitimate deep turns (multi-file edits, long tool
+      // chains, research) blew through it and reported back unfinished. The
+      // FAIL-based give-up below is the primary stop condition for healthy turns.
+      // 0 or negative = fully unlimited (SDK accepts maxTurns: null).
+      maxTurns: parseInt(process.env.OPENAI_AGENTS_MAX_TURNS ?? '200', 10),
       // Give-up condition (primary), mirroring CLAUDE_MAX_FAILED_TOOL_CALLS on
       // the claude-cli plane: bail early and report back once this many tool
       // calls have FAILED this turn. 0 disables.
@@ -513,13 +533,12 @@ export const config = {
   },
   get vision() {
     return {
-      model:      process.env.VISION_MODEL?.trim() || 'gpt-4o',
-      provider:   (process.env.VISION_PROVIDER?.trim() || 'voidai').toLowerCase(),
+      provider:   (process.env.VISION_PROVIDER?.trim() || 'openrouter').toLowerCase(),
       // Dual-pipeline preprocessor models. openrouterModel = Gemini via OpenRouter
-      // (default pipeline, stronger multimodal); hermesModel = Grok via Hermes
-      // (allowlist agents). Each provider resolves to its OWN model so the hermes
-      // path never sends a gpt-4o model string to xAI.
-      openrouterModel: process.env.VISION_OPENROUTER_MODEL?.trim() || 'google/gemini-3.1-flash-lite-preview',
+      // (default pipeline, universal describer); hermesModel = Grok via Hermes
+      // (allowlist agents whose images Gemini refuses). Each provider resolves to
+      // its OWN model so the hermes path never sends a gemini model string to xAI.
+      openrouterModel: process.env.VISION_OPENROUTER_MODEL?.trim() || 'google/gemini-3.1-flash',
       hermesModel:     process.env.VISION_HERMES_MODEL?.trim() || 'grok-4',
       prompt:     process.env.VISION_PROMPT?.trim()
                   || 'Describe this image in detail, including text, objects, layout, and any notable visual elements. Be concise but complete — your description is the only context an LLM will see.',

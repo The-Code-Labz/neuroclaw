@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { execFileSync } from 'child_process';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
@@ -21,6 +22,7 @@ import {
   type SessionRecord, type MessageRecord,
   getDebugLogs, type DebugLogRow,
 } from '../db';
+import { listManagedSessions, capturePane, isAlive as tmuxIsAlive } from '../system/claude-tmux';
 import { approvalEvents } from '../system/approval-events';
 import { notificationEvents } from '../system/notification-events';
 import { config } from '../config';
@@ -72,6 +74,7 @@ import { syncSkillExports } from '../skills/exporters';
 import fs from 'fs';
 import path from 'path';
 import { runDreamCycle } from '../memory/dream-cycle';
+import { startAutonomousLoop, stopAutonomousLoop, getAutonomousStatus } from '../system/autonomous-loop';
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
@@ -107,6 +110,44 @@ interface BrowserStatusCache {
   latency_ms: number | null;
   error: string | null;
   checked_at: string;
+}
+
+interface GitStatusSummary {
+  branch: string;
+  dirty: boolean;
+  ahead: number;
+  behind: number;
+}
+
+let _gitStatusCache: GitStatusSummary | null = null;
+let _gitStatusCachedAt = 0;
+const GIT_STATUS_TTL_MS = 15_000;
+
+function getGitStatusSummary(): GitStatusSummary {
+  const now = Date.now();
+  if (_gitStatusCache && now - _gitStatusCachedAt < GIT_STATUS_TTL_MS) return _gitStatusCache;
+
+  try {
+    const out = execFileSync('git', ['status', '--short', '--branch'], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+    }).trim();
+    const lines = out.split('\n').filter(Boolean);
+    const head = lines[0] || '## unknown';
+    const branch = head
+      .replace(/^##\s+/, '')
+      .replace(/\.\.\..*$/, '')
+      .replace(/\s+\[.*\]$/, '') || 'unknown';
+    const ahead = Number(/\bahead\s+(\d+)/.exec(head)?.[1] || 0);
+    const behind = Number(/\bbehind\s+(\d+)/.exec(head)?.[1] || 0);
+    _gitStatusCache = { branch, dirty: lines.length > 1, ahead, behind };
+  } catch {
+    _gitStatusCache = { branch: 'unknown', dirty: false, ahead: 0, behind: 0 };
+  }
+  _gitStatusCachedAt = now;
+  return _gitStatusCache;
 }
 let _browserStatusCache: BrowserStatusCache | null = null;
 let _browserStatusCachedAt = 0;
@@ -213,6 +254,7 @@ async function buildStateSnapshot() {
       memory: { rssMb: Math.round(mem.rss/1024/1024), heapUsedMb: Math.round(mem.heapUsed/1024/1024), heapTotalMb: Math.round(mem.heapTotal/1024/1024), externalMb: Math.round(mem.external/1024/1024) },
       cpuMicros: { user: cpu.user, system: cpu.system },
     },
+    git: getGitStatusSummary(),
     anthropic,
   };
   return { core, agents, sessions, tasks, hive, notifications: { notifications: notifList, unreadCount }, status, claude: anthropic };
@@ -893,6 +935,7 @@ export function registerApiRoutes(app: Hono<any>): void {
           system: cpu.system,
         },
       },
+      git: getGitStatusSummary(),
       anthropic,
     };
   };
@@ -955,6 +998,24 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   // ── Claude backend status ────────────────────────────────────────────────
   app.get('/api/claude/status', async (c) => c.json(await buildClaudeStatusPayload()));
+
+  // ── Interactive tmux sessions (Studio › Interactive watch view) ───────────
+  // Lists the live REPL tmux sessions across both interactive providers
+  // (claude-interactive `nc-<id>`, antigravity `nclaw-agy-<hash>`) and captures
+  // a session's pane (read-only). Capture validates the name against the live
+  // managed list so the endpoint can't dump arbitrary tmux sessions.
+  app.get('/api/tmux/sessions', async (c) => {
+    return c.json({ sessions: await listManagedSessions() });
+  });
+
+  app.get('/api/tmux/sessions/:name/capture', async (c) => {
+    const name = c.req.param('name');
+    const managed = await listManagedSessions();
+    if (!managed.some(s => s.name === name)) return c.json({ error: 'unknown session' }, 404);
+    const scrollback = Math.min(2000, Math.max(0, parseInt(c.req.query('scrollback') ?? '200', 10) || 0));
+    const alive = await tmuxIsAlive(name);
+    return c.json({ name, alive, pane: alive ? await capturePane(name, scrollback) : '' });
+  });
 
   // ── Boot snapshot (Dashboard v3 §3.1) ─────────────────────────────────────
   // One aggregated call that returns exactly what the shell + Overview need on
@@ -1477,6 +1538,72 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({ ok: true });
   });
 
+  // Bulk-archive (soft delete). Body { status?: 'todo'|'doing'|'review'|'done' }
+  // — omit status to archive EVERY active task (full board wipe). Optional
+  // project_id scopes it to one project. Returns how many rows were archived.
+  app.post('/api/tasks/archive-all', async (c) => {
+    const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    const valid = ['todo', 'doing', 'review', 'done'];
+    // Safety: only the EXPLICIT absence of status means "archive everything". A
+    // present-but-invalid status must NOT silently fall through to a full wipe.
+    if (body.status != null && (typeof body.status !== 'string' || !valid.includes(body.status))) {
+      return c.json({ ok: false, error: `invalid status "${String(body.status)}" — omit status to archive all` }, 400);
+    }
+    const status    = typeof body.status === 'string' ? body.status : null;
+    const projectId = typeof body.project_id === 'string' ? body.project_id : null;
+    const where: string[] = ['archived = 0'];
+    const args:  unknown[] = [];
+    if (status && valid.includes(status)) { where.push('status = ?');     args.push(status); }
+    if (projectId)                        { where.push('project_id = ?'); args.push(projectId); }
+    const result = getDb()
+      .prepare(`UPDATE tasks SET archived = 1, archived_at = datetime('now'), archived_by = 'dashboard' WHERE ${where.join(' AND ')}`)
+      .run(...args);
+    return c.json({ ok: true, archived: result.changes });
+  });
+
+  // ── Task discipline (hive-mind engagement metrics per agent) ─────────────
+  // Reports how much each agent self-drives the task board (claimed / self-updated)
+  // vs having work pipeline-assigned, plus their current open task counts.
+  app.get('/api/tasks/discipline', (c) => {
+    const db = getDb();
+    const hive = db.prepare(`
+      SELECT agent_id, action, COUNT(*) AS n
+      FROM hive_mind
+      WHERE action IN ('task_claimed','task_self_updated') AND agent_id IS NOT NULL
+      GROUP BY agent_id, action
+    `).all() as Array<{ agent_id: string; action: string; n: number }>;
+    const taskCounts = db.prepare(`
+      SELECT agent_id, status, COUNT(*) AS n
+      FROM tasks
+      WHERE agent_id IS NOT NULL AND archived = 0
+      GROUP BY agent_id, status
+    `).all() as Array<{ agent_id: string; status: string; n: number }>;
+    const agents = db.prepare(`SELECT id, name FROM agents WHERE status = 'active'`).all() as Array<{ id: string; name: string }>;
+
+    const byAgent = new Map<string, { agentId: string; agentName: string; claimed: number; selfUpdated: number; openTasks: number; byStatus: Record<string, number> }>();
+    const ensure = (id: string, name: string) => {
+      if (!byAgent.has(id)) byAgent.set(id, { agentId: id, agentName: name, claimed: 0, selfUpdated: 0, openTasks: 0, byStatus: {} });
+      return byAgent.get(id)!;
+    };
+    const nameOf = new Map(agents.map(a => [a.id, a.name]));
+    for (const h of hive) {
+      const row = ensure(h.agent_id, nameOf.get(h.agent_id) ?? h.agent_id);
+      if (h.action === 'task_claimed') row.claimed += h.n;
+      else if (h.action === 'task_self_updated') row.selfUpdated += h.n;
+    }
+    for (const t of taskCounts) {
+      const row = ensure(t.agent_id, nameOf.get(t.agent_id) ?? t.agent_id);
+      row.byStatus[t.status] = (row.byStatus[t.status] ?? 0) + t.n;
+      if (t.status === 'todo' || t.status === 'doing' || t.status === 'review') row.openTasks += t.n;
+    }
+    const list = [...byAgent.values()].sort((a, b) => (b.claimed + b.selfUpdated) - (a.claimed + a.selfUpdated));
+    const totals = list.reduce(
+      (acc, r) => ({ claimed: acc.claimed + r.claimed, selfUpdated: acc.selfUpdated + r.selfUpdated, openTasks: acc.openTasks + r.openTasks }),
+      { claimed: 0, selfUpdated: 0, openTasks: 0 },
+    );
+    return c.json({ agents: list, totals });
+  });
+
   // ── Projects (Archon port — v1.9) ────────────────────────────────────────
   // Top-level grouping for tasks. Soft-delete (archived) is the default;
   // pass ?hard=1 to permanently remove (tasks reassigned to default project).
@@ -1927,6 +2054,34 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
     }
+  });
+
+  // ── Autonomous Mission Control loop ──────────────────────────────────────
+  app.post('/api/autonomous/start', async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+      const overrides: Record<string, unknown> = {};
+      if (typeof body.maxTasks === 'number')               overrides.maxTasks = body.maxTasks;
+      if (typeof body.maxMinutes === 'number')             overrides.maxMinutes = body.maxMinutes;
+      if (typeof body.maxConsecutiveFailures === 'number') overrides.maxConsecutiveFailures = body.maxConsecutiveFailures;
+      if (typeof body.maxTaskAgeDays === 'number')         overrides.maxTaskAgeDays = body.maxTaskAgeDays;
+      if (typeof body.projectId === 'string')              overrides.projectId = body.projectId;
+      if (typeof body.defaultAgentName === 'string')       overrides.defaultAgentName = body.defaultAgentName;
+      overrides.triggeredBy = 'dashboard';
+      const result = startAutonomousLoop(overrides);
+      return c.json(result, result.ok ? 200 : 409);
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/autonomous/stop', (c) => {
+    const result = stopAutonomousLoop();
+    return c.json(result, result.ok ? 200 : 409);
+  });
+
+  app.get('/api/autonomous/status', (c) => {
+    return c.json(getAutonomousStatus());
   });
 
   app.get('/api/dream/status', (c) => {

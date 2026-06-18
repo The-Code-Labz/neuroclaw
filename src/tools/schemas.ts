@@ -81,6 +81,14 @@ export const assignTaskShape = {
 };
 export const assignTaskSchema = z.object(assignTaskShape);
 
+export const autonomousModeShape = {
+  action:     z.enum(['start', 'stop', 'status']).describe('start the autonomous Mission Control loop, stop it, or report status.'),
+  maxTasks:   z.number().int().min(1).optional().describe('Override: max tasks to work before reporting back.'),
+  maxMinutes: z.number().int().min(1).optional().describe('Override: wall-clock budget in minutes.'),
+  defaultAgentName: z.string().optional().describe('Fallback agent (by name) for tasks with no assignee.'),
+};
+export const autonomousModeSchema = z.object(autonomousModeShape);
+
 export const listAgentsShape = {
   include_inactive: z.boolean().optional(),
   include_temp:     z.boolean().optional(),
@@ -296,6 +304,12 @@ export const manageTaskShape = {
   hard:          z.boolean().optional().describe('On delete: when true, permanently remove. Default false (archive).'),
 };
 export const manageTaskSchema = z.object(manageTaskShape);
+
+export const claimNextTaskShape = {
+  project_id: z.string().optional().describe('Restrict to tasks in this project id.'),
+  feature:    z.string().optional().describe('Restrict to tasks with this feature label.'),
+};
+export const claimNextTaskSchema = z.object(claimNextTaskShape);
 
 // ── Skills v2: scoped script execution + agent-authored skills ───────────
 // Skills now ship optional executable scripts (Python / Bash / Node / TS) under

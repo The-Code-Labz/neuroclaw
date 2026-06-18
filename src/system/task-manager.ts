@@ -141,6 +141,7 @@ export function updateTask(
   fields: {
     status?:          TaskStatus;
     agent_id?:        string | null;
+    session_id?:      string | null;
     title?:           string;
     description?:     string;
     priority?:        number;
@@ -167,6 +168,7 @@ export function updateTask(
 
   if (fields.status         !== undefined) { sets.push('status = ?');         params.push(fields.status); }
   if (fields.agent_id       !== undefined) { sets.push('agent_id = ?');       params.push(fields.agent_id); }
+  if (fields.session_id     !== undefined) { sets.push('session_id = ?');     params.push(fields.session_id); }
   if (fields.title          !== undefined) { sets.push('title = ?');          params.push(fields.title); }
   if (fields.description    !== undefined) { sets.push('description = ?');    params.push(fields.description); }
   if (fields.priority       !== undefined) { sets.push('priority = ?');       params.push(fields.priority); }

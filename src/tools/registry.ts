@@ -796,6 +796,32 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     },
   },
   {
+    name:        'autonomous_mode',
+    core:        true,
+    description: 'Start, stop, or check the autonomous Mission Control loop — it keeps pulling the next todo task off the board, runs each through the agent_task pipeline, and reports back when the board is empty or its budget is hit. Bounded by max tasks / time / failure-streak. Completed tasks are parked at "review".',
+    schema:      S.autonomousModeSchema,
+    shape:       S.autonomousModeShape,
+    handler: async (args) => {
+      const { startAutonomousLoop, stopAutonomousLoop, getAutonomousStatus } =
+        await import('../system/autonomous-loop');
+      if (args.action === 'stop') {
+        const r = stopAutonomousLoop();
+        return r.ok ? { ok: true, stopping: true } : { ok: false, error: 'no autonomous run is active' };
+      }
+      if (args.action === 'status') {
+        return { ok: true, status: getAutonomousStatus() };
+      }
+      const r = startAutonomousLoop({
+        maxTasks:         args.maxTasks,
+        maxMinutes:       args.maxMinutes,
+        defaultAgentName: args.defaultAgentName,
+        triggeredBy:      'chat',
+      });
+      if (!r.ok) return { ok: false, error: r.reason === 'already_running' ? 'an autonomous run is already active' : (r.reason ?? 'failed to start') };
+      return { ok: true, started: true, status: r.status };
+    },
+  },
+  {
     name:            'list_agents',
     core:            true,
     externalSurface: true,
@@ -1498,6 +1524,9 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
           project_id:     args.project_id,
           parent_task_id: args.parent_task_id,
         });
+        if (ctx.agentId && args.status) {
+          logHive('task_self_updated', `agent set task "${existing.title}" → ${args.status}`, ctx.agentId, { taskId: existing.id, status: args.status });
+        }
         const updated = getDb().prepare('SELECT * FROM tasks WHERE id = ?').get(existing.id) as AppTask;
         return { ok: true, task: serializeTask(updated) };
       }
@@ -1508,6 +1537,23 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       }
       archiveTask(existing.id, ctx.agentId ?? null);
       return { ok: true, archived: existing.title };
+    },
+  },
+  {
+    name:        'claim_next_task',
+    description: 'Claim the next available task from the board for yourself: atomically pulls the highest-priority unclaimed (or already-yours) "todo" task, marks it "doing", and assigns it to you. Optional project_id / feature filters. Returns the task to work on, or {claimed:false} if the board is empty. When you finish, set the task to "review" via manage_task so it goes through review.',
+    schema:      S.claimNextTaskSchema,
+    shape:       S.claimNextTaskShape,
+    handler: async (args, ctx) => {
+      if (!ctx.agentId) return { ok: false, error: 'claim_next_task requires an agent context' };
+      const { claimNextTaskForAgent } = await import('../db');
+      const row = claimNextTaskForAgent(ctx.agentId, {
+        projectId: args.project_id,
+        feature:   args.feature,
+      });
+      if (!row) return { ok: true, claimed: false, reason: 'board_empty' };
+      logHive('task_claimed', `agent claimed task "${(row as { title?: string }).title ?? row.id}" off the board`, ctx.agentId, { taskId: (row as { id: string }).id });
+      return { ok: true, claimed: true, task: serializeTask(row as unknown as AppTask) };
     },
   },
 

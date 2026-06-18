@@ -151,7 +151,14 @@ export type HiveAction =
   | 'agent_file_sent'
   | 'vision_describe'
   | 'tool_loop_break'
-  | 'agy_respond';
+  | 'agy_respond'
+  // Autonomous Mission Control loop (see src/system/autonomous-loop.ts)
+  | 'autonomous_started'
+  | 'autonomous_task_done'
+  | 'autonomous_task_failed'
+  | 'autonomous_stopped'
+  | 'task_claimed'
+  | 'task_self_updated';
 
 export interface HiveEvent {
   id:         string;
