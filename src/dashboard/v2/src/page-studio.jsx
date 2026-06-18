@@ -6,13 +6,15 @@ import './page-canvas.jsx';
 import './page-neurolab.jsx';
 import './page-terminal.jsx';
 import './page-neuroroom.jsx';
+import './page-interactive.jsx';
 
 const Studio = () => (
   <SubTabs pageId="studio" tabs={[
-    { id: 'canvas',    label: 'Canvas',     render: () => <Canvas/> },
-    { id: 'neurolab',  label: 'NeuroLab',   render: () => <NeuroLab/> },
-    { id: 'terminal',  label: 'Terminal',   render: () => <Terminal/> },
-    { id: 'neuroroom', label: 'Neuro Room', render: () => <NeuroRoom/> },
+    { id: 'canvas',      label: 'Canvas',      render: () => <Canvas/> },
+    { id: 'neurolab',    label: 'NeuroLab',    render: () => <NeuroLab/> },
+    { id: 'terminal',    label: 'Terminal',    render: () => <Terminal/> },
+    { id: 'neuroroom',   label: 'Neuro Room',  render: () => <NeuroRoom/> },
+    { id: 'interactive', label: 'Interactive', render: () => <Interactive/> },
   ]}/>
 );
 

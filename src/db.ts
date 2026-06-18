@@ -4158,6 +4158,51 @@ export function claimNextJob(): JobRow | null {
   return claimed;
 }
 
+/**
+ * Atomically claim the next actionable 'todo' task for an agent and flip it to
+ * 'doing' (assigned to that agent, heartbeat stamped so it is immediately
+ * "live" to Sentinel). Mirrors claimNextJob's IMMEDIATE-transaction pattern so
+ * two agents never claim the same row. Eligible = status 'todo', not archived,
+ * task_source in ('dashboard','archon'), and either unassigned or already
+ * assigned to this agent. Optional project_id / feature filters.
+ * Returns the claimed task row, or null if the board has nothing for this agent.
+ */
+export function claimNextTaskForAgent(
+  agentId: string,
+  opts?: { projectId?: string; feature?: string },
+): Record<string, unknown> | null {
+  const db = getDb();
+  let claimed: Record<string, unknown> | null = null;
+  db.transaction(() => {
+    const filters: string[] = [
+      "status = 'todo'",
+      'archived = 0',
+      "task_source IN ('dashboard','archon')",
+      '(agent_id IS NULL OR agent_id = @agentId)',
+    ];
+    if (opts?.projectId) filters.push('project_id = @projectId');
+    if (opts?.feature)   filters.push('feature = @feature');
+    const params: Record<string, unknown> = { agentId };
+    if (opts?.projectId) params.projectId = opts.projectId;
+    if (opts?.feature)   params.feature   = opts.feature;
+    const next = db.prepare(
+      `SELECT id FROM tasks WHERE ${filters.join(' AND ')}
+       ORDER BY task_order ASC, priority DESC, created_at ASC LIMIT 1`,
+    ).get(params) as { id: string } | undefined;
+    if (!next) return;
+    // Conditional update guards against a race: only claim if still 'todo'.
+    const res = db.prepare(
+      `UPDATE tasks
+       SET status = 'doing', agent_id = ?, last_heartbeat_at = ?,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+       WHERE id = ? AND status = 'todo'`,
+    ).run(agentId, Date.now(), next.id);
+    if (res.changes === 0) return; // someone else claimed it first
+    claimed = db.prepare('SELECT * FROM tasks WHERE id = ?').get(next.id) as Record<string, unknown>;
+  }).immediate();
+  return claimed;
+}
+
 export function completeJob(id: string, result: string): void {
   getDb().prepare(`
     UPDATE job_queue SET status = 'done', completed_at = ?, result = ?
