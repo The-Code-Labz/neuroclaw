@@ -143,21 +143,45 @@ export function classifyTier(modelId: string): ModelTier {
 // as a subagent model; triage filters them via the chat_capable column.
 
 const NON_CHAT_PATTERNS = [
-  /\btts\b/i,               // tts-1, tts-1-hd, gpt-4o-mini-tts
-  /-tts$/i,                 // belt-and-suspenders for -tts suffix
+  // ── audio / speech / transcription / music ──
+  /tts/i,                   // tts-1, tts-1-hd, gpt-4o-mini-tts, openai_tts
   /\bwhisper\b/i,           // whisper-1 (transcription)
   /-transcribe$/i,          // gpt-4o-mini-transcribe, gpt-4o-transcribe
+  /gpt[_-]?audio/i,         // gpt-audio-1.5, gpt-audio-mini
+  /elevenlabs/i,            // ElevenLabs voice
+  /^hume$/i,                // Hume emotional voice
+  // ── embeddings / moderation ──
   /text-embedding/i,        // text-embedding-3-small/large
   /\bembedding/i,           // other embedding model names
   /\bmoderation\b/i,        // omni-moderation-latest
-  /gpt-image/i,             // gpt-image-1, gpt-image-1.5, gpt-image-2
+  // ── image generation ──
+  /gpt[_-]?image/i,         // gpt-image-1/1.5/2, gpt_image2_edit, gpt_image_edit
   /-image$/i,               // gemini-2.5-flash-image, etc.
   /-image-preview$/i,       // gemini-3.1-flash-image-preview
-  /^dall-e/i,               // dall-e-2, dall-e-3
-  /^flux-/i,                // flux-kontext-pro, flux-kontext-max
+  /qwen[_-]?image/i,        // qwen_image_edit (plain Qwen chat models stay)
+  /hunyuan[_-]?image/i,     // hunyuan_image (plain 'hunyuan' chat LLM stays)
+  /dall-?e/i,               // dall-e-2/3, dalle
+  /^flux/i,                 // flux-kontext, flux2, flux_pro, flux_pro_ultra
   /\bmidjourney\b/i,        // midjourney
-  /\brecraft\b/i,           // recraft-v3
+  /recraft/i,               // recraft, recraft_svg, recraft_vectorize
   /\bstable-diffusion\b/i,  // stable-diffusion variants
+  /^ideogram/i,             // ideogram, ideogram_character
+  /^imagen/i,               // Google Imagen
+  /imagine[_-]?art/i,       // imagine_art
+  /grok[_-]?imagine/i,      // grok_imagine_image / grok_imagine_video
+  /nano[_-]?banana/i,       // nano_banana, nano_banana_pro
+  /^dreamina/i,             // Dreamina image gen
+  /^seedream/i,             // Seedream image gen
+  /^magnific/i,             // Magnific image upscaler
+  /^topaz/i,                // Topaz image/video enhancer
+  // ── video generation ──
+  /kling/i,                 // kling_ai, kling_ai_v3, kling_ai_v26_motion
+  /luma/i,                  // luma_labs
+  /^runway/i,               // Runway
+  /seedance/i,              // seedance, seedance_pro
+  /^sora/i,                 // OpenAI Sora
+  /^veo/i,                  // veo, veo3, veo31_lite
+  /^wan\d*$/i,              // wan, wan25, wan27 (Alibaba Wan video)
 ];
 
 export function isChatCapable(modelId: string): boolean {
