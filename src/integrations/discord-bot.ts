@@ -356,6 +356,35 @@ interface PendingDocEntry {
 const sessionPendingDocuments = new Map<string, PendingDocEntry>();
 const PENDING_DOC_TTL_MS = 30 * 60 * 1000;
 
+// ── Carryover TTL sweep ──────────────────────────────────────────────────
+// The pending-image / pending-document maps above are pruned lazily on the
+// next text-only turn in the SAME session. A session that uploads media and
+// never sends such a follow-up would otherwise pin its entry forever — and the
+// document map stores up to DOC_TOTAL_MAX_BYTES of base64 per session. Sweep
+// expired entries on a fixed interval so memory can't grow without bound.
+const CARRYOVER_SWEEP_INTERVAL_MS = 5 * 60 * 1000; // every 5 minutes
+
+function sweepCarryoverMaps(now = Date.now()): { images: number; documents: number } {
+  let images = 0;
+  let documents = 0;
+  for (const [sessionId, entry] of sessionPendingImages) {
+    if (now - entry.storedAt > PENDING_IMAGE_TTL_MS) {
+      sessionPendingImages.delete(sessionId);
+      images++;
+    }
+  }
+  for (const [sessionId, entry] of sessionPendingDocuments) {
+    if (now - entry.storedAt > PENDING_DOC_TTL_MS) {
+      sessionPendingDocuments.delete(sessionId);
+      documents++;
+    }
+  }
+  if (images > 0 || documents > 0) {
+    logger.debug('discord-bot: swept expired carryover entries', { images, documents });
+  }
+  return { images, documents };
+}
+
 function isDuplicateMessage(botId: string, messageId: string): boolean {
   let seen = seenMessageIds.get(botId);
   if (!seen) { seen = new Set(); seenMessageIds.set(botId, seen); }
@@ -1911,6 +1940,8 @@ export async function startDiscordBotManager(): Promise<void> {
   setInterval(() => {
     reload().catch(err => logger.error('discord-bot: reload failed', { err: (err as Error).message }));
   }, RELOAD_INTERVAL_SEC * 1000);
+  const carryoverSweep = setInterval(() => sweepCarryoverMaps(), CARRYOVER_SWEEP_INTERVAL_MS);
+  if (typeof carryoverSweep.unref === 'function') carryoverSweep.unref();
   logger.info('discord-bot manager: started', { reloadSec: RELOAD_INTERVAL_SEC, streamTimeoutMs: STREAM_TIMEOUT_MS });
 }
 
