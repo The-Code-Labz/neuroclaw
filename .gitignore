@@ -90,6 +90,7 @@ Thumbs.db
 /dashboard/
 /paperclip/
 /uploads/
+/workspaces/
 docs/superpowers/**
 /.superpowers/
 docs/specs/**

@@ -14,6 +14,7 @@ import { logger } from '../utils/logger';
 import { logAudit } from '../db';
 import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
+import { resolveWorkspace, workspaceEnv } from './workspace';
 
 const SCRUB_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
@@ -77,6 +78,8 @@ export interface RunSkillScriptOpts {
   cwd?:        string;
   timeout_ms?: number;
   agentId?:    string | null;
+  /** Session the call belongs to — keys the scoped workspace (default cwd). */
+  sessionId?:  string | null;
   /** Broker secret names to inject as env vars for this script, scoped to the agent. */
   secrets?:    string[];
   /** Reason the secrets are needed — recorded in the broker audit log. */
@@ -104,7 +107,14 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
   const start = Date.now();
   const { command, args: interpArgs } = chooseInterpreter(opts.scriptPath);
   const args = [...interpArgs, ...(opts.args ?? [])];
-  const cwd = opts.cwd && opts.cwd.trim() ? opts.cwd : path.dirname(opts.scriptPath);
+  // Default cwd: the agent's scoped workspace (so script outputs land there,
+  // not in the repo or the skill's own dir). Reverts to the script dir when
+  // workspace scoping is off. An explicit opts.cwd always wins.
+  const cwd = opts.cwd && opts.cwd.trim()
+    ? opts.cwd
+    : config.workspace.enabled
+      ? resolveWorkspace(opts.sessionId ?? null, opts.agentId ?? null)
+      : path.dirname(opts.scriptPath);
   const timeoutMs = Math.min(opts.timeout_ms ?? config.exec.timeoutMs, config.exec.timeoutMs * 2);
   const limit = config.exec.outputMaxBytes;
 
@@ -123,7 +133,7 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
     opts.agentId ?? null,
     opts.secrets,
     opts.purpose?.trim() || `skill:${opts.skillName}`,
-    buildChildEnv({ NEUROCLAW_SKILL: opts.skillName }),
+    buildChildEnv({ NEUROCLAW_SKILL: opts.skillName, ...workspaceEnv(cwd) }),
   );
   const secretsMeta: Pick<RunSkillScriptResult, 'secrets_denied' | 'secrets_missing'> = {};
   if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
