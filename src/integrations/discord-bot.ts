@@ -993,6 +993,13 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
 
   const botMention = bot.client.user ? `<@${bot.client.user.id}>` : '';
   let text = msg.content.replace(new RegExp(botMention, 'g'), '').trim();
+  // Snapshot the user's ACTUAL words (typed text, plus voice transcripts added
+  // below) before any attachment augmentation. Voice-pref intent detection runs
+  // on this — never on inlined file contents or document notes — otherwise a
+  // user uploading a file whose body contains "text-only" would silently
+  // disable their audio replies. See the detectVoicePrefIntent call below.
+  const typedText = text;
+  let transcribedText = '';
 
   // Kick off document (PDF / DOCX / EPUB / HTML) fetch immediately so Discord's
   // signed CDN URLs don't expire while audio transcription is running. We await
@@ -1024,6 +1031,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     }
     if (transcripts.length > 0) {
       const joined = transcripts.join('\n');
+      transcribedText = joined;
       text = text ? `${text}\n\n${joined}` : joined;
     }
   }
@@ -1186,7 +1194,12 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   // BEFORE we route to the LLM. Flipping the pref here means the very turn the
   // user objects on is also text-only — the post-reply audio gate consults the
   // pref we just wrote.
-  const voiceIntent = detectVoicePrefIntent(text);
+  // Run ONLY against the user's typed words + transcribed speech (see typedText
+  // / transcribedText snapshots above), never the attachment-augmented `text`.
+  const voiceIntentSource = transcribedText
+    ? `${typedText}\n${transcribedText}`.trim()
+    : typedText;
+  const voiceIntent = detectVoicePrefIntent(voiceIntentSource);
   if (voiceIntent === 'off') {
     setDiscordVoicePref(bot.row.id, msg.author.id, false, 'user requested no audio');
     logger.info('discord-bot: voice pref OFF (user intent)', { botId: bot.row.id, userId: msg.author.id });
