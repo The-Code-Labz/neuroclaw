@@ -253,7 +253,7 @@ const TerminalMessage = ({ msg, agentName }) => {
   );
 };
 
-const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteToken, active, onWsStateChange }) => {
+const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteToken, active, onWsStateChange, onSessionChange }) => {
   const [messages,   setMessages]   = React.useState([]);
   const [draft,      setDraft]      = React.useState('');
   const [history,    setHistory]    = React.useState([]);
@@ -268,6 +268,11 @@ const TerminalTab = ({ tabId, agentId, agentName, sessionId, remoteUrl, remoteTo
     setWsState(state);
     onWsStateChange(state);
   };
+
+  React.useEffect(() => {
+    const nextSession = activeSessionId || sessionId;
+    if (active && nextSession) onSessionChange?.(nextSession);
+  }, [active, activeSessionId, sessionId, onSessionChange]);
 
   React.useEffect(() => {
     const host  = remoteUrl ? new URL(remoteUrl).host : location.host;
@@ -555,6 +560,10 @@ const Terminal = () => {
   const [pickerOpen,  setPickerOpen]  = React.useState(false);
   const [sessionPickerOpen, setSessionPickerOpen] = React.useState(false);
   const [wsStates,    setWsStates]    = React.useState({});
+  const activeTab = tabs.find(t => t.id === activeTabId);
+  const activeAgent = activeTab
+    ? (window.NC_DATA.AGENTS || []).find(a => (a._raw?.id || a.id) === activeTab.agentId || a.name === activeTab.agentName)
+    : null;
 
   // Once live agents load via nc-data-tick, upgrade the default tab to A.S.A.G.I
   // if it opened on a fallback agent (live data wasn't ready at mount time).
@@ -617,6 +626,32 @@ const Terminal = () => {
     return s === 'open' ? 'var(--accent-2)' : (s === 'connecting' || s === 'reconnecting') ? 'var(--amber)' : 'var(--muted)';
   };
 
+  React.useEffect(() => {
+    if (!activeTab) {
+      if (window.NC_STATUS_CONTEXT?.source === 'terminal') {
+        window.NC_STATUS_CONTEXT = null;
+        window.dispatchEvent(new CustomEvent('nc-status-context'));
+      }
+      return;
+    }
+    window.NC_STATUS_CONTEXT = {
+      source:     'terminal',
+      mode:       'terminal',
+      agentId:    activeTab.agentId,
+      agentName:  activeAgent?.name || activeTab.agentName,
+      agentRole:  activeAgent?.role,
+      model:      activeAgent?.model,
+      sessionId:  activeTab.sessionId,
+    };
+    window.dispatchEvent(new CustomEvent('nc-status-context'));
+    return () => {
+      if (window.NC_STATUS_CONTEXT?.source === 'terminal') {
+        window.NC_STATUS_CONTEXT = null;
+        window.dispatchEvent(new CustomEvent('nc-status-context'));
+      }
+    };
+  }, [activeTab?.id, activeTab?.agentId, activeTab?.agentName, activeTab?.sessionId, activeAgent?.name, activeAgent?.role, activeAgent?.model, wsStates[activeTab?.id]]);
+
   return (
     <>
       <PageHeader title="Terminal" subtitle="WebSocket agent REPL · nrclw CLI tools" />
@@ -674,6 +709,9 @@ const Terminal = () => {
                 remoteToken={tab.remoteToken}
                 active={activeTabId === tab.id}
                 onWsStateChange={(state) => setWsStates(prev => ({ ...prev, [tab.id]: state }))}
+                onSessionChange={(sessionId) => setTabs(prev => prev.map(t => (
+                  t.id === tab.id && t.sessionId !== sessionId ? { ...t, sessionId } : t
+                )))}
               />
             ))
           )}

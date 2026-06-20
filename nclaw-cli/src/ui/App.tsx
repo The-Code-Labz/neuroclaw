@@ -487,9 +487,13 @@ export default function App({ cfg, agents: initialAgents }: Props) {
       <Footer
         cwd={process.cwd()}
         agentName={currentAgent.name}
+        agentRole={currentAgent.role}
         host={getHost(cfg.url)}
         streaming={streaming}
+        stalled={stalled}
+        error={error}
         toolCount={toolCount}
+        sessionId={sessionId}
         tokensIn={metaInfo.tokensIn}
         tokensOut={metaInfo.tokensOut}
         costUsd={metaInfo.costUsd}

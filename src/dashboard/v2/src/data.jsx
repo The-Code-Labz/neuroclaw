@@ -187,6 +187,7 @@ const STATUS = {
   tempAgents: 0,
   parallelSessions: 0,
   process: { memory: { rssMb: 0, heapUsedMb: 0, heapTotalMb: 0 }, cpuMicros: { user: 0, system: 0 }, cpuLoadPct: null },
+  git: { branch: 'unknown', dirty: false, ahead: 0, behind: 0 },
 };
 
 const LIVE_META = {

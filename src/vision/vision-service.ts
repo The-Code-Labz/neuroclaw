@@ -10,10 +10,10 @@
 
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { getClient as getOpenAi } from '../agent/openai-client';
 import { getHermesProxyClient } from '../agent/hermes-proxy-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { logHive } from '../system/hive-mind';
+import { shrinkDataUriIfLarge } from './image-utils';
 
 export interface ImageAttachment {
   /** Public URL or data: URI. data: URIs work for VoidAI/OpenAI vision endpoints. */
@@ -52,17 +52,15 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
   // Resolve the effective provider for THIS call. The per-call override (the
   // agent's vision_provider) wins; otherwise fall back to the global default.
   const provider = opts.provider ?? config.vision.provider;
-  if (provider !== 'voidai' && provider !== 'openrouter' && provider !== 'hermes') {
-    logger.warn('vision-service: unknown vision provider, falling back to voidai/gpt-4o', { provider });
+  if (provider !== 'openrouter' && provider !== 'hermes') {
+    logger.warn('vision-service: unknown vision provider, falling back to openrouter/gemini', { provider });
   }
-  // Per-provider model resolution (three-way). The hermes branch MUST use its
-  // own model — falling through to config.vision.model (gpt-4o) would send a
-  // non-existent model to xAI.
+  // Per-provider model resolution. Hermes (grok via the xAI proxy) uses its own
+  // model — used for the allowlist agents whose images Gemini refuses. Everything
+  // else describes via OpenRouter/Gemini, the universal describer.
   const model =
     opts.model ??
-    (provider === 'openrouter' ? config.vision.openrouterModel :
-     provider === 'hermes'     ? config.vision.hermesModel      :
-                                 config.vision.model);
+    (provider === 'hermes' ? config.vision.hermesModel : config.vision.openrouterModel);
   const startedAt = Date.now();
   // Build the user-side instruction. If we know the user's actual question,
   // pass it through so the describer prioritizes the right aspects (e.g.
@@ -71,12 +69,14 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     ? `The user is asking: "${opts.userPrompt.trim().slice(0, 600)}"\nWrite a description optimized for answering that question. Transcribe any visible text verbatim where relevant.`
     : 'Describe this image, transcribing any visible text verbatim.';
   try {
-    // Route to the correct OpenAI-compatible client based on VISION_PROVIDER.
-    // Hermes uses its own proxy client; everything else reuses the shared client.
-    const llm =
-      provider === 'openrouter' ? getOpenRouterClient() :
-      provider === 'hermes'     ? getHermesProxyClient() :
-                                  getOpenAi();
+    // Downscale oversized inline images before sending. The hermes/xAI proxy
+    // rejects request bodies over 1 MiB; a large base64 data URI overflows it
+    // with a 413. shrinkDataUriIfLarge resizes + recompresses anything over the
+    // cap (and is a no-op for small images and remote URLs).
+    const imageUrl = await shrinkDataUriIfLarge(att.url);
+    // Route to the correct OpenAI-compatible client. Hermes uses its own proxy
+    // client; everything else uses the OpenRouter (Gemini) client.
+    const llm = provider === 'hermes' ? getHermesProxyClient() : getOpenRouterClient();
     const resp = await llm.chat.completions.create({
       model,
       // 6000 tokens lets the model emit exhaustive descriptions for
@@ -91,7 +91,7 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
           content: [
             { type: 'text', text: `${att.name ? `Filename: ${att.name}\n` : ''}${focusLine}` },
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            { type: 'image_url', image_url: { url: att.url } } as any,
+            { type: 'image_url', image_url: { url: imageUrl } } as any,
           ],
         },
       ],

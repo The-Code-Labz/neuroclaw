@@ -14,6 +14,7 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { translateClaudeError, isTimeoutAbort } from '../utils/claudeErrorLabel';
 import type { TtsProvider } from '../audio/tts';
+import { config } from '../config';
 
 async function requeueJobWithoutAttemptIncrement(jobId: string): Promise<void> {
   const { getDb } = await import('../db');
@@ -331,107 +332,123 @@ async function _runCronJob(payload: CronRunPayload): Promise<string> {
 
 // ── New job runners ────────────────────────────────────────────────────────
 
-// Idempotency key for a Discord voice-note delivery: same channel + source
-// message + spoken text ⇒ same key, so a re-run never posts the audio twice.
-function ttsDeliveryKey(channelId: string, messageId: string | undefined, text: string): string {
-  return `${channelId}:${messageId ?? 'none'}:${createHash('md5').update(text).digest('hex')}`;
+// Idempotency key for one Discord voice-note chunk delivery: same channel +
+// source message + chunk index + spoken text ⇒ same key, so a re-run never
+// posts the same audio twice. The chunk index is part of the key so two chunks
+// with identical text in one reply don't collide (which would silently drop the
+// second).
+function ttsDeliveryKey(channelId: string, messageId: string | undefined, chunkIndex: number, text: string): string {
+  return `${channelId}:${messageId ?? 'none'}:${chunkIndex}:${createHash('md5').update(text).digest('hex')}`;
 }
 
 async function _runTtsJob(payload: TtsPayload): Promise<string> {
-  const { synthesize, resolveAgentVoice } = await import('../audio/tts');
+  const { synthesize, resolveAgentVoice, chunkTextForTts } = await import('../audio/tts');
 
   // Resolve voice config from agent if present.
   let provider = payload.provider;
   let voiceId  = payload.voiceId ?? '';
+  let agentName: string | undefined;
   if (payload.agentId) {
     const agent = getAgentById(payload.agentId);
     if (agent) {
       const resolved = resolveAgentVoice(agent);
       if (!payload.provider) provider = resolved.provider;
       if (!voiceId) voiceId = resolved.voiceId;
+      agentName = agent.name;
     }
   }
 
-  // Check audio cache first.
-  const cacheKey = buildAudioCacheKey(provider, voiceId || 'default', 'default', payload.text);
-  const cached = getCachedAudio(cacheKey);
-  if (cached) {
-    logger.info('job-worker: tts cache hit', { cacheKey, hits: cached.hit_count + 1 });
-    // Still deliver to Discord even on a cache hit — the user expects audio.
-    if (payload.discordContext?.channelId) {
-      const ctx  = payload.discordContext;
-      const dkey = ttsDeliveryKey(ctx.channelId, ctx.messageId, payload.text);
-      if (wasTtsDelivered(dkey)) {
-        logger.info('job-worker: tts delivery skipped (already delivered)', { channelId: ctx.channelId, messageId: ctx.messageId });
-      } else {
-        try {
-          const { postAudioToChannel } = await import('../integrations/discord-bot');
-          await postAudioToChannel(ctx.botId, ctx.channelId,
-            Buffer.from(cached.audio_blob), {
-              replyToMessageId: ctx.messageId,
-              mimeType:         cached.mime_type,
-            });
-          markTtsDelivered(dkey);
-        } catch (err) {
-          logger.warn('job-worker: tts cache discord delivery threw', { err: (err as Error).message });
-        }
-      }
-    }
-    return JSON.stringify({
-      cached: true,
-      mimeType: cached.mime_type,
-      size: cached.audio_blob.length,
-      cacheKey,
-    });
-  }
+  const ctx = payload.discordContext;
 
-  // Synthesize audio.
-  const out = await synthesize({
-    text: payload.text,
-    provider: provider as TtsProvider,
-    voiceId: voiceId || undefined,
-    format: payload.format ?? 'mp3',
-    agentName: payload.agentId ? getAgentById(payload.agentId)?.name : undefined,
-  });
+  // Split inside the job so the chunks of one reply synthesize+deliver
+  // sequentially, in order. (Enqueuing one job per chunk let concurrent worker
+  // ticks deliver them out of order.) Each chunk is cached and delivered
+  // independently and idempotently, so a retry replays only what didn't land.
+  const chunks = chunkTextForTts(payload.text, config.audio.ttsChunkChars);
 
-  // Store in cache using the resolved model so different-quality voices don't cross-contaminate.
-  saveAudioCache(out.provider, out.voiceId || voiceId || 'default', out.model || 'default', payload.text, out.mimeType, out.buffer);
+  let delivered = 0;
+  let skipped   = 0;
+  let totalBytes = 0;
+  let anyCached  = false;
+  let lastMime   = 'audio/mpeg';
+  const undelivered: string[] = [];
 
-  // ── Discord delivery ────────────────────────────────────────────────────
-  // If a discordContext was supplied, post the audio file back to the channel
-  // that triggered this TTS job. This is the async path: the text reply was
-  // already posted before the job was enqueued; we're catching up with audio.
-  if (payload.discordContext?.channelId) {
-    const ctx  = payload.discordContext;
-    const dkey = ttsDeliveryKey(ctx.channelId, ctx.messageId, payload.text);
-    if (wasTtsDelivered(dkey)) {
-      logger.info('job-worker: tts delivery skipped (already delivered)', { channelId: ctx.channelId, messageId: ctx.messageId });
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+
+    // 1. Resolve audio (cache hit or fresh synthesis). Synthesis errors throw
+    //    and fail the whole job — retryable, as before.
+    const cacheKey = buildAudioCacheKey(provider, voiceId || 'default', 'default', chunk);
+    const cached = getCachedAudio(cacheKey);
+    let audioBuf: Buffer;
+    let mimeType: string;
+    if (cached) {
+      anyCached = true;
+      audioBuf  = Buffer.from(cached.audio_blob);
+      mimeType  = cached.mime_type;
+      logger.info('job-worker: tts cache hit', { cacheKey, chunk: i, hits: cached.hit_count + 1 });
     } else {
+      const out = await synthesize({
+        text: chunk,
+        provider: provider as TtsProvider,
+        voiceId: voiceId || undefined,
+        format: payload.format ?? 'mp3',
+        agentName,
+      });
+      // Store using the resolved model so different-quality voices don't cross-contaminate.
+      saveAudioCache(out.provider, out.voiceId || voiceId || 'default', out.model || 'default', chunk, out.mimeType, out.buffer);
+      audioBuf = out.buffer;
+      mimeType = out.mimeType;
+    }
+    lastMime    = mimeType;
+    totalBytes += audioBuf.length;
+
+    // 2. Deliver to Discord — the only step with an external side effect. Skip
+    //    chunks already delivered (idempotent across retries). On success, mark
+    //    the ledger immediately after the post resolves (no awaitable gap) so the
+    //    duplicate-on-rerun window is as tight as an external post allows.
+    if (ctx?.channelId) {
+      const dkey = ttsDeliveryKey(ctx.channelId, ctx.messageId, i, chunk);
+      if (wasTtsDelivered(dkey)) {
+        skipped++;
+        continue;
+      }
+      const { postAudioToChannel } = await import('../integrations/discord-bot');
+      let result: { ok: boolean; error?: string };
       try {
-        const { postAudioToChannel } = await import('../integrations/discord-bot');
-        const result = await postAudioToChannel(ctx.botId, ctx.channelId, out.buffer, {
+        result = await postAudioToChannel(ctx.botId, ctx.channelId, audioBuf, {
           replyToMessageId: ctx.messageId,
-          mimeType:         out.mimeType,
+          mimeType,
         });
-        if (!result.ok) {
-          logger.warn('job-worker: tts discord delivery failed', { channelId: ctx.channelId, err: result.error });
-        } else {
-          markTtsDelivered(dkey);
-          logger.info('job-worker: tts audio delivered to discord', { channelId: ctx.channelId });
-        }
       } catch (err) {
-        logger.warn('job-worker: tts discord delivery threw', { err: (err as Error).message });
+        result = { ok: false, error: (err as Error).message };
+      }
+      if (result.ok) {
+        markTtsDelivered(dkey);
+        delivered++;
+        logger.info('job-worker: tts audio delivered to discord', { channelId: ctx.channelId, chunk: i });
+      } else {
+        logger.warn('job-worker: tts discord delivery failed', { channelId: ctx.channelId, chunk: i, err: result.error });
+        undelivered.push(`chunk ${i}: ${result.error ?? 'unknown'}`);
       }
     }
+  }
+
+  // If a chunk was meant for Discord but didn't land, throw so the job re-pends
+  // and retries (delivered chunks are skipped on the retry via the ledger).
+  // Previously delivery failures were swallowed and the job marked done, so a
+  // transient Discord error silently lost the voice note for good.
+  if (ctx?.channelId && undelivered.length > 0) {
+    throw new Error(`tts: ${undelivered.length}/${chunks.length} chunk(s) failed to deliver — ${undelivered.join('; ')}`);
   }
 
   return JSON.stringify({
-    cached: false,
-    mimeType: out.mimeType,
-    size: out.buffer.length,
-    provider: out.provider,
-    voiceId: out.voiceId,
-    cacheKey,
+    cached:   anyCached,
+    mimeType: lastMime,
+    size:     totalBytes,
+    chunks:   chunks.length,
+    delivered,
+    skipped,
   });
 }
 

@@ -81,7 +81,7 @@ import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
 import { maybeGenerateSessionTitle } from '../system/session-namer';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
-import { synthesize, resolveAgentVoice, chunkTextForTts, type TtsProvider } from '../audio/tts';
+import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices, listChatterboxVoices } from '../audio/voices';
@@ -5270,18 +5270,18 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
     }
 
-    // Async path: split into chunks and enqueue one job per chunk so no
-    // single synthesis call exceeds the provider timeout.
-    const chunks = chunkTextForTts(text, config.audio.ttsChunkChars);
-    const jobs = chunks.map(chunk => enqueueJob('tts_synthesize', {
-      text: chunk,
+    // Async path: enqueue one job for the whole reply. The job worker splits
+    // long text into chunks internally and synthesizes them sequentially, so no
+    // single synthesis call exceeds the provider timeout while ordering is kept.
+    const job = enqueueJob('tts_synthesize', {
+      text,
       provider: provider as TtsProvider,
       voiceId,
       format: body.format ?? 'mp3',
       agentId: body.agentId,
       replyTarget: 'dashboard',
-    }, 5));
-    return c.json({ queued: true, jobId: jobs[0].id, jobIds: jobs.map(j => j.id), chunks: jobs.length, cacheKey });
+    }, 5);
+    return c.json({ queued: true, jobId: job.id, jobIds: [job.id], cacheKey });
   });
 
   // ── Automation (Cron Jobs + Webhooks) ─────────────────────────────────────

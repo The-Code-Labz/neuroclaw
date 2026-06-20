@@ -67,15 +67,19 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   const truncated = text.length > max ? text.slice(0, max) : text;
 
   const normalized = await maybeNormalize(truncated, req.agentName);
+  // Normalization can EXPAND text (e.g. "$5" → "five dollars", abbreviation
+  // expansion), so re-clamp to the cap. Without this, a near-cap input can be
+  // pushed back over maxTtsChars and reach the provider (cost / HTTP 413 risk).
+  const finalText = normalized.length > max ? normalized.slice(0, max) : normalized;
 
   const provider: TtsProvider = req.provider ?? 'voidai';
   const format = req.format ?? 'mp3';
 
-  if (provider === 'elevenlabs') return synthesizeElevenLabs(normalized, req, format);
-  if (provider === 'hermes')     return synthesizeHermes(normalized, req, format);
-  if (provider === 'kokoro')     return synthesizeKokoro(normalized, req, format);
-  if (provider === 'chatterbox') return synthesizeChatterbox(normalized, req, format);
-  return synthesizeVoidAI(normalized, req, format);
+  if (provider === 'elevenlabs') return synthesizeElevenLabs(finalText, req, format);
+  if (provider === 'hermes')     return synthesizeHermes(finalText, req, format);
+  if (provider === 'kokoro')     return synthesizeKokoro(finalText, req, format);
+  if (provider === 'chatterbox') return synthesizeChatterbox(finalText, req, format);
+  return synthesizeVoidAI(finalText, req, format);
 }
 
 async function synthesizeVoidAI(
@@ -148,6 +152,7 @@ async function synthesizeHermes(
   format: NonNullable<TtsRequest['format']>,
 ): Promise<TtsResult> {
   const proxyUrl = config.hermes.proxyUrl;
+  if (!proxyUrl) throw new Error('tts: HERMES_PROXY_URL is not set (Hermes TTS unavailable)');
   const voice    = req.voiceId || config.audio.hermes.ttsVoice;
   const model    = req.model   || 'tts-1';
 
@@ -406,11 +411,19 @@ export function chunkTextForTts(text: string, maxChars: number): string[] {
 
 /** Resolve TTS provider+voice for an agent record, falling back to env defaults. */
 export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voice?: string | null }): { provider: TtsProvider; voiceId: string } {
+  const raw = agent.tts_provider;
+  const KNOWN: TtsProvider[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'chatterbox'];
+  // Surface misconfiguration: a non-empty provider string we don't recognise
+  // (e.g. a typo like '11labs') silently falls through to voidai below, which
+  // otherwise masks the error with the wrong voice.
+  if (raw && raw.trim() && !KNOWN.includes(raw as TtsProvider)) {
+    logger.warn('tts: unrecognised tts_provider, defaulting to voidai', { tts_provider: raw });
+  }
   const provider: TtsProvider =
-    agent.tts_provider === 'elevenlabs'  ? 'elevenlabs'
-    : agent.tts_provider === 'hermes'    ? 'hermes'
-    : agent.tts_provider === 'kokoro'    ? 'kokoro'
-    : agent.tts_provider === 'chatterbox' ? 'chatterbox'
+    raw === 'elevenlabs'  ? 'elevenlabs'
+    : raw === 'hermes'    ? 'hermes'
+    : raw === 'kokoro'    ? 'kokoro'
+    : raw === 'chatterbox' ? 'chatterbox'
     : 'voidai';
   const voiceId =
     (agent.tts_voice && agent.tts_voice.trim()) ||

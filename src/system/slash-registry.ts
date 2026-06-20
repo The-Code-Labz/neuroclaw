@@ -74,6 +74,64 @@ registerBuiltin('status', {
   },
 });
 
+registerBuiltin('usage', {
+  description: 'Show token usage and estimated cost summary',
+  handler: async (ctx) => {
+    const db = getDb();
+    const rows = db.prepare(`
+      SELECT
+        s.provider,
+        COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS total_tokens,
+        COUNT(*) AS call_count,
+        COALESCE(SUM(
+          (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
+          (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+        ), 0) AS est_cost_usd
+      FROM model_spend s
+      LEFT JOIN model_catalog c
+        ON c.provider = s.provider AND c.model_id = s.model_id
+      GROUP BY s.provider
+      ORDER BY total_tokens DESC
+    `).all() as { provider: string; total_tokens: number; call_count: number; est_cost_usd: number }[];
+
+    if (rows.length === 0) {
+      await ctx.reply('// no usage recorded yet');
+      return;
+    }
+
+    let totalTokens = 0;
+    let totalCalls = 0;
+    let totalCost = 0;
+
+    const lines = rows.map(r => {
+      totalTokens += r.total_tokens;
+      totalCalls += r.call_count;
+      totalCost += r.est_cost_usd;
+      const tokensStr = r.total_tokens >= 1000000
+        ? `${(r.total_tokens / 1000000).toFixed(2)}M`
+        : r.total_tokens >= 1000
+          ? `${(r.total_tokens / 1000).toFixed(1)}K`
+          : String(r.total_tokens);
+      const costStr = r.est_cost_usd > 0 ? `$${r.est_cost_usd.toFixed(2)}` : '—';
+      return `  ${r.provider.padEnd(15)} ${tokensStr.padStart(10)} ${String(r.call_count).padStart(8)} calls ${costStr.padStart(10)}`;
+    });
+
+    const totalTokensStr = totalTokens >= 1000000
+      ? `${(totalTokens / 1000000).toFixed(2)}M`
+      : totalTokens >= 1000
+        ? `${(totalTokens / 1000).toFixed(1)}K`
+        : String(totalTokens);
+
+    await ctx.reply(
+      `// model usage summary:\n` +
+      `  PROVIDER            TOKENS    CALLS      EST COST\n` +
+      lines.join('\n') + '\n' +
+      `  ${'-'.repeat(50)}\n` +
+      `  ${'TOTAL'.padEnd(15)} ${totalTokensStr.padStart(10)} ${String(totalCalls).padStart(8)} calls $${totalCost.toFixed(2)}`
+    );
+  },
+});
+
 registerBuiltin('help', {
   description: 'List all available commands',
   handler: async (ctx) => {

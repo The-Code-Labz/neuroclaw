@@ -34,15 +34,31 @@ function buildChildEnv(): Record<string, string | undefined> {
 // ── Filesystem boundary ──────────────────────────────────────────────────────
 
 export function checkFsBoundary(targetPath: string): void {
-  const root = config.exec.root;
-  if (!root) return;  // empty = no boundary
-  const resolvedRoot = fs.realpathSync(path.resolve(root));
+  const raw = config.exec.root;
+  if (!raw) return;  // empty = no boundary
+
+  // EXEC_ROOT may be a comma-separated list of allowed roots (e.g. "/home,/tmp").
+  // Resolve each independently — a non-existent or unreadable entry must not
+  // throw and take down the whole boundary check.
+  const roots = raw
+    .split(',')
+    .map(r => r.trim())
+    .filter(Boolean)
+    .map(r => { try { return fs.realpathSync(path.resolve(r)); } catch { return path.resolve(r); } });
+  if (roots.length === 0) return;
+
   const resolvedTarget = (() => {
     try { return fs.realpathSync(path.resolve(targetPath)); }
     catch { return path.resolve(targetPath); }
   })();
-  if (!resolvedTarget.startsWith(resolvedRoot)) {
-    throw new Error(`exec: path '${targetPath}' is outside EXEC_ROOT (${root})`);
+
+  // Allow when the target is the root itself or sits *under* it. Append the
+  // path separator so a sibling like "/home-evil" cannot satisfy "/home".
+  const allowed = roots.some(root =>
+    resolvedTarget === root || resolvedTarget.startsWith(root.endsWith(path.sep) ? root : root + path.sep),
+  );
+  if (!allowed) {
+    throw new Error(`exec: path '${targetPath}' is outside EXEC_ROOT (${raw})`);
   }
 }
 

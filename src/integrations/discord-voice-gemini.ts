@@ -22,6 +22,7 @@ import {
   entersState,
   StreamType,
   VoiceConnection,
+  VoiceConnectionStatus,
   AudioPlayer,
 } from '@discordjs/voice';
 import { Readable } from 'stream';
@@ -38,6 +39,13 @@ import type { AgentRecord } from '../db';
 
 // Suppress unused import warnings — these are referenced in JSDoc / types
 void joinVoiceChannel;
+
+// Reconnect backoff for an unexpectedly-closed Gemini Live session. Without a
+// cap + delay, a persistently-failing endpoint (bad key, quota, model down)
+// that closes right after open spins a tight unbounded reconnect loop.
+const MAX_RECONNECT_ATTEMPTS = 5;
+const RECONNECT_BASE_DELAY_MS = 1_000;
+const RECONNECT_MAX_DELAY_MS  = 30_000;
 
 // ── Audio Utility Functions ────────────────────────────────────────────────
 
@@ -140,6 +148,8 @@ export class GeminiLiveVoiceSession {
   private lastAudioAt  = Date.now();
   private playQueue    = Promise.resolve();
   private interruptToken = 0;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     ctx: BotVoiceContext,
@@ -170,6 +180,7 @@ export class GeminiLiveVoiceSession {
   async leave(): Promise<void> {
     this.stopMixLoop();
     this.clearIdleTimer();
+    if (this.reconnectTimer !== null) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     if (this.geminiSession) {
       try {
         this.geminiSession.close();
@@ -235,6 +246,39 @@ export class GeminiLiveVoiceSession {
     return this.activeUsers.size;
   }
 
+  /** True while the underlying voice connection is still usable (not destroyed). */
+  get isConnectionActive(): boolean {
+    return this.connection.state.status !== VoiceConnectionStatus.Destroyed;
+  }
+
+  /** Reconnect a dropped session with exponential backoff, capped; give up after MAX. */
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer !== null) return; // a reconnect is already pending
+    if (this.reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      logger.warn('gemini-live: reconnect attempts exhausted, leaving channel', {
+        agentId: this.agentId, attempts: this.reconnectAttempts,
+      });
+      void this.leave();
+      return;
+    }
+    const delay = Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * 2 ** this.reconnectAttempts);
+    this.reconnectAttempts++;
+    logger.info('gemini-live: scheduling reconnect', { agentId: this.agentId, attempt: this.reconnectAttempts, delayMs: delay });
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.mixInterval === null) return; // left while waiting
+      const agent = getAgentById(this.agentId);
+      if (!agent) { void this.leave(); return; }
+      this.openSession(agent).catch(err => {
+        logger.warn('gemini-live: reconnect failed', { err: (err as Error).message, attempt: this.reconnectAttempts });
+        this.scheduleReconnect(); // try again (or give up at the cap)
+      });
+    }, delay);
+    if (typeof (this.reconnectTimer as { unref?: () => void }).unref === 'function') {
+      (this.reconnectTimer as unknown as { unref: () => void }).unref();
+    }
+  }
+
   // ── Internal: Gemini session setup ────────────────────────────────────────
 
   private async openSession(agent: AgentRecord): Promise<void> {
@@ -256,6 +300,7 @@ export class GeminiLiveVoiceSession {
       callbacks: {
         onopen: () => {
           logger.info('gemini-live: session opened', { agentId: this.agentId });
+          this.reconnectAttempts = 0; // healthy connection — reset backoff
         },
         onmessage: (msg: unknown) => {
           this.handleServerMessage(msg).catch(err =>
@@ -265,18 +310,10 @@ export class GeminiLiveVoiceSession {
         onclose: (evt: unknown) => {
           logger.warn('gemini-live: session closed unexpectedly', { agentId: this.agentId, evt });
           this.geminiSession = null;
-          // Attempt reconnect only if we haven't left intentionally (mixInterval is still running).
-          if (this.mixInterval !== null) {
-            const agent = getAgentById(this.agentId);
-            if (agent) {
-              this.openSession(agent).catch(err => {
-                logger.warn('gemini-live: reconnect failed, leaving channel', { err: (err as Error).message });
-                void this.leave();
-              });
-            } else {
-              void this.leave();
-            }
-          }
+          // Reconnect only if we haven't left intentionally (mixInterval still
+          // running), and with bounded backoff so a persistently-failing
+          // endpoint can't spin a tight reconnect loop.
+          if (this.mixInterval !== null) this.scheduleReconnect();
         },
         onerror: (err: unknown) => {
           logger.warn('gemini-live: session error', { agentId: this.agentId, err });

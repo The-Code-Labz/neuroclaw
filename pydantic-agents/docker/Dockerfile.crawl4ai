@@ -2,7 +2,7 @@
 # Built from the official Playwright Python image to avoid manual browser/system
 # dependency wrangling.
 
-FROM mcr.microsoft.com/playwright/python:v1.59.0-jammy AS base
+FROM mcr.microsoft.com/playwright/python:v1.60.0-jammy AS base
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

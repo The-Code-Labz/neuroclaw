@@ -67,6 +67,9 @@ async function transcribeDeepgram(req: TranscribeRequest): Promise<TranscribeRes
     results?: { channels?: { alternatives?: { transcript: string }[] }[] };
   };
   const body = await res.json().catch(() => null) as DeepgramResponse | null;
+  // null body = the 2xx response wasn't valid JSON — a real failure, not silence.
+  // Distinguish it from an empty transcript (legitimate "no speech detected").
+  if (body === null) throw new Error('transcribe (deepgram): response body was not valid JSON');
   const text = (body?.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim();
   return { text, model, provider: 'deepgram' };
 }
@@ -83,6 +86,15 @@ async function transcribeVoidAI(req: TranscribeRequest): Promise<TranscribeResul
   // (Discord voice messages ship as Ogg-Opus). Remux/re-encode unsupported
   // formats before upload — no-op for already-supported containers.
   const transcoded = await transcodeForWhisper(req.audio, req.mimeType, req.filename);
+
+  // The mp3 re-encode fallback in transcodeForWhisper can grow a small,
+  // highly-compressed input past the cap. Re-check after transcode so the
+  // spend guard isn't defeated by a ballooned buffer.
+  const maxBytes = config.audio.maxFileMb * 1024 * 1024;
+  if (transcoded.buffer.length > maxBytes) {
+    throw new Error(`transcribe: transcoded audio exceeds AUDIO_MAX_MB (${config.audio.maxFileMb} MB)`);
+  }
+
   const filename = req.filename
     ? req.filename.replace(/\.[^.]+$/, '') + '.' + transcoded.ext
     : `audio.${transcoded.ext}`;
@@ -108,6 +120,8 @@ async function transcribeVoidAI(req: TranscribeRequest): Promise<TranscribeResul
   }
 
   const body = await res.json().catch(() => null) as { text?: string } | null;
+  // null body = unparseable 2xx response — a real failure, not "no speech".
+  if (body === null) throw new Error('transcribe (voidai): response body was not valid JSON');
   const text = (body?.text ?? '').trim();
   return { text, model, provider: 'voidai' };
 }
