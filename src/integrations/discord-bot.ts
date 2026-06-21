@@ -1023,6 +1023,35 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   const typedText = text;
   let transcribedText = '';
 
+  // Fast-path slash commands BEFORE any attachment download / transcription.
+  // dispatchSlash requires a leading '/', so a "/foo" message that also carries
+  // an attached file shouldn't pay transcription + document-download cost just
+  // to be discarded. Resolve agent + session early (both cheap + idempotent via
+  // getOrCreateSessionByExternalId) and dispatch; on a hit we delete the
+  // placeholder and return. Non-slash messages fall through unchanged.
+  if (text.startsWith('/')) {
+    const slashAgentId = channelRoute?.agentId ?? bot.row.default_agent_id ?? resolveAgentId(config.discordBot.defaultAgent);
+    if (slashAgentId) {
+      const slashExtId = sessionExternalId(bot.row.id, msg);
+      const slashSessionId = getOrCreateSessionByExternalId(
+        slashExtId,
+        slashAgentId,
+        `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
+        'discord',
+      );
+      const handled = await dispatchSlash(text, {
+        sessionId: slashSessionId,
+        surface:   'discord',
+        agentId:   slashAgentId,
+        reply:     async (replyText) => { if (msg.channel.isSendable()) await msg.reply(replyText); },
+      });
+      if (handled) {
+        if (activeMsg) await activeMsg.delete().catch(() => { /* best-effort */ });
+        return;
+      }
+    }
+  }
+
   // Kick off document (PDF / DOCX / EPUB / HTML) fetch immediately so Discord's
   // signed CDN URLs don't expire while audio transcription is running. We await
   // the promise below where the result is actually consumed.
@@ -1261,19 +1290,6 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     author_name: msg.author.username ?? msg.author.tag ?? msg.author.id,
     voice_reply_enabled: voiceReplyEnabled,
   };
-
-  const slashHandled = await dispatchSlash(text, {
-    sessionId,
-    surface: 'discord',
-    agentId,
-    reply: async (replyText) => {
-      if (msg.channel.isSendable()) await msg.reply(replyText);
-    },
-  });
-  if (slashHandled) {
-    if (activeMsg) await activeMsg.delete().catch(() => {});
-    return;
-  }
 
   logger.info('discord-bot: calling agent', { botId: bot.row.id, agentId, channelId: msg.channelId, sessionId });
 
