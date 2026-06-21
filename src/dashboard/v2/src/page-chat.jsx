@@ -516,7 +516,20 @@ const Chat = () => {
         const text = await fileToText(f);
         setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
       } else {
-        setMessages(m => [...m, { kind: 'event', tone: 'warn', text: `// unsupported file type: ${f.name}` }]);
+        // Any other type (audio, video, zip, …): send as a generic binary upload.
+        // The server persists every documents[] entry into the session uploads
+        // store; non-document MIME types skip docuflow parsing but stay openable
+        // by the agent via get_upload.
+        if (f.size > MAX_DOC_BYTES) {
+          setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// ${f.name} exceeds ${Math.round(MAX_DOC_BYTES / 1024 / 1024)} MB limit` }]);
+          continue;
+        }
+        try {
+          const base64 = await fileToBase64(f);
+          setPendingDocs(p => [...p, { name: f.name, base64, mime: f.type || null, size: f.size, kind: 'binary' }]);
+        } catch (err) {
+          setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// failed to read ${f.name}: ${err.message || err}` }]);
+        }
       }
     }
   };
@@ -1308,7 +1321,7 @@ const Chat = () => {
                 }}
               />
             </div>
-            <input ref={fileInputRef} type="file" accept="image/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.css,.sh,.sql,.pdf,.docx,.epub,.html,.htm,.xhtml" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
+            <input ref={fileInputRef} type="file" accept="image/*,audio/*,video/*,.txt,.md,.csv,.json,.yaml,.yml,.xml,.py,.js,.ts,.css,.sh,.sql,.pdf,.docx,.epub,.html,.htm,.xhtml,*/*" multiple style={{ display: 'none' }} onChange={e => { onPickFiles(e.target.files); e.target.value = ''; }}/>
             <button className="nc-btn ghost" onClick={() => fileInputRef.current?.click()} disabled={streaming} title="Attach image" style={{ padding: '4px 8px', fontSize: 11 }}>📎</button>
             <button className="nc-btn ghost" onClick={() => setChatModeOverride(effectivePlain ? false : true)} disabled={streaming}
                     title={effectivePlain

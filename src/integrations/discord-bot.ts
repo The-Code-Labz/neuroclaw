@@ -49,6 +49,7 @@ import { resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { getSessionDocuments } from '../system/attachment-registry';
+import { persistUpload } from '../system/session-uploads';
 import { listSkills } from '../skills/skill-loader';
 import { agentBus, type AgentEvent } from '../system/event-bus';
 import { startPlaceholderMonitor } from '../system/discord-placeholder-monitor';
@@ -983,6 +984,28 @@ async function postAgentImages(
 
 // ── Per-bot message handler ────────────────────────────────────────────────
 
+// Persist a Discord attachment into the session uploads store, gating on the
+// DECLARED size before downloading so a huge file never spikes memory. Oversized
+// files are recorded as a surfaced stub (no download). Dedup (by content hash)
+// collapses any overlap with the images/docs that also flow through /api/chat.
+async function persistDiscordAttachment(
+  sessionId: string,
+  a: { url: string; name?: string | null; contentType?: string | null; size?: number },
+): Promise<void> {
+  const name = a.name ?? 'attachment';
+  const declared = a.size ?? 0;
+  if (declared > config.uploads.perFileMaxBytes) {
+    await persistUpload({ sessionId, source: 'discord', name, mime: a.contentType ?? null, declaredSize: declared });
+    return;
+  }
+  try {
+    const r = await fetch(a.url);
+    if (!r.ok) return;
+    const buf = Buffer.from(await r.arrayBuffer());
+    await persistUpload({ sessionId, source: 'discord', name, mime: a.contentType ?? null, bytes: buf });
+  } catch { /* non-fatal — never break the turn over a persistence failure */ }
+}
+
 async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   if (msg.author.bot) return;
   if (isDuplicateMessage(bot.row.id, msg.id)) {
@@ -1193,6 +1216,17 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
     'discord',
   );
+
+  // Persist EVERY attachment (images, audio, docs, text, arbitrary) into the
+  // session uploads store so any type is discoverable via list_uploads /
+  // get_upload and revisitable later. Audio/text/arbitrary files would
+  // otherwise be transcript-only / inlined / dropped. Images + documents also
+  // flow through /api/chat below; dedup collapses the duplicate.
+  for (const a of msg.attachments.values()) {
+    await persistDiscordAttachment(sessionId, {
+      url: a.url, name: a.name, contentType: a.contentType, size: a.size,
+    });
+  }
 
   // Pull image attachments off the Discord message. We only forward what
   // looks like an image — Discord lets users attach arbitrary files (PDFs,

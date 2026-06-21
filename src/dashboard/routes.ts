@@ -4322,7 +4322,11 @@ export function registerApiRoutes(app: Hono<any>): void {
           if (result.ok) {
             documentDescriptors.push(result.descriptor);
             if (up) { try { recordProcessing(sessionId, up.id, { attachment_id: result.descriptor.id, parsed: false }); } catch { /* non-fatal */ } }
-          } else {
+          } else if (!up) {
+            // Registration failed AND we couldn't persist → truly unavailable.
+            // When `up` exists (e.g. a non-document type the docuflow registry
+            // rejects), the raw file is still reachable via get_upload, so it's
+            // surfaced through the uploads context block, not as an error.
             documentRegistrationErrors.push(`${doc.name}: ${result.error}`);
           }
         } catch (err) {
