@@ -1492,6 +1492,14 @@ async function startBot(row: DiscordBotRow): Promise<void> {
 
   client.on('interactionCreate', (interaction: Interaction) => {
     if (!interaction.isChatInputCommand()) return;
+    // Same allowlist gate as handleMessage — slash commands must not be a
+    // bypass when the operator has restricted the bot to specific users.
+    const allow = config.discordBot.allowedUsers;
+    if (allow.length > 0 && !allow.includes(interaction.user.id)) {
+      logger.warn('discord-bot: ignored slash command from non-allowlisted user', { botId: row.id, userId: interaction.user.id, command: interaction.commandName });
+      interaction.reply({ content: 'You are not authorized to use this bot.', ephemeral: true }).catch(() => { /* best-effort */ });
+      return;
+    }
     const agentId = row.default_agent_id ?? resolveAgentId(config.discordBot.defaultAgent);
     if (!agentId) return;
     const extId = `discord::${row.id}::${interaction.channelId ?? interaction.user.id}::${interaction.user.id}`;
