@@ -44,8 +44,10 @@ export async function transcodeForWhisper(buf: Buffer, mimeType: string, filenam
 }
 
 function inferExt(mimeType: string, filename?: string): string {
-  const fromName = filename ? filename.split('.').pop()?.toLowerCase() : '';
-  if (fromName && /^[a-z0-9]{2,5}$/.test(fromName)) return fromName;
+  // Prefer the MIME type over the filename: a mislabeled name (e.g. a WebM file
+  // named `clip.ogg`, or a generic `blob`/`recording.dat`) must not override the
+  // real container, or it would route into the wrong remux path (the ogg→webm
+  // `-c:a copy` step can mangle a non-Opus stream).
   const m = mimeType.toLowerCase();
   if (m.includes('ogg'))   return 'ogg';
   if (m.includes('webm'))  return 'webm';
@@ -53,6 +55,10 @@ function inferExt(mimeType: string, filename?: string): string {
   if (m.includes('wav'))   return 'wav';
   if (m.includes('flac'))  return 'flac';
   if (m.includes('m4a') || m.includes('mp4')) return 'm4a';
+  // MIME unknown/generic (e.g. application/octet-stream) — fall back to the
+  // filename extension as a last resort.
+  const fromName = filename ? filename.split('.').pop()?.toLowerCase() : '';
+  if (fromName && /^[a-z0-9]{2,5}$/.test(fromName)) return fromName;
   return '';
 }
 

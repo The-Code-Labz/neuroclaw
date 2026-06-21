@@ -156,6 +156,22 @@ export const fsSearchShape = {
 };
 export const fsSearchSchema = z.object(fsSearchShape);
 
+// ── Session uploads (files the user sent from Discord / web GUI) ────────────
+
+export const listUploadsShape: z.ZodRawShape = {};
+export const listUploadsSchema = z.object(listUploadsShape);
+
+export const getUploadShape = {
+  id: z.string().describe('The upload id from list_uploads.'),
+};
+export const getUploadSchema = z.object(getUploadShape);
+
+export const analyzeImageShape = {
+  id:       z.string().describe('The image upload id from list_uploads.'),
+  question: z.string().optional().describe('Optional focus for the vision model.'),
+};
+export const analyzeImageSchema = z.object(analyzeImageShape);
+
 export const secretsListShape = {
   service: z.string().optional()
     .describe('Optional service filter, e.g. "N8N" or "GH" — matched case-insensitively.'),

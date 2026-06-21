@@ -3,6 +3,8 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { cleanupOldTasks } from './background-tasks';
 import { isSessionCleanupRunning } from './session-cleanup';
+import { sweepOrphans, sweepUploads } from './workspace';
+import { config } from '../config';
 
 export function expireTemporaryAgents(): number {
   const db  = getDb();
@@ -36,6 +38,14 @@ function purgeOldDebugLogs(): void {
   } catch { /* non-fatal */ }
 }
 
+// Reap orphaned/aged agent workspaces and age out generated uploads/ media.
+// Fire-and-forget — these are async and best-effort; never block the tick.
+function sweepWorkspaces(): void {
+  if (!config.workspace.enabled) return;
+  void sweepOrphans().catch(err => logger.warn('cleanup: workspace sweepOrphans failed', { error: (err as Error).message }));
+  void sweepUploads().catch(err => logger.warn('cleanup: uploads sweep failed', { error: (err as Error).message }));
+}
+
 let cleanupTimer: NodeJS.Timeout | null = null;
 
 export function startCleanupScheduler(): void {
@@ -48,6 +58,7 @@ export function startCleanupScheduler(): void {
   const n = expireTemporaryAgents();
   if (n > 0) logger.info(`cleanup: expired ${n} temp agent(s) on startup`);
   purgeOldDebugLogs();
+  sweepWorkspaces();
 
   // Every 5 minutes
   cleanupTimer = setInterval(() => {
@@ -62,6 +73,7 @@ export function startCleanupScheduler(): void {
     if (count > 0) logger.info(`cleanup: expired ${count} temp agent(s)`);
     purgeOldDebugLogs();
     cleanupOldTasks(); // evict completed background tasks older than 1h from the in-memory Map
+    sweepWorkspaces(); // reap orphaned/aged workspaces + age out generated uploads media
   }, 5 * 60 * 1000);
 
   logger.info('cleanup: temp-agent scheduler started (every 5 min)');

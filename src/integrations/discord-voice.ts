@@ -40,6 +40,10 @@ export interface BotVoiceContext {
 // Key: `${botId}::${guildId}`
 const sessions = new Map<string, VoiceSession>();
 
+// Max time to wait for one audio resource to finish before forcing the player
+// to stop. Bounds how long a wedged resource can block the shared playQueue.
+const PLAYBACK_IDLE_TIMEOUT_MS = 20_000;
+
 type OpusEncoderInstance = { decode(packet: Buffer): Buffer };
 type OpusEncoderCtor = new (sampleRate: number, channels: number) => OpusEncoderInstance;
 
@@ -358,7 +362,7 @@ class VoiceSession {
         if (!ttsResult) return;
         const resource = createAudioResource(Readable.from(ttsResult.buffer));
         this.player.play(resource);
-        await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
+        await this.awaitPlaybackIdle();
       }).catch((err: Error) => {
         logger.warn('discord-voice: sentence playback error', { botId: this.botId, err: err.message });
       });
@@ -393,7 +397,7 @@ class VoiceSession {
         try {
           const resource = createAudioResource(Readable.from(ttsResult.buffer));
           this.player.play(resource);
-          await entersState(this.player, AudioPlayerStatus.Idle, 120_000);
+          await this.awaitPlaybackIdle();
         } catch (err) {
           logger.warn('discord-voice: playback failed, falling back to text', { botId: this.botId, userId, err: (err as Error).message });
           try { await this.sendTextFallback(reply); } catch (fbErr) {
@@ -424,12 +428,40 @@ class VoiceSession {
     }
   }
 
+  /** True while the underlying voice connection is still usable (not destroyed). */
+  get isConnectionActive(): boolean {
+    return this.connection.state.status !== VoiceConnectionStatus.Destroyed;
+  }
+
+  /**
+   * Wait for the player to drain the current resource, but bounded so a single
+   * wedged resource cannot freeze the shared playQueue (and every other user's
+   * audio) for minutes. On timeout, stop the player so the chain advances.
+   */
+  private async awaitPlaybackIdle(): Promise<void> {
+    try {
+      await entersState(this.player, AudioPlayerStatus.Idle, PLAYBACK_IDLE_TIMEOUT_MS);
+    } catch {
+      logger.warn('discord-voice: playback did not reach Idle in time — stopping resource', { botId: this.botId });
+      try { this.player.stop(true); } catch { /* best-effort */ }
+    }
+  }
+
   leave(): void {
     try {
       if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
         this.connection.destroy();
       }
     } catch { /* ignore */ }
+    // Detach speaking listeners so their captured closures (and `this`) don't
+    // linger across rejoins.
+    try {
+      for (const [uid, listener] of this.speakingListeners) {
+        this.connection.receiver.speaking.off('start', listener);
+        void uid;
+      }
+    } catch { /* connection already destroyed */ }
+    this.speakingListeners.clear();
     this.activeUsers.clear();
     this.userQueues.clear();
     sessions.delete(`${this.botId}::${this.guildId}`);
@@ -481,6 +513,16 @@ export async function handleVoiceStateUpdate(
     if (!channel || channel.type !== ChannelType.GuildVoice) return;
 
     let session = sessions.get(sessionKey);
+
+    // A session whose connection is already being torn down (e.g. a user left
+    // then rejoined before the async Destroyed event fired and cleared the map)
+    // must not be reused — reusing it leaves the bot present but deaf. Drop it
+    // and fall through to a fresh join.
+    if (session && !session.isConnectionActive) {
+      session.leave();
+      sessions.delete(sessionKey);
+      session = undefined;
+    }
 
     if (!session) {
       // Bot is not in this guild yet — join the channel

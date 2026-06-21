@@ -909,6 +909,25 @@ const Chat = () => {
   const effectivePlain  = chatModeOverride !== null ? chatModeOverride : agentDefaultPlain;
   const [mobSessionsOpen, setMobSessionsOpen] = React.useState(false);
 
+  React.useEffect(() => {
+    window.NC_STATUS_CONTEXT = {
+      source:    'chat',
+      mode:      effectivePlain ? 'chat' : 'agent',
+      agentId:   activeAgent,
+      agentName: activeAgentRaw?.name,
+      agentRole: activeAgentRaw?.role,
+      model:     activeAgentRaw?.model,
+      sessionId: activeSession,
+    };
+    window.dispatchEvent(new CustomEvent('nc-status-context'));
+    return () => {
+      if (window.NC_STATUS_CONTEXT?.source === 'chat') {
+        window.NC_STATUS_CONTEXT = null;
+        window.dispatchEvent(new CustomEvent('nc-status-context'));
+      }
+    };
+  }, [activeAgent, activeAgentRaw?.name, activeAgentRaw?.role, activeAgentRaw?.model, activeSession, effectivePlain]);
+
   // Session-rail management (absorbed from the old standalone Sessions page).
   const [sessFilter, setSessFilter] = React.useState('');
   const onRenameSession = async (e, s) => {

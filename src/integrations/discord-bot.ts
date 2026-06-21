@@ -45,7 +45,7 @@ import {
   type DiscordBotRow,
 } from '../db';
 import { transcribe } from '../audio/transcribe';
-import { resolveAgentVoice, chunkTextForTts } from '../audio/tts';
+import { resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { getSessionDocuments } from '../system/attachment-registry';
@@ -124,6 +124,7 @@ const DOC_MIME_EXACT = new Set([
   'text/html',
   'application/xhtml+xml',
 ]);
+const DISCORD_FILE_MAX_BYTES = 25 * 1024 * 1024;   // 25 MB hard cap on most servers
 const DOC_PER_FILE_MAX_BYTES = 25 * 1024 * 1024;   // 25 MB / file (Discord caps at 25 MB on most servers anyway)
 const DOC_TOTAL_MAX_BYTES    = 50 * 1024 * 1024;   // 50 MB / turn — matches attachment-registry per-session cap
 
@@ -1388,27 +1389,25 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
             files: [{ attachment: Buffer.from(cached.audio_blob), name: `voice-${Date.now()}.mp3` }],
           });
         } else {
-          // Enqueue TTS generation so the reply path stays fast.
-          // Long replies are split into per-sentence chunks so no single job
-          // exceeds the provider's synthesis timeout.
-          const chunks = chunkTextForTts(result.reply, config.audio.ttsChunkChars);
-          for (const chunk of chunks) {
-            enqueueJob('tts_synthesize', {
-              text: chunk,
-              provider: voice.provider,
-              voiceId: voice.voiceId || undefined,
-              format: 'mp3',
-              agentId,
-              sessionId: sessionId,
-              replyTarget: 'discord',
-              discordContext: {
-                botId:     bot.row.id,
-                channelId: msg.channelId,
-                messageId: msg.id,
-                userId:    msg.author.id,
-              },
-            }, 5);
-          }
+          // Enqueue TTS generation so the reply path stays fast. One job per
+          // reply: the job worker splits the text into chunks internally and
+          // synthesizes+delivers them sequentially, so multi-chunk audio always
+          // arrives in order (separate jobs raced and interleaved).
+          enqueueJob('tts_synthesize', {
+            text: result.reply,
+            provider: voice.provider,
+            voiceId: voice.voiceId || undefined,
+            format: 'mp3',
+            agentId,
+            sessionId: sessionId,
+            replyTarget: 'discord',
+            discordContext: {
+              botId:     bot.row.id,
+              channelId: msg.channelId,
+              messageId: msg.id,
+              userId:    msg.author.id,
+            },
+          }, 5);
         }
       } catch (err) {
         logger.warn('discord-bot: tts failed', { botId: bot.row.id, agentId, err: (err as Error).message });
@@ -1431,7 +1430,6 @@ async function postAgentFiles(
   if (!files.length) return;
   const port  = config.dashboard.port;
   const token = config.dashboard.token;
-  const DISCORD_FILE_MAX_BYTES = 25 * 1024 * 1024; // 25 MB hard cap
   for (const file of files) {
     try {
       let resolvedUrl: string;
@@ -1863,6 +1861,12 @@ export async function postAudioToChannel(
       return { ok: false, error: `channel ${channelId} not found or not text-based` };
     }
     const tc = channel as import('discord.js').TextChannel;
+    // Guard against oversized uploads (mirrors postAgentFiles). A blob past the
+    // hard cap throws "Request entity too large" — surface it as a clean failure
+    // (which the job worker retries / logs) instead of an opaque throw.
+    if (audioBuf.length > DISCORD_FILE_MAX_BYTES) {
+      return { ok: false, error: `audio ${audioBuf.length} bytes exceeds Discord file cap (${DISCORD_FILE_MAX_BYTES})` };
+    }
     const ext  = opts?.mimeType?.includes('wav') ? 'wav' : opts?.mimeType?.includes('ogg') ? 'ogg' : 'mp3';
     const name = `voice-${Date.now()}.${ext}`;
     const payload = { content: '', files: [{ attachment: audioBuf, name }] };
@@ -1871,7 +1875,13 @@ export async function postAudioToChannel(
         const ref = await tc.messages.fetch(opts.replyToMessageId);
         await ref.reply(payload);
         return { ok: true };
-      } catch {
+      } catch (err) {
+        // Only fall through to a plain send when the original message is gone
+        // (Unknown Message, 10008). Any other error (e.g. a post-send network
+        // blip after Discord already accepted the reply) must NOT fall through,
+        // or it would post the same audio twice.
+        const code = (err as { code?: number })?.code;
+        if (code !== 10008) return { ok: false, error: (err as Error).message };
         // Original message gone — fall through to plain channel send.
       }
     }

@@ -269,7 +269,32 @@ export const config = {
       outputMaxBytes: parseInt(process.env.EXEC_OUTPUT_MAX_BYTES ?? '200000', 10),
       bashDeny:       [...denyDefaults, ...customDeny],
       root:           process.env.EXEC_ROOT?.trim() || '',  // empty = no fs boundary
+      // Comma-separated allow-roots. The workspace root + os.tmpdir() are always
+      // permitted on top of these (see checkFsBoundary).
+      roots:          (process.env.EXEC_ROOT?.trim() || '')
+                        .split(',').map(s => s.trim()).filter(Boolean),
       defaultCwd:     process.env.EXEC_DEFAULT_CWD?.trim() || process.cwd(),
+    };
+  },
+  get workspace() {
+    return {
+      // Kill switch — false reverts exec tools to the old defaultCwd behavior.
+      enabled:             (process.env.WORKSPACE_ENABLED ?? 'true').toLowerCase() !== 'false',
+      root:                process.env.WORKSPACE_ROOT?.trim() || './workspaces',
+      ttlHours:            parseInt(process.env.WORKSPACE_TTL_HOURS ?? '72', 10),
+      sweepMaxPerRun:      parseInt(process.env.WORKSPACE_SWEEP_MAX_PER_RUN ?? '500', 10),
+      // Age-based sweep of generated uploads/ media (chat, carbone_renders, docs).
+      // Deliverables (agent-files), avatars, and images are never auto-deleted.
+      uploadsSweepEnabled: (process.env.UPLOADS_SWEEP_ENABLED ?? 'true').toLowerCase() !== 'false',
+      uploadsTtlHours:     parseInt(process.env.UPLOADS_TTL_HOURS ?? '336', 10),  // 14 days; 0 = off
+    };
+  },
+  get uploads() {
+    return {
+      // Kill switch — false reverts both surfaces to ephemeral (no persistence).
+      persistEnabled:  (process.env.UPLOADS_PERSIST_ENABLED ?? 'true').toLowerCase() !== 'false',
+      sessionMaxBytes: parseInt(process.env.UPLOADS_SESSION_MAX_MB ?? '256', 10) * 1024 * 1024,
+      perFileMaxBytes: parseInt(process.env.UPLOAD_PER_FILE_MAX_MB ?? '50', 10) * 1024 * 1024,
     };
   },
   get codex() {

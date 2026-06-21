@@ -38,6 +38,38 @@ const refreshAge = () => {
   return secs < 60 ? `${secs}s ago` : `${Math.round(secs / 60)}m ago`;
 };
 
+const abbreviateId = (id) => {
+  const s = String(id || '');
+  if (!s) return 'new';
+  return s.length <= 10 ? s : s.slice(0, 8);
+};
+
+const gitLabel = (git = {}) => {
+  const branch = String(git.branch || 'unknown').replace(/^refs\/heads\//, '');
+  const sync = `${git.ahead ? `↑${git.ahead}` : ''}${git.behind ? `↓${git.behind}` : ''}`;
+  return `${branch}${git.dirty ? '*' : ''}${sync ? ` ${sync}` : ''}`;
+};
+
+const connectionState = () => {
+  const data = window.NC_DATA || {};
+  const meta = data.LIVE_META || {};
+  const status = data.STATUS || {};
+  const at = meta.refreshedAt || window.NC_LAST_REFRESH;
+  const ageMs = at ? Date.now() - at : Infinity;
+  const failed = Array.isArray(meta.failed) ? meta.failed : [];
+  const lastError = (() => {
+    try { return window.NC_LIVE?.lastError?.(); } catch { return null; }
+  })();
+
+  if (lastError || status.status === 'offline' || failed.includes('status') || failed.includes('core')) {
+    return { tone: 'red', label: 'error' };
+  }
+  if ((window.NC_LIVE?._sseFailures || 0) >= 3 || ageMs > 45_000 || failed.length > 0) {
+    return { tone: 'amber', label: 'stalled' };
+  }
+  return { tone: 'green', label: 'connected' };
+};
+
 const RestartButton = ({ iconOnly = false }) => {
   const [state, setState] = React.useState('idle'); // idle | confirm | restarting
 
@@ -370,6 +402,7 @@ const TopBar = ({ activeLabel, onCmd }) => {
 
 const FooterTerminal = () => {
   const [fps, setFps] = React.useState(null);
+  const [statusCtx, setStatusCtx] = React.useState(() => window.NC_STATUS_CONTEXT || null);
   React.useEffect(() => {
     let raf = 0;
     let frames = 0;
@@ -386,29 +419,63 @@ const FooterTerminal = () => {
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
   }, []);
+  React.useEffect(() => {
+    const sync = () => setStatusCtx(window.NC_STATUS_CONTEXT || null);
+    window.addEventListener('nc-status-context', sync);
+    window.addEventListener('nc-data-tick', sync);
+    return () => {
+      window.removeEventListener('nc-status-context', sync);
+      window.removeEventListener('nc-data-tick', sync);
+    };
+  }, []);
   const data = window.NC_DATA || {};
   const status = data.STATUS || {};
+  const agents = data.AGENTS || [];
+  const sessions = data.SESSIONS || [];
   const proc = status.process || {};
   const mem = proc.memory || {};
   const spend = data.SPEND?.lastHour || {};
   const cpu = proc.cpuLoadPct;
+  const ctx = statusCtx || {};
+  const fallbackAgent = agents.find(a => a.name === 'Alfred') || agents.find(a => a.status === 'live' || a.status === 'active') || agents[0];
+  const agent = (ctx.agentId && agents.find(a => (a._raw?.id || a.id) === ctx.agentId))
+    || (ctx.agentName && agents.find(a => a.name === ctx.agentName))
+    || fallbackAgent
+    || {};
+  const sessionId = ctx.sessionId || sessions.find(s => s.active)?.id || sessions[0]?.id || '';
+  const mode = ctx.mode || (ctx.source === 'terminal' ? 'terminal' : 'dashboard');
+  const model = compactModel(ctx.model || agent.model || status.model);
+  const conn = connectionState();
+  const agentText = `${agent.name || ctx.agentName || 'agent'} · ${agent.role || ctx.agentRole || 'agent'}`;
+  const git = status.git || {};
   return (
     <footer className="footer mono" style={{
       borderTop: '1px solid var(--line)',
       background: 'var(--bg-0)',
-      display: 'flex', alignItems: 'center', gap: 14, padding: '0 14px',
+      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, padding: '0 10px',
       fontSize: 10, color: 'var(--muted)',
-      letterSpacing: '0.06em',
+      letterSpacing: '0.03em',
       overflow: 'hidden',
     }}>
-      <div style={{ flex: 1 }} />
-      <span className="hide-mobile">fps {fps ?? '—'}</span>
-      <span className="hide-mobile">cpu {cpu == null ? '—' : `${cpu}%`}</span>
-      <span className="hide-tablet">heap {mem.heapUsedMb || '—'}mb</span>
-      <span className="hide-tablet">rss {mem.rssMb || '—'}mb</span>
-      <span className="hide-tablet">calls/h {spend.call_count ?? '—'}</span>
-      <span style={{ color: 'var(--accent-2)' }}>● refresh {refreshAge()}</span>
-      <span style={{ color: 'var(--green)' }}>● {new Date().toLocaleTimeString('en-US', { timeZone: 'America/Los_Angeles', hour12: true })} PT</span>
+      <div title={agentText} style={{ flex: '1 1 0', minWidth: 0, display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden' }}>
+        <span style={{ color: 'var(--text-soft)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>@{agentText}</span>
+        <span className="hide-tablet" style={{ color: 'var(--accent-2)', whiteSpace: 'nowrap' }}>{mode} · {model}</span>
+      </div>
+
+      <div title={`refresh ${refreshAge()}`} style={{ flex: '0 0 auto', display: 'flex', alignItems: 'center', gap: 6, color: conn.tone === 'green' ? 'var(--green)' : conn.tone === 'amber' ? 'var(--amber)' : 'var(--danger)' }}>
+        <span className={`dot ${conn.tone} ${conn.tone !== 'red' ? 'pulse' : ''}`} style={{ width: 7, height: 7 }} />
+        <span style={{ whiteSpace: 'nowrap' }}>{conn.label}</span>
+        <span className="hide-mobile" style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>{refreshAge()}</span>
+      </div>
+
+      <div style={{ flex: '1 1 0', minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, overflow: 'hidden' }}>
+        <span style={{ color: 'var(--accent-2)', whiteSpace: 'nowrap' }}>s:{abbreviateId(sessionId)}</span>
+        <span title={gitLabel(git)} style={{ color: git.dirty ? 'var(--amber)' : 'var(--text-soft)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{gitLabel(git)}</span>
+        <span className="hide-tablet">fps {fps ?? '—'}</span>
+        <span className="hide-tablet">cpu {cpu == null ? '—' : `${cpu}%`}</span>
+        <span className="hide-tablet">heap {mem.heapUsedMb || '—'}mb</span>
+        <span className="hide-tablet">calls/h {spend.call_count ?? '—'}</span>
+      </div>
     </footer>
   );
 };

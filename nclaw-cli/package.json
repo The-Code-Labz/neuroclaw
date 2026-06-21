@@ -1,6 +1,6 @@
 {
   "name": "nclaw",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "NeuroClaw coding agent CLI — connect any machine to your hosted NeuroClaw server",
   "bin": {
     "nclaw": "dist/index.js"

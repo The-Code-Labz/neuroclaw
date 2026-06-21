@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import fsp from 'fs/promises';
+import os from 'os';
 import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -8,6 +9,7 @@ import { logAudit } from '../db';
 import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
 import { spawnCollect } from './spawn-collect';
+import { resolveWorkspace, workspaceRoot, workspaceEnv } from './workspace';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
 // with a hard-deny denylist for catastrophic commands. All calls are audited.
@@ -23,27 +25,51 @@ const SCRUB_ENV_KEYS = [
   'OPENAI_API_KEY',
 ];
 
-function buildChildEnv(): Record<string, string | undefined> {
+function buildChildEnv(extra?: Record<string, string>): Record<string, string | undefined> {
   const out: Record<string, string | undefined> = { ...process.env };
   for (const k of SCRUB_ENV_KEYS) delete out[k];
   // Never leak the supervisor token into child shells.
   delete out.NC_AGENT_TOKEN;
+  if (extra) for (const [k, v] of Object.entries(extra)) out[k] = v;
   return out;
+}
+
+// ── Workspace-scoped default paths ───────────────────────────────────────────
+
+/** Default working directory for exec tools: the agent's scoped workspace when
+ *  workspace scoping is enabled, else the legacy `EXEC_DEFAULT_CWD`. */
+function defaultExecCwd(agentId?: string | null, sessionId?: string | null): string {
+  if (config.workspace.enabled) return resolveWorkspace(sessionId ?? null, agentId ?? null);
+  return config.exec.defaultCwd;
+}
+
+/** Resolve a tool-supplied path. Absolute paths pass through (still gated by
+ *  checkFsBoundary); relative paths resolve against the agent's workspace so
+ *  default writes land there instead of the repo root. */
+function resolveAgentPath(p: string, agentId?: string | null, sessionId?: string | null): string {
+  if (path.isAbsolute(p)) return path.resolve(p);
+  if (config.workspace.enabled) return path.resolve(resolveWorkspace(sessionId ?? null, agentId ?? null), p);
+  return path.resolve(p);
 }
 
 // ── Filesystem boundary ──────────────────────────────────────────────────────
 
+function realresolve(p: string): string {
+  try { return fs.realpathSync(path.resolve(p)); }
+  catch { return path.resolve(p); }
+}
+
 export function checkFsBoundary(targetPath: string): void {
-  const root = config.exec.root;
-  if (!root) return;  // empty = no boundary
-  const resolvedRoot = fs.realpathSync(path.resolve(root));
-  const resolvedTarget = (() => {
-    try { return fs.realpathSync(path.resolve(targetPath)); }
-    catch { return path.resolve(targetPath); }
-  })();
-  if (!resolvedTarget.startsWith(resolvedRoot)) {
-    throw new Error(`exec: path '${targetPath}' is outside EXEC_ROOT (${root})`);
+  const roots = config.exec.roots;
+  if (!roots.length) return;  // empty = no boundary
+  // The workspace root and os.tmpdir() are always permitted so workspace writes
+  // and scratch never trip the boundary, regardless of EXEC_ROOT.
+  const allow = [...roots, workspaceRoot(), os.tmpdir()].map(realresolve);
+  const resolvedTarget = realresolve(targetPath);
+  for (const r of allow) {
+    if (resolvedTarget === r || resolvedTarget.startsWith(r + path.sep)) return;
   }
+  throw new Error(`exec: path '${targetPath}' is outside EXEC_ROOT (${roots.join(', ')})`);
 }
 
 // ── Hard-deny check for shell commands ───────────────────────────────────────
@@ -79,6 +105,8 @@ export interface BashRunOpts {
   cwd?:        string;
   timeout_ms?: number;
   agentId?:    string;
+  /** Session the call belongs to — keys the scoped workspace (default cwd). */
+  sessionId?:  string;
   /** Broker secret names to inject as env vars for this command, scoped to the agent. */
   secrets?:    string[];
   /**
@@ -106,7 +134,7 @@ export interface BashRunResult {
 
 export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   const command = opts.command;
-  const cwd = path.resolve(opts.cwd?.trim() || config.exec.defaultCwd);
+  const cwd = path.resolve(opts.cwd?.trim() || defaultExecCwd(opts.agentId, opts.sessionId));
   const timeoutMs = Math.min(opts.timeout_ms ?? config.exec.timeoutMs, config.exec.timeoutMs * 2);
 
   const denied = isDeniedCommand(command);
@@ -128,7 +156,7 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
     opts.agentId ?? null,
     opts.secrets,
     opts.purpose?.trim() || 'bash_run',
-    buildChildEnv(),
+    buildChildEnv(workspaceEnv(cwd)),
   );
   const secretsMeta: Pick<BashRunResult, 'secrets_denied' | 'secrets_missing'> = {};
   if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
@@ -197,8 +225,8 @@ export interface FsReadResult {
   error?:    string;
 }
 
-export async function fsRead(opts: { path: string; agentId?: string }): Promise<FsReadResult> {
-  const target = path.resolve(opts.path);
+export async function fsRead(opts: { path: string; agentId?: string; sessionId?: string }): Promise<FsReadResult> {
+  const target = resolveAgentPath(opts.path, opts.agentId, opts.sessionId);
   try {
     checkFsBoundary(target);
     const stat = await fsp.stat(target);
@@ -219,6 +247,7 @@ export interface FsWriteOpts {
   content: string;
   mode?:   'create' | 'overwrite' | 'append';
   agentId?: string;
+  sessionId?: string;
 }
 
 export interface FsWriteResult {
@@ -229,7 +258,7 @@ export interface FsWriteResult {
 }
 
 export async function fsWrite(opts: FsWriteOpts): Promise<FsWriteResult> {
-  const target = path.resolve(opts.path);
+  const target = resolveAgentPath(opts.path, opts.agentId, opts.sessionId);
   const mode = opts.mode ?? 'overwrite';
   try {
     checkFsBoundary(target);
@@ -258,8 +287,8 @@ export interface FsListEntry {
   size?: number;
 }
 
-export async function fsList(opts: { path: string; agentId?: string }): Promise<{ ok: boolean; path: string; entries?: FsListEntry[]; error?: string }> {
-  const target = path.resolve(opts.path);
+export async function fsList(opts: { path: string; agentId?: string; sessionId?: string }): Promise<{ ok: boolean; path: string; entries?: FsListEntry[]; error?: string }> {
+  const target = resolveAgentPath(opts.path, opts.agentId, opts.sessionId);
   try {
     checkFsBoundary(target);
     const items = await fsp.readdir(target, { withFileTypes: true });
@@ -288,10 +317,13 @@ export interface FsSearchOpts {
   path?:        string;
   max_results?: number;
   agentId?:     string;
+  sessionId?:   string;
 }
 
 export async function fsSearch(opts: FsSearchOpts): Promise<{ ok: boolean; matches: { file: string; line: number; text: string }[]; error?: string }> {
-  const search = path.resolve(opts.path ?? config.exec.defaultCwd);
+  const search = opts.path
+    ? resolveAgentPath(opts.path, opts.agentId, opts.sessionId)
+    : path.resolve(defaultExecCwd(opts.agentId, opts.sessionId));
   checkFsBoundary(search);
   const max = opts.max_results ?? 200;
   // Prefer rg, fall back to grep -rn

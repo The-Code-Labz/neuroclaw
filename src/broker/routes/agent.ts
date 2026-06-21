@@ -18,6 +18,8 @@ import { resolveScope } from '../scopeResolver';
 import { parseName, globMatch } from '../nameParser';
 import { getStorage } from '../storage';
 import { scrubOutput } from '../scrubber';
+import { config } from '../../config';
+import { resolveWorkspace } from '../../system/workspace';
 
 // Keys that must never be inherited by broker-spawned child processes.
 // The broker's /exec route sees the full parent env (HMAC key, dashboard
@@ -29,9 +31,13 @@ const BROKER_EXEC_SCRUB_KEYS = [
   'NC_BROKER_INFISICAL_CLIENT_SECRET', 'NC_BROKER_INFISICAL_CLIENT_ID',
 ];
 
-function buildBrokerExecEnv(injected: Record<string, string>): Record<string, string | undefined> {
+function buildBrokerExecEnv(
+  injected: Record<string, string>,
+  workspaceDir?: string,
+): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const k of BROKER_EXEC_SCRUB_KEYS) delete env[k];
+  if (workspaceDir) env.WORKSPACE_DIR = workspaceDir;
   return { ...env, ...injected };
 }
 
@@ -167,12 +173,18 @@ export function buildAgentRoutes(): Hono {
     }
 
     const OUTPUT_CAP = 200_000; // bytes — matches config.exec.outputMaxBytes default
+    // Scope the broker's exec cwd into the agent's workspace too, so it isn't an
+    // unscoped bypass of the workspace-scoping the in-process exec tools enforce.
+    const workspaceDir = config.workspace.enabled
+      ? resolveWorkspace(sessionId ?? null, agentName ?? null)
+      : undefined;
     // Process-group-safe runner (shared with bash_run): spawns detached, resolves
     // on 'exit', kills the whole group on timeout/cleanup. Prevents the hang where
     // a backgrounded grandchild holds the pipe open and the request never returns.
     const res = await spawnCollect({
       command,
-      env:            buildBrokerExecEnv(injected),
+      cwd:            workspaceDir,
+      env:            buildBrokerExecEnv(injected, workspaceDir),
       timeoutMs,
       outputCapBytes: OUTPUT_CAP,
       shellArgs:      ['-c'],

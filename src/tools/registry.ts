@@ -64,6 +64,9 @@ import { braveSearch } from '../system/brave-search';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
+import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
+import { describeImage } from '../vision/vision-service';
+import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
 import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
@@ -1138,6 +1141,7 @@ Requires ABACUS_API_KEY in .env.`,
         cwd:        args.cwd,
         timeout_ms: args.timeout_ms,
         agentId:    ctx.agentId ?? undefined,
+        sessionId:  ctx.sessionId ?? undefined,
         secrets:    args.secrets,
         purpose:    args.purpose,
       }),
@@ -1163,7 +1167,7 @@ Requires ABACUS_API_KEY in .env.`,
     schema:      S.fsReadSchema,
     shape:       S.fsReadShape,
     gate:        gateExec,
-    handler: async (args, ctx) => fsRead({ path: args.path, agentId: ctx.agentId ?? undefined }),
+    handler: async (args, ctx) => fsRead({ path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
   },
   {
     name:        'fs_write',
@@ -1173,7 +1177,7 @@ Requires ABACUS_API_KEY in .env.`,
     shape:       S.fsWriteShape,
     gate:        gateExec,
     handler: async (args, ctx) =>
-      fsWrite({ path: args.path, content: args.content, mode: args.mode ?? 'overwrite', agentId: ctx.agentId ?? undefined }),
+      fsWrite({ path: args.path, content: args.content, mode: args.mode ?? 'overwrite', agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
   },
   {
     name:        'fs_list',
@@ -1182,7 +1186,7 @@ Requires ABACUS_API_KEY in .env.`,
     schema:      S.fsListSchema,
     shape:       S.fsListShape,
     gate:        gateExec,
-    handler: async (args, ctx) => fsList({ path: args.path, agentId: ctx.agentId ?? undefined }),
+    handler: async (args, ctx) => fsList({ path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
   },
   {
     name:        'fs_search',
@@ -1192,7 +1196,65 @@ Requires ABACUS_API_KEY in .env.`,
     shape:       S.fsSearchShape,
     gate:        gateExec,
     handler: async (args, ctx) =>
-      fsSearch({ pattern: args.pattern, path: args.path, max_results: args.max_results, agentId: ctx.agentId ?? undefined }),
+      fsSearch({ pattern: args.pattern, path: args.path, max_results: args.max_results, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
+  },
+
+  // ── Session uploads (files the user sent from Discord / web GUI) ──────────
+  {
+    name:        'list_uploads',
+    core:        true,
+    description: 'List every file the user uploaded in this session (documents, images, audio, video, or other) — id, name, type, size, on-disk path, and any processing already done (parsed/transcribed/described). Use get_upload to open one, analyze_image to look at a picture, or get_attachment_parsed for a pre-parsed document.',
+    schema:      S.listUploadsSchema,
+    shape:       S.listUploadsShape,
+    handler: async (_args, ctx) => {
+      if (!ctx.sessionId) return { ok: true, count: 0, uploads: [] };
+      const ups = listUploads(ctx.sessionId).map(u => ({
+        id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size,
+        path: u.path, processed: u.processed,
+      }));
+      return { ok: true, count: ups.length, uploads: ups };
+    },
+  },
+  {
+    name:        'get_upload',
+    core:        true,
+    description: 'Get one uploaded file by its id (from list_uploads). Returns its on-disk path inside your workspace plus metadata — read it with fs_read or bash_run. Large/binary files are returned by path only (never inlined).',
+    schema:      S.getUploadSchema,
+    shape:       S.getUploadShape,
+    handler: async (args, ctx) => {
+      if (!ctx.sessionId) return { ok: false, error: 'no session context' };
+      const u = getUpload(ctx.sessionId, args.id);
+      if (!u) return { ok: false, error: `no upload with id ${args.id}` };
+      if (!u.path) return { ok: false, error: `upload was not stored: ${JSON.stringify(u.processed)}` };
+      return { ok: true, id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size, path: u.path, processed: u.processed };
+    },
+  },
+  {
+    name:        'analyze_image',
+    core:        true,
+    description: 'Look at an uploaded image and describe it. Pass an image upload id from list_uploads and an optional question to focus on. Returns a text description from the vision model and caches it on the upload.',
+    schema:      S.analyzeImageSchema,
+    shape:       S.analyzeImageShape,
+    handler: async (args, ctx) => {
+      if (!ctx.sessionId) return { ok: false, error: 'no session context' };
+      const u = getUpload(ctx.sessionId, args.id);
+      if (!u) return { ok: false, error: `no upload with id ${args.id}` };
+      if (u.kind !== 'image') return { ok: false, error: `upload ${args.id} is a ${u.kind}, not an image` };
+      if (!u.path) return { ok: false, error: 'image was not stored on disk' };
+      try {
+        const bytes = await fspUploads.readFile(u.path);
+        const mime  = u.mime || 'image/png';
+        const dataUri = `data:${mime};base64,${bytes.toString('base64')}`;
+        const desc = await describeImage(
+          { url: dataUri, mime_type: mime, name: u.name },
+          { userPrompt: args.question },
+        );
+        recordProcessing(ctx.sessionId, u.id, { vision_desc: desc });
+        return { ok: true, id: u.id, name: u.name, description: desc };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
   },
 
   // ── Discord channel setup (agent self-setup, OpenClaw-style) ─────────────
@@ -1763,6 +1825,7 @@ Requires ABACUS_API_KEY in .env.`,
         cwd:        args.cwd,
         timeout_ms: args.timeout_ms,
         agentId:    ctx.agentId ?? null,
+        sessionId:  ctx.sessionId ?? null,
         secrets:    args.secrets,
         purpose:    args.purpose,
       });

@@ -81,7 +81,7 @@ import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
 import { maybeGenerateSessionTitle } from '../system/session-namer';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
-import { synthesize, resolveAgentVoice, chunkTextForTts, type TtsProvider } from '../audio/tts';
+import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
 import { transcribe } from '../audio/transcribe';
 import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices, listChatterboxVoices } from '../audio/voices';
@@ -4299,16 +4299,29 @@ export function registerApiRoutes(app: Hono<any>): void {
     const documentRegistrationErrors: string[] = [];
     if (documents.length > 0) {
       const { registerAttachment } = await import('../system/attachment-registry');
+      const { persistUpload, recordProcessing } = await import('../system/session-uploads');
       for (const doc of documents) {
         try {
+          // Persist the raw bytes into the session workspace first, so the doc
+          // gets a real disk_path (drives docuflow's large-file branch) and is
+          // discoverable via list_uploads. `data` may be raw base64 or a data URI.
+          const rawB64 = doc.data.startsWith('data:') && doc.data.includes(',')
+            ? doc.data.slice(doc.data.indexOf(',') + 1)
+            : doc.data;
+          let up = null;
+          try {
+            up = await persistUpload({ sessionId, source: 'web', name: doc.name, mime: doc.mime_type, bytes: Buffer.from(rawB64, 'base64') });
+          } catch { /* non-fatal — registration below still works */ }
           const result = registerAttachment({
             sessionId,
             name: doc.name,
             data: doc.data,
             mime: doc.mime_type,
+            diskPath: up?.path ?? undefined,
           });
           if (result.ok) {
             documentDescriptors.push(result.descriptor);
+            if (up) { try { recordProcessing(sessionId, up.id, { attachment_id: result.descriptor.id, parsed: false }); } catch { /* non-fatal */ } }
           } else {
             documentRegistrationErrors.push(`${doc.name}: ${result.error}`);
           }
@@ -4344,6 +4357,16 @@ export function registerApiRoutes(app: Hono<any>): void {
           };
         }
       }
+      // Flag the matching session_uploads rows as parsed for list_uploads.
+      try {
+        const { listUploads, recordProcessing } = await import('../system/session-uploads');
+        const ups = listUploads(sessionId);
+        for (const d of documentDescriptors) {
+          if (!d.isParsed) continue;
+          const m = ups.find(u => (u.processed as { attachment_id?: string }).attachment_id === d.id);
+          if (m) recordProcessing(sessionId, m.id, { parsed: true });
+        }
+      } catch { /* non-fatal */ }
     }
 
     // Discord turn context goes in `extraSystemContext`, NOT systemPrompt.
@@ -4404,6 +4427,21 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     //                  multi-modal LLM sees the image directly (OpenAI/VoidAI path).
     let nativeAttachments: typeof attachments = [];
     if (attachments.length > 0) {
+      // Persist images into the session workspace so they're revisitable later
+      // via list_uploads / analyze_image (vision still runs on them below).
+      try {
+        const { persistUpload } = await import('../system/session-uploads');
+        for (const att of attachments) {
+          let buf: Buffer | null = null;
+          if (att.url.startsWith('data:')) {
+            const comma = att.url.indexOf(',');
+            if (comma >= 0) buf = Buffer.from(att.url.slice(comma + 1), 'base64');
+          } else {
+            try { const r = await fetch(att.url); if (r.ok) buf = Buffer.from(await r.arrayBuffer()); } catch { /* non-fatal */ }
+          }
+          if (buf) await persistUpload({ sessionId, source: 'web', name: att.name ?? 'image', mime: att.mime_type ?? 'image/png', bytes: buf });
+        }
+      } catch { /* non-fatal — vision still runs below */ }
       const { resolveVisionMode, describeImages } = await import('../vision/vision-service');
       const mode = resolveVisionMode(agent);
       // Convert Discord CDN (and other external) URLs to base64 data URIs so
@@ -4447,6 +4485,15 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         // inaccessible or have expired tokens).
         nativeAttachments = await Promise.all(attachments.map(toDataUri));
       }
+    }
+
+    // Unified uploads block — tells the agent about ALL persisted uploads in this
+    // session (images, audio, arbitrary files) and how to open them, complementing
+    // the document-specific attachment block above.
+    {
+      const { buildUploadsContextBlock } = await import('../system/session-uploads');
+      const uBlock = buildUploadsContextBlock(sessionId);
+      if (uBlock) extraSystemContext = extraSystemContext ? extraSystemContext + uBlock : uBlock;
     }
 
     const toolRelay = c.req.header('x-tool-relay') === 'true';
@@ -5270,18 +5317,18 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       }
     }
 
-    // Async path: split into chunks and enqueue one job per chunk so no
-    // single synthesis call exceeds the provider timeout.
-    const chunks = chunkTextForTts(text, config.audio.ttsChunkChars);
-    const jobs = chunks.map(chunk => enqueueJob('tts_synthesize', {
-      text: chunk,
+    // Async path: enqueue one job for the whole reply. The job worker splits
+    // long text into chunks internally and synthesizes them sequentially, so no
+    // single synthesis call exceeds the provider timeout while ordering is kept.
+    const job = enqueueJob('tts_synthesize', {
+      text,
       provider: provider as TtsProvider,
       voiceId,
       format: body.format ?? 'mp3',
       agentId: body.agentId,
       replyTarget: 'dashboard',
-    }, 5));
-    return c.json({ queued: true, jobId: jobs[0].id, jobIds: jobs.map(j => j.id), chunks: jobs.length, cacheKey });
+    }, 5);
+    return c.json({ queued: true, jobId: job.id, jobIds: [job.id], cacheKey });
   });
 
   // ── Automation (Cron Jobs + Webhooks) ─────────────────────────────────────

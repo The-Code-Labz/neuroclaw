@@ -33,13 +33,15 @@ writes file locally
 
 - **Works anywhere** — run in any directory; all file/shell ops happen there
 - **Real-time streaming** — watch agents think, use tools, and respond live
-- **Full tool relay** — `fs_read`, `fs_write`, `fs_list`, `fs_search`, `bash_run` all execute locally
-- **Rich TUI** — markdown rendering, tool progress, reasoning blocks, git-aware footer
+- **Expanded local tool relay** — `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`/`grep`, `glob`, and `bash_run` execute locally
+- **Rich TUI** — markdown rendering, inline tool progress, reasoning blocks, diff previews, toast notifications, and a git-aware status bar
+- **Themes** — `/theme` cycles persisted color presets stored in `~/.nclaw/prefs.json`
 - **Arrow-key agent picker** — `/agent` to switch between active NeuroClaw agents
-- **Slash commands** — `/help`, `/clear`, `/new`, `/agent`, `/retry`, `/copy`, `/update`, `/exit`
+- **Slash commands** — `/help`, `/clear`, `/new`, `/agent`, `/retry`, `/copy`, `/permissions`, `/theme`, `/yolo`, `/update`, `/exit`
 - **`/update`** — pull latest + rebuild without leaving the TUI
 - **Paste detection** — large pastes summarised inline, expanded on send
 - **Tool confirmation** — shell commands prompt `y/a/n` with a persistent allowlist
+- **Yolo mode** — `--yolo` or `/yolo` skips bash confirmation prompts and shows a status-bar indicator
 - **Session continuity** — session ID maintained; `/new` to reset
 - **Persistent history** — input history saved to `~/.nclaw/history.json`
 - **`AGENT.md` support** — drop an `AGENT.md` in your project; it's injected into every request as project context
@@ -158,6 +160,8 @@ The file tells the agent about your tech stack, key commands, architecture, and 
 | `/retry` | Re-send last message |
 | `/copy` | Copy last agent reply to clipboard |
 | `/permissions` | View tool allowlist |
+| `/theme` | Cycle to the next persisted color theme |
+| `/yolo` | Toggle bash confirmation prompts for this session |
 | `/update` | Pull latest nclaw from GitHub and rebuild |
 | `/exit` | Quit |
 
@@ -239,6 +243,7 @@ src/ui/
 | `~/.nclaw/config.json` | Server URL + token |
 | `~/.nclaw/history.json` | Input history (500 entries) |
 | `~/.nclaw/permissions.json` | Tool allowlist |
+| `~/.nclaw/prefs.json` | Theme preference |
 
 Everything else is created **in the directory you run nclaw from**.
 
