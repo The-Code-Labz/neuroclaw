@@ -68,7 +68,7 @@ import { listUploads, getUpload, recordProcessing } from '../system/session-uplo
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
-import { generateAbacusMedia } from '../agent/abacus-media';
+import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
@@ -871,7 +871,7 @@ Requires ABACUS_API_KEY in .env.`,
     name:        'abacus_speech',
     description: `Synthesize speech (text-to-speech) using Abacus AI's audio models and return a playable .mp3/.wav URL.
 
-Default model is openai_tts. Others: elevenlabs, hume, gemini-2.5-flash-preview-tts. voice is model-specific (omit for default). Returns an absolute audio URL playable in a browser or Discord. Metered in Abacus compute points (returned as compute_points_used).
+Default model is gemini-2.5-flash-preview-tts (verified). Others: gpt-audio-mini, gemini-2.5-pro-preview-tts. (Note: not every id in the model list is invocable — e.g. openai_tts/elevenlabs are rejected by the API.) voice is model-specific (omit for default). Returns an absolute audio URL playable in a browser or Discord. Metered in Abacus compute points (returned as compute_points_used).
 
 Requires ABACUS_API_KEY in .env.`,
     schema: S.abacusSpeechSchema,
@@ -881,7 +881,7 @@ Requires ABACUS_API_KEY in .env.`,
       if (!text) return { ok: false, error: 'text is required' };
       if (!config.abacus.enabled) return { ok: false, error: 'ABACUS_API_KEY is not configured. Set it in .env to use Abacus media tools.' };
 
-      const model  = (args.model ?? 'openai_tts').trim();
+      const model  = (args.model ?? 'gemini-2.5-flash-preview-tts').trim();
       const format = (args.format ?? 'mp3').trim();
       const audio: Record<string, unknown> = { format };
       if (args.voice?.trim()) audio.voice = args.voice.trim();
@@ -899,11 +899,22 @@ Requires ABACUS_API_KEY in .env.`,
         logHive('tool_result', `abacus_speech ${model}: url, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
         return { ok: true, model, audio_url: item.url, compute_points_used: media.computePoints };
       }
+
+      // Some TTS models (e.g. gemini-2.5-flash-preview-tts) return raw 16-bit PCM
+      // (format "L16", 24 kHz mono) which no player understands without a WAV
+      // container. Wrap it; pass mp3/wav/etc through untouched.
+      let buf: Buffer = Buffer.from(item.base64!, 'base64');
+      let ext: string;
+      if (item.mime === 'audio/L16') {
+        buf = pcmToWav(buf, 24000, 1, 16);
+        ext = 'wav';
+      } else {
+        ext = item.mime === 'audio/mpeg' ? 'mp3' : item.mime === 'audio/wav' ? 'wav' : (item.mime.split('/')[1] || format);
+      }
       const tmpDir = path.resolve(process.cwd(), 'tmp', 'audio');
       fs.mkdirSync(tmpDir, { recursive: true });
-      const ext = format === 'mp3' ? 'mp3' : format === 'wav' ? 'wav' : format;
       const filename = `${randomUUID()}.${ext}`;
-      fs.writeFileSync(path.join(tmpDir, filename), Buffer.from(item.base64!, 'base64'));
+      fs.writeFileSync(path.join(tmpDir, filename), buf);
       const audioUrl = `${config.dashboard.publicUrl}/api/audio/file/${filename}`;
       logHive('tool_result', `abacus_speech ${model}: ${media.computePoints} pts → ${filename}`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
       return { ok: true, model, audio_url: audioUrl, compute_points_used: media.computePoints };

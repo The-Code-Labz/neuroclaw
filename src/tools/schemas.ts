@@ -556,7 +556,7 @@ export const abacusVideoSchema = z.object(abacusVideoShape);
 
 export const abacusSpeechShape = {
   text:   z.string().describe('Text to synthesize into speech.'),
-  model:  z.string().optional().describe('Abacus TTS model id. Defaults to openai_tts. Others: elevenlabs, hume, gemini-2.5-flash-preview-tts.'),
+  model:  z.string().optional().describe('Abacus TTS model id. Defaults to gemini-2.5-flash-preview-tts (verified). Others: gpt-audio-mini, gemini-2.5-pro-preview-tts. Not every listed id is invocable (openai_tts/elevenlabs are rejected).'),
   voice:  z.string().optional().describe('Voice id/name, model-specific. Omit for the model default.'),
   format: z.string().optional().describe('Audio output format, e.g. "mp3", "wav", "opus". Default mp3.'),
 };

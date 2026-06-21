@@ -30,6 +30,15 @@ export interface ModelCatalogRow {
   cost_per_1k_output:  number | null;
   price_overridden:    number;
   chat_capable:        number;
+  media_type:          string | null;   // 'image'|'video'|'audio'|null(chat)
+}
+
+// Per-model metadata a provider refresh can attach (overrides name-based
+// inference). Set from the provider's /v1/models listing (e.g. Abacus model_type).
+export interface ModelMeta {
+  chatCapable?: boolean;
+  mediaType?:   'image' | 'video' | 'audio' | null;
+  tier?:        ModelTier;
 }
 
 // ── Known prices (USD per 1K tokens) ────────────────────────────────────────
@@ -384,22 +393,40 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
 // the whole point of this provider is its media models (image/video/audio gen),
 // so we pull EVERY model id and let upsertSeen() flag each with chat_capable=0/1.
 // Media models are stored + visible but excluded from the chat/triage pool.
+// Map Abacus's model_type → our media_type + chat-capability. This metadata is
+// authoritative (name regexes can't tell e.g. video 'hunyuan'/'minimax' from a
+// chat model), so we classify off it directly.
+function abacusMetaFromType(modelType: string | undefined): ModelMeta {
+  switch ((modelType ?? '').toLowerCase()) {
+    case 'image_generation': return { chatCapable: false, mediaType: 'image' };
+    case 'video_generation': return { chatCapable: false, mediaType: 'video' };
+    case 'audio_generation': return { chatCapable: false, mediaType: 'audio' };
+    case 'text_generation':  return { chatCapable: true,  mediaType: null };
+    default:                 return {}; // unknown → fall back to name-based isChatCapable
+  }
+}
+
 async function refreshAbacus(): Promise<{ added: number; updated: number; missing: number }> {
   if (!config.abacus.enabled) return { added: 0, updated: 0, missing: 0 };
   let modelIds: string[] = [];
+  const meta: Record<string, ModelMeta> = {};
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const result: any = await getAbacusClient().models.list();
     const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
+    for (const m of data) {
+      const id = String(m?.id ?? m?.model ?? '');
+      if (!id) continue;
+      modelIds.push(id);
+      meta[id] = abacusMetaFromType(m?.model_type);
+    }
   } catch (err) {
     logger.warn('model-catalog: Abacus /v1/models failed', { error: (err as Error).message });
     // Fall back to seeding only the configured default model so the catalog
     // isn't left empty on a transient error.
     modelIds = [config.abacus.model].filter(Boolean);
   }
-  return upsertSeen('abacus', modelIds);
+  return upsertSeen('abacus', modelIds, false, {}, meta);
 }
 
 async function refreshOllama(): Promise<{ added: number; updated: number; missing: number }> {
@@ -528,6 +555,7 @@ function upsertSeen(
   modelIds: string[],
   subscriptionProvider = false,
   tierOverrides: Record<string, ModelTier> = {},
+  meta: Record<string, ModelMeta> = {},
 ): { added: number; updated: number; missing: number } {
   const db = getDb();
   const now = new Date().toISOString();
@@ -537,8 +565,8 @@ function upsertSeen(
 
   const insert = db.prepare(`
     INSERT INTO model_catalog (id, provider, model_id, tier, tier_overridden, is_available, last_seen_at,
-                               cost_per_1k_input, cost_per_1k_output, chat_capable)
-    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                               cost_per_1k_input, cost_per_1k_output, chat_capable, media_type)
+    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       is_available       = 1,
       last_seen_at       = excluded.last_seen_at,
@@ -549,17 +577,21 @@ function upsertSeen(
                                 ELSE 0 END,
       cost_per_1k_input  = CASE WHEN price_overridden = 1 THEN cost_per_1k_input  ELSE excluded.cost_per_1k_input  END,
       cost_per_1k_output = CASE WHEN price_overridden = 1 THEN cost_per_1k_output ELSE excluded.cost_per_1k_output END,
-      chat_capable       = excluded.chat_capable
+      chat_capable       = excluded.chat_capable,
+      media_type         = excluded.media_type
   `);
   for (const modelId of modelIds) {
     const id = `${provider}:${modelId}`;
-    const manualTier = tierOverrides[modelId];
+    const m = meta[modelId] ?? {};
+    const manualTier = m.tier ?? tierOverrides[modelId];
     const tier = manualTier ?? classifyTier(modelId);
     const tierOverridden = manualTier ? 1 : 0;
     const price = subscriptionProvider ? { input: 0, output: 0 } : priceFor(modelId, tier);
-    const chatCapable = isChatCapable(modelId) ? 1 : 0;
+    // Metadata wins over the name-regex when the provider gave us a model_type.
+    const chatCapable = (m.chatCapable ?? isChatCapable(modelId)) ? 1 : 0;
+    const mediaType = m.mediaType ?? null;
     const before = db.prepare('SELECT id FROM model_catalog WHERE id = ?').get(id);
-    insert.run(id, provider, modelId, tier, tierOverridden, now, price.input, price.output, chatCapable);
+    insert.run(id, provider, modelId, tier, tierOverridden, now, price.input, price.output, chatCapable, mediaType);
     if (before) updated++; else added++;
   }
 
@@ -586,6 +618,7 @@ export interface ListCatalogOpts {
   tier?:               ModelTier;
   includeUnavailable?: boolean;
   chatCapable?:        boolean;  // true = only return chat-capable models (triage use)
+  mediaType?:          'image' | 'video' | 'audio';  // filter to a media category
 }
 
 export function listCatalog(opts: ListCatalogOpts = {}): ModelCatalogRow[] {
@@ -595,6 +628,7 @@ export function listCatalog(opts: ListCatalogOpts = {}): ModelCatalogRow[] {
   if (opts.tier)         { where.push('tier = ?');     args.push(opts.tier); }
   if (!opts.includeUnavailable) where.push('is_available = 1');
   if (opts.chatCapable)  where.push('chat_capable = 1');
+  if (opts.mediaType)    { where.push('media_type = ?'); args.push(opts.mediaType); }
   const sql = `
     SELECT * FROM model_catalog
     ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
