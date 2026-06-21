@@ -211,7 +211,10 @@ function isTextAttachment(name: string | null, contentType: string | null): bool
   }
   // Skip anything obviously not text even if extension would otherwise match.
   if (ct.startsWith('audio/') || ct.startsWith('image/') || ct.startsWith('video/')) return false;
-  if (ct === 'application/pdf' || ct === 'application/zip' || ct === 'application/octet-stream' && false) return false;
+  // Hard-reject always-binary types. NOTE: application/octet-stream is
+  // deliberately NOT rejected here — Discord reports it for .md / .json /
+  // source files, which the extension fallback below correctly claims as text.
+  if (ct === 'application/pdf' || ct === 'application/zip') return false;
   // Extension fallback — Discord often reports application/octet-stream for
   // .md / .json / source files, so the extension is often the only signal.
   const lower = (name ?? '').toLowerCase();
@@ -336,9 +339,11 @@ function isPermanentLoginError(msg: string): boolean {
 
 // ── Per-bot inbound message dedup ──────────────────────────────────────────
 // Prevents double-processing when the same messageCreate event fires more than
-// once (e.g. two dashboard processes attached to the same gateway connection).
-// Discord message IDs are unique snowflakes; we cap the set at 2000 to bound
-// memory on busy servers.
+// once WITHIN THIS PROCESS (e.g. a duplicated gateway event after a resume).
+// NOTE: this is per-process in-memory state — it CANNOT dedupe across two
+// separate processes logged into the same bot token (each keeps its own set).
+// Don't run two managers on one token. Discord message IDs are unique
+// snowflakes; we cap the set at 2000 to bound memory on busy servers.
 const seenMessageIds = new Map<string, Set<string>>(); // botId → Set<messageId>
 const SEEN_MSG_CAP = 2000;
 
@@ -944,11 +949,15 @@ async function postAgentImages(
     try {
       let fetchUrl = img.url;
       if (img.url.startsWith('/')) {
-        const normalized = img.url.replace(/\/\.\.(?=\/|$)/g, '');
-        if (!normalized.startsWith('/uploads/') && !normalized.startsWith('/tmp/')) {
+        // Reject any traversal sequence (raw or percent-encoded) rather than
+        // trying to sanitize it — only literal /uploads/ and /tmp/ paths pass.
+        if (img.url.includes('..') || /%2e/i.test(img.url)) {
+          throw new Error(`Rejected path with traversal sequence: ${img.url}`);
+        }
+        if (!img.url.startsWith('/uploads/') && !img.url.startsWith('/tmp/')) {
           throw new Error(`Rejected non-uploads local path: ${img.url}`);
         }
-        fetchUrl = `http://127.0.0.1:${port}${normalized}?token=${encodeURIComponent(token)}`;
+        fetchUrl = `http://127.0.0.1:${port}${img.url}?token=${encodeURIComponent(token)}`;
       }
       const res = await fetch(fetchUrl);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1421,12 +1430,15 @@ async function postAgentFiles(
     try {
       let resolvedUrl: string;
       if (file.url.startsWith('/')) {
-        // Guard: only allow the uploads directory — no path traversal
-        const normalized = file.url.replace(/\/\.\.(?=\/|$)/g, '');
-        if (!normalized.startsWith('/uploads/') && !normalized.startsWith('/tmp/')) {
+        // Guard: only literal /uploads/ and /tmp/ paths — reject any traversal
+        // sequence (raw or percent-encoded) outright instead of sanitizing.
+        if (file.url.includes('..') || /%2e/i.test(file.url)) {
+          throw new Error(`Rejected path with traversal sequence: ${file.url}`);
+        }
+        if (!file.url.startsWith('/uploads/') && !file.url.startsWith('/tmp/')) {
           throw new Error(`Rejected non-uploads local path: ${file.url}`);
         }
-        resolvedUrl = `http://127.0.0.1:${port}${normalized}?token=${encodeURIComponent(token)}`;
+        resolvedUrl = `http://127.0.0.1:${port}${file.url}?token=${encodeURIComponent(token)}`;
       } else {
         resolvedUrl = file.url;
       }

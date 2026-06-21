@@ -298,6 +298,7 @@ class VoiceSession {
 
   unsubscribeUser(userId: string): void {
     this.activeUsers.delete(userId);
+    this.userQueues.delete(userId); // drop the per-user serialization chain so a left user doesn't linger
     const listener = this.speakingListeners.get(userId);
     if (listener) {
       this.connection.receiver.speaking.off('start', listener);
