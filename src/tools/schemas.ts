@@ -516,6 +516,36 @@ export const generateSpeechShape = {
 };
 export const generateSpeechSchema = z.object(generateSpeechShape);
 
+// ── Abacus AI media tools ───────────────────────────────────────────────────
+export const abacusImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate, or the edit/upscale instruction.'),
+  operation:    z.enum(['generate', 'edit', 'upscale']).optional().describe("Default 'generate'. 'edit' transforms input_image per the prompt; 'upscale' increases its resolution. edit/upscale REQUIRE input_image."),
+  input_image:  z.string().optional().describe('For edit/upscale: the source image as an https URL or base64 data URL.'),
+  model:        z.string().optional().describe('Abacus image model id. Defaults per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. See /api/models?provider=abacus (media_type=image).'),
+  num_images:   z.number().int().min(1).max(4).optional().describe('How many images to generate (1-4, generate only). Default 1.'),
+  aspect_ratio: z.string().optional().describe('e.g. "1:1", "16:9", "2:3" — varies by model.'),
+  resolution:   z.string().optional().describe('Output resolution where supported, e.g. "1K", "2K", "4K".'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const abacusImageSchema = z.object(abacusImageShape);
+
+export const abacusVideoShape = {
+  prompt:      z.string().describe('Text describing the video to generate.'),
+  model:       z.string().optional().describe('Abacus video model id. Defaults to sora. Others: veo3, kling_ai_v3, runway, luma_labs, seedance. See /api/models?provider=abacus (media_type=video).'),
+  input_image: z.string().optional().describe('Optional source image (https URL or base64 data URL) for image-to-video.'),
+  duration:    z.number().int().optional().describe('Desired clip length in seconds, where the model supports it (e.g. 5, 8).'),
+};
+export const abacusVideoSchema = z.object(abacusVideoShape);
+
+export const abacusSpeechShape = {
+  text:   z.string().describe('Text to synthesize into speech.'),
+  model:  z.string().optional().describe('Abacus TTS model id. Defaults to gemini-2.5-flash-preview-tts (verified). Others: gpt-audio-mini, gemini-2.5-pro-preview-tts. Not every listed id is invocable (openai_tts/elevenlabs are rejected).'),
+  voice:  z.string().optional().describe('Voice id/name, model-specific. Omit for the model default.'),
+  format: z.string().optional().describe('Audio output format, e.g. "mp3", "wav", "opus". Default mp3.'),
+};
+export const abacusSpeechSchema = z.object(abacusSpeechShape);
+
 export const sendDocumentShape = {
   path:     z.string().describe('Absolute path to the file on disk. The file must already exist — use fs_write to create it first if needed.'),
   caption:  z.string().optional().describe('Optional message shown above the file card in chat.'),

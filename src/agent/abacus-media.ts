@@ -1,0 +1,184 @@
+import { getAbacusClient } from './abacus-client';
+import { logger } from '../utils/logger';
+
+// ── Abacus media generation helper ──────────────────────────────────────────
+// Abacus AI (RouteLLM) serves ALL media through the SAME /v1/chat/completions
+// endpoint as text — there are no /v1/images or /v1/audio routes (they 404).
+// The `modalities` param switches the endpoint into media mode; without it a
+// media model id is rejected. Output comes back on `choices[0].message.images[]`
+// (each `{type:'image_url', image_url:{url}}`, url = base64 data URL OR hosted
+// URL). Metered in `usage.compute_points_used`. Verified live 2026-06-20.
+
+export interface AbacusMediaItem {
+  /** Hosted https URL, when the model returned one. */
+  url?:    string;
+  /** Raw base64 (data: prefix stripped), when the model returned inline bytes. */
+  base64?: string;
+  mime:    string;
+}
+
+export interface AbacusMediaResult {
+  items:         AbacusMediaItem[];
+  computePoints: number;
+  model:         string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  raw:           any;
+}
+
+export interface AbacusMediaRequest {
+  model:        string;
+  prompt:       string;
+  modalities:   string[];                       // ['image'] | ['text','audio'] | ['video'] ...
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  imageConfig?: Record<string, any>;            // num_images, aspect_ratio, quality, resolution, mode...
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  audio?:       Record<string, any>;            // { voice, format } for TTS
+  /** Input image (base64 or URL) for edit/upscale — goes in image_config.image_prompt. */
+  inputImage?:  string;
+  timeoutMs?:   number;
+}
+
+// Sniff the real image type from a base64 payload's leading bytes — Abacus
+// sometimes mislabels the data: mime (e.g. flux_pro tags JPEG bytes as
+// image/png), which would save with the wrong extension.
+function sniffImageMime(b64: string, fallback: string): string {
+  if (b64.startsWith('/9j/'))       return 'image/jpeg';
+  if (b64.startsWith('iVBORw0KGg')) return 'image/png';
+  if (b64.startsWith('R0lGOD'))     return 'image/gif';
+  if (b64.startsWith('UklGR'))      return 'image/webp';
+  return fallback;
+}
+
+function parseDataUrl(url: string): { base64?: string; url?: string; mime: string } {
+  const m = /^data:([^;]+);base64,(.*)$/s.exec(url);
+  if (m) {
+    const declared = m[1] || 'application/octet-stream';
+    const mime = declared.startsWith('image/') ? sniffImageMime(m[2], declared) : declared;
+    return { base64: m[2], mime };
+  }
+  // Hosted URL — best-effort mime from extension.
+  const ext = (url.split('?')[0].match(/\.([a-z0-9]+)$/i)?.[1] ?? '').toLowerCase();
+  const extMime: Record<string, string> = {
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
+    mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+    mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/opus',
+  };
+  return { url, mime: extMime[ext] ?? 'application/octet-stream' };
+}
+
+/**
+ * Extracts media items from an Abacus chat/completions response. Handles the
+ * confirmed `message.images[]` shape and is defensive about video/audio that
+ * may land on alternative fields (message.audio, message.video, content url).
+ */
+// Map an Abacus `format` string to a mime type. L16/pcm stay flagged as raw
+// PCM so the caller knows to wrap them in a WAV container before serving.
+function audioMime(format: string | undefined): string {
+  const f = String(format ?? 'mp3').toLowerCase();
+  if (f === 'mp3' || f === 'mpeg') return 'audio/mpeg';
+  if (f === 'wav')                 return 'audio/wav';
+  if (f === 'l16' || f === 'pcm')  return 'audio/L16';
+  if (f === 'opus')                return 'audio/opus';
+  if (f === 'ogg')                 return 'audio/ogg';
+  return `audio/${f}`;
+}
+
+// Extracts media items from an Abacus chat/completions response. Verified shapes:
+// image → message.images[].image_url.url ; audio → message.audios[].{data,format}.
+// videos[] is handled by symmetry (unverified — Abacus video is the open risk).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function extractItems(message: any): AbacusMediaItem[] {
+  const out: AbacusMediaItem[] = [];
+  const pushUrl = (url: string | undefined, mimeHint?: string) => {
+    if (!url || typeof url !== 'string') return;
+    const p = parseDataUrl(url);
+    out.push({ url: p.url, base64: p.base64, mime: mimeHint ?? p.mime });
+  };
+
+  // Images (verified): message.images[].image_url.url (base64 data URL or https).
+  if (Array.isArray(message?.images)) {
+    for (const img of message.images) pushUrl(img?.image_url?.url ?? img?.url);
+  }
+  // Audio (verified): message.audios[].{data(base64), format}.
+  if (Array.isArray(message?.audios)) {
+    for (const a of message.audios) {
+      if (a?.data) out.push({ base64: String(a.data), mime: audioMime(a.format) });
+      else if (a?.image_url?.url ?? a?.url) pushUrl(a?.image_url?.url ?? a?.url);
+    }
+  }
+  // Video (by symmetry — unverified): message.videos[] of {data|url} or a video field.
+  if (Array.isArray(message?.videos)) {
+    for (const v of message.videos) {
+      if (v?.data) out.push({ base64: String(v.data), mime: `video/${(v.format ?? 'mp4')}` });
+      else pushUrl(v?.video_url?.url ?? v?.image_url?.url ?? v?.url, 'video/mp4');
+    }
+  }
+  if (message?.video?.url) pushUrl(message.video.url, 'video/mp4');
+  // Last resort: a media URL embedded in the text content.
+  if (out.length === 0 && typeof message?.content === 'string') {
+    const urlMatch = message.content.match(/https?:\/\/\S+\.(png|jpg|jpeg|webp|gif|mp4|webm|mov|mp3|wav|ogg)\b/i);
+    if (urlMatch) pushUrl(urlMatch[0]);
+  }
+  return out;
+}
+
+/** Wrap raw little-endian PCM bytes in a minimal WAV (RIFF) container. */
+export function pcmToWav(pcm: Buffer, sampleRate = 24000, channels = 1, bitsPerSample = 16): Buffer {
+  const byteRate   = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);          // PCM fmt chunk size
+  header.writeUInt16LE(1, 20);           // audio format = PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<AbacusMediaResult> {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const body: any = {
+    model:      req.model,
+    messages:   [{ role: 'user', content: req.prompt }],
+    modalities: req.modalities,
+  };
+  if (req.imageConfig || req.inputImage) {
+    body.image_config = { ...(req.imageConfig ?? {}) };
+    if (req.inputImage) body.image_config.image_prompt = req.inputImage;
+  }
+  if (req.audio) body.audio = req.audio;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let resp: any;
+  try {
+    resp = await getAbacusClient().chat.completions.create(body, {
+      timeout: req.timeoutMs ?? 180_000,
+    });
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    throw new Error(`Abacus media request failed (${req.model}): ${msg.slice(0, 240)}`);
+  }
+
+  // Abacus signals model/param errors with a {success:false,error} payload.
+  if (resp?.success === false || (resp?.error && !resp?.choices)) {
+    throw new Error(`Abacus rejected the request (${req.model}): ${String(resp.error).slice(0, 240)}`);
+  }
+
+  const message = resp?.choices?.[0]?.message;
+  const items   = extractItems(message);
+  const computePoints = Number(resp?.usage?.compute_points_used ?? 0);
+
+  if (items.length === 0) {
+    logger.warn('abacus-media: no media in response', { model: req.model, keys: Object.keys(message ?? {}) });
+    throw new Error(`Abacus returned no media for ${req.model} (modalities=${req.modalities.join(',')}). It may be async or need different params.`);
+  }
+  return { items, computePoints, model: req.model, raw: resp };
+}

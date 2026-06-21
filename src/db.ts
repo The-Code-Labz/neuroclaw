@@ -295,6 +295,7 @@ function initSchema(database: Database.Database): void {
       context_window  INTEGER,
       is_available    INTEGER NOT NULL DEFAULT 1,
       last_seen_at    TEXT,
+      media_type      TEXT,                -- 'image'|'video'|'audio'|NULL(chat); set from provider metadata
       created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
@@ -918,6 +919,11 @@ function runMigrations(database: Database.Database): void {
   // embedding-only or non-chat models (default 1 = chat-capable so existing
   // rows stay valid without a data migration).
   'ALTER TABLE model_catalog ADD COLUMN chat_capable INTEGER NOT NULL DEFAULT 1',
+
+  // Media-model category (image|video|audio), set from provider /v1/models
+  // metadata (e.g. Abacus model_type). NULL = chat/text model. Lets media tools
+  // list valid models per category and the dashboard badge them.
+  'ALTER TABLE model_catalog ADD COLUMN media_type TEXT',
 
   // spec: task-management-overhaul — source tracking + archon ID cross-reference
   "ALTER TABLE tasks ADD COLUMN task_source TEXT DEFAULT 'dashboard'",
