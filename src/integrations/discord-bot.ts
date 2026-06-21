@@ -308,9 +308,31 @@ interface RunningBot {
   autoReplyGuilds: Set<string>;                // guild ids where mention is NOT required (subject to per-channel override)
   startedAt:       number;
   unhealthySince:  number | null;              // timestamp when bot last entered an error/disconnect state; null when healthy
+  lastCloseCode:   number | null;              // most recent shard close code; used to detect permanent (unrecoverable) failures
+  permanentFailureLogged: boolean;             // true once we've logged + surfaced a permanent gateway failure (avoids log spam)
 }
 
 const running = new Map<string, RunningBot>();
+
+// Gateway close codes that recur on every reconnect — restarting can't fix them
+// (bad token, disallowed/invalid privileged intents, sharding/version errors).
+const PERMANENT_GATEWAY_CLOSE_CODES = new Set([
+  4004, // Authentication failed (invalid token)
+  4010, // Invalid shard
+  4011, // Sharding required
+  4012, // Invalid API version
+  4013, // Invalid intent(s)
+  4014, // Disallowed intent(s) — a privileged intent not enabled in the portal
+]);
+
+// Bot ids that failed to log in for a reason a reload can't fix (invalid token /
+// disallowed intents). We stop auto-retrying these so the reload loop doesn't
+// re-login spin every cycle. Cleared by an explicit manual restart.
+const permanentlyFailedBots = new Set<string>();
+
+function isPermanentLoginError(msg: string): boolean {
+  return /invalid token|disallowed intent|tokeninvalid|disallowedintents/i.test(msg);
+}
 
 // ── Per-bot inbound message dedup ──────────────────────────────────────────
 // Prevents double-processing when the same messageCreate event fires more than
@@ -1415,6 +1437,7 @@ async function postAgentFiles(
 
 async function startBot(row: DiscordBotRow): Promise<void> {
   if (running.has(row.id)) return;          // already running
+  if (permanentlyFailedBots.has(row.id)) return; // gave up earlier — needs a manual restart
   if (!row.enabled || !row.token) {
     updateDiscordBot(row.id, { status: 'disabled' });
     return;
@@ -1439,6 +1462,8 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     autoReplyGuilds: new Set(parseAutoReplyGuilds(row.auto_reply_guilds)),
     startedAt:       Date.now(),
     unhealthySince:  null,
+    lastCloseCode:   null,
+    permanentFailureLogged: false,
   };
   running.set(row.id, bot);
   updateDiscordBot(row.id, { status: 'connecting', last_started_at: new Date().toISOString() });
@@ -1451,6 +1476,8 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     const u = client.user;
     logger.info('discord-bot: ready', { botId: row.id, name: row.name, tag: u?.tag, guilds: client.guilds.cache.size });
     bot.unhealthySince = null;
+    bot.lastCloseCode = null;            // a clean connect clears any prior permanent-failure suspicion
+    bot.permanentFailureLogged = false;
     updateDiscordBot(row.id, {
       status:        'ready',
       status_detail: null,
@@ -1592,6 +1619,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
   client.on('shardDisconnect', (closeEvent, shardId) => {
     logger.warn('discord-bot: shard disconnected', { botId: row.id, shardId, code: closeEvent.code, reason: closeEvent.reason });
     bot.unhealthySince = bot.unhealthySince ?? Date.now();
+    bot.lastCloseCode = closeEvent.code;
     if (!client.isReady()) {
       updateDiscordBot(row.id, { status: 'connecting', status_detail: `reconnecting (close code ${closeEvent.code})` });
     }
@@ -1611,6 +1639,12 @@ async function startBot(row: DiscordBotRow): Promise<void> {
   } catch (err) {
     const msg = (err as Error).message;
     logger.error('discord-bot: login failed', { botId: row.id, err: msg });
+    if (isPermanentLoginError(msg)) {
+      // Invalid token / disallowed intents recur on every retry — stop the
+      // reload loop from re-login spinning. Cleared by a manual restart.
+      permanentlyFailedBots.add(row.id);
+      logger.error('discord-bot: permanent login failure — not auto-retrying; fix token/intents then restart the bot', { botId: row.id, name: row.name });
+    }
     updateDiscordBot(row.id, { status: 'error', status_detail: msg.slice(0, 240) });
     running.delete(row.id);
     try { await client.destroy(); } catch { /* ignore */ }
@@ -1672,11 +1706,29 @@ async function reload(): Promise<void> {
       await startBot(row);
       continue;
     }
+    // Permanent gateway failures (e.g. 4014 Disallowed Intents) recur on every
+    // reconnect — restarting just spins. Surface the cause once and stop here;
+    // an operator fix + manual restart is required. Note: a successful `ready`
+    // resets lastCloseCode, so a healthy bot never trips this.
+    if (live.lastCloseCode !== null && PERMANENT_GATEWAY_CLOSE_CODES.has(live.lastCloseCode) && !live.client.isReady()) {
+      if (!live.permanentFailureLogged) {
+        live.permanentFailureLogged = true;
+        logger.error('discord-bot: permanent gateway failure — not auto-restarting; check token / privileged intents, then restart', { botId: row.id, name: row.name, closeCode: live.lastCloseCode });
+        logAnalytics('discord_error', { botId: row.id, botName: row.name, errorType: 'permanent_close', closeCode: live.lastCloseCode });
+        updateDiscordBot(row.id, { status: 'error', status_detail: `permanent gateway failure (close code ${live.lastCloseCode}) — check token / privileged intents` });
+      }
+      // Still refresh cached row/routes so an operator's edit is picked up.
+      live.row             = row;
+      live.routes          = loadRoutesForBot(row.id);
+      live.autoReplyGuilds = new Set(parseAutoReplyGuilds(row.auto_reply_guilds));
+      continue;
+    }
+
     // Restart bots that have been unhealthy for more than 2 reload cycles.
     // discord.js retries reconnection on its own for most transient errors, but
-    // fatal close codes (e.g. 4014 Disallowed Intents) leave the client in a
-    // permanent error state. We give it 2× the reload interval before forcing
-    // a full stop+start so transient reconnects aren't interrupted.
+    // a non-permanent close code can still wedge the client. We give it 2× the
+    // reload interval before forcing a full stop+start so transient reconnects
+    // aren't interrupted.
     const unhealthyMs = RELOAD_INTERVAL_SEC * 2 * 1000;
     if (live.unhealthySince !== null && !live.client.isReady() && Date.now() - live.unhealthySince > unhealthyMs) {
       logger.warn('discord-bot: bot has been unhealthy, forcing restart', { botId: row.id, unhealthySec: Math.round((Date.now() - live.unhealthySince) / 1000) });
@@ -1973,6 +2025,7 @@ export async function reloadDiscordBots(): Promise<void> {
 
 export async function restartBot(botId: string): Promise<void> {
   logger.info('discord-bot: manual restart', { botId });
+  permanentlyFailedBots.delete(botId); // manual restart re-attempts even after a permanent failure
   await stopBot(botId);
   const row = getDiscordBot(botId);
   if (row && row.enabled) {
