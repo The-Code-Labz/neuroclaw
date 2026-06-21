@@ -328,10 +328,14 @@ const PERMANENT_GATEWAY_CLOSE_CODES = new Set([
   4014, // Disallowed intent(s) — a privileged intent not enabled in the portal
 ]);
 
-// Bot ids that failed to log in for a reason a reload can't fix (invalid token /
-// disallowed intents). We stop auto-retrying these so the reload loop doesn't
-// re-login spin every cycle. Cleared by an explicit manual restart.
-const permanentlyFailedBots = new Set<string>();
+// Bots that failed to LOG IN for a reason a reload can't fix (invalid token /
+// disallowed intents). Maps bot id → the token that failed, so the reload loop
+// stops re-login spinning on the SAME token but auto-recovers the moment an
+// operator edits the token (a deliberate fix). An explicit manual restart also
+// clears it unconditionally. (Post-login gateway close-code failures like 4014
+// use a separate path in reload() that keeps the bot in `running` — see
+// PERMANENT_GATEWAY_CLOSE_CODES.)
+const permanentlyFailedBots = new Map<string, string>();
 
 function isPermanentLoginError(msg: string): boolean {
   return /invalid token|disallowed intent|tokeninvalid|disallowedintents/i.test(msg);
@@ -951,7 +955,9 @@ async function postAgentImages(
       if (img.url.startsWith('/')) {
         // Reject any traversal sequence (raw or percent-encoded) rather than
         // trying to sanitize it — only literal /uploads/ and /tmp/ paths pass.
-        if (img.url.includes('..') || /%2e/i.test(img.url)) {
+        // Match `..` only as a whole path segment (real traversal) — not `..`
+        // inside a filename like `report..final.pdf`, which is legitimate.
+        if (/(^|\/)\.\.(\/|$)/.test(img.url) || /%2e/i.test(img.url)) {
           throw new Error(`Rejected path with traversal sequence: ${img.url}`);
         }
         if (!img.url.startsWith('/uploads/') && !img.url.startsWith('/tmp/')) {
@@ -1432,7 +1438,9 @@ async function postAgentFiles(
       if (file.url.startsWith('/')) {
         // Guard: only literal /uploads/ and /tmp/ paths — reject any traversal
         // sequence (raw or percent-encoded) outright instead of sanitizing.
-        if (file.url.includes('..') || /%2e/i.test(file.url)) {
+        // Match `..` only as a whole path segment (real traversal) — not `..`
+        // inside a filename like `report..final.pdf`, which is legitimate.
+        if (/(^|\/)\.\.(\/|$)/.test(file.url) || /%2e/i.test(file.url)) {
           throw new Error(`Rejected path with traversal sequence: ${file.url}`);
         }
         if (!file.url.startsWith('/uploads/') && !file.url.startsWith('/tmp/')) {
@@ -1465,7 +1473,15 @@ async function postAgentFiles(
 
 async function startBot(row: DiscordBotRow): Promise<void> {
   if (running.has(row.id)) return;          // already running
-  if (permanentlyFailedBots.has(row.id)) return; // gave up earlier — needs a manual restart
+  // Skip a bot that previously failed permanently — but ONLY while its token is
+  // unchanged. If the operator edited the token (a deliberate fix), drop the
+  // record and re-attempt with the new token instead of dead-ending until a
+  // manual restart.
+  const failedToken = permanentlyFailedBots.get(row.id);
+  if (failedToken !== undefined) {
+    if (failedToken === row.token) return; // same bad token — still hopeless, don't spin
+    permanentlyFailedBots.delete(row.id);  // token changed — give the new one a chance
+  }
   if (!row.enabled || !row.token) {
     updateDiscordBot(row.id, { status: 'disabled' });
     return;
@@ -1670,7 +1686,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     if (isPermanentLoginError(msg)) {
       // Invalid token / disallowed intents recur on every retry — stop the
       // reload loop from re-login spinning. Cleared by a manual restart.
-      permanentlyFailedBots.add(row.id);
+      permanentlyFailedBots.set(row.id, row.token ?? '');
       logger.error('discord-bot: permanent login failure — not auto-retrying; fix token/intents then restart the bot', { botId: row.id, name: row.name });
     }
     updateDiscordBot(row.id, { status: 'error', status_detail: msg.slice(0, 240) });
