@@ -289,6 +289,14 @@ export const config = {
       uploadsTtlHours:     parseInt(process.env.UPLOADS_TTL_HOURS ?? '336', 10),  // 14 days; 0 = off
     };
   },
+  get uploads() {
+    return {
+      // Kill switch — false reverts both surfaces to ephemeral (no persistence).
+      persistEnabled:  (process.env.UPLOADS_PERSIST_ENABLED ?? 'true').toLowerCase() !== 'false',
+      sessionMaxBytes: parseInt(process.env.UPLOADS_SESSION_MAX_MB ?? '256', 10) * 1024 * 1024,
+      perFileMaxBytes: parseInt(process.env.UPLOAD_PER_FILE_MAX_MB ?? '50', 10) * 1024 * 1024,
+    };
+  },
   get codex() {
     const raw = (process.env.CODEX_BACKEND ?? 'cli').trim().toLowerCase();
     // 'cli' = legacy `codex exec` (default, safe). 'app-server' = persistent

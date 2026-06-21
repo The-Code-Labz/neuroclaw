@@ -499,6 +499,28 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_attachments_session_hash ON chat_attachments(session_id, content_hash);
   `);
+
+  // Universal inbound-upload manifest — one row per persisted upload (any type)
+  // from Discord or the web GUI. The bytes live as a file in the per-session
+  // workspace (rel_path); this table is the queryable index. See session-uploads.ts.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS session_uploads (
+      id            TEXT PRIMARY KEY,
+      session_id    TEXT NOT NULL,
+      agent_id      TEXT,
+      source        TEXT NOT NULL,
+      name          TEXT NOT NULL,
+      mime          TEXT,
+      size          INTEGER NOT NULL,
+      kind          TEXT NOT NULL,
+      rel_path      TEXT,
+      content_hash  TEXT,
+      processed     TEXT,
+      created_at    INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_session_uploads_session ON session_uploads(session_id, created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_session_uploads_hash ON session_uploads(session_id, content_hash);
+  `);
   logger.info('Database schema initialized');
 }
 
@@ -4740,5 +4762,69 @@ export function pruneChatAttachments(maxAgeMs: number): number {
 
 export function deleteChatAttachmentsBySession(sessionId: string): number {
   const r = getDb().prepare('DELETE FROM chat_attachments WHERE session_id = ?').run(sessionId);
+  return r.changes ?? 0;
+}
+
+// ── session_uploads: universal inbound-upload manifest (see session-uploads.ts) ──
+
+export interface SessionUploadRow {
+  id:           string;
+  session_id:   string;
+  agent_id:     string | null;
+  source:       string;
+  name:         string;
+  mime:         string | null;
+  size:         number;
+  kind:         string;
+  rel_path:     string | null;
+  content_hash: string | null;
+  processed:    string | null;   // JSON
+  created_at:   number;
+}
+
+export function insertSessionUpload(rec: {
+  id: string; sessionId: string; agentId: string | null; source: string;
+  name: string; mime: string | null; size: number; kind: string;
+  relPath: string | null; contentHash: string | null; processed: string | null; createdAt: number;
+}): void {
+  getDb().prepare(
+    `INSERT INTO session_uploads
+       (id, session_id, agent_id, source, name, mime, size, kind, rel_path, content_hash, processed, created_at)
+     VALUES
+       (@id, @sessionId, @agentId, @source, @name, @mime, @size, @kind, @relPath, @contentHash, @processed, @createdAt)`
+  ).run(rec);
+}
+
+export function getSessionUploads(sessionId: string): SessionUploadRow[] {
+  return getDb()
+    .prepare('SELECT * FROM session_uploads WHERE session_id = ? ORDER BY created_at ASC')
+    .all(sessionId) as SessionUploadRow[];
+}
+
+export function getSessionUpload(sessionId: string, id: string): SessionUploadRow | undefined {
+  return getDb()
+    .prepare('SELECT * FROM session_uploads WHERE session_id = ? AND id = ?')
+    .get(sessionId, id) as SessionUploadRow | undefined;
+}
+
+export function getSessionUploadByHash(sessionId: string, hash: string): SessionUploadRow | undefined {
+  return getDb()
+    .prepare('SELECT * FROM session_uploads WHERE session_id = ? AND content_hash = ?')
+    .get(sessionId, hash) as SessionUploadRow | undefined;
+}
+
+export function updateSessionUploadProcessed(id: string, processedJson: string): void {
+  getDb().prepare('UPDATE session_uploads SET processed = ? WHERE id = ?').run(processedJson, id);
+}
+
+export function sumSessionUploadBytes(sessionId: string): number {
+  const r = getDb()
+    .prepare('SELECT COALESCE(SUM(size), 0) AS total FROM session_uploads WHERE session_id = ? AND rel_path IS NOT NULL')
+    .get(sessionId) as { total: number };
+  return r.total ?? 0;
+}
+
+export function deleteSessionUploadsBySession(sessionId: string): number {
+  const r = getDb().prepare('DELETE FROM session_uploads WHERE session_id = ?').run(sessionId);
   return r.changes ?? 0;
 }
