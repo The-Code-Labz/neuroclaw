@@ -55,14 +55,12 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
   if (provider !== 'voidai' && provider !== 'openrouter' && provider !== 'hermes') {
     logger.warn('vision-service: unknown vision provider, falling back to voidai/gpt-4o', { provider });
   }
-  // Per-provider model resolution (three-way). The hermes branch MUST use its
-  // own model — falling through to config.vision.model (gpt-4o) would send a
-  // non-existent model to xAI.
+  // Per-provider model resolution. Hermes (grok via the xAI proxy) uses its own
+  // model — used for the allowlist agents whose images Gemini refuses. Everything
+  // else describes via OpenRouter/Gemini, the universal describer.
   const model =
     opts.model ??
-    (provider === 'openrouter' ? config.vision.openrouterModel :
-     provider === 'hermes'     ? config.vision.hermesModel      :
-                                 config.vision.model);
+    (provider === 'hermes' ? config.vision.hermesModel : config.vision.openrouterModel);
   const startedAt = Date.now();
   // Build the user-side instruction. If we know the user's actual question,
   // pass it through so the describer prioritizes the right aspects (e.g.
