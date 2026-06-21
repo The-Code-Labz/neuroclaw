@@ -19,7 +19,7 @@ import os from 'os';
 import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { getSessionById } from '../db';
+import { getSessionById, deleteSessionUploadsBySession } from '../db';
 
 /** Restrict an id to a safe path segment. Prevents `../` traversal and unsafe
  *  characters via crafted session/agent ids. Empty → the supplied fallback. */
@@ -73,6 +73,18 @@ export function workspaceEnv(dir: string): Record<string, string> {
   return { WORKSPACE_DIR: dir };
 }
 
+/** Session-shared inbound-uploads dir: `<root>/<sessionId>/_uploads/`. Created on
+ *  demand; never the repo root (same fallbacks as resolveWorkspace). `_uploads`
+ *  is a reserved session segment — real agent ids are UUIDs and never collide. */
+export function sessionUploadsDir(sessionId: string | null | undefined): string {
+  const ses = sanitizeId(sessionId, '_shared');
+  const dir = path.join(workspaceRoot(), ses, '_uploads');
+  if (tryMkdir(dir)) return dir;
+  const tmp = path.join(os.tmpdir(), 'neuroclaw-workspaces', ses, '_uploads');
+  if (tryMkdir(tmp)) return tmp;
+  return os.tmpdir();
+}
+
 // ── Cleanup / lifecycle ──────────────────────────────────────────────────────
 
 /** Remove a single session's workspace subtree (all its agents). Best-effort. */
@@ -82,6 +94,7 @@ export async function cleanupSession(sessionId: string): Promise<void> {
   const dir = path.join(workspaceRoot(), ses);
   try {
     await fsp.rm(dir, { recursive: true, force: true });
+    try { deleteSessionUploadsBySession(sessionId); } catch { /* non-fatal */ }
     logger.debug('workspace: cleaned session workspace', { sessionId, dir });
   } catch (err) {
     logger.warn('workspace: cleanupSession failed', { sessionId, error: (err as Error).message });
@@ -124,6 +137,7 @@ export async function sweepOrphans(opts?: { maxPerRun?: number }): Promise<numbe
     if (orphaned || aged) {
       try {
         await fsp.rm(sesDir, { recursive: true, force: true });
+        try { deleteSessionUploadsBySession(ent.name); } catch { /* non-fatal */ }
         removed++;
       } catch (err) {
         logger.warn('workspace: sweepOrphans rm failed', { dir: sesDir, error: (err as Error).message });
