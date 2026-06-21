@@ -1,5 +1,29 @@
 # CLAUDE.md
 
+# CRITICAL: MULTI-AGENT WORKTREE DISCIPLINE - READ THIS FIRST
+
+Multiple agents work this repo concurrently. The shared checkout at
+`/home/neuroclaw-v1` is the **stable `main` / deploy tree — do NOT do feature
+work, branch switches, or commits directly in it.** Editing it directly causes
+agents to clobber each other's branches and sweep each other's WIP into commits.
+
+**Before writing or committing code, work in your OWN git worktree:**
+
+```bash
+scripts/agent-worktree.sh new <your-task-name>   # creates /home/nclaw-worktrees/<name> on branch agent/<name> off main
+cd /home/nclaw-worktrees/<your-task-name>         # node_modules + .env are symlinked; `npx tsc --noEmit` works
+# ... implement, commit on your agent/<name> branch ...
+scripts/agent-worktree.sh rm <your-task-name>     # after your branch is merged
+```
+
+Rules:
+- One worktree per agent/task. Never two agents in the same working directory.
+- `git add <specific files>` only — never `git add -A`/`git add .` (it sweeps other agents' WIP).
+- Leave `/home/neuroclaw-v1`'s branch on `main`. Don't `git checkout`/`switch` it.
+- `scripts/agent-worktree.sh list` shows who's where. There is no remote backup —
+  `origin` is hundreds of commits behind and push auth is broken — so local commits
+  + branches are the only copy. Don't force-update or delete branches you didn't create.
+
 # CRITICAL: ARCHON-FIRST RULE - READ THIS FIRST
   BEFORE doing ANYTHING else, when you see ANY task management scenario:
   1. STOP and check if Archon MCP server is available
