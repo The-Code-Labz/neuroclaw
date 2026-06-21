@@ -277,6 +277,9 @@ export interface RegisterInput {
   data:      string;
   /** Declared MIME (best-effort). Will be normalized / inferred. */
   mime?:     string;
+  /** Pre-written file on disk (e.g. the session-uploads workspace file). When
+   *  set, it is used as the record's disk_path and the internal mirror is skipped. */
+  diskPath?: string;
 }
 
 export interface RegisterResult {
@@ -370,6 +373,7 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     base64:    clean,
     createdAt: Date.now(),
     contentHash,
+    diskPath:  input.diskPath,
   };
 
   cacheRecord(rec);
@@ -379,7 +383,7 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
   try {
     upsertChatAttachment({
       id, sessionId: input.sessionId, contentHash, name: input.name,
-      mime, size, bytes: Buffer.from(clean, 'base64'), createdAt: rec.createdAt,
+      mime, size, bytes: Buffer.from(clean, 'base64'), diskPath: input.diskPath ?? null, createdAt: rec.createdAt,
     });
   } catch (err) {
     logger.warn('attachment-registry: durable persist failed', { id, error: (err as Error).message });
@@ -391,10 +395,15 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     isLarge: size >= LARGE_FILE_THRESHOLD,
   });
 
-  // Optional disk mirror — fire-and-forget, stores path back on the record.
-  void mirrorToDisk(rec).then(diskPath => {
-    if (diskPath) rec.diskPath = diskPath;
-  });
+  // Prefer a caller-supplied on-disk file (session-uploads workspace file); else
+  // fall back to the optional internal mirror.
+  if (input.diskPath) {
+    rec.diskPath = input.diskPath;
+  } else {
+    void mirrorToDisk(rec).then(diskPath => {
+      if (diskPath) rec.diskPath = diskPath;
+    });
+  }
 
   return { ok: true, descriptor: recordToDescriptor(rec) };
 }
