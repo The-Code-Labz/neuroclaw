@@ -64,7 +64,11 @@ import { braveSearch } from '../system/brave-search';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
+import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
+import { describeImage } from '../vision/vision-service';
+import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
+import { generateAbacusMedia } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
@@ -752,6 +756,160 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     },
   },
   {
+    name:        'abacus_image',
+    description: `Generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat.
+
+operation: "generate" (default, text→image), "edit" (transform input_image per the prompt), or "upscale" (increase input_image resolution). edit/upscale REQUIRE input_image (https URL or base64 data URL).
+
+Default model per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. Browse models at GET /api/models?provider=abacus (media_type=image). Images are saved to /uploads/chat/ and posted inline (chat bubble + Discord). Metered in Abacus compute points (returned as compute_points_used) — image gen is not free, so don't loop it.
+
+Requires ABACUS_API_KEY in .env.`,
+    schema: S.abacusImageSchema,
+    shape:  S.abacusImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.abacus.enabled) return { ok: false, error: 'ABACUS_API_KEY is not configured. Set it in .env to use Abacus media tools.' };
+
+      const operation = args.operation ?? 'generate';
+      if ((operation === 'edit' || operation === 'upscale') && !args.input_image?.trim()) {
+        return { ok: false, error: `operation "${operation}" requires input_image (an https URL or base64 data URL).` };
+      }
+      const defaults: Record<string, string> = { generate: 'flux_pro', edit: 'flux_kontext_edit', upscale: 'magnific' };
+      const model = (args.model ?? defaults[operation]).trim();
+
+      const imageConfig: Record<string, unknown> = {};
+      if (operation === 'generate') imageConfig.num_images = args.num_images ?? 1;
+      if (args.aspect_ratio?.trim()) imageConfig.aspect_ratio = args.aspect_ratio.trim();
+      if (args.resolution?.trim())   imageConfig.resolution   = args.resolution.trim();
+
+      let media: Awaited<ReturnType<typeof generateAbacusMedia>>;
+      try {
+        media = await generateAbacusMedia({
+          model, prompt, modalities: ['image'],
+          imageConfig,
+          inputImage: args.input_image?.trim() || undefined,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const sendTool = registry.find(t => t.name === 'send_image_to_user');
+      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+
+      const delivered: string[] = [];
+      for (const item of media.items) {
+        const res = await sendTool.handler(
+          item.base64
+            ? { base64: item.base64, mime_type: item.mime, alt: args.alt ?? prompt, caption: args.caption }
+            : { url: item.url, mime_type: item.mime, alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `abacus_image[${operation}] ${model}: ${delivered.length} img, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, operation, computePoints: media.computePoints });
+      if (delivered.length === 0) return { ok: false, error: 'Abacus produced media but delivery failed.' };
+      return {
+        ok: true,
+        model,
+        operation,
+        urls: delivered,
+        compute_points_used: media.computePoints,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'abacus_video',
+    description: `Generate a video using Abacus AI's video models (Sora, Veo, Kling, Runway, Luma, Seedance, etc.) and return a playable URL.
+
+Default model is sora. Pass input_image for image-to-video. Browse models at GET /api/models?provider=abacus (media_type=video). Returns the video URL (saved under /uploads/chat/ if Abacus returns inline bytes). Video is EXPENSIVE in Abacus compute points (returned as compute_points_used) and may take a while — generate sparingly.
+
+Requires ABACUS_API_KEY in .env.`,
+    schema: S.abacusVideoSchema,
+    shape:  S.abacusVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.abacus.enabled) return { ok: false, error: 'ABACUS_API_KEY is not configured. Set it in .env to use Abacus media tools.' };
+
+      const model = (args.model ?? 'sora').trim();
+      const imageConfig: Record<string, unknown> = {};
+      if (typeof args.duration === 'number') imageConfig.duration = args.duration;
+
+      let media: Awaited<ReturnType<typeof generateAbacusMedia>>;
+      try {
+        media = await generateAbacusMedia({
+          model, prompt, modalities: ['video'],
+          imageConfig: Object.keys(imageConfig).length ? imageConfig : undefined,
+          inputImage: args.input_image?.trim() || undefined,
+          timeoutMs: 300_000,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const item = media.items[0];
+      let videoUrl: string;
+      if (item.url) {
+        videoUrl = item.url;
+      } else {
+        // Inline bytes — persist under the served uploads dir.
+        const safeSession = (ctx.sessionId ?? 'orphan').replace(/[^a-zA-Z0-9._-]/g, '_');
+        const ext = item.mime.split('/')[1]?.replace('quicktime', 'mov') || 'mp4';
+        const filename = `${Date.now()}-${randomUUID()}.${ext}`;
+        const absDir = path.resolve(process.cwd(), 'uploads', 'chat', safeSession);
+        fs.mkdirSync(absDir, { recursive: true });
+        fs.writeFileSync(path.join(absDir, filename), Buffer.from(item.base64!, 'base64'));
+        videoUrl = `/uploads/chat/${safeSession}/${filename}`;
+      }
+      logHive('tool_result', `abacus_video ${model}: ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
+      return { ok: true, model, video_url: videoUrl, mime: item.mime, compute_points_used: media.computePoints };
+    },
+  },
+  {
+    name:        'abacus_speech',
+    description: `Synthesize speech (text-to-speech) using Abacus AI's audio models and return a playable .mp3/.wav URL.
+
+Default model is openai_tts. Others: elevenlabs, hume, gemini-2.5-flash-preview-tts. voice is model-specific (omit for default). Returns an absolute audio URL playable in a browser or Discord. Metered in Abacus compute points (returned as compute_points_used).
+
+Requires ABACUS_API_KEY in .env.`,
+    schema: S.abacusSpeechSchema,
+    shape:  S.abacusSpeechShape,
+    handler: async (args, ctx) => {
+      const text = (args.text ?? '').trim();
+      if (!text) return { ok: false, error: 'text is required' };
+      if (!config.abacus.enabled) return { ok: false, error: 'ABACUS_API_KEY is not configured. Set it in .env to use Abacus media tools.' };
+
+      const model  = (args.model ?? 'openai_tts').trim();
+      const format = (args.format ?? 'mp3').trim();
+      const audio: Record<string, unknown> = { format };
+      if (args.voice?.trim()) audio.voice = args.voice.trim();
+
+      let media: Awaited<ReturnType<typeof generateAbacusMedia>>;
+      try {
+        media = await generateAbacusMedia({ model, prompt: text, modalities: ['text', 'audio'], audio });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const item = media.items.find(i => i.mime.startsWith('audio/')) ?? media.items[0];
+      if (!item?.base64 && !item?.url) return { ok: false, error: 'Abacus returned no audio.' };
+      if (item.url) {
+        logHive('tool_result', `abacus_speech ${model}: url, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
+        return { ok: true, model, audio_url: item.url, compute_points_used: media.computePoints };
+      }
+      const tmpDir = path.resolve(process.cwd(), 'tmp', 'audio');
+      fs.mkdirSync(tmpDir, { recursive: true });
+      const ext = format === 'mp3' ? 'mp3' : format === 'wav' ? 'wav' : format;
+      const filename = `${randomUUID()}.${ext}`;
+      fs.writeFileSync(path.join(tmpDir, filename), Buffer.from(item.base64!, 'base64'));
+      const audioUrl = `${config.dashboard.publicUrl}/api/audio/file/${filename}`;
+      logHive('tool_result', `abacus_speech ${model}: ${media.computePoints} pts → ${filename}`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
+      return { ok: true, model, audio_url: audioUrl, compute_points_used: media.computePoints };
+    },
+  },
+  {
     name:        'assign_task_to_agent',
     core:        true,
     description: 'Create a task and assign it to a specific agent; optionally execute it immediately.',
@@ -1028,6 +1186,64 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     gate:        gateExec,
     handler: async (args, ctx) =>
       fsSearch({ pattern: args.pattern, path: args.path, max_results: args.max_results, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
+  },
+
+  // ── Session uploads (files the user sent from Discord / web GUI) ──────────
+  {
+    name:        'list_uploads',
+    core:        true,
+    description: 'List every file the user uploaded in this session (documents, images, audio, video, or other) — id, name, type, size, on-disk path, and any processing already done (parsed/transcribed/described). Use get_upload to open one, analyze_image to look at a picture, or get_attachment_parsed for a pre-parsed document.',
+    schema:      S.listUploadsSchema,
+    shape:       S.listUploadsShape,
+    handler: async (_args, ctx) => {
+      if (!ctx.sessionId) return { ok: true, count: 0, uploads: [] };
+      const ups = listUploads(ctx.sessionId).map(u => ({
+        id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size,
+        path: u.path, processed: u.processed,
+      }));
+      return { ok: true, count: ups.length, uploads: ups };
+    },
+  },
+  {
+    name:        'get_upload',
+    core:        true,
+    description: 'Get one uploaded file by its id (from list_uploads). Returns its on-disk path inside your workspace plus metadata — read it with fs_read or bash_run. Large/binary files are returned by path only (never inlined).',
+    schema:      S.getUploadSchema,
+    shape:       S.getUploadShape,
+    handler: async (args, ctx) => {
+      if (!ctx.sessionId) return { ok: false, error: 'no session context' };
+      const u = getUpload(ctx.sessionId, args.id);
+      if (!u) return { ok: false, error: `no upload with id ${args.id}` };
+      if (!u.path) return { ok: false, error: `upload was not stored: ${JSON.stringify(u.processed)}` };
+      return { ok: true, id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size, path: u.path, processed: u.processed };
+    },
+  },
+  {
+    name:        'analyze_image',
+    core:        true,
+    description: 'Look at an uploaded image and describe it. Pass an image upload id from list_uploads and an optional question to focus on. Returns a text description from the vision model and caches it on the upload.',
+    schema:      S.analyzeImageSchema,
+    shape:       S.analyzeImageShape,
+    handler: async (args, ctx) => {
+      if (!ctx.sessionId) return { ok: false, error: 'no session context' };
+      const u = getUpload(ctx.sessionId, args.id);
+      if (!u) return { ok: false, error: `no upload with id ${args.id}` };
+      if (u.kind !== 'image') return { ok: false, error: `upload ${args.id} is a ${u.kind}, not an image` };
+      if (!u.path) return { ok: false, error: 'image was not stored on disk' };
+      try {
+        const bytes = await fspUploads.readFile(u.path);
+        const mime  = u.mime || 'image/png';
+        const dataUri = `data:${mime};base64,${bytes.toString('base64')}`;
+        const desc = await describeImage(
+          { url: dataUri, mime_type: mime, name: u.name },
+          { userPrompt: args.question },
+        );
+        recordProcessing(ctx.sessionId, u.id, { vision_desc: desc });
+        return { ok: true, id: u.id, name: u.name, description: desc };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
   },
 
   // ── Discord channel setup (agent self-setup, OpenClaw-style) ─────────────
