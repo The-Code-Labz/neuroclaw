@@ -2498,11 +2498,26 @@ export interface MessageRecord {
  * agent_task, dashboard, cli, terminal, voice, discord, room. Omitting it
  * defaults to 'unknown', which cleanup treats as protected (fail-safe).
  */
-export function createSession(agentId: string, title?: string, source: string = 'unknown'): string {
+export function createSession(
+  agentId: string,
+  title?: string,
+  source: string = 'unknown',
+  titleSource?: 'default' | 'auto' | 'user',
+): string {
   const id = randomUUID();
+  // An explicit title is treated as user-set (so the auto-titler skips it) unless
+  // the caller overrides; an omitted title gets the placeholder + 'default' provenance,
+  // which makes it eligible for auto-titling.
+  const resolvedSource = titleSource ?? (title ? 'user' : 'default');
   getDb().prepare(`
-    INSERT INTO sessions (id, title, agent_id, source) VALUES (?, ?, ?, ?)
-  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, source);
+    INSERT INTO sessions (id, title, agent_id, source, title_source) VALUES (?, ?, ?, ?, ?)
+  `).run(
+    id,
+    title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
+    agentId,
+    source,
+    resolvedSource,
+  );
   return id;
 }
 
@@ -2588,8 +2603,10 @@ export function getSessionMessages(sessionId: string): MessageRecord[] {
     .all(resolved) as MessageRecord[];
 }
 
-export function updateSessionTitle(sessionId: string, title: string): void {
-  getDb().prepare(`UPDATE sessions SET title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(title, sessionId);
+export function updateSessionTitle(sessionId: string, title: string, source: 'auto' | 'user' = 'user'): void {
+  getDb().prepare(
+    `UPDATE sessions SET title = ?, title_source = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(title, source, sessionId);
 }
 
 export function deleteSession(sessionId: string): void {
