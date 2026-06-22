@@ -2799,6 +2799,14 @@ export function saveMessage(
   database.prepare(`
     UPDATE sessions SET message_count = message_count + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?
   `).run(sessionId);
+  // Auto-title hook. Dynamic import avoids a static db→session-namer→db cycle.
+  // The namer is fully guarded (provenance + >=2 msgs + user-facing source) and
+  // fire-and-forget; failures never affect the message write.
+  if (role === 'assistant') {
+    void import('./system/session-namer')
+      .then(m => m.maybeGenerateSessionTitle(sessionId))
+      .catch(() => { /* namer module load failed — ignore */ });
+  }
 }
 
 export function deleteLastUserMessage(sessionId: string, agentId?: string): void {

@@ -79,7 +79,6 @@ import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
 import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
-import { maybeGenerateSessionTitle } from '../system/session-namer';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
 import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
@@ -4735,10 +4734,6 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         heartbeatStop();
         clearTurn(sessionId, runId);
         if (toolRelay) clearRelayDispatch(sessionId);
-        // New session? Kick off a best-effort auto-title after the first exchange.
-        if (!body.sessionId) {
-          maybeGenerateSessionTitle(sessionId);
-        }
       }); // end sessionQueueManager.enqueue
     });
   });
