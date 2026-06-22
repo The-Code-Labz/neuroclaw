@@ -5,7 +5,7 @@ import { streamSSE } from 'hono/streaming';
 import {
   getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
-  getSessions, getSessionsWithPreviews, searchSessions, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions, setSessionChatMode,
+  getSessions, getSessionsWithPreviews, searchSessions, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions, setSessionChatMode, setSessionPinned, setSessionStatus,
   getAgentMessages, createAgentMessage, updateAgentMessageResponse,
   createCommsNote, getCommsNotes, deleteCommsNote, updateCommsNote,
   getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
@@ -1225,10 +1225,25 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.patch('/api/sessions/:id', async (c) => {
     const session = getSessionById(c.req.param('id'));
     if (!session) return c.json({ error: 'Session not found' }, 404);
-    let body: { title?: string };
+    // Always operate on the resolved internal id (getSessionById accepts external_id too).
+    const id = session.id;
+    let body: { title?: string; pinned?: unknown; status?: unknown };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
-    if (body.title) updateSessionTitle(c.req.param('id'), body.title.trim());
-    return c.json(getSessionById(c.req.param('id')));
+
+    if (body.title !== undefined) {
+      const t = String(body.title).trim();
+      if (!t) return c.json({ error: 'title must be non-empty' }, 400);
+      updateSessionTitle(id, t, 'user'); // manual rename: provenance becomes 'user'
+    }
+    if (body.pinned !== undefined) {
+      setSessionPinned(id, body.pinned === true || body.pinned === 1 || body.pinned === '1');
+    }
+    if (body.status !== undefined) {
+      const s = String(body.status);
+      if (s !== 'active' && s !== 'archived') return c.json({ error: "status must be 'active' or 'archived'" }, 400);
+      setSessionStatus(id, s);
+    }
+    return c.json(getSessionById(id));
   });
 
   app.delete('/api/sessions/:id', (c) => {
