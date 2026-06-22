@@ -1,32 +1,21 @@
 import { getBgClient } from '../agent/openai-client';
 import { getSessionById, getSessionMessages, updateSessionTitle } from '../db';
+import { config } from '../config';
 import { logger } from '../utils/logger';
 
-const TITLE_MODEL = 'gpt-4o-mini';
-
-const DEFAULT_TITLES = new Set([
-  'Dashboard Chat',
-  'Terminal',
-  'Neuro Room',
-]);
-
-function isDefaultTitle(title: string | null): boolean {
-  if (!title) return true;
-  if (DEFAULT_TITLES.has(title)) return true;
-  if (title.startsWith('Chat ') || title.startsWith('Discord ')) return true;
-  if (title.startsWith('Step ') || title.startsWith('Comms:')) return true;
-  if (title.startsWith('CLI Session')) return true;
-  if (title.startsWith('Spawn:')) return true;
-  if (title.startsWith('Voice')) return true;
-  if (title.startsWith('cron-')) return true;
-  if (title.startsWith('[sentinel]')) return true;
-  return false;
-}
+// Only sessions a human actually reads get auto-titled. Machinery sources
+// (comms/spawn/step/sentinel/cron/agent_task/unknown) are skipped so the titler
+// never burns background-model calls on the highest-volume internal population.
+const TITLEABLE_SOURCES = new Set(['dashboard', 'cli', 'terminal', 'voice', 'discord', 'room']);
 
 /**
- * Best-effort auto-title generator.
- * Reads the first user + assistant messages from a session, asks a cheap LLM
- * for a 3–6 word title, and updates the DB. Safe to fire-and-forget.
+ * Best-effort auto-title generator. Reads the first user + assistant messages,
+ * asks a cheap background model for a 3–6 word title, and stores it with
+ * title_source='auto'. Fire-and-forget — never throws.
+ *
+ * Guards (skipped when opts.force): the title is still system-generated
+ * (title_source === 'default'), the session has >= 2 messages (one user + one
+ * assistant), and its source is user-facing.
  */
 export async function maybeGenerateSessionTitle(
   sessionId: string,
@@ -35,15 +24,17 @@ export async function maybeGenerateSessionTitle(
   try {
     const session = getSessionById(sessionId);
     if (!session) return;
-    const title = session.title;
-    if (!opts?.force && !isDefaultTitle(title)) return;
+    if (!opts?.force) {
+      if (session.title_source !== 'default') return;                 // never clobber user/auto title
+      if ((session.message_count ?? 0) < 2) return;                   // need a real exchange
+      if (!TITLEABLE_SOURCES.has(session.source ?? 'unknown')) return; // user-facing sources only
+    }
 
     const messages = getSessionMessages(sessionId);
     const firstUser = messages.find((m) => m.role === 'user');
     const firstAssistant = messages.find((m) => m.role === 'assistant');
-    const userText = firstUser?.content?.slice(0, 500) ?? '';
+    const userText = firstUser?.content?.slice(0, 1500) ?? '';
     const assistantText = firstAssistant?.content?.slice(0, 500) ?? '';
-
     if (!userText) return;
 
     const prompt = `Generate a concise, descriptive chat title (3-6 words, no quotes, no punctuation at the end) based on this conversation:
@@ -54,9 +45,9 @@ Assistant: ${assistantText}
 
 Title:`;
 
-    const openai = getBgClient();
-    const completion = await openai.chat.completions.create({
-      model: TITLE_MODEL,
+    const model = config.voidai.decomposerModel ?? config.background.model;
+    const completion = await getBgClient().chat.completions.create({
+      model,
       messages: [{ role: 'user', content: prompt }],
       temperature: 0.3,
       max_tokens: 20,
@@ -70,16 +61,20 @@ Title:`;
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 120);
-
     if (clean.length < 2) return;
 
-    updateSessionTitle(sessionId, clean);
+    // Re-check provenance right before writing: a manual rename may have landed
+    // while the model call was in flight. Only overwrite a still-'default' title
+    // (skip when force — the caller explicitly wants a rewrite).
+    if (!opts?.force) {
+      const fresh = getSessionById(sessionId);
+      if (!fresh || fresh.title_source !== 'default') return;
+    }
+
+    updateSessionTitle(sessionId, clean, 'auto');
     logger.info('Auto-generated session title', { sessionId, title: clean });
   } catch (err) {
-    // Never throw — title generation is a best-effort enhancement
-    logger.warn('Session title generation failed', {
-      sessionId,
-      error: (err as Error).message,
-    });
+    // Never throw — title generation is a best-effort enhancement.
+    logger.warn('Session title generation failed', { sessionId, error: (err as Error).message });
   }
 }

@@ -960,6 +960,10 @@ function runMigrations(database: Database.Database): void {
   // perf: sessions list + per-session last-message preview (routes.ts /api/sessions)
   'CREATE INDEX IF NOT EXISTS idx_sessions_updated_at        ON sessions(updated_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_messages_session_created   ON messages(session_id, created_at DESC)',
+  // spec: session-naming — title provenance (default placeholder | auto-generated | user-set)
+  // and pin flag. title_source drives the auto-titler's "never clobber a manual rename" guard.
+  "ALTER TABLE sessions ADD COLUMN title_source TEXT DEFAULT 'default'",
+  'ALTER TABLE sessions ADD COLUMN pinned INTEGER DEFAULT 0',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2462,10 +2466,13 @@ export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cle
 export interface SessionRecord {
   id:            string;
   title:         string | null;
-  status:        string;
+  status:        string;          // 'active' | 'archived'
   agent_id:      string | null;
   message_count: number;
   external_id:   string | null;
+  source:        string | null;   // immutable origin classification (set at creation)
+  title_source:  string;          // 'default' | 'auto' | 'user'
+  pinned:        number;          // 0 | 1
   // v3.2: per-session turn budget override. null = use agent's budget.
   max_turns_override: number | null;
   // Per-session chat-mode override. null = inherit agent.chat_mode; 1 = force
@@ -2491,11 +2498,26 @@ export interface MessageRecord {
  * agent_task, dashboard, cli, terminal, voice, discord, room. Omitting it
  * defaults to 'unknown', which cleanup treats as protected (fail-safe).
  */
-export function createSession(agentId: string, title?: string, source: string = 'unknown'): string {
+export function createSession(
+  agentId: string,
+  title?: string,
+  source: string = 'unknown',
+  titleSource?: 'default' | 'auto' | 'user',
+): string {
   const id = randomUUID();
+  // An explicit title is treated as user-set (so the auto-titler skips it) unless
+  // the caller overrides; an omitted title gets the placeholder + 'default' provenance,
+  // which makes it eligible for auto-titling.
+  const resolvedSource = titleSource ?? (title ? 'user' : 'default');
   getDb().prepare(`
-    INSERT INTO sessions (id, title, agent_id, source) VALUES (?, ?, ?, ?)
-  `).run(id, title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, source);
+    INSERT INTO sessions (id, title, agent_id, source, title_source) VALUES (?, ?, ?, ?, ?)
+  `).run(
+    id,
+    title ?? `Chat ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
+    agentId,
+    source,
+    resolvedSource,
+  );
   return id;
 }
 
@@ -2513,10 +2535,24 @@ export function getOrCreateSessionByExternalId(externalId: string, agentId: stri
   const existing = db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(externalId) as { id: string } | undefined;
   if (existing) return existing.id;
   const id = randomUUID();
-  db.prepare(`
-    INSERT INTO sessions (id, title, agent_id, external_id, source) VALUES (?, ?, ?, ?, ?)
-  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId, source);
-  return id;
+  const titleSource = title ? 'user' : 'default';
+  try {
+    db.prepare(`
+      INSERT INTO sessions (id, title, agent_id, external_id, source, title_source) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
+      agentId, externalId, source, titleSource,
+    );
+    return id;
+  } catch (err) {
+    // A concurrent caller won the race and inserted this external_id first
+    // (UNIQUE idx_sessions_external). Re-select the existing row instead of
+    // creating a duplicate.
+    const winner = db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(externalId) as { id: string } | undefined;
+    if (winner) return winner.id;
+    throw err; // not a uniqueness conflict — surface it
+  }
 }
 
 export function getSessionById(id: string): SessionRecord | undefined {
@@ -2566,6 +2602,57 @@ export function getSessionsWithPreviews(limit = 100): Array<SessionRecord & { la
   }) as Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
 }
 
+export interface SearchSessionsOpts {
+  q?: string;
+  source?: string;
+  status?: string;
+  pinned?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export function searchSessions(opts: SearchSessionsOpts = {}): {
+  items: Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
+  total: number;
+  limit: number;
+  offset: number;
+} {
+  const db = getDb();
+  const limit  = Math.min(100, Math.max(1, opts.limit ?? 50));
+  const offset = Math.max(0, opts.offset ?? 0);
+
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.q) {
+    // Match title OR the most recent message content.
+    where.push(`(s.title LIKE ? OR EXISTS(SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.content LIKE ?))`);
+    params.push(`%${opts.q}%`, `%${opts.q}%`);
+  }
+  if (opts.source) { where.push('s.source = ?'); params.push(opts.source); }
+  if (opts.status) { where.push('s.status = ?'); params.push(opts.status); }
+  if (opts.pinned !== undefined) { where.push('s.pinned = ?'); params.push(opts.pinned ? 1 : 0); }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+  const total = (db.prepare(`SELECT COUNT(*) AS n FROM sessions s ${whereSql}`).get(...params) as { n: number }).n;
+
+  const rows = db.prepare(`
+    SELECT s.*,
+      (SELECT SUBSTR(content, 1, 101) FROM messages WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1) AS _raw_content,
+      (SELECT role              FROM messages WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1) AS last_role
+    FROM sessions s
+    ${whereSql}
+    ORDER BY s.updated_at DESC
+    LIMIT ? OFFSET ?
+  `).all(...params, limit, offset).map((row: unknown) => {
+    const r = row as SessionRecord & { _raw_content: string | null; last_role: string | null };
+    const raw = r._raw_content;
+    const { _raw_content: _, ...rest } = r;
+    return { ...rest, last_message: raw ? (raw.length > 100 ? raw.slice(0, 100) + '…' : raw) : null };
+  }) as Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
+
+  return { items: rows, total, limit, offset };
+}
+
 export function getSessionMessages(sessionId: string): MessageRecord[] {
   const db = getDb();
   // Resolve external_id (e.g. "s-1042") to the internal UUID before querying messages.
@@ -2581,8 +2668,34 @@ export function getSessionMessages(sessionId: string): MessageRecord[] {
     .all(resolved) as MessageRecord[];
 }
 
-export function updateSessionTitle(sessionId: string, title: string): void {
-  getDb().prepare(`UPDATE sessions SET title = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`).run(title, sessionId);
+export function updateSessionTitle(sessionId: string, title: string, source: 'auto' | 'user' = 'user'): void {
+  getDb().prepare(
+    `UPDATE sessions SET title = ?, title_source = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(title, source, sessionId);
+}
+
+export function setSessionPinned(sessionId: string, pinned: boolean): void {
+  getDb().prepare(
+    `UPDATE sessions SET pinned = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(pinned ? 1 : 0, sessionId);
+}
+
+export function setSessionStatus(sessionId: string, status: 'active' | 'archived'): void {
+  getDb().prepare(
+    `UPDATE sessions SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(status, sessionId);
+}
+
+/** Recompute message_count from ground truth (the messages table) and persist it.
+ *  Returns the recomputed count. Used by mergeSessions and available for any future
+ *  path that trims messages without deleting the session. */
+export function recalcMessageCount(sessionId: string): number {
+  const db = getDb();
+  const n = (db.prepare('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?').get(sessionId) as { n: number }).n;
+  db.prepare(
+    `UPDATE sessions SET message_count = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(n, sessionId);
+  return n;
 }
 
 export function deleteSession(sessionId: string): void {
@@ -2651,12 +2764,7 @@ export function mergeSessions(
     db.prepare(`DELETE FROM sessions WHERE id IN (${placeholders})`).run(...mergeSessionIds);
 
     // Recalculate message_count on the survivor from ground truth.
-    const countRow = db.prepare(
-      'SELECT COUNT(*) AS n FROM messages WHERE session_id = ?'
-    ).get(keepSessionId) as { n: number };
-    db.prepare(
-      `UPDATE sessions SET message_count = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`
-    ).run(countRow.n, keepSessionId);
+    recalcMessageCount(keepSessionId);
 
     // Stamp external_id on the survivor only if it does not already have one.
     if (externalId) {
@@ -2691,6 +2799,14 @@ export function saveMessage(
   database.prepare(`
     UPDATE sessions SET message_count = message_count + 1, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?
   `).run(sessionId);
+  // Auto-title hook. Dynamic import avoids a static db→session-namer→db cycle.
+  // The namer is fully guarded (provenance + >=2 msgs + user-facing source) and
+  // fire-and-forget; failures never affect the message write.
+  if (role === 'assistant') {
+    void import('./system/session-namer')
+      .then(m => m.maybeGenerateSessionTitle(sessionId))
+      .catch(() => { /* namer module load failed — ignore */ });
+  }
 }
 
 export function deleteLastUserMessage(sessionId: string, agentId?: string): void {

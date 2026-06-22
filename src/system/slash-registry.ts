@@ -1,6 +1,6 @@
 import { stopStream } from './stream-control';
 import { clearHistory } from '../agent/alfred';
-import { getDb, getAgentByName } from '../db';
+import { getDb, getAgentByName, updateSessionTitle, setSessionPinned, setSessionStatus, getSessionById } from '../db';
 
 export type Surface = 'cli' | 'dashboard' | 'discord';
 
@@ -150,5 +150,33 @@ registerBuiltin('agent', {
     const agent = getAgentByName(args);
     if (!agent || agent.status !== 'active') { await ctx.reply(`// no active agent named '${args}'`); return; }
     await ctx.reply(`// agent found: ${agent.name} — select it in the chat sidebar`);
+  },
+});
+
+registerBuiltin('rename', {
+  description: 'Rename this session: /rename <new title>',
+  handler: async (ctx, args) => {
+    const title = args.trim();
+    if (!title) { await ctx.reply('// usage: /rename <new title>'); return; }
+    updateSessionTitle(ctx.sessionId, title.slice(0, 120), 'user');
+    await ctx.reply(`// session renamed: ${title.slice(0, 120)}`);
+  },
+});
+
+registerBuiltin('pin', {
+  description: 'Pin (or /pin off) this session so it is never auto-cleaned',
+  handler: async (ctx, args) => {
+    const off = args.trim().toLowerCase() === 'off';
+    setSessionPinned(ctx.sessionId, !off);
+    await ctx.reply(off ? '// session unpinned' : '// session pinned');
+  },
+});
+
+registerBuiltin('archive', {
+  description: 'Archive (or /archive off) this session',
+  handler: async (ctx, args) => {
+    const off = args.trim().toLowerCase() === 'off';
+    setSessionStatus(ctx.sessionId, off ? 'active' : 'archived');
+    await ctx.reply(off ? '// session unarchived' : '// session archived');
   },
 });

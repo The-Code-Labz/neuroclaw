@@ -961,8 +961,28 @@ const Chat = () => {
       await window.NC_LIVE.refresh();
     } catch (err) { alert('Failed: ' + err.message); }
   };
-  const railSessions = (SESSIONS || []).filter(s =>
-    !sessFilter || (s.title || '').toLowerCase().includes(sessFilter.toLowerCase()) || s.id.includes(sessFilter));
+  const patchSession = async (id, body) => {
+    await fetch('/api/sessions/' + id, {
+      method: 'PATCH', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    await window.NC_LIVE.refresh();
+  };
+  const onTogglePin = async (e, s) => {
+    e.stopPropagation();
+    try { await patchSession(s.id, { pinned: !s.pinned }); } catch (err) { alert('Failed: ' + err.message); }
+  };
+  const onToggleArchive = async (e, s) => {
+    e.stopPropagation();
+    try { await patchSession(s.id, { status: s.status === 'archived' ? 'active' : 'archived' }); }
+    catch (err) { alert('Failed: ' + err.message); }
+  };
+  const [showArchived, setShowArchived] = React.useState(false);
+  const railSessions = (SESSIONS || [])
+    .filter(s => showArchived ? true : s.status !== 'archived')
+    .filter(s => !sessFilter || (s.title || '').toLowerCase().includes(sessFilter.toLowerCase()) || s.id.includes(sessFilter))
+    .sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)); // pinned float to top
 
   return (
     <div className="chat-layout" style={{ height: 'var(--chat-h)', minHeight: 'var(--chat-min-h)' }}>
@@ -986,9 +1006,12 @@ const Chat = () => {
             }} style={{ padding: '4px 6px' }} title="New chat"><Icon name="plus" size={12}/></button>
           </div>
         </div>
-        <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--line-soft)' }}>
+        <div style={{ padding: '8px 10px', borderBottom: '1px solid var(--line-soft)', display: 'flex', flexDirection: 'column', gap: 6 }}>
           <input className="nc-input" placeholder="filter sessions…" value={sessFilter}
                  onChange={e => setSessFilter(e.target.value)} style={{ width: '100%', fontSize: 11 }}/>
+          <label className="mono muted" style={{ fontSize: 10, display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+            <input type="checkbox" checked={showArchived} onChange={e => setShowArchived(e.target.checked)}/> show archived
+          </label>
         </div>
         <div style={{ flex: 1, overflow: 'auto' }}>
           {railSessions.map(s => (
@@ -1009,6 +1032,8 @@ const Chat = () => {
                   {s.msgs != null && <span className="neonc">{s.msgs} msgs</span>}
                 </span>
                 <span className="chat-sess-actions" style={{ display: 'flex', gap: 4 }}>
+                  <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 5px', color: s.pinned ? 'var(--accent)' : undefined }} onClick={e => onTogglePin(e, s)} title={s.pinned ? 'Unpin' : 'Pin'}>{s.pinned ? 'pinned' : 'pin'}</button>
+                  <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 5px' }} onClick={e => onToggleArchive(e, s)} title={s.status === 'archived' ? 'Unarchive' : 'Archive'}>{s.status === 'archived' ? 'unarch' : 'arch'}</button>
                   <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 5px' }} onClick={e => onRenameSession(e, s)} title="Rename">ren</button>
                   <button className="nc-btn ghost" style={{ fontSize: 9, padding: '2px 5px', color: 'var(--danger)' }} onClick={e => onDeleteSession(e, s)} title="Delete">del</button>
                 </span>

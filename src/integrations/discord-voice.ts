@@ -338,7 +338,7 @@ class VoiceSession {
 
     // 2. Get or create per-user voice session (isolated from text-channel history)
     const externalId = `discord-voice::${this.botId}::${this.guildId}::${userId}`;
-    const sessionId  = getOrCreateSessionByExternalId(externalId, this.agentId, `Voice ${userId}`, 'voice');
+    const sessionId  = getOrCreateSessionByExternalId(externalId, this.agentId, undefined, 'voice');
 
     // 3. Resolve voice config once so all per-sentence TTS calls use the same settings.
     const agent = getAgentById(this.agentId);
