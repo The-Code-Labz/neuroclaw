@@ -5,7 +5,7 @@ import { streamSSE } from 'hono/streaming';
 import {
   getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
-  getSessions, getSessionsWithPreviews, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions, setSessionChatMode,
+  getSessions, getSessionsWithPreviews, searchSessions, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions, setSessionChatMode,
   getAgentMessages, createAgentMessage, updateAgentMessageResponse,
   createCommsNote, getCommsNotes, deleteCommsNote, updateCommsNote,
   getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
@@ -1193,6 +1193,21 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Sessions / Messages ──────────────────────────────────────────────────
   app.get('/api/sessions', (c) => {
     return c.json(getSessionsWithPreviews(100));
+  });
+
+  app.get('/api/sessions/search', (c) => {
+    const q       = c.req.query('q')?.trim() || undefined;
+    const source  = c.req.query('source')?.trim() || undefined;
+    const status  = c.req.query('status')?.trim() || undefined;
+    const pinnedQ = c.req.query('pinned');
+    const pinned  = pinnedQ === undefined ? undefined : pinnedQ === '1' || pinnedQ === 'true';
+    const limit   = c.req.query('limit')  ? parseInt(c.req.query('limit')!, 10)  : undefined;
+    const offset  = c.req.query('offset') ? parseInt(c.req.query('offset')!, 10) : undefined;
+    return c.json(searchSessions({
+      q, source, status, pinned,
+      limit:  Number.isFinite(limit as number)  ? limit  : undefined,
+      offset: Number.isFinite(offset as number) ? offset : undefined,
+    }));
   });
 
   app.get('/api/sessions/:id', (c) => {
