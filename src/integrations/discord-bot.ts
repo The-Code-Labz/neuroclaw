@@ -1075,7 +1075,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
       const slashSessionId = getOrCreateSessionByExternalId(
         slashExtId,
         slashAgentId,
-        `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
+        undefined,
         'discord',
       );
       const handled = await dispatchSlash(text, {
@@ -1213,7 +1213,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   const sessionId = getOrCreateSessionByExternalId(
     extId,
     agentId,
-    `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
+    undefined,
     'discord',
   );
 
@@ -1609,7 +1609,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     const sessionId = getOrCreateSessionByExternalId(
       extId,
       agentId,
-      `Discord #${interaction.channelId ?? 'dm'} (${interaction.user.username ?? interaction.user.id})`,
+      undefined,
       'discord',
     );
     dispatchSlash(`/${interaction.commandName}`, {
