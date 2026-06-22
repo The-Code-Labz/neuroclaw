@@ -960,6 +960,10 @@ function runMigrations(database: Database.Database): void {
   // perf: sessions list + per-session last-message preview (routes.ts /api/sessions)
   'CREATE INDEX IF NOT EXISTS idx_sessions_updated_at        ON sessions(updated_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_messages_session_created   ON messages(session_id, created_at DESC)',
+  // spec: session-naming — title provenance (default placeholder | auto-generated | user-set)
+  // and pin flag. title_source drives the auto-titler's "never clobber a manual rename" guard.
+  "ALTER TABLE sessions ADD COLUMN title_source TEXT DEFAULT 'default'",
+  'ALTER TABLE sessions ADD COLUMN pinned INTEGER DEFAULT 0',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2462,10 +2466,13 @@ export function deleteAgentHard(id: string): { ok: boolean; reason?: string; cle
 export interface SessionRecord {
   id:            string;
   title:         string | null;
-  status:        string;
+  status:        string;          // 'active' | 'archived'
   agent_id:      string | null;
   message_count: number;
   external_id:   string | null;
+  source:        string | null;   // immutable origin classification (set at creation)
+  title_source:  string;          // 'default' | 'auto' | 'user'
+  pinned:        number;          // 0 | 1
   // v3.2: per-session turn budget override. null = use agent's budget.
   max_turns_override: number | null;
   // Per-session chat-mode override. null = inherit agent.chat_mode; 1 = force
