@@ -2535,10 +2535,24 @@ export function getOrCreateSessionByExternalId(externalId: string, agentId: stri
   const existing = db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(externalId) as { id: string } | undefined;
   if (existing) return existing.id;
   const id = randomUUID();
-  db.prepare(`
-    INSERT INTO sessions (id, title, agent_id, external_id, source) VALUES (?, ?, ?, ?, ?)
-  `).run(id, title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`, agentId, externalId, source);
-  return id;
+  const titleSource = title ? 'user' : 'default';
+  try {
+    db.prepare(`
+      INSERT INTO sessions (id, title, agent_id, external_id, source, title_source) VALUES (?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      title ?? `Discord ${new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })}`,
+      agentId, externalId, source, titleSource,
+    );
+    return id;
+  } catch (err) {
+    // A concurrent caller won the race and inserted this external_id first
+    // (UNIQUE idx_sessions_external). Re-select the existing row instead of
+    // creating a duplicate.
+    const winner = db.prepare('SELECT id FROM sessions WHERE external_id = ?').get(externalId) as { id: string } | undefined;
+    if (winner) return winner.id;
+    throw err; // not a uniqueness conflict — surface it
+  }
 }
 
 export function getSessionById(id: string): SessionRecord | undefined {
