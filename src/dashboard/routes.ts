@@ -5,7 +5,7 @@ import { streamSSE } from 'hono/streaming';
 import {
   getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
-  getSessions, getSessionsWithPreviews, searchSessions, getSessionById, getSessionMessages, updateSessionTitle, deleteSession, mergeSessions, setSessionChatMode, setSessionPinned, setSessionStatus,
+  getSessions, getSessionsWithPreviews, searchSessions, getSessionById, getSessionMessages, updateSessionTitle, mergeSessions, setSessionChatMode, setSessionPinned, setSessionStatus,
   getAgentMessages, createAgentMessage, updateAgentMessageResponse,
   createCommsNote, getCommsNotes, deleteCommsNote, updateCommsNote,
   getAgentUserMessages, getAgentUserMessageById, markAgentUserMessageRead, markAgentUserMessageDismissed, getUnreadAgentUserMessageCount, createAgentUserMessage,
@@ -37,7 +37,7 @@ import {
 import { listImportSessions, getImportSession } from '../db';
 import { getTasks, createTask, updateTask, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
-import { chatStream, orchestrateMultiAgent, resolveAgent, type MetaEvent } from '../agent/alfred';
+import { chatStream, orchestrateMultiAgent, resolveAgent, clearHistory, type MetaEvent } from '../agent/alfred';
 import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } from '../system/relay';
 import { registerStream, clearStream, stopStream } from '../system/stream-control';
 import { startHeartbeat } from '../agent/heartbeat';
@@ -78,7 +78,7 @@ import { startAutonomousLoop, stopAutonomousLoop, getAutonomousStatus } from '..
 import { runHeartbeats, pingAgent } from '../system/heartbeat';
 import { getSentinelStatus, runSentinelScan, getActiveSentinelEscalations } from '../system/sentinel';
 import { runStephanieAnalysis, getStephanieStatus } from '../system/stephanie';
-import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats } from '../system/session-cleanup';
+import { getSessionCleanupStatus, cleanupStaleSessions, getSessionStats, deleteSessionWithRelated } from '../system/session-cleanup';
 import { performBackup, listBackups, getBackupStatus } from '../system/db-backup';
 import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
@@ -1249,7 +1249,12 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.delete('/api/sessions/:id', (c) => {
     const session = getSessionById(c.req.param('id'));
     if (!session) return c.json({ error: 'Session not found' }, 404);
-    deleteSession(c.req.param('id'));
+    const id = session.id;
+    // Safe delete: deletes transient rows, detaches analytics/spend/memories,
+    // and nullifies runs/tasks/hive_mind/agent_messages (no orphans).
+    deleteSessionWithRelated(id);
+    // Drop in-memory per-agent histories for this session (both planes).
+    clearHistory(id);
     return c.json({ ok: true });
   });
 
