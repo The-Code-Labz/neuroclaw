@@ -2588,6 +2588,57 @@ export function getSessionsWithPreviews(limit = 100): Array<SessionRecord & { la
   }) as Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
 }
 
+export interface SearchSessionsOpts {
+  q?: string;
+  source?: string;
+  status?: string;
+  pinned?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export function searchSessions(opts: SearchSessionsOpts = {}): {
+  items: Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
+  total: number;
+  limit: number;
+  offset: number;
+} {
+  const db = getDb();
+  const limit  = Math.min(100, Math.max(1, opts.limit ?? 50));
+  const offset = Math.max(0, opts.offset ?? 0);
+
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.q) {
+    // Match title OR the most recent message content.
+    where.push(`(s.title LIKE ? OR EXISTS(SELECT 1 FROM messages m WHERE m.session_id = s.id AND m.content LIKE ?))`);
+    params.push(`%${opts.q}%`, `%${opts.q}%`);
+  }
+  if (opts.source) { where.push('s.source = ?'); params.push(opts.source); }
+  if (opts.status) { where.push('s.status = ?'); params.push(opts.status); }
+  if (opts.pinned !== undefined) { where.push('s.pinned = ?'); params.push(opts.pinned ? 1 : 0); }
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+
+  const total = (db.prepare(`SELECT COUNT(*) AS n FROM sessions s ${whereSql}`).get(...params) as { n: number }).n;
+
+  const rows = db.prepare(`
+    SELECT s.*,
+      (SELECT SUBSTR(content, 1, 101) FROM messages WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1) AS _raw_content,
+      (SELECT role              FROM messages WHERE session_id = s.id ORDER BY created_at DESC LIMIT 1) AS last_role
+    FROM sessions s
+    ${whereSql}
+    ORDER BY s.updated_at DESC
+    LIMIT ? OFFSET ?
+  `).all(...params, limit, offset).map((row: unknown) => {
+    const r = row as SessionRecord & { _raw_content: string | null; last_role: string | null };
+    const raw = r._raw_content;
+    const { _raw_content: _, ...rest } = r;
+    return { ...rest, last_message: raw ? (raw.length > 100 ? raw.slice(0, 100) + '…' : raw) : null };
+  }) as Array<SessionRecord & { last_message: string | null; last_role: string | null }>;
+
+  return { items: rows, total, limit, offset };
+}
+
 export function getSessionMessages(sessionId: string): MessageRecord[] {
   const db = getDb();
   // Resolve external_id (e.g. "s-1042") to the internal UUID before querying messages.
