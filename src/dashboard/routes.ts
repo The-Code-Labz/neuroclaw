@@ -4282,7 +4282,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const resolved = await resolveAgent(rawMessage || (documents.length > 0 ? '(document)' : '(image)'), body.agentId);
     const { agent } = resolved;
     let { message } = resolved;
-    const sessionId    = body.sessionId ?? createSession(agent.id, 'Dashboard Chat', 'dashboard');
+    const sessionId    = body.sessionId ?? createSession(agent.id, undefined, 'dashboard');
     // Per-session chat-mode override (wins over the agent default in chatStream).
     if (body.chatMode !== undefined) setSessionChatMode(sessionId, body.chatMode);
     const systemPrompt = agent.system_prompt ?? 'You are a helpful AI assistant.';
