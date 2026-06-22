@@ -1,7 +1,7 @@
 # Native Supabase Knowledge Base — Archon RAG replacement
 
 **Date:** 2026-06-22
-**Status:** Design approved, pending spec review
+**Status:** Design approved + peer-reviewed (A.S.A.G.I, all findings folded in), pending final spec review
 **Branch:** `agent/native-kb-supabase`
 **Supersedes:** the **knowledge-base portion** of `.planning/phases/001-supabase-memory-rag/001-SPEC.md` (2026-06-04, never implemented). The memory-migration portion of 001 is explicitly **deferred** (see Relationship to 001 below).
 
@@ -25,59 +25,72 @@ similarity blended with an FTS5 lexical pass (`src/memory/`). The retrieval
 machinery Archon's RAG provides already exists — it's just pointed at
 conversation memories, not crawled docs. This work adds a **document/source KB
 layer** plus a **crawl→chunk→embed→index pipeline**, and reuses the existing
-embeddings infrastructure.
+embeddings + job-queue + MCP-client infrastructure rather than building new plumbing.
+
+**Reused infrastructure (confirmed against live code):**
+- `src/memory/embeddings.ts` — `embedText()`, `text-embedding-3-small`/1536, OpenRouter fallback.
+- `src/system/job-worker.ts:469` `_runEmbeddingJob` — already does the exact embed-then-`UPDATE … SET embedding` shape, returns `{ok:false, reason:'embedder_disabled'}` when embedder is null. We **extend** it, not duplicate it.
+- `src/mcp/mcp-client.ts` — `callTool()` over StreamableHTTP (+SSE fallback). crawl4ai is reached through this, not raw `fetch()`.
+- `openai-client.ts` lazy-client rule — Supabase client mirrors it (no module-scope construction).
 
 ## Decisions (locked)
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| Datastore | **Supabase pgvector**, in Archon's existing Supabase project | One Supabase; lets us import Archon's data server-side; gives real ANN search. |
-| KB tables | **Fresh `kb_sources` / `kb_pages` / `kb_code_examples`** (we own the schema) | Clean schema we control with HNSW + hybrid search; per 001 spec design. |
-| Existing crawl data | **One-time `INSERT…SELECT` import** `archon_* → kb_*` | Keep everything Archon already crawled; embeddings are same model/dims, so vectors copy directly. No re-crawl, no re-embed cost. |
-| Memory system | **`memory_index` stays SQLite, untouched** | Conversation memory is a separate concern; migrating 17k irreplaceable rows is out of scope and higher-risk. |
-| Connection | **`@supabase/supabase-js` + our own `match_*` RPCs** | pgvector `<=>` + HNSW via RPC; service-role key. |
-| Ingestion | **crawl4ai sidecar (port 7105) → chunk → embed → `kb_pages`**, async embed via existing **`job_queue`** | Reuse the working job queue; do NOT take on Inngest Phase 2 (blocked + out of scope). |
+| Datastore | **Supabase pgvector**, in Archon's existing Supabase project | One Supabase; lets us import Archon's data server-side; real ANN search. |
+| KB tables | **Fresh `kb_sources` / `kb_pages` / `kb_code_examples`** (we own the schema) | Clean schema with HNSW + hybrid search; per 001 spec design. |
+| Existing crawl data | **One-time `INSERT…SELECT` import** `archon_* → kb_*` | Keep everything Archon crawled; same model/dims → vectors copy directly. No re-crawl/re-embed. |
+| Memory system | **`memory_index` stays SQLite, untouched** | Separate concern; migrating 17k irreplaceable rows is out of scope/higher-risk. |
+| Connection | **`@supabase/supabase-js` (new dep) + our own `match_*` RPCs** | pgvector `<=>` + HNSW via RPC; service-role key. |
+| Async embed | **Reuse the existing `embedding_generate` job** (extended with a `target`), **NOT** a new `kb_embed` type | A new job type would need the TS union **and both SQL CHECK constraints** (`db.ts:376`, `db.ts:1123`) **and** a new worker case; reusing `embedding_generate` needs none of that. |
+| Crawl transport | **crawl4ai via `src/mcp/mcp-client.ts` `callTool('http://127.0.0.1:7105/mcp', …)`** | The sidecar is a Streamable-HTTP **MCP** server, not REST. Result markdown is unwrapped from the MCP `content[].text` envelope. |
 | Capabilities | doc search + code-example search + list sources + crawl-ingest + raw-text-ingest | User selected "all of the above." |
 | Cutover | **Full decommission** of Archon after verification | User goal: "don't need Archon." |
 
 ## Relationship to 001 spec
 
-`.planning/phases/001-supabase-memory-rag/001-SPEC.md` bundled two things: (a) a
-full memory migration SQLite→Supabase, and (b) a KB layer. It was never built.
+`.planning/phases/001-supabase-memory-rag/001-SPEC.md` bundled (a) a full memory
+migration SQLite→Supabase and (b) a KB layer. Never built.
 
-- **This spec implements (b)** — the KB layer — adopting 001's fresh-table design
+- **This spec implements (b)** — adopting 001's fresh-table design
   (`kb_sources`/`kb_pages`/`kb_code_examples`, HNSW `m=16, ef_construction=64`,
-  tsvector hybrid search, `≤500-token` chunks).
-- **This spec defers (a)** — the memory migration. `memory_index` stays SQLite.
-  001 remains on record as the future home for that work if ever wanted.
+  tsvector hybrid, `≤500-token` chunks).
+- **This spec defers (a)** — `memory_index` stays SQLite.
 - **Divergence from 001's KB plan:** 001 drove the pipeline through new Inngest v4
-  functions (`kb_crawl`/`kb_embed`). This spec instead uses the **existing
-  `job_queue`** for async embedding, because Inngest Phase 2 is a separate,
-  currently-blocked undertaking. Tool names follow 001 (`crawl_and_index`,
-  `search_knowledge_base`, `index_content`) plus two additions for parity with
-  Archon (`search_code_examples`, `list_knowledge_sources`).
+  functions (`kb_crawl`/`kb_embed`). This spec uses the **existing `job_queue` +
+  `embedding_generate`** instead (Inngest Phase 2 is separate + currently blocked).
+
+## Prerequisites (must be done before implementation; verified during de-risk)
+
+1. **`npm install @supabase/supabase-js`** — absent from `package.json` today. Pin
+   the version, audit the transitive tree (pulls `@supabase/*` + `node-fetch`/`ws`),
+   and confirm `npx tsc --noEmit` still builds under the current Node.
+2. **`MEMORY_EMBEDDINGS_ENABLED=true`** — defaults to `false` (`config.ts:576`).
+   With it off, `embedText()` returns null and every KB embed no-ops, producing
+   **silently unsearchable** rows. Required for new ingests to work. Documented in
+   `.env.example`; enforced by the boot guard (Error handling).
+3. **`SUPABASE_URL` + `SUPABASE_SERVICE_KEY`** sourced from Archon's deployment
+   (`/home/lina/templates/Archon/compose/.env` or the live container env) into
+   NeuroClaw's `.env`.
 
 ## Architecture
 
 ### Boundaries
-Two cleanly separated systems after this work:
-
 - **`memory_index` (SQLite)** — unchanged. Conversation/episodic memory.
-- **Knowledge Base (Supabase, NEW)** — document/source RAG. NeuroClaw reads **and**
-  grows it. New code lives in `src/kb/`, mirroring `src/memory/`.
+- **Knowledge Base (Supabase, NEW)** — document/source RAG, read **and** grown by
+  NeuroClaw. New code in `src/kb/`, mirroring `src/memory/`.
 
 ### Supabase schema (new tables, in Archon's existing project)
 
-- **`kb_sources`** — source metadata: `source_id` (PK, e.g. domain/label),
-  `title`, `summary`, `total_words`, `created_at`, `updated_at`.
-- **`kb_pages`** — chunked content: `id`, `source_id` (FK → `kb_sources`,
-  ON DELETE CASCADE), `url`, `chunk_number`, `content`, `metadata` (jsonb),
-  `embedding vector(1536)`, `content_search_vector tsvector`;
-  `UNIQUE(url, chunk_number)`; HNSW index
-  `USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)`;
+- **`kb_sources`** — `source_id` (PK), `title`, `summary`, `total_words`,
+  `created_at`, `updated_at`.
+- **`kb_pages`** — `id`, `source_id` (FK → `kb_sources`, ON DELETE CASCADE),
+  `url`, `chunk_number`, `content`, `metadata` (jsonb), `embedding vector(1536)`,
+  `content_search_vector tsvector`; `UNIQUE(url, chunk_number)`;
+  `hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64)`;
   GIN index on `content_search_vector`.
-- **`kb_code_examples`** — `id`, `source_id` (FK), `url`, `chunk_number`, `content`
-  (code), `summary`, `metadata`, `embedding vector(1536)`; same unique + HNSW.
+- **`kb_code_examples`** — `id`, `source_id` (FK), `url`, `chunk_number`,
+  `content` (code), `summary`, `metadata`, `embedding vector(1536)`; same unique + HNSW.
 - **RPCs:** `match_pages(query_embedding, match_count, filter_source)` and
   `match_code_examples(...)` — pgvector cosine + optional source filter; hybrid
   variant blends `content_search_vector` rank when a text query is provided.
@@ -86,86 +99,123 @@ Two cleanly separated systems after this work:
 
 | Unit | Purpose | Depends on |
 |---|---|---|
-| `src/db/supabase.ts` | Lazy `@supabase/supabase-js` client (service-role key). **No module-scope construction** (dotenv ordering — same rule as `openai-client.ts`). | config |
-| `src/kb/kb-embeddings.ts` | Thin wrapper over `src/memory/embeddings.ts`, pinned to `text-embedding-3-small` (1536) so KB vectors match imported Archon vectors. | embeddings, config |
-| `src/kb/kb-chunker.ts` | Header/size-aware chunking, ≤500 tokens (~2,000 chars) per chunk. | — |
+| `src/db/supabase.ts` | Lazy `@supabase/supabase-js` client (service-role key). **No module-scope construction** (dotenv ordering, per `openai-client.ts:37`). | config |
+| `src/kb/kb-embeddings.ts` | `embedKbText(text)` — embeds with an **explicitly pinned** `model: 'text-embedding-3-small'`, **not** the `MEMORY_EMBEDDING_MODEL`-derived value, so KB vectors always match imported Archon vectors. | embeddings client, config |
+| `src/kb/kb-chunker.ts` | Header/size-aware chunking, ≤500 tokens (~2,000 chars). | — |
 | `src/kb/kb-search.ts` | `searchKnowledgeBase()`, `searchCodeExamples()`, `listSources()` via `.rpc()`. | supabase, kb-embeddings |
-| `src/kb/kb-ingest.ts` | `ingestKbContent(text, sourceId, url, chunkNumber)` (shared) + `crawlAndIndex(url, opts)` (crawl4ai → chunk → ingest). Async embed enqueued on `job_queue`. | supabase, chunker, kb-embeddings, crawl4ai sidecar, job_queue |
-| `src/tools/` entries + adapters | Register `search_knowledge_base`, `search_code_examples`, `list_knowledge_sources`, `crawl_and_index`, `index_content` in the unified registry → both planes (OpenAI Agents SDK + Claude SDK). | registry |
-| Config getters (`src/config.ts`) | `KB_ENABLED`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `KB_EMBEDDING_MODEL`, chunk size, crawl4ai endpoint. Getter-based (live `process.env`). | — |
-| `scripts/migrate-archon-kb.ts` | One-time `INSERT…SELECT` import `archon_* → kb_*` with pre/post count verification. | supabase |
-| Job type extension (`db.ts`) | Add `'kb_embed'` to the `JobType` union + worker handler that embeds a `kb_pages`/`kb_code_examples` row and writes its vector. | job_queue |
+| `src/kb/kb-ingest.ts` | `ingestKbContent(text, sourceId, url, chunkNumber)` (shared) + `crawlAndIndex(url, opts)` — calls crawl4ai via `mcp-client.callTool('http://127.0.0.1:7105/mcp', 'crawl_page'/'deep_crawl', {url})`, **unwraps `content[].text`**, chunks, upserts `kb_sources` + inserts `kb_pages` (embedding null), then enqueues `embedding_generate` jobs. **Logs every ingest to `hive_mind`** (source URL + caller agent). | supabase, chunker, kb-embeddings, mcp-client, job_queue, hive-mind |
+| `embedding_generate` job extension (`job-worker.ts`) | Payload gains `target: 'memory' \| 'kb_pages' \| 'kb_code_examples'` + row id. `_runEmbeddingJob` branches the `UPDATE` target accordingly. Default/absent `target` = existing memory behavior (back-compat). **No `JobType`/CHECK/new-case changes.** | embeddings |
+| `src/tools/` entries + adapters | Register `search_knowledge_base`, `search_code_examples`, `list_knowledge_sources`, `crawl_and_index`, `index_content` in the unified registry → both runtime planes (OpenAI Agents SDK + Claude SDK). | registry |
+| Config getters (`src/config.ts`) | `KB_ENABLED`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `KB_EMBEDDING_MODEL` (default `text-embedding-3-small`), chunk size, crawl4ai MCP URL. Getter-based. | — |
+| `scripts/migrate-archon-kb.ts` | One-time `archon_* → kb_*` import with explicit `source_id` key derivation + row-level embedding verification (see De-risking). | supabase |
 
 ### Data flow
 
-**Search:** agent calls `search_knowledge_base(query, source?)` → `kb-embeddings`
-embeds the query → `.rpc('match_pages', …)` → ranked chunks with source
-attribution returned as the tool result.
+**Search:** `search_knowledge_base(query, source?)` → `embedKbText(query)` →
+`.rpc('match_pages', …)` → ranked chunks with source attribution.
 
-**Ingest (crawl):** `crawl_and_index(url, {deep?})` → crawl4ai sidecar
-(`crawl_page`/`deep_crawl`, port 7105) → markdown → `kb-chunker` (≤500 tok) →
-`ingestKbContent` upserts `kb_sources` + inserts `kb_pages` rows (content first,
-`embedding` null) → enqueues one `kb_embed` job per chunk → worker embeds and
-writes the vector. Searchable once embedded.
+**Ingest (crawl):** `crawl_and_index(url, {deep?})` → `mcp-client.callTool(crawl4ai /mcp, …)`
+→ unwrap `content[].text` markdown → `kb-chunker` (≤500 tok) → `ingestKbContent`
+upserts `kb_sources` + inserts `kb_pages` (content first, `embedding` null) →
+enqueues one `embedding_generate` job (`target:'kb_pages'`, row id) per chunk →
+worker embeds (`embedKbText`) and writes the vector. Logs ingest to `hive_mind`.
 
 **Ingest (raw text):** `index_content(text, label, url?)` → `ingestKbContent`
-directly (no crawl job). Same embed-via-job path.
+directly (no crawl). Same embed-via-job path + hive log.
 
-## De-risking move (first implementation task)
+## De-risking (first implementation task — introspect Archon's LIVE Supabase)
 
-Before writing KB code, **introspect Archon's live Supabase**:
-- Dump DDL of `archon_sources`, `archon_crawled_pages`, `archon_code_examples`
-  (for the import column mapping).
-- Confirm Archon's stored embedding model is `text-embedding-3-small`/1536 (from
-  its `archon_settings`/credentials table). If it differs, the import is invalid —
-  STOP and reconcile before importing.
-- Capture `SUPABASE_URL` / `SUPABASE_SERVICE_KEY` from Archon's deployment
-  (`/home/lina/templates/Archon/compose/.env` or the live container env) into
-  NeuroClaw's `.env`.
+1. **Install + audit** `@supabase/supabase-js`; pin version; confirm `tsc` builds.
+2. **Embedding parity (hard gate):** dump `archon_settings`/credentials to confirm
+   Archon's model is `text-embedding-3-small`. **Row-level**, not just declared
+   type: assert a sample `archon_crawled_pages.embedding` is actually 1536-dim and
+   non-null, and that `COUNT(embedding) = COUNT(*)` per source table. **STOP and
+   reconcile** on any mismatch — imported rows that can never match are worse than
+   no import.
+3. **Schema + key mapping:** dump DDL of `archon_sources` / `archon_crawled_pages`
+   / `archon_code_examples`. Spell out the `source_id` derivation in the import
+   script (if Archon uses a UUID PK but `kb_sources.source_id` is a domain/label,
+   derive a deterministic key and use the **same** derived key for the
+   `kb_pages.source_id` FK so FKs resolve).
+4. **Post-import assertion:** per table, `COUNT(*)` AND `COUNT(embedding)` in `kb_*`
+   equal the source `archon_*` counts. The script never alters/deletes `archon_*`.
 
 Write findings to `docs/superpowers/specs/2026-06-22-archon-supabase-schema.md`.
-The import maps verified reality, not recollection.
+
+## Consumer/plane verification (GATES decommission — do before Archon shutdown)
+
+Archon RAG is **not** referenced anywhere in `src/`; today's RAG consumers are
+configured on planes the unified registry does **not** automatically feed:
+- `.claude/settings.local.json` allow-list → the **claude-interactive** plane.
+- `agy-proxy config.json` → the **agy/antigravity** plane.
+- (possibly) a `mcp_servers` DB row → confirm.
+
+The new KB tools register in the unified registry → **OpenAI Agents SDK + Claude
+SDK** runtime planes. **Before cutover:** (a) identify which planes/agents actually
+invoke Archon RAG today, and (b) confirm the new registry tools surface to those
+same planes (via adapters; interactive/agy planes are configured separately and may
+need explicit wiring). Decommissioning before this is confirmed risks silently
+removing RAG from whichever plane was using it. This is the single most important
+pre-shutdown check.
 
 ## Error handling
 
-- **Fail-soft tools:** KB tools return empty results + an error note, never throw —
-  a Supabase outage can't crash an agent turn (mirrors memory-system behavior).
-- **Embedding-model guard:** boot/first-call check that `KB_EMBEDDING_MODEL` matches
-  the model used for imported rows; loud warning on mismatch (incomparable vectors).
+- **Fail-soft tools:** KB tools return empty + error note, never throw — a Supabase
+  outage can't crash an agent turn (mirrors memory-system behavior).
+- **Boot guard (fail loud):** if `KB_ENABLED=true` while `MEMORY_EMBEDDINGS_ENABLED`
+  is false → loud startup error (KB would silently produce unsearchable rows).
+- **Embedding-model guard (no false positives):** compare by **dimension (1536)**
+  or normalized/suffix model name — **not raw string equality**. The OpenRouter
+  fallback returns `openai/text-embedding-3-small` (prefixed) for the same model;
+  raw-string comparison would scream mismatch on healthy fallback embeddings.
 - **Lazy client:** never construct the Supabase client at module scope.
 - **Crawl failures:** `crawl_and_index` reports per-URL failures without aborting a
-  multi-page deep crawl; partial ingestion is allowed and reported.
-- **Import safety:** `migrate-archon-kb.ts` verifies post-import `COUNT(*)` equals
-  source `COUNT(*)` per table; it does not delete or alter `archon_*` tables.
+  deep crawl; partial ingestion allowed + reported.
+- **Import safety:** `migrate-archon-kb.ts` verifies counts (incl. `COUNT(embedding)`);
+  never deletes/alters `archon_*` tables.
+
+## Security — KB is a global, agent-writable store (poisoning surface)
+
+`crawl_and_index` / `index_content` let an agent ingest attacker-controlled crawled
+content that later ranks into another agent's context. Mitigations:
+- **Log every ingest to `hive_mind`** with source URL + caller agent id.
+- **v1: gate `crawl_and_index` to non-sub-agent callers** (depth 0), per the
+  existing sub-agent tool-lockdown precedent. Revisit broader exposure later.
 
 ## Cutover (full decommission)
 
-1. Build KB tables + RPCs; run `migrate-archon-kb.ts`; verify counts.
-2. Build + verify native KB tools against the imported data.
-3. Remove the `archon` MCP server registration from the MCP registry.
-4. Drop Archon RAG references from Alfred's system prompt and `CLAUDE.md`; point
-   agents at the new tools.
-5. Keep `archon-task-bridge.ts` (tasks already route to SQLite; independent).
-6. Shut down the Archon container. `archon_*` tables can be dropped later once the
-   import is confirmed stable (kept intact through cutover as a rollback anchor).
+1. Build `kb_*` tables + RPCs; run `migrate-archon-kb.ts`; verify counts + embeddings.
+2. Build + verify native KB tools against imported data.
+3. **Remove only the Archon RAG/server connection** — drop the `archon` RAG entries
+   from `.claude/settings.local.json` and `agy-proxy config.json` (and the
+   `mcp_servers` row if present). **PRESERVE the `mcp__archon__manage_task` /
+   `mcp__archon__find_tasks` name interceptors in `mcp-registry-adapter.ts:61/84`**
+   — task routing to SQLite depends on those names. Do not rip out the bridge.
+4. Drop Archon RAG references from Alfred's prompt + `CLAUDE.md`; point agents at
+   the new tools (only after the consumer/plane verification above passes).
+5. Keep `archon-task-bridge.ts` (independent; tasks already SQLite).
+6. Shut down the Archon container. Keep `archon_*` tables as a rollback anchor;
+   drop later once the import is confirmed stable.
 
 ## Testing
 
-`npx tsc --noEmit` is the primary gate. Plus a smoke script:
-- `migrate-archon-kb.ts` import counts match source counts.
-- `list_knowledge_sources` returns the imported Archon sources.
-- `search_knowledge_base` returns hits on known imported content.
-- `search_code_examples` returns hits if `kb_code_examples` is populated.
-- `crawl_and_index` ingests a small page that becomes searchable.
-- `index_content` produces a `kb_pages` row with no crawl job, embedded via `kb_embed`.
+`npx tsc --noEmit` is the primary gate. Smoke script:
+- `migrate-archon-kb.ts`: `kb_*` `COUNT(*)` **and** `COUNT(embedding)` match `archon_*`.
+- `list_knowledge_sources` returns imported Archon sources.
+- `search_knowledge_base` hits known imported content.
+- `search_code_examples` hits if `kb_code_examples` populated.
+- `crawl_and_index` ingests a small page that becomes searchable (proves MCP-client
+  path + `content[].text` unwrap + `embedding_generate(target:'kb_pages')`).
+- `index_content` produces a `kb_pages` row (no crawl), embedded via the job.
+- Boot guard: `KB_ENABLED=true` + embeddings disabled → loud failure.
 
-E2E verification after a server restart (matches existing project pattern).
+E2E verification after a server restart.
 
 ## Out of scope (YAGNI)
 
 - Migrating `memory_index` / graph tables to Supabase (deferred; see 001).
-- Inngest Phase 2 functions (use the existing `job_queue` instead).
-- Re-crawling Archon's existing sources (imported as-is).
-- A dashboard UI for the KB (agents use tools; UI is a later phase).
+- Inngest Phase 2 functions (use existing `job_queue` + `embedding_generate`).
+- Re-crawling Archon's sources (imported as-is).
+- A dashboard UI for the KB (later phase).
 - Contextual-embedding / reranking beyond the `match_*` RPCs.
-- Per-agent or per-session KB scoping — KB is global.
+- Per-agent / per-session KB scoping — KB is global.
