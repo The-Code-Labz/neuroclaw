@@ -17,11 +17,12 @@ import { getOllamaClient } from '../../agent/ollama-client';
 import { getHermesProxyClient } from '../../agent/hermes-proxy-client';
 import { getKimiApiClient } from '../../agent/kimi-api-client';
 import { getLiteLlmClient } from '../../agent/litellm-client';
+import { getAbacusClient } from '../../agent/abacus-client';
 import { streamAntigravityChat } from '../../providers/antigravity';
 import { DIRECTIONS } from './directions';
 import {
   createProject, getProject, attachArtifact, setDirection, setArtifactCritique,
-  findProjectByArtifact, getArtifact, CANVAS_ROOT,
+  findProjectByArtifact, getArtifact, updateProject, CANVAS_ROOT,
 } from './store';
 import type {
   CanvasEvent, DesignBrief, Direction, Artifact, CritiqueResult,
@@ -90,6 +91,7 @@ async function callModelText(
     hermes:     getHermesProxyClient,
     'kimi-api': getKimiApiClient,
     litellm:    getLiteLlmClient,
+    abacus:     getAbacusClient,
   };
   const client = (clientMap[provider] ?? getClient)();
   const r = await client.chat.completions.create({
@@ -297,6 +299,9 @@ export async function* generate(
 ): AsyncIterable<CanvasEvent> {
   let project = opts.projectId ? getProject(opts.projectId) : undefined;
   if (!project) project = createProject(brief);
+  // Reusing an existing project (e.g. a direction-override re-run): refresh the
+  // stored brief so history labels and standalone critique() don't go stale.
+  else updateProject(project.id, { brief });
 
   yield { type: 'project.start', payload: { projectId: project.id, briefId: project.briefId } };
   logger.info(`canvas/generate: start — surface=${brief.surface || '?'} audience=${brief.audience || '?'}`, { projectId: project.id });
@@ -383,6 +388,9 @@ export async function* generate(
     if (t.id === 't5' || t.id === 't6') t.status = 'completed';
   }
   yield { type: 'todo.update', payload: todos };
+  // Persist the terminal status — the store otherwise leaves every project
+  // stuck at 'building', so history badges never reflect completion.
+  updateProject(project.id, { status: 'complete' });
   logger.info(`canvas/generate: project complete — ${project.id}`);
   yield { type: 'project.complete', payload: { projectId: project.id } };
 }

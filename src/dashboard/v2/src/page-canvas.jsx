@@ -466,8 +466,8 @@ const ExportBar = ({ artifact, onMultiCritique, multiBusy }) => {
       <div className="label-tiny" style={{ color: 'var(--violet)' }}>// EXPORT</div>
       <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
         <button className="nc-btn ghost" onClick={() => doExport('html')} disabled={!artifact || busy} style={{ fontSize: 10, padding: '4px 8px' }}>HTML</button>
-        <button className="nc-btn ghost" onClick={() => doExport('pdf')}  disabled={!artifact || busy} style={{ fontSize: 10, padding: '4px 8px' }}>PDF</button>
-        <button className="nc-btn ghost" onClick={() => doExport('pptx')} disabled={!artifact || busy} style={{ fontSize: 10, padding: '4px 8px' }}>PPTX</button>
+        <button className="nc-btn ghost" disabled title="Install the opt-in huashu-design skill to enable PDF export" style={{ fontSize: 10, padding: '4px 8px', opacity: 0.4, cursor: 'not-allowed' }}>PDF</button>
+        <button className="nc-btn ghost" disabled title="Install the opt-in huashu-design skill to enable PPTX export" style={{ fontSize: 10, padding: '4px 8px', opacity: 0.4, cursor: 'not-allowed' }}>PPTX</button>
         <button className="nc-btn ghost" onClick={() => doExport('zip')}  disabled={!artifact || busy} style={{ fontSize: 10, padding: '4px 8px' }}>ZIP</button>
         <button className="nc-btn" onClick={onMultiCritique} disabled={!artifact || multiBusy} style={{ fontSize: 10, padding: '4px 8px', marginLeft: 'auto' }}>
           {multiBusy ? '◐ multi-critique…' : '+ multi-agent critique'}
@@ -594,6 +594,10 @@ const Canvas = () => {
     setTodos([]);
     setCritique(null);
     setArtifact(null);
+    // GENERATE starts a fresh project every time; iterate refines the current
+    // one. Without this, every generate piled into the first project (with its
+    // stale brief as the history label).
+    setProject(null);
     setExpanded(false);
     setStatus('discovery');
     setActivity([]);
@@ -608,7 +612,7 @@ const Canvas = () => {
         tone:      form.tone,
         scale:     form.scale,
         direction: activeDirection || undefined,
-        projectId: project?.id,
+        // Intentionally omit projectId — a fresh GENERATE is a new project.
       }, (evt) => {
         pushActivity(evt);
         switch (evt.type) {
@@ -681,7 +685,9 @@ const Canvas = () => {
     if (!artifact || multiBusy) return;
     setMultiBusy(true);
     try {
-      const r = await window.NC_API.post('/api/canvas/critique', { artifactId: artifact.id, multiAgent: true });
+      // Multi-agent critique fans out to 3 LLM calls — well past the 10s
+      // default fetch timeout, which otherwise aborted it every time.
+      const r = await window.NC_API.post('/api/canvas/critique', { artifactId: artifact.id, multiAgent: true }, 180000);
       setCritique(r);
     } catch (e) {
       setErrors(es => [...es, e.message]);
