@@ -2609,6 +2609,30 @@ export function updateSessionTitle(sessionId: string, title: string, source: 'au
   ).run(title, source, sessionId);
 }
 
+export function setSessionPinned(sessionId: string, pinned: boolean): void {
+  getDb().prepare(
+    `UPDATE sessions SET pinned = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(pinned ? 1 : 0, sessionId);
+}
+
+export function setSessionStatus(sessionId: string, status: 'active' | 'archived'): void {
+  getDb().prepare(
+    `UPDATE sessions SET status = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(status, sessionId);
+}
+
+/** Recompute message_count from ground truth (the messages table) and persist it.
+ *  Returns the recomputed count. Used by mergeSessions and available for any future
+ *  path that trims messages without deleting the session. */
+export function recalcMessageCount(sessionId: string): number {
+  const db = getDb();
+  const n = (db.prepare('SELECT COUNT(*) AS n FROM messages WHERE session_id = ?').get(sessionId) as { n: number }).n;
+  db.prepare(
+    `UPDATE sessions SET message_count = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(n, sessionId);
+  return n;
+}
+
 export function deleteSession(sessionId: string): void {
   const db = getDb();
   db.transaction(() => {
@@ -2675,12 +2699,7 @@ export function mergeSessions(
     db.prepare(`DELETE FROM sessions WHERE id IN (${placeholders})`).run(...mergeSessionIds);
 
     // Recalculate message_count on the survivor from ground truth.
-    const countRow = db.prepare(
-      'SELECT COUNT(*) AS n FROM messages WHERE session_id = ?'
-    ).get(keepSessionId) as { n: number };
-    db.prepare(
-      `UPDATE sessions SET message_count = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`
-    ).run(countRow.n, keepSessionId);
+    recalcMessageCount(keepSessionId);
 
     // Stamp external_id on the survivor only if it does not already have one.
     if (externalId) {
