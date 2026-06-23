@@ -229,10 +229,20 @@ app.get('/icon.svg', (c) => {
 app.get('/sw.js', (c) => {
   c.header('Content-Type', 'application/javascript; charset=utf-8');
   c.header('Cache-Control', 'no-cache');
-  return c.body(`const CACHE='neuroclaw-v3-dash';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg','/chat-mode'];
+  // Cache name bump (v3->v4) so 'activate' purges every old cache — including the
+  // previously-cached '/chat-mode' HTML that was served stale forever (see fetch below).
+  // SHELL holds ONLY static assets. '/chat-mode' is intentionally NOT precached: it is a
+  // navigation document whose HTML is generated per-request (the server injects the auth
+  // token into it), so caching it cache-first served a stale, broken shell after deploys.
+  return c.body(`const CACHE='neuroclaw-v4-dash';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)));self.skipWaiting();});
 self.addEventListener('activate',e=>{e.waitUntil(Promise.all([clients.claim(),caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))]));});
-self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(u.pathname.startsWith('/api/')||u.origin!==location.origin||u.pathname.endsWith('.jsx'))return;e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).catch(()=>new Response('',{status:503}))));});`);
+self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==location.origin||u.pathname.startsWith('/api/')||u.pathname.endsWith('.jsx'))return;
+// Navigation documents (e.g. /chat-mode): network-first so a fresh, token-injected HTML
+// shell always wins; fall back to cache only when offline. Never serve a stale document.
+if(e.request.mode==='navigate'){e.respondWith(fetch(e.request).catch(()=>caches.match(e.request).then(r=>r||new Response('',{status:503}))));return;}
+// Static assets: cache-first.
+e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request).catch(()=>new Response('',{status:503}))));});`);
 });
 
 app.get('/chat-mode-manifest.json', (c) => {
