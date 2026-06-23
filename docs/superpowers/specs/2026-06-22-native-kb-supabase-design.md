@@ -37,11 +37,12 @@ embeddings + job-queue + MCP-client infrastructure rather than building new plum
 
 | Decision | Choice | Rationale |
 |---|---|---|
-| Datastore | **Supabase pgvector**, in Archon's existing Supabase project | One Supabase; lets us import Archon's data server-side; real ANN search. |
-| KB tables | **Fresh `kb_sources` / `kb_pages` / `kb_code_examples`** (we own the schema) | Clean schema with HNSW + hybrid search; per 001 spec design. |
-| Existing crawl data | **One-time `INSERT…SELECT` import** `archon_* → kb_*` | Keep everything Archon crawled; same model/dims → vectors copy directly. No re-crawl/re-embed. |
+| Datastore | **Self-hosted Supabase pgvector on a separate server** (same instance Archon uses) | One Supabase; lets us import Archon's data server-side; real ANN search. Endpoint is their Kong/PostgREST gateway, not `*.supabase.co`. |
+| DB schema | **All KB objects live in a dedicated Postgres schema** (default `neuroclaw_kb`, configurable via `KB_DB_SCHEMA`), **not `public`** | User requirement. Schema must be exposed via PostgREST `PGRST_DB_SCHEMAS` + granted to `service_role`; the supabase-js client targets it via `db.schema`. |
+| KB tables | **Fresh `neuroclaw_kb.kb_sources` / `kb_pages` / `kb_code_examples`** (we own the schema) | Clean schema with HNSW + hybrid search; per 001 spec design. |
+| Existing crawl data | **One-time `INSERT…SELECT` import** `archon_* → neuroclaw_kb.kb_*` (cross-schema, raw SQL) | Keep everything Archon crawled; same model/dims → vectors copy directly. No re-crawl/re-embed. |
 | Memory system | **`memory_index` stays SQLite, untouched** | Separate concern; migrating 17k irreplaceable rows is out of scope/higher-risk. |
-| Connection | **`@supabase/supabase-js` (new dep) + our own `match_*` RPCs** | pgvector `<=>` + HNSW via RPC; service-role key. |
+| Connection | **`@supabase/supabase-js` (new dep) with `db: { schema: KB_DB_SCHEMA }` + our own `match_*` RPCs (in that schema)** | pgvector `<=>` + HNSW via RPC; self-hosted `service_role` key. One client targets one schema; RPCs must live in `neuroclaw_kb` and be exposed. |
 | Async embed | **Reuse the existing `embedding_generate` job** (extended with a `target`), **NOT** a new `kb_embed` type | A new job type would need the TS union **and both SQL CHECK constraints** (`db.ts:376`, `db.ts:1123`) **and** a new worker case; reusing `embedding_generate` needs none of that. |
 | Crawl transport | **crawl4ai via `src/mcp/mcp-client.ts` `callTool('http://127.0.0.1:7105/mcp', …)`** | The sidecar is a Streamable-HTTP **MCP** server, not REST. Result markdown is unwrapped from the MCP `content[].text` envelope. |
 | Capabilities | doc search + code-example search + list sources + crawl-ingest + raw-text-ingest | User selected "all of the above." |
@@ -69,9 +70,17 @@ migration SQLite→Supabase and (b) a KB layer. Never built.
    With it off, `embedText()` returns null and every KB embed no-ops, producing
    **silently unsearchable** rows. Required for new ingests to work. Documented in
    `.env.example`; enforced by the boot guard (Error handling).
-3. **`SUPABASE_URL` + `SUPABASE_SERVICE_KEY`** sourced from Archon's deployment
-   (`/home/lina/templates/Archon/compose/.env` or the live container env) into
-   NeuroClaw's `.env`.
+3. **`SUPABASE_URL` + `SUPABASE_SERVICE_KEY`** — self-hosted, on a **separate
+   server**. The URL is that host's Kong/PostgREST gateway (e.g.
+   `http://<host>:8000`); the `service_role` JWT comes from that server's Supabase
+   `.env` (`SERVICE_ROLE_KEY`), not Archon's compose `.env`. Placed into
+   NeuroClaw's `.env`. **Network reachability** from the NeuroClaw host to that
+   server:port is a hard prerequisite (verified in de-risk).
+4. **Custom schema exposed to PostgREST** — on the self-hosted Supabase server, add
+   `neuroclaw_kb` to `PGRST_DB_SCHEMAS` (comma-separated) and **restart the
+   PostgREST/`rest` service** so the schema is reachable over the API; without this
+   every `.from()`/`.rpc()` call 404s. Plus `GRANT USAGE ON SCHEMA neuroclaw_kb`
+   and table/function privileges to `service_role`.
 
 ## Architecture
 
@@ -80,7 +89,12 @@ migration SQLite→Supabase and (b) a KB layer. Never built.
 - **Knowledge Base (Supabase, NEW)** — document/source RAG, read **and** grown by
   NeuroClaw. New code in `src/kb/`, mirroring `src/memory/`.
 
-### Supabase schema (new tables, in Archon's existing project)
+### Supabase schema (new tables, in the dedicated `neuroclaw_kb` schema)
+
+All objects below are created **inside `neuroclaw_kb`** (schema-qualified), and the
+schema is exposed via `PGRST_DB_SCHEMAS` + granted to `service_role`. The
+supabase-js client sets `db.schema = 'neuroclaw_kb'`, so `.from('kb_pages')` /
+`.rpc('match_pages')` resolve unqualified against that schema.
 
 - **`kb_sources`** — `source_id` (PK), `title`, `summary`, `total_words`,
   `created_at`, `updated_at`.
@@ -99,7 +113,7 @@ migration SQLite→Supabase and (b) a KB layer. Never built.
 
 | Unit | Purpose | Depends on |
 |---|---|---|
-| `src/db/supabase.ts` | Lazy `@supabase/supabase-js` client (service-role key). **No module-scope construction** (dotenv ordering, per `openai-client.ts:37`). | config |
+| `src/db/supabase.ts` | Lazy `@supabase/supabase-js` client (self-hosted `service_role` key), **targeting the custom schema** via `createClient(url, key, { db: { schema: config.kb.dbSchema } })`. **No module-scope construction** (dotenv ordering, per `openai-client.ts:37`). | config |
 | `src/kb/kb-embeddings.ts` | `embedKbText(text)` — embeds with an **explicitly pinned** `model: 'text-embedding-3-small'`, **not** the `MEMORY_EMBEDDING_MODEL`-derived value, so KB vectors always match imported Archon vectors. | embeddings client, config |
 | `src/kb/kb-chunker.ts` | Header/size-aware chunking, ≤500 tokens (~2,000 chars). | — |
 | `src/kb/kb-search.ts` | `searchKnowledgeBase()`, `searchCodeExamples()`, `listSources()` via `.rpc()`. | supabase, kb-embeddings |
@@ -125,6 +139,12 @@ directly (no crawl). Same embed-via-job path + hive log.
 
 ## De-risking (first implementation task — introspect Archon's LIVE Supabase)
 
+0. **Reachability + creds:** locate the self-hosted Supabase host:port and
+   `service_role` key on the other server; confirm the NeuroClaw host can reach the
+   gateway (a simple authenticated REST/`psql` call succeeds). Note **which schema
+   Archon's tables live in** — they may be in `public` or their own schema, which
+   determines the cross-schema source for the import. Prefer **`psql`/SQL** for
+   introspection + import since one supabase-js client targets a single schema.
 1. **Install + audit** `@supabase/supabase-js`; pin version; confirm `tsc` builds.
 2. **Embedding parity (hard gate):** dump `archon_settings`/credentials to confirm
    Archon's model is `text-embedding-3-small`. **Row-level**, not just declared

@@ -15,6 +15,8 @@
 - **No new `kb_embed` job type.** A new `JobType` would need the TS union AND both SQL `CHECK` constraints (`db.ts:376` and `db.ts:1123`) AND a new worker case. Reuse `embedding_generate` with a `target` field instead.
 - **crawl4ai is a Streamable-HTTP MCP server** at `http://127.0.0.1:7105/mcp` — call it via `mcp-client.callTool(...)`, never `fetch()`.
 - **Lazy Supabase client** — never construct it at module scope (dotenv ordering, per `openai-client.ts:37`).
+- **Self-hosted Supabase on a separate server.** `SUPABASE_URL` is that host's Kong/PostgREST gateway (e.g. `http://<host>:8000`), not `*.supabase.co`; the `service_role` key is from that server's Supabase `.env` (`SERVICE_ROLE_KEY`). Network reachability from the NeuroClaw host is a hard prerequisite.
+- **All KB objects live in a dedicated schema `neuroclaw_kb` (configurable `KB_DB_SCHEMA`), never `public`.** The schema must be added to PostgREST's `PGRST_DB_SCHEMAS` and the service restarted, plus `GRANT USAGE`/privileges to `service_role`, or every `.from()`/`.rpc()` 404s. The supabase-js client targets it via `db: { schema }`, so in-code calls stay unqualified (`.from('kb_pages')`).
 - **KB tools fail soft** — return `{ ok:false, error }`, never throw, so a Supabase outage can't crash an agent turn.
 - **The `mcp__archon__manage_task` / `mcp__archon__find_tasks` interceptors in `mcp-registry-adapter.ts` MUST survive decommission** — task routing to SQLite depends on those tool names.
 - **Worktree discipline:** all work happens on branch `agent/native-kb-supabase` in `/home/nclaw-worktrees/native-kb-supabase`. `git add <specific files>` only — never `git add -A`.
@@ -48,14 +50,19 @@ Expected: `package.json` gains `"@supabase/supabase-js": "^2.x"` under dependenc
 Run: `npx tsc --noEmit`
 Expected: PASS (same pre-existing `vision-service.ts` error as baseline is acceptable; no NEW errors).
 
-- [ ] **Step 3: Put Archon's Supabase credentials into `.env`**
+- [ ] **Step 3: Put the self-hosted Supabase credentials into `.env` + confirm reachability**
 
-Source them from Archon's deployment (`/home/lina/templates/Archon/compose/.env`, or `docker inspect` the live Archon container env). Add to `/home/neuroclaw-v1/.env` (symlinked into the worktree):
+The Supabase instance is **self-hosted on a separate server**. `SUPABASE_URL` is that host's Kong/PostgREST gateway (e.g. `http://<host>:8000` or an internal/VPN hostname); `SUPABASE_SERVICE_KEY` is the `SERVICE_ROLE_KEY` from that server's Supabase `.env`. Ask the user for these (and the `ARCHON_DB_SCHEMA` — the schema Archon's tables live in, often `public`). Add to `/home/neuroclaw-v1/.env`:
 ```
-SUPABASE_URL=https://<archon-project>.supabase.co
-SUPABASE_SERVICE_KEY=<service_role key>
+SUPABASE_URL=http://<host>:8000
+SUPABASE_SERVICE_KEY=<self-hosted service_role JWT>
+ARCHON_DB_SCHEMA=public            # the schema holding archon_* tables (confirm in Step 5)
 ```
-If you cannot locate live values, STOP and ask the user — the rest of the plan cannot run without them.
+Then confirm the NeuroClaw host can reach it:
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' "$SUPABASE_URL/rest/v1/" -H "apikey: $SUPABASE_SERVICE_KEY"
+```
+Expected: `200`. A timeout/connection-refused means a firewall/VPN/route issue — STOP and resolve network access before proceeding (nothing downstream works without it).
 
 - [ ] **Step 4: Write the introspection script**
 
@@ -68,7 +75,9 @@ const url = process.env.SUPABASE_URL;
 const key = process.env.SUPABASE_SERVICE_KEY;
 if (!url || !key) { console.error('Missing SUPABASE_URL / SUPABASE_SERVICE_KEY'); process.exit(1); }
 
-const sb = createClient(url, key, { auth: { persistSession: false } });
+// Archon's tables may live in a custom schema; target it so .from() resolves.
+const archonSchema = process.env.ARCHON_DB_SCHEMA?.trim() || 'public';
+const sb = createClient(url, key, { auth: { persistSession: false }, db: { schema: archonSchema } });
 
 async function count(table: string, embeddingCol?: string) {
   const total = await sb.from(table).select('*', { count: 'exact', head: true });
@@ -143,6 +152,8 @@ In `src/config.ts`, immediately after the `get embeddings()` block (ends ~line 5
       enabled:            (process.env.KB_ENABLED ?? 'false').trim().toLowerCase() === 'true',
       supabaseUrl:        process.env.SUPABASE_URL?.trim() || '',
       supabaseServiceKey: process.env.SUPABASE_SERVICE_KEY?.trim() || '',
+      // Dedicated schema for all KB objects (must be exposed via PGRST_DB_SCHEMAS).
+      dbSchema:           process.env.KB_DB_SCHEMA?.trim() || 'neuroclaw_kb',
       // Locked: must match the model used for imported Archon vectors.
       embeddingModel:     process.env.KB_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
       chunkMaxChars:      parseInt(process.env.KB_CHUNK_MAX_CHARS ?? '2000', 10), // ~500 tokens
@@ -171,6 +182,8 @@ export function getSupabase(): SupabaseClient {
     }
     client = createClient(supabaseUrl, supabaseServiceKey, {
       auth: { persistSession: false, autoRefreshToken: false },
+      // Target the dedicated KB schema so .from()/.rpc() resolve unqualified.
+      db: { schema: config.kb.dbSchema },
     });
   }
   return client;
@@ -182,25 +195,34 @@ export function resetSupabase(): void { client = null; }
 
 - [ ] **Step 3: Write a connectivity smoke script**
 
+The client targets `neuroclaw_kb`, which doesn't exist until Task 3 — so this proves only that the gateway is reachable AND auth is valid. A structured PostgREST error (e.g. PGRST106 "schema must be one of…") still proves connectivity; a thrown network error or a 401 is the real failure.
+
 Create `scripts/kb-smoke-connect.ts`:
 ```ts
 import 'dotenv/config';
 import { getSupabase } from '../src/db/supabase';
 
 (async () => {
-  const sb = getSupabase();
-  // Connectivity proof against a table we know exists pre-KB (from Task 1 findings).
-  const r = await sb.from('archon_sources').select('*', { count: 'exact', head: true });
-  if (r.error) { console.error('FAIL:', r.error.message); process.exit(1); }
-  console.log('OK: connected, archon_sources count =', r.count);
+  try {
+    const sb = getSupabase();
+    const r = await sb.from('kb_sources').select('*', { count: 'exact', head: true });
+    if (r.error) {
+      // Reached PostgREST with valid auth, but schema/table not set up yet — expected pre-Task-3.
+      console.log('REACHABLE (auth ok), PostgREST says:', r.error.code, r.error.message);
+      process.exit(0);
+    }
+    console.log('OK: connected + schema exposed, kb_sources count =', r.count);
+  } catch (err) {
+    console.error('FAIL (network/auth):', (err as Error).message);
+    process.exit(1);
+  }
 })();
 ```
-(If Task 1 found the table is named `sources`, use that name here.)
 
 - [ ] **Step 4: Run smoke + tsc**
 
 Run: `KB_ENABLED=true npx tsx scripts/kb-smoke-connect.ts && npx tsc --noEmit`
-Expected: `OK: connected, archon_sources count = <n>` and tsc passes.
+Expected: `REACHABLE (auth ok) …` (pre-Task-3) or `OK: connected + schema exposed …` (post-Task-3); tsc passes. A `FAIL (network/auth)` means the URL/key/route is wrong — fix before continuing.
 
 - [ ] **Step 5: Commit**
 
@@ -221,9 +243,11 @@ git commit -m "feat(kb): config.kb getter + lazy supabase client"
 
 - [ ] **Step 1: Write the schema SQL**
 
-Create `sql/kb-schema.sql`:
+Create `sql/kb-schema.sql`. All objects are created in the dedicated `neuroclaw_kb` schema via `search_path` (the `vector` type resolves from Supabase's `extensions` schema, which is on the default search_path in self-hosted Supabase):
 ```sql
-create extension if not exists vector;
+create schema if not exists neuroclaw_kb;
+create extension if not exists vector with schema extensions;
+set search_path to neuroclaw_kb, public, extensions;
 
 create table if not exists kb_sources (
   source_id   text primary key,
@@ -304,22 +328,38 @@ begin
   order by c.embedding <=> query_embedding
   limit match_count;
 end; $$;
+
+-- Privileges: the self-hosted service_role must use + read/write the schema + run RPCs.
+grant usage on schema neuroclaw_kb to service_role;
+grant all on all tables in schema neuroclaw_kb to service_role;
+grant all on all sequences in schema neuroclaw_kb to service_role;
+grant execute on all functions in schema neuroclaw_kb to service_role;
+alter default privileges in schema neuroclaw_kb grant all on tables to service_role;
+alter default privileges in schema neuroclaw_kb grant execute on functions to service_role;
 ```
 
-- [ ] **Step 2: Apply the schema in Supabase**
+- [ ] **Step 2: Apply the schema on the self-hosted server**
 
-Run the SQL in the Supabase SQL editor for the Archon project (or via `psql` with the project connection string). Ask the user to run it if you lack SQL-editor access.
+Run the SQL against the self-hosted Postgres — via the Studio SQL editor or `psql` (e.g. `psql "$SUPABASE_DB_URL" -f sql/kb-schema.sql`). This is on the separate server; ask the user to run it (or to give DB access) if you can't reach Postgres directly.
 
-- [ ] **Step 3: Verify tables + RPCs exist**
+- [ ] **Step 3: Expose the `neuroclaw_kb` schema to PostgREST**
 
-Run: `npx tsx -e "import 'dotenv/config'; import('./src/db/supabase').then(async ({getSupabase})=>{const sb=getSupabase(); for(const t of ['kb_sources','kb_pages','kb_code_examples']){const r=await sb.from(t).select('*',{count:'exact',head:true}); console.log(t, r.error?.message ?? 'ok count='+r.count);}})"`
-Expected: each table prints `ok count=0`.
+On the self-hosted Supabase server, add the schema to PostgREST's exposed schemas and restart the service (per the `configure-postgrest-new-schema` procedure):
+- Edit the `rest`/PostgREST env: `PGRST_DB_SCHEMAS=public,storage,graphql_public,neuroclaw_kb` (append `,neuroclaw_kb` to the existing comma-separated list — do not drop existing entries).
+- Restart: `docker compose restart rest` (or restart the whole Supabase stack).
 
-- [ ] **Step 4: Commit**
+This is a config change on the other server — ask the user to do it if you lack access. Without it, the client gets PGRST106 "schema must be one of…".
+
+- [ ] **Step 4: Verify tables + RPCs are reachable through the API**
+
+Run: `KB_ENABLED=true npx tsx -e "import 'dotenv/config'; import('./src/db/supabase').then(async ({getSupabase})=>{const sb=getSupabase(); for(const t of ['kb_sources','kb_pages','kb_code_examples']){const r=await sb.from(t).select('*',{count:'exact',head:true}); console.log(t, r.error?.message ?? 'ok count='+r.count);}})"`
+Expected: each table prints `ok count=0`. A PGRST106 error here means the schema isn't exposed yet (redo Step 3); a "permission denied" means grants didn't apply (re-run the grant block).
+
+- [ ] **Step 5: Commit**
 
 ```bash
 git add sql/kb-schema.sql
-git commit -m "feat(kb): supabase kb schema + match_pages/match_code_examples RPCs"
+git commit -m "feat(kb): supabase kb schema (neuroclaw_kb) + match RPCs + grants"
 ```
 
 ---
@@ -932,29 +972,30 @@ git commit -m "feat(kb): register 5 KB tools (search/code/list/crawl/index) with
 - [ ] **Step 1: Write the import SQL (adapt column names to Task 1 findings)**
 
 Create `sql/kb-import-archon.sql`. This assumes Task 1 confirmed `archon_sources(source_id text, …)`, `archon_crawled_pages(source_id, url, chunk_number, content, metadata, embedding)`, `archon_code_examples(…, summary)`. **Adjust names/derivation to the real schema before running.**
+Cross-schema, run as raw SQL on the server (both schemas are visible there; the schema-targeted client can't span schemas). Replace `public` below with the real `ARCHON_DB_SCHEMA` from Task 1 if different.
 ```sql
--- Sources
-insert into kb_sources (source_id, title, summary, total_words, created_at)
+-- Sources  (public.archon_* -> neuroclaw_kb.kb_*)
+insert into neuroclaw_kb.kb_sources (source_id, title, summary, total_words, created_at)
 select source_id::text,
        coalesce(title, source_id::text),
        summary,
        coalesce(total_words, 0),
        coalesce(created_at, now())
-from archon_sources
+from public.archon_sources
 on conflict (source_id) do nothing;
 
 -- Pages (embedding copies directly: same model + 1536 dims)
-insert into kb_pages (source_id, url, chunk_number, content, metadata, embedding)
+insert into neuroclaw_kb.kb_pages (source_id, url, chunk_number, content, metadata, embedding)
 select source_id::text, url, chunk_number, content,
        coalesce(metadata, '{}'::jsonb), embedding
-from archon_crawled_pages
+from public.archon_crawled_pages
 on conflict (url, chunk_number) do nothing;
 
 -- Code examples
-insert into kb_code_examples (source_id, url, chunk_number, content, summary, metadata, embedding)
+insert into neuroclaw_kb.kb_code_examples (source_id, url, chunk_number, content, summary, metadata, embedding)
 select source_id::text, url, chunk_number, content, summary,
        coalesce(metadata, '{}'::jsonb), embedding
-from archon_code_examples
+from public.archon_code_examples
 on conflict (url, chunk_number) do nothing;
 ```
 **`source_id` mapping note:** if Archon's `source_id` is a UUID but `kb_sources.source_id` is text, `::text` preserves a deterministic key and the page/code FKs use the same cast — FKs resolve. If Task 1 found a different relationship (e.g. pages reference a numeric `sources.id`), rewrite the join accordingly and document it.
@@ -968,7 +1009,15 @@ Run `sql/kb-import-archon.sql` in the Supabase SQL editor (same project, so the 
 Create `scripts/verify-kb-import.ts`:
 ```ts
 import 'dotenv/config';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { getSupabase } from '../src/db/supabase';
+
+// archon_* live in Archon's schema; kb_* live in neuroclaw_kb. Two clients.
+const archon = createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_SERVICE_KEY!, {
+  auth: { persistSession: false },
+  db: { schema: process.env.ARCHON_DB_SCHEMA?.trim() || 'public' },
+});
+const kb = getSupabase(); // targets neuroclaw_kb
 
 const PAIRS: Array<[string, string, boolean]> = [
   ['archon_sources', 'kb_sources', false],
@@ -976,18 +1025,17 @@ const PAIRS: Array<[string, string, boolean]> = [
   ['archon_code_examples', 'kb_code_examples', true],
 ];
 
-async function counts(sb: ReturnType<typeof getSupabase>, table: string, emb: boolean) {
+async function counts(sb: SupabaseClient, table: string, emb: boolean) {
   const total = (await sb.from(table).select('*', { count: 'exact', head: true })).count ?? 0;
   const withEmb = emb ? ((await sb.from(table).select('*', { count: 'exact', head: true }).not('embedding', 'is', null)).count ?? 0) : null;
   return { total, withEmb };
 }
 
 (async () => {
-  const sb = getSupabase();
   let failed = false;
   for (const [src, dst, emb] of PAIRS) {
-    const a = await counts(sb, src, emb);
-    const b = await counts(sb, dst, emb);
+    const a = await counts(archon, src, emb);
+    const b = await counts(kb, dst, emb);
     const okTotal = a.total === b.total;
     const okEmb = !emb || (b.withEmb === b.total && a.withEmb === b.withEmb);
     console.log(`${src} -> ${dst}: total ${a.total}=${b.total} ${okTotal ? 'OK' : 'MISMATCH'}; emb ${a.withEmb}/${b.withEmb} ${okEmb ? 'OK' : 'MISMATCH'}`);
@@ -1050,13 +1098,16 @@ Add to `.env.example`:
 ```
 # ── Knowledge Base (Supabase RAG) ─────────────────────────────────────────
 KB_ENABLED=false                 # turn on the native knowledge base tools
-SUPABASE_URL=                    # Archon's Supabase project URL
-SUPABASE_SERVICE_KEY=            # service_role key
+SUPABASE_URL=                    # self-hosted Supabase gateway, e.g. http://<host>:8000
+SUPABASE_SERVICE_KEY=            # self-hosted service_role JWT (SERVICE_ROLE_KEY)
+KB_DB_SCHEMA=neuroclaw_kb        # dedicated schema; must be in PGRST_DB_SCHEMAS on the server
+ARCHON_DB_SCHEMA=public          # schema holding the source archon_* tables (import only)
 KB_EMBEDDING_MODEL=text-embedding-3-small  # MUST match imported Archon vectors
 KB_CHUNK_MAX_CHARS=2000          # ~500 tokens per chunk
 KB_CRAWL4AI_URL=http://127.0.0.1:7105/mcp
 KB_MATCH_COUNT=5
 # NOTE: KB requires MEMORY_EMBEDDINGS_ENABLED=true (boot fails loud otherwise).
+# NOTE: the neuroclaw_kb schema must be exposed via PGRST_DB_SCHEMAS + restart on the Supabase server.
 ```
 
 - [ ] **Step 4: Update prompts/docs to point at native tools**
