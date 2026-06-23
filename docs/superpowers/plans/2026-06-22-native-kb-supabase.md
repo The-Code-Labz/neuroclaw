@@ -959,7 +959,13 @@ git commit -m "feat(kb): register 5 KB tools (search/code/list/crawl/index) with
 
 ---
 
-### Task 10: One-time import of Archon data → kb_* tables
+### Task 10: One-time import of Archon data → kb_* tables  — ⏸️ DEFERRED (per user, 2026-06-22)
+
+> Skipped for now. The KB starts empty and is populated via `crawl_and_index` /
+> `index_content`. Run this task later if/when you want Archon's existing crawled
+> data; until then the embedding-parity hard gate in Task 1 is informational only
+> (no imported vectors to stay comparable with). Keep Archon running in the
+> meantime (see Task 11).
 
 **Files:**
 - Create: `sql/kb-import-archon.sql`
@@ -1061,7 +1067,14 @@ git commit -m "feat(kb): one-time archon_* -> kb_* import + count/embedding veri
 
 ### Task 11: Cutover + Archon decommission
 
-Do NOT start until Task 10 verification is clean and the consumer/plane check (Step 1) passes.
+> **⏸️ COEXIST MODE (per user, 2026-06-22):** with the import (Task 10) deferred,
+> Archon's crawled data still lives only in Archon. So do the SAFE parts of this
+> task now — add the boot guard (Step 2), document env (Step 3), make the new KB
+> tools available — but **do NOT remove Archon RAG registration (Step 5) or shut
+> down the container (Step 7)** until the import is run or you accept re-crawling.
+> The native KB runs *alongside* Archon until then.
+
+Do NOT start the decommission steps until Task 10 has run (or you've decided to re-crawl) and the consumer/plane check (Step 1) passes.
 
 **Files:**
 - Modify: `src/agent/alfred.ts` (drop Archon RAG mentions from the orchestrator prompt; keep task tooling)

@@ -40,13 +40,13 @@ embeddings + job-queue + MCP-client infrastructure rather than building new plum
 | Datastore | **Self-hosted Supabase pgvector on a separate server** (same instance Archon uses) | One Supabase; lets us import Archon's data server-side; real ANN search. Endpoint is their Kong/PostgREST gateway, not `*.supabase.co`. |
 | DB schema | **All KB objects live in a dedicated Postgres schema** (default `neuroclaw_kb`, configurable via `KB_DB_SCHEMA`), **not `public`** | User requirement. Schema must be exposed via PostgREST `PGRST_DB_SCHEMAS` + granted to `service_role`; the supabase-js client targets it via `db.schema`. |
 | KB tables | **Fresh `neuroclaw_kb.kb_sources` / `kb_pages` / `kb_code_examples`** (we own the schema) | Clean schema with HNSW + hybrid search; per 001 spec design. |
-| Existing crawl data | **One-time `INSERT…SELECT` import** `archon_* → neuroclaw_kb.kb_*` (cross-schema, raw SQL) | Keep everything Archon crawled; same model/dims → vectors copy directly. No re-crawl/re-embed. |
+| Existing crawl data | **One-time `INSERT…SELECT` import** `archon_* → neuroclaw_kb.kb_*` (cross-schema, raw SQL) — **⏸️ DEFERRED per user (2026-06-22)** | When run: keeps everything Archon crawled; same model/dims → vectors copy directly. Deferred for now; KB starts empty and grows via crawl. |
 | Memory system | **`memory_index` stays SQLite, untouched** | Separate concern; migrating 17k irreplaceable rows is out of scope/higher-risk. |
 | Connection | **`@supabase/supabase-js` (new dep) with `db: { schema: KB_DB_SCHEMA }` + our own `match_*` RPCs (in that schema)** | pgvector `<=>` + HNSW via RPC; self-hosted `service_role` key. One client targets one schema; RPCs must live in `neuroclaw_kb` and be exposed. |
 | Async embed | **Reuse the existing `embedding_generate` job** (extended with a `target`), **NOT** a new `kb_embed` type | A new job type would need the TS union **and both SQL CHECK constraints** (`db.ts:376`, `db.ts:1123`) **and** a new worker case; reusing `embedding_generate` needs none of that. |
 | Crawl transport | **crawl4ai via `src/mcp/mcp-client.ts` `callTool('http://127.0.0.1:7105/mcp', …)`** | The sidecar is a Streamable-HTTP **MCP** server, not REST. Result markdown is unwrapped from the MCP `content[].text` envelope. |
 | Capabilities | doc search + code-example search + list sources + crawl-ingest + raw-text-ingest | User selected "all of the above." |
-| Cutover | **Full decommission** of Archon after verification | User goal: "don't need Archon." |
+| Cutover | **Coexist now, full decommission later** — build native KB alongside Archon; decommission only after the import runs (or re-crawl is accepted) | Import deferred (2026-06-22); shutting Archon down before then would strand its crawled data. End goal still "don't need Archon." |
 
 ## Relationship to 001 spec
 
