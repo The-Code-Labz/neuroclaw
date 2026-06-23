@@ -1810,7 +1810,8 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'run_skill_script',
-    description: 'Execute a script bundled with a skill (under that skill\'s scripts/<file> folder). Interpreter is chosen by extension: .py → python3, .sh → bash, .js/.mjs/.cjs → node, .ts → tsx, otherwise the file itself (must be +x with a shebang). Stdin and timeout are capped. Sensitive env vars (API keys, tokens) are scrubbed before spawn. Use list_skills to discover what\'s available; use manage_skill_script to author new project-local scripts.',
+    description: 'Execute a script bundled with a skill (under that skill\'s scripts/<file> folder). Interpreter is chosen by extension: .py → python3, .sh → bash, .js/.mjs/.cjs → node, .ts → tsx, otherwise the file itself (must be +x with a shebang). Stdin and timeout are capped. Sensitive env vars (API keys, tokens) are scrubbed before spawn. Use list_skills to discover what\'s available; use manage_skill_script to author new project-local scripts. Requires exec_enabled on the calling agent.',
+    gate:        gateExec,
     schema:      S.runSkillScriptSchema,
     shape:       S.runSkillScriptShape,
     handler: async (args, ctx) => {
