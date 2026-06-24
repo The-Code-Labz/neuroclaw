@@ -583,6 +583,20 @@ export const config = {
       baseURL:    openAiKey ? 'https://api.openai.com/v1' : this.voidai.baseURL,
     };
   },
+  get kb() {
+    return {
+      enabled:            (process.env.KB_ENABLED ?? 'false').trim().toLowerCase() === 'true',
+      supabaseUrl:        process.env.SUPABASE_URL?.trim() || '',
+      supabaseServiceKey: process.env.SUPABASE_SERVICE_KEY?.trim() || '',
+      // Dedicated schema for all KB objects (must be exposed via PGRST_DB_SCHEMAS).
+      dbSchema:           process.env.KB_DB_SCHEMA?.trim() || 'neuroclaw_kb',
+      // Locked: must match the model used for imported Archon vectors.
+      embeddingModel:     process.env.KB_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
+      chunkMaxChars:      parseInt(process.env.KB_CHUNK_MAX_CHARS ?? '2000', 10), // ~500 tokens
+      crawl4aiUrl:        process.env.KB_CRAWL4AI_URL?.trim() || 'http://127.0.0.1:7105/mcp',
+      matchCount:         parseInt(process.env.KB_MATCH_COUNT ?? '5', 10),
+    };
+  },
   get memoryGraph() {
     return {
       // Default true: same LLM call as the extractor, marginal token cost,
