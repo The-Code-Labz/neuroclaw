@@ -10,6 +10,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logAnalytics, recoverOrphanAgentTasks, recoverStuckDoingTasks } from '../db';
 import { registerApiRoutes } from './routes';
+import { tokenMatches } from './auth';
 import { registerOpenAiCompatRoutes } from './openai-compat-routes';
 import { handleMcpRequest } from './mcp-route';
 import { ensureCodexMcpRegistered } from '../system/codex-config-writer';
@@ -264,7 +265,7 @@ app.use('/chat-mode', async (c, next) => {
   const cookie = c.req.header('cookie') ?? '';
   const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
   const token = c.req.query('token') ?? cookieToken ?? '';
-  if (token !== config.dashboard.token) {
+  if (!tokenMatches(token, config.dashboard.token)) {
     return c.text('Unauthorized — open Chat Mode from the NeuroClaw dashboard', 401);
   }
   await next();
@@ -295,7 +296,7 @@ app.use('/dashboard', async (c, next) => {
   const cookie = c.req.header('cookie') ?? '';
   const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
   const token = c.req.query('token') ?? cookieToken ?? '';
-  if (token !== config.dashboard.token) {
+  if (!tokenMatches(token, config.dashboard.token)) {
     return c.text('Unauthorized — append ?token=<your-token> to the URL', 401);
   }
   await next();

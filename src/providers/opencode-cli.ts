@@ -39,16 +39,21 @@ export interface OpencodeCliOptions {
 let inflight = 0;
 const queue: Array<() => void> = [];
 
+// Proper semaphore handoff: a releaser passes its slot DIRECTLY to the next
+// waiter without decrementing inflight. The old decrement-then-wake pattern let
+// a fresh acquire() slip in between the decrement and the woken waiter's
+// re-increment, over-admitting past the limit whenever concurrencyLimit > 1.
 async function acquire(): Promise<void> {
   const limit = Math.max(1, config.opencode.concurrencyLimit);
   if (inflight < limit) { inflight++; return; }
+  // Waiter path: inflight is NOT incremented here — release() hands us the
+  // releaser's still-counted slot.
   await new Promise<void>(resolve => queue.push(resolve));
-  inflight++;
 }
 function release(): void {
-  inflight--;
   const next = queue.shift();
-  if (next) next();
+  if (next) { next(); return; } // slot transfers to the waiter, count unchanged
+  inflight--;
 }
 
 export function getOpencodeCliQueueLength(): number { return queue.length; }
