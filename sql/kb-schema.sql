@@ -1,8 +1,14 @@
 -- ============================================================================
 -- NeuroClaw Knowledge Base — schema migration
 -- Target: self-hosted Supabase (supabase.neurolearninglabs.com)
--- Creates the dedicated `neuroclaw_kb` schema, tables, indexes, match RPCs,
--- and service_role grants. Idempotent: safe to re-run.
+-- Creates the dedicated `neuroclaw_kb` schema, tables, match RPCs,
+-- service_role grants, and indexes. Idempotent: safe to re-run.
+--
+-- Ordering note: tables → functions → GRANTS → indexes. Functions and grants
+-- run BEFORE the vector indexes so that even if the vector index fails (e.g.
+-- pgvector < 0.5.0 has no HNSW), the KB is still fully usable (writes + search
+-- work without an ANN index — the <=> operator falls back to a sequential scan).
+-- The vector indexes are wrapped in non-fatal DO blocks (HNSW → ivfflat → skip).
 --
 -- AFTER running this, expose the schema to the API:
 --   add `neuroclaw_kb` to PGRST_DB_SCHEMAS  (e.g. public,storage,graphql_public,neuroclaw_kb)
@@ -52,26 +58,6 @@ create table if not exists neuroclaw_kb.kb_code_examples (
   created_at   timestamptz default now(),
   unique (url, chunk_number)
 );
-
--- ── Indexes ─────────────────────────────────────────────────────────────────
--- HNSW for cosine ANN (vector_cosine_ops pairs with the <=> operator).
-
-create index if not exists kb_pages_embedding_idx
-  on neuroclaw_kb.kb_pages using hnsw (embedding vector_cosine_ops)
-  with (m = 16, ef_construction = 64);
-
-create index if not exists kb_pages_fts_idx
-  on neuroclaw_kb.kb_pages using gin (content_search_vector);
-
-create index if not exists kb_pages_source_idx
-  on neuroclaw_kb.kb_pages (source_id);
-
-create index if not exists kb_code_embedding_idx
-  on neuroclaw_kb.kb_code_examples using hnsw (embedding vector_cosine_ops)
-  with (m = 16, ef_construction = 64);
-
-create index if not exists kb_code_source_idx
-  on neuroclaw_kb.kb_code_examples (source_id);
 
 -- ── Match RPCs (called via supabase-js .rpc with db.schema = neuroclaw_kb) ────
 -- Table refs are schema-qualified so resolution never depends on runtime search_path.
@@ -128,6 +114,8 @@ end;
 $$;
 
 -- ── Privileges (self-hosted service_role must use + read/write + execute) ─────
+-- Run BEFORE the indexes so a vector-index failure can't leave the role
+-- read-only (PostgREST returns 404, not 403, when a role can't write a table).
 
 grant usage on schema neuroclaw_kb to service_role;
 grant all on all tables    in schema neuroclaw_kb to service_role;
@@ -137,3 +125,58 @@ grant execute on all functions in schema neuroclaw_kb to service_role;
 alter default privileges in schema neuroclaw_kb grant all on tables to service_role;
 alter default privileges in schema neuroclaw_kb grant all on sequences to service_role;
 alter default privileges in schema neuroclaw_kb grant execute on functions to service_role;
+
+-- ── Plain indexes (work on any PostgreSQL) ───────────────────────────────────
+
+create index if not exists kb_pages_fts_idx
+  on neuroclaw_kb.kb_pages using gin (content_search_vector);
+
+create index if not exists kb_pages_source_idx
+  on neuroclaw_kb.kb_pages (source_id);
+
+create index if not exists kb_code_source_idx
+  on neuroclaw_kb.kb_code_examples (source_id);
+
+-- ── Vector ANN indexes (best-effort, non-fatal) ──────────────────────────────
+-- HNSW needs pgvector >= 0.5.0; ivfflat needs >= 0.4.0. If neither is available
+-- the index is skipped — search still works via a sequential scan (fine for a
+-- small/starting KB). Each block catches its own error so the migration always
+-- completes (functions + grants above are already applied at this point).
+
+do $$
+begin
+  begin
+    create index if not exists kb_pages_embedding_idx
+      on neuroclaw_kb.kb_pages using hnsw (embedding vector_cosine_ops)
+      with (m = 16, ef_construction = 64);
+    raise notice 'kb: kb_pages HNSW index created';
+  exception when others then
+    raise notice 'kb: HNSW on kb_pages unavailable (%) — trying ivfflat', sqlerrm;
+    begin
+      create index if not exists kb_pages_embedding_idx
+        on neuroclaw_kb.kb_pages using ivfflat (embedding vector_cosine_ops) with (lists = 100);
+      raise notice 'kb: kb_pages ivfflat index created';
+    exception when others then
+      raise notice 'kb: no vector index on kb_pages (%) — search uses seq scan', sqlerrm;
+    end;
+  end;
+end $$;
+
+do $$
+begin
+  begin
+    create index if not exists kb_code_embedding_idx
+      on neuroclaw_kb.kb_code_examples using hnsw (embedding vector_cosine_ops)
+      with (m = 16, ef_construction = 64);
+    raise notice 'kb: kb_code_examples HNSW index created';
+  exception when others then
+    raise notice 'kb: HNSW on kb_code_examples unavailable (%) — trying ivfflat', sqlerrm;
+    begin
+      create index if not exists kb_code_embedding_idx
+        on neuroclaw_kb.kb_code_examples using ivfflat (embedding vector_cosine_ops) with (lists = 100);
+      raise notice 'kb: kb_code_examples ivfflat index created';
+    exception when others then
+      raise notice 'kb: no vector index on kb_code_examples (%) — search uses seq scan', sqlerrm;
+    end;
+  end;
+end $$;
