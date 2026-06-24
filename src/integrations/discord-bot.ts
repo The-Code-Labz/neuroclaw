@@ -342,6 +342,7 @@ interface RunningBot {
   unhealthySince:  number | null;              // timestamp when bot last entered an error/disconnect state; null when healthy
   lastCloseCode:   number | null;              // most recent shard close code; used to detect permanent (unrecoverable) failures
   permanentFailureLogged: boolean;             // true once we've logged + surfaced a permanent gateway failure (avoids log spam)
+  commandsRegistered: boolean;                 // slash commands pushed once per process; 'ready' fires again on every reconnect
 }
 
 const running = new Map<string, RunningBot>();
@@ -1573,6 +1574,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     unhealthySince:  null,
     lastCloseCode:   null,
     permanentFailureLogged: false,
+    commandsRegistered: false,
   };
   running.set(row.id, bot);
   updateDiscordBot(row.id, { status: 'connecting', last_started_at: new Date().toISOString() });
@@ -1603,6 +1605,11 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     });
 
     // Register built-in commands + any skills the bot owner has opted in to.
+    // 'ready' fires again on every gateway reconnect, but the command catalog
+    // doesn't change at runtime — re-pushing it to every guild on each resume is
+    // pure rate-limit churn. Do it once per process.
+    if (bot.commandsRegistered) return;
+    bot.commandsRegistered = true;
     const builtinCmds = getCommandCatalog('discord').map(cmd => ({
       name:        cmd.name,
       description: cmd.description.length > 100
