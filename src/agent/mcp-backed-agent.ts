@@ -8,7 +8,7 @@
 import fs from 'fs';
 import path from 'path';
 import { randomUUID } from 'crypto';
-import { getMcpServer, parseMcpHeaders, saveMessage, startRun, endRun, type AgentRecord } from '../db';
+import { getMcpServer, parseMcpHeaders, saveMessage, deleteLastUserMessage, startRun, endRun, type AgentRecord } from '../db';
 import { callTool } from '../mcp/mcp-client';
 import { logger } from '../utils/logger';
 import { logHive, getCrossSessionContext, getSharedCommsNotesContext } from '../system/hive-mind';
@@ -101,6 +101,11 @@ export async function chatStreamMcp(
     );
     await onMeta?.({ type: 'error', error: detail });
     if (ownsRun) endRun(activeRunId, { status: 'error', error_text: detail });
+    // H4: the user row was saved (line ~64) before this remote call failed, and
+    // no assistant reply follows. MCP agents keep no in-memory history, so the DB
+    // row is the only state — drop the orphan so it can't form a consecutive-user
+    // transcript on the next turn.
+    deleteLastUserMessage(sessionId, agentRecord.id);
     throw e;
   }
 
