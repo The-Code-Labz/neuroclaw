@@ -67,6 +67,7 @@ export type HiveAction =
   | 'agent_heartbeat'
   | 'mcp_probe_ok'
   | 'mcp_probe_failed'
+  | 'kb_ingested'
   | 'skill_created'
   | 'skill_authored'
   | 'skill_forge_failed'
