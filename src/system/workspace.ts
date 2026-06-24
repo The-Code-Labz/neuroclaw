@@ -37,6 +37,27 @@ export function workspaceRoot(): string {
   return path.resolve(config.workspace.root);
 }
 
+// Persistent sandbox buckets — direct children of the workspace root that the
+// orphan/TTL sweep NEVER reaps. `_shared` is the sessionless scratch bucket (was
+// already orphan-exempt; now TTL-exempt too, matching its documented "persistent
+// scratch" intent). `_persistent` is an explicit home for long-lived files that
+// live in the agent sandbox by design (e.g. relocated out of the repo root).
+// Both survive restarts and the 5-minute cleanup tick. See persistentDir().
+const PERSISTENT_BUCKETS = new Set(['_shared', '_persistent']);
+
+/** Absolute path to a persistent sandbox bucket that the sweep never reaps,
+ *  optionally a sanitized sub-path within it. Created on demand; mirrors the
+ *  resolveWorkspace fallbacks (tmpdir on mkdir failure). Defaults to the
+ *  `_persistent` bucket. */
+export function persistentDir(sub?: string): string {
+  const leaf = sub ? sanitizeId(sub, 'misc') : '';
+  const dir = path.join(workspaceRoot(), '_persistent', leaf);
+  if (tryMkdir(dir)) return dir;
+  const tmp = path.join(os.tmpdir(), 'neuroclaw-workspaces', '_persistent', leaf);
+  if (tryMkdir(tmp)) return tmp;
+  return os.tmpdir();
+}
+
 function tryMkdir(dir: string): boolean {
   try { fs.mkdirSync(dir, { recursive: true }); return true; }
   catch (err) {
@@ -90,7 +111,7 @@ export function sessionUploadsDir(sessionId: string | null | undefined): string 
 /** Remove a single session's workspace subtree (all its agents). Best-effort. */
 export async function cleanupSession(sessionId: string): Promise<void> {
   const ses = sanitizeId(sessionId, '');
-  if (!ses || ses === '_shared') return;  // never blow away the shared bucket
+  if (!ses || PERSISTENT_BUCKETS.has(ses)) return;  // never blow away a persistent bucket
   const dir = path.join(workspaceRoot(), ses);
   try {
     await fsp.rm(dir, { recursive: true, force: true });
@@ -103,8 +124,9 @@ export async function cleanupSession(sessionId: string): Promise<void> {
 
 /**
  * Remove session-workspace dirs whose session no longer exists in the DB, or
- * whose mtime exceeds the TTL. The `_shared` bucket is aged by TTL only (never
- * removed for "no session"). Capped per run; returns the count removed.
+ * whose mtime exceeds the TTL. Persistent buckets (`_shared`, `_persistent`) are
+ * never reaped — neither for "no session" nor by TTL. Capped per run; returns
+ * the count removed.
  */
 export async function sweepOrphans(opts?: { maxPerRun?: number }): Promise<number> {
   const root = workspaceRoot();
@@ -123,6 +145,7 @@ export async function sweepOrphans(opts?: { maxPerRun?: number }): Promise<numbe
   for (const ent of entries) {
     if (removed >= max) break;
     if (!ent.isDirectory()) continue;
+    if (PERSISTENT_BUCKETS.has(ent.name)) continue;  // never reap persistent buckets
     const sesDir = path.join(root, ent.name);
 
     let aged = false;
@@ -131,8 +154,7 @@ export async function sweepOrphans(opts?: { maxPerRun?: number }): Promise<numbe
       catch { continue; }
     }
 
-    // `_shared` is persistent scratch — only TTL can reap it, never "no session".
-    const orphaned = ent.name !== '_shared' && !getSessionById(ent.name);
+    const orphaned = !getSessionById(ent.name);
 
     if (orphaned || aged) {
       try {
