@@ -78,11 +78,11 @@ create or replace function neuroclaw_kb.match_pages(
 begin
   return query
   select p.id, p.source_id, p.url, p.chunk_number, p.content, p.metadata,
-         1 - (p.embedding <=> query_embedding) as similarity
+         1 - (p.embedding operator(extensions.<=>) query_embedding) as similarity
   from neuroclaw_kb.kb_pages p
   where p.embedding is not null
     and (filter_source is null or p.source_id = filter_source)
-  order by p.embedding <=> query_embedding
+  order by p.embedding operator(extensions.<=>) query_embedding
   limit match_count;
 end;
 $$;
@@ -104,11 +104,11 @@ create or replace function neuroclaw_kb.match_code_examples(
 begin
   return query
   select c.id, c.source_id, c.url, c.chunk_number, c.content, c.summary, c.metadata,
-         1 - (c.embedding <=> query_embedding) as similarity
+         1 - (c.embedding operator(extensions.<=>) query_embedding) as similarity
   from neuroclaw_kb.kb_code_examples c
   where c.embedding is not null
     and (filter_source is null or c.source_id = filter_source)
-  order by c.embedding <=> query_embedding
+  order by c.embedding operator(extensions.<=>) query_embedding
   limit match_count;
 end;
 $$;
