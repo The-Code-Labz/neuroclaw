@@ -58,13 +58,29 @@ class CodexAppServerProcess {
   private pending = new Map<number | string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   private handlers = new Map<string, ServerRequestHandler>();      // one handler per method (Map.set semantics)
   private emitter = new EventEmitter();
+  private startPromise: Promise<void> | null = null;
 
   constructor() { this.emitter.setMaxListeners(0); }
 
   isRunning(): boolean { return this.proc !== null && !this.proc.killed && this.proc.exitCode === null; }
 
-  async start(env: Record<string, string | undefined>): Promise<void> {
-    if (this.isRunning()) return;
+  // Idempotent + concurrency-safe cold start. Returns immediately when the
+  // process is already up AND the initialize handshake has completed. While a
+  // cold start is in flight, every concurrent caller awaits the SAME promise, so
+  // a second caller can never send thread/start before the handshake finishes
+  // (and no second process is ever spawned over the first).
+  start(env: Record<string, string | undefined>): Promise<void> {
+    if (this.isRunning() && this.initialized) return Promise.resolve();
+    if (this.startPromise) return this.startPromise;
+    this.startPromise = this._start(env).finally(() => { this.startPromise = null; });
+    return this.startPromise;
+  }
+
+  private async _start(env: Record<string, string | undefined>): Promise<void> {
+    // Tear down any half-alive process left by a prior init that failed AFTER
+    // spawn (e.g. the initialize request rejected without an exit event), so we
+    // never orphan a running child by overwriting this.proc below.
+    if (this.proc) { try { this.proc.kill(); } catch { /* ignore */ } this.proc = null; }
     const cmd = config.codex.cliCommand;
     const proc = spawn(cmd, ['app-server'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.proc = proc;
@@ -292,6 +308,21 @@ function createTurnSubscription(proc: CodexAppServerProcess, threadId: string) {
   let sawCompletion = false;
   const ping = () => { wake?.(); wake = null; };
 
+  // Bound the turn. Without this, a wedged codex (deltas then silence, or one
+  // that never sends turn/completed) keeps `drain` blocked on its wake promise
+  // forever — the SSE stream never closes, the session queue jams, and the run
+  // heartbeats "thinking" indefinitely. Mirror codex-cli's hard cap
+  // (config.codex.timeoutMs). On expiry we fail the turn; the caller's finally
+  // archives the ephemeral thread, which stops codex working on it.
+  let hardTimer: ReturnType<typeof setTimeout> | null = null;
+  const failTimeout = () => {
+    if (done) return;
+    const mins = Math.round(config.codex.timeoutMs / 60000);
+    pendingError = new Error(`codex app-server turn exceeded hard timeout (${mins}m)`);
+    done = true;
+    ping();
+  };
+
   const onDelta = (raw: unknown) => { const p = raw as AgentMessageDeltaNotification; if (p?.delta) { queue.push(p.delta); ping(); } };
   const onUsageNote = (raw: unknown) => { const p = raw as ThreadTokenUsageUpdatedNotification; if (p?.tokenUsage?.last) latestUsage = p.tokenUsage.last; };
   const onCompleted = () => { sawCompletion = true; done = true; ping(); };
@@ -304,8 +335,10 @@ function createTurnSubscription(proc: CodexAppServerProcess, threadId: string) {
   proc.once(`turn/completed:${threadId}`, onCompleted);
   proc.once(`error:${threadId}`, onError);
   proc.once('process_exit', onProcExit);
+  hardTimer = setTimeout(failTimeout, config.codex.timeoutMs);
 
   const dispose = () => {
+    if (hardTimer) { clearTimeout(hardTimer); hardTimer = null; }
     proc.off(`item/agentMessage/delta:${threadId}`, onDelta);
     proc.off(`thread/tokenUsage/updated:${threadId}`, onUsageNote);
     proc.off(`turn/completed:${threadId}`, onCompleted);
@@ -360,7 +393,10 @@ export async function* streamCodexAppServerChat(
   const scrubber = createStreamScrubber(sub.resolved);
 
   const proc = getProcess();
-  if (!proc.isRunning()) await proc.start(buildChildEnv());
+  // Always await — start() is idempotent and a no-op on a warm process, but on
+  // a cold/in-flight start it makes concurrent turns share one handshake so none
+  // sends thread/start before initialize completes.
+  await proc.start(buildChildEnv());
 
   registerToolDispatch(proc);   // no-op after first call (guarded); ctx-agnostic
 
