@@ -4098,8 +4098,13 @@ export interface MemoryExtractPayload {
 }
 
 export interface EmbeddingGeneratePayload {
-  memoryIndexId: string;
-  text:          string;
+  /** Memory path (existing behavior). Required when target is 'memory'/absent. */
+  memoryIndexId?: string;
+  text:           string;
+  /** KB path. When set, the vector is written to Supabase instead of SQLite. */
+  target?:        'memory' | 'kb_pages' | 'kb_code_examples';
+  /** Supabase row id for KB targets. */
+  rowId?:         number;
 }
 
 export interface WorkflowRunPayload {

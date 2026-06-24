@@ -467,6 +467,20 @@ async function _runMemoryExtractJob(payload: MemoryExtractPayload): Promise<stri
 }
 
 async function _runEmbeddingJob(payload: EmbeddingGeneratePayload): Promise<string> {
+  // KB targets write to Supabase; default/'memory' keeps the original SQLite path.
+  if (payload.target === 'kb_pages' || payload.target === 'kb_code_examples') {
+    const { embedKbText } = await import('../kb/kb-embeddings');
+    const vector = await embedKbText(payload.text);
+    if (!vector) return JSON.stringify({ ok: false, reason: 'embedder_disabled' });
+    const { getSupabase } = await import('../db/supabase');
+    const { error } = await getSupabase()
+      .from(payload.target)
+      .update({ embedding: vector })
+      .eq('id', payload.rowId!);
+    if (error) throw new Error(`kb embed: ${error.message}`);
+    return JSON.stringify({ ok: true, target: payload.target, rowId: payload.rowId });
+  }
+
   const { embedText, packVector } = await import('../memory/embeddings');
   const result = await embedText(payload.text);
   if (!result) return JSON.stringify({ ok: false, reason: 'embedder_disabled' });
