@@ -568,3 +568,26 @@ export const sendDocumentShape = {
   filename: z.string().optional().describe('Override the display name shown to the user. Defaults to the basename of path.'),
 };
 export const sendDocumentSchema = z.object(sendDocumentShape);
+
+export const kbSearchShape = {
+  query:  z.string().describe('Natural-language query to search the knowledge base.'),
+  source: z.string().optional().describe('Restrict to a single source_id (from list_knowledge_sources).'),
+  limit:  z.number().int().min(1).max(20).optional().describe('Max results (default 5).'),
+};
+export const kbSearchSchema = z.object(kbSearchShape);
+
+export const kbCrawlShape = {
+  url:  z.string().describe('URL to crawl and index into the knowledge base.'),
+  deep: z.boolean().optional().describe('Multi-page BFS crawl instead of a single page.'),
+};
+export const kbCrawlSchema = z.object(kbCrawlShape);
+
+export const kbIndexContentShape = {
+  text:  z.string().describe('Raw text/markdown to index directly (no crawl).'),
+  label: z.string().describe('Source label/id to group this content under.'),
+  url:   z.string().optional().describe('Optional origin URL for attribution.'),
+};
+export const kbIndexContentSchema = z.object(kbIndexContentShape);
+
+export const kbListSourcesShape = {} as const;
+export const kbListSourcesSchema = z.object(kbListSourcesShape);

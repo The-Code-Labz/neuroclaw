@@ -24,6 +24,8 @@ import {
   writeVaultNoteTool, saveSessionSummaryTool, compactContextTool,
 } from '../memory/memory-tools';
 import { vaultGetContextPack, vaultLogHandoff, vaultCreateCheckpoint } from '../memory/vault-client';
+import { searchKnowledgeBase, searchCodeExamples, listSources } from '../kb/kb-search';
+import { crawlAndIndex, ingestKbContent } from '../kb/kb-ingest';
 import {
   getAllAgents, getAgentByName, getAgentById, getDb,
   createSession, saveMessage,
@@ -144,6 +146,16 @@ function gateExec(ctx: ToolContext): GateResult {
   if (!ctx.agentId) return { allowed: false, reason: 'exec requires an agent context' };
   const agent = getAgentById(ctx.agentId);
   if (!agent?.exec_enabled) return { allowed: false, reason: 'exec is not enabled for this agent' };
+  return ALLOW;
+}
+function gateKb(_ctx: ToolContext): GateResult {
+  return config.kb.enabled ? ALLOW : { allowed: false, reason: 'knowledge base disabled (KB_ENABLED=false)' };
+}
+// Write path: KB is global + agent-writable (poisoning surface). v1 = depth-0 only.
+function gateKbWrite(ctx: ToolContext): GateResult {
+  const base = gateKb(ctx);
+  if (!base.allowed) return base;
+  if ((ctx.spawnDepth ?? 0) >= 1) return { allowed: false, reason: 'KB ingest is not available to sub-agents (depth limit)' };
   return ALLOW;
 }
 function gateBrowser(_ctx: ToolContext): GateResult {
@@ -323,6 +335,53 @@ export const registry: ToolDef[] = [
         session_id:   ctx.sessionId ?? null,
       });
     },
+  },
+
+  // ── knowledge base (Supabase RAG) ────────────────────────────────────────
+  {
+    name:        'search_knowledge_base',
+    core:        true,
+    externalSurface: true,
+    description: 'Semantic search over the crawled documentation knowledge base. Use BEFORE answering questions about external libraries/docs the team has indexed.',
+    schema:      S.kbSearchSchema,
+    shape:       S.kbSearchShape,
+    gate:        gateKb,
+    handler: async (args) => searchKnowledgeBase(args.query, { source: args.source, limit: args.limit }),
+  },
+  {
+    name:        'search_code_examples',
+    description: 'Semantic search over indexed code examples in the knowledge base.',
+    schema:      S.kbSearchSchema,
+    shape:       S.kbSearchShape,
+    gate:        gateKb,
+    handler: async (args) => searchCodeExamples(args.query, { source: args.source, limit: args.limit }),
+  },
+  {
+    name:        'list_knowledge_sources',
+    description: 'List the sources currently indexed in the knowledge base (source_id, title, summary).',
+    schema:      S.kbListSourcesSchema,
+    shape:       S.kbListSourcesShape,
+    gate:        gateKb,
+    handler: async () => listSources(),
+  },
+  {
+    name:        'crawl_and_index',
+    description: 'Crawl a URL with crawl4ai and index it into the knowledge base for future semantic search.',
+    schema:      S.kbCrawlSchema,
+    shape:       S.kbCrawlShape,
+    gate:        gateKbWrite,
+    handler: async (args, ctx) => crawlAndIndex({ url: args.url, deep: args.deep, callerAgentId: ctx.agentId ?? null }),
+  },
+  {
+    name:        'index_content',
+    description: 'Index raw text/markdown directly into the knowledge base (no crawl).',
+    schema:      S.kbIndexContentSchema,
+    shape:       S.kbIndexContentShape,
+    gate:        gateKbWrite,
+    handler: async (args, ctx) => ingestKbContent({
+      text: args.text, sourceId: args.label, url: args.url ?? `manual://${args.label}`,
+      title: args.label, callerAgentId: ctx.agentId ?? null, kind: 'page',
+    }),
   },
 
   // ── agent comms / orchestration ──────────────────────────────────────────

@@ -1,4 +1,129 @@
 {
+  "abacus_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate, or the edit/upscale instruction."
+      },
+      "operation": {
+        "description": "Default 'generate'. 'edit' transforms input_image per the prompt; 'upscale' increases its resolution. edit/upscale REQUIRE input_image.",
+        "type": "string",
+        "enum": [
+          "generate",
+          "edit",
+          "upscale"
+        ]
+      },
+      "input_image": {
+        "description": "For edit/upscale: the source image as an https URL or base64 data URL.",
+        "type": "string"
+      },
+      "model": {
+        "description": "Abacus image model id. Defaults per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. See /api/models?provider=abacus (media_type=image).",
+        "type": "string"
+      },
+      "num_images": {
+        "description": "How many images to generate (1-4, generate only). Default 1.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4
+      },
+      "aspect_ratio": {
+        "description": "e.g. \"1:1\", \"16:9\", \"2:3\" — varies by model.",
+        "type": "string"
+      },
+      "resolution": {
+        "description": "Output resolution where supported, e.g. \"1K\", \"2K\", \"4K\".",
+        "type": "string"
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "abacus_speech": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "description": "Text to synthesize into speech."
+      },
+      "model": {
+        "description": "Abacus TTS model id. Defaults to gemini-2.5-flash-preview-tts (verified). Others: gpt-audio-mini, gemini-2.5-pro-preview-tts. Not every listed id is invocable (openai_tts/elevenlabs are rejected).",
+        "type": "string"
+      },
+      "voice": {
+        "description": "Voice id/name, model-specific. Omit for the model default.",
+        "type": "string"
+      },
+      "format": {
+        "description": "Audio output format, e.g. \"mp3\", \"wav\", \"opus\". Default mp3.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "text"
+    ],
+    "additionalProperties": false
+  },
+  "abacus_video": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the video to generate."
+      },
+      "model": {
+        "description": "Abacus video model id. Defaults to sora. Others: veo3, kling_ai_v3, runway, luma_labs, seedance. See /api/models?provider=abacus (media_type=video).",
+        "type": "string"
+      },
+      "input_image": {
+        "description": "Optional source image (https URL or base64 data URL) for image-to-video.",
+        "type": "string"
+      },
+      "duration": {
+        "description": "Desired clip length in seconds, where the model supports it (e.g. 5, 8).",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "analyze_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "The image upload id from list_uploads."
+      },
+      "question": {
+        "description": "Optional focus for the vision model.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "additionalProperties": false
+  },
   "ask_alfred": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -127,6 +252,41 @@
         "type": "string"
       }
     },
+    "additionalProperties": false
+  },
+  "autonomous_mode": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "start",
+          "stop",
+          "status"
+        ],
+        "description": "start the autonomous Mission Control loop, stop it, or report status."
+      },
+      "maxTasks": {
+        "description": "Override: max tasks to work before reporting back.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "maxMinutes": {
+        "description": "Override: wall-clock budget in minutes.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "defaultAgentName": {
+        "description": "Fallback agent (by name) for tasks with no assignee.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "action"
+    ],
     "additionalProperties": false
   },
   "bash_run": {
@@ -306,6 +466,21 @@
     ],
     "additionalProperties": false
   },
+  "claim_next_task": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "description": "Restrict to tasks in this project id.",
+        "type": "string"
+      },
+      "feature": {
+        "description": "Restrict to tasks with this feature label.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
   "compact_context": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -317,6 +492,24 @@
     },
     "required": [
       "conversation"
+    ],
+    "additionalProperties": false
+  },
+  "crawl_and_index": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string",
+        "description": "URL to crawl and index into the knowledge base."
+      },
+      "deep": {
+        "description": "Multi-page BFS crawl instead of a single page.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "url"
     ],
     "additionalProperties": false
   },
@@ -712,6 +905,46 @@
     ],
     "additionalProperties": false
   },
+  "generate_carbone_document": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "templateHtml": {
+        "description": "Raw HTML template content containing Carbone tags like {d.name}. Optional if templatePath is provided.",
+        "type": "string"
+      },
+      "templatePath": {
+        "description": "Absolute path to a local template file (DOCX, XLSX, ODT, ODS, HTML) on the host. Optional if templateHtml is provided.",
+        "type": "string"
+      },
+      "data": {
+        "type": "object",
+        "propertyNames": {
+          "type": "string"
+        },
+        "additionalProperties": {},
+        "description": "JSON data payload representing the fields to merge into the template."
+      },
+      "convertTo": {
+        "default": "pdf",
+        "description": "The output document format. Default is pdf.",
+        "type": "string",
+        "enum": [
+          "pdf",
+          "html",
+          "docx",
+          "xlsx",
+          "odt",
+          "ods"
+        ]
+      }
+    },
+    "required": [
+      "data",
+      "convertTo"
+    ],
+    "additionalProperties": false
+  },
   "generate_image": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -915,6 +1148,43 @@
     ],
     "additionalProperties": false
   },
+  "get_upload": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "The upload id from list_uploads."
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "additionalProperties": false
+  },
+  "index_content": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "description": "Raw text/markdown to index directly (no crawl)."
+      },
+      "label": {
+        "type": "string",
+        "description": "Source label/id to group this content under."
+      },
+      "url": {
+        "description": "Optional origin URL for attribution.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "text",
+      "label"
+    ],
+    "additionalProperties": false
+  },
   "list_agents": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -956,6 +1226,12 @@
     },
     "additionalProperties": false
   },
+  "list_knowledge_sources": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
   "list_my_subtasks": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -995,6 +1271,12 @@
     "additionalProperties": false
   },
   "list_temp_agents": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "list_uploads": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
@@ -1361,6 +1643,28 @@
     ],
     "additionalProperties": false
   },
+  "respond": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "content": {
+        "type": "string",
+        "description": "Your complete response to the user's message."
+      },
+      "session_id": {
+        "description": "Session ID from the system prompt (if provided).",
+        "type": "string"
+      },
+      "run_id": {
+        "description": "Run ID from the system prompt (if provided).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "content"
+    ],
+    "additionalProperties": false
+  },
   "run_skill_script": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1457,6 +1761,10 @@
           "code",
           "prose"
         ]
+      },
+      "force": {
+        "description": "Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.",
+        "type": "boolean"
       }
     },
     "required": [
@@ -1555,6 +1863,54 @@
       "name",
       "job_type",
       "config"
+    ],
+    "additionalProperties": false
+  },
+  "search_code_examples": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Natural-language query to search the knowledge base."
+      },
+      "source": {
+        "description": "Restrict to a single source_id (from list_knowledge_sources).",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Max results (default 5).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "search_knowledge_base": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Natural-language query to search the knowledge base."
+      },
+      "source": {
+        "description": "Restrict to a single source_id (from list_knowledge_sources).",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Max results (default 5).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20
+      }
+    },
+    "required": [
+      "query"
     ],
     "additionalProperties": false
   },
@@ -1771,6 +2127,50 @@
     },
     "required": [
       "job_id"
+    ],
+    "additionalProperties": false
+  },
+  "web_search": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Search query. 2-8 keywords work better than full sentences."
+      },
+      "category": {
+        "description": "Search category (default general). Use \"it\" for programming/dev queries, \"science\" for academic papers, \"news\" with time_range=day for fresh news.",
+        "type": "string",
+        "enum": [
+          "general",
+          "news",
+          "images",
+          "videos",
+          "it",
+          "science",
+          "files",
+          "social media",
+          "map"
+        ]
+      },
+      "time_range": {
+        "description": "Restrict results to this recency window.",
+        "type": "string",
+        "enum": [
+          "day",
+          "month",
+          "year"
+        ]
+      },
+      "max_results": {
+        "description": "Max results to return (default 8).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 25
+      }
+    },
+    "required": [
+      "query"
     ],
     "additionalProperties": false
   },
