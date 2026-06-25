@@ -166,8 +166,16 @@ export function getTasksBySession(sessionId: string): BackgroundTask[] {
 
 export function cleanupOldTasks(maxAgeMs: number = 3600000): void {
   const cutoff = Date.now() - maxAgeMs;
+  // A 'running' task whose completion callback never fires (process crash mid-run,
+  // a hung worker promise) has no completedAt and would otherwise live forever,
+  // growing the map monotonically. Evict by startedAt past a generous TTL so the
+  // map stays bounded; the authoritative state is SQLite, not this in-process map.
+  const runningCutoff = Date.now() - Math.max(maxAgeMs, 6 * 3600000);
   for (const [id, task] of tasks) {
     if (task.completedAt && task.completedAt.getTime() < cutoff) {
+      tasks.delete(id);
+    } else if (!task.completedAt && task.startedAt.getTime() < runningCutoff) {
+      logger.warn('background-tasks: evicting never-finalized running task', { id, agentId: task.agentId, ageMs: Date.now() - task.startedAt.getTime() });
       tasks.delete(id);
     }
   }

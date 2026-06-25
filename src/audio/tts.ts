@@ -13,6 +13,7 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { fetchRetry } from './retry';
+import { pcmToWav } from '../agent/abacus-media';
 
 export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox';
 
@@ -142,7 +143,12 @@ async function synthesizeElevenLabs(
     const detail = await safeReadError(res);
     throw new Error(`tts (elevenlabs): HTTP ${res.status} ${detail}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
+  const raw = Buffer.from(await res.arrayBuffer());
+  // ElevenLabs has no WAV container output — `wav` is requested as pcm_16000
+  // (headerless 16 kHz / mono / 16-bit raw PCM). Wrap it in a RIFF header so the
+  // 'audio/wav' mime is truthful; otherwise consumers (<audio>, Discord) play
+  // raw PCM as static.
+  const buf = format === 'wav' ? pcmToWav(raw, 16000, 1, 16) : raw;
   return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'elevenlabs', voiceId: voice, model };
 }
 

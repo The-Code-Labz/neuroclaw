@@ -485,6 +485,9 @@ export async function* iterate(
   } catch { /* best-effort */ }
 
   yield { type: 'artifact.emit', payload: next };
+  // Persist terminal status like generate() does — without this an iterated
+  // project's history badge stays stuck at whatever it was (commonly 'building').
+  updateProject(p.id, { status: 'complete' });
   logger.info(`canvas/iterate: project complete — ${p.id}`);
   yield { type: 'project.complete', payload: { projectId: p.id } };
 }
