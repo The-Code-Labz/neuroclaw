@@ -4326,7 +4326,7 @@ export function claimNextJob(): JobRow | null {
  * 'doing' (assigned to that agent, heartbeat stamped so it is immediately
  * "live" to Sentinel). Mirrors claimNextJob's IMMEDIATE-transaction pattern so
  * two agents never claim the same row. Eligible = status 'todo', not archived,
- * task_source in ('dashboard','archon'), and either unassigned or already
+ * task_source = 'dashboard', and either unassigned or already
  * assigned to this agent. Optional project_id / feature filters.
  * Returns the claimed task row, or null if the board has nothing for this agent.
  */

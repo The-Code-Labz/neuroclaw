@@ -1,7 +1,7 @@
 /**
  * mcp/secretManifest.ts — MCP secret manifest parser (spec v3 §7.3).
  *
- *     mcp: archon
+ *     mcp: my-server
  *     secrets:
  *       - SHARED_SUPABASE_URL
  *       - NEUROCLAW_DATABASE_URL

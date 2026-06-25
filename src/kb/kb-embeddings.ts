@@ -1,5 +1,5 @@
 // KB embeddings. Reuses memory/embeddings.embedText but enforces the locked
-// model + dimension so KB vectors stay comparable to imported Archon vectors.
+// model + dimension so new KB vectors stay comparable to the existing ones.
 import { embedText } from '../memory/embeddings';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -14,7 +14,7 @@ function normalizeModel(m: string): string {
 /**
  * Fail-loud config check. Call once at boot when KB is enabled.
  * Guards against the two silent-failure modes: embeddings globally disabled,
- * and a live model that won't match imported Archon vectors.
+ * and a live model that won't match the KB's existing embedded vectors.
  */
 export function assertKbEmbeddingHealthy(): void {
   if (!config.kb.enabled) return;
@@ -22,7 +22,7 @@ export function assertKbEmbeddingHealthy(): void {
     throw new Error('kb: KB_ENABLED=true but MEMORY_EMBEDDINGS_ENABLED is false — KB rows would never get embeddings. Enable embeddings or disable KB.');
   }
   if (normalizeModel(config.embeddings.model) !== normalizeModel(config.kb.embeddingModel)) {
-    throw new Error(`kb: live embedding model "${config.embeddings.model}" != KB model "${config.kb.embeddingModel}". New vectors would not match imported Archon vectors.`);
+    throw new Error(`kb: live embedding model "${config.embeddings.model}" != KB model "${config.kb.embeddingModel}". New vectors would not match the KB's existing embedded vectors.`);
   }
 }
 
