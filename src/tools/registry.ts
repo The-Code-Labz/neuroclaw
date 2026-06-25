@@ -23,7 +23,6 @@ import {
   searchMemoryTool,
   writeVaultNoteTool, saveSessionSummaryTool, compactContextTool,
 } from '../memory/memory-tools';
-import { vaultGetContextPack, vaultLogHandoff, vaultCreateCheckpoint } from '../memory/vault-client';
 import { searchKnowledgeBase, searchCodeExamples, listSources } from '../kb/kb-search';
 import { crawlAndIndex, ingestKbContent } from '../kb/kb-ingest';
 import {
@@ -1145,32 +1144,6 @@ Requires ABACUS_API_KEY in .env.`,
         agents: rows,
       };
     },
-  },
-
-  // ── vault auxiliaries (Claude-only today; promoted to all surfaces) ──────
-  {
-    name:        'log_handoff',
-    description: 'Record an agent-to-agent handoff in NeuroVault.',
-    schema:      S.logHandoffSchema,
-    shape:       S.logHandoffShape,
-    gate:        gateMcp,
-    handler: async (args) => vaultLogHandoff(args),
-  },
-  {
-    name:        'create_checkpoint',
-    description: 'Create a vault checkpoint for the current session.',
-    schema:      S.createCheckpointSchema,
-    shape:       S.createCheckpointShape,
-    gate:        gateMcp,
-    handler: async (args) => vaultCreateCheckpoint(args),
-  },
-  {
-    name:        'get_context_pack',
-    description: 'Fetch the most recent NeuroVault context pack — a curated handoff bundle of recent insights/procedures/preferences.',
-    schema:      S.getContextPackSchema,
-    shape:       S.getContextPackShape,
-    gate:        gateMcp,
-    handler: async () => vaultGetContextPack(),
   },
 
   // ── exec (gated per-agent) ──────────────────────────────────────────────

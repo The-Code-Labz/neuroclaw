@@ -513,19 +513,6 @@
     ],
     "additionalProperties": false
   },
-  "create_checkpoint": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "summary": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "summary"
-    ],
-    "additionalProperties": false
-  },
   "create_n8n_workflow": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1055,12 +1042,6 @@
     ],
     "additionalProperties": false
   },
-  "get_context_pack": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {},
-    "additionalProperties": false
-  },
   "get_downtime_windows": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1286,27 +1267,6 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
-    "additionalProperties": false
-  },
-  "log_handoff": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "from": {
-        "type": "string"
-      },
-      "to": {
-        "type": "string"
-      },
-      "summary": {
-        "type": "string"
-      }
-    },
-    "required": [
-      "from",
-      "to",
-      "summary"
-    ],
     "additionalProperties": false
   },
   "manage_project": {
