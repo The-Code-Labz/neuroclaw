@@ -228,10 +228,8 @@ const Memory = () => {
         tags: m.tags ? m.tags.split(',').map(t => t.trim()).filter(Boolean) : [],
         importance: m.importance ?? 0.5,
         salience: m.salience ?? 0.5,
-        promoted: !!(m.vault_path || m.vault_note_id),
-        vault: m.vault_path || m.vault_note_id || '—',
         agent: m.agent_id?.slice(0, 8) || '—',
-        state: m.vault_path ? 'promoted' : 'local',
+        state: (m.salience ?? 0.5) > 0.3 ? 'active' : 'low-salience',
         lastSeen: m.last_accessed ? new Date(m.last_accessed).toLocaleDateString() : new Date(m.created_at).toLocaleDateString(),
         decay: false,
         _raw: m,
@@ -282,7 +280,7 @@ const Memory = () => {
   if (empty) {
     return (
       <div>
-        <PageHeader title="Memory" subtitle="// neural archive · salience · promotion" right={<>
+        <PageHeader title="Memory" subtitle="// supabase pgvector · salience · recall" right={<>
           <button className="nc-btn" onClick={() => loadMemories(true)}><Icon name="refresh" size={12}/> Refresh</button>
         </>}/>
         <MemoryImport />
@@ -300,7 +298,7 @@ const Memory = () => {
   const list = memories.filter(m => !search || (m.title + ' ' + m.summary).toLowerCase().includes(search.toLowerCase()));
 
   const onDelete = async (m) => {
-    if (!confirm(`Delete memory "${m.title}"? (Vault note is not removed.)`)) return;
+    if (!confirm(`Delete memory "${m.title}"? This removes it from long-term memory.`)) return;
     try {
       await fetch('/api/memory/index/' + (m._raw?.id || m.id), { method: 'DELETE', credentials: 'same-origin' });
       setMemories(prev => prev.filter(x => (x._raw?.id || x.id) !== (m._raw?.id || m.id)));
@@ -352,7 +350,6 @@ const Memory = () => {
                   <span className="mono muted" style={{ fontSize: 9 }}>{m.id}</span>
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: '#fff', marginBottom: 4, display: 'flex', gap: 6, alignItems: 'flex-start' }}>
-                  {m.promoted && <Icon name="star" size={11} className="amberc" style={{ marginTop: 2, flex: 'none' }}/>}
                   <span>{m.title}</span>
                 </div>
                 <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', lineHeight: 1.5, marginBottom: 8 }}>{m.summary}</div>
@@ -386,7 +383,6 @@ const Memory = () => {
           <div className="nc-panel glow hide-tablet" style={{ padding: 14, alignSelf: 'start', position: 'sticky', top: 0, minWidth: 280, maxWidth: 320 }}>
             <div className="label-tiny neonc" style={{ marginBottom: 10 }}>MEMORY INSPECTOR</div>
             <div className="mono" style={{ fontSize: 12, color: '#fff', marginBottom: 4, display: 'flex', gap: 6 }}>
-              {active.promoted && <Icon name="star" size={12} className="amberc"/>}
               {active.title}
             </div>
             <div className="mono muted" style={{ fontSize: 10, marginBottom: 10 }}>{active.id} · {active.type}</div>
@@ -405,7 +401,7 @@ const Memory = () => {
             ))}
             <hr className="nc-hr" style={{ margin: '12px 0' }}/>
             <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', lineHeight: 1.7 }}>
-              <div><span className="muted">vault:</span> <span className="neonc">{active.vault}</span></div>
+              <div><span className="muted">backend:</span> <span className="neonc">supabase pgvector</span></div>
               <div><span className="muted">agent:</span> @{active.agent}</div>
               <div><span className="muted">state:</span> {active.state}</div>
               <div><span className="muted">last:</span> {active.lastSeen}</div>

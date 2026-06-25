@@ -2,24 +2,21 @@
 // Run via: npm run check:memory
 //
 // Tests, in order:
-//   1. SQLite memory_index write
-//   2. Memory retrieval (SQLite path)
+//   1. memory_index write (active MemoryStore backend)
+//   2. Memory retrieval
 //   3. Pre-injection block formatting
-//   4. NeuroVault MCP write (if MCP_ENABLED)
-//   5. NeuroVault search (if MCP_ENABLED)
-//   6. Vault file read-back (if MCP_ENABLED)
-//   7. Session summary save
-//   8. Compaction trigger logic
+//   4. Session summary save
+//   5. Compaction trigger logic
 //
-// Cleans up its own test rows and skips vault deletion (left intentional).
+// Memory lives in the configured backend (Supabase pgvector by default; SQLite
+// is the rollback anchor). Cleans up its own SQLite test rows.
 
 import 'dotenv/config';
 import { config } from '../config';
 import { getDb } from '../db';
 import { indexMemory, listMemoryIndex, searchMemoryIndex } from '../memory/memory-service';
 import { retrieve } from '../memory/memory-retriever';
-import { buildMemoryContextBlock, saveSessionSummaryTool, writeVaultNoteTool } from '../memory/memory-tools';
-import { vaultSearch, vaultReadNote, vaultDeleteFile } from '../memory/vault-client';
+import { buildMemoryContextBlock, saveSessionSummaryTool } from '../memory/memory-tools';
 import { maybeCompactHistory, type HistoryTurn } from '../memory/context-compactor';
 import { initialSalience } from '../memory/memory-scorer';
 
@@ -39,9 +36,7 @@ async function main(): Promise<void> {
   console.log('\n── NeuroClaw memory pipeline diagnostic ──────────────────────\n');
 
   console.log('Config:');
-  console.log(`  MCP_ENABLED                 = ${config.mcp.enabled}`);
-  console.log(`  NEUROVAULT_MCP_URL          = ${config.mcp.neurovaultUrl ? config.mcp.neurovaultUrl.replace(/\/[a-z0-9-]+$/i, '/***') : '(unset)'}`);
-  console.log(`  NEUROVAULT_DEFAULT_VAULT    = ${config.mcp.neurovaultDefaultVault}`);
+  console.log(`  MEMORY_BACKEND              = ${config.memory.backend}`);
   console.log(`  MEMORY_PREINJECT_ENABLED    = ${config.memory.preinjectEnabled}`);
   console.log(`  MEMORY_IMPORTANCE_THRESHOLD = ${config.memory.importanceThreshold}`);
   console.log(`  COMPACT_ENABLED             = ${config.compaction.enabled}`);
@@ -100,57 +95,7 @@ async function main(): Promise<void> {
     record('buildMemoryContextBlock', 'FAIL', (err as Error).message);
   }
 
-  // ── (4-6) Vault round-trip ────────────────────────────────────────────
-  let vaultPath: string | null = null;
-  if (!config.mcp.enabled || !config.mcp.neurovaultUrl) {
-    record('vault write (MCP)', 'SKIP', 'MCP_ENABLED=false or URL unset');
-    record('vault search',      'SKIP', 'MCP disabled');
-    record('vault read-back',   'SKIP', 'MCP disabled');
-  } else {
-    try {
-      const w = await writeVaultNoteTool({
-        title:      `memory-check ${new Date().toISOString().slice(0, 19)}`,
-        type:       'insight',
-        summary:    'Smoke test note written by memory-check.ts. Safe to delete.',
-        content:    'This note exists to verify the NeuroVault MCP write path works end-to-end.',
-        tags:       ['memory-check', 'diagnostic'],
-        importance: 0.6,
-        agent_name: 'memory-check',
-        session_id: null,
-      });
-      if (w.ok && w.vault_path) {
-        vaultPath = w.vault_path;
-        record('vault write (MCP)', 'PASS', w.vault_path);
-      } else {
-        record('vault write (MCP)', w.ok ? 'WARN' : 'FAIL', w.error ?? 'no vault_path returned');
-      }
-    } catch (err) {
-      record('vault write (MCP)', 'FAIL', (err as Error).message);
-    }
-
-    try {
-      const hits = await vaultSearch({ query: 'memory-check', limit: 5 });
-      if (hits.length === 0) record('vault search', 'WARN', 'no hits returned (n8n indexing may lag)');
-      else                   record('vault search', 'PASS', `${hits.length} hits`);
-    } catch (err) {
-      record('vault search', 'FAIL', (err as Error).message);
-    }
-
-    if (vaultPath) {
-      try {
-        const content = await vaultReadNote({ note_id: vaultPath });
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const txt = typeof content === 'string' ? content : JSON.stringify(content);
-        const passed = txt.includes('memory-check') || txt.includes('Smoke test');
-        record('vault read-back', passed ? 'PASS' : 'WARN', passed ? `${txt.length} chars` : 'content did not contain expected marker');
-      } catch (err) {
-        record('vault read-back', 'FAIL', (err as Error).message);
-      }
-    }
-  }
-
-  // ── (7) Session summary ───────────────────────────────────────────────
-  let sessionSummaryPath: string | null = null;
+  // ── (4) Session summary ───────────────────────────────────────────────
   try {
     const s = await saveSessionSummaryTool({
       summary:    'memory-check session summary smoke. Synthetic row.',
@@ -161,8 +106,7 @@ async function main(): Promise<void> {
       session_id: null,
     });
     if (s.ok) {
-      sessionSummaryPath = s.vault_path ?? null;
-      record('saveSessionSummaryTool', 'PASS', s.vault_path ?? '(local-only — vault not enabled)');
+      record('saveSessionSummaryTool', 'PASS', s.memory_id ? `memory_id=${s.memory_id.slice(0, 8)}` : 'stored');
     } else {
       record('saveSessionSummaryTool', 'FAIL', s.error ?? 'unknown');
     }
@@ -170,8 +114,7 @@ async function main(): Promise<void> {
     record('saveSessionSummaryTool', 'FAIL', (err as Error).message);
   }
 
-  // ── (8) Compaction trigger logic ──────────────────────────────────────
-  let compactPath: string | null = null;
+  // ── (5) Compaction trigger logic ──────────────────────────────────────
   try {
     // Build a synthetic history that crosses the threshold.
     // In ratio mode (contextWindow > 0) we need ~triggerRatio tokens,
@@ -192,8 +135,7 @@ async function main(): Promise<void> {
     } else if (!plan) {
       record('maybeCompactHistory', 'WARN', `${turnsNeeded}-turn history did not trigger — estimated tokens below threshold (ratio mode may need longer text)`);
     } else {
-      compactPath = plan.summaryWritten.vault_path ?? null;
-      record('maybeCompactHistory', 'PASS', `[${plan.from}..${plan.to}] reclaimed ~${plan.tokensReclaimed} tokens; remaining ~${plan.tokensRemaining}; vault=${plan.summaryWritten.vault_path ?? '(none)'}`);
+      record('maybeCompactHistory', 'PASS', `[${plan.from}..${plan.to}] reclaimed ~${plan.tokensReclaimed} tokens; remaining ~${plan.tokensRemaining}`);
     }
   } catch (err) {
     record('maybeCompactHistory', 'FAIL', (err as Error).message);
@@ -208,18 +150,6 @@ async function main(): Promise<void> {
     getDb().prepare(`DELETE FROM memory_index WHERE title LIKE 'memory-check%' AND created_at > datetime('now','-5 minutes')`).run();
     getDb().prepare(`DELETE FROM memory_index WHERE title LIKE 'Compacted context%' AND created_at > datetime('now','-5 minutes')`).run();
   } catch { /* ignore */ }
-
-  // Vault cleanup — best-effort. Each path is stored from its own check.
-  const vaultPathsToDelete: string[] = [vaultPath, sessionSummaryPath, compactPath].filter((p): p is string => !!p);
-  if (config.mcp.enabled && config.mcp.neurovaultUrl && vaultPathsToDelete.length > 0) {
-    let cleaned = 0;
-    for (const p of vaultPathsToDelete) {
-      try { await vaultDeleteFile({ path: p }); cleaned++; }
-      catch (err) { console.warn(`  cleanup: could not delete ${p} — ${(err as Error).message}`); }
-    }
-    record('vault cleanup', cleaned === vaultPathsToDelete.length ? 'PASS' : 'WARN',
-      `deleted ${cleaned}/${vaultPathsToDelete.length} test files`);
-  }
 
   // ── Summary ───────────────────────────────────────────────────────────
   const counts = { PASS: 0, WARN: 0, FAIL: 0, SKIP: 0 };

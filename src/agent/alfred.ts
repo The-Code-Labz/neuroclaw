@@ -683,7 +683,7 @@ async function chatStreamOpenAI(
           .join('\n');
         awarenessBlock += `\n\n### Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name. Use \`list_skills\` to see scripts available inside each.\n${skillLines}`;
       }
-      awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term SQLite memory (session summaries, agent memories, preferences)\n- \`search_vault\` / \`write_vault_note\`: read from and write to NeuroVault (Obsidian-backed persistent knowledge vault)\n- \`get_vault_context_pack\`: pull a curated context snapshot from the vault for the current session`;
+      awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term memory — distilled session summaries, agent memories, decisions and preferences (Supabase pgvector + FTS)\n- \`write_vault_note\`: persist a distilled lesson (decision / procedure / preference / insight) to long-term memory — never the raw chat\n- \`save_session_summary\`: snapshot the current session into long-term memory before context fills up\n- \`search_knowledge_base\` / \`search_code_examples\`: query the indexed RAG knowledge base`;
       stable += awarenessBlock;
     }
 

@@ -247,10 +247,8 @@ function mapMemory(m) {
     importance: typeof m.importance === 'number' ? m.importance : 0,
     salience:   typeof m.salience   === 'number' ? m.salience   : 0,
     agent:      m.agent_id || '—',
-    vault:      m.vault_path || '—',
     state:      m.salience > 0.3 ? 'final' : 'draft',
     tags,
-    promoted:   !!m.vault_path,
     lastSeen:   relative(m.last_accessed || m.created_at),
     decay:      m.salience < 0.2,
     _raw:       m,
@@ -400,7 +398,6 @@ const _SECONDARY_CALLS = [
   ['models',        '/api/models'],
   ['spend',         '/api/models/spend'],
   ['memStats',      '/api/memory/index/stats'],
-  ['vaultTree',     '/api/vault/tree'],
   ['heartbeat',     '/api/heartbeat/status'],
   ['mcpServers',    '/api/mcp/servers'],
   ['projects',      '/api/projects'],
@@ -609,11 +606,6 @@ function applyResults(r) {
     });
   }
 
-  // ── VAULT TREE ──
-  if (r.vaultTree?.tree) {
-    window.NC_DATA.VAULT_TREE = r.vaultTree.tree;
-  }
-
   // ── CONFIG (for Settings page) ──
   if (Array.isArray(r.config)) {
     window.NC_DATA.CONFIG = r.config;
@@ -689,7 +681,7 @@ function applyResults(r) {
       c429:          r.claude?.throttled1h || 0,
       providerSplit: providerSplit.length ? providerSplit : window.NC_DATA.ANALYTICS.providerSplit,
       memoryWrites:  r.memStats?.lastDay  || 0,
-      vaultSyncs:    r.memStats?.lastHour || 0,
+      memWritesHour: r.memStats?.lastHour || 0,
       spawned:       window.NC_DATA.AGENTS.filter(a => a.temp).length,
       estCostUsd:    lh.est_cost_usd,
       callCount:     lh.call_count,

@@ -10,13 +10,6 @@ export const searchMemoryShape = {
 };
 export const searchMemorySchema = z.object(searchMemoryShape);
 
-export const searchVaultShape = {
-  query: z.string(),
-  limit: z.number().int().min(1).max(50).optional(),
-  vault: z.string().optional().describe('Vault name (defaults to NEUROVAULT_DEFAULT_VAULT).'),
-};
-export const searchVaultSchema = z.object(searchVaultShape);
-
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),

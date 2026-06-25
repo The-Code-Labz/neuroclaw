@@ -352,11 +352,11 @@ const TopBar = ({ activeLabel, onCmd }) => {
   const analytics = data.ANALYTICS || {};
   const mcpReady = actions.mcpReady ?? (data.MCP_SERVERS || []).filter(s => s.enabled !== false && (s.status === 'ready' || s.status === 'online')).length;
   const mcpTotal = actions.mcpTotal ?? (data.MCP_SERVERS || []).filter(s => s.enabled !== false).length;
-  const vaultValue = actions.promotedMemories != null ? `${actions.promotedMemories}/${actions.memories || 0}` : `${(data.VAULT_TREE || []).length} roots`;
+  const memValue = (actions.memories != null ? Number(actions.memories) : (data.MEM_STATS?.total || 0)).toLocaleString();
   const chips = [
     { tone: coreTone(core.state || status.status), label: 'SYS', value: coreLabel(core.state || status.status) },
     { tone: 'cyan', label: 'MODEL', value: compactModel(status.model || data.PROVIDERS?.[0]?.model) },
-    { tone: actions.memories ? 'cyan' : 'muted', label: 'VAULT', value: vaultValue },
+    { tone: actions.memories ? 'cyan' : 'muted', label: 'MEMORY', value: memValue },
     { tone: mcpTotal > 0 && mcpReady === mcpTotal ? 'green' : mcpReady > 0 ? 'amber' : 'muted', label: 'MCP', value: `${mcpReady}/${mcpTotal}` },
     { tone: (actions.recent429s || analytics.c429 || 0) > 0 ? 'amber' : 'green', label: '429s', value: actions.recent429s ?? analytics.c429 ?? 0 },
     { tone: (actions.tempAgents ?? status.tempAgents ?? 0) > 0 ? 'violet' : 'muted', label: 'TEMP', value: actions.tempAgents ?? status.tempAgents ?? 0 },

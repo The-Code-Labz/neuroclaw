@@ -4,7 +4,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { combineImportance, clamp01, type ImportanceComponents } from './memory-scorer';
 import { logHive } from '../system/hive-mind';
-import { vaultSearch } from './vault-client';
+import { searchMemoryIndex } from './memory-service';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -136,30 +136,28 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   const asstBlock = text.slice(0, 6000);
   const ctx       = input.context_hint ? `\n\nContext: ${input.context_hint}` : '';
 
-  // Fetch related vault memories as context so the LLM can detect duplicates
-  // and calibrate importance against what's already stored. Uses vault-client.ts
-  // (which passes all required fields) — never blocks or throws upstream.
-  let vaultCtx = '';
-  if (config.mcp.enabled && config.mcp.neurovaultUrl) {
-    try {
-      const vaultQuery = `${(input.user_text ?? '').slice(0, 120)} ${text.slice(0, 120)}`
-        .replace(/[\[\]\(\)"'`*\\,;]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
-      if (vaultQuery.length >= 4) {
-        const hits = await vaultSearch({ query: vaultQuery, limit: 5 });
-        if (hits.length > 0) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const snippets = (hits as any[]).slice(0, 4).map((h: any) =>
-            `- ${String(h?.title ?? h?.filename ?? h?.full_path ?? 'note').slice(0, 80)}: ${String(h?.summary ?? h?.snippet ?? '').slice(0, 200)}`
-          ).join('\n');
-          vaultCtx = `\n\nRelated vault memories (use to calibrate importance and detect duplicates):\n${snippets}`;
-        }
+  // Fetch related memories as context so the LLM can detect duplicates and
+  // calibrate importance against what's already stored. Searches the live
+  // memory store (Supabase pgvector) via memory-service — never blocks or
+  // throws upstream (recall context is optional).
+  let recallCtx = '';
+  try {
+    const recallQuery = `${(input.user_text ?? '').slice(0, 120)} ${text.slice(0, 120)}`
+      .replace(/[\[\]\(\)"'`*\\,;]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+    if (recallQuery.length >= 4) {
+      const hits = await searchMemoryIndex(recallQuery, 5);
+      if (hits.length > 0) {
+        const snippets = hits.slice(0, 4).map(h =>
+          `- ${String(h.title ?? 'memory').slice(0, 80)}: ${String(h.summary ?? '').slice(0, 200)}`
+        ).join('\n');
+        recallCtx = `\n\nRelated memories already stored (use to calibrate importance and detect duplicates):\n${snippets}`;
       }
-    } catch {
-      // vault context is optional — never block or crash extraction
     }
+  } catch {
+    // recall context is optional — never block or crash extraction
   }
 
-  const userPrompt = `Source: ${input.source}\nAgent: ${input.agent_name ?? 'unknown'}\n\n[user]\n${userBlock}\n\n[assistant]\n${asstBlock}${ctx}${vaultCtx}`;
+  const userPrompt = `Source: ${input.source}\nAgent: ${input.agent_name ?? 'unknown'}\n\n[user]\n${userBlock}\n\n[assistant]\n${asstBlock}${ctx}${recallCtx}`;
 
   const useAntigravity = config.memory.extractProvider === 'antigravity';
   const antigravityModel = config.memory.extractAntigravityModel;

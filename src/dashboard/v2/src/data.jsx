@@ -98,25 +98,6 @@ const PROVIDERS = [
   { id: 'eleven', name: 'ElevenLabs', backend: 'voice', model: '—', status: 'offline', queue: 0, errors: 0, rate: '—', soon: true },
 ];
 
-const VAULT_TREE = [
-  { name: 'procedures/', children: [
-    { name: 'mcp-retry.md' }, { name: 'routing-fallback.md' }, { name: 'memory-promotion.md' },
-  ]},
-  { name: 'insights/', children: [
-    { name: '2026-04-29-mcp-latency.md' }, { name: '2026-04-28-tooluse.md' }, { name: 'weekly-2026-w17.md' },
-  ]},
-  { name: 'projects/', children: [
-    { name: 'neuroclaw/' }, { name: 'agentic-os/' }, { name: 'gateway-redesign/' },
-  ]},
-  { name: 'agents/', children: [
-    { name: 'alfred/' }, { name: 'coder/' }, { name: 'researcher/' }, { name: 'archivist/' },
-  ]},
-  { name: 'logs/', children: [
-    { name: '2026-04-30-research.md' }, { name: '2026-04-30-coder.md' }, { name: 'morning-brief.md' },
-  ]},
-  { name: 'default/' },
-];
-
 const LOGS = [
   { t: '22:14:09.182', lvl: 'INFO',  src: 'router',   msg: 'route alfred→coder confidence=0.842 reason=task_match' },
   { t: '22:14:08.991', lvl: 'INFO',  src: 'mcp',      msg: 'tool=vault_search latency=84ms ok=true' },
@@ -162,7 +143,7 @@ const ANALYTICS = {
   routingAccuracy: 0.92,
   spawned: 18,
   memoryWrites: 84,
-  vaultSyncs: 31,
+  memWritesHour: 31,
 };
 
 const DREAM = {
@@ -212,4 +193,4 @@ const CORE = {
   actions: {},
 };
 
-window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, COMMS_NOTES: [], NOTIFICATIONS: [], MCP_SERVERS, PROVIDERS, VAULT_TREE, LOGS, ANALYTICS, DREAM, STATUS, LIVE_META, CORE, PROJECTS: [], SKILLS: [], ANALYST_ALERTS: [], HEALTH: null };
+window.NC_DATA = { NAV, AGENTS, SESSIONS, TASKS, MEMORIES, HIVE_EVENTS, COMMS, COMMS_NOTES: [], NOTIFICATIONS: [], MCP_SERVERS, PROVIDERS, LOGS, ANALYTICS, DREAM, STATUS, LIVE_META, CORE, PROJECTS: [], SKILLS: [], ANALYST_ALERTS: [], HEALTH: null };

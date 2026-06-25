@@ -61,7 +61,7 @@ const Overview = () => {
         const idle = a.filter(x => x.status === 'idle').length;
         const temp = a.filter(x => x.temp).length;
         const todo = ts.filter(t => t.status === 'todo' || t.status === 'doing').length;
-        const promoted = ms.filter(m => m.promoted).length;
+        const memWritesToday = memStats.lastDay ?? 0;
         const totalMemories = memStats.total ?? ms.length; // Use stats total, fallback to array length
         const onlineMcp = mcp.filter(m => m.status === 'online' || m.status === 'ready').length;
         return (
@@ -70,7 +70,7 @@ const Overview = () => {
             <StatCard label="TEMP AGENTS"     value={temp} sub={temp ? 'spawned, running' : 'none'} tone="violet" icon="bolt"/>
             <StatCard label="ACTIVE SESSIONS" value={ss.length} sub="all sessions" tone="cyan" icon="sessions"/>
             <StatCard label="PENDING TASKS"   value={todo} sub={`${ts.length} total`} tone="amber" icon="tasks"/>
-            <StatCard label="MEMORIES"        value={totalMemories.toLocaleString()} sub={`${promoted} in vault`} tone="cyan" icon="memory"/>
+            <StatCard label="MEMORIES"        value={totalMemories.toLocaleString()} sub={`+${memWritesToday} today · supabase`} tone="cyan" icon="memory"/>
             <StatCard label="MCP STATUS"      value={`${onlineMcp} / ${mcp.length}`} sub={mcp.length ? '' : 'none configured'} tone="cyan" icon="mcp"/>
             <StatCard label="CLAUDE 429s"     value={an.c429 ?? 0} sub="last hour" tone={(an.c429 ?? 0) > 0 ? 'amber' : 'cyan'} icon="shield"/>
             <StatCard label="SPEND (1H)"      value={an.estCostUsd != null ? '$' + an.estCostUsd.toFixed(4) : '—'} sub={(an.tokens || '0') + ' tokens'} tone="cyan" icon="vault"/>

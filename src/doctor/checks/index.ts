@@ -2,7 +2,6 @@
 // Order is informational only; runner.ts uses listChecks() which preserves
 // registration order, so this file controls the default display order.
 
-import './vault-dist-fresh';
 import './discord-placeholders';
 import './alert-dispatcher-targets';
 import './voidai-rate-limit-state';

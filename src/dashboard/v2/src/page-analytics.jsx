@@ -1,7 +1,7 @@
 /* Analytics */
 const Analytics = () => {
   const { ANALYTICS } = window.NC_DATA;
-  const { msgs, topAgents, topTools, providerSplit, taskStats, c429, routingAccuracy, spawned, memoryWrites, vaultSyncs } = ANALYTICS;
+  const { msgs, topAgents, topTools, providerSplit, taskStats, c429, routingAccuracy, spawned, memoryWrites, memWritesHour } = ANALYTICS;
   const max = Math.max(...msgs);
 
   // heatmap 7x24 — real data from analytics_events
@@ -20,7 +20,7 @@ const Analytics = () => {
       </>}/>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 12, marginBottom: 16 }}>
-        <StatCard label="MEMORY WRITES (24H)" value={memoryWrites || 0} sub={`${vaultSyncs || 0} this hour`} tone="cyan"/>
+        <StatCard label="MEMORY WRITES (24H)" value={memoryWrites || 0} sub={`${memWritesHour || 0} this hour`} tone="cyan"/>
         <StatCard label="TOKENS (1H)" value={ANALYTICS.tokens || '0'} sub={`${ANALYTICS.callCount || 0} LLM calls`} tone="cyan"/>
         <StatCard label="SPEND (1H)" value={ANALYTICS.estCostUsd != null ? '$' + ANALYTICS.estCostUsd.toFixed(4) : '$0'} sub="estimated USD" tone="cyan"/>
         <StatCard label="429 / HOUR" value={c429 ?? 0} sub={(c429 ?? 0) > 0 ? 'throttled' : 'clean'} tone={(c429 ?? 0) > 0 ? 'amber' : 'cyan'}/>
@@ -93,7 +93,7 @@ const Analytics = () => {
               </div>
             ))}
           </div>
-          <div className="mono muted" style={{ fontSize: 10, marginTop: 8 }}>{memoryWrites} today · {vaultSyncs} vault syncs</div>
+          <div className="mono muted" style={{ fontSize: 10, marginTop: 8 }}>{memoryWrites} today · {memWritesHour} this hour</div>
         </Section>
       </div>
 
