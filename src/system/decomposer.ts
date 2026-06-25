@@ -166,31 +166,52 @@ export async function decomposeTask(
       { role: 'system' as const, content: systemPrompt },
       { role: 'user'   as const, content: userPrompt   },
     ];
-
-    const response = await getBgClient().chat.completions.create({
-      model,
-      messages,
-      temperature: 0,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      max_tokens:  (config as any).decomposer?.maxTokens ?? 900,
-      stream:      false,
-    });
-
+    // 1500 (was 900): a ≤4-step JSON plan is only ~300-400 tokens, but 900 could
+    // truncate a verbose plan mid-`steps`, which previously demoted the whole
+    // multi-agent task to a single agent (see the re-decompose path below).
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const raw     = (response as any).choices[0]?.message?.content?.trim() ?? '';
-    const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
-    let parsed: DecompositionResult;
-    try {
-      parsed = JSON.parse(cleaned) as DecompositionResult;
-    } catch (parseErr) {
-      // Attempt 1: partial JSON recovery
+    const baseMaxTokens = (config as any).decomposer?.maxTokens ?? 1500;
+
+    // One decomposition attempt at a given token budget. Returns the cleaned text
+    // plus the parsed result (null when the JSON didn't parse, so the caller can
+    // try partial recovery on the raw text).
+    const attemptDecompose = async (maxTokens: number): Promise<{ raw: string; parsed: DecompositionResult | null }> => {
+      const response = await getBgClient().chat.completions.create({
+        model, messages, temperature: 0, max_tokens: maxTokens, stream: false,
+      });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const rawText = (response as any).choices[0]?.message?.content?.trim() ?? '';
+      const clean   = rawText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
+      try { return { raw: clean, parsed: JSON.parse(clean) as DecompositionResult }; }
+      catch { return { raw: clean, parsed: null }; }
+    };
+
+    let { raw: cleaned, parsed } = await attemptDecompose(baseMaxTokens);
+
+    if (!parsed) {
+      // Attempt 1: partial JSON recovery from the truncated text.
       const recovered = tryRecoverPartialDecomposition(cleaned);
       if (recovered) {
         incrementMetric('decomposer.parse_failure.recovered');
         parsed = recovered;
-        // fall through to the success path below
-      } else {
-        // Attempt 2: second-chance yes/no LLM call
+      } else if (/"isComplex"\s*:\s*true/.test(cleaned)) {
+        // The output claimed complexity but was truncated past recovery (<2
+        // steps). Re-decompose ONCE at a larger budget so a genuine multi-agent
+        // task isn't silently demoted to a single agent. Only when it actually
+        // looked complex — a simple task has nothing worth recovering.
+        incrementMetric('decomposer.parse_failure.redecompose');
+        try {
+          const wide = await attemptDecompose(baseMaxTokens * 2);
+          parsed = wide.parsed ?? tryRecoverPartialDecomposition(wide.raw);
+          if (parsed) cleaned = wide.raw;
+        } catch (wideErr) {
+          logger.warn('decomposer: wide re-decompose failed', { err: String(wideErr) });
+        }
+      }
+
+      if (!parsed) {
+        // Attempt 2: second-chance yes/no LLM call (confirms complexity even when
+        // no usable step plan could be recovered).
         try {
           const isComplex = await retryComplexityCheck(message);
           incrementMetric('decomposer.parse_failure.retry_used');
@@ -199,7 +220,6 @@ export async function decomposeTask(
         } catch (retryErr) {
           incrementMetric('decomposer.parse_failure.unrecoverable');
           logger.warn('decomposer: unrecoverable parse failure — treating as simple', {
-            parseError: String(parseErr),
             retryError: String(retryErr),
             rawSnippet: cleaned.slice(0, 100),
           });
@@ -213,7 +233,7 @@ export async function decomposeTask(
         name:  'decomposer',
         model,
         input: messages,
-        output: raw,
+        output: cleaned,
         metadata: {
           isComplex:  parsed.isComplex,
           steps:      parsed.steps?.length ?? 0,

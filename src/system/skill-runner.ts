@@ -15,6 +15,7 @@ import { logAudit } from '../db';
 import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
 import { resolveWorkspace, workspaceEnv } from './workspace';
+import { checkFsBoundary } from './exec-tools';
 
 const SCRUB_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
@@ -109,9 +110,25 @@ export async function runSkillScript(opts: RunSkillScriptOpts): Promise<RunSkill
   const args = [...interpArgs, ...(opts.args ?? [])];
   // Default cwd: the agent's scoped workspace (so script outputs land there,
   // not in the repo or the skill's own dir). Reverts to the script dir when
-  // workspace scoping is off. An explicit opts.cwd always wins.
-  const cwd = opts.cwd && opts.cwd.trim()
-    ? opts.cwd
+  // workspace scoping is off. An explicit opts.cwd always wins — but an
+  // agent-supplied cwd is attacker-controlled, so it must clear the same
+  // EXEC_ROOT boundary that bash_run / the fs_* tools enforce (the trusted
+  // workspace / script-dir defaults are exempt). Without this, a skill script
+  // could run with its working dir set to any host path (e.g. /root, /etc).
+  const explicitCwd = opts.cwd && opts.cwd.trim() ? opts.cwd : null;
+  if (explicitCwd) {
+    try {
+      checkFsBoundary(explicitCwd);
+    } catch (err) {
+      return {
+        ok: false, exit_code: null, signal: null,
+        stdout: '', stderr: (err as Error).message,
+        duration_ms: 0, truncated: false, interpreter: command,
+      };
+    }
+  }
+  const cwd = explicitCwd
+    ? explicitCwd
     : config.workspace.enabled
       ? resolveWorkspace(opts.sessionId ?? null, opts.agentId ?? null)
       : path.dirname(opts.scriptPath);

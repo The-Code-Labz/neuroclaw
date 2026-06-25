@@ -55,6 +55,8 @@ export function findStaleSessions(limit = 500): StaleSessionRow[] {
              WHERE am.session_id = s.id AND am.status = 'pending')                      AS has_pending_msg
     FROM sessions s
     WHERE s.source IN (${placeholders})
+      AND s.pinned = 0
+      AND COALESCE(s.status, 'active') != 'archived'
       AND (julianday('now') - julianday(s.updated_at)) * 24 >= ?
     ORDER BY idle_hours DESC
     LIMIT ?

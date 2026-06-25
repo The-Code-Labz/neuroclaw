@@ -195,6 +195,12 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
 function tokenize(s: string): Set<string> {
   return new Set((s.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).slice(0, 60));
 }
+// Stable content signature used both to group episodics and to detect concepts
+// that have ALREADY been promoted — the two must use the identical formula or
+// the idempotency guard in transform() silently fails to match.
+function memSignature(m: MemoryIndexRow): string {
+  return Array.from(tokenize(m.title + ' ' + (m.summary ?? ''))).sort().join(' ').slice(0, 80);
+}
 function jaccard(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   let inter = 0;
@@ -210,19 +216,34 @@ function transform(memories: MemoryIndexRow[]): TransformStats {
   let promoted = 0;
   let bumped   = 0;
 
+  // Signatures already represented by a promoted (semantic/procedural) memory.
+  // Skipping these makes promotion IDEMPOTENT. Without it, a recurring episodic
+  // group re-promotes a new head and re-fires SkillForge every night (the head
+  // from the prior run left the episodic pool, so the siblings just re-group),
+  // compounding salience and growing the index unbounded for any repeated theme.
+  const promotedSigs = new Set<string>();
+  for (const m of memories) {
+    if (m.type === 'semantic' || m.type === 'procedural') {
+      const sig = memSignature(m);
+      if (sig) promotedSigs.add(sig);
+    }
+  }
+
   // Group episodic memories by signature; promote ones with 3+ occurrences.
   const episodics = memories.filter(m => m.type === 'episodic');
   const groups = new Map<string, MemoryIndexRow[]>();
   for (const m of episodics) {
-    const sig = Array.from(tokenize(m.title + ' ' + (m.summary ?? ''))).sort().join(' ').slice(0, 80);
+    const sig = memSignature(m);
     if (!sig) continue;
     const arr = groups.get(sig) ?? [];
     arr.push(m);
     groups.set(sig, arr);
   }
-  const upd = db.prepare('UPDATE memory_index SET type = ?, salience = ? WHERE id = ?');
-  for (const [, group] of groups) {
+  const upd  = db.prepare('UPDATE memory_index SET type = ?, salience = ? WHERE id = ?');
+  const bump = db.prepare('UPDATE memory_index SET salience = MIN(1.0, COALESCE(salience, 0) + 0.05) WHERE id = ?');
+  for (const [sig, group] of groups) {
     if (group.length < 2) continue;
+    if (promotedSigs.has(sig)) continue;   // already consolidated — don't re-promote or re-forge
     const newType = group.length >= 3 ? 'procedural' : 'semantic';
     const head = group[0];
     const newSalience = clamp01((head.salience ?? 0) + 0.1 * group.length);
@@ -231,8 +252,10 @@ function transform(memories: MemoryIndexRow[]): TransformStats {
       SkillForge.generateFromMemory(head).catch(() => {});
     }
     promoted++;
-    // Mark the rest as merged-into (we keep them but raise salience too — they still happened)
-    const bump = db.prepare('UPDATE memory_index SET salience = MIN(1.0, COALESCE(salience, 0) + 0.05) WHERE id = ?');
+    promotedSigs.add(sig);   // guard against a duplicate signature later in THIS run too
+    // Keep the rest (they still happened) but raise salience. They leave the
+    // episodic pool over time via dedupe/prune; the guard above stops them
+    // re-triggering promotion in the meantime.
     for (const sib of group.slice(1)) { bump.run(sib.id); bumped++; }
   }
   return { promoted, bumped };
@@ -271,6 +294,10 @@ function dedupe(memories: MemoryIndexRow[]): DedupStats {
       deletedCount++;
       // Also protect the winner so it cannot be selected as `drop` in a later pair.
       if (!skipSet.includes(keep.row.id)) skipSet.push(keep.row.id);
+      // If the OUTER row (a) was the one dropped, stop comparing it against later
+      // rows — it no longer exists. Continuing would fold subsequent rows into a
+      // deleted winner (lost salience) or inflate the merge count via no-op deletes.
+      if (drop === a) break;
     }
   }
   return { merged: deletedCount };

@@ -149,10 +149,37 @@ interface FetchedDocument {
   size:      number;
 }
 
+// Per-turn attachment download cache. A single Discord turn can need the same
+// attachment for several purposes — transcription, document parsing, text
+// inlining, and upload persistence — and without memoization each path
+// re-downloads the bytes (up to 50 MB twice for a document). This fetches any
+// given URL at most once per message and hands the same Buffer to every caller.
+// Each consumer keeps its own size-gating and only calls the fetcher once it has
+// decided to download, so oversized files are still never fetched.
+interface FetchedBytes { ok: boolean; status: number; buf: Buffer }
+type AttachmentFetcher = (url: string) => Promise<FetchedBytes>;
+
+function makeAttachmentFetcher(): AttachmentFetcher {
+  const cache = new Map<string, Promise<FetchedBytes>>();
+  return (url) => {
+    let p = cache.get(url);
+    if (!p) {
+      p = (async (): Promise<FetchedBytes> => {
+        const r = await fetch(url);
+        const buf = r.ok ? Buffer.from(await r.arrayBuffer()) : Buffer.alloc(0);
+        return { ok: r.ok, status: r.status, buf };
+      })();
+      cache.set(url, p);
+    }
+    return p;
+  };
+}
+
 async function fetchDocumentAttachments(
   attachments: Array<{ url: string; name: string | null; contentType: string | null; size: number }>,
   perFileMaxBytes: number,
   totalMaxBytes:   number,
+  fetcher:         AttachmentFetcher,
 ): Promise<{ docs: FetchedDocument[]; skipped: string[] }> {
   const docs: FetchedDocument[] = [];
   const skipped: string[] = [];
@@ -168,9 +195,9 @@ async function fetchDocumentAttachments(
       continue;
     }
     try {
-      const r = await fetch(a.url);
+      const r = await fetcher(a.url);
       if (!r.ok) { skipped.push(`${label} (HTTP ${r.status})`); continue; }
-      const buf = Buffer.from(await r.arrayBuffer());
+      const buf = r.buf;
       if (buf.length === 0) { skipped.push(`${label} (empty file)`); continue; }
       if (buf.length > perFileMaxBytes) {
         // Discord lied about size in the metadata — re-check post-download.
@@ -243,6 +270,7 @@ interface InlinedTextFile {
 async function fetchTextAttachments(
   attachments: Array<{ url: string; name: string | null; contentType: string | null; size: number }>,
   budgetBytes: number,
+  fetcher:     AttachmentFetcher,
 ): Promise<{ files: InlinedTextFile[]; skipped: string[] }> {
   const files: InlinedTextFile[] = [];
   const skipped: string[] = [];
@@ -250,10 +278,9 @@ async function fetchTextAttachments(
   for (const a of attachments) {
     if (consumed >= budgetBytes) { skipped.push(`${a.name ?? 'attachment'} (over total budget)`); continue; }
     try {
-      const r = await fetch(a.url);
+      const r = await fetcher(a.url);
       if (!r.ok) { skipped.push(`${a.name ?? 'attachment'} (HTTP ${r.status})`); continue; }
-      const ab = await r.arrayBuffer();
-      const buf = Buffer.from(ab);
+      const buf = r.buf;
       const allowed = Math.min(TEXT_FILE_PER_FILE_MAX_BYTES, budgetBytes - consumed);
       const truncated = buf.length > allowed;
       const sliced = truncated ? buf.subarray(0, allowed) : buf;
@@ -991,6 +1018,7 @@ async function postAgentImages(
 async function persistDiscordAttachment(
   sessionId: string,
   a: { url: string; name?: string | null; contentType?: string | null; size?: number },
+  fetcher: AttachmentFetcher,
 ): Promise<void> {
   const name = a.name ?? 'attachment';
   const declared = a.size ?? 0;
@@ -999,10 +1027,11 @@ async function persistDiscordAttachment(
     return;
   }
   try {
-    const r = await fetch(a.url);
+    // Reuse the per-turn download cache: if this attachment was already fetched
+    // for transcription / doc-parse / text-inline, no second download happens.
+    const r = await fetcher(a.url);
     if (!r.ok) return;
-    const buf = Buffer.from(await r.arrayBuffer());
-    await persistUpload({ sessionId, source: 'discord', name, mime: a.contentType ?? null, bytes: buf });
+    await persistUpload({ sessionId, source: 'discord', name, mime: a.contentType ?? null, bytes: r.buf });
   } catch { /* non-fatal — never break the turn over a persistence failure */ }
 }
 
@@ -1075,7 +1104,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
       const slashSessionId = getOrCreateSessionByExternalId(
         slashExtId,
         slashAgentId,
-        `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
+        undefined,
         'discord',
       );
       const handled = await dispatchSlash(text, {
@@ -1091,6 +1120,10 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     }
   }
 
+  // One download cache for the whole turn — transcription, doc-parse, text-inline
+  // and upload-persist all pull through this, so no attachment is fetched twice.
+  const fetchAttachment = makeAttachmentFetcher();
+
   // Kick off document (PDF / DOCX / EPUB / HTML) fetch immediately so Discord's
   // signed CDN URLs don't expire while audio transcription is running. We await
   // the promise below where the result is actually consumed.
@@ -1098,7 +1131,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     .filter(a => isDocumentAttachment(a.name ?? null, a.contentType ?? null))
     .map(a => ({ url: a.url, name: a.name ?? null, contentType: a.contentType ?? null, size: a.size ?? 0 }));
   const docFetchPromise = docCandidatesEarly.length > 0
-    ? fetchDocumentAttachments(docCandidatesEarly, DOC_PER_FILE_MAX_BYTES, DOC_TOTAL_MAX_BYTES)
+    ? fetchDocumentAttachments(docCandidatesEarly, DOC_PER_FILE_MAX_BYTES, DOC_TOTAL_MAX_BYTES, fetchAttachment)
     : Promise.resolve({ docs: [] as FetchedDocument[], skipped: [] as string[] });
 
   // Voice notes: transcribe audio attachments BEFORE checking emptiness so a
@@ -1110,9 +1143,9 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     const transcripts: string[] = [];
     for (const a of audioAttachments) {
       try {
-        const r = await fetch(a.url);
+        const r = await fetchAttachment(a.url);
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        const buf = Buffer.from(await r.arrayBuffer());
+        const buf = r.buf;
         const { text: t } = await transcribe({ audio: buf, mimeType: a.contentType ?? 'audio/ogg', filename: a.name ?? undefined });
         if (t.trim()) transcripts.push(t.trim());
       } catch (err) {
@@ -1134,7 +1167,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
     .filter(a => isTextAttachment(a.name ?? null, a.contentType ?? null))
     .map(a => ({ url: a.url, name: a.name ?? null, contentType: a.contentType ?? null, size: a.size ?? 0 }));
   if (textCandidates.length > 0) {
-    const result = await fetchTextAttachments(textCandidates, TEXT_FILE_TOTAL_MAX_BYTES);
+    const result = await fetchTextAttachments(textCandidates, TEXT_FILE_TOTAL_MAX_BYTES, fetchAttachment);
     if (result.files.length > 0) {
       const blocks = result.files.map(file => {
         const lang = fenceLanguageFor(file.name);
@@ -1213,7 +1246,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   const sessionId = getOrCreateSessionByExternalId(
     extId,
     agentId,
-    `Discord #${msg.channelId} (${msg.author.username ?? msg.author.id})`,
+    undefined,
     'discord',
   );
 
@@ -1225,7 +1258,7 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   for (const a of msg.attachments.values()) {
     await persistDiscordAttachment(sessionId, {
       url: a.url, name: a.name, contentType: a.contentType, size: a.size,
-    });
+    }, fetchAttachment);
   }
 
   // Pull image attachments off the Discord message. We only forward what
@@ -1609,7 +1642,7 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     const sessionId = getOrCreateSessionByExternalId(
       extId,
       agentId,
-      `Discord #${interaction.channelId ?? 'dm'} (${interaction.user.username ?? interaction.user.id})`,
+      undefined,
       'discord',
     );
     dispatchSlash(`/${interaction.commandName}`, {

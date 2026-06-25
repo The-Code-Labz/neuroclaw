@@ -177,6 +177,8 @@ function mapSession(s, idx) {
     msgs:   0,           // could fetch /api/sessions/:id/messages count if needed
     last:   ageStr,
     active: idx === 0 && (s.last_role === 'user' || s.last_role === 'assistant'),
+    pinned: !!s.pinned,
+    status: s.status || 'active',
     _raw:   s,
   };
 }
