@@ -467,7 +467,7 @@ async function _runMemoryExtractJob(payload: MemoryExtractPayload): Promise<stri
 }
 
 async function _runEmbeddingJob(payload: EmbeddingGeneratePayload): Promise<string> {
-  // KB targets write to Supabase; default/'memory' keeps the original SQLite path.
+  // KB targets write to Supabase. Use the pinned embedder (1536 + model guard).
   if (payload.target === 'kb_pages' || payload.target === 'kb_code_examples') {
     const { embedKbText } = await import('../kb/kb-embeddings');
     const vector = await embedKbText(payload.text);
@@ -481,6 +481,22 @@ async function _runEmbeddingJob(payload: EmbeddingGeneratePayload): Promise<stri
     return JSON.stringify({ ok: true, target: payload.target, rowId: payload.rowId });
   }
 
+  // Memory on Supabase (MEMORY_BACKEND=supabase): same pinned embedder so new
+  // vectors stay comparable to the imported BLOBs (1536 / text-embedding-3-small).
+  if (payload.target === 'memory') {
+    const { embedKbText } = await import('../kb/kb-embeddings');
+    const vector = await embedKbText(payload.text);
+    if (!vector) return JSON.stringify({ ok: false, reason: 'embedder_unavailable_or_model_mismatch' });
+    const { getSupabase } = await import('../db/supabase');
+    const { error } = await getSupabase()
+      .from('memory_index')
+      .update({ embedding: vector, embedding_model: 'text-embedding-3-small' })
+      .eq('id', payload.rowId!);
+    if (error) throw new Error(`mem embed: ${error.message}`);
+    return JSON.stringify({ ok: true, target: 'memory', rowId: payload.rowId });
+  }
+
+  // Legacy SQLite memory path (no target, uses memoryIndexId).
   const { embedText, packVector } = await import('../memory/embeddings');
   const result = await embedText(payload.text);
   if (!result) return JSON.stringify({ ok: false, reason: 'embedder_disabled' });

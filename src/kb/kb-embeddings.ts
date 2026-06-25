@@ -26,6 +26,22 @@ export function assertKbEmbeddingHealthy(): void {
   }
 }
 
+/**
+ * Fail-loud config check for the Supabase memory backend. Call at boot when
+ * MEMORY_BACKEND=supabase. Same two failure modes as the KB guard: embeddings
+ * off, or a live model that won't match the imported memory BLOBs (which are
+ * all text-embedding-3-small / 1536).
+ */
+export function assertMemoryEmbeddingHealthy(): void {
+  if (config.memory.backend !== 'supabase') return;
+  if (!config.embeddings.enabled) {
+    throw new Error('mem: MEMORY_BACKEND=supabase but MEMORY_EMBEDDINGS_ENABLED is false — new memories would never get embeddings.');
+  }
+  if (normalizeModel(config.embeddings.model) !== 'text-embedding-3-small') {
+    throw new Error(`mem: live embedding model "${config.embeddings.model}" != text-embedding-3-small. New memory vectors would not match the imported BLOBs.`);
+  }
+}
+
 /** Embed text for the KB. Returns a number[] for the pgvector RPC, or null. */
 export async function embedKbText(text: string): Promise<number[] | null> {
   const res = await embedText(text);

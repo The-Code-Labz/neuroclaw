@@ -4217,10 +4217,10 @@ export interface EmbeddingGeneratePayload {
   /** Memory path (existing behavior). Required when target is 'memory'/absent. */
   memoryIndexId?: string;
   text:           string;
-  /** KB path. When set, the vector is written to Supabase instead of SQLite. */
+  /** KB/memory path. When set, the vector is written to Supabase instead of SQLite. */
   target?:        'memory' | 'kb_pages' | 'kb_code_examples';
-  /** Supabase row id for KB targets. */
-  rowId?:         number;
+  /** Supabase row id: numeric for KB tables, text UUID for memory_index. */
+  rowId?:         number | string;
 }
 
 export interface WorkflowRunPayload {

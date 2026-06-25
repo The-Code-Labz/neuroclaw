@@ -33,7 +33,7 @@ import { startLogAnalyzer } from '../system/log-analyzer';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startJobWorker } from '../system/job-worker';
-import { assertKbEmbeddingHealthy } from '../kb/kb-embeddings';
+import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy } from '../kb/kb-embeddings';
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
@@ -455,6 +455,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     .finally(() => startCatalogRefresh());
 
   assertKbEmbeddingHealthy(); // fail loud if KB_ENABLED && embeddings off/mismatched (no-op when KB off)
+  assertMemoryEmbeddingHealthy(); // fail loud if MEMORY_BACKEND=supabase && embeddings off/mismatched (no-op on sqlite)
   validateRegistryShapes(); // warn on schema/shape drift (tools validating differently per plane)
   startProviderHealthPolling(); // WS2: usage-window → soft cooldown bridge
   startConfigWatcher();
