@@ -1677,7 +1677,17 @@ async function startBot(row: DiscordBotRow): Promise<void> {
         undefined,
       );
       const reply = result.reply?.trim() || '(no response)';
-      await interaction.editReply({ content: reply.slice(0, 2000) });
+      // Chunk instead of hard-truncating at 2000 — a long skill reply previously
+      // lost its tail silently. First chunk goes to the deferred reply, the rest
+      // as follow-ups (valid within the interaction token window). Each send is
+      // guarded so an expired token / failed part doesn't throw out of the chain.
+      const parts = chunkForDiscord(reply, 2000);
+      await interaction.editReply({ content: parts[0] }).catch(err =>
+        logger.warn('discord-bot: skill reply editReply failed', { botId: row.id, err: (err as Error).message }));
+      for (const part of parts.slice(1)) {
+        await interaction.followUp({ content: part }).catch(err =>
+          logger.warn('discord-bot: skill reply follow-up failed', { botId: row.id, err: (err as Error).message }));
+      }
     }).catch(err =>
       logger.error('discord-bot: interaction dispatch failed', { botId: row.id, err: (err as Error).message }),
     );

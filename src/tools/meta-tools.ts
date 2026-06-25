@@ -76,11 +76,26 @@ function stripMeta(schema: any, _seen = new WeakSet()): any {
   return copy;
 }
 
-// Resolve args_json — accept pre-parsed object or JSON string.
-function resolveArgs(args_json: Record<string, unknown> | string): { ok: true; parsed: unknown } | { ok: false; error: string } {
-  if (typeof args_json !== 'string') return { ok: true, parsed: args_json };
-  try { return { ok: true, parsed: JSON.parse(args_json || '{}') }; }
-  catch { return { ok: false, error: 'args_json must be a valid JSON object or string' }; }
+// Resolve args_json — accept a pre-parsed object, a JSON string, or nothing.
+// Enforces that the result is a plain object: args_json is z.any(), so a number
+// or array (e.g. call_tool({name, args_json: 42})) would otherwise flow into the
+// MCP-registry / MCP-agent branches (z.looseObject passthrough accepts it) and be
+// silently coerced to {} — only the Composio branch guarded against it. Validate
+// here so every dispatch path reports the bad shape instead of dropping it.
+function resolveArgs(args_json: unknown): { ok: true; parsed: Record<string, unknown> } | { ok: false; error: string } {
+  let parsed: unknown;
+  if (args_json == null) {
+    parsed = {};
+  } else if (typeof args_json === 'string') {
+    try { parsed = JSON.parse(args_json || '{}'); }
+    catch { return { ok: false, error: 'args_json must be a valid JSON object or string' }; }
+  } else {
+    parsed = args_json;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'args_json must be a JSON object (not an array or primitive)' };
+  }
+  return { ok: true, parsed: parsed as Record<string, unknown> };
 }
 
 // Build a compact parameter hint from a Zod schema to include in error responses.
