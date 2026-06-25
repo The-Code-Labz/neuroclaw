@@ -3,11 +3,13 @@
 import './page-memory.jsx';
 import './page-vault.jsx';
 import './page-dream.jsx';
+import './page-rag-docs.jsx';
 
 const MemoryHub = () => (
   <SubTabs pageId="memory" tabs={[
     { id: 'memory', label: 'Memory', render: () => <Memory/> },
     { id: 'vault',  label: 'Vault',  render: () => <Vault/> },
+    { id: 'rag-docs', label: 'RAG Docs', render: () => <RAGDocs/> },
     { id: 'dream',  label: 'Dream Cycle', render: () => <Dream/> },
   ]}/>
 );

@@ -1881,6 +1881,28 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json(listImportSessions(10));
   });
 
+  // ── Knowledge Base (RAG Docs) ──────────────────────────────────────────────
+  // List all indexed sources with page/code counts.
+  app.get('/api/kb/sources', async (c) => {
+    if (!config.kb.enabled) return c.json({ enabled: false, sources: [] });
+    const { listSourcesDetailed } = await import('../kb/kb-search');
+    const r = await listSourcesDetailed();
+    if (!r.ok) return c.json({ enabled: true, error: r.error, sources: [] }, 502);
+    return c.json({ enabled: true, sources: r.sources });
+  });
+
+  // Drill into one source: its indexed pages/chunks.
+  app.get('/api/kb/sources/:sourceId/pages', async (c) => {
+    if (!config.kb.enabled) return c.json({ enabled: false, pages: [], total: 0 });
+    const sourceId = decodeURIComponent(c.req.param('sourceId'));
+    const limit = parseInt(c.req.query('limit') ?? '200', 10);
+    const offset = parseInt(c.req.query('offset') ?? '0', 10);
+    const { listSourcePages } = await import('../kb/kb-search');
+    const r = await listSourcePages(sourceId, { limit, offset });
+    if (!r.ok) return c.json({ enabled: true, error: r.error, pages: [], total: 0 }, 502);
+    return c.json({ enabled: true, pages: r.pages, total: r.total });
+  });
+
   app.get('/api/memory/hive', (c) => {
     const limit = Math.min(500, parseInt(c.req.query('limit') ?? '100', 10));
     const rows = getDb().prepare(`
