@@ -38,7 +38,7 @@ function computeStepStates(running, events) {
 const STEP_DEFS = [
   { key: 'gather',    num: '①', label: 'gather sessions' },
   { key: 'analyze',   num: '②', label: 'per-session analysis' },
-  { key: 'vault',     num: '③', label: 'vault writes' },
+  { key: 'vault',     num: '③', label: 'memory writes' },
   { key: 'transform', num: '④', label: 'transform memories' },
   { key: 'prune',     num: '⑤', label: 'prune stale' },
   { key: 'plan',      num: '⑥', label: 'next-day plan' },
@@ -261,7 +261,7 @@ const JournalEntry = ({ entry }) => {
 
       {((vp.procedures?.length ?? 0) + (vp.insights?.length ?? 0) > 0) && (
         <div style={{ marginBottom: 12 }}>
-          <div className="label-tiny" style={{ marginBottom: 6 }}>VAULT WRITES</div>
+          <div className="label-tiny" style={{ marginBottom: 6 }}>MEMORY WRITES</div>
           {[...(vp.procedures ?? []), ...(vp.insights ?? [])].map((p, i) => (
             <div key={i} className="mono muted" style={{ fontSize: 9, padding: '2px 0' }}>· {p.split('/').pop()}</div>
           ))}
@@ -284,7 +284,7 @@ const JournalEntry = ({ entry }) => {
             </pre>
           )}
           {planOpen && !entry.planNote?.summary && (
-            <div className="mono muted" style={{ fontSize: 9, marginTop: 8 }}>// plan content stored in vault only</div>
+            <div className="mono muted" style={{ fontSize: 9, marginTop: 8 }}>// plan content stored in long-term memory</div>
           )}
         </div>
       )}
