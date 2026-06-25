@@ -1,22 +1,19 @@
-import { config } from '../config';
-import { logger } from '../utils/logger';
-import { searchMemoryIndex, touchMemoryAccess, listEmbeddedMemoryIndex, type MemoryIndexRow } from './memory-service';
-import { embedText, unpackVector, cosine } from './embeddings';
-import { vaultSearch } from './vault-client';
-import { rankScore, clamp01 } from './memory-scorer';
+import { touchMemoryAccess, type MemoryIndexRow } from './memory-service';
+import { getMemoryStore } from './memory-store';
+import { embedText } from './embeddings';
+import { rankScore } from './memory-scorer';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-export type RetrievalSource = 'sqlite' | 'vault';
+export type RetrievalSource = 'sqlite';
 
 export interface RetrievalHit {
   source:   RetrievalSource;
-  type:     string;             // memory type for sqlite, content type for others
+  type:     string;
   title:    string;
   summary:  string;
   score:    number;             // composite 0–1
   agent_id?: string | null;
-  vault_path?: string | null;
   memory_id?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   raw:      any;
@@ -27,7 +24,6 @@ export interface RetrieveOptions {
   limit?:    number;            // overall cap, default 20
   agentId?:  string | null;
   sessionId?: string | null;
-  includeVault?:      boolean;  // default: config.mcp.enabled
 }
 
 export interface CategorizedRetrieval {
@@ -40,12 +36,10 @@ export interface CategorizedRetrieval {
   raw:         RetrievalHit[];     // full ranked list
 }
 
-// ── Source: SQLite memory_index ──────────────────────────────────────────────
+// ── Source: the active MemoryStore (sqlite or supabase) ──────────────────────
 
-function rowToHit(r: MemoryIndexRow, scoreOverride?: number): RetrievalHit {
-  // Strip the raw embedding vector — cosine similarity was already computed
-  // before this function is called, so the float32 buffer has no value here
-  // and would bloat every tool result returned to the LLM.
+function rowToHit(r: MemoryIndexRow & { similarity?: number }, scoreOverride?: number): RetrievalHit {
+  // Strip the raw embedding vector if present — cosine was already computed.
   const { embedding: _emb, ...safeRow } = r as MemoryIndexRow & { embedding?: unknown };
   return {
     source:    'sqlite',
@@ -59,49 +53,33 @@ function rowToHit(r: MemoryIndexRow, scoreOverride?: number): RetrievalHit {
       last_accessed: r.last_accessed,
     }),
     agent_id:   r.agent_id,
-    vault_path: r.vault_note_id,
     memory_id:  r.id,
     raw:        safeRow,
   };
 }
 
 /**
- * Two-pass SQLite search:
- *   1. Embeddings pass — cosine over rows with stored vectors. High-quality,
- *      catches paraphrases/synonyms the lexical pass misses.
- *   2. Lexical pass — title/summary/tags LIKE %query%. Catches exact-phrase
- *      hits and rows from before embeddings were enabled.
- * Results are merged (lexical hits not already in the vector set are kept)
- * and de-duplicated by memory id.
+ * Two-pass recall over the active store:
+ *   1. Vector pass — `store.matchByVector` returns rows with raw cosine ≥ 0.30;
+ *      each is blended with the salience/importance/recency baseline (0.6/0.4).
+ *   2. Lexical pass — `store.searchMemoryIndex` (FTS) adds exact/legacy hits.
+ * Merged + de-duplicated by memory id, sorted by composite score.
  */
-async function searchSqlite(query: string, limit: number): Promise<RetrievalHit[]> {
+async function searchStore(query: string, limit: number): Promise<RetrievalHit[]> {
+  const store = await getMemoryStore();
   const merged = new Map<string, RetrievalHit>();
 
-  // Pass 1: vector search. Embeds the query, scores the candidate set,
-  // promotes rows with cosine ≥ 0.30 (below that the match is usually noise).
   const queryEmb = await embedText(query);
   if (queryEmb) {
-    const rows = listEmbeddedMemoryIndex({ limit: 400 });
-    const scored: Array<{ row: MemoryIndexRow; score: number }> = [];
-    for (const r of rows) {
-      const vec = unpackVector(r.embedding ?? null);
-      if (!vec) continue;
-      const sim = cosine(queryEmb.vector, vec);
-      if (sim >= 0.30) scored.push({ row: r, score: sim });
-    }
-    scored.sort((a, b) => b.score - a.score);
-    for (const { row, score } of scored.slice(0, limit)) {
-      // Blend cosine with the existing salience/importance/recency rank so
-      // semantically-close-but-stale memories don't always beat fresher rows.
+    const hits = await store.matchByVector(Array.from(queryEmb.vector), limit);
+    for (const row of hits) {
       const baseline = rankScore({ salience: row.salience, importance: row.importance, created_at: row.created_at, last_accessed: row.last_accessed });
-      const blended  = 0.6 * score + 0.4 * baseline;
+      const blended  = 0.6 * row.similarity + 0.4 * baseline;
       merged.set(row.id, rowToHit(row, blended));
     }
   }
 
-  // Pass 2: lexical fallback. Adds rows that don't have embeddings (legacy
-  // and below-min-chars rows) plus exact-phrase hits the vector pass missed.
-  const lexical = searchMemoryIndex(query, limit);
+  const lexical = await store.searchMemoryIndex(query, limit);
   for (const r of lexical) {
     if (!merged.has(r.id)) merged.set(r.id, rowToHit(r));
   }
@@ -109,104 +87,16 @@ async function searchSqlite(query: string, limit: number): Promise<RetrievalHit[
   return Array.from(merged.values()).sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-// ── Source: NeuroVault MCP search ────────────────────────────────────────────
-
-/**
- * Sanitize a memory query before sending it to the NeuroVault MCP. The vault
- * MCP backs onto Supabase's PostgREST `or=(...ilike.%X%)` filter syntax,
- * which fails to parse when the query contains commas, brackets, parens,
- * newlines, or unbalanced quotes — exactly the chars we end up with when
- * augmenting messages with image descriptions like `[Image 1 "x": ...]`.
- *
- * Strip those, collapse whitespace, and cap length so a multi-paragraph
- * augmented message becomes a tight keyword-y query that still surfaces
- * semantically related vault notes.
- */
-function sanitizeVaultQuery(raw: string): string {
-  return raw
-    .replace(/[\[\]\(\)"'`*\\]/g, ' ')   // remove filter-syntax-breaking chars
-    .replace(/[,;]/g, ' ')                // commas/semicolons split filter clauses
-    .replace(/\s+/g, ' ')                 // collapse whitespace + newlines
-    .trim()
-    .slice(0, 240);                       // PostgREST URL has a length cap; keep it tight
-}
-
-async function searchVault(query: string, limit: number): Promise<RetrievalHit[]> {
-  if (!config.mcp.enabled || !config.mcp.neurovaultUrl) return [];
-  const sanitized = sanitizeVaultQuery(query);
-  if (!sanitized || sanitized.length < 2) return [];
-  try {
-    const results = await vaultSearch({ query: sanitized, limit });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return results.map((item: any): RetrievalHit => {
-      // VaultMind API returns full_path + filename; older shape used path + title.
-      const vaultPath = item?.full_path ?? item?.path ?? item?.note_id ?? null;
-      const title = String(item?.title ?? item?.filename ?? vaultPath ?? 'untitled').slice(0, 120);
-      const summary = String(item?.summary ?? item?.snippet ?? item?.excerpt ?? '').slice(0, 400);
-      const type = String(item?.type ?? inferTypeFromPath(vaultPath) ?? 'episodic');
-      // relevance_score is raw Postgres FTS rank (0–200+); normalize to 0–1.
-      // item.score (0–1) is used when present (semantic/hybrid cosine component).
-      const raw = item?.score ?? item?.relevance_score;
-      const baseScore = clamp01(
-        typeof raw === 'number' ? (raw <= 1 ? raw : raw / 200) : 0.55
-      );
-      return {
-        source:    'vault',
-        type,
-        title,
-        summary,
-        score:     baseScore,
-        vault_path: vaultPath,
-        raw:        item,
-      };
-    });
-  } catch (err) {
-    logger.warn('memory-retriever: vault search failed', { error: (err as Error).message });
-    return [];
-  }
-}
-
-function inferTypeFromPath(p: string | undefined): string | undefined {
-  if (!p) return undefined;
-  const seg = p.split('/')[0]?.toLowerCase();
-  switch (seg) {
-    case 'procedures': return 'procedural';
-    case 'projects':   return 'project';
-    case 'agents':     return 'preference';
-    case 'logs':       return 'episodic';
-    case 'insights':   return 'insight';
-    default:           return undefined;
-  }
-}
-
 // ── Public retrieve() ────────────────────────────────────────────────────────
 
 export async function retrieve(opts: RetrieveOptions): Promise<CategorizedRetrieval> {
   const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
-  const includeVault = opts.includeVault ?? config.mcp.enabled;
+  const ranked = await searchStore(opts.query, limit);
 
-  const tasks: Promise<RetrievalHit[]>[] = [
-    searchSqlite(opts.query, limit),
-  ];
-  if (includeVault) tasks.push(searchVault(opts.query, limit));
-
-  const groups = await Promise.all(tasks);
-  const merged: RetrievalHit[] = ([] as RetrievalHit[]).concat(...groups);
-
-  // De-duplicate by vault_path|title (keep highest score).
-  const dedup = new Map<string, RetrievalHit>();
-  for (const hit of merged) {
-    const key = (hit.vault_path ?? '') + '||' + hit.title.toLowerCase();
-    const existing = dedup.get(key);
-    if (!existing || existing.score < hit.score) dedup.set(key, hit);
-  }
-  const ranked = Array.from(dedup.values()).sort((a, b) => b.score - a.score).slice(0, limit);
-
-  // Touch salience for SQLite hits we're returning (best-effort).
+  // Bump salience for the hits we're returning — fire-and-forget so a
+  // (possibly networked) write never blocks recall.
   for (const hit of ranked) {
-    if (hit.source === 'sqlite' && hit.memory_id) {
-      try { touchMemoryAccess(hit.memory_id); } catch { /* best-effort */ }
-    }
+    if (hit.memory_id) void touchMemoryAccess(hit.memory_id).catch(() => { /* best-effort */ });
   }
 
   return categorize(opts.query, ranked);
