@@ -1,5 +1,6 @@
 import { randomUUID } from 'crypto';
 import { execFileSync } from 'child_process';
+import { tokenMatches } from './auth';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import {
@@ -431,6 +432,14 @@ interface CoreCheck {
   detail: string;
   value?: number;
   total?: number;
+}
+
+// Safe integer query-param: a non-numeric ?limit=abc makes parseInt return NaN,
+// which better-sqlite3 then rejects when bound to LIMIT/OFFSET → a 500. Coerce
+// any non-finite/negative value to `def` and cap at `max`.
+function intQuery(raw: string | undefined | null, def: number, max = Number.MAX_SAFE_INTEGER): number {
+  const n = parseInt(raw ?? '', 10);
+  return Math.min(max, Number.isFinite(n) && n >= 0 ? n : def);
 }
 
 function countSafe(db: ReturnType<typeof getDb>, sql: string): number {
@@ -893,7 +902,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const cookie = c.req.header('cookie') ?? '';
     const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
     const token = c.req.query('token') ?? c.req.header('x-dashboard-token') ?? cookieToken ?? '';
-    if (token !== config.dashboard.token) return c.json({ error: 'Unauthorized' }, 401);
+    if (!tokenMatches(token, config.dashboard.token)) return c.json({ error: 'Unauthorized' }, 401);
     await next();
   });
 
@@ -1735,8 +1744,8 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   // ── memory_index (v1.4+ long-term memory) ────────────────────────────────
   app.get('/api/memory/index', async (c) => {
-    const limit = Math.min(2000, parseInt(c.req.query('limit') ?? '100', 10));
-    const offset = Math.max(0, parseInt(c.req.query('offset') ?? '0', 10));
+    const limit = intQuery(c.req.query('limit'), 100, 2000);
+    const offset = intQuery(c.req.query('offset'), 0);
     const type  = c.req.query('type');
     const sessionId = c.req.query('sessionId');
     // Route through the active memory store (sqlite|supabase). The store has no
@@ -1890,7 +1899,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   app.get('/api/memory/hive', (c) => {
-    const limit = Math.min(500, parseInt(c.req.query('limit') ?? '100', 10));
+    const limit = intQuery(c.req.query('limit'), 100, 500);
     const rows = getDb().prepare(`
       SELECT id, agent_id, action, summary, metadata, created_at
       FROM hive_mind
@@ -2016,7 +2025,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
     const query = (c.req.query('q') || '').toLowerCase();
     const tier = c.req.query('tier'); // free, low, mid, high
-    const limit = parseInt(c.req.query('limit') || '100', 10);
+    const limit = intQuery(c.req.query('limit'), 100);
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const result: any = await getOpenRouterClient().models.list();
@@ -3682,7 +3691,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   // Recent errors for dashboard display
   app.get('/api/analytics/errors', (c) => {
     try {
-      const limit = parseInt(c.req.query('limit') ?? '50', 10);
+      const limit = intQuery(c.req.query('limit'), 50);
       return c.json(getRecentErrors(Math.min(limit, 200)));
     } catch (e) {
       console.error('Analytics errors:', e);
@@ -3703,7 +3712,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   // Top tools used
   app.get('/api/analytics/tools', (c) => {
     try {
-      const limit = parseInt(c.req.query('limit') ?? '10', 10);
+      const limit = intQuery(c.req.query('limit'), 10);
       return c.json(getTopTools(Math.min(limit, 50)));
     } catch (e) {
       console.error('Analytics tools:', e);
@@ -3821,7 +3830,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       });
     });
   });
-  app.get('/api/hive',          (c) => c.json(getHiveEvents(parseInt(c.req.query('limit') ?? '100', 10))));
+  app.get('/api/hive',          (c) => c.json(getHiveEvents(intQuery(c.req.query('limit'), 100))));
 
   app.get('/api/hive/stream', (c) => {
     return streamSSE(c, async (stream) => {
@@ -3849,8 +3858,8 @@ export function registerApiRoutes(app: Hono<any>): void {
       });
     });
   });
-  app.get('/api/errors',        (c) => c.json(getHiveErrors(parseInt(c.req.query('limit') ?? '50', 10))));
-  app.get('/api/agent-messages', (c) => c.json(getAgentMessages(parseInt(c.req.query('limit') ?? '100', 10))));
+  app.get('/api/errors',        (c) => c.json(getHiveErrors(intQuery(c.req.query('limit'), 50))));
+  app.get('/api/agent-messages', (c) => c.json(getAgentMessages(intQuery(c.req.query('limit'), 100))));
 
   // ── User-as-participant: inject a user message into the agent comms log.
   // The recipient agent runs a real turn (via alfred.chatStream) so they
@@ -4054,7 +4063,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   // PATCH  /api/comms/notes/:id    update  { body?, visibility?, pinned? }
   // DELETE /api/comms/notes/:id    delete
   app.get('/api/comms/notes', (c) => {
-    const limit = parseInt(c.req.query('limit') ?? '100', 10);
+    const limit = intQuery(c.req.query('limit'), 100);
     return c.json(getCommsNotes(limit));
   });
 
@@ -4124,7 +4133,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   // POST   /api/notifications/:id/read        mark as read
   // POST   /api/notifications/:id/dismiss     mark as dismissed (hides from default view)
   app.get('/api/notifications', (c) => {
-    const limit          = parseInt(c.req.query('limit') ?? '100', 10);
+    const limit          = intQuery(c.req.query('limit'), 100);
     const unreadOnly     = c.req.query('unread') === 'true';
     const undismissedOnly = c.req.query('undismissed') !== 'false'; // default true
     const notifications = getAgentUserMessages({ limit, unreadOnly, undismissedOnly });
@@ -4152,7 +4161,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Runs (v2.0 run grouping) ──────────────────────────────────────────────
   app.get('/api/runs', (c) => {
     const sessionId = c.req.query('session') ?? undefined;
-    const limit     = parseInt(c.req.query('limit') ?? '100', 10);
+    const limit     = intQuery(c.req.query('limit'), 100);
     return c.json(listRuns({ sessionId, limit }));
   });
   app.get('/api/runs/:id', (c) => {
@@ -5847,8 +5856,17 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
   // (Gemini Live voice relay, LiveKit agent). 10s hard timeout; always returns
   // HTTP 200 so the caller receives a valid function response even on timeout/error.
   app.post('/api/tools/execute', async (c) => {
-    const body = await c.req.json<{ tool: string; args: Record<string, unknown>; agent_id?: string }>();
-    const { tool, args, agent_id } = body;
+    // This route MUST always return 200 with a `result` field — an out-of-process
+    // caller (Gemini Live / LiveKit agent) relays `result` back as the tool
+    // output. A malformed body must not surface as a 500 (which carries no
+    // `result`), so the JSON parse is part of the always-200 contract.
+    let body: { tool?: string; args?: Record<string, unknown>; agent_id?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ result: 'Error: invalid JSON body' });
+    }
+    const { tool, args, agent_id } = body ?? {};
 
     if (!tool || typeof tool !== 'string') {
       return c.json({ result: 'Error: missing tool name' });

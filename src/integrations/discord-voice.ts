@@ -286,6 +286,12 @@ class VoiceSession {
       });
 
       sub.once('end', () => {
+        // Explicitly release this per-burst subscription so the Opus decoder and
+        // the 'data' listener can't accumulate across a long voice session (a new
+        // sub is created on every speaking-start). Harmless if @discordjs/voice
+        // has already torn the stream down on close.
+        sub.removeAllListeners('data');
+        sub.destroy();
         const pcm = Buffer.concat(chunks);
         if (pcm.length < 3840) {
           logger.debug('discord-voice: skipping short utterance', { botId: this.botId, userId, bytes: pcm.length });

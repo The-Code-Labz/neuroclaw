@@ -45,7 +45,7 @@ import {
 import { config } from '../config';
 import { createHash } from 'crypto';
 import {
-  saveMessage, logAnalytics, createSession,
+  saveMessage, deleteLastUserMessage, logAnalytics, createSession,
   getAgentByName, getAgentById, getAllAgents,
   getSessionMessages, getSessionById,
   getSessionPrompt, upsertSessionPrompt,
@@ -775,6 +775,13 @@ async function chatStreamOpenAI(
         });
       } else {
         if (ownsRun) endRun(activeRunId, { status: 'error', error_text: result.error ?? 'backbone error' });
+        // H4: no assistant reply was saved. Drop the user row persisted at ~634
+        // so a restart-time rehydrate from the DB can't recreate consecutive-user
+        // state (the in-memory pop only fixes the live Map). Guard mirrors the save
+        // guard — when suppressed, no user row exists to delete. No agentId scope:
+        // the save at ~634 stores the row with agent_id=null, so the delete must
+        // be agent-agnostic to match it.
+        if (!suppressUserMessage) deleteLastUserMessage(sessionId);
       }
       // NOTE: Langfuse tracing is still not wired for the backbone path. The legacy
       // loop (which created the Langfuse trace) was retired in Phase 4.3, so trace
