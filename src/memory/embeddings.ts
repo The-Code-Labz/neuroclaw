@@ -22,7 +22,9 @@ function getEmbedClient(): any {
       openaiClient = new OpenAI({
         apiKey: config.embeddings.apiKey,
         baseURL: config.embeddings.baseURL,
-        maxRetries: 0,
+        // Retry transient 429/5xx — embeddings (memory + KB) were failing hard on
+        // brief OpenAI hiccups, returning null and silently dropping vectors.
+        maxRetries: 3,
       });
     }
     return openaiClient;
