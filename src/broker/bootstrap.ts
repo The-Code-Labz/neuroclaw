@@ -178,6 +178,14 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   // ── Dashboard ────────────────────────────────────────────────────────────
   { brokerNames: ['SHARED_DASHBOARD_TOKEN',          'NEUROCLAW_DASHBOARD_TOKEN'],          envVar: 'DASHBOARD_TOKEN' },
 
+  // ── Supabase (memory + native KB backends) — NOTE: the broker secret is
+  // spelled SUPABASE_SERVICE_ROLE_KEY but the app reads SUPABASE_SERVICE_KEY.
+  // Value parity with .env verified (same 180-char service_role JWT). env wins
+  // at boot, so this is additive: it lets a SUPABASE_SERVICE_ROLE_KEY rotation
+  // propagate via the webhook and enables a future .env strip. (SUPABASE_URL is
+  // not in Infisical, so it intentionally stays .env-only.)
+  { brokerNames: ['SUPABASE_SERVICE_ROLE_KEY', 'SHARED_SUPABASE_SERVICE_ROLE_KEY'], envVar: 'SUPABASE_SERVICE_KEY' },
+
   // ── Inngest (durable job queue) — NOTE: Infisical keys are spelled INGEST_* ─
   { brokerNames: ['INGEST_EVENT_KEY',   'SHARED_INGEST_EVENT_KEY'],   envVar: 'INNGEST_EVENT_KEY' },
   { brokerNames: ['INGEST_SIGNING_KEY', 'SHARED_INGEST_SIGNING_KEY'], envVar: 'INNGEST_SIGNING_KEY' },
@@ -235,6 +243,13 @@ export async function handleSecretRotation(secretName: string): Promise<boolean>
         // key takes effect without a restart (see refreshInngestEnv()).
         void import('../system/inngest-client').then(({ refreshInngestEnv }) => refreshInngestEnv());
         logger.info('broker: Inngest client env re-synced after key rotation');
+      }
+      if (entry.envVar === 'SUPABASE_SERVICE_KEY') {
+        // The Supabase client (memory + KB backends) caches the service key at
+        // construction; drop it so the next getSupabase() re-mints with the new
+        // key — otherwise rotation silently breaks Supabase auth until restart.
+        void import('../db/supabase').then(({ resetSupabase }) => resetSupabase());
+        logger.info('broker: Supabase client reset after service key rotation');
       }
       return true;
     }
