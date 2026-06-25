@@ -365,11 +365,9 @@ const TASK_MANAGEMENT_DIRECTIVE = `
 
 The dashboard SQLite task store is the single source of truth for all tasks in NeuroClaw.
 
-When creating or updating tasks, use either:
-- \`manage_task()\` — direct dashboard tool
-- \`mcp__archon__manage_task()\` — routes to the same system
+When creating or updating tasks, use \`manage_task()\` — the native task tool.
 
-Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` or \`mcp__archon__find_tasks()\` first — both return the same data.
+Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` first.
 
 If you finish your current work and want more from the board, call \`claim_next_task\` — it atomically pulls the next available task and assigns it to you. When you complete a task you claimed or were assigned, set it to \`review\` (not \`done\`) via \`manage_task\` — a holdout reviewer verifies the work and advances it to \`done\`.`;
 

@@ -594,7 +594,7 @@ export const config = {
       supabaseServiceKey: process.env.SUPABASE_SERVICE_KEY?.trim() || '',
       // Dedicated schema for all KB objects (must be exposed via PGRST_DB_SCHEMAS).
       dbSchema:           process.env.KB_DB_SCHEMA?.trim() || 'neuroclaw_kb',
-      // Locked: must match the model used for imported Archon vectors.
+      // Locked: must match the model used for the KB's existing embedded vectors.
       embeddingModel:     process.env.KB_EMBEDDING_MODEL?.trim() || 'text-embedding-3-small',
       chunkMaxChars:      parseInt(process.env.KB_CHUNK_MAX_CHARS ?? '2000', 10), // ~500 tokens
       crawl4aiUrl:        process.env.KB_CRAWL4AI_URL?.trim() || 'http://127.0.0.1:7105/mcp',

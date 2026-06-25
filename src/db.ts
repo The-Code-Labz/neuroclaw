@@ -4340,7 +4340,7 @@ export function claimNextTaskForAgent(
     const filters: string[] = [
       "status = 'todo'",
       'archived = 0',
-      "task_source IN ('dashboard','archon')",
+      "task_source = 'dashboard'",
       '(agent_id IS NULL OR agent_id = @agentId)',
     ];
     if (opts?.projectId) filters.push('project_id = @projectId');

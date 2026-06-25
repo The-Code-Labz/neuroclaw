@@ -127,8 +127,6 @@ export type HiveAction =
   | 'voidai_fallback'
   | 'task_recovered'
   | 'orphaned_doing_task_requeued'
-  | 'archon_task_started'
-  | 'archon_task_reviewed'
   | 'agent_introduced'
   | 'tasks_archived'
   | 'subtask_started'

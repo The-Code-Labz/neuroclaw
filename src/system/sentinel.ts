@@ -170,13 +170,13 @@ interface StaleTask {
 
 function findStaleTasks(): StaleTask[] {
   // Allowlist task_source — this IS the subtask/background exclusion: only
-  // 'dashboard' and 'archon' tasks are ever monitored; 'subtask', 'background',
-  // and any future source are excluded by construction.
+  // 'dashboard' tasks are ever monitored; 'subtask', 'background', and any
+  // future source are excluded by construction.
   const rows = getDb().prepare(`
     SELECT id, title, description, agent_id, updated_at, last_heartbeat_at FROM tasks
     WHERE status = 'doing'
       AND datetime(updated_at) < datetime('now', ?)
-      AND task_source IN ('dashboard', 'archon')
+      AND task_source = 'dashboard'
   `).all(`-${STALE_MINUTES} minutes`) as StaleTask[];
 
   if (!USE_LIVENESS) return rows; // kill-switch: legacy behavior
@@ -201,14 +201,14 @@ async function checkInWithAgent(task: StaleTask, agent: AgentRecord, state: Sent
     `Status: doing for ${minutesStale} minute(s) without progress` +
     priorContext +
     `\nTask "${task.title}" (ID: ${task.id}) has been flagged as stalled — no update detected for ${minutesStale} minutes.\n\n` +
-    `If you are actively working on this task, update its status NOW using either:\n` +
-    `  - manage_task(action="update", task_id="${task.id}", status="doing")\n` +
-    `  - mcp__archon__manage_task(action="update", task_id="${task.id}", status="doing")\n\n` +
-    `Both tools write to the same system. If you are blocked, set status to "review" and describe the blocker in the description. If the task is complete, set status to "done".\n\n` +
+    `If you are actively working on this task, update its status NOW:\n` +
+    `  - manage_task(action="update", task_id="${task.id}", status="doing")\n\n` +
+    `If the task is complete, set status to "review". If you cannot proceed, set status to "blocked" (or "cancelled") and explain in the description.\n\n` +
     `Choose one status:\n` +
     `\`doing\`     — still in progress.\n` +
     `\`review\`    — work is complete and ready for review.\n` +
     `\`blocked\`   — cannot proceed (explain blocker in description).\n` +
+    `\`cancelled\` — should not / cannot be done; release it.\n` +
     `\`done\`      — fully completed.\n\n` +
     `After the status update, briefly summarize progress.`;
 
@@ -379,7 +379,17 @@ async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<v
     return;
   }
 
-  updateState(task.id, { escalation_level: 3, blocked_reason: reason });
+  // Persist the blocked status on the task itself — otherwise the row stays
+  // 'doing' (looking like active work) until the next scan force-fails it, and
+  // the "blocked" state is never actually visible. Setting status='blocked'
+  // removes it from findStaleTasks (which only selects 'doing'), so it becomes
+  // a stable "needs human attention" row carrying the block reason.
+  updateTask(task.id, { status: 'blocked', last_error: reason });
+
+  // Escalation is finished for this task — clear the per-task sentinel state so
+  // it is no longer tracked/cooled-down. (The task is now parked at 'blocked'.)
+  getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
+  clearEscalation(task.id);
 
   lifetimeBlocked++;
   cfgSet(CFG_BLOCKED, String(lifetimeBlocked));

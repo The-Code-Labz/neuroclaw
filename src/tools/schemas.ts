@@ -290,7 +290,7 @@ export const findTasksShape = {
   filter_by:    z.enum(['status', 'project', 'assignee', 'parent']).optional().describe('Field to filter on. Pair with filter_value.'),
   filter_value: z.string().optional().describe('Value for the chosen filter — status name, project id, assignee string, or parent task id.'),
   project_id:   z.string().optional().describe('Restrict to a single project (in addition to filter_by). Often used with filter_by=status.'),
-  include_closed: z.boolean().optional().describe('Include archived/done tasks. Default true (matches Archon\'s default).'),
+  include_closed: z.boolean().optional().describe('Include archived/done tasks. Default true.'),
   page:         z.number().int().optional().describe('1-based page number. Default 1.'),
   per_page:     z.number().int().optional().describe('Items per page. Default 10, max 100.'),
 };
@@ -303,7 +303,7 @@ export const manageTaskShape = {
   parent_task_id: z.string().optional().describe('Parent task id for subtasks.'),
   title:         z.string().optional().describe('Task title (required on create).'),
   description:   z.string().optional().describe('Detailed task description with completion criteria.'),
-  status:        z.enum(['todo', 'doing', 'review', 'done']).optional().describe('Workflow status.'),
+  status:        z.enum(['todo', 'doing', 'review', 'done', 'blocked', 'cancelled']).optional().describe('Workflow status. todo→doing→review→done is the normal flow; use "blocked" to park a task that cannot proceed (needs input/dependency) or "cancelled" to abandon one you cannot or should not do — both cleanly release the task off the active board.'),
   assignee:      z.string().optional().describe('Free-text assignee. Accepts agent names, "User", "AI IDE Agent", or anything else. Defaults to "User" on create.'),
   priority_level: z.enum(['low', 'medium', 'high', 'critical']).optional().describe('Priority enum used by the Kanban UI.'),
   task_order:    z.number().int().optional().describe('Drag-reorder position within the (status) column. Lower numbers float up.'),

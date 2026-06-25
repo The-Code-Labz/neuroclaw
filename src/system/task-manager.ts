@@ -5,7 +5,7 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { runHoldoutReview } from './holdout-reviewer';
 
-export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed';
+export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed' | 'blocked' | 'cancelled';
 export type PriorityLevel = 'low' | 'medium' | 'high' | 'critical';
 
 export interface AppTask {
@@ -34,8 +34,8 @@ export interface AppTask {
   last_error:        string | null;
   reviewer_feedback: string;
   max_retries:       number;
-  task_source:       string;           // 'dashboard' | 'archon' | 'subtask' | 'background'
-  archon_task_id:    string | null;    // cross-reference to Archon/Supabase task ID
+  task_source:       string;           // 'dashboard' | 'subtask' | 'background'
+  archon_task_id:    string | null;    // legacy cross-reference column (unused; retained for schema compat)
   created_at:        string;
   updated_at:        string;
 }
