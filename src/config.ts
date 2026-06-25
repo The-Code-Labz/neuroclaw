@@ -595,6 +595,11 @@ export const config = {
       chunkMaxChars:      parseInt(process.env.KB_CHUNK_MAX_CHARS ?? '2000', 10), // ~500 tokens
       crawl4aiUrl:        process.env.KB_CRAWL4AI_URL?.trim() || 'http://127.0.0.1:7105/mcp',
       matchCount:         parseInt(process.env.KB_MATCH_COUNT ?? '5', 10),
+      // Prefer a docs platform's Markdown-native page variant (e.g. Mintlify's
+      // `<path>.md`) over a rendered-HTML crawl. The .md version includes ALL
+      // tabbed code samples (curl/python/ts); an HTML crawl only gets the
+      // default-visible tab. Falls back to crawl4ai when no .md variant exists.
+      preferMarkdown:     (process.env.KB_CRAWL_PREFER_MARKDOWN ?? 'true').trim().toLowerCase() !== 'false',
     };
   },
   get memoryGraph() {

@@ -50,21 +50,68 @@ export async function ingestKbContent(opts: {
   }
 }
 
+/**
+ * Many docs platforms (Mintlify, Docusaurus md output, etc.) serve a clean
+ * Markdown-native version of a page at `<path>.md`. That variant contains EVERY
+ * tabbed code sample (curl/python/typescript) as separate fenced blocks, whereas
+ * a rendered-HTML crawl only captures the default-visible tab. Returns the
+ * markdown if the variant genuinely exists (200 + markdown content-type + not an
+ * HTML body), otherwise null so the caller falls back to the HTML crawler.
+ */
+export async function fetchMarkdownVariant(pageUrl: string): Promise<string | null> {
+  let candidate: string;
+  try {
+    const u = new URL(pageUrl);
+    let path = u.pathname.replace(/\/+$/, ''); // strip trailing slash(es)
+    if (path === '') path = '/index';          // bare origin → /index.md
+    if (path.endsWith('.md')) candidate = `${u.origin}${path}`;
+    else candidate = `${u.origin}${path}.md`;  // drop query/hash — .md is path-addressed
+  } catch { return null; }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15_000);
+    const res = await fetch(candidate, { signal: ctrl.signal, redirect: 'follow' });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    // Accept declared markdown, or text/plain that isn't actually HTML.
+    if (!ct.includes('markdown') && !ct.includes('text/plain')) return null;
+    const body = await res.text();
+    const head = body.slice(0, 256).trimStart().toLowerCase();
+    if (!body.trim() || head.startsWith('<!doctype') || head.startsWith('<html')) return null;
+    return body;
+  } catch { return null; }
+}
+
 export async function crawlAndIndex(opts: {
   url: string; deep?: boolean; callerAgentId?: string | null;
 }): Promise<{ ok: boolean; sourceId: string; pages: number; chunks: number; error?: string }> {
   const sourceId = deriveSourceId(opts.url);
   try {
-    const toolName = opts.deep ? 'deep_crawl' : 'crawl_page';
-    const args = opts.deep ? { url: opts.url } : { url: opts.url, format: 'markdown' };
-    // callTool unwraps content[].text; crawl_page returns a markdown string.
-    const result = await callTool(config.kb.crawl4aiUrl, toolName, args);
-    const markdown = typeof result === 'string' ? result
-      : (result && typeof result === 'object' && 'markdown' in result ? String((result as Record<string, unknown>).markdown)
-      : JSON.stringify(result));
+    let markdown = '';
+    let via = 'crawl4ai';
+
+    // Single-page crawls: try the Markdown-native variant first (captures all
+    // code tabs). Deep/BFS crawls stay on crawl4ai (it aggregates many pages).
+    if (!opts.deep && config.kb.preferMarkdown) {
+      const md = await fetchMarkdownVariant(opts.url);
+      if (md && md.trim()) { markdown = md; via = 'markdown-variant'; }
+    }
+
+    if (!markdown.trim()) {
+      const toolName = opts.deep ? 'deep_crawl' : 'crawl_page';
+      const args = opts.deep ? { url: opts.url } : { url: opts.url, format: 'markdown' };
+      // callTool unwraps content[].text; crawl_page returns a markdown string.
+      const result = await callTool(config.kb.crawl4aiUrl, toolName, args);
+      markdown = typeof result === 'string' ? result
+        : (result && typeof result === 'object' && 'markdown' in result ? String((result as Record<string, unknown>).markdown)
+        : JSON.stringify(result));
+    }
     if (!markdown || !markdown.trim()) return { ok: false, sourceId, pages: 0, chunks: 0, error: 'empty crawl result' };
 
     const res = await ingestKbContent({ text: markdown, sourceId, url: opts.url, title: sourceId, callerAgentId: opts.callerAgentId, kind: 'page' });
+    logger.info('kb: crawlAndIndex', { url: opts.url, via, chunks: res.chunks });
     return { ok: res.ok, sourceId, pages: 1, chunks: res.chunks, error: res.error };
   } catch (err) {
     logger.warn('kb: crawlAndIndex failed', { url: opts.url, err: (err as Error).message });
