@@ -137,6 +137,10 @@ export const config = {
       // call. Higher = faster imports until VoidAI rate-limits push back. Set
       // to 1 to restore the legacy serial behaviour.
       importConcurrency:   Math.max(1, parseInt(process.env.MEMORY_IMPORT_CONCURRENCY ?? '6', 10)),
+      // Storage backend for memory_index/entities/relationships. 'sqlite' (local,
+      // default) or 'supabase' (neuroclaw_kb pgvector — same schema/client as the
+      // KB). Switching is the migration cutover AND the instant rollback.
+      backend:             (process.env.MEMORY_BACKEND ?? 'sqlite').trim().toLowerCase() === 'supabase' ? 'supabase' as const : 'sqlite' as const,
     };
   },
   get curator() {
