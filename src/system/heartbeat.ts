@@ -576,6 +576,14 @@ async function runWithConcurrency(
 
 export async function runHeartbeats(): Promise<HeartbeatResult[]> {
   const agents = getAllAgents().filter(a => a.status === 'active' && !a.temporary);
+  // Prune failStreaks for agents that are no longer in the active set (deactivated
+  // or expired temp agents). The map is only ever set/reset elsewhere, so without
+  // this it grows monotonically with every distinct agent id that ever failed a
+  // ping.
+  if (failStreaks.size > agents.length) {
+    const live = new Set(agents.map(a => a.id));
+    for (const id of failStreaks.keys()) if (!live.has(id)) failStreaks.delete(id);
+  }
   const startTime = Date.now();
   const results = await runWithConcurrency(agents, HEARTBEAT_CONCURRENCY);
   const totalMs = Date.now() - startTime;
@@ -618,6 +626,22 @@ export function prewarmAgentAsync(agent: AgentRecord): void {
 // ── Scheduler ───────────────────────────────────────────────────────────────
 
 let timer: NodeJS.Timeout | null = null;
+let heartbeatRunning = false;
+
+// Reentrancy guard: a heartbeat batch (concurrency-capped pings, each up to the
+// ping timeout) can exceed the interval (as low as 15s) when many agents are
+// configured. Without this, setInterval stacks overlapping batches, doubling
+// load on shared provider clients — the very stall the concurrency cap targets.
+async function tickHeartbeats(): Promise<void> {
+  if (heartbeatRunning) {
+    logger.debug('heartbeat: previous batch still running — skipping this tick');
+    return;
+  }
+  heartbeatRunning = true;
+  try { await runHeartbeats(); }
+  catch { /* runHeartbeats is internally guarded; never let a tick reject */ }
+  finally { heartbeatRunning = false; }
+}
 
 export function startHeartbeatScheduler(): void {
   if (!config.heartbeat.enabled) {
@@ -626,8 +650,8 @@ export function startHeartbeatScheduler(): void {
   }
   const intervalMs = Math.max(15, config.heartbeat.intervalSec) * 1000;
   // Run once at boot (after a short delay so other startup work finishes), then on interval.
-  setTimeout(() => { runHeartbeats().catch(() => {}); }, 5_000);
-  timer = setInterval(() => { runHeartbeats().catch(() => {}); }, intervalMs);
+  setTimeout(() => { void tickHeartbeats(); }, 5_000);
+  timer = setInterval(() => { void tickHeartbeats(); }, intervalMs);
   logger.info('heartbeat: scheduler started', { intervalSec: intervalMs / 1000 });
 }
 

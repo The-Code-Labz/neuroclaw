@@ -2351,14 +2351,21 @@ export async function orchestrateMultiAgent(
       }
 
       let stepResult = '';
-      await chatStream(
-        ctx, stepSess,
-        async (chunk) => {
-          stepResult += chunk;
-          await onMeta?.({ type: 'step_chunk', stepIndex: globalIdx, agentName: stepAgent.name, content: chunk });
-        },
-        stepAgent.system_prompt ?? '', stepAgent.id, undefined, undefined, undefined, runId, signal,
-      );
+      try {
+        await chatStream(
+          ctx, stepSess,
+          async (chunk) => {
+            stepResult += chunk;
+            await onMeta?.({ type: 'step_chunk', stepIndex: globalIdx, agentName: stepAgent.name, content: chunk });
+          },
+          stepAgent.system_prompt ?? '', stepAgent.id, undefined, undefined, undefined, runId, signal,
+        );
+      } finally {
+        // One-shot step session — free its in-memory history so the
+        // sessionHistories / sessionHistoriesAnthropic maps don't grow with every
+        // multi-agent step ever executed.
+        clearHistory(stepSess);
+      }
 
       await onMeta?.({ type: 'step_done', stepIndex: globalIdx, agentName: stepAgent.name });
       logHive(
@@ -2591,11 +2598,15 @@ export function clearHistory(sessionId: string, agentId?: string): void {
     sessionHistories.delete(historyKey(sessionId, agentId));
     sessionHistoriesAnthropic.delete(historyKey(sessionId, agentId));
   } else {
+    // Keys are `${sessionId}::${agentId}` (or bare sessionId). Match on the `::`
+    // boundary so a session whose id is a prefix of another's (or any non-UUID
+    // derived id) doesn't wrongly clear unrelated sessions' histories.
+    const matches = (key: string) => key === sessionId || key.startsWith(sessionId + '::');
     for (const key of sessionHistories.keys()) {
-      if (key.startsWith(sessionId)) sessionHistories.delete(key);
+      if (matches(key)) sessionHistories.delete(key);
     }
     for (const key of sessionHistoriesAnthropic.keys()) {
-      if (key.startsWith(sessionId)) sessionHistoriesAnthropic.delete(key);
+      if (matches(key)) sessionHistoriesAnthropic.delete(key);
     }
   }
 }

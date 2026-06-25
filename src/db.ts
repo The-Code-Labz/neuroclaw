@@ -2703,6 +2703,15 @@ export function deleteSession(sessionId: string): void {
   db.transaction(() => {
     db.prepare('DELETE FROM messages WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM session_prompts WHERE session_id = ?').run(sessionId);
+    // Clean up the session's purely-ephemeral children too. FK enforcement is
+    // OFF at runtime, so without this they'd be left as orphan rows pointing at a
+    // deleted session. runs (per-turn telemetry) and session_uploads (session-
+    // scoped files) have no value once the session is gone. tasks / memories /
+    // memory_index are intentionally NOT touched here — they carry independent
+    // value and their retention on session delete is a separate decision (and
+    // memory is mid-migration to Supabase).
+    db.prepare('DELETE FROM runs WHERE session_id = ?').run(sessionId);
+    db.prepare('DELETE FROM session_uploads WHERE session_id = ?').run(sessionId);
     db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
   })();
   logAudit('session_deleted', 'session', sessionId);
@@ -3834,12 +3843,17 @@ export function resolveApproval(
   id: string,
   status: 'approved' | 'denied',
   reason?: string,
-): void {
-  getDb().prepare(`
+): boolean {
+  // Guard on status='pending' so a resolved decision can't be overwritten by a
+  // double-click, a retried request, or a race between two dashboard clients —
+  // critically, this prevents flipping an already-`denied` tool-call approval to
+  // `approved` after the fact. Returns true only if THIS call resolved it.
+  const info = getDb().prepare(`
     UPDATE approvals
        SET status = ?, reason = ?, resolved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-     WHERE id = ?
+     WHERE id = ? AND status = 'pending'
   `).run(status, reason ?? null, id);
+  return info.changes > 0;
 }
 
 export function listApprovals(status?: string, limit = 50): ApprovalRecord[] {
