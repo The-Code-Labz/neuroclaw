@@ -54,8 +54,16 @@ const SKILL_SYSTEM =
 
 async function generate(context: string, sessionId: string, agentId?: string): Promise<boolean> {
   const useAntigravity   = config.skillForge.provider === 'antigravity';
+  const useOpenRouter    = config.skillForge.provider === 'openrouter';
   const antigravityModel = config.skillForge.antigravityModel;
-  const fallbackModel    = config.background.model ?? config.voidai.skillForgeModel;
+  // When provider=openrouter, route to the OpenRouter-backed BG client (the
+  // skill-forge VoidAI client can't serve google/* ids) and honor
+  // SKILL_FORGE_MODEL, defaulting to Gemini 3.5 Flash. The legacy VoidAI path
+  // keeps its background.model behavior.
+  const sfClient      = useOpenRouter ? getBgClient() : getSkillForgeClient();
+  const fallbackModel = useOpenRouter
+    ? (process.env.SKILL_FORGE_MODEL?.trim() || 'google/gemini-3.5-flash')
+    : (config.background.model ?? config.voidai.skillForgeModel);
   let raw: string;
 
   if (useAntigravity) {
@@ -73,7 +81,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
       logHive('skill_forge_fallback', 'skill-forge: antigravity failed, falling back to OpenRouter', agentId,
         { reason: String(agErr), sessionId, fallbackModel });
       try {
-        const resp = await getSkillForgeClient().chat.completions.create({
+        const resp = await sfClient.chat.completions.create({
           model: fallbackModel,
           messages: [
             { role: 'system', content: SKILL_SYSTEM },
@@ -113,7 +121,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
     }
   } else {
     try {
-      const resp = await getSkillForgeClient().chat.completions.create({
+      const resp = await sfClient.chat.completions.create({
         model: fallbackModel,
         messages: [
           { role: 'system', content: SKILL_SYSTEM },
