@@ -2,16 +2,12 @@
 // All paths are wrapped so a vault outage cannot crash the chat loop.
 
 import { config } from '../config';
-import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import {
-  indexMemory, attachVaultNote, listMemoryIndex, type MemoryIndexRow,
+  indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
 import { initialSalience, clamp01 } from './memory-scorer';
 import { retrieve, type CategorizedRetrieval } from './memory-retriever';
-import {
-  vaultSearch, vaultCreateNote, formatVaultNoteContent, type VaultNoteSpec,
-} from './vault-client';
 
 // ── In-memory prefetch cache for memory context blocks ───────────────────────
 // Reduces time-to-first-chunk by caching retrieval results across turns.
@@ -115,17 +111,6 @@ export async function searchMemoryTool(opts: {
   return retrieve({ query: opts.query, limit: opts.limit, agentId: opts.agentId });
 }
 
-// ── search_vault (vault-only) ────────────────────────────────────────────────
-
-export async function searchVaultTool(opts: {
-  query:  string;
-  limit?: number;
-  vault?: string;
-}): Promise<unknown[]> {
-  if (!config.mcp.enabled) return [];
-  return vaultSearch({ query: opts.query, limit: opts.limit, vault: opts.vault });
-}
-
 // ── write_vault_note ─────────────────────────────────────────────────────────
 
 export interface WriteVaultNoteInput {
@@ -148,10 +133,10 @@ export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ 
   }
   const importance = clamp01(input.importance ?? 0.7);
 
-  // 1. Local index
+  // Local index
   let row: MemoryIndexRow;
   try {
-    row = indexMemory({
+    row = await indexMemory({
       type:       input.type,
       title:      input.title,
       summary:    input.summary,
@@ -165,35 +150,7 @@ export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ 
     return { ok: false, error: `index_error: ${(err as Error).message}` };
   }
 
-  // 2. Vault mirror (best-effort)
-  if (config.mcp.enabled && config.mcp.neurovaultUrl) {
-    try {
-      const noteSpec: VaultNoteSpec = {
-        title:      input.title,
-        type:       input.type,
-        agent:      input.agent_name ?? undefined,
-        importance,
-        tags:       input.tags ?? [],
-        summary:    input.summary,
-        details:    input.content,
-        source:     input.source ?? `agent_write${input.session_id ? ` (session ${input.session_id})` : ''}`,
-      };
-      const ref = await vaultCreateNote({
-        title:     input.title,
-        type:      input.type,
-        content:   formatVaultNoteContent(noteSpec),
-        vault:     input.vault,
-        agent:     input.agent_name ?? undefined,
-        sessionId: input.session_id ?? undefined,
-      });
-      attachVaultNote(row.id, ref.note_id, ref.note_id);
-      try { logHive('memory_extracted', `agent wrote ${input.type}: ${input.title}`, input.agent_id ?? undefined, { memory_id: row.id, vault_path: ref.note_id, source: 'agent_tool' }); } catch { /* best-effort */ }
-      return { ok: true, memory_id: row.id, vault_path: ref.note_id };
-    } catch (err) {
-      logger.warn('write_vault_note: vault mirror failed', { error: (err as Error).message });
-      return { ok: true, memory_id: row.id, error: `vault_mirror_failed: ${(err as Error).message}` };
-    }
-  }
+  try { logHive('memory_extracted', `agent wrote ${input.type}: ${input.title}`, input.agent_id ?? undefined, { memory_id: row.id, source: 'agent_tool' }); } catch { /* best-effort */ }
   return { ok: true, memory_id: row.id };
 }
 
@@ -259,6 +216,6 @@ export async function retrieveRelevantMemoryTool(opts: {
 
 // ── list (used by dashboard panel + agent prompt context) ────────────────────
 
-export function listRecentMemoriesTool(opts: { limit?: number; type?: string; sessionId?: string } = {}): MemoryIndexRow[] {
+export function listRecentMemoriesTool(opts: { limit?: number; type?: string; sessionId?: string } = {}): Promise<MemoryIndexRow[]> {
   return listMemoryIndex(opts);
 }

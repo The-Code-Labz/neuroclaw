@@ -27,8 +27,9 @@ import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import { getBgClient } from '../agent/openai-client';
 import {
-  indexMemory, listMemoryIndex, attachVaultNote, type MemoryIndexRow,
+  indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
+import { getMemoryStore } from './memory-store';
 import { writeVaultNoteTool } from './memory-tools';
 import { initialSalience, clamp01 } from './memory-scorer';
 import * as SkillForge from '../system/skill-forge';
@@ -211,8 +212,8 @@ function jaccard(a: Set<string>, b: Set<string>): number {
 
 interface TransformStats { promoted: number; bumped: number }
 
-function transform(memories: MemoryIndexRow[]): TransformStats {
-  const db = getDb();
+async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
+  const store = await getMemoryStore();
   let promoted = 0;
   let bumped   = 0;
 
@@ -239,15 +240,13 @@ function transform(memories: MemoryIndexRow[]): TransformStats {
     arr.push(m);
     groups.set(sig, arr);
   }
-  const upd  = db.prepare('UPDATE memory_index SET type = ?, salience = ? WHERE id = ?');
-  const bump = db.prepare('UPDATE memory_index SET salience = MIN(1.0, COALESCE(salience, 0) + 0.05) WHERE id = ?');
   for (const [sig, group] of groups) {
     if (group.length < 2) continue;
     if (promotedSigs.has(sig)) continue;   // already consolidated — don't re-promote or re-forge
     const newType = group.length >= 3 ? 'procedural' : 'semantic';
     const head = group[0];
     const newSalience = clamp01((head.salience ?? 0) + 0.1 * group.length);
-    upd.run(newType, newSalience, head.id);
+    await store.updateMemory(head.id, { type: newType, salience: newSalience });
     if (newType === 'procedural') {
       SkillForge.generateFromMemory(head).catch(() => {});
     }
@@ -256,7 +255,10 @@ function transform(memories: MemoryIndexRow[]): TransformStats {
     // Keep the rest (they still happened) but raise salience. They leave the
     // episodic pool over time via dedupe/prune; the guard above stops them
     // re-triggering promotion in the meantime.
-    for (const sib of group.slice(1)) { bump.run(sib.id); bumped++; }
+    for (const sib of group.slice(1)) {
+      await store.updateMemory(sib.id, { salience: clamp01((sib.salience ?? 0) + 0.05) });
+      bumped++;
+    }
   }
   return { promoted, bumped };
 }
@@ -265,11 +267,9 @@ function transform(memories: MemoryIndexRow[]): TransformStats {
 
 interface DedupStats { merged: number }
 
-function dedupe(memories: MemoryIndexRow[]): DedupStats {
-  const db = getDb();
-  // Only consider locally-stored rows that are NOT vault-mirrored — never delete vault-anchored memory here.
+async function dedupe(memories: MemoryIndexRow[]): Promise<DedupStats> {
+  const store = await getMemoryStore();
   const candidates = memories
-    .filter(m => !m.vault_note_id)
     .map(m => ({ row: m, tokens: tokenize(m.title + ' ' + (m.summary ?? '')) }));
 
   const skipSet: string[] = [];  // tracks both dropped IDs and winner IDs (skip guards)
@@ -288,8 +288,8 @@ function dedupe(memories: MemoryIndexRow[]): DedupStats {
       const keep = aScore >= bScore ? a : b;
       const drop = keep === a ? b : a;
       const newSalience = clamp01((keep.row.salience ?? 0) + 0.05);
-      db.prepare('UPDATE memory_index SET salience = ? WHERE id = ?').run(newSalience, keep.row.id);
-      db.prepare('DELETE FROM memory_index WHERE id = ?').run(drop.row.id);
+      await store.updateMemory(keep.row.id, { salience: newSalience });
+      await store.deleteMemory(drop.row.id);
       skipSet.push(drop.row.id);
       deletedCount++;
       // Also protect the winner so it cannot be selected as `drop` in a later pair.
@@ -307,22 +307,30 @@ function dedupe(memories: MemoryIndexRow[]): DedupStats {
 
 interface PruneStats { pruned: number }
 
-function prune(): PruneStats {
+async function prune(): Promise<PruneStats> {
   // Conservative: only delete rows that are
-  //   (a) NOT in vault (no vault_note_id)
-  //   (b) low importance (< 0.4)
-  //   (c) low salience (< 0.2)
-  //   (d) stale: created > 7d ago, last_accessed null or > 7d ago
-  const db = getDb();
-  const result = db.prepare(`
-    DELETE FROM memory_index
-    WHERE vault_note_id IS NULL
-      AND importance < 0.4
-      AND salience   < 0.2
-      AND created_at < datetime('now', '-7 days')
-      AND (last_accessed IS NULL OR last_accessed < datetime('now', '-7 days'))
-  `).run();
-  return { pruned: result.changes };
+  //   (a) low importance (< 0.4)
+  //   (b) low salience (< 0.2)
+  //   (c) stale: created > 7d ago, last_accessed null or > 7d ago
+  const store = await getMemoryStore();
+  const cutoffMs = Date.now() - 7 * 24 * 3_600_000;
+  const isStale = (ts: string | null): boolean => {
+    if (!ts) return true;
+    const t = Date.parse(ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z');
+    return Number.isFinite(t) ? t < cutoffMs : true;
+  };
+  const rows = await store.listMemoryIndex({ limit: 10000 });
+  let pruned = 0;
+  for (const m of rows) {
+    if ((m.importance ?? 0) < 0.4
+        && (m.salience ?? 0) < 0.2
+        && isStale(m.created_at)
+        && isStale(m.last_accessed)) {
+      await store.deleteMemory(m.id);
+      pruned++;
+    }
+  }
+  return { pruned };
 }
 
 // ── Step 6: next-day plan ───────────────────────────────────────────────────
@@ -521,21 +529,21 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     }
 
     // Re-fetch memories after the writes so transform/dedupe see the new rows.
-    const refreshed = listMemoryIndex({ limit: 1000 });
+    const refreshed = await listMemoryIndex({ limit: 1000 });
 
     // ── Step 3: transformation ─────────────────────────────────────
-    const trans = transform(refreshed);
+    const trans = await transform(refreshed);
     result.output.memoriesPromoted = trans.promoted;
     if (trans.promoted > 0) try { logHive('memories_promoted', `dream: ${trans.promoted} memories promoted (episodic → semantic/procedural)`, undefined, trans); } catch { /* best-effort */ }
 
     // ── Step 4: dedupe ─────────────────────────────────────────────
-    const refreshedAfterTransform = listMemoryIndex({ limit: 1000 });
-    const dedup = dedupe(refreshedAfterTransform);
+    const refreshedAfterTransform = await listMemoryIndex({ limit: 1000 });
+    const dedup = await dedupe(refreshedAfterTransform);
     result.output.memoriesMerged = dedup.merged;
     if (dedup.merged > 0) try { logHive('memories_merged', `dream: ${dedup.merged} duplicate memories merged (semantic Jaccard)`, undefined, dedup); } catch { /* best-effort */ }
 
     // ── Step 5: prune ──────────────────────────────────────────────
-    const pr = prune();
+    const pr = await prune();
     result.output.memoriesPruned = pr.pruned;
     if (pr.pruned > 0) try { logHive('memories_pruned', `dream: ${pr.pruned} stale low-importance local memories pruned`, undefined, pr); } catch { /* best-effort */ }
 
@@ -600,7 +608,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
       memoriesPruned:    result.output.memoriesPruned,
       plansCreated:      result.output.plansCreated,
     });
-    void attachVaultNote; void initialSalience; void indexMemory; // keep imports intentional for future expansion
+    void initialSalience; void indexMemory; // keep imports intentional for future expansion
     return result;
   } catch (err) {
     result.ok = false;

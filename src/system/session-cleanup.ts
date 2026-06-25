@@ -15,6 +15,7 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { config } from '../config';
 import { archiveSessionMemories } from '../memory/session-archiver';
+import { getMemoryStore } from '../memory/memory-store';
 
 /** Sources cleanup is allowed to delete (agent-machinery bloat). Everything
  *  else — dashboard, cli, terminal, voice, discord, room, unknown — is never
@@ -76,8 +77,14 @@ function classifyEligibility(row: StaleSessionRow): 'delete' | 'force' | 'skip' 
  * Delete a single session and all its related data.
  * Returns the number of messages deleted.
  */
-export function deleteSessionWithRelated(sessionId: string): { messagesDeleted: number; memoriesDeleted: number } {
+export async function deleteSessionWithRelated(sessionId: string): Promise<{ messagesDeleted: number; memoriesDeleted: number }> {
   const db = getDb();
+
+  // PRESERVE long-term memory rows — detach from the session (don't delete!).
+  // Routed through the memory store so it hits the active backend (sqlite|supabase),
+  // not a frozen local copy. Done outside the sync transaction below since the
+  // store API is async.
+  await (await getMemoryStore()).detachSession(sessionId);
 
   const doDelete = db.transaction(() => {
     // Count messages before deletion
@@ -95,9 +102,9 @@ export function deleteSessionWithRelated(sessionId: string): { messagesDeleted: 
     db.prepare('UPDATE analytics_events SET session_id = NULL WHERE session_id = ?').run(sessionId);
     db.prepare('UPDATE model_spend SET session_id = NULL WHERE session_id = ?').run(sessionId);
 
-    // PRESERVE memories - just detach from session (don't delete!)
+    // PRESERVE memories - just detach from session (don't delete!).
+    // memory_index detach happens above via the memory store (async, pre-transaction).
     db.prepare('UPDATE memories SET session_id = NULL WHERE session_id = ?').run(sessionId);
-    db.prepare('UPDATE memory_index SET session_id = NULL WHERE session_id = ?').run(sessionId);
 
     // Nullify references in tables where we want to preserve the row
     db.prepare('UPDATE runs SET session_id = NULL WHERE session_id = ?').run(sessionId);
@@ -174,7 +181,7 @@ export async function cleanupStaleSessions(opts: { dryRun?: boolean } = {}): Pro
     }
 
     try {
-      const { messagesDeleted: md } = deleteSessionWithRelated(row.id);
+      const { messagesDeleted: md } = await deleteSessionWithRelated(row.id);
       messagesDeleted += md;
       deleted++;
       logAudit('session_cleaned_up', 'session', row.id, {

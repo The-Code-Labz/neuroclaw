@@ -20,7 +20,7 @@ import { z } from 'zod';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import {
-  searchMemoryTool, searchVaultTool,
+  searchMemoryTool,
   writeVaultNoteTool, saveSessionSummaryTool, compactContextTool,
 } from '../memory/memory-tools';
 import { vaultGetContextPack, vaultLogHandoff, vaultCreateCheckpoint } from '../memory/vault-client';
@@ -278,14 +278,6 @@ export const registry: ToolDef[] = [
     gate:        gateMcp,
     handler: async (args, ctx) =>
       searchMemoryTool({ query: args.query, limit: args.limit, agentId: ctx.agentId ?? null }),
-  },
-  {
-    name:        'search_vault',
-    description: 'Search the NeuroVault MCP directly (no SQLite). Useful when you specifically want vault-stored notes.',
-    schema:      S.searchVaultSchema,
-    shape:       S.searchVaultShape,
-    gate:        gateMcp,
-    handler: async (args) => searchVaultTool(args),
   },
   {
     name:        'write_vault_note',

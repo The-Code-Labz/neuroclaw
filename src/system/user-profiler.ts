@@ -1,7 +1,6 @@
 import { getBgClient } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { getDb } from '../db';
 import { indexMemory } from '../memory/memory-service';
 
 const THROTTLE_N = 5;
@@ -81,7 +80,7 @@ export async function update(input: UserProfilerInput): Promise<void> {
       if (!d.value?.trim()) continue;
       if (!VALID_DIMENSIONS.has(d.dimension)) continue;
       try {
-        indexMemory({
+        await indexMemory({
           type:       'user_model',
           title:      `[${d.dimension}] ${d.value.slice(0, 100)}`,
           summary:    d.value,
@@ -100,30 +99,40 @@ export async function update(input: UserProfilerInput): Promise<void> {
   }
 }
 
-export function getContext(): string {
-  const now = Date.now();
-  if (now - contextCacheAt < CONTEXT_CACHE_TTL_MS) return contextCache;
-  try {
-    const rows = getDb()
-      .prepare(
-        `SELECT title, summary FROM memory_index
-         WHERE type = 'user_model'
-         ORDER BY salience DESC, last_accessed DESC
-         LIMIT 8`,
-      )
-      .all() as Array<{ title: string; summary: string | null }>;
+let contextRefreshing = false;
 
+// Refresh the cached user-context string from the active memory store. Routed
+// through the store (not raw memory_index SQL) so it reads the correct backend
+// after the Supabase cutover. The store orders by recency rather than salience,
+// which is acceptable for the small user_model set surfaced here.
+async function refreshContext(): Promise<void> {
+  if (contextRefreshing) return;
+  contextRefreshing = true;
+  try {
+    const { getMemoryStore } = await import('../memory/memory-store');
+    const rows = await (await getMemoryStore()).listMemoryIndex({ type: 'user_model', limit: 8 });
     const facts = rows
       .map(r => sanitize(r.summary ?? r.title))
       .filter(Boolean)
       .slice(0, 5)
       .join('. ');
-
     contextCache = facts ? `\n\n---\nUser context: ${facts}` : '';
-    contextCacheAt = now;
-    return contextCache;
+    contextCacheAt = Date.now();
   } catch (err) {
-    logger.debug('user-profiler: getContext failed', { error: String(err) });
-    return '';
+    logger.debug('user-profiler: getContext refresh failed', { error: String(err) });
+  } finally {
+    contextRefreshing = false;
   }
+}
+
+// Synchronous accessor used in hot prompt-building paths. Returns the cached
+// context immediately; when stale, kicks off a background refresh (fire-and-
+// forget) so the next call picks up fresh facts. Matches the prior TTL-cache
+// staleness tolerance.
+export function getContext(): string {
+  const now = Date.now();
+  if (now - contextCacheAt >= CONTEXT_CACHE_TTL_MS) {
+    void refreshContext();
+  }
+  return contextCache;
 }

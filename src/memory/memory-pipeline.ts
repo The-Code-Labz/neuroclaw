@@ -1,111 +1,27 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
-import { getDb, enqueueJob } from '../db';
+import { enqueueJob } from '../db';
 import {
-  indexMemory, attachVaultNote, type MemoryIndexInput, type MemoryIndexRow,
+  indexMemory, type MemoryIndexInput, type MemoryIndexRow,
 } from './memory-service';
+import { getMemoryStore } from './memory-store';
 import { extract, type ExtractInput, type ExtractedMemory } from './memory-extractor';
 import { initialSalience } from './memory-scorer';
-import {
-  vaultCreateNote, formatVaultNoteContent, type VaultNoteSpec,
-} from './vault-client';
 
-// Orchestrates: extractor → dedupe → SQLite index → vault mirror.
+// Orchestrates: extractor → dedupe → memory index (+ graph).
 // Wrapped in try/catch — never throws into the chat path.
-
-// ── Caps (per session, per rolling hour) ─────────────────────────────────────
-
-function vaultMirrorAllowed(sessionId: string | null): { ok: true } | { ok: false; reason: 'session' | 'hour'; current: number; limit: number } {
-  const db = getDb();
-  if (sessionId) {
-    const sessionCount = (db.prepare(`
-      SELECT COUNT(*) as n FROM memory_index
-      WHERE session_id = ? AND vault_note_id IS NOT NULL
-    `).get(sessionId) as { n: number }).n;
-    if (sessionCount >= config.memory.perSessionMax) {
-      return { ok: false, reason: 'session', current: sessionCount, limit: config.memory.perSessionMax };
-    }
-  }
-  const hourCount = (db.prepare(`
-    SELECT COUNT(*) as n FROM memory_index
-    WHERE vault_note_id IS NOT NULL
-      AND created_at > datetime('now', '-1 hour')
-  `).get() as { n: number }).n;
-  if (hourCount >= config.memory.perHourMax) {
-    return { ok: false, reason: 'hour', current: hourCount, limit: config.memory.perHourMax };
-  }
-  return { ok: true };
-}
-
-export interface VaultMirrorResult {
-  mirrored:  boolean;
-  vaultPath?: string;
-  capped?:   { reason: 'session' | 'hour'; current: number; limit: number };
-  error?:    string;
-}
-
-/**
- * Mirror one extracted memory to NeuroVault. Shared by the during-chat pipeline
- * (caps enforced) and the session archiver (`bypassCaps: true`).
- * The caller is responsible for any hive logging — this only does the write.
- */
-export async function mirrorMemoryToVault(
-  params: {
-    memory:      ExtractedMemory;
-    rowId:       string;
-    agentName?:  string | null;
-    sessionId?:  string | null;
-    sourceLabel: string;
-  },
-  opts: { bypassCaps?: boolean } = {},
-): Promise<VaultMirrorResult> {
-  if (!opts.bypassCaps) {
-    const allowed = vaultMirrorAllowed(params.sessionId ?? null);
-    if (!allowed.ok) {
-      return { mirrored: false, capped: { reason: allowed.reason, current: allowed.current, limit: allowed.limit } };
-    }
-  }
-  if (!(config.mcp.enabled && config.mcp.neurovaultUrl)) {
-    return { mirrored: false };
-  }
-  try {
-    const noteSpec: VaultNoteSpec = {
-      title:      params.memory.title,
-      type:       params.memory.type,
-      agent:      params.agentName ?? undefined,
-      importance: params.memory.importance,
-      tags:       params.memory.tags,
-      summary:    params.memory.summary,
-      details:    params.memory.content,
-      source:     params.sourceLabel,
-    };
-    const ref = await vaultCreateNote({
-      title:     params.memory.title,
-      type:      params.memory.type,
-      content:   formatVaultNoteContent(noteSpec),
-      agent:     params.agentName ?? undefined,
-      sessionId: params.sessionId ?? undefined,
-    });
-    attachVaultNote(params.rowId, ref.note_id, ref.note_id);
-    return { mirrored: true, vaultPath: ref.note_id };
-  } catch (err) {
-    return { mirrored: false, error: (err as Error).message };
-  }
-}
 
 // ── Dedupe (same title + type + agent within last 7 days) ────────────────────
 
-export function isDuplicateMemory(memory: ExtractedMemory, agentId: string | null | undefined): boolean {
-  const row = getDb().prepare(`
-    SELECT id FROM memory_index
-    WHERE LOWER(title) = LOWER(?)
-      AND type = ?
-      AND COALESCE(agent_id,'') = COALESCE(?, '')
-      AND created_at > datetime('now', '-7 day')
-    LIMIT 1
-  `).get(memory.title, memory.type, agentId ?? null);
-  return !!row;
+export async function isDuplicateMemory(memory: ExtractedMemory, agentId: string | null | undefined): Promise<boolean> {
+  const dup = await (await getMemoryStore()).findDuplicateId({
+    type:      memory.type,
+    title:     memory.title,
+    agentId:   agentId ?? null,
+    withinHours: 7 * 24,
+  });
+  return !!dup;
 }
 
 // ── Public entry: ingest a chat exchange ─────────────────────────────────────
@@ -123,9 +39,7 @@ export interface IngestExchange {
 export interface IngestResult {
   ok:        boolean;
   memory_id?: string;
-  vault_path?: string;
   reason?:   string;
-  capped?:   { reason: 'session' | 'hour'; current: number; limit: number };
 }
 
 /**
@@ -144,7 +58,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
     try { logHive('memory_skipped', `memory-pipeline: extractor skipped (${input.source})`, input.agent_id ?? undefined, { source: input.source }); } catch { /* best-effort */ }
     return { ok: false, reason: 'not_memorable' };
   }
-  if (isDuplicateMemory(extracted, input.agent_id)) {
+  if (await isDuplicateMemory(extracted, input.agent_id)) {
     try { logHive('memory_skipped', `memory-pipeline: duplicate within 7d: ${extracted.title}`, input.agent_id ?? undefined, { reason: 'duplicate', title: extracted.title }); } catch { /* best-effort */ }
     return { ok: false, reason: 'duplicate' };
   }
@@ -162,7 +76,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
   };
   let row: MemoryIndexRow;
   try {
-    row = indexMemory(indexInput);
+    row = await indexMemory(indexInput);
   } catch (err) {
     logger.warn('memory-pipeline: SQLite write failed', { error: (err as Error).message });
     return { ok: false, reason: 'index_error' };
@@ -174,7 +88,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
   if (config.memoryGraph.enabled && (extracted.entities?.length || extracted.relationships?.length)) {
     try {
       const { attachMemoryGraph } = await import('./memory-service');
-      const counts = attachMemoryGraph({
+      const counts = await attachMemoryGraph({
         memoryId:      row.id,
         entities:      extracted.entities,
         relationships: extracted.relationships,
@@ -187,30 +101,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
     }
   }
 
-  // Mirror to NeuroVault (caps enforced for the during-chat path).
-  const mirror = await mirrorMemoryToVault({
-    memory:      extracted,
-    rowId:       row.id,
-    agentName:   input.agent_name,
-    sessionId:   input.session_id,
-    sourceLabel: `${input.source}${input.session_id ? ` (session ${input.session_id})` : ''}`,
-  });
-
-  if (mirror.capped) {
-    try { logHive('memory_capped', `memory-pipeline: vault mirror skipped: ${mirror.capped.reason} cap (${mirror.capped.current}/${mirror.capped.limit})`, input.agent_id ?? undefined, { reason: mirror.capped.reason, current: mirror.capped.current, limit: mirror.capped.limit, memory_id: row.id }); } catch { /* best-effort */ }
-    return { ok: true, memory_id: row.id, capped: mirror.capped };
-  }
-  if (mirror.mirrored) {
-    try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title}`, input.agent_id ?? undefined, { memory_id: row.id, vault_path: mirror.vaultPath, importance: extracted.importance }); } catch { /* best-effort */ }
-    return { ok: true, memory_id: row.id, vault_path: mirror.vaultPath };
-  }
-  if (mirror.error) {
-    logger.warn('memory-pipeline: vault mirror failed', { error: mirror.error });
-    try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title} (vault mirror failed)`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance, vault_error: mirror.error }); } catch { /* best-effort */ }
-    return { ok: true, memory_id: row.id, reason: 'vault_mirror_failed' };
-  }
-  // MCP disabled — local-only.
-  try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title} (local-only, MCP disabled)`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance }); } catch { /* best-effort */ }
+  try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title}`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance }); } catch { /* best-effort */ }
   return { ok: true, memory_id: row.id };
 }
 

@@ -18,7 +18,7 @@ import { config } from '../config';
 import { extract, type ExtractInput } from './memory-extractor';
 import { indexMemory, attachMemoryGraph } from './memory-service';
 import { initialSalience } from './memory-scorer';
-import { mirrorMemoryToVault, isDuplicateMemory } from './memory-pipeline';
+import { isDuplicateMemory } from './memory-pipeline';
 
 /** Matches extract()'s internal assistant_text slice — windowing wider loses content. */
 const ASSISTANT_WINDOW = 6000;
@@ -110,9 +110,9 @@ async function doArchive(sessionId: string, opts: { force?: boolean }): Promise<
     try {
       const memory = await extract(input);
       if (!memory) continue;                                  // not memorable / below threshold
-      if (isDuplicateMemory(memory, input.agent_id)) continue; // already captured
+      if (await isDuplicateMemory(memory, input.agent_id)) continue; // already captured
 
-      const row = indexMemory({
+      const row = await indexMemory({
         type:       memory.type,
         title:      memory.title,
         summary:    memory.summary,
@@ -127,7 +127,7 @@ async function doArchive(sessionId: string, opts: { force?: boolean }): Promise<
       // Mirrors ingestExchange() logic — best-effort, must not affect failed flag.
       if (config.memoryGraph.enabled && (memory.entities?.length || memory.relationships?.length)) {
         try {
-          attachMemoryGraph({
+          await attachMemoryGraph({
             memoryId:      row.id,
             entities:      memory.entities,
             relationships: memory.relationships,
@@ -139,16 +139,6 @@ async function doArchive(sessionId: string, opts: { force?: boolean }): Promise<
         }
       }
 
-      await mirrorMemoryToVault(
-        {
-          memory,
-          rowId:       row.id,
-          agentName:   input.agent_name,
-          sessionId,
-          sourceLabel: `archiver (session ${sessionId})`,
-        },
-        { bypassCaps: true },
-      );
       extracted++;
     } catch (err) {
       failed = true;

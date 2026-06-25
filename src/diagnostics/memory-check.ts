@@ -51,7 +51,7 @@ async function main(): Promise<void> {
   console.log('Tests:');
   let testRowId: string | null = null;
   try {
-    const row = indexMemory({
+    const row = await indexMemory({
       type:       'procedural',
       title:      'memory-check test row',
       summary:    'Synthetic row inserted by memory-check.ts. Cleaned up at end.',
@@ -69,7 +69,7 @@ async function main(): Promise<void> {
 
   // ── (2) Retrieval ──────────────────────────────────────────────────────
   try {
-    const direct = searchMemoryIndex('memory-check', 5);
+    const direct = await searchMemoryIndex('memory-check', 5);
     if (direct.length === 0) record('searchMemoryIndex direct hit', 'WARN', 'no rows matched — index might be empty');
     else record('searchMemoryIndex direct hit', 'PASS', `${direct.length} hit(s)`);
   } catch (err) {

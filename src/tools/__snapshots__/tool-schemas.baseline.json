@@ -1954,28 +1954,6 @@
     ],
     "additionalProperties": false
   },
-  "search_vault": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "query": {
-        "type": "string"
-      },
-      "limit": {
-        "type": "integer",
-        "minimum": 1,
-        "maximum": 50
-      },
-      "vault": {
-        "description": "Vault name (defaults to NEUROVAULT_DEFAULT_VAULT).",
-        "type": "string"
-      }
-    },
-    "required": [
-      "query"
-    ],
-    "additionalProperties": false
-  },
   "secrets_list": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

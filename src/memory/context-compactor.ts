@@ -339,7 +339,7 @@ async function buildRelevantMemoryBlock(query: string, agentId: string | null): 
     const lines: string[] = ['', '', '[Relevant memories]'];
     for (const h of result.raw.slice(0, limit)) {
       const tag = h.type ? `[${h.type}]` : '';
-      const where = h.vault_path ? ` (${h.vault_path})` : '';
+      const where = h.memory_id ? ` (${h.memory_id})` : '';
       lines.push(`- ${tag} ${h.title}${where} — ${h.summary.slice(0, 200)}`);
     }
     return lines.join('\n');

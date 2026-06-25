@@ -31,6 +31,7 @@ import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, logger, type ParsedLogLine } from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { getMemories, saveMemory } from '../memory/memory-service';
+import { getMemoryStore } from '../memory/memory-store';
 import {
   startImport, cancelImport, importEvents,
 } from '../memory/memory-importer';
@@ -678,9 +679,9 @@ async function buildCoreStatus() {
   const permanentAgents = countSafe(db, "SELECT COUNT(*) as n FROM agents WHERE status = 'active' AND temporary = 0");
   const activeSessions = countSafe(db, 'SELECT COUNT(*) as n FROM sessions');
   const pendingTasks = countSafe(db, "SELECT COUNT(*) as n FROM tasks WHERE status IN ('todo','doing','review')");
-  const memories = countSafe(db, 'SELECT COUNT(*) as n FROM memory_index');
-  const memoryLastHour = countSafe(db, "SELECT COUNT(*) as n FROM memory_index WHERE created_at > datetime('now','-1 hour')");
-  const promotedMemories = countSafe(db, "SELECT COUNT(*) as n FROM memory_index WHERE vault_path IS NOT NULL AND vault_path <> ''");
+  const memStats = await (await getMemoryStore()).getStats();
+  const memories = memStats.total;
+  const memoryLastHour = memStats.lastHour;
   const recent429 = countSafe(db, "SELECT COUNT(*) as n FROM hive_mind WHERE action = 'claude_cli_throttled' AND created_at > datetime('now', '-1 hour')");
   const queueLength = 0;
 
@@ -758,7 +759,7 @@ async function buildCoreStatus() {
   };
 
   const memory: CoreCheck = memories > 0
-    ? { state: memoryLastHour > 0 || promotedMemories > 0 ? 'ok' : 'warn', label: 'Memory', detail: `${memories} indexed · ${promotedMemories} vaulted · ${memoryLastHour}/h`, value: memories }
+    ? { state: memoryLastHour > 0 ? 'ok' : 'warn', label: 'Memory', detail: `${memories} indexed · ${memoryLastHour}/h`, value: memories }
     : { state: 'off', label: 'Memory', detail: 'memory index is empty', value: 0 };
 
   const mcp: CoreCheck = enabledMcp.length === 0
@@ -814,7 +815,6 @@ async function buildCoreStatus() {
       recent429s: recent429,
       memories,
       memoryLastHour,
-      promotedMemories,
       backgroundReady: bgReady,
       backgroundTotal: bgTotal,
       dreamLastRun: cfgVal(db, 'dream_last_run'),
@@ -1246,13 +1246,13 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json(getSessionById(id));
   });
 
-  app.delete('/api/sessions/:id', (c) => {
+  app.delete('/api/sessions/:id', async (c) => {
     const session = getSessionById(c.req.param('id'));
     if (!session) return c.json({ error: 'Session not found' }, 404);
     const id = session.id;
     // Safe delete: deletes transient rows, detaches analytics/spend/memories,
     // and nullifies runs/tasks/hive_mind/agent_messages (no orphans).
-    deleteSessionWithRelated(id);
+    await deleteSessionWithRelated(id);
     // Drop in-memory per-agent histories for this session (both planes).
     clearHistory(id);
     return c.json({ ok: true });
@@ -1734,43 +1734,29 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   // ── memory_index (v1.4+ long-term memory) ────────────────────────────────
-  app.get('/api/memory/index', (c) => {
+  app.get('/api/memory/index', async (c) => {
     const limit = Math.min(2000, parseInt(c.req.query('limit') ?? '100', 10));
     const offset = Math.max(0, parseInt(c.req.query('offset') ?? '0', 10));
     const type  = c.req.query('type');
     const sessionId = c.req.query('sessionId');
-    const where: string[] = [];
-    const args: unknown[] = [];
-    if (type)      { where.push('type = ?');       args.push(type); }
-    if (sessionId) { where.push('session_id = ?'); args.push(sessionId); }
-    const sql = `
-      SELECT id, type, title, summary, tags, importance, salience,
-             agent_id, session_id, vault_note_id, vault_path,
-             created_at, last_accessed
-      FROM memory_index
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY datetime(COALESCE(last_accessed, created_at)) DESC
-      LIMIT ? OFFSET ?
-    `;
-    args.push(limit, offset);
-    return c.json(getDb().prepare(sql).all(...args));
+    // Route through the active memory store (sqlite|supabase). The store has no
+    // offset param, so over-fetch limit+offset and slice for pagination.
+    const rows = await (await getMemoryStore()).listMemoryIndex({
+      limit: limit + offset,
+      type: type ?? undefined,
+      sessionId: sessionId ?? undefined,
+    });
+    return c.json(rows.slice(offset, offset + limit));
   });
 
-  app.get('/api/memory/index/stats', (c) => {
+  app.get('/api/memory/index/stats', async (c) => {
+    const store = await getMemoryStore();
+    const stats = await store.getStats();
+    const total      = stats.total;
+    const byType     = (await store.countByType()).map(r => ({ type: r.type, n: r.n }));
+    const lastHour   = stats.lastHour;
+    const lastDay    = stats.lastDay;
     const db = getDb();
-    const total      = (db.prepare('SELECT COUNT(*) as n FROM memory_index').get() as { n: number }).n;
-    const byType     = db.prepare(`
-      SELECT type, COUNT(*) as n,
-             AVG(importance) as avg_importance,
-             AVG(salience)   as avg_salience
-      FROM memory_index GROUP BY type ORDER BY n DESC
-    `).all();
-    const lastHour   = (db.prepare(`
-      SELECT COUNT(*) as n FROM memory_index WHERE created_at > datetime('now','-1 hour')
-    `).get() as { n: number }).n;
-    const lastDay    = (db.prepare(`
-      SELECT COUNT(*) as n FROM memory_index WHERE created_at > datetime('now','-1 day')
-    `).get() as { n: number }).n;
     const cappedHour = (db.prepare(`
       SELECT COUNT(*) as n FROM hive_mind
        WHERE action = 'memory_capped' AND created_at > datetime('now','-1 hour')
@@ -2170,11 +2156,6 @@ export function registerApiRoutes(app: Hono<any>): void {
       SELECT COUNT(*) as n FROM hive_mind WHERE action = 'dream_cycle_complete'
     `).get() as { n: number }).n;
 
-    const lookupNote = (path: string | null) => {
-      if (!path) return null;
-      return (db.prepare('SELECT title, summary FROM memory_index WHERE vault_path = ? LIMIT 1').get(path) as { title: string; summary: string } | undefined) ?? null;
-    };
-
     const entries = completes.map((row, i) => {
       let meta: Record<string, unknown> = {};
       try { meta = JSON.parse(row.metadata ?? '{}'); } catch { /* ignore bad JSON */ }
@@ -2194,7 +2175,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         output:      (meta.output      as Record<string, number>) ?? {},
         vaultPaths,
         errors:      (meta.errors      as string[]) ?? [],
-        planNote:    lookupNote(vaultPaths.plan),
+        planNote:    null,
       };
     });
 
