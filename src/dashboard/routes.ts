@@ -3442,11 +3442,12 @@ export function registerApiRoutes(app: Hono<any>): void {
     });
   });
 
-  app.delete('/api/memory/index/:id', (c) => {
+  app.delete('/api/memory/index/:id', async (c) => {
     const id = c.req.param('id');
-    const exists = getDb().prepare('SELECT id FROM memory_index WHERE id = ?').get(id);
+    const store = await getMemoryStore();
+    const exists = await store.getMemoryIndexById(id);
     if (!exists) return c.json({ error: 'Memory not found' }, 404);
-    getDb().prepare('DELETE FROM memory_index WHERE id = ?').run(id);
+    await store.deleteMemory(id);
     return c.json({ ok: true });
   });
     app.get('/api/analytics', (c) => { try { return c.json(getAnalyticsSummary()); } catch(e) { console.error('Analytics:',e); return c.json({error:String(e)},500); } });
