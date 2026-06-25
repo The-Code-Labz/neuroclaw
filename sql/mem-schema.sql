@@ -78,6 +78,21 @@ begin
 end;
 $$;
 
+-- ── Aggregate RPCs (server-side GROUP BY for the dashboard + entity views) ───
+create or replace function neuroclaw_kb.memory_count_by_type()
+returns table (type text, n bigint) language sql stable as $$
+  select type, count(*) as n from neuroclaw_kb.memory_index group by type order by n desc;
+$$;
+
+create or replace function neuroclaw_kb.memory_top_entities(match_count int default 50)
+returns table (name text, mentions bigint, last_seen timestamptz) language sql stable as $$
+  select name, count(*) as mentions, max(created_at) as last_seen
+  from neuroclaw_kb.memory_entities
+  group by lower(name), name
+  order by mentions desc, last_seen desc
+  limit match_count;
+$$;
+
 -- ── Privileges (run before indexes so a vector-index failure can't leave the
 --    role read-only on these new tables) ──────────────────────────────────────
 grant all on all tables    in schema neuroclaw_kb to service_role;
