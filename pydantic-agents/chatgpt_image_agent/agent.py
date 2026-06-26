@@ -456,5 +456,49 @@ async def chatgpt_import_cookies(cookies_path: str = "/home/neuroclaw-v1/referen
             await pw.stop()
 
 
+@mcp.tool()
+async def chatgpt_load_storage_state(
+    storage_state_path: str = "/root/.chatgpt/storage_state.json",
+) -> str:
+    """Import chatgpt.com session cookies from a Playwright storage_state.json file.
+
+    Use this when cookies were synced via the AI Cookie Sync browser extension,
+    which writes Playwright-format state to /root/.chatgpt/storage_state.json.
+    No manual cookie export needed — the extension keeps that file fresh.
+    """
+    import json as _json
+
+    if not os.path.exists(storage_state_path):
+        return f"Error: file not found: {storage_state_path}"
+    try:
+        data = _json.loads(Path(storage_state_path).read_text())
+    except Exception as exc:
+        return f"Error reading file: {exc}"
+
+    if not isinstance(data, dict) or "cookies" not in data:
+        return f"Error: not a Playwright storage_state file (keys: {list(data.keys()) if isinstance(data, dict) else type(data).__name__})"
+
+    cookies = data["cookies"]
+    if not cookies:
+        return "Error: storage_state file contains no cookies"
+
+    pw: Optional[Playwright] = None
+    ctx: Optional[BrowserContext] = None
+    try:
+        pw, ctx = await _launch_context(headless=True)
+        await ctx.add_cookies(cookies)
+        await ctx.close()
+        await pw.stop()
+        ctx = pw = None
+        return f"Imported {len(cookies)} cookies from {storage_state_path} into {PROFILE_DIR}. Ready to generate images."
+    except Exception as exc:
+        return f"Error importing cookies: {exc}"
+    finally:
+        if ctx:
+            await ctx.close()
+        if pw:
+            await pw.stop()
+
+
 if __name__ == "__main__":
     mcp.run(transport="http", host="127.0.0.1", port=PORT)

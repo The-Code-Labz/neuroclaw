@@ -143,6 +143,9 @@ services:
       - "127.0.0.1:7110:7110"
     volumes:
       - chatgpt-image-agent-outputs:/data/outputs
+      # AI Cookie Sync extension writes the live chatgpt.com session here;
+      # chatgpt_load_storage_state reads it (mirrors grok-web's ~/.grok mount).
+      - ~/.chatgpt:/root/.chatgpt:ro
     shm_size: "1gb"
 
   grok-image-agent:
@@ -182,6 +185,9 @@ services:
     volumes:
       - gemini-web-profile:/data/profile
       - gemini-web-outputs:/data/outputs
+      # AI Cookie Sync extension writes the live gemini.google.com session here;
+      # gemini_load_storage_state reads it (mirrors grok-web's ~/.grok mount).
+      - ~/.gemini:/root/.gemini:ro
     shm_size: "1gb"
     healthcheck:
       test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:7111/mcp || exit 1"]
