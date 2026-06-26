@@ -681,7 +681,7 @@ Requires VENICE_API_KEY in .env.`,
     name:        'gemini_web_generate_image',
     description: `Generate an image using Gemini Web (Imagen 3 / Nano Banana) and display it inline in chat.
 
-Use this when the user wants a Gemini-quality image. Requires the gemini-web-agent running on port 7111 with a valid Google session (run gemini_import_cookies to set one up).
+⚠️ FALLBACK / SPECIALTY ONLY — this drives the Gemini web UI through a headless browser and REQUIRES a live, logged-in Google session (run gemini_import_cookies first); without one it hangs and times out. For everyday image generation prefer the direct-API tools that need no browser or web session: abacus_image (default), generate_image_venice, or generate_image. Use this tool ONLY when the user specifically asks for Gemini/Imagen/Nano-Banana output.
 
 quality "standard" (default, ~30-45s). Returns the image inline in the current chat reply.`,
     schema: S.generateImageSchema,
@@ -807,7 +807,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'abacus_image',
-    description: `Generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat.
+    description: `PRIMARY image generator — generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat. Prefer this for image requests: it's a direct API (no browser, no proxy, no web-session login), so it works reliably where the browser-driven web tools (gemini_web_generate_image, ChatGPT/Grok web agents) fail without a live session.
 
 operation: "generate" (default, text→image), "edit" (transform input_image per the prompt), or "upscale" (increase input_image resolution). edit/upscale REQUIRE input_image (https URL or base64 data URL).
 
