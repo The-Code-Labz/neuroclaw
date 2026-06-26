@@ -527,8 +527,26 @@ const ChatMode = () => {
           setError(`Failed to read ${f.name}: ${err.message || err}`);
         }
       } else if (isText(f)) {
-        const text = await fileToText(f);
-        setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
+        // Small text files inline as fenced blocks. Files over the inline cap
+        // would be silently truncated (lossy) — instead route them through the
+        // attachment registry like binary docs, so the agent reads the whole
+        // file via get_attachment. text/plain is an accepted attachment mime.
+        if (f.size > MAX_TEXT) {
+          if (f.size > MAX_DOC_BYTES) {
+            setError(`${f.name} exceeds ${Math.round(MAX_DOC_BYTES / 1024 / 1024)} MB limit`);
+            continue;
+          }
+          try {
+            const base64 = await fileToBase64(f);
+            setPendingDocs(p => [...p, { name: f.name, base64, mime: f.type || 'text/plain', size: f.size, kind: 'binary' }]);
+            setError(`${f.name} (${Math.round(f.size / 1024)} KB) too large to inline — attached as a file; the agent will read it via get_attachment`);
+          } catch (err) {
+            setError(`Failed to read ${f.name}: ${err.message || err}`);
+          }
+        } else {
+          const text = await fileToText(f);
+          setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
+        }
       } else {
         setError(`Unsupported file type: ${f.name}`);
       }
