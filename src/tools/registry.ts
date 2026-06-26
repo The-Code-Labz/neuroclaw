@@ -869,54 +869,11 @@ Requires ABACUS_API_KEY in .env.`,
       };
     },
   },
-  {
-    name:        'abacus_video',
-    description: `Generate a video using Abacus AI's video models (Sora, Veo, Kling, Runway, Luma, Seedance, etc.) and return a playable URL.
-
-Default model is sora. Pass input_image for image-to-video. Browse models at GET /api/models?provider=abacus (media_type=video). Returns the video URL (saved under /uploads/chat/ if Abacus returns inline bytes). Video is EXPENSIVE in Abacus compute points (returned as compute_points_used) and may take a while — generate sparingly.
-
-Requires ABACUS_API_KEY in .env.`,
-    schema: S.abacusVideoSchema,
-    shape:  S.abacusVideoShape,
-    handler: async (args, ctx) => {
-      const prompt = (args.prompt ?? '').trim();
-      if (!prompt) return { ok: false, error: 'prompt is required' };
-      if (!config.abacus.enabled) return { ok: false, error: 'ABACUS_API_KEY is not configured. Set it in .env to use Abacus media tools.' };
-
-      const model = (args.model ?? 'sora').trim();
-      const imageConfig: Record<string, unknown> = {};
-      if (typeof args.duration === 'number') imageConfig.duration = args.duration;
-
-      let media: Awaited<ReturnType<typeof generateAbacusMedia>>;
-      try {
-        media = await generateAbacusMedia({
-          model, prompt, modalities: ['video'],
-          imageConfig: Object.keys(imageConfig).length ? imageConfig : undefined,
-          inputImage: args.input_image?.trim() || undefined,
-          timeoutMs: 300_000,
-        });
-      } catch (err) {
-        return { ok: false, error: (err as Error).message };
-      }
-
-      const item = media.items[0];
-      let videoUrl: string;
-      if (item.url) {
-        videoUrl = item.url;
-      } else {
-        // Inline bytes — persist under the served uploads dir.
-        const safeSession = (ctx.sessionId ?? 'orphan').replace(/[^a-zA-Z0-9._-]/g, '_');
-        const ext = item.mime.split('/')[1]?.replace('quicktime', 'mov') || 'mp4';
-        const filename = `${Date.now()}-${randomUUID()}.${ext}`;
-        const absDir = path.resolve(process.cwd(), 'uploads', 'chat', safeSession);
-        fs.mkdirSync(absDir, { recursive: true });
-        fs.writeFileSync(path.join(absDir, filename), Buffer.from(item.base64!, 'base64'));
-        videoUrl = `/uploads/chat/${safeSession}/${filename}`;
-      }
-      logHive('tool_result', `abacus_video ${model}: ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
-      return { ok: true, model, video_url: videoUrl, mime: item.mime, compute_points_used: media.computePoints };
-    },
-  },
+  // NOTE: abacus_video was removed — Abacus's RouteLLM API only supports
+  // text/image/audio modalities via /v1/chat/completions. Video model ids
+  // (sora, veo3, kling_*) appear in /v1/models but are NOT invocable here
+  // (the API 400s: "Must be one of the supported RouteLLM text/audio/image
+  // generation models"). Re-add only if Abacus ships a real video endpoint.
   {
     name:        'abacus_speech',
     description: `Synthesize speech (text-to-speech) using Abacus AI's audio models and return a playable .mp3/.wav URL.

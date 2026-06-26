@@ -539,13 +539,8 @@ export const abacusImageShape = {
 };
 export const abacusImageSchema = z.object(abacusImageShape);
 
-export const abacusVideoShape = {
-  prompt:      z.string().describe('Text describing the video to generate.'),
-  model:       z.string().optional().describe('Abacus video model id. Defaults to sora. Others: veo3, kling_ai_v3, runway, luma_labs, seedance. See /api/models?provider=abacus (media_type=video).'),
-  input_image: z.string().optional().describe('Optional source image (https URL or base64 data URL) for image-to-video.'),
-  duration:    z.number().int().optional().describe('Desired clip length in seconds, where the model supports it (e.g. 5, 8).'),
-};
-export const abacusVideoSchema = z.object(abacusVideoShape);
+// abacusVideoShape removed — Abacus RouteLLM has no video generation endpoint
+// (see note in registry.ts). Re-add if/when a real video API ships.
 
 export const abacusSpeechShape = {
   text:   z.string().describe('Text to synthesize into speech.'),

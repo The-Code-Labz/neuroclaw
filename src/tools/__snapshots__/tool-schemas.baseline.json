@@ -78,34 +78,6 @@
     ],
     "additionalProperties": false
   },
-  "abacus_video": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "prompt": {
-        "type": "string",
-        "description": "Text describing the video to generate."
-      },
-      "model": {
-        "description": "Abacus video model id. Defaults to sora. Others: veo3, kling_ai_v3, runway, luma_labs, seedance. See /api/models?provider=abacus (media_type=video).",
-        "type": "string"
-      },
-      "input_image": {
-        "description": "Optional source image (https URL or base64 data URL) for image-to-video.",
-        "type": "string"
-      },
-      "duration": {
-        "description": "Desired clip length in seconds, where the model supports it (e.g. 5, 8).",
-        "type": "integer",
-        "minimum": -9007199254740991,
-        "maximum": 9007199254740991
-      }
-    },
-    "required": [
-      "prompt"
-    ],
-    "additionalProperties": false
-  },
   "analyze_image": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -780,7 +752,7 @@
         "type": "string"
       },
       "include_closed": {
-        "description": "Include archived/done tasks. Default true (matches Archon's default).",
+        "description": "Include archived/done tasks. Default true.",
         "type": "boolean"
       },
       "page": {
@@ -1454,13 +1426,15 @@
         "type": "string"
       },
       "status": {
-        "description": "Workflow status.",
+        "description": "Workflow status. todo→doing→review→done is the normal flow; use \"blocked\" to park a task that cannot proceed (needs input/dependency) or \"cancelled\" to abandon one you cannot or should not do — both cleanly release the task off the active board.",
         "type": "string",
         "enum": [
           "todo",
           "doing",
           "review",
-          "done"
+          "done",
+          "blocked",
+          "cancelled"
         ]
       },
       "assignee": {

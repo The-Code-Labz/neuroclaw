@@ -143,6 +143,26 @@ export function pcmToWav(pcm: Buffer, sampleRate = 24000, channels = 1, bitsPerS
   return Buffer.concat([header, pcm]);
 }
 
+// image_config params are NOT uniform across Abacus models — flux_pro rejects
+// `aspect_ratio` (wants `size`), flux2_pro only accepts enum aspect values like
+// `square_hd`, while nano_banana2/imagen accept `aspect_ratio` directly. Rather
+// than hard-code a per-model param matrix that drifts as Abacus adds models, we
+// degrade gracefully: when the API 400s naming a specific config param, strip
+// that one param and retry. `image_prompt` (the edit/upscale source) is never
+// stripped — losing it would silently turn an edit into a fresh generation.
+const PROTECTED_IMAGE_CONFIG_KEYS = new Set(['image_prompt']);
+
+// Pull the offending image_config key out of an Abacus 400 message. Covers both
+// observed shapes: "Invalid image config param <key> provided" and
+// "Invalid <key> for <model>: <value>. Supported values are: …".
+function offendingConfigKey(msg: string, present: string[]): string | undefined {
+  const m1 = /invalid image config param[:\s]+([a-z0-9_]+)/i.exec(msg);
+  if (m1 && present.includes(m1[1])) return m1[1];
+  const m2 = /invalid\s+([a-z0-9_]+)\s+for\s+\S+/i.exec(msg);
+  if (m2 && present.includes(m2[1])) return m2[1];
+  return undefined;
+}
+
 export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<AbacusMediaResult> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const body: any = {
@@ -158,13 +178,26 @@ export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<Abac
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let resp: any;
-  try {
-    resp = await getAbacusClient().chat.completions.create(body, {
-      timeout: req.timeoutMs ?? 180_000,
-    });
-  } catch (err) {
-    const msg = (err as Error).message ?? String(err);
-    throw new Error(`Abacus media request failed (${req.model}): ${msg.slice(0, 240)}`);
+  // Retry budget = one attempt per strippable image_config key, plus the initial.
+  const maxAttempts = 1 + Object.keys(body.image_config ?? {})
+    .filter(k => !PROTECTED_IMAGE_CONFIG_KEYS.has(k)).length;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      resp = await getAbacusClient().chat.completions.create(body, {
+        timeout: req.timeoutMs ?? 180_000,
+      });
+      break;
+    } catch (err) {
+      const msg = (err as Error).message ?? String(err);
+      const present = Object.keys(body.image_config ?? {}).filter(k => !PROTECTED_IMAGE_CONFIG_KEYS.has(k));
+      const bad = /\b400\b/.test(msg) ? offendingConfigKey(msg, present) : undefined;
+      if (bad && attempt < maxAttempts) {
+        logger.warn('abacus-media: stripping unsupported image_config param and retrying', { model: req.model, param: bad });
+        delete body.image_config[bad];
+        continue;
+      }
+      throw new Error(`Abacus media request failed (${req.model}): ${msg.slice(0, 240)}`);
+    }
   }
 
   // Abacus signals model/param errors with a {success:false,error} payload.
