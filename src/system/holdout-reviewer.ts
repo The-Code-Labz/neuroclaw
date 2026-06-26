@@ -28,6 +28,16 @@ function coerceIssues(v: unknown): ReviewerIssue[] {
 }
 
 function buildArtifact(task: AppTask): string {
+  // Prefer the task's own recorded output — it is the literal produced artifact
+  // (set on the review transition). Reading the session's last assistant
+  // messages is a fallback that is WRONG for subtasks, whose session_id is the
+  // PARENT session: it would grade the parent agent's chatter, not the subtask's
+  // result. task.output is correct for both agent_tasks and subtasks.
+  if (task.output && task.output.trim()) {
+    return task.output.length > MAX_ARTIFACT_CHARS
+      ? task.output.slice(-MAX_ARTIFACT_CHARS)
+      : task.output;
+  }
   if (!task.session_id) return '(no session output available — fail-open)';
   const rows = getDb()
     .prepare(

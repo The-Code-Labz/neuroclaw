@@ -383,6 +383,7 @@ function initSchema(database: Database.Database): void {
       run_after     TEXT,                        -- ISO timestamp; NULL = run immediately
       created_at    TEXT NOT NULL,
       claimed_at    TEXT,
+      first_claimed_at TEXT,                  -- immutable first-claim time; NOT refreshed by the heartbeat
       completed_at  TEXT,
       result        TEXT,
       error         TEXT
@@ -1163,6 +1164,21 @@ function runMigrations(database: Database.Database): void {
     }
   } catch (err) {
     logger.warn('job_queue run_after migration failed', { err: String(err) });
+  }
+
+  // Immortal-live backstop: immutable first-claim timestamp (NOT refreshed by the
+  // 20s claim heartbeat, unlike claimed_at), so a sweeper can detect a job whose
+  // run has exceeded an absolute hard cap regardless of liveness.
+  try {
+    const hasFirstClaimed = (database.prepare(
+      "SELECT COUNT(*) as c FROM pragma_table_info('job_queue') WHERE name='first_claimed_at'"
+    ).get() as { c: number }).c;
+    if (!hasFirstClaimed) {
+      database.exec(`ALTER TABLE job_queue ADD COLUMN first_claimed_at TEXT;`);
+      logger.info('job_queue migration: added first_claimed_at column');
+    }
+  } catch (err) {
+    logger.warn('job_queue first_claimed_at migration failed', { err: String(err) });
   }
 
   // Tasks: add failure_count + last_error columns and extend status CHECK to include 'failed'.
@@ -4171,6 +4187,7 @@ export interface JobRow {
   run_after:    string | null;
   created_at:   string;
   claimed_at:   string | null;
+  first_claimed_at: string | null;
   completed_at: string | null;
   result:       string | null;
   error:        string | null;
@@ -4269,6 +4286,13 @@ export function enqueueJob(
   maxAttempts = 3,
   runAfter?:   Date,
 ): JobRow {
+  // agent_task retries are governed by the TASK budget (failure_count/max_retries
+  // in _runAgentTask + the holdout reviewer), not the job's own attempts. Give the
+  // job ample headroom so the job layer never caps a retry before failure_count
+  // does (which would strand the task with no job). Terminal failures in
+  // _runAgentTask return (not throw), so the job completes rather than re-pending.
+  if (type === 'agent_task') maxAttempts = Math.max(maxAttempts, 25);
+
   // Idempotency for task-execution jobs: never create a SECOND open job for the
   // same task — two open agent_task/background_agent jobs would each run the
   // agent turn (and its tool side-effects) independently. enqueueJob is fully
@@ -4332,11 +4356,13 @@ export function claimNextJob(): JobRow | null {
       LIMIT 1
     `).get(new Date().toISOString()) as JobRow | undefined;
     if (!next) return;
+    const nowIso = new Date().toISOString();
     db.prepare(`
       UPDATE job_queue
-      SET status = 'claimed', claimed_at = ?, attempts = attempts + 1
+      SET status = 'claimed', claimed_at = ?, attempts = attempts + 1,
+          first_claimed_at = COALESCE(first_claimed_at, ?)
       WHERE id = ?
-    `).run(new Date().toISOString(), next.id);
+    `).run(nowIso, nowIso, next.id);
     claimed = db.prepare('SELECT * FROM job_queue WHERE id = ?').get(next.id) as JobRow;
   }).immediate();
   return claimed;
@@ -4353,7 +4379,7 @@ export function claimNextJob(): JobRow | null {
  */
 export function claimNextTaskForAgent(
   agentId: string,
-  opts?: { projectId?: string; feature?: string },
+  opts?: { projectId?: string; feature?: string; sessionId?: string },
 ): Record<string, unknown> | null {
   const db = getDb();
   let claimed: Record<string, unknown> | null = null;
@@ -4375,12 +4401,15 @@ export function claimNextTaskForAgent(
     ).get(params) as { id: string } | undefined;
     if (!next) return;
     // Conditional update guards against a race: only claim if still 'todo'.
+    // Bind the claiming chat session so that if the process dies mid-turn, the
+    // recovered re-run resumes the SAME session (sees prior work) instead of
+    // re-executing the task from scratch in a blank session.
     const res = db.prepare(
       `UPDATE tasks
-       SET status = 'doing', agent_id = ?, last_heartbeat_at = ?,
+       SET status = 'doing', agent_id = ?, session_id = COALESCE(?, session_id), last_heartbeat_at = ?,
            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
        WHERE id = ? AND status = 'todo'`,
-    ).run(agentId, Date.now(), next.id);
+    ).run(agentId, opts?.sessionId ?? null, Date.now(), next.id);
     if (res.changes === 0) return; // someone else claimed it first
     claimed = db.prepare('SELECT * FROM tasks WHERE id = ?').get(next.id) as Record<string, unknown>;
   }).immediate();

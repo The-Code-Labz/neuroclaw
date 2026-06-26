@@ -1,5 +1,6 @@
 import { createHash } from 'crypto';
 import {
+  getDb,
   claimNextJob, completeJob, failJob, recoverStaleClaims, touchJobClaim, touchTaskHeartbeat,
   bumpFailureCount, wasTtsDelivered, markTtsDelivered,
   createSession, getAgentById,
@@ -10,6 +11,7 @@ import {
   type JobRow,
 } from '../db';
 import { completeBackgroundTask, failBackgroundTask, getTask } from './background-tasks';
+import { registerRunOwner, clearRunOwner } from './run-ownership';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { translateClaudeError, isTimeoutAbort } from '../utils/claudeErrorLabel';
@@ -51,6 +53,54 @@ export function stopJobWorker(): void {
   if (workerTimer) { clearInterval(workerTimer); workerTimer = null; }
 }
 
+// Immortal-live backstop. A wedged agent_task/background_agent run keeps its
+// claim + task heartbeat fresh forever (the 20s timer fires regardless of token
+// progress), so neither Sentinel nor the watchdog will touch it and the per-job
+// stale sweep (claimed_at, heartbeat-refreshed) never fires. This cap uses the
+// IMMUTABLE first_claimed_at (never refreshed): any claimed task-bearing job
+// past it has run longer than every plane's hard timeout (~15min) → the plane
+// abort failed to fire → force-fail the job + task so it stops being immortal.
+const WEDGED_JOB_CAP_MS = 25 * 60 * 1000;
+
+async function _recoverWedgedJobs(): Promise<void> {
+  const cutoff = new Date(Date.now() - WEDGED_JOB_CAP_MS).toISOString();
+  const wedged = getDb().prepare(`
+    SELECT * FROM job_queue
+    WHERE status = 'claimed'
+      AND type IN ('agent_task','background_agent')
+      AND first_claimed_at IS NOT NULL
+      AND first_claimed_at < ?
+  `).all(cutoff) as JobRow[];
+  if (wedged.length === 0) return;
+
+  const { updateTask } = await import('../system/task-manager');
+  const { deactivateAgent } = await import('../db');
+  for (const job of wedged) {
+    try {
+      getDb().prepare(`UPDATE job_queue SET status='failed', error=?, completed_at=? WHERE id=?`)
+        .run('wedged: exceeded absolute run cap (plane timeout failed to fire)', new Date().toISOString(), job.id);
+      const p = JSON.parse(job.payload) as { taskId?: string; agentId?: string };
+      if (p.taskId) {
+        const t = getDb().prepare('SELECT status FROM tasks WHERE id = ?').get(p.taskId) as { status: string } | undefined;
+        if (t && t.status === 'doing') {
+          bumpFailureCount(p.taskId);
+          updateTask(p.taskId, { status: 'failed', last_error: 'Run wedged past absolute cap — aborted by watchdog.' });
+          if (p.agentId && getAgentById(p.agentId)?.temporary === 1) {
+            const open = (getDb().prepare(
+              `SELECT COUNT(*) n FROM tasks WHERE agent_id = ? AND status IN ('todo','doing','review') AND id != ?`,
+            ).get(p.agentId, p.taskId) as { n: number }).n;
+            if (open === 0) { deactivateAgent(p.agentId); }
+          }
+        }
+      }
+      logHive('task_recovered', `job-worker: force-failed wedged ${job.type} job past ${WEDGED_JOB_CAP_MS / 60000}min cap`, undefined, { jobId: job.id });
+      logger.warn('job-worker: force-failed wedged job', { jobId: job.id, type: job.type, firstClaimedAt: job.first_claimed_at });
+    } catch (err) {
+      logger.warn('job-worker: wedged-job recovery error', { jobId: job.id, error: (err as Error).message });
+    }
+  }
+}
+
 // Each 200ms tick claims and dispatches one job. Since claimNextJob uses an
 // IMMEDIATE transaction, concurrent ticks cannot double-claim. Multiple LLM
 // jobs run concurrently (intentional — one worker, many in-flight promises).
@@ -59,6 +109,7 @@ async function _pollOnce(): Promise<void> {
     _staleRecoverTick = 0;
     const recovered = recoverStaleClaims();
     if (recovered > 0) logger.info(`job-worker: recovered ${recovered} stale claim(s) mid-run`);
+    await _recoverWedgedJobs().catch(err => logger.warn('job-worker: wedged-job sweep error', { error: (err as Error).message }));
   }
   const job = claimNextJob();
   if (!job) return;
@@ -223,14 +274,27 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
   const agent = getAgentById(payload.agentId);
   if (!agent) throw new Error(`agent_task: agent ${payload.agentId} not found`);
 
-  const sessionId = createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`, 'agent_task');
+  // Resume an existing DEDICATED work session if this task already has one (a
+  // retried/recovered agent_task), so the re-run sees prior context instead of
+  // starting blank. Only reuse 'agent_task'-source sessions — never the creator's
+  // chat session (assign_task_to_agent binds the orchestrator's session_id, and
+  // running task work there would pollute the user's conversation).
+  const existing = getDb().prepare(
+    `SELECT t.session_id AS session_id, s.source AS source
+     FROM tasks t LEFT JOIN sessions s ON s.id = t.session_id WHERE t.id = ?`,
+  ).get(payload.taskId) as { session_id: string | null; source: string | null } | undefined;
+  const sessionId = (existing?.session_id && existing.source === 'agent_task')
+    ? existing.session_id
+    : createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`, 'agent_task');
   // Link the work session to the task so the holdout reviewer (buildArtifact in
   // holdout-reviewer.ts reads task.session_id) grades THIS run's actual output.
   // Without this link, task.session_id stayed empty → the reviewer saw "(no
   // session output)" and bounced real, completed work back to 'todo'.
   updateTask(payload.taskId, { status: 'doing', session_id: sessionId });
+  // Track this run so a tool-dispatch ownership check can stop it executing tools
+  // if it gets reassigned or force-failed mid-run. Cleared in finally.
+  registerRunOwner(sessionId, payload.taskId, payload.agentId);
 
-  const { getDb } = await import('../db');
   const stillOwner = (): boolean => {
     const row = getDb().prepare('SELECT agent_id FROM tasks WHERE id = ?').get(payload.taskId) as { agent_id: string | null } | undefined;
     return !!row && row.agent_id === payload.agentId;
@@ -272,24 +336,31 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     const error = err instanceof Error ? err.message : String(err);
     const displayError = translateClaudeError(err);
     const isAbort = isTimeoutAbort(err);
-    const isLastAttempt = attempts >= maxAttempts;
-    // Abort/timeout errors are non-retriable: the same job will time out
-    // identically on every retry, burning quota + concurrency slots. Fail
-    // immediately instead of consuming further attempts.
-    const shouldFail = isLastAttempt || isAbort;
-    // Only increment failure_count on a permanent failure — if we're returning
-    // to 'todo' for retry, leave the count as-is so the holdout reviewer's own
-    // increment on the review-gate path doesn't double-count this attempt.
-    if (shouldFail) {
-      if (stillOwner()) {
-        bumpFailureCount(payload.taskId);   // atomic +1 (single owner of the count)
-        updateTask(payload.taskId, { status: 'failed', last_error: displayError });
-      } else {
-        logger.warn('job-worker: task reassigned mid-run — skipping stale failure write', { taskId: payload.taskId });
-      }
-      // Temp-agent leak fix: a permanently-failed agent_task previously left
-      // its ephemeral agent active until TTL reap, eating spawn-limit slots.
-      // Deactivate only when no other open work is assigned to it.
+
+    // Quota 429: don't burn the retry budget — _pollOnce requeues this job
+    // without incrementing attempts. Just surface the error.
+    if (isQuotaError(err)) { void error; throw err; }
+
+    // Reassigned away mid-run (Sentinel): the NEW agent's job owns the task now.
+    // Finalize THIS job without retrying — return (don't throw) so failJob does
+    // not re-pend it, and don't touch the budget/status (stale write).
+    if (!stillOwner()) {
+      logger.warn('job-worker: task reassigned mid-run — finalizing old job without retry', { taskId: payload.taskId, agentId: payload.agentId });
+      return displayError;
+    }
+
+    // failure_count/max_retries is the SINGLE retry budget (job max_attempts is
+    // headroom). Bump atomically; abort/timeout is non-retriable; otherwise retry
+    // while within budget. Same comparison the holdout-reviewer uses.
+    const newCount = bumpFailureCount(payload.taskId);
+    const maxRetries = (getDb().prepare('SELECT max_retries FROM tasks WHERE id = ?')
+      .get(payload.taskId) as { max_retries: number } | undefined)?.max_retries ?? 3;
+    const terminal = isAbort || newCount >= maxRetries;
+
+    if (terminal) {
+      updateTask(payload.taskId, { status: 'failed', last_error: displayError });
+      // Temp-agent leak fix: deactivate the ephemeral agent if it has no other
+      // open work, instead of waiting for the TTL reap.
       try {
         if (agent.temporary === 1) {
           const open = getDb().prepare(
@@ -307,18 +378,21 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
           agentId: payload.agentId, error: (deactErr as Error).message,
         });
       }
-    } else {
-      if (stillOwner()) updateTask(payload.taskId, { status: 'todo' });
+      if (isAbort) logger.warn('job-worker: agent_task failed (abort, non-retriable)', { taskId: payload.taskId, attempts, maxAttempts });
+      // Return (NOT throw): the job completes and the task is terminally failed.
+      // failure_count decided this, so we must not let failJob re-pend the job.
+      void error;
+      return displayError;
     }
-    if (isAbort) {
-      logger.warn('job-worker: aborting retry — abort error is non-retriable', {
-        taskId: payload.taskId, attempts, maxAttempts, error: displayError,
-      });
-    }
-    // Preserve the original Error reference so callers still see the SDK's
-    // type/name — only the logged message was rewritten above.
+
+    // Retriable within budget: return to 'todo' and throw so the job re-pends
+    // (re-executes). job max_attempts is set high for agent_task so the job layer
+    // never caps before failure_count does.
+    updateTask(payload.taskId, { status: 'todo' });
     void error;
     throw err;
+  } finally {
+    clearRunOwner(sessionId);
   }
   return response;
 }

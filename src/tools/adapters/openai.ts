@@ -13,6 +13,7 @@ import { META_TOOL_NAMES, buildMetaChatCompletionTools, dispatchMetaTool } from 
 import type { ToolContext } from '../context';
 import { logger } from '../../utils/logger';
 import { logAnalytics } from '../../db';
+import { isRunSuperseded } from '../../system/run-ownership';
 
 export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
   // Only core tools ship upfront; everything else is reachable via
@@ -104,6 +105,14 @@ export async function dispatchOpenAiTool(
   const validation = tool.schema.safeParse(parsed);
   if (!validation.success) {
     return JSON.stringify({ error: `Invalid ${name} arguments`, details: validation.error.message });
+  }
+
+  // Cooperative cancellation: if this run's task was reassigned (Sentinel) or
+  // force-failed (wedged-job sweep), stop executing tools so its side effects
+  // don't continue past the point it lost ownership. No-op for non-agent_task
+  // runs (normal chat, background) — they aren't tracked.
+  if (ctx.sessionId && ctx.agentId && isRunSuperseded(ctx.sessionId, ctx.agentId)) {
+    return JSON.stringify({ ok: false, error: 'This task was reassigned to another agent or closed. Stop working on it and do not call further tools.' });
   }
 
   try {

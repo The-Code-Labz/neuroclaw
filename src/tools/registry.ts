@@ -1804,6 +1804,7 @@ Requires ABACUS_API_KEY in .env.`,
       const row = claimNextTaskForAgent(ctx.agentId, {
         projectId: args.project_id,
         feature:   args.feature,
+        sessionId: ctx.sessionId ?? undefined,   // bind the live session for crash-resume
       });
       if (!row) return { ok: true, claimed: false, reason: 'board_empty' };
       logHive('task_claimed', `agent claimed task "${(row as { title?: string }).title ?? row.id}" off the board`, ctx.agentId, { taskId: (row as { id: string }).id });

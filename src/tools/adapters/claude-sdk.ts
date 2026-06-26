@@ -10,6 +10,7 @@ import { logger } from '../../utils/logger';
 import { visibleCoreTools, isToolBlockedForSubAgent } from '../registry';
 import { META_TOOL_DEFS, handleSearchTools, handleGetToolSchema, handleCallTool } from '../meta-tools';
 import type { ToolContext } from '../context';
+import { isRunSuperseded } from '../../system/run-ownership';
 
 export interface NeuroclawMcpOptions {
   agentId?:   string | null;
@@ -41,6 +42,10 @@ export function createNeuroclawMcpServer(opts: NeuroclawMcpOptions = {}) {
       tool(t.name, t.description, t.shape, async (args) => {
         if (isToolBlockedForSubAgent(t.name, ctx, ctx.allowedToolOverrides)) {
           return err(`Tool '${t.name}' is not available inside a sub-agent. Return your result as text — the parent agent handles writes and actions.`);
+        }
+        // Cooperative cancellation — stop a reassigned/closed run from executing tools.
+        if (ctx.sessionId && ctx.agentId && isRunSuperseded(ctx.sessionId, ctx.agentId)) {
+          return err('This task was reassigned to another agent or closed. Stop working on it and do not call further tools.');
         }
         try { return ok(await t.handler(args as never, ctx)); }
         catch (e) { return err((e as Error).message); }

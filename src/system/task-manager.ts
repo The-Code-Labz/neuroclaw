@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { getDb, logAudit, getAllAgents, getDefaultProject, bumpFailureCount, getAgentById, deactivateAgent } from '../db';
+import { getDb, logAudit, getAllAgents, getDefaultProject, bumpFailureCount, getAgentById, deactivateAgent, enqueueJob } from '../db';
 import { classifyRoute } from './router';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
@@ -258,6 +258,21 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
       status:            'todo',
       reviewer_feedback: verdict.feedback,
     });
+    // Re-dispatch immediately. The job that produced this output already
+    // completed (status was 'review'), so without this the bounced task strands
+    // in 'todo' until the next reboot. enqueueJob dedups, so this is safe.
+    if (task.agent_id) {
+      const ag = getAgentById(task.agent_id);
+      if (ag && ag.status === 'active') {
+        enqueueJob('agent_task', {
+          taskId:          id,
+          agentId:         task.agent_id,
+          agentName:       ag.name,
+          taskTitle:       task.title,
+          taskDescription: task.description ?? '',
+        });
+      }
+    }
   } else {
     updateTask(id, {
       status:     'failed',
