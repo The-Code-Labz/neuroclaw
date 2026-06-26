@@ -513,8 +513,27 @@ const Chat = () => {
           setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// failed to read ${f.name}: ${err.message || err}` }]);
         }
       } else if (isTextFile(f)) {
-        const text = await fileToText(f);
-        setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
+        // Small text files inline into the prompt as a fenced block. Files over
+        // the inline cap would be silently truncated (lossy) — instead route
+        // them through the attachment registry like binary docs, so the agent
+        // reads the whole thing via get_attachment. text/plain is an accepted
+        // attachment mime, so nothing is lost.
+        if (f.size > MAX_TEXT_SIZE) {
+          if (f.size > MAX_DOC_BYTES) {
+            setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// ${f.name} exceeds ${Math.round(MAX_DOC_BYTES / 1024 / 1024)} MB limit` }]);
+            continue;
+          }
+          try {
+            const base64 = await fileToBase64(f);
+            setPendingDocs(p => [...p, { name: f.name, base64, mime: f.type || 'text/plain', size: f.size, kind: 'binary' }]);
+            setMessages(m => [...m, { kind: 'event', tone: 'warn', text: `// ${f.name} (${Math.round(f.size / 1024)} KB) too large to inline — attached as a file; the agent will read it via get_attachment` }]);
+          } catch (err) {
+            setMessages(m => [...m, { kind: 'event', tone: 'err', text: `// failed to read ${f.name}: ${err.message || err}` }]);
+          }
+        } else {
+          const text = await fileToText(f);
+          setPendingDocs(p => [...p, { name: f.name, text, kind: 'text' }]);
+        }
       } else {
         // Any other type (audio, video, zip, …): send as a generic binary upload.
         // The server persists every documents[] entry into the session uploads
