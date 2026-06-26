@@ -127,6 +127,13 @@ services:
   chatgpt-image-agent:
     <<: *base
     container_name: pa-chatgpt-image-agent
+    # Build from the dedicated Dockerfile (bakes Playwright Chromium + OS deps).
+    # The shared base image has no browser, which left this agent unable to
+    # launch Chromium ("Executable doesn't exist" / missing libglib).
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.chatgpt-image-agent
+    image: pydantic-agents/chatgpt-image-agent:latest
     environment:
       HOST: 0.0.0.0
       AGENT_MODULE: chatgpt_image_agent.agent

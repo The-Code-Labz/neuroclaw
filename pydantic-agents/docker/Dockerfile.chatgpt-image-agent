@@ -19,8 +19,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
+# --with-deps lets Playwright install the full set of Chromium OS libraries
+# itself (libglib2.0, libnss3, libdbus, …) rather than relying on the
+# hand-maintained apt list above, which drifts and was missing libs.
 RUN pip install -r /app/requirements.txt \
-    && playwright install chromium
+    && playwright install --with-deps chromium
 
 COPY . /app
 
