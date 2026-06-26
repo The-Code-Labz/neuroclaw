@@ -501,4 +501,7 @@ async def chatgpt_load_storage_state(
 
 
 if __name__ == "__main__":
-    mcp.run(transport="http", host="127.0.0.1", port=PORT)
+    # Honor HOST env (compose sets 0.0.0.0) so the server is reachable through
+    # Docker's port forward — hardcoding 127.0.0.1 binds container-loopback only
+    # and makes the agent unreachable from the host under its own Dockerfile CMD.
+    mcp.run(transport="http", host=os.getenv("HOST", "127.0.0.1"), port=PORT)
