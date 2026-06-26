@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 import {
   claimNextJob, completeJob, failJob, recoverStaleClaims, touchJobClaim, touchTaskHeartbeat,
-  wasTtsDelivered, markTtsDelivered,
+  bumpFailureCount, wasTtsDelivered, markTtsDelivered,
   createSession, getAgentById,
   getCachedAudio, saveAudioCache, buildAudioCacheKey,
   type BackgroundAgentPayload, type CronRunPayload, type AgentTaskPayload,
@@ -281,10 +281,9 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     // to 'todo' for retry, leave the count as-is so the holdout reviewer's own
     // increment on the review-gate path doesn't double-count this attempt.
     if (shouldFail) {
-      const currentTask = getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?').get(payload.taskId) as { failure_count: number } | undefined;
-      const newFailureCount = (currentTask?.failure_count ?? 0) + 1;
       if (stillOwner()) {
-        updateTask(payload.taskId, { status: 'failed', failure_count: newFailureCount, last_error: displayError });
+        bumpFailureCount(payload.taskId);   // atomic +1 (single owner of the count)
+        updateTask(payload.taskId, { status: 'failed', last_error: displayError });
       } else {
         logger.warn('job-worker: task reassigned mid-run — skipping stale failure write', { taskId: payload.taskId });
       }

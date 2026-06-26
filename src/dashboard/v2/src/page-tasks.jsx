@@ -14,6 +14,10 @@ const STATUS_COLS = [
   { id: 'doing',  label: 'DOING',  tone: 'cyan'  },
   { id: 'review', label: 'REVIEW', tone: 'amber' },
   { id: 'done',   label: 'DONE',   tone: 'green' },
+  // Read-only bucket for terminal/parked states so they don't vanish from the
+  // board (failed/blocked/cancelled have no column of their own). Not a drop
+  // target — `statuses` set means it aggregates rather than maps to one status.
+  { id: 'closed', label: 'CLOSED', tone: 'red', statuses: ['failed', 'blocked', 'cancelled'] },
 ];
 
 const TaskEditModal = ({ open, task, projects, agents, onClose, onSaved }) => {
@@ -438,7 +442,9 @@ const Tasks = () => {
   }, [projects.length]);
 
   const visibleTasks = React.useMemo(() => {
-    let xs = allTasks.filter(t => !t.archived);
+    // Background tasks (spawned sub-agent plumbing) are not human-managed board
+    // work — keep them off the kanban so they don't clutter / get dragged.
+    let xs = allTasks.filter(t => !t.archived && t.task_source !== 'background');
     if (activeProject) xs = xs.filter(t => t.project_id === activeProject);
     if (filter.trim()) {
       const q = filter.toLowerCase();
@@ -578,13 +584,16 @@ const Tasks = () => {
         <div className="kanban-grid">
           {STATUS_COLS.map(c => {
             const items = visibleTasks
-              .filter(t => t.status === c.id)
+              .filter(t => c.statuses ? c.statuses.includes(t.status) : t.status === c.id)
               .sort((a, b) => (a.task_order || 0) - (b.task_order || 0));
+            // Aggregate (closed) columns are read-only — not drop targets, since
+            // they don't map to a single settable status.
+            const isDropTarget = !c.statuses;
             return (
               <div key={c.id}
                    className="nc-panel"
-                   onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }}
-                   onDrop={(e) => onDropColumn(e, c.id)}
+                   onDragOver={isDropTarget ? ((e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }) : undefined}
+                   onDrop={isDropTarget ? ((e) => onDropColumn(e, c.id)) : undefined}
                    style={{ padding: 0, minHeight: 380 }}>
                 <div style={{ padding: '10px 12px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <span className={`label-tiny ${c.tone === 'cyan' ? 'neonc' : c.tone === 'amber' ? 'amberc' : c.tone === 'green' ? 'greenc' : 'muted'}`}>{c.label}</span>

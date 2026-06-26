@@ -1,11 +1,10 @@
-import { getDb, getAgentByName, enqueueJob } from '../db';
-import { updateTask } from './task-manager';
+import { getDb, getAgentByName, enqueueJob, bumpFailureCount } from '../db';
+import { updateTask, recoverStuckReviewTasks } from './task-manager';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { isTaskLive } from './task-liveness';
 
 const STUCK_THRESHOLD_MS = 2 * 60 * 60 * 1000;
-const MAX_RECOVERIES     = 3;
 const POLL_INTERVAL_MS   = 10 * 60 * 1000;
 
 interface StuckTaskRow {
@@ -15,6 +14,7 @@ interface StuckTaskRow {
   agent_id:          string | null;
   assignee:          string;
   failure_count:     number;
+  max_retries:       number;
   agent_name:        string | null;
   agent_status:      string | null;
   last_heartbeat_at: number | null;
@@ -63,7 +63,7 @@ async function recoverStuckTasks(): Promise<void> {
   // failure_count bump and force-failed after 3 watchdog cycles.
   const stuck = db.prepare(`
     SELECT t.id, t.title, t.description, t.agent_id, t.assignee, t.failure_count,
-           t.last_heartbeat_at,
+           t.max_retries, t.last_heartbeat_at,
            a.name AS agent_name, a.status AS agent_status
     FROM tasks t
     LEFT JOIN agents a ON a.id = t.agent_id
@@ -86,22 +86,25 @@ async function recoverStuckTasks(): Promise<void> {
   logger.info(`task-watchdog: found ${dead.length} stuck task(s)`);
 
   for (const task of dead) {
-    const newFailureCount = task.failure_count + 1;
-
-    if (newFailureCount >= MAX_RECOVERIES) {
+    // Honor the task's own retry budget and use the SAME comparison as the
+    // holdout-reviewer (retry while failure_count < max_retries; fail at/over)
+    // so a given failure_count is deterministic regardless of which monitor
+    // touches the task. Increment atomically (no read-modify-write race).
+    const maxRetries = task.max_retries ?? 3;
+    if (task.failure_count >= maxRetries) {
       updateTask(task.id, {
-        status:        'failed',
-        failure_count: newFailureCount,
-        last_error:    'Stuck: exceeded recovery limit after 3 attempts',
+        status:     'failed',
+        last_error: `Stuck: exceeded recovery limit after ${maxRetries} attempts`,
       });
-      logHive('task_recovered', `task-watchdog: Task "${task.title}" marked failed after ${newFailureCount} stuck recoveries`, undefined, {
-        taskId: task.id, action: 'failed', failureCount: newFailureCount,
+      logHive('task_recovered', `task-watchdog: Task "${task.title}" marked failed after exceeding ${maxRetries} stuck recoveries`, undefined, {
+        taskId: task.id, action: 'failed', failureCount: task.failure_count,
       });
       logger.warn(`task-watchdog: task "${task.title}" (${task.id}) marked failed — exceeded recovery limit`);
       continue;
     }
 
-    updateTask(task.id, { status: 'todo', failure_count: newFailureCount });
+    const newFailureCount = bumpFailureCount(task.id);
+    updateTask(task.id, { status: 'todo' });
 
     let agentId   = task.agent_id ?? null;
     let agentName = task.agent_name ?? null;
@@ -145,6 +148,15 @@ export function startTaskWatchdog(): void {
     await recoverStuckTasks().catch(err =>
       logger.warn('task-watchdog: stuck scan error', { error: (err as Error).message }),
     );
+    // Re-fire the holdout verdict for any task stranded in 'review' for >5min
+    // (a live verdict resolves in seconds, so the threshold avoids double-firing
+    // one that is still pending in-process).
+    try {
+      const recovered = recoverStuckReviewTasks(5 * 60 * 1000);
+      if (recovered > 0) logger.info(`task-watchdog: re-fired holdout verdict for ${recovered} stranded 'review' task(s)`);
+    } catch (err) {
+      logger.warn('task-watchdog: review recovery error', { error: (err as Error).message });
+    }
   };
 
   runCycle();

@@ -1,11 +1,14 @@
 import { randomUUID } from 'crypto';
-import { getDb, logAudit, getAllAgents, getDefaultProject } from '../db';
+import { getDb, logAudit, getAllAgents, getDefaultProject, bumpFailureCount, getAgentById, deactivateAgent } from '../db';
 import { classifyRoute } from './router';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { runHoldoutReview } from './holdout-reviewer';
 
 export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed' | 'blocked' | 'cancelled';
+/** Canonical task status set — mirrors the tasks.status CHECK constraint in db.ts.
+ *  Single source of truth for runtime validation (API + tools). */
+export const TASK_STATUSES: readonly string[] = ['todo', 'doing', 'review', 'done', 'failed', 'blocked', 'cancelled'];
 export type PriorityLevel = 'low' | 'medium' | 'high' | 'critical';
 
 export interface AppTask {
@@ -191,6 +194,11 @@ export function updateTask(
   if (fields.reviewer_feedback !== undefined) { sets.push('reviewer_feedback = ?'); params.push(fields.reviewer_feedback); }
   if (fields.max_retries       !== undefined) { sets.push('max_retries = ?');       params.push(fields.max_retries); }
   if (fields.archon_task_id    !== undefined) { sets.push('archon_task_id = ?');    params.push(fields.archon_task_id); }
+  // Reset the retry budget when a task is verified done, so a later re-open or a
+  // watchdog stuck-event on the same row starts from a clean count (M1).
+  if (fields.status === 'done' && fields.failure_count === undefined) {
+    sets.push('failure_count = ?'); params.push(0);
+  }
 
   if (sets.length === 1) return;
   params.push(id);
@@ -206,6 +214,22 @@ export function updateTask(
   }
 }
 
+/** Deactivate a temporary agent once its task reaches a terminal state and it
+ *  has no other open work. The job-worker already does this on the permanent-
+ *  FAIL path, but a SUCCESS that routes through review→done previously left the
+ *  temp agent active until its 6h TTL, holding a spawn-limit slot. */
+function deactivateIdleTempAgent(agentId: string | null, exceptTaskId: string): void {
+  if (!agentId) return;
+  if (getAgentById(agentId)?.temporary !== 1) return;
+  const open = (getDb().prepare(
+    `SELECT COUNT(*) AS n FROM tasks WHERE agent_id = ? AND status IN ('todo','doing','review') AND id != ?`,
+  ).get(agentId, exceptTaskId) as { n: number }).n;
+  if (open === 0) {
+    deactivateAgent(agentId);
+    logHive('agent_deactivated', 'temp agent deactivated after task reached terminal state', agentId, { taskId: exceptTaskId });
+  }
+}
+
 async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
   let verdict;
   try {
@@ -213,19 +237,25 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
   } catch (err) {
     logger.warn('task-mgr: holdout-reviewer unexpected error (fail-open)', { taskId: id, err: String(err) });
     updateTask(id, { status: 'done' });
+    deactivateIdleTempAgent(task.agent_id, id);
     return;
   }
 
   if (verdict.passed) {
     updateTask(id, { status: 'done' });
+    deactivateIdleTempAgent(task.agent_id, id);
     return;
   }
 
   const maxRetries = task.max_retries ?? 3;
-  if (task.failure_count < maxRetries) {
+  // `task` is a snapshot captured before the multi-second review LLM call — read
+  // failure_count fresh so a concurrent bump isn't lost, and increment atomically.
+  const cur = (getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?')
+    .get(id) as { failure_count: number } | undefined)?.failure_count ?? task.failure_count;
+  if (cur < maxRetries) {
+    bumpFailureCount(id);
     updateTask(id, {
       status:            'todo',
-      failure_count:     task.failure_count + 1,
       reviewer_feedback: verdict.feedback,
     });
   } else {
@@ -233,7 +263,32 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
       status:     'failed',
       last_error: verdict.feedback,
     });
+    deactivateIdleTempAgent(task.agent_id, id);
   }
+}
+
+/**
+ * Recover tasks stranded in 'review'. The holdout verdict is fired via a
+ * non-durable setImmediate (updateTask), so a process death between the
+ * status='review' commit and the verdict write leaves the task in 'review'
+ * with nothing to advance it — no other recovery sweep covers 'review'.
+ *
+ * At boot call with minAgeMs=0 (every review task is stranded — no setImmediate
+ * survived the restart). For the periodic sweep pass an age threshold so a
+ * freshly-set review whose verdict is still pending in-process isn't double-fired.
+ * Re-firing applyHoldoutVerdict re-grades the existing output and advances the
+ * task to done/todo/failed, preserving the completed work.
+ */
+export function recoverStuckReviewTasks(minAgeMs = 0): number {
+  const cutoff = new Date(Date.now() - minAgeMs).toISOString();
+  const rows = getDb().prepare(
+    `SELECT * FROM tasks WHERE status = 'review' AND archived = 0 AND updated_at < ?`,
+  ).all(cutoff) as AppTask[];
+  for (const task of rows) {
+    logger.warn('task-mgr: recovering stranded review task — re-firing holdout verdict', { taskId: task.id });
+    setImmediate(() => void applyHoldoutVerdict(task.id, task));
+  }
+  return rows.length;
 }
 
 /**

@@ -487,6 +487,13 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   if (stuck > 0) logger.info(`startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
   const orphans = recoverOrphanAgentTasks();
   if (orphans > 0) logger.info(`startup: re-enqueued ${orphans} orphaned agent task(s)`);
+  // Tasks stranded in 'review' — the holdout verdict fires via a non-durable
+  // setImmediate, so a restart mid-review leaves them with nothing to advance
+  // them. At boot every review task is stranded (minAge=0); re-fire the verdict.
+  void import('../system/task-manager').then(({ recoverStuckReviewTasks }) => {
+    const reviews = recoverStuckReviewTasks(0);
+    if (reviews > 0) logger.info(`startup: re-fired holdout verdict for ${reviews} stranded 'review' task(s)`);
+  }).catch((err: unknown) => logger.warn('startup: review recovery failed', { err: (err as Error).message }));
   startJobWorker();
   startTaskWatchdog();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex

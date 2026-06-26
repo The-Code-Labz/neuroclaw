@@ -4269,6 +4269,27 @@ export function enqueueJob(
   maxAttempts = 3,
   runAfter?:   Date,
 ): JobRow {
+  // Idempotency for task-execution jobs: never create a SECOND open job for the
+  // same task — two open agent_task/background_agent jobs would each run the
+  // agent turn (and its tool side-effects) independently. enqueueJob is fully
+  // synchronous up to the INSERT, so this check-then-insert is atomic within the
+  // single-process worker (no await can interleave between the SELECT and INSERT).
+  const dedupTaskId = (payload as { taskId?: string }).taskId;
+  if (dedupTaskId && (type === 'agent_task' || type === 'background_agent')) {
+    const existing = getDb().prepare(
+      `SELECT * FROM job_queue
+       WHERE type = ? AND status IN ('pending','claimed')
+         AND json_extract(payload, '$.taskId') = ?
+       LIMIT 1`,
+    ).get(type, dedupTaskId) as JobRow | undefined;
+    if (existing) {
+      logger.warn('enqueueJob: dedup — open job already exists for task; returning existing', {
+        taskId: dedupTaskId, type, existingJobId: existing.id,
+      });
+      return existing;
+    }
+  }
+
   const id  = randomUUID();
   const now = new Date().toISOString();
   getDb().prepare(`
@@ -4486,6 +4507,23 @@ export function recoverOrphanAgentTasks(): number {
  * crashed after chatStream completed but before completeJob was written).
  * Resets them to 'todo' so recoverOrphanAgentTasks() or the worker can retry.
  */
+/**
+ * Atomically increment a task's failure_count and return the new value. This is
+ * the SINGLE owner of failure_count mutation — every retry/recovery path routes
+ * through here so the +1 is a single SQL statement (no read-modify-write race
+ * across the holdout reviewer, job-worker, and watchdog).
+ */
+export function bumpFailureCount(id: string): number {
+  const row = getDb().prepare(
+    `UPDATE tasks
+     SET failure_count = failure_count + 1,
+         updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+     WHERE id = ?
+     RETURNING failure_count`,
+  ).get(id) as { failure_count: number } | undefined;
+  return row?.failure_count ?? 0;
+}
+
 export function recoverStuckDoingTasks(): number {
   const db = getDb();
   const result = db.prepare(`

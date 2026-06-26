@@ -37,7 +37,7 @@ import {
   startImport, cancelImport, importEvents,
 } from '../memory/memory-importer';
 import { listImportSessions, getImportSession } from '../db';
-import { getTasks, createTask, updateTask, type TaskStatus } from '../system/task-manager';
+import { getTasks, createTask, updateTask, TASK_STATUSES, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, clearHistory, type MetaEvent } from '../agent/alfred';
 import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } from '../system/relay';
@@ -1447,22 +1447,33 @@ export function registerApiRoutes(app: Hono<any>): void {
     };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
-    updateTask(id, {
-      status:         body.status,
-      agent_id:       body.agent_id,
-      title:          body.title?.trim(),
-      description:    body.description?.trim(),
-      priority:       body.priority,
-      priority_level: body.priority_level,
-      project_id:     body.project_id,
-      parent_task_id: body.parent_task_id,
-      assignee:       body.assignee,
-      task_order:     body.task_order,
-      feature:        body.feature,
-      sources:        body.sources,
-      code_examples:  body.code_examples,
-      archived:       body.archived,
-    });
+    // Validate status against the canonical set (the tasks.status CHECK
+    // constraint) BEFORE the write — otherwise an out-of-set value reaches the
+    // SQL UPDATE, trips the CHECK, and throws an unhandled 500.
+    if (body.status != null && !TASK_STATUSES.includes(body.status)) {
+      return c.json({ error: `invalid status "${String(body.status)}" — must be one of ${TASK_STATUSES.join(', ')}` }, 400);
+    }
+
+    try {
+      updateTask(id, {
+        status:         body.status,
+        agent_id:       body.agent_id,
+        title:          body.title?.trim(),
+        description:    body.description?.trim(),
+        priority:       body.priority,
+        priority_level: body.priority_level,
+        project_id:     body.project_id,
+        parent_task_id: body.parent_task_id,
+        assignee:       body.assignee,
+        task_order:     body.task_order,
+        feature:        body.feature,
+        sources:        body.sources,
+        code_examples:  body.code_examples,
+        archived:       body.archived,
+      });
+    } catch (err) {
+      return c.json({ error: `update failed: ${(err as Error).message}` }, 400);
+    }
     return c.json(getDb().prepare('SELECT * FROM tasks WHERE id = ?').get(id));
   });
 
@@ -1479,7 +1490,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   // project_id scopes it to one project. Returns how many rows were archived.
   app.post('/api/tasks/archive-all', async (c) => {
     const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
-    const valid = ['todo', 'doing', 'review', 'done'];
+    const valid = TASK_STATUSES;
     // Safety: only the EXPLICIT absence of status means "archive everything". A
     // present-but-invalid status must NOT silently fall through to a full wipe.
     if (body.status != null && (typeof body.status !== 'string' || !valid.includes(body.status))) {

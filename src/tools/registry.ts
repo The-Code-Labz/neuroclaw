@@ -1000,7 +1000,9 @@ Requires ABACUS_API_KEY in .env.`,
           return { ok: true, task_id: task.id, assigned_to: recipient.name, status: 'review', result: response };
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err);
-          updateTask(task.id, { status: 'failed', last_error: errMsg, failure_count: 1 });
+          const { bumpFailureCount } = await import('../db');
+          bumpFailureCount(task.id);   // atomic +1 — never clobber a prior count
+          updateTask(task.id, { status: 'failed', last_error: errMsg });
           return { ok: false, task_id: task.id, assigned_to: recipient.name, status: 'failed', error: errMsg };
         }
       }
