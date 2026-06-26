@@ -2357,9 +2357,9 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json(listBackups());
   });
 
-  app.post('/api/backup/run', (c) => {
+  app.post('/api/backup/run', async (c) => {
     try {
-      const result = performBackup();
+      const result = await performBackup();
       return c.json(result);
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);

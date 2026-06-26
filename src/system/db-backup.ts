@@ -73,7 +73,7 @@ function generateBackupFilename(): string {
  * Perform a hot backup using SQLite's backup API
  * This is safe to run while the database is in use
  */
-export function performBackup(config: Partial<BackupConfig> = {}): BackupResult {
+export async function performBackup(config: Partial<BackupConfig> = {}): Promise<BackupResult> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   const startTime = Date.now();
 
@@ -83,9 +83,12 @@ export function performBackup(config: Partial<BackupConfig> = {}): BackupResult 
     const filename = generateBackupFilename();
     const filepath = path.join(cfg.backupDir, filename);
 
-    // Use better-sqlite3's backup API for hot backup
+    // Use better-sqlite3's backup API for hot backup. NOTE: db.backup() is
+    // ASYNC (returns a Promise) — it MUST be awaited. Without the await, the
+    // statSync below races the not-yet-written file → ENOENT → the whole
+    // function throws and pruneOldBackups() never runs (backups pile up).
     const db = getDb();
-    db.backup(filepath);
+    await db.backup(filepath);
 
     const stats = fs.statSync(filepath);
     const durationMs = Date.now() - startTime;
@@ -188,7 +191,7 @@ export function listBackups(config: Partial<BackupConfig> = {}): BackupInfo[] {
  * Restore from a backup file
  * WARNING: This will overwrite the current database!
  */
-export function restoreBackup(backupFilename: string, config: Partial<BackupConfig> = {}): BackupResult {
+export async function restoreBackup(backupFilename: string, config: Partial<BackupConfig> = {}): Promise<BackupResult> {
   const cfg = { ...DEFAULT_CONFIG, ...config };
   const backupPath = path.join(cfg.backupDir, backupFilename);
 
@@ -198,7 +201,7 @@ export function restoreBackup(backupFilename: string, config: Partial<BackupConf
 
   try {
     // First, create a backup of the current state
-    const preRestoreBackup = performBackup({ ...cfg, retentionCount: cfg.retentionCount + 1 });
+    const preRestoreBackup = await performBackup({ ...cfg, retentionCount: cfg.retentionCount + 1 });
     if (!preRestoreBackup.ok) {
       return { ok: false, error: `Failed to create pre-restore backup: ${preRestoreBackup.error}` };
     }
@@ -274,18 +277,20 @@ export function startBackupScheduler(config: Partial<BackupConfig> = {}): void {
     return;
   }
 
-  // Run backup on startup if configured
+  // Run backup on startup if configured (fire-and-forget — performBackup is
+  // async and catches its own errors, so the promise never rejects).
   if (cfg.backupOnStartup) {
-    const result = performBackup(cfg);
-    if (result.ok) {
-      logger.info('db-backup: startup backup completed', { filename: result.filename });
-    }
+    void performBackup(cfg).then((result) => {
+      if (result.ok) {
+        logger.info('db-backup: startup backup completed', { filename: result.filename });
+      }
+    });
   }
 
   // Schedule periodic backups
   const intervalMs = cfg.intervalHours * 60 * 60 * 1000;
   backupTimer = setInterval(() => {
-    performBackup(cfg);
+    void performBackup(cfg);
   }, intervalMs);
 
   logger.info('db-backup: scheduler started', {
