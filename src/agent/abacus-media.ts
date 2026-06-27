@@ -163,6 +163,24 @@ function offendingConfigKey(msg: string, present: string[]): string | undefined 
   return undefined;
 }
 
+const delay = (ms: number) => new Promise<void>(res => setTimeout(res, ms));
+
+// Classify an Abacus error as a transient generation hiccup worth retrying.
+// The non-flux image models intermittently return model-side capacity blips
+// ("There was a temporary error while generating the image. Please try again.",
+// nano_banana2's "An error occurred… Please try again later.", 429s, 5xx) that
+// clear on a simple retry. flux_pro is the default and gets hammered, so it
+// rarely trips this — which is exactly why it looked like "only flux works"
+// while other models failed on first use. We must NOT retry permanent rejections
+// (unknown/invalid param, unsupported model) — those never clear — nor the SDK's
+// client-side "Request timed out" (a slow model; a retry just re-incurs the full
+// timeout, so surface it so the caller can pick a faster model).
+function isTransientAbacusError(msg: string, status?: number): boolean {
+  if (/unknown parameter|invalid model|supported values are|invalid image config param|invalid \w+ for /i.test(msg)) return false;
+  if (status === 429 || (typeof status === 'number' && status >= 500)) return true;
+  return /temporary error|please try again|try again later|overloaded|over capacity|rate limit|too many requests|service unavailable|econnreset|socket hang ?up/i.test(msg);
+}
+
 export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<AbacusMediaResult> {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const body: any = {
@@ -178,10 +196,15 @@ export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<Abac
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let resp: any;
-  // Retry budget = one attempt per strippable image_config key, plus the initial.
-  const maxAttempts = 1 + Object.keys(body.image_config ?? {})
+  // Two independent retry budgets that don't compete:
+  //  • strip budget — one attempt per strippable image_config key (param errors)
+  //  • transient budget — a couple of backoff retries for model-side capacity blips
+  const stripBudget = Object.keys(body.image_config ?? {})
     .filter(k => !PROTECTED_IMAGE_CONFIG_KEYS.has(k)).length;
-  for (let attempt = 1; ; attempt++) {
+  const TRANSIENT_BACKOFF_MS = [1500, 4000];
+  let stripsUsed = 0;
+  let transientUsed = 0;
+  for (;;) {
     try {
       resp = await getAbacusClient().chat.completions.create(body, {
         timeout: req.timeoutMs ?? 180_000,
@@ -189,11 +212,21 @@ export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<Abac
       break;
     } catch (err) {
       const msg = (err as Error).message ?? String(err);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const status = (err as any)?.status as number | undefined;
       const present = Object.keys(body.image_config ?? {}).filter(k => !PROTECTED_IMAGE_CONFIG_KEYS.has(k));
       const bad = /\b400\b/.test(msg) ? offendingConfigKey(msg, present) : undefined;
-      if (bad && attempt < maxAttempts) {
+      if (bad && stripsUsed < stripBudget) {
+        stripsUsed++;
         logger.warn('abacus-media: stripping unsupported image_config param and retrying', { model: req.model, param: bad });
         delete body.image_config[bad];
+        continue;
+      }
+      if (isTransientAbacusError(msg, status) && transientUsed < TRANSIENT_BACKOFF_MS.length) {
+        const wait = TRANSIENT_BACKOFF_MS[transientUsed];
+        transientUsed++;
+        logger.warn('abacus-media: transient error, retrying after backoff', { model: req.model, attempt: transientUsed, waitMs: wait, error: msg.slice(0, 120) });
+        await delay(wait);
         continue;
       }
       throw new Error(`Abacus media request failed (${req.model}): ${msg.slice(0, 240)}`);
