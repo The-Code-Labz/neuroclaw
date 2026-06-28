@@ -18,6 +18,7 @@ import { getHermesProxyClient } from '../../agent/hermes-proxy-client';
 import { getKimiApiClient } from '../../agent/kimi-api-client';
 import { getLiteLlmClient } from '../../agent/litellm-client';
 import { getAbacusClient } from '../../agent/abacus-client';
+import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../../agent/subagent-clients';
 import { streamAntigravityChat } from '../../providers/antigravity';
 import { DIRECTIONS } from './directions';
 import {
@@ -92,6 +93,12 @@ async function callModelText(
     'kimi-api': getKimiApiClient,
     litellm:    getLiteLlmClient,
     abacus:     getAbacusClient,
+    // Native MiniMax/Kimi gateways: Asia/Lucius use provider='minimax'. Their
+    // OpenAI-compatible endpoints serve MiniMax-M3 etc.; without these the call
+    // fell through to the default VoidAI client → "400 Model 'MiniMax-M3' does
+    // not exist". (Kimi added for symmetry — provider='kimi' agents on canvas.)
+    minimax:    getSubAgentMinimaxClient,
+    kimi:       getSubAgentKimiClient,
   };
   const client = (clientMap[provider] ?? getClient)();
   const r = await client.chat.completions.create({
