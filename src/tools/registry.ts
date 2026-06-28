@@ -809,9 +809,9 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
     name:        'abacus_image',
     description: `PRIMARY image generator — generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat. Prefer this for image requests: it's a direct API (no browser, no proxy, no web-session login), so it works reliably where the browser-driven web tools (gemini_web_generate_image, ChatGPT/Grok web agents) fail without a live session.
 
-operation: "generate" (default, text→image), "edit" (transform input_image per the prompt), or "upscale" (increase input_image resolution). edit/upscale REQUIRE input_image (https URL or base64 data URL).
+operation: "generate" (default, text→image), "edit" (transform input_image per the prompt), or "upscale" (enhance/re-render input_image at higher fidelity per the prompt). edit/upscale REQUIRE input_image (https URL or base64 data URL).
 
-Default model per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. Browse models at GET /api/models?provider=abacus (media_type=image). Images are saved to /uploads/chat/ and posted inline (chat bubble + Discord). Metered in Abacus compute points (returned as compute_points_used) — image gen is not free, so don't loop it.
+Default model per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→flux_kontext_edit (the dedicated magnific upscaler is not invocable via the RouteLLM API). Browse models at GET /api/models?provider=abacus (media_type=image). Images are saved to /uploads/chat/ and posted inline (chat bubble + Discord). Metered in Abacus compute points (returned as compute_points_used) — image gen is not free, so don't loop it.
 
 Requires ABACUS_API_KEY in .env.`,
     schema: S.abacusImageSchema,
@@ -825,7 +825,7 @@ Requires ABACUS_API_KEY in .env.`,
       if ((operation === 'edit' || operation === 'upscale') && !args.input_image?.trim()) {
         return { ok: false, error: `operation "${operation}" requires input_image (an https URL or base64 data URL).` };
       }
-      const defaults: Record<string, string> = { generate: 'flux_pro', edit: 'flux_kontext_edit', upscale: 'magnific' };
+      const defaults: Record<string, string> = { generate: 'flux_pro', edit: 'flux_kontext_edit', upscale: 'flux_kontext_edit' };
       const model = (args.model ?? defaults[operation]).trim();
 
       const imageConfig: Record<string, unknown> = {};

@@ -33,7 +33,8 @@ export interface AbacusMediaRequest {
   imageConfig?: Record<string, any>;            // num_images, aspect_ratio, quality, resolution, mode...
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   audio?:       Record<string, any>;            // { voice, format } for TTS
-  /** Input image (base64 or URL) for edit/upscale — goes in image_config.image_prompt. */
+  /** Input image (base64 data URL or https URL) for edit/upscale — sent as an
+   *  image_url content part in the user message. */
   inputImage?:  string;
   timeoutMs?:   number;
 }
@@ -148,9 +149,10 @@ export function pcmToWav(pcm: Buffer, sampleRate = 24000, channels = 1, bitsPerS
 // `square_hd`, while nano_banana2/imagen accept `aspect_ratio` directly. Rather
 // than hard-code a per-model param matrix that drifts as Abacus adds models, we
 // degrade gracefully: when the API 400s naming a specific config param, strip
-// that one param and retry. `image_prompt` (the edit/upscale source) is never
-// stripped — losing it would silently turn an edit into a fresh generation.
-const PROTECTED_IMAGE_CONFIG_KEYS = new Set(['image_prompt']);
+// that one param and retry. (Input images for edit/upscale ride in the message
+// as an image_url content part — see below — not in image_config, so they're
+// never at risk here.)
+const PROTECTED_IMAGE_CONFIG_KEYS = new Set<string>();
 
 // Pull the offending image_config key out of an Abacus 400 message. Covers both
 // observed shapes: "Invalid image config param <key> provided" and
@@ -185,13 +187,22 @@ export async function generateAbacusMedia(req: AbacusMediaRequest): Promise<Abac
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const body: any = {
     model:      req.model,
-    messages:   [{ role: 'user', content: req.prompt }],
+    // Edit/upscale models require the source image as an OpenAI-standard
+    // multimodal image_url content part in the message. Passing it via
+    // image_config (image_prompt/images) is rejected with a 400 "Invalid
+    // configuration found for generation image" across every edit model.
+    messages:   [{
+      role: 'user',
+      content: req.inputImage
+        ? [
+            { type: 'text',      text: req.prompt },
+            { type: 'image_url', image_url: { url: req.inputImage } },
+          ]
+        : req.prompt,
+    }],
     modalities: req.modalities,
   };
-  if (req.imageConfig || req.inputImage) {
-    body.image_config = { ...(req.imageConfig ?? {}) };
-    if (req.inputImage) body.image_config.image_prompt = req.inputImage;
-  }
+  if (req.imageConfig) body.image_config = { ...req.imageConfig };
   if (req.audio) body.audio = req.audio;
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
