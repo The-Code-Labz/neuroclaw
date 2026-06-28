@@ -155,7 +155,15 @@ async def _generate_and_save(client: AsyncOpenAI, prompt: str, quality: str) -> 
     if getattr(image_obj, "b64_json", None):
         Path(path).write_bytes(base64.b64decode(image_obj.b64_json))
     elif getattr(image_obj, "url", None):
-        await asyncio.to_thread(urllib.request.urlretrieve, image_obj.url, path)
+        # The xAI image CDN (imgen.x.ai) returns 403 to the default Python-urllib
+        # User-Agent; a browser UA is required to fetch the generated image.
+        # (urllib.request.urlretrieve has no way to set headers, hence urlopen.)
+        def _fetch(u: str) -> bytes:
+            req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read()
+
+        Path(path).write_bytes(await asyncio.to_thread(_fetch, image_obj.url))
     else:
         raise ValueError("No image data in API response")
     return os.path.abspath(path)
