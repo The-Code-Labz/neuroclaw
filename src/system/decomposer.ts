@@ -68,7 +68,7 @@ async function retryComplexityCheck(userMessage: string): Promise<boolean> {
     max_tokens:  retryMaxTokens,
     stream:      false as const,
   };
-  // VoidAI gemini-2.5-flash first, OpenRouter (callArgs.model) on any error/timeout.
+  // VoidAI (haiku) first, OpenRouter (callArgs.model) on any error/timeout.
   const response = await bgChatCompletion(callArgs, { label: 'decomposer:complexity' });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const answer = ((response as any).choices[0]?.message?.content ?? '').trim().toLowerCase();

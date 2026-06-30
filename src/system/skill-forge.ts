@@ -57,7 +57,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
   const useOpenRouter    = config.skillForge.provider === 'openrouter';
   const antigravityModel = config.skillForge.antigravityModel;
   // The OpenRouter fallback model: honor SKILL_FORGE_MODEL (default Gemini 3.5
-  // Flash). bgChatCompletion() tries VoidAI gemini-2.5-flash first, then this.
+  // Flash). bgChatCompletion() tries the VoidAI bg model (haiku) first, then this.
   const fallbackModel = useOpenRouter
     ? (process.env.SKILL_FORGE_MODEL?.trim() || 'google/gemini-3.5-flash')
     : (config.background.model ?? config.voidai.skillForgeModel);
@@ -78,7 +78,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
       logHive('skill_forge_fallback', 'skill-forge: antigravity failed, falling back to OpenRouter', agentId,
         { reason: String(agErr), sessionId, fallbackModel });
       try {
-        // VoidAI gemini-2.5-flash first, OpenRouter (fallbackModel) on any error.
+        // VoidAI (haiku) first, OpenRouter (fallbackModel) on any error.
         const resp = await bgChatCompletion({
           model: fallbackModel,
           messages: [
@@ -97,7 +97,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
     }
   } else {
     try {
-      // VoidAI gemini-2.5-flash first, OpenRouter (fallbackModel) on any error.
+      // VoidAI (haiku) first, OpenRouter (fallbackModel) on any error.
       const resp = await bgChatCompletion({
         model: fallbackModel,
         messages: [

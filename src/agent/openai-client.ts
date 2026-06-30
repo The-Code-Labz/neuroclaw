@@ -111,11 +111,11 @@ export interface BgChatOpts {
 /**
  * Background chat completion with VoidAI-first → OpenRouter fallback.
  *
- * Tries VoidAI's fast gemini model first (gemini-2.5-flash by default), then
+ * Tries a fast VoidAI model first (claude-haiku-4-5 by default — ~1-2s), then
  * falls back to the OpenRouter background model on ANY error or timeout — VoidAI
- * is an aggregator with high-variance gemini latency, so graceful degradation
- * (not just on 5xx) is the point. Network/5xx errors additionally trip the 60s
- * circuit breaker so subsequent calls skip VoidAI entirely.
+ * is an aggregator with high-variance latency, so graceful degradation (not just
+ * on 5xx) is the point. Network/5xx errors additionally trip the 60s circuit
+ * breaker so subsequent calls skip VoidAI entirely.
  *
  * Honors the global BG_VOIDAI_FIRST kill switch and the per-call voidaiFirst opt.
  */
@@ -128,10 +128,11 @@ export async function bgChatCompletion(
 
   if (voidaiFirst && config.voidai.bgApiKey && !isVoidaiDown()) {
     const voidaiModel = opts.voidaiModel || config.background.voidaiModel;
-    // VoidAI gemini reasoning models burn the token budget before answering, so
-    // floor max_tokens and cap reasoning so small-budget callers still get
-    // non-empty content. These adjustments apply ONLY to the VoidAI attempt;
-    // the OpenRouter fallback below uses the caller's original args verbatim.
+    // VoidAI reasoning models (e.g. gemini) burn the token budget before
+    // answering, so floor max_tokens and cap reasoning so small-budget callers
+    // still get non-empty content. These adjustments apply ONLY to the VoidAI
+    // attempt (harmless no-ops for haiku); the OpenRouter fallback below uses the
+    // caller's original args verbatim.
     const voidaiArgs: Record<string, unknown> = {
       ...args,
       model: voidaiModel,
