@@ -10,7 +10,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import { estimateTokens } from '../system/langfuse';
-import { getBgClient } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { saveSessionSummaryTool } from './memory-tools';
 import { retrieve } from './memory-retriever';
 import { isTurnFinished } from '../agent/turn-state';
@@ -307,7 +307,7 @@ async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
 
   const model = config.compaction.model ?? config.background.model ?? config.voidai.model;
   try {
-    const resp = await getBgClient().chat.completions.create({
+    const resp = await bgChatCompletion({
       model,
       max_tokens:  2000,
       temperature: 0.2,
@@ -322,7 +322,7 @@ async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
         },
         { role: 'user', content: transcript },
       ],
-    });
+    }, { label: 'compactor:summarize' });
     return resp.choices[0]?.message?.content?.trim() ?? '';
   } catch (err) {
     logger.warn('compactor: summarizer LLM failed', { error: (err as Error).message });
@@ -365,7 +365,7 @@ async function extractWorkingState(history: HistoryTurn[], keep: number): Promis
 
   const model = config.compaction.model ?? config.background.model ?? config.voidai.model;
   try {
-    const resp = await getBgClient().chat.completions.create({
+    const resp = await bgChatCompletion({
       model,
       max_tokens:  300,
       temperature: 0,
@@ -383,7 +383,7 @@ async function extractWorkingState(history: HistoryTurn[], keep: number): Promis
         },
         { role: 'user', content: transcript },
       ],
-    });
+    }, { label: 'compactor:working-state' });
     const raw = resp.choices[0]?.message?.content?.trim() ?? '';
     if (!raw || raw === 'NO_ACTIVE_TASK') return '';
     return `[Active Task — resumption state]\n${raw}\nContext: A summary of all prior work in this session is in [Prior context] immediately below — review it before continuing.`;

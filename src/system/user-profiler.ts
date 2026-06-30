@@ -1,4 +1,4 @@
-import { getBgClient } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { indexMemory } from '../memory/memory-service';
@@ -51,7 +51,7 @@ export async function update(input: UserProfilerInput): Promise<void> {
     const model = config.voidai.decomposerModel ?? config.voidai.model;
     let dimensions: UserDimension[] = [];
     try {
-      const resp = await getBgClient().chat.completions.create({
+      const resp = await bgChatCompletion({
         model,
         response_format: { type: 'json_object' },
         messages: [
@@ -68,7 +68,7 @@ export async function update(input: UserProfilerInput): Promise<void> {
           },
         ],
         temperature: 0.2,
-      });
+      }, { label: 'user-profiler' });
       const raw = resp.choices[0]?.message?.content ?? '{}';
       dimensions = (JSON.parse(raw) as { dimensions?: UserDimension[] }).dimensions ?? [];
     } catch (err) {

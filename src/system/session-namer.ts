@@ -1,4 +1,4 @@
-import { getBgClient } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { getSessionById, getSessionMessages, updateSessionTitle } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -46,12 +46,12 @@ Assistant: ${assistantText}
 Title:`;
 
     const model = config.voidai.decomposerModel ?? config.background.model;
-    const completion = await getBgClient().chat.completions.create({
+    const completion = await bgChatCompletion({
       model,
       messages: [{ role: 'user', content: prompt }],
       temperature: 0.3,
       max_tokens: 20,
-    });
+    }, { label: 'session-namer' });
 
     const generated = completion.choices[0]?.message?.content?.trim() ?? '';
     if (!generated) return;

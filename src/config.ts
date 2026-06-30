@@ -107,8 +107,34 @@ export const config = {
   },
   get background() {
     return {
+      // Final fallback client/model selection used by getBgClient(): OpenRouter
+      // by default (fast, reliable gemini-3.1-flash-lite). This stays OpenRouter
+      // — it is the *fallback* tier for the VoidAI-first path below.
       provider: process.env.BG_PROVIDER?.trim() || 'openrouter',
       model:    process.env.BG_MODEL?.trim()    || 'google/gemini-3.1-flash-lite',
+      // ── VoidAI-first background routing ──────────────────────────────────
+      // When enabled, bgChatCompletion() tries VoidAI's gemini-2.5-flash first
+      // and falls back to the OpenRouter `model` above on any error/timeout.
+      // gemini-2.5-flash is the fastest reliable VoidAI gemini (1-3s typical;
+      // 3.5-flash is a ~55s reasoning model and flash-lite is ~21s on VoidAI).
+      // Kill switch: BG_VOIDAI_FIRST=false reverts every background call to
+      // OpenRouter-primary with no VoidAI attempt.
+      voidaiFirst:  (process.env.BG_VOIDAI_FIRST ?? 'true').toLowerCase() !== 'false',
+      voidaiModel:  process.env.BG_VOIDAI_MODEL?.trim() || 'gemini-2.5-flash',
+      // gemini-2.5-flash on VoidAI is a *reasoning* model — it spends the token
+      // budget thinking before answering, so a small max_tokens (e.g. the
+      // session-namer's 20) returns empty content (finish_reason=length).
+      // Cap reasoning low and floor the budget so the VoidAI attempt always has
+      // room to emit actual content. '' disables sending reasoning_effort.
+      voidaiReasoningEffort: (process.env.BG_VOIDAI_REASONING_EFFORT ?? 'low').trim(),
+      voidaiMinTokens:       parseInt(process.env.BG_VOIDAI_MIN_TOKENS ?? '512', 10),
+      // Per-attempt timeout (ms) on the VoidAI try. VoidAI's gemini routing is
+      // high-variance (occasional 30s+ stalls). Set generously (90s) because the
+      // OpenRouter fallback is only a real safety net when that account has
+      // credit — when it doesn't, cutting VoidAI off early just hard-fails the
+      // call. Lower it (e.g. BG_VOIDAI_TIMEOUT_MS=30000) once OpenRouter is
+      // funded and you'd rather fail fast to it than wait on a VoidAI stall.
+      voidaiTimeoutMs: parseInt(process.env.BG_VOIDAI_TIMEOUT_MS ?? '90000', 10),
     };
   },
   get skillForge() {

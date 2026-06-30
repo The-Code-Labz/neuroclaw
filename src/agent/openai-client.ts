@@ -4,6 +4,7 @@ import { config } from '../config';
 let client:              OpenAI | null = null;
 let bgClient:            OpenAI | null = null;
 let bgOpenRouterClient:  OpenAI | null = null;
+let bgVoidaiClient:      OpenAI | null = null;
 let skillForgeClient:    OpenAI | null = null;
 
 // ── VoidAI outage detection ────────────────────────────────────────────────
@@ -51,23 +52,109 @@ export function getClient(): OpenAI {
   return client;
 }
 
+// Dedicated OpenRouter background client (the fallback tier).
+function getOpenRouterBgClient(): OpenAI {
+  if (!bgOpenRouterClient) {
+    bgOpenRouterClient = new OpenAI({
+      apiKey:         config.openrouter.apiKey,
+      baseURL:        config.openrouter.baseURL,
+      defaultHeaders: { 'HTTP-Referer': 'https://neuroclaw.io', 'X-Title': 'NeuroClaw' },
+    });
+  }
+  return bgOpenRouterClient;
+}
+
+// Dedicated VoidAI background client (the VoidAI-first primary tier).
+// Bounded timeout so VoidAI's high-variance gemini routing can't hang a turn —
+// a timeout throws and bgChatCompletion() degrades to OpenRouter.
+function getVoidaiBgClient(): OpenAI {
+  if (!bgVoidaiClient) {
+    bgVoidaiClient = new OpenAI({
+      apiKey:     config.voidai.bgApiKey,
+      baseURL:    config.voidai.baseURL,
+      timeout:    config.background.voidaiTimeoutMs,
+      maxRetries: 0,
+    });
+  }
+  return bgVoidaiClient;
+}
+
 // Background tasks (decomposer, dream-cycle, etc.)
 // Routes to OpenRouter when BG_PROVIDER=openrouter (default), VoidAI otherwise.
+// NOTE: prefer bgChatCompletion() for chat calls — it adds the VoidAI-first
+// fallback. getBgClient() remains for embeddings and other non-chat callers.
 export function getBgClient(): OpenAI {
   if (config.background.provider === 'openrouter' && config.openrouter.apiKey) {
-    if (!bgOpenRouterClient) {
-      bgOpenRouterClient = new OpenAI({
-        apiKey:         config.openrouter.apiKey,
-        baseURL:        config.openrouter.baseURL,
-        defaultHeaders: { 'HTTP-Referer': 'https://neuroclaw.io', 'X-Title': 'NeuroClaw' },
-      });
-    }
-    return bgOpenRouterClient;
+    return getOpenRouterBgClient();
   }
   if (!bgClient) {
     bgClient = new OpenAI({ apiKey: config.voidai.bgApiKey, baseURL: config.voidai.baseURL });
   }
   return bgClient;
+}
+
+export interface BgChatOpts {
+  /** Model to use on the VoidAI attempt. Defaults to BG_VOIDAI_MODEL. */
+  voidaiModel?: string;
+  /** Model to use on the OpenRouter fallback. Defaults to args.model || BG_MODEL. */
+  openrouterModel?: string;
+  /**
+   * Force OpenRouter-primary (skip the VoidAI attempt) for latency-critical
+   * callers like the per-message router classifier. Defaults to the global
+   * config.background.voidaiFirst toggle.
+   */
+  voidaiFirst?: boolean;
+  /** Optional label for fallback logging. */
+  label?: string;
+}
+
+/**
+ * Background chat completion with VoidAI-first → OpenRouter fallback.
+ *
+ * Tries VoidAI's fast gemini model first (gemini-2.5-flash by default), then
+ * falls back to the OpenRouter background model on ANY error or timeout — VoidAI
+ * is an aggregator with high-variance gemini latency, so graceful degradation
+ * (not just on 5xx) is the point. Network/5xx errors additionally trip the 60s
+ * circuit breaker so subsequent calls skip VoidAI entirely.
+ *
+ * Honors the global BG_VOIDAI_FIRST kill switch and the per-call voidaiFirst opt.
+ */
+export async function bgChatCompletion(
+  args: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  opts: BgChatOpts = {},
+): Promise<OpenAI.Chat.Completions.ChatCompletion> {
+  const voidaiFirst    = opts.voidaiFirst ?? config.background.voidaiFirst;
+  const openrouterModel = opts.openrouterModel || args.model || config.background.model;
+
+  if (voidaiFirst && config.voidai.bgApiKey && !isVoidaiDown()) {
+    const voidaiModel = opts.voidaiModel || config.background.voidaiModel;
+    // VoidAI gemini reasoning models burn the token budget before answering, so
+    // floor max_tokens and cap reasoning so small-budget callers still get
+    // non-empty content. These adjustments apply ONLY to the VoidAI attempt;
+    // the OpenRouter fallback below uses the caller's original args verbatim.
+    const voidaiArgs: Record<string, unknown> = {
+      ...args,
+      model: voidaiModel,
+      stream: false,
+      max_tokens: Math.max(args.max_tokens ?? 0, config.background.voidaiMinTokens),
+    };
+    if (config.background.voidaiReasoningEffort) {
+      voidaiArgs.reasoning_effort = config.background.voidaiReasoningEffort;
+    }
+    try {
+      return await getVoidaiBgClient().chat.completions.create(
+        voidaiArgs as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+      );
+    } catch (err) {
+      // Trip the circuit breaker only for infra failures so we don't hammer a
+      // genuinely-down VoidAI; but fall back to OpenRouter on ANY error.
+      if (isVoidaiError(err)) markVoidaiDown();
+      const reason = err instanceof Error ? err.message : String(err);
+      console.warn(`[bg] VoidAI ${voidaiModel} failed${opts.label ? ` (${opts.label})` : ''}, falling back to OpenRouter ${openrouterModel}: ${reason}`);
+    }
+  }
+
+  return await getOpenRouterBgClient().chat.completions.create({ ...args, model: openrouterModel, stream: false });
 }
 
 // Skill-forge — uses its own dedicated SKILL_FORGE_API_KEY from broker
@@ -84,6 +171,7 @@ export function resetClient(): void {
   client             = null;
   bgClient           = null;
   bgOpenRouterClient = null;
+  bgVoidaiClient     = null;
   skillForgeClient   = null;
 }
 

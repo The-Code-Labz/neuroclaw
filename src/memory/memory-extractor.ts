@@ -1,4 +1,4 @@
-import { getBgClient } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { streamAntigravityChat } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -178,7 +178,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     } catch (agErr) {
       logger.warn('memory-extractor: antigravity failed, falling back to OpenRouter', { error: (agErr as Error).message });
       try {
-        const resp = await getBgClient().chat.completions.create({
+        const resp = await bgChatCompletion({
           model:           fallbackModel,
           max_tokens:      4000,
           temperature:     0.2,
@@ -187,7 +187,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user',   content: userPrompt },
           ],
-        });
+        }, { label: 'memory-extractor' });
         raw = resp.choices[0]?.message?.content ?? '';
       } catch (fbErr) {
         logger.warn('memory-extractor: fallback LLM call also failed', { error: (fbErr as Error).message });
@@ -196,7 +196,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     }
   } else {
     try {
-      const resp = await getBgClient().chat.completions.create({
+      const resp = await bgChatCompletion({
         model:           fallbackModel,
         max_tokens:      4000,
         temperature:     0.2,
@@ -205,7 +205,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
           { role: 'system', content: SYSTEM_PROMPT },
           { role: 'user',   content: userPrompt },
         ],
-      });
+      }, { label: 'memory-extractor' });
       raw = resp.choices[0]?.message?.content ?? '';
     } catch (err) {
       logger.warn('memory-extractor: LLM call failed', { error: (err as Error).message });

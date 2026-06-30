@@ -1,4 +1,4 @@
-import { getSkillForgeClient, getBgClient, isVoidaiError, markVoidaiDown, voidaiFallbackModel } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { streamAntigravityChat } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -56,11 +56,8 @@ async function generate(context: string, sessionId: string, agentId?: string): P
   const useAntigravity   = config.skillForge.provider === 'antigravity';
   const useOpenRouter    = config.skillForge.provider === 'openrouter';
   const antigravityModel = config.skillForge.antigravityModel;
-  // When provider=openrouter, route to the OpenRouter-backed BG client (the
-  // skill-forge VoidAI client can't serve google/* ids) and honor
-  // SKILL_FORGE_MODEL, defaulting to Gemini 3.5 Flash. The legacy VoidAI path
-  // keeps its background.model behavior.
-  const sfClient      = useOpenRouter ? getBgClient() : getSkillForgeClient();
+  // The OpenRouter fallback model: honor SKILL_FORGE_MODEL (default Gemini 3.5
+  // Flash). bgChatCompletion() tries VoidAI gemini-2.5-flash first, then this.
   const fallbackModel = useOpenRouter
     ? (process.env.SKILL_FORGE_MODEL?.trim() || 'google/gemini-3.5-flash')
     : (config.background.model ?? config.voidai.skillForgeModel);
@@ -81,82 +78,40 @@ async function generate(context: string, sessionId: string, agentId?: string): P
       logHive('skill_forge_fallback', 'skill-forge: antigravity failed, falling back to OpenRouter', agentId,
         { reason: String(agErr), sessionId, fallbackModel });
       try {
-        const resp = await sfClient.chat.completions.create({
+        // VoidAI gemini-2.5-flash first, OpenRouter (fallbackModel) on any error.
+        const resp = await bgChatCompletion({
           model: fallbackModel,
           messages: [
             { role: 'system', content: SKILL_SYSTEM },
             { role: 'user',   content: context },
           ],
           temperature: 0.3,
-        });
+        }, { openrouterModel: fallbackModel, label: 'skill-forge' });
         raw = (resp.choices[0]?.message?.content ?? '{}')
           .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
       } catch (fbErr) {
-        if (isVoidaiError(fbErr)) {
-          markVoidaiDown();
-          logHive('skill_forge_fallback', 'skill-forge: VoidAI down, retrying with OpenRouter', agentId,
-            { reason: String(fbErr), sessionId });
-          try {
-            const orResp = await getBgClient().chat.completions.create({
-              model: voidaiFallbackModel(),
-              messages: [
-                { role: 'system', content: SKILL_SYSTEM },
-                { role: 'user',   content: context },
-              ],
-              temperature: 0.3,
-            });
-            raw = (orResp.choices[0]?.message?.content ?? '{}')
-              .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
-          } catch (orErr) {
-            logHive('skill_forge_failed', 'skill-forge: OpenRouter fallback also failed', agentId,
-              { reason: String(orErr), sessionId, errorType: 'api' });
-            return false;
-          }
-        } else {
-          logHive('skill_forge_failed', 'skill-forge: fallback also failed', agentId,
-            { reason: String(fbErr), sessionId, errorType: 'api' });
-          return false;
-        }
+        logHive('skill_forge_failed', 'skill-forge: fallback also failed', agentId,
+          { reason: String(fbErr), sessionId, errorType: 'api' });
+        return false;
       }
     }
   } else {
     try {
-      const resp = await sfClient.chat.completions.create({
+      // VoidAI gemini-2.5-flash first, OpenRouter (fallbackModel) on any error.
+      const resp = await bgChatCompletion({
         model: fallbackModel,
         messages: [
           { role: 'system', content: SKILL_SYSTEM },
           { role: 'user',   content: context },
         ],
         temperature: 0.3,
-      });
+      }, { openrouterModel: fallbackModel, label: 'skill-forge' });
       raw = (resp.choices[0]?.message?.content ?? '{}')
         .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
     } catch (err) {
-      if (isVoidaiError(err)) {
-        markVoidaiDown();
-        logHive('skill_forge_fallback', 'skill-forge: VoidAI down, retrying with OpenRouter', agentId,
-          { reason: String(err), sessionId });
-        try {
-          const orResp = await getBgClient().chat.completions.create({
-            model: voidaiFallbackModel(),
-            messages: [
-              { role: 'system', content: SKILL_SYSTEM },
-              { role: 'user',   content: context },
-            ],
-            temperature: 0.3,
-          });
-          raw = (orResp.choices[0]?.message?.content ?? '{}')
-            .replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
-        } catch (orErr) {
-          logHive('skill_forge_failed', 'skill-forge: OpenRouter fallback also failed', agentId,
-            { reason: String(orErr), sessionId, errorType: 'api' });
-          return false;
-        }
-      } else {
-        logHive('skill_forge_failed', 'skill-forge: LLM API error', agentId,
-          { reason: String(err), sessionId, errorType: 'api' });
-        return false;
-      }
+      logHive('skill_forge_failed', 'skill-forge: LLM API error', agentId,
+        { reason: String(err), sessionId, errorType: 'api' });
+      return false;
     }
   }
 

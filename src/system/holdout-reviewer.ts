@@ -1,6 +1,6 @@
 import type { AppTask } from './task-manager';
 import { AggregateVerdict, IssueSeverity, ReviewerIssue } from './review-council';
-import { getBgClient } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { getDb } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -90,7 +90,10 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
 
   let raw: string;
   try {
-    const resp = await getBgClient().chat.completions.create({
+    // The holdout reviewer is a quality gate — keep its STRONG model on both
+    // tiers (VoidAI gpt-5.1 first, OpenRouter claude-sonnet-4 fallback), not the
+    // gemini-flash background default.
+    const resp = await bgChatCompletion({
       model:           config.voidai.model,
       max_tokens:      3000,
       temperature:     0.1,
@@ -99,7 +102,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user',   content: userPrompt },
       ],
-    });
+    }, { voidaiModel: config.voidai.model, openrouterModel: config.openrouter.model, label: 'holdout-reviewer' });
     raw = resp.choices[0]?.message?.content ?? '';
   } catch (err) {
     logger.warn('holdout: LLM call failed (fail-open)', {

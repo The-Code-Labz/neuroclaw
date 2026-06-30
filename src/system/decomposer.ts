@@ -1,4 +1,4 @@
-import { getClient, getBgClient, isVoidaiError, markVoidaiDown, voidaiFallbackModel } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
@@ -68,19 +68,8 @@ async function retryComplexityCheck(userMessage: string): Promise<boolean> {
     max_tokens:  retryMaxTokens,
     stream:      false as const,
   };
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let response: any;
-  try {
-    response = await getClient().chat.completions.create(callArgs);
-  } catch (err) {
-    if (isVoidaiError(err)) {
-      markVoidaiDown();
-      logger.warn('decomposer: VoidAI down in complexity check, retrying with OpenRouter', { err: (err as Error).message });
-      response = await getBgClient().chat.completions.create({ ...callArgs, model: voidaiFallbackModel() });
-    } else {
-      throw err;
-    }
-  }
+  // VoidAI gemini-2.5-flash first, OpenRouter (callArgs.model) on any error/timeout.
+  const response = await bgChatCompletion(callArgs, { label: 'decomposer:complexity' });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const answer = ((response as any).choices[0]?.message?.content ?? '').trim().toLowerCase();
   logger.info('decomposer: second-chance complexity check', { answer });
@@ -176,9 +165,9 @@ export async function decomposeTask(
     // plus the parsed result (null when the JSON didn't parse, so the caller can
     // try partial recovery on the raw text).
     const attemptDecompose = async (maxTokens: number): Promise<{ raw: string; parsed: DecompositionResult | null }> => {
-      const response = await getBgClient().chat.completions.create({
+      const response = await bgChatCompletion({
         model, messages, temperature: 0, max_tokens: maxTokens, stream: false,
-      });
+      }, { label: 'decomposer:decompose' });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const rawText = (response as any).choices[0]?.message?.content?.trim() ?? '';
       const clean   = rawText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
@@ -287,12 +276,12 @@ export async function mergeResults(
       { role: 'user'   as const, content: userPrompt   },
     ];
 
-    const response = await getBgClient().chat.completions.create({
+    const response = await bgChatCompletion({
       model,
       messages,
       stream:     false,
       max_tokens: 8000,
-    });
+    }, { label: 'decomposer:merge' });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const merged = (response as any).choices[0]?.message?.content?.trim() || stepResults.map(s => s.result).join('\n\n---\n\n');
@@ -345,7 +334,7 @@ export async function evaluateSpawn(
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const response = await getBgClient().chat.completions.create({
+    const response = await bgChatCompletion({
       model:    config.voidai.decomposerModel ?? config.background.model,
       messages: [
         { role: 'system' as const, content: systemPrompt },
@@ -354,7 +343,7 @@ export async function evaluateSpawn(
       temperature: 0,
       max_tokens:  100,
       stream:      false,
-    });
+    }, { label: 'decomposer:spawn-eval' });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const raw     = (response as any).choices[0]?.message?.content?.trim() ?? '';

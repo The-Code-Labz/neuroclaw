@@ -25,7 +25,7 @@ import { config } from '../config';
 import { getDb, enqueueJob } from '../db';
 import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
-import { getBgClient } from '../agent/openai-client';
+import { bgChatCompletion } from '../agent/openai-client';
 import {
   indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
@@ -167,7 +167,7 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
 
   const model = config.dream.model ?? config.background.model ?? config.voidai.model;
   try {
-    const resp = await getBgClient().chat.completions.create({
+    const resp = await bgChatCompletion({
       model,
       max_tokens:      4000,
       temperature:     0.2,
@@ -176,7 +176,7 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
         { role: 'system', content: ANALYSIS_SYSTEM },
         { role: 'user',   content: `Session: ${session.title ?? session.id}\n\n${transcript}` },
       ],
-    });
+    }, { label: 'dream:analyze' });
     const raw = resp.choices[0]?.message?.content ?? '';
     const parsed = JSON.parse(raw) as Partial<AnalysisOut>;
     return {
@@ -362,7 +362,7 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
   const model = config.dream.model ?? config.background.model ?? config.voidai.model;
   const userMsg = JSON.stringify(input, null, 2);
   try {
-    const resp = await getBgClient().chat.completions.create({
+    const resp = await bgChatCompletion({
       model,
       max_tokens:      3000,
       temperature:     0.3,
@@ -371,7 +371,7 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
         { role: 'system', content: PLAN_SYSTEM },
         { role: 'user',   content: userMsg },
       ],
-    });
+    }, { label: 'dream:plan' });
     const raw = resp.choices[0]?.message?.content ?? '';
     const p = JSON.parse(raw) as Partial<PlanOut>;
     return {
