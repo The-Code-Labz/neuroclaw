@@ -96,7 +96,7 @@ export function getBgClient(): OpenAI {
 export interface BgChatOpts {
   /** Model to use on the VoidAI attempt. Defaults to BG_VOIDAI_MODEL. */
   voidaiModel?: string;
-  /** Model to use on the OpenRouter fallback. Defaults to args.model || BG_MODEL. */
+  /** Model for the OpenRouter backup. Defaults to config.background.model (BG_MODEL, gemini-3.5-flash). */
   openrouterModel?: string;
   /**
    * Force OpenRouter-primary (skip the VoidAI attempt) for latency-critical
@@ -124,7 +124,12 @@ export async function bgChatCompletion(
   opts: BgChatOpts = {},
 ): Promise<OpenAI.Chat.Completions.ChatCompletion> {
   const voidaiFirst    = opts.voidaiFirst ?? config.background.voidaiFirst;
-  const openrouterModel = opts.openrouterModel || args.model || config.background.model;
+  // OpenRouter backup model: the single configured background backup
+  // (config.background.model = gemini-3.5-flash) unless a caller overrides via
+  // opts.openrouterModel (e.g. holdout-reviewer pins claude-sonnet-4). The
+  // caller's args.model is NOT used for the backup tier — both tiers pick their
+  // own model, so the backup stays uniform across every background task.
+  const openrouterModel = opts.openrouterModel || config.background.model;
 
   if (voidaiFirst && config.voidai.bgApiKey && !isVoidaiDown()) {
     const voidaiModel = opts.voidaiModel || config.background.voidaiModel;

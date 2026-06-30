@@ -107,11 +107,14 @@ export const config = {
   },
   get background() {
     return {
-      // Final fallback client/model selection used by getBgClient(): OpenRouter
-      // by default (fast, reliable gemini-3.1-flash-lite). This stays OpenRouter
-      // — it is the *fallback* tier for the VoidAI-first path below.
+      // The OpenRouter *backup* tier for the VoidAI-first path below (and the
+      // client getBgClient() returns). `model` is the single OpenRouter backup
+      // model for every gemini-tier background task — gemini-3.5-flash per user
+      // (was flash-lite). bgChatCompletion() falls back to this when the VoidAI
+      // haiku attempt errors/times out. NOTE: OpenRouter account is currently
+      // out of credits (402), so this backup only works once it's funded.
       provider: process.env.BG_PROVIDER?.trim() || 'openrouter',
-      model:    process.env.BG_MODEL?.trim()    || 'google/gemini-3.1-flash-lite',
+      model:    process.env.BG_MODEL?.trim()    || 'google/gemini-3.5-flash',
       // ── VoidAI-first background routing ──────────────────────────────────
       // When enabled, bgChatCompletion() tries a VoidAI model first and falls
       // back to the OpenRouter `model` above on any error/timeout.
