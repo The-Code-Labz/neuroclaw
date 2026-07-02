@@ -429,33 +429,43 @@ export function parseAgentToolkits(raw: string | null | undefined): string[] | n
 }
 
 // ---------------------------------------------------------------------------
-// Connection-management stubs
+// Connection management (dashboard Composio connections page)
 // ---------------------------------------------------------------------------
 //
-// The dashboard's Composio connections page calls these three functions to
-// delete an account, list available auth configs, and start an OAuth flow.
-// The page isn't wired into the nav yet — these stubs exist so the dashboard
-// routes type-check and return an honest 501-style error if anyone hits them
-// before the real SDK calls are implemented.
-//
-// When you're ready to wire the page in:
-//   - deleteConnectedAccount → composio.connectedAccounts.delete(id)
-//   - listAuthConfigs        → composio.authConfigs.list()
-//   - initiateConnection     → composio.connectedAccounts.initiate(...)
+// The dashboard's Composio connections page (page-connections.jsx) uses these
+// to list auth configs, start an OAuth flow, and delete an account. Same
+// version-tolerant `any`-cast style as listConnectedAccounts above (the SDK
+// returns Array | {items} | {data} depending on version).
 // ---------------------------------------------------------------------------
 
-const NOT_IMPLEMENTED = 'composio connection-management not implemented yet';
-
-export async function deleteConnectedAccount(_id: string): Promise<void> {
-  throw new Error(NOT_IMPLEMENTED);
+export async function deleteConnectedAccount(id: string): Promise<void> {
+  const client = getClient();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await (client.connectedAccounts as any).delete(id);
 }
 
 export async function listAuthConfigs(): Promise<Array<{ id: string; name: string; toolkit: string }>> {
-  throw new Error(NOT_IMPLEMENTED);
+  const client = getClient();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const result: any = await (client.authConfigs as any).list();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const items: any[] = Array.isArray(result) ? result : (result.items ?? result.data ?? []);
+  return items.map((a) => ({
+    id:      String(a.id ?? a.uuid ?? ''),
+    name:    String(a.name ?? a.toolkit?.slug ?? a.toolkit ?? 'unknown'),
+    toolkit: String(a.toolkit?.slug ?? a.toolkit ?? a.appName ?? 'unknown').toLowerCase(),
+  })).filter(a => a.id);
 }
 
 export async function initiateConnection(
-  _opts: { userId: string; authConfigId: string }
+  opts: { userId: string; authConfigId: string }
 ): Promise<{ redirectUrl: string; accountId: string }> {
-  throw new Error(NOT_IMPLEMENTED);
+  const client = getClient();
+  // initiate() is positional (userId, authConfigId) → ConnectionRequest{id, redirectUrl}.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const r: any = await (client.connectedAccounts as any).initiate(opts.userId, opts.authConfigId);
+  return {
+    redirectUrl: String(r.redirectUrl ?? r.redirect_url ?? ''),
+    accountId:   String(r.id ?? r.connectedAccountId ?? r.connected_account_id ?? ''),
+  };
 }
