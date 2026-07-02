@@ -103,6 +103,12 @@ function buildChildEnv(): Record<string, string | undefined> {
   // Strip ANTHROPIC_API_KEY so the bundled CLI uses subscription OAuth.
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.ANTHROPIC_API_KEY;
+  // Long-running MCP tools (browser-based image generation: grok_web,
+  // gemini_web, gpt_image) exceed the Claude Code SDK's default 60s MCP tool
+  // timeout → "MCP error -32001: Request timed out" while the sidecar finishes
+  // fine server-side. Match the native dispatcher's 300s (mcp-client.ts).
+  if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '300000';
+  if (!env.MCP_TIMEOUT)      env.MCP_TIMEOUT      = '120000';
   return env;
 }
 
