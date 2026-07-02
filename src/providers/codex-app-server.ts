@@ -31,6 +31,7 @@ import { logger } from '../utils/logger';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { createStreamScrubber } from '../broker/scrubber';
 import { buildOpenAiTools, dispatchOpenAiTool } from '../tools/adapters/openai';
+import { buildComposioOpenAiTools } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import type { CodexCliUsage } from './codex-cli';
 
@@ -231,11 +232,18 @@ function buildChildEnv(): Record<string, string | undefined> {
 }
 
 // ── Dynamic tools ───────────────────────────────────────────────────────────
-function buildDynamicTools(ctx: ToolContext): DynamicToolSpec[] {
+async function buildDynamicTools(ctx: ToolContext): Promise<DynamicToolSpec[]> {
   // Reuse the canonical OpenAI tool list: core tools + the 3 meta-tools, with
   // zod-4-correct JSON Schemas. (Spec Section 3's zodToJsonSchema(.schema) path
   // is dead under zod 4 — buildOpenAiTools is the live, correct source.)
-  return buildOpenAiTools(ctx).map((t) => ({
+  const base = buildOpenAiTools(ctx);
+  // Composio meta-tools (COMPOSIO_SEARCH_TOOLS, COMPOSIO_MULTI_EXECUTE_TOOL, …)
+  // when the agent is opted in; [] otherwise. Without this, codex agents were
+  // the only plane silently missing Composio (backbone/claude-cli both wire it).
+  // COMPOSIO_* dispatch already works: registerToolDispatch → dispatchOpenAiTool
+  // routes COMPOSIO_* to dispatchComposioTool (openai.ts).
+  const composio = await buildComposioOpenAiTools(ctx);
+  return [...base, ...composio].map((t) => ({
     name:        t.function.name,
     description: t.function.description ?? '',
     inputSchema: t.function.parameters ?? { type: 'object', properties: {} },
@@ -409,7 +417,7 @@ export async function* streamCodexAppServerChat(
   const startParams: Record<string, unknown> = {
     cwd:                   opts.cwd ?? process.cwd(),
     developerInstructions: opts.systemPrompt,
-    dynamicTools:          buildDynamicTools(ctx),
+    dynamicTools:          await buildDynamicTools(ctx),
     approvalPolicy:        'never',
     ephemeral:             true,
   };
