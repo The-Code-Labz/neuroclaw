@@ -842,6 +842,39 @@
     ],
     "additionalProperties": false
   },
+  "gemini_image_edit": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Edit instruction to apply to the image."
+      },
+      "image_path": {
+        "type": "string",
+        "description": "Absolute path to a PNG or JPEG to edit."
+      }
+    },
+    "required": [
+      "prompt",
+      "image_path"
+    ],
+    "additionalProperties": false
+  },
+  "gemini_image_generate": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate (Gemini Nano Banana / Imagen)."
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
   "gemini_web_generate_image": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1112,6 +1145,105 @@
     },
     "required": [
       "id"
+    ],
+    "additionalProperties": false
+  },
+  "gpt_image_edit": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Edit instruction to apply to the image."
+      },
+      "image_path": {
+        "type": "string",
+        "description": "Absolute path to the image to edit."
+      }
+    },
+    "required": [
+      "prompt",
+      "image_path"
+    ],
+    "additionalProperties": false
+  },
+  "gpt_image_generate": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate."
+      },
+      "style": {
+        "description": "Image style. Default 'auto'.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "vivid",
+          "natural"
+        ]
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "grok_image_compose": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Instruction guiding how to composite/blend the images."
+      },
+      "image_paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Ordered absolute paths; referenced as \"First image\", \"Second image\", etc."
+      },
+      "quality": {
+        "description": "Output quality. Default 'standard'.",
+        "type": "string",
+        "enum": [
+          "standard",
+          "hd"
+        ]
+      }
+    },
+    "required": [
+      "prompt",
+      "image_paths"
+    ],
+    "additionalProperties": false
+  },
+  "grok_image_edit": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Natural-language edit instruction."
+      },
+      "image_path": {
+        "type": "string",
+        "description": "Absolute path to the image to edit."
+      },
+      "quality": {
+        "description": "Output quality. Default 'standard'.",
+        "type": "string",
+        "enum": [
+          "standard",
+          "hd"
+        ]
+      }
+    },
+    "required": [
+      "prompt",
+      "image_path"
     ],
     "additionalProperties": false
   },
@@ -2039,6 +2171,57 @@
     },
     "required": [
       "job_id"
+    ],
+    "additionalProperties": false
+  },
+  "voidai_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate, or the edit instruction to apply to input_image."
+      },
+      "operation": {
+        "description": "Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image.",
+        "type": "string",
+        "enum": [
+          "generate",
+          "edit"
+        ]
+      },
+      "input_image": {
+        "description": "For edit: the source image as an https URL or a base64 data URL. Ignored for generate.",
+        "type": "string"
+      },
+      "aspect_ratio": {
+        "description": "Aspect ratio, e.g. \"1:1\", \"16:9\", \"2:3\", \"3:4\". Default \"1:1\".",
+        "type": "string"
+      },
+      "resolution": {
+        "description": "Output resolution. STANDARD≈1K (default), plus 2K and 4K.",
+        "type": "string",
+        "enum": [
+          "STANDARD",
+          "2K",
+          "4K"
+        ]
+      },
+      "model": {
+        "description": "VoidAI image model id. Default \"gemini-3.1-flash-image\" (Nano-Banana). Other Gemini image ids like \"gemini-3-pro-image\" also work.",
+        "type": "string"
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
     ],
     "additionalProperties": false
   },

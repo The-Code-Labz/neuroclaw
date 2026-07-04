@@ -539,6 +539,19 @@ export const abacusImageShape = {
 };
 export const abacusImageSchema = z.object(abacusImageShape);
 
+// ── VoidAI Nano-Banana (Gemini) image tool ──────────────────────────────────
+export const voidaiImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
+  input_image:  z.string().optional().describe('For edit: the source image as an https URL or a base64 data URL. Ignored for generate.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "2:3", "3:4". Default "1:1".'),
+  resolution:   z.enum(['STANDARD', '2K', '4K']).optional().describe('Output resolution. STANDARD≈1K (default), plus 2K and 4K.'),
+  model:        z.string().optional().describe('VoidAI image model id. Default "gemini-3.1-flash-image" (Nano-Banana). Other Gemini image ids like "gemini-3-pro-image" also work.'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const voidaiImageSchema = z.object(voidaiImageShape);
+
 // abacusVideoShape removed — Abacus RouteLLM has no video generation endpoint
 // (see note in registry.ts). Re-add if/when a real video API ships.
 

@@ -69,6 +69,7 @@ import { listUploads, getUpload, recordProcessing } from '../system/session-uplo
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
+import { generateVoidaiImage } from '../image/voidai-image';
 import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
@@ -934,6 +935,72 @@ Requires ABACUS_API_KEY in .env.`,
         operation,
         urls: delivered,
         compute_points_used: media.computePoints,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'voidai_image',
+    description: `Generate or edit an image via VoidAI's direct API using Gemini "Nano-Banana" (default model gemini-3.1-flash-image) and display it inline in chat.
+
+operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).
+
+Direct API — no browser and no logged-in web session — so it works reliably where the browser-driven gemini_web_generate_image / gemini_image_generate tools fail. Prefer it (or abacus_image) over those web tools for Gemini/Nano-Banana output. Params: aspect_ratio (default "1:1"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).
+
+Requires VOIDAI_API_KEY in .env.`,
+    schema: S.voidaiImageSchema,
+    shape:  S.voidaiImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.voidai.apiKey) return { ok: false, error: 'VOIDAI_API_KEY is not configured. Set it in .env to use voidai_image.' };
+
+      const operation = args.operation ?? 'generate';
+      if (operation === 'edit' && !args.input_image?.trim()) {
+        return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
+      }
+
+      let result: Awaited<ReturnType<typeof generateVoidaiImage>>;
+      try {
+        result = await generateVoidaiImage({
+          operation,
+          prompt,
+          inputImage:  args.input_image?.trim() || undefined,
+          aspectRatio: args.aspect_ratio?.trim() || undefined,
+          resolution:  args.resolution,
+          model:       args.model?.trim() || undefined,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const sendTool = registry.find(t => t.name === 'send_image_to_user');
+      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+
+      // Coerce the returned mime to the enum send_image_to_user accepts.
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await sendTool.handler(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `voidai_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation });
+      if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        operation,
+        urls: delivered,
+        usage: result.usage,
         instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
       };
     },
