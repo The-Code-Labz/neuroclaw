@@ -18,9 +18,9 @@ const QUOTA_URL = 'https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQu
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 // agy's embedded "consumer" OAuth client (overridable in case it rotates).
 const CLIENT_ID = process.env.ANTIGRAVITY_OAUTH_CLIENT_ID?.trim()
-  || 'REDACTED_OAUTH_CLIENT_ID';
+  || ''; // no fallback: env-only (agy client is dead/ToS-banned)
 const CLIENT_SECRET = process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET?.trim()
-  || 'REDACTED_OAUTH_CLIENT_SECRET';
+  || ''; // no fallback: env-only
 const DEFAULT_TIMEOUT_MS = 12_000;
 const CACHE_TTL_MS = 60_000;
 
