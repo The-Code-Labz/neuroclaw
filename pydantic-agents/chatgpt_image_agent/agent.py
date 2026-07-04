@@ -12,6 +12,7 @@ Returns: "path: /abs/path/image.png\ndescription: <prompt>"
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import uuid
 from pathlib import Path
@@ -42,6 +43,11 @@ STORAGE_STATE_PATH = os.getenv("CHATGPT_STORAGE_STATE") or "/root/.chatgpt/stora
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(PROFILE_DIR, exist_ok=True)
 
+# ChatGPT's server-side image generation can run 200s+; keep this under the
+# CLI-side CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT (420s) so a slow-but-real gen
+# completes instead of being cut off.
+_GEN_TIMEOUT_S = int(os.getenv("CHATGPT_GEN_TIMEOUT_S", "360"))
+
 # Two-step setup flow state
 _setup_playwright: Optional[Playwright] = None
 _setup_context:    Optional[BrowserContext] = None
@@ -65,7 +71,13 @@ def _style_suffix(style: str) -> str:
 
 def _profile_exists() -> bool:
     p = Path(PROFILE_DIR)
-    return p.exists() and any(p.iterdir())
+    if p.exists() and any(p.iterdir()):
+        return True
+    # A synced storage_state is a valid session source too — _refresh_cookies
+    # injects it into the context at generate time, so a fresh/empty profile
+    # (e.g. right after a container recreate, which wipes the ephemeral profile
+    # dir) can still authenticate without a manual chatgpt_setup / re-seed.
+    return os.path.exists(STORAGE_STATE_PATH)
 
 
 async def _launch_context(headless: bool = True) -> tuple[Playwright, BrowserContext]:
@@ -140,20 +152,12 @@ async def _get_or_open_page(context: BrowserContext) -> Page:
 
 
 async def _ensure_chatgpt_ready(page: Page) -> None:
-    """Ensure the page is on ChatGPT with an active textarea. Only navigates (new chat) if needed.
-    Raises RuntimeError('session_expired') if login wall is detected."""
-    current = page.url
-    on_chatgpt = "chatgpt.com" in current and "auth" not in current and "login" not in current
-    if on_chatgpt:
-        try:
-            await page.wait_for_selector("#prompt-textarea:not([disabled])", timeout=10_000)
-            await _await_auth_ready(page)
-            return
-        except RuntimeError:
-            raise
-        except Exception:
-            pass
-    # Not on ChatGPT or textarea unavailable — open a fresh chat
+    """Open a fresh ChatGPT chat with a clean, ready composer.
+
+    Always navigates to a new chat rather than reusing the current conversation:
+    a prior turn can leave the composer holding stale text or showing a mid-stream
+    Stop button (instead of Send), which wedged every subsequent generation.
+    Raises RuntimeError('session_expired') if a login wall is detected."""
     await page.goto("https://chatgpt.com/", wait_until="domcontentloaded")
     if "auth" in page.url or "login" in page.url:
         raise RuntimeError("session_expired")
@@ -191,69 +195,102 @@ async def _await_auth_ready(page: Page) -> None:
 
 
 async def _submit_prompt(page: Page, text: str) -> None:
-    """Fill the chat input and click Send."""
+    """Fill the chat input and submit.
+
+    ChatGPT only renders the send button once the composer holds text, and it
+    renames/relocates that button periodically. Try the known selectors, then
+    fall back to pressing Enter (which also submits) so a markup change can't
+    wedge the whole flow."""
     textarea = await page.wait_for_selector("#prompt-textarea", timeout=10_000)
     await textarea.click()
     await textarea.fill(text)
-    try:
-        btn = await page.wait_for_selector('[data-testid="send-button"]', timeout=3_000)
-    except Exception:
-        btn = await page.wait_for_selector('button[aria-label*="Send"]', timeout=3_000)
-    await btn.click()
+    for selector in ('[data-testid="send-button"]', 'button[aria-label*="Send"]'):
+        try:
+            btn = await page.wait_for_selector(selector, timeout=3_000)
+            await btn.click()
+            return
+        except Exception:
+            continue
+    # Fallback: Enter submits the composer in ChatGPT.
+    await page.keyboard.press("Enter")
 
 
 _OPENAI_IMAGE_DOMAINS = (
     "oaiusercontent", "oaidalle", "files.openai.com",
     "chatgpt.com/backend-api/estuary/content",  # current ChatGPT image CDN
 )
+# ChatGPT's assistant turns no longer carry data-message-author-role, so
+# assistant-scoped selectors match nothing — keep these unscoped by src.
 _IMG_SELECTORS = [
-    'img[src*="estuary/content"]',                              # current ChatGPT
-    '[data-message-author-role="assistant"] img[src*="oaiusercontent"]',  # legacy
-    '[data-message-author-role="assistant"] img[src*="openai"]',
+    'img[src*="estuary/content"]',    # current ChatGPT image CDN
+    'img[src*="oaiusercontent"]',     # legacy
+    'img[src*="oaidalle"]',
 ]
+_REFUSAL_PHRASES = (
+    "i can't", "i can’t", "i'm unable", "i’m unable", "i cannot",
+    "i'm not able", "i’m not able", "i won't", "i’m sorry",
+    "unable to create", "can't create", "can't help with",
+    "not able to generate", "against our", "violate",
+)
+# Fetch an image URL inside the page and return it base64-encoded.
+# The previous approach returned Array.from(new Uint8Array(buf)) — a ~1-int-per-byte
+# JS array marshaled over CDP (~23s for a 2MB image), and ChatGPT re-fires the image
+# response ~20x, so that many concurrent giant-array marshals saturated CDP and blew
+# past the 270s cap. base64 is a compact string (~0.4s for the same 2MB image).
+_FETCH_B64_JS = """async (url) => {
+    const r = await fetch(url, {credentials: 'include'});
+    if (!r.ok) return null;
+    const ct = r.headers.get('content-type') || '';
+    if (!ct.startsWith('image/')) return null;
+    const u = new Uint8Array(await r.arrayBuffer());
+    let s = '';
+    const CH = 0x8000;
+    for (let i = 0; i < u.length; i += CH) s += String.fromCharCode.apply(null, u.subarray(i, i + CH));
+    return btoa(s);
+}"""
 
 
 async def _wait_for_and_save_image(page: Page) -> str:
     """Wait for ChatGPT to produce an image and save it to disk.
 
     Uses two parallel strategies:
-    - Network interceptor: catches the CDN response as it's fetched (fast path).
-    - DOM poller: scrolls the page every 2s to trigger lazy-loaded images, then
-      manually fetches the src URL if the interceptor missed it (fallback).
+    - Network interceptor: catches the CDN response as it streams (fast path).
+    - DOM poller: scrolls every 2s to trigger lazy loads, then fetches the img
+      src if the interceptor missed it (fallback).
+
+    Both fetch bytes as base64, and a single-flight guard ensures only one
+    browser-side fetch runs at a time even though ChatGPT re-fires the same
+    image response many times.
 
     Returns absolute path to saved PNG, or 'REFUSAL:<text>'.
     """
     loop = asyncio.get_running_loop()
     img_future: asyncio.Future[bytes] = loop.create_future()
     refusal_future: asyncio.Future[str] = loop.create_future()
+    capturing = False  # single-flight: at most one browser-side fetch in flight
 
-    async def on_response(response) -> None:
-        if img_future.done():
+    async def _capture(url: str) -> None:
+        nonlocal capturing
+        if capturing or img_future.done():
+            return
+        capturing = True
+        try:
+            b64 = await page.evaluate(_FETCH_B64_JS, url)
+            if b64 and not img_future.done():
+                img_future.set_result(base64.b64decode(b64))
+        except Exception:
+            pass
+        finally:
+            capturing = False
+
+    def on_response(response) -> None:
+        if img_future.done() or capturing:
             return
         if not any(d in response.url for d in _OPENAI_IMAGE_DOMAINS):
             return
-        ct = response.headers.get("content-type", "")
-        if not ct.startswith("image/"):
+        if not response.headers.get("content-type", "").startswith("image/"):
             return
-        url = response.url
-        try:
-            # Prefer browser-side fetch so all session state is included
-            byte_list: list = await page.evaluate("""async (url) => {
-                const resp = await fetch(url, {credentials: 'include'});
-                if (!resp.ok) return null;
-                const buf = await resp.arrayBuffer();
-                return Array.from(new Uint8Array(buf));
-            }""", url)
-            if byte_list and not img_future.done():
-                img_future.set_result(bytes(byte_list))
-        except Exception:
-            # Fall back to Playwright's own request buffer
-            try:
-                body = await response.body()
-                if body and not img_future.done():
-                    img_future.set_result(body)
-            except Exception:
-                pass
+        asyncio.create_task(_capture(response.url))
 
     page.on("response", on_response)
 
@@ -265,43 +302,33 @@ async def _wait_for_and_save_image(page: Page) -> str:
             except Exception:
                 pass
 
-            # Check for content-policy refusal
+            # Check for a content-policy refusal (best effort — turn DOM changes often)
             try:
-                els = await page.query_selector_all('[data-message-author-role="assistant"] p')
-                for el in els:
-                    text = await el.inner_text()
-                    if text and any(w in text.lower() for w in
-                                    ("i can't", "i'm unable", "i cannot", "i'm not able")):
-                        if not refusal_future.done():
-                            refusal_future.set_result(text)
-                        return
+                text = await page.evaluate("""() => {
+                    const nodes = document.querySelectorAll(
+                        '[data-message-author-role], .markdown, [data-testid^="conversation-turn"]');
+                    const last = nodes[nodes.length - 1];
+                    return last ? (last.innerText || '') : '';
+                }""")
+                low = (text or "").lower()
+                if low and any(w in low for w in _REFUSAL_PHRASES) and not refusal_future.done():
+                    refusal_future.set_result(text.strip()[:500])
+                    return
             except Exception:
                 pass
 
-            # Fallback: img is in DOM but network interceptor missed it (lazy load).
-            # Use browser-side fetch() so all session cookies/headers are included.
-            if not img_future.done():
+            # Fallback: img is in DOM but the network interceptor missed it.
+            if not img_future.done() and not capturing:
                 for selector in _IMG_SELECTORS:
                     try:
                         el = await page.query_selector(selector)
                         if not el:
                             continue
                         src = await el.get_attribute("src")
-                        if not src or not src.startswith("http"):
-                            continue
-                        byte_list: list = await page.evaluate("""async (url) => {
-                            const resp = await fetch(url, {credentials: 'include'});
-                            if (!resp.ok) return null;
-                            const ct = resp.headers.get('content-type') || '';
-                            if (!ct.startsWith('image/')) return null;
-                            const buf = await resp.arrayBuffer();
-                            return Array.from(new Uint8Array(buf));
-                        }""", src)
-                        if byte_list:
-                            body = bytes(byte_list)
-                            if not img_future.done():
-                                img_future.set_result(body)
-                            return
+                        if src and src.startswith("http"):
+                            await _capture(src)
+                            if img_future.done():
+                                return
                     except Exception:
                         pass
 
@@ -311,7 +338,7 @@ async def _wait_for_and_save_image(page: Page) -> str:
     try:
         done, _ = await asyncio.wait(
             {img_future, refusal_future},
-            timeout=270,
+            timeout=_GEN_TIMEOUT_S,
         )
     finally:
         poll_task.cancel()
@@ -390,7 +417,7 @@ async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
             try:
                 result = await _wait_for_and_save_image(page)
             except asyncio.TimeoutError:
-                return "Error: generation timed out after 270s"
+                return f"Error: generation timed out after {_GEN_TIMEOUT_S}s"
             if result.startswith("REFUSAL:"):
                 return result[8:]
             delivery = deliver_image(result)
@@ -451,7 +478,7 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
             try:
                 result = await _wait_for_and_save_image(page)
             except asyncio.TimeoutError:
-                return "Error: generation timed out after 270s"
+                return f"Error: generation timed out after {_GEN_TIMEOUT_S}s"
             if result.startswith("REFUSAL:"):
                 return result[8:]
             delivery = deliver_image(result)
