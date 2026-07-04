@@ -530,7 +530,7 @@ export const abacusImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit/upscale instruction.'),
   operation:    z.enum(['generate', 'edit', 'upscale']).optional().describe("Default 'generate'. 'edit' transforms input_image per the prompt; 'upscale' increases its resolution. edit/upscale REQUIRE input_image."),
   input_image:  z.string().optional().describe('For edit/upscale: the source image as an https URL or base64 data URL.'),
-  model:        z.string().optional().describe('Abacus image model id. Defaults per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. See /api/models?provider=abacus (media_type=image).'),
+  model:        z.string().optional().describe('Abacus image model id (free-form string — pass any id below). Defaults per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. AVAILABLE MODELS — generate: flux_pro, flux_pro_ultra, flux2, flux2_pro, flux_kontext, flux_pro_canny, flux_pro_depth, gpt_image15, gpt_image2, imagen, nano_banana, nano_banana2, nano_banana_lite, nano_banana_pro, ideogram, ideogram_character, midjourney, seedream, recraft, recraft_svg, dreamina, hunyuan_image, imagine_art, grok_imagine_image, grok_imagine_image_quality. edit (need input_image): flux_kontext_edit, gpt_image_edit, gpt_image2_edit, qwen_image_edit, recraft_vectorize. upscale (need input_image): magnific. Known-UNSUPPORTED (will fail, do not use): dalle, wan27. Live list: /api/models?provider=abacus (media_type=image).'),
   num_images:   z.number().int().min(1).max(4).optional().describe('How many images to generate (1-4, generate only). Default 1.'),
   aspect_ratio: z.string().optional().describe('e.g. "1:1", "16:9", "2:3" — varies by model.'),
   resolution:   z.string().optional().describe('Output resolution where supported, e.g. "1K", "2K", "4K".'),
@@ -579,3 +579,47 @@ export const kbIndexContentSchema = z.object(kbIndexContentShape);
 
 export const kbListSourcesShape = {} as const;
 export const kbListSourcesSchema = z.object(kbListSourcesShape);
+
+// ── Curated image-generation/edit wrappers (proxy to MCP image servers) ──────
+// See docs/specs/per-agent-image-tools-spec.md (Fix 2, Option B). Schema + shape
+// are defined coupled (schema = z.object(shape)) so validateRegistryShapes()
+// never warns about per-plane drift. Params mirror the live MCP server schemas;
+// dispatch is live via callRegisteredTool, so a server-side param change surfaces
+// as a call-time error, never a stale cache.
+
+export const gptImageGenerateShape = {
+  prompt: z.string().describe('Text describing the image to generate.'),
+  style:  z.enum(['auto', 'vivid', 'natural']).optional().describe("Image style. Default 'auto'."),
+};
+export const gptImageGenerateSchema = z.object(gptImageGenerateShape);
+
+export const gptImageEditShape = {
+  prompt:     z.string().describe('Edit instruction to apply to the image.'),
+  image_path: z.string().describe('Absolute path to the image to edit.'),
+};
+export const gptImageEditSchema = z.object(gptImageEditShape);
+
+export const grokImageEditShape = {
+  prompt:     z.string().describe('Natural-language edit instruction.'),
+  image_path: z.string().describe('Absolute path to the image to edit.'),
+  quality:    z.enum(['standard', 'hd']).optional().describe("Output quality. Default 'standard'."),
+};
+export const grokImageEditSchema = z.object(grokImageEditShape);
+
+export const grokImageComposeShape = {
+  prompt:      z.string().describe('Instruction guiding how to composite/blend the images.'),
+  image_paths: z.array(z.string()).describe('Ordered absolute paths; referenced as "First image", "Second image", etc.'),
+  quality:     z.enum(['standard', 'hd']).optional().describe("Output quality. Default 'standard'."),
+};
+export const grokImageComposeSchema = z.object(grokImageComposeShape);
+
+export const geminiImageGenerateShape = {
+  prompt: z.string().describe('Text describing the image to generate (Gemini Nano Banana / Imagen).'),
+};
+export const geminiImageGenerateSchema = z.object(geminiImageGenerateShape);
+
+export const geminiImageEditShape = {
+  prompt:     z.string().describe('Edit instruction to apply to the image.'),
+  image_path: z.string().describe('Absolute path to a PNG or JPEG to edit.'),
+};
+export const geminiImageEditSchema = z.object(geminiImageEditShape);

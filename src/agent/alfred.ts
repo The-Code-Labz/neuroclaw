@@ -348,7 +348,7 @@ function buildMemorySection(): string {
   if (!config.mcp.enabled) return '';
   return (
     '\n\n---\nMemory awareness:\n' +
-    '- Before answering: consider calling `search_memory` (or `retrieve_relevant_memory`) when the user references prior work, asks "do you remember", or seems to expect continuity.\n' +
+    '- Before answering: consider calling `search_memory` when the user references prior work, asks "do you remember", or seems to expect continuity.\n' +
     '- After answering: if the exchange contains a decision, a procedure, a preference, or an insight worth keeping, call `write_vault_note` with the distilled lesson — never the raw chat.\n' +
     '- Prefer reusing an existing procedure over re-deriving it. If you find one in `search_memory` results, cite it back to the user.\n' +
     '- For long sessions, call `save_session_summary` before context fills up. You can also use `compact_context` to replace stale turns with a summary.\n' +

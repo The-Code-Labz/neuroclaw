@@ -1265,7 +1265,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const agent = getAgentById(id);
     if (!agent) return c.json({ error: 'Agent not found' }, 404);
 
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; extra_core_tools?: string[] | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
@@ -1296,6 +1296,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       skills:        Array.isArray(body.skills) ? body.skills : undefined,
       vision_mode:   body.vision_mode,
       vision_provider: body.vision_provider,
+      extra_core_tools: body.extra_core_tools,
       composio_enabled:  body.composio_enabled,
       composio_user_id:  body.composio_user_id !== undefined ? (body.composio_user_id?.trim() || null) : undefined,
       composio_toolkits: body.composio_toolkits === null

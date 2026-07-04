@@ -116,8 +116,10 @@ function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: 
     '`get_tool_schema(name)` to inspect its parameters, then `call_tool(name, args)` to invoke it. This reaches the full ' +
     'registry, the MCP research servers (web_search, browserless_fetch, perplexity, crawl4ai, deep_research, web_research, ' +
     'browser_agent, etc.), and skills. You may NOT ' +
-    'write files, run shell, spawn further sub-agents, delegate to other agents, or take external (Composio) actions — those ' +
-    'are blocked; return your result as text and the parent agent performs any writes or actions.' +
+    'write files, run shell, persist memory (write_vault_note / save_session_summary), manage tasks / projects / skills, ' +
+    'schedule jobs, spawn further sub-agents, delegate to other agents, or take external (Composio) actions — those are ' +
+    'blocked for sub-agents. Do NOT attempt them: a blocked call is wasted and repeated blocked calls will end your turn ' +
+    'early. Return your result as text and the parent agent performs any writes, memory persistence, or actions.' +
     RESEARCH_DISCIPLINE;
   const note = bashAllowed
     ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.' + toolNote

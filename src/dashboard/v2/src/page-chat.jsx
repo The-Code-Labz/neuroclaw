@@ -1005,13 +1005,7 @@ const Chat = () => {
 
   return (
     <div className="chat-layout" style={{ height: 'var(--chat-h)', minHeight: 'var(--chat-min-h)' }}>
-      {/* Mobile toggle for sessions panel */}
-      <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(!mobSessionsOpen)} 
-              style={{ position: 'absolute', top: 70, left: 12, zIndex: 110 }}>
-        <Icon name="sessions" size={14}/> Sessions
-      </button>
-
-      {/* Session list */}
+      {/* Session list (mobile sessions toggle lives in the thread header below) */}
       <div className={`nc-panel glow chat-sessions ${mobSessionsOpen ? 'mob-open' : ''}`} style={{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ padding: '12px 14px', borderBottom: '1px solid var(--line-soft)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span className="label-tiny neonc">SESSIONS</span>
@@ -1070,15 +1064,20 @@ const Chat = () => {
       {/* Main thread */}
       <div className="nc-panel glow" style={{ padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
         <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 12 }}>
-          <div style={{ flex: 1 }}>
-            <div className="mono" style={{ fontSize: 12, color: '#fff' }}>{session?.title || 'New chat'}</div>
+          {/* Mobile-only: open the sessions rail as a slide-over */}
+          <button className="nc-btn ghost show-mobile" onClick={() => setMobSessionsOpen(true)}
+                  title="Sessions" style={{ padding: '6px 9px', flex: '0 0 auto' }}>
+            <Icon name="sessions" size={15}/>
+          </button>
+          <div className="chat-thread-title" style={{ flex: 1, minWidth: 0 }}>
+            <div className="mono" style={{ fontSize: 12, color: '#fff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{session?.title || 'New chat'}</div>
             <div className="mono muted" style={{ fontSize: 10, marginTop: 2, display: 'flex', gap: 10 }}>
               <span>{messages.length} msgs</span>
               <span>·</span>
               <span style={{ color: streaming ? 'var(--amber)' : 'var(--accent-2)' }}>{streaming ? '● streaming' : '● live'}</span>
             </div>
           </div>
-          <select className="nc-select" value={activeAgent || ''} onChange={e => setActiveAgent(e.target.value)} style={{ width: 160 }}>
+          <select className="nc-select chat-agent-select" value={activeAgent || ''} onChange={e => setActiveAgent(e.target.value)} style={{ width: 160 }}>
             {AGENTS.map(a => <option key={a.id} value={a.id}>@{a.name}</option>)}
           </select>
           <button
@@ -1290,9 +1289,9 @@ const Chat = () => {
               ))}
             </div>
           )}
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', background: 'rgba(2,6,23,0.85)', border: '1px solid var(--line)', borderRadius: 2, padding: '6px 10px' }}>
-            <span className="neonc mono" style={{ fontSize: 14 }}>▸</span>
-            <div style={{ flex: 1, position: 'relative' }}>
+          <div className="chat-composer-row" style={{ display: 'flex', gap: 8, alignItems: 'center', background: 'rgba(2,6,23,0.85)', border: '1px solid var(--line)', borderRadius: 2, padding: '6px 10px' }}>
+            <span className="neonc mono chat-prompt-caret" style={{ fontSize: 14 }}>▸</span>
+            <div className="chat-composer-input" style={{ flex: 1, position: 'relative' }}>
               {slashState.open && (
                 <div className="nc-panel" style={{ position: 'absolute', bottom: 'calc(100% + 6px)', left: 0, right: 0, padding: 4, maxHeight: 280, overflow: 'auto', boxShadow: '0 6px 20px rgba(0,0,0,0.5)', zIndex: 5 }}>
                   {slashState.cmdMatches.length > 0 && (

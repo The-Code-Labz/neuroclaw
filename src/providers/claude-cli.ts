@@ -160,6 +160,12 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   // subprocess's stderr (where MCP-connect failures and boot errors surface).
   const startedAt = Date.now();
   let timedOut = false;
+  // ABSOLUTE backstop (project: Jarvis long-run triage): fires REGARDLESS of
+  // activity at config.claude.timeoutMs. The liveness-gated idle watchdog below
+  // (idleAbortMs + no tool in flight) is the primary stop for wedged turns; this
+  // only catches a turn still ACTIVE past the ceiling (runaway) or a tool hung
+  // with no give-up trigger. Raised in prod well above the old 900s so legit
+  // long Forge builds aren't guillotined while genuinely working.
   const timer = setTimeout(() => { timedOut = true; abort.abort(); }, config.claude.timeoutMs);
 
   // Give-up condition — bail early and report back instead of grinding to the
@@ -169,7 +175,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   // abort the SDK and the catch path yields a bail message (not an error) so the
   // user gets the agent's progress + the blocker and can discuss before retrying.
   let gaveUp = false;
-  let gaveUpKind: 'failures' | 'repeat' | 'soft-timeout' | null = null;
+  let gaveUpKind: 'failures' | 'repeat' | 'soft-timeout' | 'idle' | null = null;
   let gaveUpCmd = '';
   let gaveUpCount = 0;
   let lastToolResult = '';                       // scrubbed tail of the most recent tool result
@@ -295,16 +301,39 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     idleMs:          Date.now() - lastMsgAt,    // gap since last SDK message
     sinceLastToolMs: lastToolAt ? Date.now() - lastToolAt : null,
   });
+  // Liveness-gated idle abort (project: Jarvis long-run triage). PRIMARY stop
+  // signal: a turn that goes genuinely SILENT — no SDK message for IDLE_ABORT_MS
+  // AND no tool in flight (pendingTool === null) — is wedged, so we bail with a
+  // graceful report-back (gaveUpKind='idle'). A long-running tool (Forge build,
+  // slow gen) keeps pendingTool set, so this never cuts legit work; that case is
+  // bounded only by the absolute backstop (timer above). The stall WARN
+  // (observability, names the in-flight tool) still fires at STALL_WARN_MS,
+  // independent of the abort threshold.
+  const IDLE_ABORT_MS = config.claude.idleAbortMs;
   const watchdog = setInterval(() => {
-    if (warnedThisStall) return;
-    if (Date.now() - lastMsgAt < STALL_WARN_MS) return;
-    warnedThisStall = true;
-    logger.warn('claude-cli: turn stalled', {
-      agentId: opts.agentId ?? null,
-      model:   opts.model,
-      gateway: opts.gateway?.baseURL ?? '(subscription)',
-      ...activitySnapshot(),
-    });
+    const idle = Date.now() - lastMsgAt;
+    if (!warnedThisStall && idle >= STALL_WARN_MS) {
+      warnedThisStall = true;
+      logger.warn('claude-cli: turn stalled', {
+        agentId: opts.agentId ?? null,
+        model:   opts.model,
+        gateway: opts.gateway?.baseURL ?? '(subscription)',
+        ...activitySnapshot(),
+      });
+    }
+    if (!gaveUp && IDLE_ABORT_MS > 0 && pendingTool === null && idle >= IDLE_ABORT_MS) {
+      gaveUp = true;
+      gaveUpKind = 'idle';
+      gaveUpCount = Math.round(idle / 1000);
+      logger.warn('claude-cli: idle abort — no progress, no tool in flight', {
+        agentId:     opts.agentId ?? null,
+        model:       opts.model,
+        gateway:     opts.gateway?.baseURL ?? '(subscription)',
+        idleAbortMs: IDLE_ABORT_MS,
+        ...activitySnapshot(),   // includes idleMs (gap since last SDK message)
+      });
+      abort.abort();
+    }
   }, 30_000);
   if (typeof (watchdog as { unref?: () => void }).unref === 'function') (watchdog as unknown as { unref: () => void }).unref();
 
@@ -478,6 +507,12 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
           `I kept repeating the same step with no progress — ran \`${gaveUpCmd}\` ${gaveUpCount}×.\n\n` +
           (lastOut ? `**Last output:**\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
           `Let's sort out the blocker, then tell me to continue.`;
+      } else if (gaveUpKind === 'idle') {
+        const idleLabel = gaveUpCount >= 120 ? `${Math.round(gaveUpCount / 60)} min` : `${gaveUpCount}s`;
+        note = `\n\n---\n🛑 **Stopping — the turn went quiet.**\n\n` +
+          `No new output for ${idleLabel} with no tool running — that's a stall, not work in progress, so I'm cutting it rather than hanging.\n\n` +
+          (lastOut ? `Where I'm at (last step output):\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +
+          `Reply to have me continue.`;
       } else {
         note = `\n\n---\n🛑 **Stopping early to report back** — I hit the soft time budget (${Math.round(config.claude.softTimeoutMs / 60000)} min) before finishing, and didn't want to run out the hard limit with no reply.\n\n` +
           (lastOut ? `Where I'm at (last step output):\n\`\`\`\n${lastOut}\n\`\`\`\n\n` : '') +

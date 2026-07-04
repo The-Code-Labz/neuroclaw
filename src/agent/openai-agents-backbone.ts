@@ -81,6 +81,24 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     }, idleMs);
   };
   const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
+  // Absolute backstop ceiling (project: Jarvis long-run triage), mirroring the
+  // claude plane's timeoutMs. The idle watchdog above only catches SILENCE — a
+  // runaway loop that keeps streaming tokens or firing fast tools never goes idle
+  // and (with maxTurns high) could run unbounded. This fires REGARDLESS of
+  // activity at a generous wall-clock ceiling, so it never cuts legit long work,
+  // only a genuinely immortal turn. Distinct flag from gaveUp/idleAborted so the
+  // catch + bailReportBack surface the right message.
+  let absAborted = false;
+  let absTimer: ReturnType<typeof setTimeout> | undefined;
+  const absMaxMs = config.openaiAgents.absoluteMaxMs;
+  const armAbsolute = () => {
+    if (absMaxMs <= 0) return;
+    absTimer = setTimeout(() => {
+      if (!gaveUp && !idleAborted) { absAborted = true; abort.abort(); }
+    }, absMaxMs);
+    if (typeof (absTimer as { unref?: () => void }).unref === 'function') (absTimer as unknown as { unref: () => void }).unref();
+  };
+  const clearAbsolute = () => { if (absTimer) { clearTimeout(absTimer); absTimer = undefined; } };
   const onToolResult = (name: string, result: string) => {
     let parsed: unknown;
     try { parsed = JSON.parse(result); } catch { return; }
@@ -115,6 +133,14 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
         `. This looks like a blocker I can't clear by retrying.\n\n` +
         (lastFailure ? `**Last failure:**\n\`\`\`\n${lastFailure}\n\`\`\`\n\n` : '') +
         `Let's sort out the blocker, then tell me to continue.`;
+    } else if (absAborted) {
+      const maxMin = Math.round(absMaxMs / 60000);
+      logger.warn('openai-agents-backbone: aborted on absolute ceiling', {
+        agent: opts.agentName, absMaxMs, chars: acc.length, toolCalls,
+      });
+      note = `\n\n---\n🛑 **Stopping — hit the ${maxMin}-minute ceiling for one turn.**\n\n` +
+        (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
+        `That's the absolute cap for a single uninterrupted turn — reply to have me continue from here.`;
     } else {
       logger.warn('openai-agents-backbone: aborted on stream inactivity', {
         agent: opts.agentName, idleMs, chars: acc.length, toolCalls,
@@ -157,21 +183,44 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     const maxTurns = config.openaiAgents.maxTurns > 0 ? config.openaiAgents.maxTurns : null;
     const stream = await run(agent, input, { stream: true, maxTurns, signal: abort.signal });
 
+    // Inactivity watchdog policy: the idle timer catches genuine MODEL silence
+    // (stream wedged mid-reply), NOT a tool that is legitimately running long.
+    // Slow generators (GPT image / video gen) emit ZERO stream events between
+    // `tool_start` and `tool_done` while the tool promise resolves — which the
+    // watchdog would otherwise mistake for a hang and abort (observed:
+    // `aborted on stream inactivity ... chars:0, toolCalls:1`). So we SUSPEND the
+    // watchdog while any tool is in flight and resume it only once the LAST one
+    // returns (parallel tool batches stay covered). Tool runtime is bounded at the
+    // dispatcher layer (MCP client 300s, per-tool AbortSignal timeouts), so this
+    // cannot create an immortal hang; dispatchers always emit `tool_done` (they
+    // return JSON error envelopes rather than throwing) so the counter reliably
+    // returns to 0.
+    let toolsInFlight = 0;
     armIdle();
+    armAbsolute();   // wall-clock ceiling — independent of idle/tool state
     for await (const ev of stream) {
-      armIdle(); // liveness: an event arrived — push the inactivity deadline forward
       const mapped = mapSdkEvent(ev);
-      if (!mapped) continue;
+      if (!mapped) { if (toolsInFlight === 0) armIdle(); continue; }
+      if (mapped.kind === 'tool_start') {
+        toolCalls++;
+        toolsInFlight++;
+        clearIdle(); // tool executing — pause the model-silence clock
+      } else if (mapped.kind === 'tool_done') {
+        if (toolsInFlight > 0) toolsInFlight--;
+        if (toolsInFlight === 0) armIdle(); // all tools returned — resume the clock
+      } else if (toolsInFlight === 0) {
+        armIdle(); // model output while no tool runs — push the deadline forward
+      }
       if (mapped.kind === 'text') acc += mapped.delta;
-      if (mapped.kind === 'tool_start') toolCalls++;
       await bridgeBackendEvent(mapped, sink);
     }
     await stream.completed;
     clearIdle();
+    clearAbsolute();
 
     // Our deliberate aborts can land here instead of the catch — the SDK often
     // ends a signal-aborted streamed run gracefully rather than throwing.
-    if (gaveUp || idleAborted) return bailReportBack();
+    if (gaveUp || idleAborted || absAborted) return bailReportBack();
 
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
@@ -221,10 +270,11 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     return { text: final, ok: true, toolCalls, usage };
   } catch (err) {
     clearIdle();
+    clearAbsolute();
     const message = (err as Error).message ?? String(err);
     // Deliberate-abort paths (give-up after repeated tool failures, or the idle
     // watchdog). Report back as a normal completion — never an error turn.
-    if (gaveUp || idleAborted) return bailReportBack();
+    if (gaveUp || idleAborted || absAborted) return bailReportBack();
     // MaxTurnsExceeded backstop: the model did real (non-failing) work but blew
     // through the turn cap. Also a report-back completion, not an error — the
     // partial progress is real and the user can say "continue".

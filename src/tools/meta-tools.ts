@@ -118,13 +118,19 @@ function paramHint(toolName: string, schema: z.ZodType): string {
   } catch { return ''; }
 }
 
+function normalizeSearchText(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
 // ── handlers ───────────────────────────────────────────────────────────────
 
 export async function handleSearchTools(
   { query, limit = 10 }: z.infer<typeof searchToolsSchema>,
   ctx: ToolContext,
 ): Promise<unknown> {
-  const q = query.toLowerCase();
+  const q = query.toLowerCase().trim();
+  const qNorm = normalizeSearchText(query);
+  const qTokens = qNorm.split(/\s+/).filter(Boolean);
   // Gather candidates from all three sources before applying the limit so that
   // agent__ and Composio tools are never starved by a large static-registry match set.
   // Respect each static tool's gate so we never surface a tool the calling agent
@@ -139,15 +145,36 @@ export async function handleSearchTools(
     ...getCachedComposioToolSummaries(),
   ];
   const seen = new Set<string>();
-  const results: Array<{ name: string; description: string }> = [];
+  const results: Array<{ name: string; description: string; score: number }> = [];
   for (const t of candidates) {
     if (seen.has(t.name)) continue;
     seen.add(t.name);
-    if (t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q)) {
-      results.push({ name: t.name, description: t.description });
+    const rawName = t.name.toLowerCase();
+    const rawDescription = t.description.toLowerCase();
+    const normalizedName = normalizeSearchText(t.name);
+    const normalizedDescription = normalizeSearchText(t.description);
+    const normalizedHaystack = `${normalizedName} ${normalizedDescription}`;
+    const directMatch = rawName.includes(q)
+      || rawDescription.includes(q)
+      || (qNorm.length > 0 && normalizedHaystack.includes(qNorm));
+    const tokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedHaystack.includes(token));
+    if (directMatch || tokenMatch) {
+      const nameTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedName.includes(token));
+      const descriptionTokenMatch = qTokens.length > 0 && qTokens.every(token => normalizedDescription.includes(token));
+      const score =
+        (rawName.includes(q) ? 100 : 0)
+        + (qNorm.length > 0 && normalizedName.includes(qNorm) ? 90 : 0)
+        + (nameTokenMatch ? 70 : 0)
+        + (rawDescription.includes(q) ? 40 : 0)
+        + (qNorm.length > 0 && normalizedDescription.includes(qNorm) ? 30 : 0)
+        + (descriptionTokenMatch ? 10 : 0);
+      results.push({ name: t.name, description: t.description, score });
     }
   }
-  return results.slice(0, limit);
+  return results
+    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name))
+    .slice(0, limit)
+    .map(({ name, description }) => ({ name, description }));
 }
 
 export async function handleGetToolSchema(

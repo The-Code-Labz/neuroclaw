@@ -133,6 +133,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [pickedSkills, setPickedSkills] = React.useState([]);
   const [visionMode, setVisionMode] = React.useState('auto');
   const [visionProvider, setVisionProvider] = React.useState('');
+  const [extraCoreTools, setExtraCoreTools] = React.useState([]);
   const [composioEnabled, setComposioEnabled] = React.useState(false);
   const [composioUserId,  setComposioUserId]  = React.useState('');
   // null = "all toolkits" (Composio default). Empty array also means "all" on save.
@@ -246,6 +247,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       try { setPickedSkills(JSON.parse(agent._raw?.skills || '[]') || []); } catch { setPickedSkills([]); }
       setVisionMode(agent._raw?.vision_mode || 'auto');
       setVisionProvider(agent._raw?.vision_provider || '');
+      try { setExtraCoreTools(JSON.parse(agent._raw?.extra_core_tools || '[]') || []); } catch { setExtraCoreTools([]); }
       setComposioEnabled(!!agent._raw?.composio_enabled);
       setComposioUserId(agent._raw?.composio_user_id || '');
       try {
@@ -373,6 +375,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       skills: pickedSkills,
       vision_mode:       visionMode,
       vision_provider:   visionProvider || null,
+      extra_core_tools:  extraCoreTools,
       composio_enabled:  composioEnabled,
       composio_user_id:  composioUserId.trim() || null,
       // null = "all toolkits"; empty array gets normalized to null server-side.
@@ -630,6 +633,34 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
             <option value="hermes">Grok (Hermes) — stylized / uncensored</option>
             <option value="voidai">VoidAI (gpt-4o) — legacy</option>
           </select>
+        </div>
+        <div className="field" style={{ marginTop: 10 }}>
+          <label>Extra upfront tools <span className="muted" style={{ fontSize: 10 }}>(image-gen tools shown to this agent directly, not hidden behind search_tools)</span></label>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, padding: 8, border: '1px solid var(--border)', borderRadius: 6 }}>
+            {[
+              ['generate_image',          'Grok Aurora (direct) — no cookies'],
+              ['generate_image_venice',   'Venice — no cookies'],
+              ['abacus_image',            'Abacus Flux — no cookies'],
+              ['grok_image_edit',         'Grok image edit (X session)'],
+              ['grok_image_compose',      'Grok image compose (X session)'],
+              ['gpt_image_generate',      'GPT image (ChatGPT session)'],
+              ['gpt_image_edit',          'GPT image edit (ChatGPT session)'],
+              ['gemini_image_generate',   'Gemini image (Gemini session)'],
+              ['gemini_image_edit',       'Gemini image edit (Gemini session)'],
+              ['gemini_web_generate_image','Gemini web image (native)'],
+            ].map(([tool, label]) => (
+              <label key={tool} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                <input
+                  type="checkbox"
+                  style={{ width: 'auto' }}
+                  checked={extraCoreTools.includes(tool)}
+                  onChange={e => setExtraCoreTools(prev =>
+                    e.target.checked ? [...new Set([...prev, tool])] : prev.filter(t => t !== tool))}
+                />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

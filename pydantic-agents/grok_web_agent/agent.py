@@ -17,6 +17,7 @@ Return format (generate_image):
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import uuid
@@ -78,40 +79,31 @@ _STOP_SELECTORS = [
     '[aria-label="Stop generating"]',
 ]
 
-# Selectors for newly rendered images inside the assistant response
+# Selectors for newly rendered images inside the assistant response.
+# Order matters: the redesigned grok.com/imagine page is a gallery of template /
+# showcase images (served from imagine-public.x.ai, twimg, grok.com/_next/image).
+# The user's ACTUAL generation is now inlined as a base64 data: URI — match that
+# FIRST and keep only tight, generation-specific fallbacks so we never capture a
+# gallery thumbnail by mistake.
 _IMG_SELECTORS = [
-    # Grok-specific CDN / asset patterns
+    # Grok Imagine inlines generated images as base64 data URIs (no network
+    # request, no http/blob src) — primary path, decoded directly below.
+    'img[src^="data:image"]',
+    # Grok-specific user-asset CDN (if a generation is ever served as a URL).
     'img[src*="assets.grok.com"]',
     'img[src*="cdn.grok.com"]',
-    # X / Twitter media CDN (Grok is owned by xAI / x.com)
-    'img[src*="pbs.twimg.com"]',
-    'img[src*="ton.twimg.com"]',
-    'img[src*="twimg.com"]',
-    # xAI / x.ai domains
-    'img[src*="x.ai"]',
-    'img[src*="xai.com"]',
-    # Generic: any img inside a response/message container
-    '[class*="message"] img[src*="http"]',
-    '[class*="response"] img[src*="http"]',
-    '[class*="assistant"] img[src*="http"]',
-    'article img[src*="http"]',
-    # blob: URLs are always same-origin and fetchable from page context
+    # blob: URLs are always same-origin and fetchable from page context.
     'img[src^="blob:"]',
-    # Last resort: any non-tiny img with an http src
-    'img[src*="http"]',
 ]
 
-# Network domains used by Grok for generated images.
-# We also accept ANY response with content-type image/* that is large enough
-# (see _MIN_IMAGE_BYTES) to filter out icon/spinner requests.
+# Network domains that serve the USER'S generated images. Deliberately narrow:
+# the redesigned imagine page loads a large public showcase gallery from
+# imagine-public.x.ai / twimg, so we must NOT match x.ai/twimg here or we'd
+# capture someone else's gallery image. Generations are usually inline data:
+# URIs now (caught by the DOM poller); this network path is a fallback only.
 _GROK_IMAGE_DOMAINS = (
     "assets.grok.com",
     "cdn.grok.com",
-    "pbs.twimg.com",
-    "ton.twimg.com",
-    "twimg.com",
-    "x.ai",
-    "xai.com",
 )
 
 # Minimum byte size to consider a network response as a real generated image
@@ -222,32 +214,48 @@ async def _ensure_grok_ready(page: Page) -> None:
 
 # ── Overlay / dialog dismissal ─────────────────────────────────────────────────
 
+# "What's new" onboarding modal buttons (intermittent on grok.com/imagine) —
+# tried before the generic close handles so we positively dismiss it.
+_ONBOARD_DISMISS_SELECTORS = [
+    'button:has-text("Get Started")',
+    'button:has-text("Got it")',
+    'button:has-text("Continue")',
+    'button:has-text("Skip")',
+]
+
 _DIALOG_CLOSE_SELECTORS = [
-    '#dialog-portal button',
     'button[aria-label*="Close"]',
     'button[aria-label*="close"]',
     'button[aria-label*="Dismiss"]',
     '[data-testid*="close"]',
+    '#dialog-portal button',
     '[role="dialog"] button',
 ]
 
 
 async def _dismiss_overlays(page: Page) -> None:
-    """Press Escape and click any visible dialog close buttons to clear overlays."""
-    try:
-        await page.keyboard.press("Escape")
-        await asyncio.sleep(0.3)
-    except Exception:
-        pass
-    for sel in _DIALOG_CLOSE_SELECTORS:
+    """Clear intermittent overlays (onboarding "What's new" modal, dialogs) that
+    intercept pointer events on grok.com/imagine and otherwise block submit."""
+    # Two passes: a modal sometimes re-renders right after the first dismissal.
+    for _ in range(2):
+        cleared = False
         try:
-            el = await page.query_selector(sel)
-            if el and await el.is_visible():
-                await el.click(force=True)
-                await asyncio.sleep(0.2)
-                break
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.3)
         except Exception:
             pass
+        for sel in _ONBOARD_DISMISS_SELECTORS + _DIALOG_CLOSE_SELECTORS:
+            try:
+                el = await page.query_selector(sel)
+                if el and await el.is_visible():
+                    await el.click(force=True)
+                    await asyncio.sleep(0.3)
+                    cleared = True
+                    break
+            except Exception:
+                pass
+        if not cleared:
+            break
 
 
 # ── Prompt submission ──────────────────────────────────────────────────────────
@@ -308,13 +316,58 @@ async def _wait_for_and_save_image(page: Page) -> str:
     img_future:     asyncio.Future[bytes] = loop.create_future()
     refusal_future: asyncio.Future[str]   = loop.create_future()
 
-    # Snapshot existing img srcs before we submit so we can detect new ones
+    # The redesigned /imagine page renders results in a masonry feed that already
+    # contains the user's existing gallery/history. DOM order does NOT match
+    # visual order, and the feed isn't loaded yet at submit time, so "first new
+    # img" reliably grabs a stale history thumbnail. Instead: once the existing
+    # feed has rendered, record the CURRENT topmost feed image as a baseline; the
+    # image generated for THIS prompt then appears as a DIFFERENT image at the top
+    # (newest lands first). If nothing new ever tops the baseline we time out —
+    # correct, e.g. when generation is unavailable (lapsed SuperGrok billing).
+    async def _top_big_src() -> Optional[str]:
+        """Full src of the topmost main-feed-sized data: image, or None.
+        Sidebar/history thumbnails render small and are excluded by width."""
+        try:
+            return await page.evaluate(
+                """() => {
+                    let best = null;
+                    for (const im of document.querySelectorAll('img[src^="data:image"]')) {
+                        const r = im.getBoundingClientRect();
+                        if (r.width < 200 || im.naturalWidth < 400) continue;
+                        const top = r.top + window.scrollY;
+                        if (best === null || top < best.top) best = {top, s: im.src};
+                    }
+                    return best ? best.s : null;
+                }"""
+            )
+        except Exception:
+            return None
+
+    async def _result_ready() -> bool:
+        """True once a finished generation result is on screen. Grok shows
+        'Enhance Quality' / 'Think Harder' actions only under a completed result,
+        never while merely browsing the feed — so this marks generation done."""
+        try:
+            return await page.evaluate(
+                """() => [...document.querySelectorAll('button')]
+                    .some(b => /enhance|think harder/i.test(b.innerText || ''))"""
+            )
+        except Exception:
+            return False
+
+    # Record the topmost result image the INSTANT we start waiting — this runs
+    # right after submit, before the new generation has rendered (~10s), so it
+    # captures the prior top (a previous result or None), NOT our new image. We
+    # must NOT wait here: generation is fast, and waiting would let the fresh
+    # image become the baseline and then be wrongly excluded.
+    baseline_src: Optional[str] = await _top_big_src()
+
+    # http/blob snapshot for the fallback path (rare now that results are data:).
     _pre_srcs: set[str] = set()
     try:
-        existing = await page.query_selector_all("img[src]")
-        for el in existing:
+        for el in await page.query_selector_all("img[src]"):
             src = await el.get_attribute("src")
-            if src:
+            if src and not src.startswith("data:image"):
                 _pre_srcs.add(src)
     except Exception:
         pass
@@ -326,9 +379,10 @@ async def _wait_for_and_save_image(page: Page) -> str:
         ct = response.headers.get("content-type", "")
         if not ct.startswith("image/"):
             return
-        from_grok_domain = any(d in response.url for d in _GROK_IMAGE_DOMAINS)
-        is_large_image   = ct in ("image/png", "image/jpeg", "image/webp")
-        if not (from_grok_domain or is_large_image):
+        # Only accept the user's generation CDN — NOT any large image. The
+        # gallery/showcase images (imagine-public.x.ai, grok.com/_next/image)
+        # would otherwise be captured as false positives.
+        if not any(d in response.url for d in _GROK_IMAGE_DOMAINS):
             return
         try:
             body = await response.body()
@@ -344,9 +398,11 @@ async def _wait_for_and_save_image(page: Page) -> str:
     # ── DOM poller ─────────────────────────────────────────────────────────────
     async def _poll() -> None:
         while True:
-            # Scroll to expose lazy-loaded content
+            # Keep the TOP of the feed rendered (newest generation lands there).
+            # Deliberately do NOT scroll to the bottom — that lazy-loads older
+            # history we never want.
             try:
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                await page.evaluate("window.scrollTo(0, 0)")
             except Exception:
                 pass
 
@@ -368,26 +424,40 @@ async def _wait_for_and_save_image(page: Page) -> str:
             except Exception:
                 pass
 
-            # Scan for new img elements
+            # Primary: capture the topmost main-feed image once (a) a completed
+            # result is on screen and (b) the top image differs from the baseline
+            # we snapshotted at submit time — i.e. our fresh generation has
+            # replaced whatever was there. Position-based (not DOM order) so we
+            # never grab a history thumbnail; baseline + result-marker gated so we
+            # never return a pre-existing image and never fire mid-generation.
             if not img_future.done():
-                for sel in _IMG_SELECTORS:
+                top = await _top_big_src()
+                if top and top != baseline_src and await _result_ready():
                     try:
-                        els = await page.query_selector_all(sel)
-                        for el in els:
+                        data = base64.b64decode(top.split(",", 1)[1])
+                    except Exception:
+                        data = b""
+                    if len(data) >= _MIN_IMAGE_BYTES and not img_future.done():
+                        img_future.set_result(data)
+                        return
+
+            # Fallback: a fresh blob:/assets.grok.com image (same-origin or the
+            # user's CDN) — kept in case Grok reverts from inline data: URIs.
+            if not img_future.done():
+                for sel in ('img[src^="blob:"]', 'img[src*="assets.grok.com"]'):
+                    try:
+                        for el in await page.query_selector_all(sel):
                             src = await el.get_attribute("src")
                             if not src or src in _pre_srcs:
                                 continue
-                            if not (src.startswith("http") or src.startswith("blob:")):
-                                continue
-                            byte_list: list = await page.evaluate(
+                            byte_list = await page.evaluate(
                                 """async (url) => {
                                     try {
                                         const resp = await fetch(url, {credentials: 'include'});
                                         if (!resp.ok) return null;
                                         const ct = resp.headers.get('content-type') || '';
                                         if (ct && !ct.startsWith('image/')) return null;
-                                        const buf = await resp.arrayBuffer();
-                                        const arr = new Uint8Array(buf);
+                                        const arr = new Uint8Array(await resp.arrayBuffer());
                                         if (arr.length < 8192) return null;
                                         return Array.from(arr);
                                     } catch (e) { return null; }

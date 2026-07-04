@@ -442,7 +442,27 @@ export const config = {
       // nothing is ever delivered ("she won't reply"). Re-armed on every SDK
       // event, so it only fires on genuine silence. 0 disables.
       streamIdleMs: parseInt(process.env.OPENAI_AGENTS_STREAM_IDLE_MS ?? '120000', 10),
+      // Absolute backstop ceiling (project: Jarvis long-run triage), mirroring the
+      // claude plane's timeoutMs. The streamIdleMs watchdog above only catches
+      // SILENCE — a runaway loop that keeps streaming tokens or firing fast tools
+      // never goes idle and (with maxTurns high) could run unbounded. This fires
+      // REGARDLESS of activity at a generous wall-clock ceiling, so it never cuts
+      // legit long work — only a genuinely immortal turn. 0 disables.
+      absoluteMaxMs: parseInt(process.env.OPENAI_AGENTS_ABSOLUTE_MAX_MS ?? '2700000', 10),
     };
+  },
+  get queue() {
+    // Session-queue timeout. MUST sit ABOVE both backend ceilings (claude
+    // timeoutMs / openaiAgents absoluteMaxMs) so the queue is only ever a
+    // last-resort backstop and never rejects a turn the backend is still working
+    // — the mismatch that orphaned long Jarvis runs at the old 600s default.
+    // Auto-derives from the live backend ceilings (+2 min margin) so raising a
+    // backend timeout can't silently leave the queue capping below it; an
+    // explicit SESSION_QUEUE_TIMEOUT_MS overrides the derivation.
+    const explicit = process.env.SESSION_QUEUE_TIMEOUT_MS;
+    if (explicit && explicit.trim()) return { timeoutMs: parseInt(explicit, 10) };
+    const ceiling = Math.max(this.claude.timeoutMs, this.openaiAgents.absoluteMaxMs);
+    return { timeoutMs: ceiling + 120_000 };
   },
   get decomposer() {
     return {
@@ -542,6 +562,12 @@ export const config = {
     return {
       backend,
       cliCommand:       process.env.CLAUDE_CLI_COMMAND?.trim() || 'claude',
+      // ABSOLUTE backstop ceiling — fires REGARDLESS of activity (project: Jarvis
+      // long-run triage). The PRIMARY stop signal is now idleAbortMs (genuine
+      // model silence); this only catches a turn still ACTIVE past the ceiling
+      // (runaway loop) or a tool wedged with no give-up trigger. Raised in prod
+      // (.env) well above the old 900s so legit 20-30 min Forge builds — which
+      // stream/hold tools the whole time — are never guillotined mid-work.
       timeoutMs:        parseInt(process.env.CLAUDE_TIMEOUT_MS ?? '900000', 10),
       retryMax:         parseInt(process.env.CLAUDE_RETRY_MAX ?? '2', 10),
       retryBaseMs:      parseInt(process.env.CLAUDE_RETRY_BASE_MS ?? '3000', 10),
@@ -559,6 +585,13 @@ export const config = {
       // after this long, well before the hard timeoutMs / Discord's stream cutoff.
       // 0 disables (rely on the repeat-detector + hard timeout only).
       softTimeoutMs:    parseInt(process.env.CLAUDE_SOFT_TIMEOUT_MS ?? '0', 10),
+      // Liveness-gated idle abort (project: Jarvis long-run triage) — the PRIMARY
+      // stop signal. If the turn goes genuinely SILENT (no SDK message for this
+      // long) AND no tool is in flight (pendingTool === null), it's wedged, so we
+      // bail with a graceful report-back. A long-running tool (Forge build, slow
+      // gen) keeps pendingTool set, so this never cuts legit work — that case is
+      // bounded only by the absolute backstop (timeoutMs). 0 disables idle abort.
+      idleAbortMs:      parseInt(process.env.CLAUDE_IDLE_ABORT_MS ?? '300000', 10),
       // Two-plane backbone: point the Claude Agent SDK at the LiteLLM
       // Anthropic-compatible gateway (/v1/messages) so it can drive ANY model
       // (gemini/deepseek/kimi/etc.) through one agentic loop. Agents opt in via

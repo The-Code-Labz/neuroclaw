@@ -737,19 +737,23 @@
   @media (hover: none) { .chat-sess-actions { opacity: 1; } }
   @media (max-width: 1024px) {
     .chat-layout { grid-template-columns: 200px 1fr; }
-    .chat-layout .chat-inspector { display: none; }
+    /* !important beats the inline style={{display:'flex'}} on the panel */
+    .chat-layout .chat-inspector { display: none !important; }
   }
   @media (max-width: 768px) {
-    .chat-layout { grid-template-columns: 1fr; }
-    .chat-layout .chat-sessions { display: none; }
+    .chat-layout { grid-template-columns: 1fr !important; }
+    /* !important beats the inline style={{display:'flex'}} on the panel */
+    .chat-layout .chat-sessions { display: none !important; }
     .chat-layout .chat-sessions.mob-open {
-      display: block;
+      display: flex !important;   /* keep the internal flex-column layout */
+      flex-direction: column;
       position: fixed;
       top: 56px; left: 0; bottom: 32px;
-      width: 260px;
-      z-index: 100;
+      width: min(300px, 85vw);
+      z-index: 320;               /* above the mobile sidebar overlay */
       background: var(--panel);
       border-right: 1px solid var(--line);
+      box-shadow: 4px 0 24px rgba(0,0,0,0.6);
     }
   }
   @media (max-width: 640px) {
@@ -757,6 +761,24 @@
       top: calc(48px + env(safe-area-inset-top, 0px));
       bottom: calc(52px + env(safe-area-inset-bottom, 0px));
     }
+  }
+
+  /* ── Mobile chat composer ────────────────────────────────────────────
+     On desktop the caret + textarea + action buttons sit on one row. On a
+     phone that squeezes the textarea to a few characters, so wrap: textarea
+     takes the full first line, action buttons flow onto the line below. */
+  @media (max-width: 640px) {
+    .chat-composer-row { flex-wrap: wrap; row-gap: 8px; }
+    .chat-composer-row > .chat-prompt-caret { display: none; }
+    .chat-composer-input { flex: 1 1 100% !important; }
+    /* Action buttons: comfortable touch targets on their own row */
+    .chat-composer-row .nc-btn { min-height: 40px; }
+    .chat-composer-row .nc-btn.primary { flex: 1 1 auto; justify-content: center; }
+
+    /* Chat thread header: drop the redundant "New chat · msgs · live" text
+       (topbar already reads "Chat") and let the agent picker fill the row. */
+    .chat-thread-title { display: none !important; }
+    .chat-agent-select { flex: 1 1 auto; width: auto !important; min-width: 0; }
   }
 
   /* Overview 3-column layout */
@@ -911,6 +933,10 @@
   @media (max-width: 640px) {
     .mobile-bottom-nav { display: block; }
     .app .footer { display: none; }
+    /* The fixed live-status/debug badge (created in live-data.jsx) sits at
+       bottom-left and covers the Home/Chat bottom-nav buttons on phones.
+       Hide it on mobile — the topbar SYS chip already conveys live state. */
+    #nc-live-status { display: none !important; }
     /* !important beats inline style={{ padding: N }} from JSX */
     .app .main { padding: 8px !important; padding-bottom: 52px !important; }
     /* Direct height override for chat — beats cached JSX inline style too */

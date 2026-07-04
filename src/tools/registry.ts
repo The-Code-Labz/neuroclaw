@@ -73,6 +73,7 @@ import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
+import { callRegisteredTool } from '../mcp/mcp-registry';
 
 export interface GateResult { allowed: boolean; reason?: string }
 
@@ -221,6 +222,74 @@ async function runAgentTurn(
   // chatStream already saves both the user and assistant messages internally;
   // a second saveMessage here would double-write every agent-to-agent response.
   return { sessionId: sessId, response };
+}
+
+// ── Image-wrapper delivery helper ───────────────────────────────────────────
+// The curated image wrappers (gpt_image_*, grok_image_*, gemini_image_*) proxy
+// to their MCP server via callRegisteredTool. Those servers save the result to
+// disk and return a "path: /abs/...\ndescription: ..." text blob. Best-effort:
+// if the path is locally readable, deliver it inline via send_image_to_user
+// (same UX as abacus_image); otherwise return the raw text so the agent can
+// reference the path itself. Never throws into the tool loop.
+async function proxyMcpImageTool(
+  server: string,
+  remoteTool: string,
+  input: Record<string, unknown>,
+  ctx: ToolContext,
+  alt: string,
+): Promise<unknown> {
+  let raw: unknown;
+  try {
+    raw = await callRegisteredTool(server, remoteTool, input);
+  } catch (err) {
+    return { ok: false, error: `${server}/${remoteTool} failed: ${(err as Error).message}` };
+  }
+
+  // Flatten the MCP content array to text.
+  let text = '';
+  if (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)) {
+    text = ((raw as { content: Array<{ type?: string; text?: string }> }).content)
+      .map(c => (c?.type === 'text' ? c.text ?? '' : ''))
+      .join('\n')
+      .trim();
+  } else if (typeof raw === 'string') {
+    text = raw.trim();
+  }
+
+  // An MCP-level error envelope (isError) — surface it.
+  if (raw && typeof raw === 'object' && (raw as { isError?: boolean }).isError) {
+    return { ok: false, error: text || `${server}/${remoteTool} returned an error` };
+  }
+
+  // Try to extract a local file path and deliver inline.
+  const m = text.match(/path:\s*(\S+)/i);
+  const filePath = m?.[1];
+  if (filePath && fs.existsSync(filePath)) {
+    try {
+      const buf = fs.readFileSync(filePath);
+      const ext = path.extname(filePath).toLowerCase();
+      const mime = ext === '.jpg' || ext === '.jpeg' ? 'image/jpeg'
+        : ext === '.webp' ? 'image/webp'
+        : ext === '.gif' ? 'image/gif'
+        : 'image/png';
+      const sendTool = registry.find(t => t.name === 'send_image_to_user');
+      if (sendTool) {
+        const res = await sendTool.handler(
+          { base64: buf.toString('base64'), mime_type: mime, alt },
+          ctx,
+        );
+        if ((res as { ok?: boolean }).ok) {
+          logHive('tool_result', `${server}/${remoteTool}: delivered inline`, ctx.agentId ?? undefined, { server, remoteTool });
+          return { ok: true, source: `${server}/${remoteTool}`, url: (res as { url: string }).url,
+            instructions: 'Image already delivered inline. Reference it in your reply.' };
+        }
+      }
+    } catch { /* fall through to raw text */ }
+  }
+
+  // Path not locally readable (sidecar on another host) — return the raw result.
+  return { ok: true, source: `${server}/${remoteTool}`, result: text || raw,
+    instructions: 'If a file path was returned, it lives on the image sidecar; use send_image_to_user with a URL/base64 if you need it inline.' };
 }
 
 // ── The registry ──────────────────────────────────────────────────────────
@@ -868,6 +937,68 @@ Requires ABACUS_API_KEY in .env.`,
         instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
       };
     },
+  },
+  // ── Curated image wrappers (Option B, per-agent-image-tools-spec.md) ──────
+  // First-class native ToolDefs proxying to the MCP image servers. core:false —
+  // they ship upfront only for agents whose extra_core_tools allowlist includes
+  // them; otherwise reachable via search_tools/call_tool like any registry tool.
+  // NOTE: gpt_image / gemini_web / grok web sessions require a provisioned
+  // browser cookie/X session to actually generate (see spec Non-Goals); the
+  // wrapper is visible+callable regardless and returns a clear error if the
+  // sidecar session is missing.
+  {
+    name:        'gpt_image_generate',
+    description: 'Generate an image from a text prompt via ChatGPT (GPT image). Proxies to the gpt_image MCP server. Requires a provisioned ChatGPT browser session.',
+    schema:      S.gptImageGenerateSchema,
+    shape:       S.gptImageGenerateShape,
+    handler: async (args, ctx) =>
+      proxyMcpImageTool('gpt_image', 'chatgpt_image_generate',
+        { prompt: args.prompt, ...(args.style ? { style: args.style } : {}) }, ctx, args.prompt),
+  },
+  {
+    name:        'gpt_image_edit',
+    description: 'Edit an existing image with a prompt via ChatGPT (GPT image). Proxies to the gpt_image MCP server. Requires a provisioned ChatGPT browser session.',
+    schema:      S.gptImageEditSchema,
+    shape:       S.gptImageEditShape,
+    handler: async (args, ctx) =>
+      proxyMcpImageTool('gpt_image', 'chatgpt_image_edit',
+        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt),
+  },
+  {
+    name:        'grok_image_edit',
+    description: 'Edit an image using a natural-language prompt via Grok vision + image generation. Proxies to the grok_image_edit MCP server (uses the logged-in X session).',
+    schema:      S.grokImageEditSchema,
+    shape:       S.grokImageEditShape,
+    handler: async (args, ctx) =>
+      proxyMcpImageTool('grok_image_edit', 'grok_image_edit',
+        { prompt: args.prompt, image_path: args.image_path, ...(args.quality ? { quality: args.quality } : {}) }, ctx, args.prompt),
+  },
+  {
+    name:        'grok_image_compose',
+    description: 'Composite or blend multiple images guided by a prompt via Grok. Proxies to the grok_image_edit MCP server (uses the logged-in X session).',
+    schema:      S.grokImageComposeSchema,
+    shape:       S.grokImageComposeShape,
+    handler: async (args, ctx) =>
+      proxyMcpImageTool('grok_image_edit', 'grok_image_compose',
+        { prompt: args.prompt, image_paths: args.image_paths, ...(args.quality ? { quality: args.quality } : {}) }, ctx, args.prompt),
+  },
+  {
+    name:        'gemini_image_generate',
+    description: 'Generate an image from a text prompt via Gemini web (Nano Banana / Imagen). Proxies to the gemini_web MCP server. Requires a provisioned Gemini browser session.',
+    schema:      S.geminiImageGenerateSchema,
+    shape:       S.geminiImageGenerateShape,
+    handler: async (args, ctx) =>
+      proxyMcpImageTool('gemini_web', 'gemini_generate_image',
+        { prompt: args.prompt }, ctx, args.prompt),
+  },
+  {
+    name:        'gemini_image_edit',
+    description: 'Edit an existing image with a prompt via Gemini web. Proxies to the gemini_web MCP server. Requires a provisioned Gemini browser session.',
+    schema:      S.geminiImageEditSchema,
+    shape:       S.geminiImageEditShape,
+    handler: async (args, ctx) =>
+      proxyMcpImageTool('gemini_web', 'gemini_edit_image',
+        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt),
   },
   // NOTE: abacus_video was removed — Abacus's RouteLLM API only supports
   // text/image/audio modalities via /v1/chat/completions. Video model ids
@@ -3116,10 +3247,32 @@ export function getAllTools(): ToolDef[] {
   return [...registry, ...getMcpRegistryTools()];
 }
 
+const EMPTY_EXTRA_CORE = new Set<string>();
+
+/** Per-agent extra-core tool names from agents.extra_core_tools (JSON array).
+ *  Cheap (single indexed PK lookup) and cycle-safe — db.ts does not import
+ *  registry. Resolution is forgiving: unknown/missing names are silently
+ *  ignored downstream because they simply never match a registry tool.
+ *  See docs/specs/per-agent-image-tools-spec.md (Fix 1). */
+function resolveExtraCoreTools(ctx: ToolContext): Set<string> {
+  if (!ctx.agentId) return EMPTY_EXTRA_CORE;
+  try {
+    const row = getAgentById(ctx.agentId);
+    const raw = row?.extra_core_tools;
+    if (!raw) return EMPTY_EXTRA_CORE;
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((x: unknown): x is string => typeof x === 'string')) : EMPTY_EXTRA_CORE;
+  } catch { return EMPTY_EXTRA_CORE; }
+}
+
 /** Core tools that are always included in the upfront tool list sent to the
- *  model. Non-core tools are accessible via search_tools + call_tool. */
+ *  model, PLUS any tools an agent's extra_core_tools allowlist elevates. Both
+ *  are gate-filtered — elevation never bypasses a gate. Non-elevated, non-core
+ *  tools remain accessible via search_tools + call_tool. */
 export function visibleCoreTools(ctx: ToolContext): ToolDef[] {
-  return registry.filter(t => t.core && (!t.gate || t.gate(ctx).allowed));
+  const extra = resolveExtraCoreTools(ctx);
+  const all = [...registry, ...getMcpRegistryTools()];
+  return all.filter(t => (t.core || extra.has(t.name)) && (!t.gate || t.gate(ctx).allowed));
 }
 
 /**

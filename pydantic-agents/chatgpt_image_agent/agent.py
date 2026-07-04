@@ -34,6 +34,10 @@ HEADLESS   = os.getenv("CHATGPT_HEADLESS", "true").lower() != "false"
 _AGENT_DIR  = os.path.dirname(os.path.abspath(__file__))
 PROFILE_DIR = os.getenv("CHATGPT_PROFILE_DIR") or os.path.join(_AGENT_DIR, "profile")
 OUTPUT_DIR  = os.getenv("CHATGPT_IMAGE_OUTPUT_DIR") or os.path.join(_AGENT_DIR, "outputs")
+# Playwright storage_state written by the AI Cookie Sync extension; refreshed
+# into the live browser context before every generate (ChatGPT rotates its
+# session-token, and the cached persistent context otherwise keeps stale cookies).
+STORAGE_STATE_PATH = os.getenv("CHATGPT_STORAGE_STATE") or "/root/.chatgpt/storage_state.json"
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(PROFILE_DIR, exist_ok=True)
@@ -101,6 +105,34 @@ async def _get_gen_context() -> tuple[Playwright, BrowserContext]:
     return _gen_playwright, _gen_context  # type: ignore[return-value]
 
 
+async def _refresh_cookies(ctx: BrowserContext) -> int:
+    """Reload the freshest synced cookies into ctx before generating.
+
+    The persistent profile accumulates stale/rotated cookies across runs (and the
+    gen context is cached for the process lifetime). A stale, non-chunked
+    ``__Secure-next-auth.session-token`` left behind makes ChatGPT's client render
+    the logged-out shell (the ``modal-no-auth-login`` overlay that intercepts the
+    Send click) even when the chunked tokens are valid. Clearing first, then adding
+    only the freshly-synced cookies, keeps the session authenticated. No-op (returns
+    -1) if the sync file is absent, so manually-set-up profiles still work.
+    """
+    if not os.path.exists(STORAGE_STATE_PATH):
+        return -1
+    try:
+        import json as _json
+        data = _json.loads(Path(STORAGE_STATE_PATH).read_text())
+        cookies = data.get("cookies") if isinstance(data, dict) else None
+        if not cookies:
+            return -1
+        await ctx.clear_cookies()
+        await ctx.add_cookies(cookies)
+        return len(cookies)
+    except Exception:
+        # Never block a generation on a cookie-refresh hiccup — fall back to
+        # whatever cookies the context already holds.
+        return -1
+
+
 async def _get_or_open_page(context: BrowserContext) -> Page:
     if context.pages:
         return context.pages[0]
@@ -115,7 +147,10 @@ async def _ensure_chatgpt_ready(page: Page) -> None:
     if on_chatgpt:
         try:
             await page.wait_for_selector("#prompt-textarea:not([disabled])", timeout=10_000)
+            await _await_auth_ready(page)
             return
+        except RuntimeError:
+            raise
         except Exception:
             pass
     # Not on ChatGPT or textarea unavailable — open a fresh chat
@@ -123,6 +158,36 @@ async def _ensure_chatgpt_ready(page: Page) -> None:
     if "auth" in page.url or "login" in page.url:
         raise RuntimeError("session_expired")
     await page.wait_for_selector("#prompt-textarea", timeout=30_000)
+    await _await_auth_ready(page)
+
+
+async def _await_auth_ready(page: Page) -> None:
+    """Wait out ChatGPT's logged-out shell modal.
+
+    ChatGPT serves a logged-out HTML shell containing a ``modal-no-auth-login``
+    overlay, then client JS removes it once it confirms the session. The overlay
+    intercepts pointer events, so clicking Send before it clears times out. If
+    cookies are valid the modal detaches within a few seconds; if it lingers the
+    session is not authenticated."""
+    try:
+        modal = await page.query_selector('[data-testid="modal-no-auth-login"]')
+    except Exception:
+        modal = None
+    if not modal:
+        return
+    # The page may have hydrated against pre-refresh cookies — reload once so the
+    # freshly-injected session-token is applied, then wait for the modal to clear.
+    try:
+        await page.reload(wait_until="domcontentloaded")
+        await page.wait_for_selector("#prompt-textarea", timeout=30_000)
+    except Exception:
+        pass
+    try:
+        await page.wait_for_selector(
+            '[data-testid="modal-no-auth-login"]', state="detached", timeout=15_000
+        )
+    except Exception:
+        raise RuntimeError("session_expired")
 
 
 async def _submit_prompt(page: Page, text: str) -> None:
@@ -313,6 +378,7 @@ async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
     async with _gen_lock:
         try:
             _, ctx = await _get_gen_context()
+            await _refresh_cookies(ctx)
             page = await _get_or_open_page(ctx)
             try:
                 await _ensure_chatgpt_ready(page)
@@ -353,6 +419,7 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
     async with _gen_lock:
         try:
             _, ctx = await _get_gen_context()
+            await _refresh_cookies(ctx)
             page = await _get_or_open_page(ctx)
             try:
                 await _ensure_chatgpt_ready(page)
@@ -486,6 +553,9 @@ async def chatgpt_load_storage_state(
     ctx: Optional[BrowserContext] = None
     try:
         pw, ctx = await _launch_context(headless=True)
+        # Clear first so a stale/rotated session-token left in the profile can't
+        # shadow the freshly-synced one (that mismatch renders the logged-out shell).
+        await ctx.clear_cookies()
         await ctx.add_cookies(cookies)
         await ctx.close()
         await pw.stop()

@@ -319,8 +319,12 @@ const ChatMode = () => {
   const [sessions,     setSessions]     = useState([]);
   const [status,       setStatus]       = useState(null);
   const [skills,       setSkills]       = useState([]);
-  const [activeSession,setActiveSession]= useState(null);
-  const [activeAgent,  setActiveAgent]  = useState(null);
+  const [activeSession,setActiveSession]= useState(() => {
+    try { return localStorage.getItem('nclaw-active-session') || null; } catch { return null; }
+  });
+  const [activeAgent,  setActiveAgent]  = useState(() => {
+    try { return localStorage.getItem('nclaw-active-agent') || null; } catch { return null; }
+  });
   const [messages,     setMessages]     = useState([]);
   const [streaming,    setStreaming]     = useState(false);
   const [draft,        setDraft]        = useState('');
@@ -345,6 +349,13 @@ const ChatMode = () => {
   // they scroll up to read history. See page-chat.jsx for the same pattern.
   const stickRef     = useRef(true);
   const bgPollRef    = useRef(null);   // cleanup fn for the active background-run poll
+  // ── PWA reconnect plumbing ────────────────────────────────────────────────
+  // The OS suspends a backgrounded PWA/tab, silently severing the in-flight SSE
+  // fetch. These refs let a foreground `visibilitychange` handler (defined in an
+  // effect with [] deps → stale closures) read live state and re-attach.
+  const streamingRef     = useRef(false);
+  const activeSessionRef = useRef(activeSession);
+  const reattachRef      = useRef(null);
 
   // ── Background-run poll ──────────────────────────────────────────────────
   // Mirrors page-chat.jsx startBackgroundPoll. Polls /api/runs/:id every 3–10s,
@@ -385,7 +396,8 @@ const ChatMode = () => {
         delay     = Math.min(delay + 1000, 10000);
         pollTimer = setTimeout(poll, delay);
       } else {
-        // Terminal — reload canonical session history.
+        // Terminal — reload canonical session history and release the composer.
+        setStreaming(false);
         const byId = Object.fromEntries(agents.map(a => [a.id, a.name]));
         api(`/api/sessions/${sessionId}/messages`)
           .then(rows => { if (!cancelled) setMessages(mapRows(rows, byId)); })
@@ -400,6 +412,49 @@ const ChatMode = () => {
     };
   };
 
+  // ── Persist session/agent + mirror live state into refs ───────────────────
+  // Restoring activeSession on mount is what keeps a refresh IN the conversation
+  // instead of bouncing to the home / new-chat screen.
+  useEffect(() => {
+    activeSessionRef.current = activeSession;
+    try {
+      if (activeSession) localStorage.setItem('nclaw-active-session', activeSession);
+      else localStorage.removeItem('nclaw-active-session');
+    } catch {}
+  }, [activeSession]);
+  useEffect(() => {
+    try { if (activeAgent) localStorage.setItem('nclaw-active-agent', activeAgent); } catch {}
+  }, [activeAgent]);
+  useEffect(() => { streamingRef.current = streaming; }, [streaming]);
+
+  // ── PWA foreground reconnect ──────────────────────────────────────────────
+  // A suspended PWA/tab usually has its SSE socket killed WITHOUT the fetch
+  // reader erroring — it just hangs, so send()'s own end-of-stream recovery
+  // never runs and the reply looks frozen. On a real hidden→visible transition
+  // (or bfcache restore) during an in-flight turn, tear down the dead reader and
+  // re-attach to the still-running server run via the poll rescue.
+  useEffect(() => {
+    let hiddenAt = 0;
+    const kick = () => {
+      try { abortRef.current?.abort(); } catch {}
+      setTimeout(() => { if (reattachRef.current) reattachRef.current(); }, 200);
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') { hiddenAt = Date.now(); return; }
+      if (!streamingRef.current) { hiddenAt = 0; return; }
+      if (!hiddenAt) return;             // only after a genuine background stint
+      hiddenAt = 0;
+      kick();
+    };
+    const onPageShow = (e) => { if (e && e.persisted && streamingRef.current) kick(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pageshow', onPageShow);
+    };
+  }, []);
+
   // ── Bootstrap ───────────────────────────────────────────────────────────
   useEffect(() => {
     if (!TOKEN) return;
@@ -408,7 +463,8 @@ const ChatMode = () => {
         const active = (ags || []).filter(a => a.status === 'active');
         setAgents(active);
         const def = active.find(a => a.name === 'A.S.A.G.I') || active.find(a => a.name === 'Alfred') || active[0];
-        setActiveAgent(def?.id || null);
+        // Preserve a restored agent selection; only fall back to the default when none.
+        setActiveAgent(prev => prev || def?.id || null);
         setSessions(sess || []);
         setSkills((sk || []).filter(s => s.name));
         setStatus(st || null);
@@ -799,6 +855,52 @@ const ChatMode = () => {
       body: JSON.stringify({ sessionId: activeSession }),
     }).catch(() => {});
   };
+
+  // ── Re-attach to a still-running run (foreground reconnect) ───────────────
+  // Does NOT depend on the dead fetch reader — it queries /api/runs and rides the
+  // existing poll rescue. The server keeps the run alive on disconnect (detachRun)
+  // and accumulates partial_output, so we resume straight from the DB. Assigned to
+  // reattachRef every render so the []-deps visibility effect always calls fresh.
+  const reattachLiveRun = async () => {
+    const sid = activeSessionRef.current;
+    if (!sid) { setStreaming(false); return; }
+    let run = null;
+    try {
+      const runs = await api('/api/runs?session=' + sid + '&limit=1').catch(() => []);
+      run = (runs || [])[0];
+    } catch { return; }
+    const byId = Object.fromEntries(agents.map(a => [a.id, a.name]));
+    if (run && ['running', 'detached', 'paused'].includes(run.status)) {
+      let bubbleIdx = liveRef.current;
+      setMessages(m => {
+        if (bubbleIdx == null || bubbleIdx < 0 || !m[bubbleIdx] || m[bubbleIdx].kind !== 'agent') {
+          bubbleIdx = m.length;
+          liveRef.current = bubbleIdx;
+          return [...m, {
+            kind: 'agent', agent: run.agent_name || byId[run.agent_id] || 'agent', model: '',
+            t: nowTime(), body: run.partial_output || '', streaming: true,
+            activity: run.current_activity || 'reconnecting…',
+            activityLog: [{ label: 'reconnecting to your reply…', done: false }],
+          }];
+        }
+        return m.map((msg, i) => i !== bubbleIdx ? msg : {
+          ...msg, streaming: true,
+          activity: run.current_activity || msg.activity || 'reconnecting…',
+        });
+      });
+      setStreaming(true);
+      startBackgroundPoll(run, bubbleIdx, sid);
+    } else {
+      // Run already finished while we were away — pull canonical history so the
+      // final answer appears, and release the composer.
+      setStreaming(false);
+      liveRef.current = null;
+      api('/api/sessions/' + sid + '/messages')
+        .then(rows => setMessages(mapRows(rows, byId)))
+        .catch(() => {});
+    }
+  };
+  reattachRef.current = reattachLiveRun;
 
   // ── No token guard ───────────────────────────────────────────────────────
   if (!TOKEN) return (

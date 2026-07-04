@@ -643,6 +643,11 @@ function runMigrations(database: Database.Database): void {
     // pipeline, 'voidai' = legacy gpt-4o escape hatch. Idempotent via the
     // try/catch loop below (same pattern as vision_mode).
     'ALTER TABLE agents ADD COLUMN vision_provider TEXT',
+    // per-agent tool elevation: JSON array of tool names to surface upfront
+    // ("core") for this agent, on top of the global core set. NULL/empty =
+    // default behavior. See docs/specs/per-agent-image-tools-spec.md (Fix 3).
+    // Idempotent via the try/catch loop below (same pattern as vision_provider).
+    'ALTER TABLE agents ADD COLUMN extra_core_tools TEXT',
 
     // v1.8: per-agent voice (TTS). When tts_enabled=1, the dashboard exposes a
     // speaker button on the agent's messages and the Discord bot can attach a
@@ -1842,6 +1847,7 @@ export interface AgentRecord {
   composio_token_budget:   number | null; // per-agent cap; null = env COMPOSIO_MAX_TOOLS (40)
   vision_mode:         string;            // 'auto' | 'native' | 'preprocess'
   vision_provider:     string | null;     // null=inherit global VISION_PROVIDER; 'openrouter'|'hermes'
+  extra_core_tools:    string | null;     // JSON array of tool names elevated to this agent's upfront list; null=none
   mcp_server_id:       string | null;
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
@@ -2336,6 +2342,7 @@ export function updateAgentRecord(
     skills?: string[];
     vision_mode?: string;
     vision_provider?: string | null;
+    extra_core_tools?: string[] | string | null;
     composio_enabled?:  boolean;
     composio_user_id?:  string | null;
     composio_toolkits?:       string[] | null;
@@ -2375,6 +2382,19 @@ export function updateAgentRecord(
     const allowed = ['openrouter', 'hermes'];
     const v = fields.vision_provider && allowed.includes(fields.vision_provider) ? fields.vision_provider : null;
     sets.push('vision_provider = ?'); params.push(v);
+  }
+  if (fields.extra_core_tools !== undefined) {
+    // Write-time: validate SHAPE only (array of strings) → store JSON, else NULL.
+    // Names are NOT validated against the registry here because the MCP tool list
+    // is dynamic; unknown names are ignored harmlessly at resolution time.
+    let arr: string[] | null = null;
+    const v = fields.extra_core_tools;
+    if (Array.isArray(v)) {
+      arr = v.filter((x): x is string => typeof x === 'string');
+    } else if (typeof v === 'string' && v.trim()) {
+      try { const p = JSON.parse(v); if (Array.isArray(p)) arr = p.filter((x: unknown): x is string => typeof x === 'string'); } catch { arr = null; }
+    }
+    sets.push('extra_core_tools = ?'); params.push(arr && arr.length ? JSON.stringify(arr) : null);
   }
   if (fields.composio_enabled  !== undefined) { sets.push('composio_enabled = ?');  params.push(fields.composio_enabled ? 1 : 0); }
   if (fields.composio_user_id  !== undefined) { sets.push('composio_user_id = ?');  params.push(fields.composio_user_id); }

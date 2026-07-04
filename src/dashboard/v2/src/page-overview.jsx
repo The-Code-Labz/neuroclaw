@@ -190,7 +190,7 @@ const Overview = () => {
           <div style={{ maxHeight: 240, overflow: 'auto' }}>
             {(HIVE_EVENTS || []).slice(0, 8).map((e, i) => (
               <div key={i} style={{ padding: '8px 14px', borderBottom: '1px dashed rgba(0,183,255,0.06)', display: 'grid', gridTemplateColumns: '60px 1fr', gap: 8, alignItems: 'flex-start' }}>
-                <span className="mono muted" style={{ fontSize: 10 }}>{e.t.slice(0, 5)}</span>
+                <span className="mono muted" style={{ fontSize: 10 }}>{(e.t || '').slice(0, 5)}</span>
                 <div>
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 2 }}>
                     <span className={`tag ${e.tone === 'blue' ? 'blue' : e.tone === 'cyan' ? 'cyan' : e.tone === 'violet' ? 'violet' : e.tone === 'amber' ? 'amber' : e.tone === 'red' ? 'red' : 'green'}`} style={{ fontSize: 9, padding: '1px 6px' }}>{e.action}</span>

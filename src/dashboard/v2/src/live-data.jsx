@@ -864,7 +864,7 @@ window.NC_LIVE = {
       applyResults({ tasks: msg.tasks });
       emitTick({ keys: ['tasks', 'agents'] });
     } else if (msg.type === 'hive_event') {
-      if (msg.event) window.NC_DATA.HIVE_EVENTS = [msg.event, ...(window.NC_DATA.HIVE_EVENTS || [])].slice(0, 120);
+      if (msg.event) window.NC_DATA.HIVE_EVENTS = [mapHiveEvent(msg.event), ...(window.NC_DATA.HIVE_EVENTS || [])].slice(0, 120);
       emitTick({ keys: ['hive'] });
     } else if (msg.type === 'notification') {
       if (msg.notification) {
