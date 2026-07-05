@@ -474,6 +474,30 @@ function initSchema(database: Database.Database): void {
       created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
       updated_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
+
+    -- Agent-generated image archive. The image BYTES live in the Supabase
+    -- 'agent-images' private bucket (durable, off-box); this table is the
+    -- queryable metadata index that powers the gallery. One row per image an
+    -- agent's generation tool produced, with the ORIGINAL prompt. created_at
+    -- is epoch ms. storage_path is the object key within the bucket.
+    CREATE TABLE IF NOT EXISTS agent_images (
+      id           TEXT PRIMARY KEY,
+      bucket       TEXT NOT NULL DEFAULT 'agent-images',
+      storage_path TEXT NOT NULL,
+      prompt       TEXT NOT NULL DEFAULT '',
+      alt          TEXT NOT NULL DEFAULT '',
+      caption      TEXT,
+      source_tool  TEXT NOT NULL DEFAULT '',
+      agent_id     TEXT,
+      agent_name   TEXT NOT NULL DEFAULT '',
+      session_id   TEXT,
+      run_id       TEXT,
+      mime         TEXT NOT NULL DEFAULT 'image/png',
+      bytes        INTEGER NOT NULL DEFAULT 0,
+      created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_images_created ON agent_images(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_images_agent   ON agent_images(agent_id);
   `);
   // Durable chat-document attachments (PDF/DOCX/EPUB/HTML uploaded via dashboard
   // or Discord). The attachment-registry keeps a hot in-memory cache, but this
@@ -3626,7 +3650,7 @@ export function createAgentUserMessage(input: {
     body: record.body,
     severity: record.kind as DashboardNotificationEvent['severity'],
     metadata: record.metadata ? JSON.parse(record.metadata) : undefined,
-    url: `/dashboard?token=${config.dashboard.token}#/comms`,
+    url: `/dashboard#/comms`,
   };
   notificationEvents.emit('new', event);
   return record;
@@ -3863,7 +3887,7 @@ export function createApproval(fields: {
     body: `Agent ${record.agent_name ?? 'system'} requests approval for \`${record.tool_name}\`.`,
     severity: 'warn',
     metadata: { toolInput: JSON.parse(record.tool_input) },
-    url: `/dashboard?token=${config.dashboard.token}#/approvals`,
+    url: `/dashboard#/approvals`,
   };
   notificationEvents.emit('new', event);
   return record;
@@ -4085,7 +4109,7 @@ export function createAnalystAlert(
     body: record.message,
     severity: record.severity,
     metadata: record.metadata ? JSON.parse(record.metadata) : undefined,
-    url: `/dashboard?token=${config.dashboard.token}#/comms`,
+    url: `/dashboard#/comms`,
   };
   notificationEvents.emit('new', event);
   return record;
@@ -5055,4 +5079,69 @@ export function sumSessionUploadBytes(sessionId: string): number {
 export function deleteSessionUploadsBySession(sessionId: string): number {
   const r = getDb().prepare('DELETE FROM session_uploads WHERE session_id = ?').run(sessionId);
   return r.changes ?? 0;
+}
+
+// ── Agent image archive (metadata index; bytes live in Supabase bucket) ───────
+
+export interface AgentImageRecord {
+  id:           string;
+  bucket:       string;
+  storage_path: string;
+  prompt:       string;
+  alt:          string;
+  caption:      string | null;
+  source_tool:  string;
+  agent_id:     string | null;
+  agent_name:   string;
+  session_id:   string | null;
+  run_id:       string | null;
+  mime:         string;
+  bytes:        number;
+  created_at:   number;
+}
+
+export function recordAgentImage(rec: Omit<AgentImageRecord, 'created_at'> & { created_at?: number }): void {
+  getDb().prepare(`
+    INSERT INTO agent_images
+      (id, bucket, storage_path, prompt, alt, caption, source_tool,
+       agent_id, agent_name, session_id, run_id, mime, bytes, created_at)
+    VALUES
+      (@id, @bucket, @storage_path, @prompt, @alt, @caption, @source_tool,
+       @agent_id, @agent_name, @session_id, @run_id, @mime, @bytes, @created_at)
+  `).run({
+    ...rec,
+    caption:    rec.caption ?? null,
+    agent_id:   rec.agent_id ?? null,
+    session_id: rec.session_id ?? null,
+    run_id:     rec.run_id ?? null,
+    created_at: rec.created_at ?? Date.now(),
+  });
+}
+
+export function listAgentImages(opts?: {
+  limit?: number; offset?: number; agentId?: string; sessionId?: string;
+}): AgentImageRecord[] {
+  const limit  = Math.min(Math.max(opts?.limit ?? 60, 1), 200);
+  const offset = Math.max(opts?.offset ?? 0, 0);
+  const where: string[] = [];
+  const params: Record<string, unknown> = { limit, offset };
+  if (opts?.agentId)   { where.push('agent_id = @agentId');     params.agentId = opts.agentId; }
+  if (opts?.sessionId) { where.push('session_id = @sessionId'); params.sessionId = opts.sessionId; }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  return getDb().prepare(`
+    SELECT * FROM agent_images
+    ${clause}
+    ORDER BY created_at DESC
+    LIMIT @limit OFFSET @offset
+  `).all(params) as AgentImageRecord[];
+}
+
+export function countAgentImages(opts?: { agentId?: string; sessionId?: string }): number {
+  const where: string[] = [];
+  const params: Record<string, unknown> = {};
+  if (opts?.agentId)   { where.push('agent_id = @agentId');     params.agentId = opts.agentId; }
+  if (opts?.sessionId) { where.push('session_id = @sessionId'); params.sessionId = opts.sessionId; }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const row = getDb().prepare(`SELECT COUNT(*) AS n FROM agent_images ${clause}`).get(params) as { n: number };
+  return row?.n ?? 0;
 }

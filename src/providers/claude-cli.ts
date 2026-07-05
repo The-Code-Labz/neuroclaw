@@ -62,6 +62,11 @@ export interface ClaudeCliOptions {
    */
   agentId?:      string | null;
   /**
+   * The active run id, threaded through to the in-process NeuroClaw MCP server
+   * so tool-call traces attach to their run in the Traces view.
+   */
+  runId?:        string | null;
+  /**
    * When true, skip mounting all MCP servers (NeuroClaw in-process, Composio,
    * and user-registered HTTP servers). Use for lightweight sub-agent calls
    * where 230+ tool definitions would overflow the API request or trigger
@@ -350,7 +355,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const mcpServers: Record<string, any> = {};
     if (!opts.noMcp && config.mcp.enabled) {
-      mcpServers.neuroclaw = createNeuroclawMcpServer({ agentId: opts.agentId ?? null, sessionId: opts.sessionId ?? null });
+      mcpServers.neuroclaw = createNeuroclawMcpServer({ agentId: opts.agentId ?? null, sessionId: opts.sessionId ?? null, runId: opts.runId ?? null });
     }
     // Composio: per-agent identity + optional toolkit allowlist. Both the
     // global API key AND the agent's composio_enabled flag must be set.

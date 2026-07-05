@@ -8,6 +8,7 @@ const NAV = [
     { id: 'agents',   label: 'Agents',          icon: 'agents' },
     { id: 'tasks',    label: 'Mission Control',  icon: 'tasks' },
     { id: 'studio',   label: 'Studio',          icon: 'canvas' },
+    { id: 'gallery',  label: 'Gallery',         icon: 'image' },
   ]},
   { group: 'MIND', items: [
     { id: 'memory',   label: 'Memory',          icon: 'memory' },

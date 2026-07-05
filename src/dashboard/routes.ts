@@ -89,6 +89,7 @@ import {
   type CronJob,
 } from '../db';
 import { getSkillTelemetry } from '../db';
+import { getGallery } from '../image/image-archive';
 import cron from 'node-cron';
 import { syncJob, executeJobNow, cronEvents } from '../system/cron-scheduler';
 import {
@@ -1095,6 +1096,28 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Sessions / Messages ──────────────────────────────────────────────────
   app.get('/api/sessions', (c) => {
     return c.json(getSessionsWithPreviews(100));
+  });
+
+  // Agent-image gallery — metadata index (SQLite) joined with fresh Supabase
+  // signed URLs. Bytes live in the private 'agent-images' bucket; the service
+  // key never leaves the backend. Inherits the global /api/* auth guard.
+  app.get('/api/gallery', async (c) => {
+    const limitQ   = c.req.query('limit');
+    const offsetQ  = c.req.query('offset');
+    const limit    = limitQ  ? parseInt(limitQ, 10)  : undefined;
+    const offset   = offsetQ ? parseInt(offsetQ, 10) : undefined;
+    const agentId  = c.req.query('agent')?.trim()   || undefined;
+    const sessionId = c.req.query('session')?.trim() || undefined;
+    try {
+      const data = await getGallery({
+        limit:  Number.isFinite(limit  as number) ? limit  : undefined,
+        offset: Number.isFinite(offset as number) ? offset : undefined,
+        agentId, sessionId,
+      });
+      return c.json({ ok: true, ...data });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), total: 0, items: [] }, 500);
+    }
   });
 
   app.get('/api/sessions/search', (c) => {

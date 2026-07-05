@@ -13,6 +13,7 @@ import { META_TOOL_NAMES, buildMetaChatCompletionTools, dispatchMetaTool } from 
 import type { ToolContext } from '../context';
 import { logger } from '../../utils/logger';
 import { logAnalytics } from '../../db';
+import { logToolCall } from '../../system/hive-mind';
 import { isRunSuperseded } from '../../system/run-ownership';
 
 export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
@@ -114,6 +115,11 @@ export async function dispatchOpenAiTool(
   if (ctx.sessionId && ctx.agentId && isRunSuperseded(ctx.sessionId, ctx.agentId)) {
     return JSON.stringify({ ok: false, error: 'This task was reassigned to another agent or closed. Stop working on it and do not call further tools.' });
   }
+
+  // Trace: record the direct (core) tool invocation. call_tool'd tools are
+  // logged inside handleCallTool (covering both planes at one point), and
+  // meta-tools already returned above — so this fires once per real direct call.
+  logToolCall(name, validation.data, ctx);
 
   try {
     const result = await tool.handler(validation.data, ctx);

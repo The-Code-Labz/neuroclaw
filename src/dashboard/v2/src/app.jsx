@@ -68,6 +68,7 @@ const PAGES = {
   agents:      { label: 'Agents',          cmp: lazyPage(() => import('./page-agents-hub.jsx'),   'AgentsHub')   }, // Agents · Comms · Hive Mind
   tasks:       { label: 'Mission Control', cmp: lazyPage(() => import('./page-tasks-hub.jsx'),    'TasksHub')    }, // Tasks · Automation
   studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · NeuroLab · Terminal · Neuro Room
+  gallery:     { label: 'Gallery',         cmp: lazyPage(() => import('./page-gallery.jsx'),      'Gallery')     }, // Agent-generated image archive
   // ── MIND ──
   memory:      { label: 'Memory',          cmp: lazyPage(() => import('./page-memory-hub.jsx'),   'MemoryHub')   }, // Memory · Vault · Dream
   // ── SYSTEM ──

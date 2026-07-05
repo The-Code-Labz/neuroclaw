@@ -14,13 +14,33 @@ const HIVE_NOISE_ACTIONS = new Set([
 
 /* Hive Mind (live-wired) */
 const HiveMind = () => {
-  const { HIVE_EVENTS } = window.NC_DATA;
-  const allEvents = HIVE_EVENTS || [];
   const [tab, setTab] = React.useState('timeline');
   const [filter, setFilter] = React.useState('ALL');
   const [search, setSearch] = React.useState('');
   const [paused, setPaused] = React.useState(false);
   const [showNoise, setShowNoise] = React.useState(false);
+
+  // Live re-render on hive ticks. NC_DATA.HIVE_EVENTS is already kept fresh by
+  // NC_LIVE (/api/state/stream → _applySSEEvent → emitTick({keys:['hive']})).
+  // The timeline previously destructured the array once at mount and never
+  // re-rendered — that was the "out of sync / slow to update" bug. We just need
+  // to repaint when a hive tick lands, honoring the Pause toggle.
+  const [, force] = React.useReducer(x => x + 1, 0);
+  const frozenRef = React.useRef(null);
+  React.useEffect(() => {
+    const onTick = (e) => {
+      if (paused) return;
+      const keys = e.detail && e.detail.keys;
+      if (!keys || keys.includes('hive')) force();
+    };
+    window.addEventListener('nc-data-tick', onTick);
+    return () => window.removeEventListener('nc-data-tick', onTick);
+  }, [paused]);
+
+  const liveEvents = window.NC_DATA.HIVE_EVENTS || [];
+  // When paused, hold the last snapshot so the stream visibly freezes.
+  if (!paused) frozenRef.current = liveEvents;
+  const allEvents = paused ? (frozenRef.current || liveEvents) : liveEvents;
 
   const events = showNoise ? allEvents : allEvents.filter(e => !HIVE_NOISE_ACTIONS.has(e.action));
 

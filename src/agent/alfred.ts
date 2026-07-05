@@ -1231,6 +1231,7 @@ async function chatStreamClaudeCli(
         sessionId,
         model,
         agentId,
+        runId:        activeRunId,
         gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
         execEnabled:  !!agentRecord?.exec_enabled,
         maxTurns:     null,   // unlimited — null/undefined both mean no cap

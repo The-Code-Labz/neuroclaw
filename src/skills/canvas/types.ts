@@ -50,6 +50,9 @@ export interface ToolTrace {
   args?:  Record<string, unknown>;
   ms?:    number;
   ok?:    boolean;
+  /** Character count of the produced output — surfaced on the end marker so the
+   *  activity log can show "✓ llm.complete · 34000ms · 12034 chars". */
+  chars?: number;
 }
 
 export interface Artifact {

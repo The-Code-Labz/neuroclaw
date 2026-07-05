@@ -167,6 +167,8 @@ export interface HiveEvent {
   summary:    string;
   metadata:   string | null;
   created_at: string;
+  run_id?:    string | null;
+  session_id?: string | null;
 }
 
 // Agent name cache to avoid repeated DB lookups during logHive
@@ -214,6 +216,8 @@ export function logHive(
         summary,
         metadata:   metadata !== undefined ? JSON.stringify(metadata) : null,
         created_at: new Date().toISOString(),
+        run_id:     runId ?? null,
+        session_id: sessionId ?? null,
       };
       pushToHiveRing(ev);
       hiveEvents.emit('event', ev);
@@ -221,6 +225,54 @@ export function logHive(
   } catch {
     // Never let hive logging crash the main flow
   }
+}
+
+// ── Per-turn tool trace (Phase 4) ────────────────────────────────────────────
+// Emits `tool_call` hive events from the shared tool-dispatch chokepoints so the
+// Traces panel shows what each agent actually did. Fire-and-forget and fully
+// guarded — a trace failure must NEVER break tool dispatch (the hottest path in
+// the system). run_id/session_id are threaded through so events attach to their
+// run in the Traces view; without them the event still lands on the live timeline.
+
+export interface ToolTraceCtx {
+  agentId?:   string | null;
+  runId?:     string | null;
+  sessionId?: string | null;
+}
+
+/**
+ * Defense-in-depth redaction of obviously secret-shaped tokens from a trace
+ * preview. Tool args normally never carry broker secrets (those are injected at
+ * execution time and are never model-visible), but a user could paste a key into
+ * a prompt-style arg — so scrub the common shapes before they hit the feed.
+ */
+function redactTracePreview(s: string): string {
+  return s
+    .replace(/\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|GOCSPX-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b/g, '‹redacted›')
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, '$1‹redacted›');
+}
+
+/**
+ * Emit a `tool_call` trace event for a single tool invocation. Serializes,
+ * secret-redacts, and truncates the args to keep the feed light. Never throws.
+ */
+export function logToolCall(name: string, args: unknown, ctx: ToolTraceCtx): void {
+  try {
+    let preview = '';
+    try {
+      const raw = typeof args === 'string' ? args : JSON.stringify(args ?? {});
+      preview = redactTracePreview(raw).slice(0, 240);
+    } catch { preview = '(unserializable)'; }
+    const summary = (preview ? `${name} ${preview}` : name).slice(0, 300);
+    logHive(
+      'tool_call',
+      summary,
+      ctx.agentId ?? undefined,
+      { tool: name, args: preview },
+      ctx.runId ?? undefined,
+      ctx.sessionId ?? undefined,
+    );
+  } catch { /* never break tool dispatch */ }
 }
 
 export function getHiveEvents(limit = 100): HiveEvent[] {

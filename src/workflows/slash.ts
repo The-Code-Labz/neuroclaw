@@ -10,6 +10,14 @@ import { executeWorkflow } from './executor';
 
 registerBuiltin('workflow', {
   description: 'Run and manage YAML workflows. Usage: /workflow <run|list|runs|approve|reject|resume> [args]',
+  options: [
+    {
+      name: 'command',
+      description: "e.g. 'run <name> [input]', 'list', 'runs [limit]', 'approve <run-id>', 'resume <run-id>'",
+      type: 'string',
+      required: true,
+    },
+  ],
   handler: async (ctx, args) => {
     const parts = args.trim().split(/\s+/);
     const sub = parts[0] ?? '';

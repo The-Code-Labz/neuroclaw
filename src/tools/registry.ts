@@ -70,9 +70,11 @@ import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
 import { generateVoidaiImage } from '../image/voidai-image';
+import { generateVoidaiGptImage } from '../image/voidai-gpt-image';
 import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
+import { archiveGeneratedImage } from '../image/image-archive';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
 import { callRegisteredTool } from '../mcp/mcp-registry';
 
@@ -275,12 +277,13 @@ async function proxyMcpImageTool(
         : 'image/png';
       const sendTool = registry.find(t => t.name === 'send_image_to_user');
       if (sendTool) {
-        const res = await sendTool.handler(
+        const res = await deliverAndArchive(
           { base64: buf.toString('base64'), mime_type: mime, alt },
           ctx,
+          { source: `mcp:${remoteTool}`, prompt: alt },
         );
         if ((res as { ok?: boolean }).ok) {
-          logHive('tool_result', `${server}/${remoteTool}: delivered inline`, ctx.agentId ?? undefined, { server, remoteTool });
+          logHive('tool_result', `${server}/${remoteTool}: delivered inline`, ctx.agentId ?? undefined, { server, remoteTool }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
           return { ok: true, source: `${server}/${remoteTool}`, url: (res as { url: string }).url,
             instructions: 'Image already delivered inline. Reference it in your reply.' };
         }
@@ -291,6 +294,40 @@ async function proxyMcpImageTool(
   // Path not locally readable (sidecar on another host) — return the raw result.
   return { ok: true, source: `${server}/${remoteTool}`, result: text || raw,
     instructions: 'If a file path was returned, it lives on the image sidecar; use send_image_to_user with a URL/base64 if you need it inline.' };
+}
+
+// ── Generated-image delivery + archive ──────────────────────────────────────
+// Every generation tool delegates its final display to send_image_to_user.
+// deliverAndArchive() wraps that delegation and, on success, fires a
+// fire-and-forget push of the image to the Supabase 'agent-images' bucket +
+// SQLite index (for the gallery). send_image_to_user itself stays untouched, so
+// direct agent calls (screenshots/passthroughs) are NOT archived — only images
+// a generation tool produced, carrying the ORIGINAL prompt.
+async function deliverAndArchive(
+  payload: Record<string, unknown>,
+  ctx:     ToolContext,
+  meta:    { source: string; prompt: string },
+): Promise<unknown> {
+  const sendTool = registry.find(t => t.name === 'send_image_to_user');
+  if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+  const res = await sendTool.handler(payload, ctx);
+  if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
+    const agentName = (ctx.agentId ? getAgentById(ctx.agentId)?.name : null) ?? ctx.agentId ?? 'agent';
+    void archiveGeneratedImage({
+      source:    meta.source,
+      prompt:    meta.prompt ?? '',
+      alt:       typeof payload.alt === 'string' ? payload.alt : '',
+      caption:   typeof payload.caption === 'string' ? payload.caption : null,
+      base64:    typeof payload.base64 === 'string' ? payload.base64 : null,
+      sourceUrl: typeof payload.url === 'string' ? payload.url : ((res as { url?: string }).url ?? null),
+      mime:      typeof payload.mime_type === 'string' ? payload.mime_type : null,
+      agentId:   ctx.agentId ?? null,
+      agentName,
+      sessionId: ctx.sessionId ?? null,
+      runId:     ctx.runId ?? null,
+    }).catch(() => { /* archive is best-effort; never affects delivery */ });
+  }
+  return res;
 }
 
 // ── The registry ──────────────────────────────────────────────────────────
@@ -677,9 +714,7 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
       }
 
       // Delegate display to send_image_to_user, forwarding ctx for SSE delivery and message persistence.
-      const sendTool = registry.find(t => t.name === 'send_image_to_user');
-      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
-      return sendTool.handler({ url: result.url, alt: prompt }, ctx);
+      return deliverAndArchive({ url: result.url, alt: prompt }, ctx, { source: 'generate_image', prompt });
     },
   },
   {
@@ -737,14 +772,12 @@ Requires VENICE_API_KEY in .env.`,
       }
 
       // Delegate display + Discord delivery to send_image_to_user.
-      const sendTool = registry.find(t => t.name === 'send_image_to_user');
-      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
-      return sendTool.handler({
+      return deliverAndArchive({
         base64:    imageB64,
         mime_type: 'image/png',
         alt:       args.alt ?? prompt,
         caption:   args.caption,
-      }, ctx);
+      }, ctx, { source: 'generate_image_venice', prompt });
     },
   },
   {
@@ -825,9 +858,7 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
       }
 
       // 5. Delegate display to send_image_to_user (SSE + persistence)
-      const sendTool = registry.find(t => t.name === 'send_image_to_user');
-      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found' };
-      return sendTool.handler({ base64, mime_type: mime, alt: prompt }, ctx);
+      return deliverAndArchive({ base64, mime_type: mime, alt: prompt }, ctx, { source: 'gemini_web_generate_image', prompt });
     },
   },
   {
@@ -871,7 +902,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
       }
 
       const audioUrl = `${config.dashboard.publicUrl}/api/audio/file/${filename}`;
-      logHive('tool_result', `generate_speech: ${ttsResult.buffer.length}B → ${filename}`, ctx.agentId ?? undefined, { bytes: ttsResult.buffer.length });
+      logHive('tool_result', `generate_speech: ${ttsResult.buffer.length}B → ${filename}`, ctx.agentId ?? undefined, { bytes: ttsResult.buffer.length }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
       return { ok: true, audio_url: audioUrl };
     },
   },
@@ -914,20 +945,18 @@ Requires ABACUS_API_KEY in .env.`,
         return { ok: false, error: (err as Error).message };
       }
 
-      const sendTool = registry.find(t => t.name === 'send_image_to_user');
-      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
-
       const delivered: string[] = [];
       for (const item of media.items) {
-        const res = await sendTool.handler(
+        const res = await deliverAndArchive(
           item.base64
             ? { base64: item.base64, mime_type: item.mime, alt: args.alt ?? prompt, caption: args.caption }
             : { url: item.url, mime_type: item.mime, alt: args.alt ?? prompt, caption: args.caption },
           ctx,
+          { source: 'abacus_image', prompt },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
-      logHive('tool_result', `abacus_image[${operation}] ${model}: ${delivered.length} img, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, operation, computePoints: media.computePoints });
+      logHive('tool_result', `abacus_image[${operation}] ${model}: ${delivered.length} img, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, operation, computePoints: media.computePoints }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
       if (delivered.length === 0) return { ok: false, error: 'Abacus produced media but delivery failed.' };
       return {
         ok: true,
@@ -974,9 +1003,6 @@ Requires VOIDAI_API_KEY in .env.`,
         return { ok: false, error: (err as Error).message };
       }
 
-      const sendTool = registry.find(t => t.name === 'send_image_to_user');
-      if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
-
       // Coerce the returned mime to the enum send_image_to_user accepts.
       const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
       const normalizeMime = (m: string): string => {
@@ -987,13 +1013,140 @@ Requires VOIDAI_API_KEY in .env.`,
 
       const delivered: string[] = [];
       for (const item of result.items) {
-        const res = await sendTool.handler(
+        const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
+          { source: 'voidai_image', prompt },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
-      logHive('tool_result', `voidai_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation });
+      logHive('tool_result', `voidai_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        operation,
+        urls: delivered,
+        usage: result.usage,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'voidai_gpt_image',
+    description: `Generate or edit an image via VoidAI's direct API using OpenAI's gpt-image models (default gpt-image-2) and display it inline in chat.
+
+operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL) and accepts an optional mask for inpainting.
+
+Direct API (OpenAI Images endpoints) — no browser or logged-in web session. gpt-image-2 has strong prompt adherence and legible text rendering but is slow (often 30-60s per image). Params: size (1024x1024 default, plus 1024x1536 / 1536x1024 / 512x512), model. For Gemini/Nano-Banana output use voidai_image instead. Images are posted inline (chat bubble + Discord).
+
+Requires VOIDAI_API_KEY in .env.`,
+    schema: S.voidaiGptImageSchema,
+    shape:  S.voidaiGptImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.voidai.apiKey) return { ok: false, error: 'VOIDAI_API_KEY is not configured. Set it in .env to use voidai_gpt_image.' };
+
+      const operation = args.operation ?? 'generate';
+      if (operation === 'edit' && !args.input_image?.trim()) {
+        return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
+      }
+
+      let result: Awaited<ReturnType<typeof generateVoidaiGptImage>>;
+      try {
+        result = await generateVoidaiGptImage({
+          operation,
+          prompt,
+          inputImage: args.input_image?.trim() || undefined,
+          mask:       args.mask?.trim() || undefined,
+          size:       args.size,
+          model:      args.model?.trim() || undefined,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'voidai_gpt_image', prompt },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `voidai_gpt_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        operation,
+        urls: delivered,
+        usage: result.usage,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'voidai_gemini_pro_image',
+    description: `Generate or edit an image via VoidAI's direct API using Gemini 3 Pro (gemini-3-pro-image) — the higher-fidelity Gemini image model — and display it inline in chat.
+
+operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).
+
+Direct API — no browser or logged-in web session. Gemini Pro has stronger prompt adherence and finer detail than Nano-Banana (voidai_image / gemini-3.1-flash-image) but is slower; prefer it for hero art, fine detail, or 2K/4K output, and use voidai_image for fast/general images. Params: aspect_ratio (default "1:1"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).
+
+Requires VOIDAI_API_KEY in .env.`,
+    schema: S.voidaiGeminiProImageSchema,
+    shape:  S.voidaiGeminiProImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.voidai.apiKey) return { ok: false, error: 'VOIDAI_API_KEY is not configured. Set it in .env to use voidai_gemini_pro_image.' };
+
+      const operation = args.operation ?? 'generate';
+      if (operation === 'edit' && !args.input_image?.trim()) {
+        return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
+      }
+
+      let result: Awaited<ReturnType<typeof generateVoidaiImage>>;
+      try {
+        result = await generateVoidaiImage({
+          operation,
+          prompt,
+          inputImage:  args.input_image?.trim() || undefined,
+          aspectRatio: args.aspect_ratio?.trim() || undefined,
+          resolution:  args.resolution,
+          model:       'gemini-3-pro-image',
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'voidai_gemini_pro_image', prompt },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `voidai_gemini_pro_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
       if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
       return {
         ok: true,
@@ -1101,7 +1254,7 @@ Requires ABACUS_API_KEY in .env.`,
       const item = media.items.find(i => i.mime.startsWith('audio/')) ?? media.items[0];
       if (!item?.base64 && !item?.url) return { ok: false, error: 'Abacus returned no audio.' };
       if (item.url) {
-        logHive('tool_result', `abacus_speech ${model}: url, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
+        logHive('tool_result', `abacus_speech ${model}: url, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
         return { ok: true, model, audio_url: item.url, compute_points_used: media.computePoints };
       }
 
@@ -1121,7 +1274,7 @@ Requires ABACUS_API_KEY in .env.`,
       const filename = `${randomUUID()}.${ext}`;
       fs.writeFileSync(path.join(tmpDir, filename), buf);
       const audioUrl = `${config.dashboard.publicUrl}/api/audio/file/${filename}`;
-      logHive('tool_result', `abacus_speech ${model}: ${media.computePoints} pts → ${filename}`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints });
+      logHive('tool_result', `abacus_speech ${model}: ${media.computePoints} pts → ${filename}`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
       return { ok: true, model, audio_url: audioUrl, compute_points_used: media.computePoints };
     },
   },

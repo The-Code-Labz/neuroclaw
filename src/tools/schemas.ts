@@ -552,6 +552,34 @@ export const voidaiImageShape = {
 };
 export const voidaiImageSchema = z.object(voidaiImageShape);
 
+// ── VoidAI gpt-image (OpenAI Images API) image tool ─────────────────────────
+export const voidaiGptImageShape = {
+  prompt:      z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:   z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
+  input_image: z.string().optional().describe('For edit: the source image as an https URL or a base64 data URL. Ignored for generate.'),
+  mask:        z.string().optional().describe('For edit: optional mask (https URL or base64 data URL). Transparent areas of the mask mark the region to change (inpaint). Ignored for generate.'),
+  size:        z.enum(['1024x1024', '1024x1536', '1536x1024', '512x512']).optional().describe('Output size. Default "1024x1024"; 1024x1536 (portrait) and 1536x1024 (landscape) also supported.'),
+  model:       z.string().optional().describe('VoidAI gpt-image model id. Default "gpt-image-2". Others: "gpt-image-1.5", "gpt-image-1".'),
+  alt:         z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:     z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const voidaiGptImageSchema = z.object(voidaiGptImageShape);
+
+// ── VoidAI Gemini Pro image tool (gemini-3-pro-image, higher fidelity) ───────
+// Thin dedicated peer of voidai_image that pins the higher-quality Gemini Pro
+// model, so it is a first-class registry citizen (discoverable to every agent)
+// rather than a model-override on voidai_image.
+export const voidaiGeminiProImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
+  input_image:  z.string().optional().describe('For edit: the source image as an https URL or a base64 data URL. Ignored for generate.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "2:3", "3:4". Default "1:1".'),
+  resolution:   z.enum(['STANDARD', '2K', '4K']).optional().describe('Output resolution. STANDARD≈1K (default), plus 2K and 4K. Gemini Pro is the right model for 2K/4K.'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const voidaiGeminiProImageSchema = z.object(voidaiGeminiProImageShape);
+
 // abacusVideoShape removed — Abacus RouteLLM has no video generation endpoint
 // (see note in registry.ts). Re-add if/when a real video API ships.
 

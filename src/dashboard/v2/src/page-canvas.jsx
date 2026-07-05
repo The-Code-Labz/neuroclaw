@@ -105,7 +105,7 @@ function activityLineFor(evt) {
     case 'tool.call':
       if (p.ok !== undefined) {
         return p.ok
-          ? { kind: 'ok',    text: `✓ ${p.name} · ${p.ms != null ? p.ms : 0}ms` }
+          ? { kind: 'ok',    text: `✓ ${p.name} · ${p.ms != null ? p.ms : 0}ms${p.chars ? ' · ' + p.chars.toLocaleString() + ' chars' : ''}` }
           : { kind: 'error', text: `✗ ${p.name} failed` };
       }
       return { kind: 'step', text: `▶ ${p.name}${p.args && p.args.model ? ' · model=' + p.args.model : ''}` };
@@ -113,8 +113,9 @@ function activityLineFor(evt) {
     case 'critique.result':  return { kind: 'ok',    text: 'critique scored' };
     case 'project.complete': return { kind: 'ok',    text: 'complete' };
     case 'error':            return { kind: 'error', text: '✗ ' + (p.message || 'unknown error') };
-    // 'chunk' (streaming tokens) and any future events fall through here and
-    // are intentionally skipped — pushActivity drops null lines.
+    // 'chunk' (streaming tokens) is intentionally skipped here — it would flood
+    // the log with one line per token. Chunks instead drive the live StreamMeter
+    // (char + elapsed counter). pushActivity drops null lines.
     default: return null;
   }
 }
@@ -547,6 +548,26 @@ const ActivityLog = ({ entries, open, onToggle }) => {
   );
 };
 
+// ─── Live stream meter ───────────────────────────────────────────────────
+// Shows a live char + elapsed readout while an LLM call is in flight, so the
+// long generation is never a silent "◐ GENERATING…" gap. Fed by `chunk` SSE
+// events (char count via a ref, no per-token re-render) and a 500ms ticker.
+const StreamMeter = ({ stream, chars }) => {
+  if (!stream) return null;
+  const elapsed = ((Date.now() - stream.startMs) / 1000).toFixed(1);
+  return (
+    <div className="nc-panel glow" style={{
+      padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 10,
+      border: '1px solid var(--accent)', background: 'rgba(0,183,255,0.06)',
+    }}>
+      <span className="mono nc-spin" style={{ color: 'var(--accent)', fontSize: 13 }}>◐</span>
+      <span className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>{stream.name}</span>
+      {chars > 0 && <span className="mono muted" style={{ fontSize: 11 }}>· {chars.toLocaleString()} chars</span>}
+      <span className="mono muted" style={{ fontSize: 11, marginLeft: 'auto' }}>{elapsed}s</span>
+    </div>
+  );
+};
+
 // ─── Main page ───────────────────────────────────────────────────────────
 const Canvas = () => {
   const [form, setForm] = React.useState({ brief: '', surface: 'web', audience: 'Investors', tone: 'Cinematic', scale: 'single' });
@@ -567,6 +588,18 @@ const Canvas = () => {
   const closeExpanded = React.useCallback(() => setExpanded(false), []);
   const [activity, setActivity] = React.useState([]);
   const [activityOpen, setActivityOpen] = React.useState(false);
+  // Live stream meter — { name, startMs } while an LLM call is in flight, else
+  // null. Char count is held in a ref (incremented per `chunk` with no
+  // re-render) and surfaced by a 500ms ticker so the readout stays smooth
+  // without thousands of setState calls.
+  const [stream, setStream] = React.useState(null);
+  const streamCharsRef = React.useRef(0);
+  const [, forceTick] = React.useReducer((x) => x + 1, 0);
+  React.useEffect(() => {
+    if (!stream) return;
+    const id = setInterval(forceTick, 500);
+    return () => clearInterval(id);
+  }, [stream]);
   const pushActivity = React.useCallback((evt) => {
     const line = activityLineFor(evt);
     if (!line) return;
@@ -602,6 +635,8 @@ const Canvas = () => {
     setStatus('discovery');
     setActivity([]);
     setActivityOpen(true);
+    setStream(null);
+    streamCharsRef.current = 0;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     try {
@@ -630,21 +665,37 @@ const Canvas = () => {
             break;
           case 'tool.call':
             setStatus('building');
+            if (evt.payload?.ok === undefined) {
+              // start marker — begin the live meter for this call
+              streamCharsRef.current = 0;
+              setStream({ name: evt.payload?.name || 'llm', startMs: Date.now() });
+            } else {
+              // end marker — stop the meter
+              setStream(null);
+            }
+            break;
+          case 'chunk':
+            // token delta — accumulate chars in the ref (no re-render); the
+            // 500ms ticker repaints the meter.
+            streamCharsRef.current += (evt.payload?.text?.length || 0);
             break;
           case 'artifact.emit':
             setArtifact(evt.payload);
             setStatus('critique');
+            setStream(null);
             break;
           case 'critique.result':
             setCritique(evt.payload);
             break;
           case 'project.complete':
             setStatus('complete');
+            setStream(null);
             loadProjects();
             break;
           case 'error':
             setErrors(e => [...e, evt.payload?.message || 'unknown error']);
             setStatus('error');
+            setStream(null);
             break;
         }
       }, ctrl.signal);
@@ -662,21 +713,35 @@ const Canvas = () => {
     setIterBusy(true);
     setChatLog(l => [...l, { role: 'user', text: instruction }]);
     setActivityOpen(true);
+    setStream(null);
+    streamCharsRef.current = 0;
     const ctrl = new AbortController();
     try {
       await streamCanvasPOST('/api/canvas/iterate', { artifactId: artifact.id, instruction }, (evt) => {
         pushActivity(evt);
-        if (evt.type === 'artifact.emit') {
+        if (evt.type === 'tool.call') {
+          if (evt.payload?.ok === undefined) {
+            streamCharsRef.current = 0;
+            setStream({ name: evt.payload?.name || 'llm', startMs: Date.now() });
+          } else {
+            setStream(null);
+          }
+        } else if (evt.type === 'chunk') {
+          streamCharsRef.current += (evt.payload?.text?.length || 0);
+        } else if (evt.type === 'artifact.emit') {
           setArtifact(evt.payload);
           setCritique(null);
+          setStream(null);
           setChatLog(l => [...l, { role: 'asia', text: 'Updated artifact.' }]);
         } else if (evt.type === 'error') {
+          setStream(null);
           setChatLog(l => [...l, { role: 'asia', text: 'error: ' + (evt.payload?.message || 'unknown') }]);
         }
       }, ctrl.signal);
     } catch (e) {
       setChatLog(l => [...l, { role: 'asia', text: 'error: ' + e.message }]);
     }
+    setStream(null);
     setIterBusy(false);
     loadProjects();
   }, [artifact, iterBusy, loadProjects, pushActivity]);
@@ -754,6 +819,7 @@ const Canvas = () => {
 
         {/* CENTER: artifact preview */}
         <div style={{ display: 'flex', flexDirection: 'column', minHeight: 540, gap: 12 }}>
+          <StreamMeter stream={stream} chars={streamCharsRef.current} />
           <ArtifactPreview artifact={artifact} expanded={expanded} onExpand={() => setExpanded(true)} />
           <div className="nc-panel" style={{ padding: 12 }}>
             <CritiqueRadar critique={critique} />
@@ -784,6 +850,8 @@ const Canvas = () => {
         @media (max-width: 1100px) {
           .canvas-grid { grid-template-columns: 1fr !important; }
         }
+        @keyframes nc-spin-kf { to { transform: rotate(360deg); } }
+        .nc-spin { display: inline-block; animation: nc-spin-kf 1s linear infinite; }
       `}</style>
     </div>
   );

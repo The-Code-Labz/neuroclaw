@@ -60,13 +60,27 @@ All agents are seeded on first startup (idempotent). System prompts are always k
 
 ## Quick Start
 
+### Fastest — one command
+
+```bash
+./setup.sh
+```
+
+`setup.sh` checks your Node version (>= 20), runs `npm install`, creates `.env`
+from the example, **auto-generates a strong `DASHBOARD_TOKEN`**, builds the
+dashboard, and prints how to start. Then add your `VOIDAI_API_KEY` to `.env`
+(the primary provider) and run `npm run dashboard`.
+
+### Manual
+
 ```bash
 # 1. Install dependencies
 npm install
 
 # 2. Configure environment
 cp .env.example .env
-# Edit .env — set VOIDAI_API_KEY and DASHBOARD_TOKEN
+# Edit .env — set VOIDAI_API_KEY and a strong DASHBOARD_TOKEN
+#   (generate one with:  openssl rand -hex 32)
 
 # 3a. CLI chat (Alfred, streaming)
 npm run dev:cli
@@ -76,9 +90,11 @@ npm run dashboard
 
 # 3c. Dashboard one-shot (no watch)
 npm run dashboard:once
-
-# Open: http://localhost:3141/dashboard?token=<your-token>
 ```
+
+Then open **http://localhost:3141/** and sign in with your `DASHBOARD_TOKEN`
+on the login page. The token is stored in a secure HttpOnly cookie — it never
+appears in the URL. (View your token any time with `grep DASHBOARD_TOKEN .env`.)
 
 ---
 

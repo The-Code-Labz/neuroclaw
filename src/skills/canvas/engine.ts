@@ -61,28 +61,30 @@ function canvasProvider(): string {
 }
 
 /**
- * Provider-aware text completion. Mirrors the resolveProviderClient() logic in
- * alfred.ts so canvas always routes to the same backend as Asia's agent.
+ * Provider-aware STREAMING text completion. Mirrors the resolveProviderClient()
+ * logic in alfred.ts so canvas always routes to the same backend as Asia's
+ * agent. Yields token deltas as they arrive — the generate()/iterate() loops
+ * re-emit these as `chunk` events so the UI shows live progress instead of a
+ * multi-minute silent gap.
  */
-async function callModelText(
+async function* streamModelText(
   messages: Array<{ role: 'system' | 'user'; content: string }>,
   opts: { temperature?: number; max_tokens?: number } = {},
-): Promise<string> {
+): AsyncIterable<string> {
   const model    = canvasModel();
   const provider = canvasProvider();
 
   if (provider === 'antigravity' || model.startsWith('antigravity/')) {
     const systemMsg = messages.find(m => m.role === 'system')?.content;
     const userParts = messages.filter(m => m.role === 'user').map(m => m.content);
-    let result = '';
     for await (const chunk of streamAntigravityChat({
       prompt:       userParts.join('\n\n'),
       systemPrompt: systemMsg,
       model,
     })) {
-      result += chunk;
+      yield chunk;
     }
-    return result;
+    return;
   }
 
   const clientMap: Record<string, () => import('openai').OpenAI> = {
@@ -101,13 +103,31 @@ async function callModelText(
     kimi:       getSubAgentKimiClient,
   };
   const client = (clientMap[provider] ?? getClient)();
-  const r = await client.chat.completions.create({
+  const stream = await client.chat.completions.create({
     model,
     temperature: opts.temperature ?? 0.65,
     max_tokens:  opts.max_tokens  ?? 16000,
     messages,
+    stream: true,
   });
-  return r.choices?.[0]?.message?.content || '';
+  for await (const part of stream) {
+    const delta = part.choices?.[0]?.delta?.content || '';
+    if (delta) yield delta;
+  }
+}
+
+/**
+ * Non-streaming convenience wrapper — accumulates the streamed deltas into a
+ * single string. Used by the critique path, which does not surface tokens to
+ * the UI.
+ */
+async function callModelText(
+  messages: Array<{ role: 'system' | 'user'; content: string }>,
+  opts: { temperature?: number; max_tokens?: number } = {},
+): Promise<string> {
+  let out = '';
+  for await (const delta of streamModelText(messages, opts)) out += delta;
+  return out;
 }
 
 const DISCOVERY_FORM: DiscoveryForm = {
@@ -196,18 +216,6 @@ function extractHtml(raw: string): string {
     s = `<!doctype html><html><head><meta charset="utf-8"><title>Artifact</title></head><body>${s}</body></html>`;
   }
   return s;
-}
-
-async function callModelForHtml(brief: DesignBrief, direction: Direction): Promise<string> {
-  const sys = systemPromptFor(brief, direction);
-  const raw = await callModelText(
-    [
-      { role: 'system', content: sys },
-      { role: 'user',   content: 'Design now. Return only the HTML document.' },
-    ],
-    { temperature: 0.65, max_tokens: 16000 },
-  );
-  return extractHtml(raw);
 }
 
 async function callModelForCritique(html: string, brief: DesignBrief, persona: 'asia' | 'lucius' | 'joker' = 'asia'): Promise<CritiqueResult> {
@@ -336,12 +344,26 @@ export async function* generate(
     payload: { name: 'llm.complete', args: { direction: direction.id, model: canvasModel() } },
   };
 
-  // Phase 4: actually generate.
+  // Phase 4: actually generate — stream tokens so the UI shows live progress
+  // instead of a multi-minute silent gap. Each delta is re-emitted as a `chunk`
+  // event; the client renders a live char + elapsed meter from these.
   let html = '';
   const t0 = Date.now();
   logger.info(`canvas/generate: llm.complete start — model=${canvasModel()}`);
   try {
-    html = await callModelForHtml(brief, direction);
+    const sys = systemPromptFor(brief, direction);
+    let raw = '';
+    for await (const delta of streamModelText(
+      [
+        { role: 'system', content: sys },
+        { role: 'user',   content: 'Design now. Return only the HTML document.' },
+      ],
+      { temperature: 0.65, max_tokens: 16000 },
+    )) {
+      raw += delta;
+      yield { type: 'chunk', payload: { text: delta } };
+    }
+    html = extractHtml(raw);
   } catch (err) {
     const msg = (err as Error).message;
     logger.warn('canvas/generate: model call failed', { err: msg });
@@ -350,8 +372,8 @@ export async function* generate(
   }
 
   const ms = Date.now() - t0;
-  logger.info(`canvas/generate: llm.complete ok — ${ms}ms`);
-  yield { type: 'tool.call', payload: { name: 'llm.complete', ms, ok: true } };
+  logger.info(`canvas/generate: llm.complete ok — ${ms}ms · ${html.length} chars`);
+  yield { type: 'tool.call', payload: { name: 'llm.complete', ms, ok: true, chars: html.length } };
 
   const artifact: Artifact = {
     id:        randomUUID(),
@@ -382,12 +404,19 @@ export async function* generate(
   }
   yield { type: 'todo.update', payload: todos };
 
+  // Critique is a blocking (non-streamed) call — bracket it with tool.call
+  // start/end markers so the activity log + stream meter show it's alive
+  // rather than a silent 5–15s gap.
+  yield { type: 'tool.call', payload: { name: 'llm.critique', args: { persona: 'asia' } } };
+  const tc = Date.now();
   try {
     const c = await callModelForCritique(html, brief, 'asia');
     setArtifactCritique(artifact.id, c);
+    yield { type: 'tool.call', payload: { name: 'llm.critique', ms: Date.now() - tc, ok: true } };
     yield { type: 'critique.result', payload: c };
     logger.info('canvas/generate: critique done');
   } catch (err) {
+    yield { type: 'tool.call', payload: { name: 'llm.critique', ms: Date.now() - tc, ok: false } };
     logger.warn('canvas/generate: critique failed', { err: (err as Error).message });
   }
 
@@ -458,13 +487,17 @@ export async function* iterate(
   const t0 = Date.now();
   let html = '';
   try {
-    const raw = await callModelText(
+    let raw = '';
+    for await (const delta of streamModelText(
       [
         { role: 'system', content: sys },
         { role: 'user',   content: `Existing artifact:\n${a.content}\n\nChange request:\n${instruction}\n\nReturn the full updated HTML.` },
       ],
       { temperature: 0.55, max_tokens: 16000 },
-    );
+    )) {
+      raw += delta;
+      yield { type: 'chunk', payload: { text: delta } };
+    }
     html = extractHtml(raw);
   } catch (err) {
     yield { type: 'error', payload: { message: `Iteration failed: ${(err as Error).message}` } };
@@ -472,7 +505,7 @@ export async function* iterate(
   }
 
   const ms = Date.now() - t0;
-  yield { type: 'tool.call', payload: { name: 'llm.iterate', ms, ok: true } };
+  yield { type: 'tool.call', payload: { name: 'llm.iterate', ms, ok: true, chars: html.length } };
   logger.info(`canvas/iterate: llm.iterate ok — ${ms}ms`);
 
   const next: Artifact = {

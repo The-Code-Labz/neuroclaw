@@ -1,6 +1,6 @@
 import { stopStream } from './stream-control';
 import { clearHistory } from '../agent/alfred';
-import { getDb, getAgentByName, updateSessionTitle, setSessionPinned, setSessionStatus, getSessionById } from '../db';
+import { getDb, getAgentByName, updateSessionTitle, setSessionPinned, setSessionStatus, getSessionById, setSessionChatMode } from '../db';
 
 export type Surface = 'cli' | 'dashboard' | 'discord';
 
@@ -11,9 +11,26 @@ export interface SlashContext {
   reply: (text: string) => void | Promise<void>;
 }
 
+export type SlashOptionType = 'string' | 'integer' | 'boolean';
+
+/**
+ * Declarative argument schema for a command. Surfaces that support native
+ * argument entry (Discord's `/` autocomplete popup) register these so the
+ * user gets typed, validated fields instead of a bare command name. The
+ * handler contract stays `(ctx, args: string)` — the surface reconstructs the
+ * raw args string from the option values via `reconstructArgs`.
+ */
+export interface SlashOption {
+  name: string;
+  description: string;
+  type: SlashOptionType;
+  required?: boolean;
+}
+
 interface SlashCommand {
   description: string;
   surfaces?: Surface[];
+  options?: SlashOption[];
   handler: (ctx: SlashContext, args: string) => void | Promise<void>;
 }
 
@@ -24,10 +41,38 @@ export function registerBuiltin(name: string, cmd: SlashCommand): void {
 }
 
 /** Returns commands available on the given surface (or all commands if no surface given). */
-export function getCommandCatalog(surface?: Surface): { name: string; description: string }[] {
+export function getCommandCatalog(
+  surface?: Surface,
+): { name: string; description: string; options?: SlashOption[] }[] {
   return Array.from(builtins.entries())
     .filter(([, cmd]) => !surface || !cmd.surfaces || cmd.surfaces.includes(surface))
-    .map(([name, cmd]) => ({ name, description: cmd.description }));
+    .map(([name, cmd]) => ({ name, description: cmd.description, options: cmd.options }));
+}
+
+/**
+ * Rebuild the raw args string a `(ctx, args)` handler expects from native
+ * option values (declared order). String/integer options contribute their
+ * value; boolean options are flag-like — they contribute their own NAME when
+ * true and nothing when false/absent (so `/pin off:true` → args `"off"`,
+ * matching the typed `/pin off` contract). Empty/absent values are skipped.
+ */
+export function reconstructArgs(
+  options: SlashOption[] | undefined,
+  get: (name: string) => string | number | boolean | null | undefined,
+): string {
+  if (!options || options.length === 0) return '';
+  const parts: string[] = [];
+  for (const opt of options) {
+    const v = get(opt.name);
+    if (v === null || v === undefined) continue;
+    if (opt.type === 'boolean') {
+      if (v === true) parts.push(opt.name);
+    } else {
+      const s = String(v).trim();
+      if (s) parts.push(s);
+    }
+  }
+  return parts.join(' ');
 }
 
 export function parseSlash(message: string): { name: string; args: string } | null {
@@ -155,6 +200,9 @@ registerBuiltin('agent', {
 
 registerBuiltin('rename', {
   description: 'Rename this session: /rename <new title>',
+  options: [
+    { name: 'title', description: 'New session title', type: 'string', required: true },
+  ],
   handler: async (ctx, args) => {
     const title = args.trim();
     if (!title) { await ctx.reply('// usage: /rename <new title>'); return; }
@@ -165,6 +213,9 @@ registerBuiltin('rename', {
 
 registerBuiltin('pin', {
   description: 'Pin (or /pin off) this session so it is never auto-cleaned',
+  options: [
+    { name: 'off', description: 'Set true to UNPIN this session', type: 'boolean', required: false },
+  ],
   handler: async (ctx, args) => {
     const off = args.trim().toLowerCase() === 'off';
     setSessionPinned(ctx.sessionId, !off);
@@ -174,9 +225,50 @@ registerBuiltin('pin', {
 
 registerBuiltin('archive', {
   description: 'Archive (or /archive off) this session',
+  options: [
+    { name: 'off', description: 'Set true to UNARCHIVE this session', type: 'boolean', required: false },
+  ],
   handler: async (ctx, args) => {
     const off = args.trim().toLowerCase() === 'off';
     setSessionStatus(ctx.sessionId, off ? 'active' : 'archived');
     await ctx.reply(off ? '// session unarchived' : '// session archived');
+  },
+});
+
+registerBuiltin('mode', {
+  description: 'Switch this session between chat mode (plain, no tools) and agent mode (full tools/skills); /mode alone shows current',
+  options: [
+    { name: 'mode', description: 'chat | agent | auto (auto clears the override to inherit the agent default)', type: 'string', required: false },
+  ],
+  handler: async (ctx, args) => {
+    const arg = args.trim().toLowerCase();
+    const sess = getSessionById(ctx.sessionId);
+    const cur = sess?.chat_mode; // null (inherit) | 0 (agent) | 1 (chat)
+
+    const describe = (v: number | null | undefined): string =>
+      v == null ? 'AUTO (inherit agent default)'
+        : v === 1 ? 'CHAT (plain completion — no tools/skills/MCP)'
+          : 'AGENT (full tools, skills & MCP)';
+
+    if (!arg) {
+      await ctx.reply(
+        `// current mode: ${describe(cur)}\n` +
+        `// usage: /mode chat  ·  /mode agent  ·  /mode auto`,
+      );
+      return;
+    }
+
+    if (arg === 'chat' || arg === 'plain') {
+      setSessionChatMode(ctx.sessionId, true);
+      await ctx.reply('// switched to CHAT mode — plain completion, no tools/skills/MCP');
+    } else if (arg === 'agent' || arg === 'full') {
+      setSessionChatMode(ctx.sessionId, false);
+      await ctx.reply('// switched to AGENT mode — full tools, skills & MCP');
+    } else if (arg === 'auto' || arg === 'default' || arg === 'clear' || arg === 'inherit') {
+      setSessionChatMode(ctx.sessionId, null);
+      await ctx.reply('// mode override cleared — now inheriting the agent default');
+    } else {
+      await ctx.reply(`// unknown mode '${arg}' — usage: /mode chat · /mode agent · /mode auto`);
+    }
   },
 });

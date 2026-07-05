@@ -34,6 +34,24 @@ export interface GenerateVoidaiImageArgs {
 
 const RESOLUTION_MAP: Record<string, string> = { STANDARD: '1K', '2K': '2K', '4K': '4K' };
 
+export const delay = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+
+// Backoff schedule for transient upstream blips (429 / 5xx / "service
+// unavailable" / socket resets). The heavier VoidAI image models — notably
+// gemini-3-pro-image and gpt-image-2 — return HTTP 503 "Upstream provider
+// temporarily unavailable" intermittently; a short retry clears it. Permanent
+// rejections (4xx that aren't 429) never clear and are surfaced immediately.
+// Shared with voidai-gpt-image.ts.
+export const TRANSIENT_BACKOFF_MS = [1500, 4000, 8000];
+
+export function isTransientVoidaiError(status: number | undefined, detail: string): boolean {
+  // 408 = upstream request timeout, 429 = rate limit, 5xx = upstream errors —
+  // all clear on a retry. The heavier models (gpt-image-2, gemini-3-pro-image)
+  // are slow enough to trip 408/503 intermittently.
+  if (status === 408 || status === 429 || (typeof status === 'number' && status >= 500)) return true;
+  return /temporarily unavailable|service unavailable|try again later|overloaded|over capacity|rate limit|too many requests|econnreset|socket hang ?up|request timeout|timed? ?out/i.test(detail);
+}
+
 // Fetch a remote image and inline it as a base64 data URL, as the studio edge
 // function does — the VoidAI image endpoint expects a data URL for edit inputs.
 async function toDataUrl(input: string): Promise<string> {
@@ -75,23 +93,44 @@ export async function generateVoidaiImage(args: GenerateVoidaiImageArgs): Promis
     messages = [{ role: 'user', content: args.prompt }];
   }
 
-  const res = await fetch(`${baseURL}/chat/completions`, {
-    method:  'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type':  'application/json',
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      responseModalities: ['IMAGE'],
-      image_config: { aspect_ratio: aspect, image_size: imageSize },
-    }),
+  const reqBody = JSON.stringify({
+    model,
+    messages,
+    responseModalities: ['IMAGE'],
+    image_config: { aspect_ratio: aspect, image_size: imageSize },
   });
 
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`VoidAI image ${args.operation} failed (${res.status}): ${detail.slice(0, 400)}`);
+  let res: Response;
+  let transientUsed = 0;
+  for (;;) {
+    let status: number | undefined;
+    let detail: string;
+    try {
+      res = await fetch(`${baseURL}/chat/completions`, {
+        method:  'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type':  'application/json',
+        },
+        body: reqBody,
+      });
+      if (res.ok) break;
+      status = res.status;
+      detail = await res.text().catch(() => res.statusText);
+    } catch (err) {
+      // Network-level failure (ECONNRESET, socket hang up, DNS) — no HTTP status.
+      status = undefined;
+      detail = (err as Error).message ?? String(err);
+    }
+
+    if (isTransientVoidaiError(status, detail) && transientUsed < TRANSIENT_BACKOFF_MS.length) {
+      const wait = TRANSIENT_BACKOFF_MS[transientUsed];
+      transientUsed++;
+      await delay(wait);
+      continue;
+    }
+    const where = status !== undefined ? String(status) : 'network error';
+    throw new Error(`VoidAI image ${args.operation} failed (${where}): ${detail.slice(0, 400)}`);
   }
 
   const body = await res.json() as {

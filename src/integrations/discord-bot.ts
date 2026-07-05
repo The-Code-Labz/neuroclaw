@@ -27,6 +27,7 @@ import {
   type VoiceState,
   type Interaction,
   ChannelType,
+  ApplicationCommandOptionType,
 } from 'discord.js';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -47,7 +48,7 @@ import {
 import { transcribe } from '../audio/transcribe';
 import { resolveAgentVoice } from '../audio/tts';
 import { handleVoiceStateUpdate, destroyBotSessions, type BotVoiceContext } from './discord-voice';
-import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
+import { dispatchSlash, getCommandCatalog, reconstructArgs } from '../system/slash-registry';
 import { getSessionDocuments } from '../system/attachment-registry';
 import { persistUpload } from '../system/session-uploads';
 import { listSkills } from '../skills/skill-loader';
@@ -1610,11 +1611,27 @@ async function startBot(row: DiscordBotRow): Promise<void> {
     // pure rate-limit churn. Do it once per process.
     if (bot.commandsRegistered) return;
     bot.commandsRegistered = true;
+    const optType = (t: 'string' | 'integer' | 'boolean') =>
+      t === 'integer' ? ApplicationCommandOptionType.Integer
+      : t === 'boolean' ? ApplicationCommandOptionType.Boolean
+      : ApplicationCommandOptionType.String;
     const builtinCmds = getCommandCatalog('discord').map(cmd => ({
       name:        cmd.name,
       description: cmd.description.length > 100
         ? (logger.warn('discord-bot: command description truncated', { name: cmd.name }), cmd.description.slice(0, 100))
         : cmd.description,
+      // Discord requires required options declared BEFORE optional ones — sort
+      // defensively so a future mixed-option command can't produce an invalid
+      // registration payload.
+      options: (cmd.options ?? [])
+        .slice()
+        .sort((a, b) => Number(b.required ?? false) - Number(a.required ?? false))
+        .map(o => ({
+          name:        o.name,
+          description: o.description.slice(0, 100),
+          type:        optType(o.type),
+          required:    !!o.required,
+        })),
     }));
     const registeredSkillNames = getDiscordBotSkills(row.id);
     const allSkills = listSkills();
@@ -1626,10 +1643,19 @@ async function startBot(row: DiscordBotRow): Promise<void> {
         description: (s.description || `Run the ${s.name} skill`).slice(0, 100),
       }));
     const catalog = [...builtinCmds, ...skillCmds];
-    client.guilds.cache.forEach(guild => {
-      guild.commands.set(catalog).catch(err =>
-        logger.error('discord-bot: failed to register guild slash commands', { botId: row.id, guildId: guild.id, err: (err as Error).message }),
+    // GLOBAL registration: commands work in every guild the bot is in AND in
+    // DMs, and auto-apply to guilds the bot joins later — no per-guild re-push,
+    // no restart needed for new servers. (~1h first propagation, then cached.)
+    client.application?.commands.set(catalog)
+      .then(() => logger.info('discord-bot: registered global slash commands', { botId: row.id, count: catalog.length }))
+      .catch(err =>
+        logger.error('discord-bot: failed to register global slash commands', { botId: row.id, err: (err as Error).message }),
       );
+    // One-time cleanup: earlier builds registered commands PER GUILD. Clear those
+    // stale guild-scoped copies so they don't render as duplicates alongside the
+    // new globals. Best-effort; harmless if a guild had none.
+    client.guilds.cache.forEach(guild => {
+      guild.commands.set([]).catch(() => { /* best-effort stale-guild clear */ });
     });
   });
 
@@ -1652,7 +1678,15 @@ async function startBot(row: DiscordBotRow): Promise<void> {
       undefined,
       'discord',
     );
-    dispatchSlash(`/${interaction.commandName}`, {
+    // Reconstruct the raw args string from the native option values so
+    // arg-taking commands (/rename, /pin off, /archive off, /workflow run …)
+    // actually receive their arguments instead of firing with an empty string.
+    const cmdMeta = getCommandCatalog('discord').find(c => c.name === interaction.commandName);
+    const slashArgs = reconstructArgs(
+      cmdMeta?.options,
+      (n) => interaction.options.get(n)?.value as string | number | boolean | undefined,
+    );
+    dispatchSlash(`/${interaction.commandName}${slashArgs ? ` ${slashArgs}` : ''}`, {
       sessionId,
       surface: 'discord',
       agentId,

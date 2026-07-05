@@ -16,6 +16,7 @@ import { getMcpBackedAgentTools, findMcpBackedAgentTool, type SynthesizedBackedA
 import { getMcpRegistryTools, findMcpRegistryTool, type SynthesizedMcpTool } from './adapters/mcp-registry-adapter';
 import { dispatchComposioTool, getCachedComposioToolSummaries } from './adapters/composio';
 import type { ToolContext } from './context';
+import { logToolCall } from '../system/hive-mind';
 
 // ── schemas ────────────────────────────────────────────────────────────────
 
@@ -238,6 +239,12 @@ export async function handleCallTool(
     return { error: `${resolved.error} — use get_tool_schema("${name}") to see expected parameters` };
   }
   const parsed = resolved.parsed;
+
+  // Trace: record the real tool behind a call_tool dispatch. This is the single
+  // point that covers every call_tool'd tool on BOTH planes (backbone via
+  // dispatchMetaTool, Claude SDK via the call_tool wrapper), across all four
+  // resolution paths below.
+  logToolCall(name, parsed, ctx);
 
   // 1. Static registry
   const staticTool = findTool(name);

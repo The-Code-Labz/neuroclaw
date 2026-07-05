@@ -17,6 +17,33 @@ export interface SkillForgeInput {
 const COMPLEXITY_TOOL_THRESHOLD = 3;
 const COMPLEXITY_CHAR_THRESHOLD = 1600; // ≈400 tokens at ~4 chars/token
 
+/**
+ * Extract the first balanced JSON object from a model response.
+ * Chatty bg models (gemini-3.5-flash / haiku) often return the required
+ * `{...}` object followed by a trailing sentence ("This excerpt doesn't
+ * contain a reusable skill..."). Naive JSON.parse succeeds on the object
+ * then throws "Unexpected non-whitespace character after JSON". This
+ * brace-depth scanner (string/escape aware) grabs just the object and
+ * ignores any trailing prose — recovering real skills that come wrapped
+ * in commentary and silencing the empty-sentinel noise.
+ */
+function extractJsonObject(raw: string): string {
+  const start = raw.indexOf('{');
+  if (start === -1) return raw;
+  let depth = 0, inStr = false, esc = false;
+  for (let i = start; i < raw.length; i++) {
+    const c = raw[i];
+    if (esc) { esc = false; continue; }
+    if (c === '\\') { esc = true; continue; }
+    if (c === '"') { inStr = !inStr; continue; }
+    if (!inStr) {
+      if (c === '{') depth++;
+      else if (c === '}' && --depth === 0) return raw.slice(start, i + 1);
+    }
+  }
+  return raw.slice(start);
+}
+
 function tokenize(text: string): Set<string> {
   return new Set(text.toLowerCase().match(/\b\w{3,}\b/g) ?? []);
 }
@@ -117,7 +144,7 @@ async function generate(context: string, sessionId: string, agentId?: string): P
 
   let parsed: GeneratedSkill;
   try {
-    parsed = JSON.parse(raw) as GeneratedSkill;
+    parsed = JSON.parse(extractJsonObject(raw)) as GeneratedSkill;
   } catch (err) {
     logHive('skill_forge_failed', 'skill-forge: JSON parse error', agentId,
       { reason: String(err), sessionId, errorType: 'parse', raw: raw.slice(0, 200) });

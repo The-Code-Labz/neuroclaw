@@ -11,6 +11,7 @@ import { visibleCoreTools, isToolBlockedForSubAgent } from '../registry';
 import { META_TOOL_DEFS, handleSearchTools, handleGetToolSchema, handleCallTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 import { isRunSuperseded } from '../../system/run-ownership';
+import { logToolCall } from '../../system/hive-mind';
 
 export interface NeuroclawMcpOptions {
   agentId?:   string | null;
@@ -20,6 +21,9 @@ export interface NeuroclawMcpOptions {
    *  same way dispatchOpenAiTool does. Omitted/0 = full agent, no restriction. */
   spawnDepth?:           number;
   allowedToolOverrides?: string[];
+  /** Threaded from the Claude plane so tool traces attach to their run in the
+   *  Traces view (the backbone plane already carries runId on its ToolContext). */
+  runId?:                string | null;
 }
 
 function ok(payload: unknown)  { return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] }; }
@@ -29,6 +33,7 @@ export function createNeuroclawMcpServer(opts: NeuroclawMcpOptions = {}) {
   const ctx: ToolContext = {
     agentId:              opts.agentId   ?? null,
     sessionId:            opts.sessionId ?? null,
+    runId:                opts.runId     ?? null,
     spawnDepth:           opts.spawnDepth,
     allowedToolOverrides: opts.allowedToolOverrides,
   };
@@ -47,6 +52,10 @@ export function createNeuroclawMcpServer(opts: NeuroclawMcpOptions = {}) {
         if (ctx.sessionId && ctx.agentId && isRunSuperseded(ctx.sessionId, ctx.agentId)) {
           return err('This task was reassigned to another agent or closed. Stop working on it and do not call further tools.');
         }
+        // Trace: record the direct (core) tool invocation on the Claude plane.
+        // call_tool'd tools are logged inside handleCallTool (the call_tool
+        // wrapper below routes there), so this fires once per real direct call.
+        logToolCall(t.name, args, ctx);
         try { return ok(await t.handler(args as never, ctx)); }
         catch (e) { return err((e as Error).message); }
       }),
