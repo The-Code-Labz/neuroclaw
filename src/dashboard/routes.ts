@@ -1066,6 +1066,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/grok/usage', async (c) => {
+    try {
+      // SuperGrok subscription weekly window from the Grok CLI's `/usage show`.
+      // No REST endpoint exists (ACP/gRPC gateway) and headless -p can't invoke
+      // slash commands, so we drive it in a tmux PTY. See src/infra/grok-usage.ts.
+      const { fetchGrokUsage } = await import('../infra/grok-usage');
+      return c.json(await fetchGrokUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'grok', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {
