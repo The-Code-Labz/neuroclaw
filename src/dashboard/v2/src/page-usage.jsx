@@ -72,10 +72,21 @@ function QuotaPanel({ providerCfg }) {
 
   React.useEffect(() => {
     if (!providerCfg.endpoint) { setLoading(false); return; }  // note-only panel (e.g. Kimi)
-    window.NC_API.get(providerCfg.endpoint)
-      .then(d => setData(d))
-      .catch(() => setData({ ok: false, error: 'fetch failed' }))
-      .finally(() => setLoading(false));
+    let cancelled = false;
+    let retry = null;
+    // Some providers (Grok CLI) drive a slow tmux PTY on a cold cache and blow
+    // past NC_API's 10s fetch timeout. The backend still finishes and caches the
+    // result, so on failure we retry once ~16s later to pick up the warm cache.
+    const attempt = (isRetry) => window.NC_API.get(providerCfg.endpoint)
+      .then(d => { if (!cancelled) { setData(d); setLoading(false); } })
+      .catch(() => {
+        if (cancelled) return;
+        if (!isRetry) { retry = setTimeout(() => attempt(true), 16000); return; }
+        setData({ ok: false, error: 'fetch failed' });
+        setLoading(false);
+      });
+    attempt(false);
+    return () => { cancelled = true; if (retry) clearTimeout(retry); };
   }, [providerCfg.endpoint]);
 
   const color = providerCfg.color;

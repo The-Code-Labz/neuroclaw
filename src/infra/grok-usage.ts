@@ -183,3 +183,28 @@ export async function fetchGrokUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Pr
     inflight = null;
   }
 }
+
+let warmTimer: ReturnType<typeof setInterval> | null = null;
+
+/**
+ * Keep the Grok usage cache hot so the dashboard endpoint always returns from
+ * cache (<5ms) instead of paying the 15-40s cold PTY drive. The panel aborts at
+ * 10s (NC_API FETCH_TIMEOUT_MS), so an on-demand cold call is guaranteed to show
+ * "fetch failed" — the fix is to warm out-of-band on an interval under the TTL.
+ * Fires once shortly after boot, then every ~14 min (< CACHE_TTL_MS). No-op if
+ * the CLI isn't logged in, so this is safe to always call.
+ */
+export function startGrokUsageWarmer(): void {
+  if (warmTimer) return;
+  if (!authState().ok || !fs.existsSync(grokBin())) return; // nothing to warm
+  const warm = () => {
+    fetchGrokUsage().then(
+      (r) => { if (!r.ok) logger.debug('grok-usage warmer: not ready', { error: r.error }); },
+      (err) => logger.debug('grok-usage warmer: failed', { error: (err as Error).message }),
+    );
+  };
+  setTimeout(warm, 8_000);                 // let boot settle, then prime the cache
+  warmTimer = setInterval(warm, 14 * 60_000); // refresh before the 15-min TTL lapses
+  warmTimer.unref?.();
+  logger.info('grok-usage: cache warmer started (prime in 8s, refresh every 14m)');
+}
