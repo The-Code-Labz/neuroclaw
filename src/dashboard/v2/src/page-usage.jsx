@@ -64,6 +64,8 @@ const QUOTA_PROVIDERS = [
   { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
   { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: '/api/providers/kimi/usage',        style: 'windows' },
   { key: 'grok',        label: 'Grok CLI',   color: '#f4f4f5',     endpoint: '/api/providers/grok/usage',        style: 'windows' },
+  { key: 'openrouter',  label: 'OpenRouter', color: '#60a5fa',     endpoint: '/api/providers/openrouter/usage',  style: 'windows' },
+  { key: 'voidai',      label: 'VoidAI',     color: '#c084fc',     endpoint: '/api/providers/voidai/usage',      style: 'windows' },
 ];
 
 function QuotaPanel({ providerCfg }) {
@@ -130,6 +132,7 @@ function QuotaPanel({ providerCfg }) {
                   )}
                 </div>
               ))}
+              {data.note && <span className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{data.note}</span>}
               {data.plan && <span className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{data.plan}</span>}
             </div>
           ) : (

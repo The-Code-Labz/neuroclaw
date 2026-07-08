@@ -1078,6 +1078,28 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/openrouter/usage', async (c) => {
+    try {
+      // Prepaid credit balance via OpenRouter's REST /credits. Plain HTTP, no PTY.
+      // See src/infra/openrouter-usage.ts.
+      const { fetchOpenRouterUsage } = await import('../infra/openrouter-usage');
+      return c.json(await fetchOpenRouterUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'openrouter', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/voidai/usage', async (c) => {
+    try {
+      // Daily credit window via VoidAI's REST /credits. Plain HTTP, no PTY.
+      // See src/infra/voidai-usage.ts.
+      const { fetchVoidaiUsage } = await import('../infra/voidai-usage');
+      return c.json(await fetchVoidaiUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'voidai', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {
