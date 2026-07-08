@@ -96,6 +96,32 @@
     ],
     "additionalProperties": false
   },
+  "append_note": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "note_id": {
+        "description": "Id of the note to append to (from list_notes). Preferred when known.",
+        "type": "string"
+      },
+      "title": {
+        "description": "Title of the note to append to. If no note with this title exists it is created. Use this to keep building ONE continuous note across turns.",
+        "type": "string"
+      },
+      "content": {
+        "type": "string",
+        "description": "Markdown to append to the end of the note."
+      },
+      "attribution": {
+        "description": "Insert a \"— author · timestamp\" divider before this block. Default true; set false to append seamlessly into one flowing document.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "content"
+    ],
+    "additionalProperties": false
+  },
   "ask_alfred": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -770,6 +796,29 @@
     },
     "additionalProperties": false
   },
+  "fs_edit": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string"
+      },
+      "oldString": {
+        "type": "string",
+        "description": "Exact text to find. Must appear exactly once in the file."
+      },
+      "newString": {
+        "type": "string",
+        "description": "Text to replace it with."
+      }
+    },
+    "required": [
+      "path",
+      "oldString",
+      "newString"
+    ],
+    "additionalProperties": false
+  },
   "fs_list": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1148,6 +1197,24 @@
     ],
     "additionalProperties": false
   },
+  "glob": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "pattern": {
+        "type": "string",
+        "description": "Glob pattern, e.g. 'src/**/*.ts' or '**/*.md'."
+      },
+      "path": {
+        "description": "Base directory to search from. Defaults to the workspace root.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "pattern"
+    ],
+    "additionalProperties": false
+  },
   "gpt_image_edit": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1317,6 +1384,28 @@
     "properties": {},
     "additionalProperties": false
   },
+  "list_media": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "kind": {
+        "description": "Filter to one media kind.",
+        "type": "string",
+        "enum": [
+          "image",
+          "video",
+          "audio"
+        ]
+      },
+      "limit": {
+        "description": "Max items to return (default 100).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
+      }
+    },
+    "additionalProperties": false
+  },
   "list_my_subtasks": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1339,6 +1428,17 @@
     "properties": {
       "active": {
         "description": "Filter to only active or inactive workflows. Omit to return all.",
+        "type": "boolean"
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_notes": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "include_archived": {
+        "description": "Include archived notes. Default false.",
         "type": "boolean"
       }
     },
@@ -1681,6 +1781,200 @@
     ],
     "additionalProperties": false
   },
+  "notebook_add_source": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook for this conversation.",
+        "type": "string"
+      },
+      "source": {
+        "type": "string",
+        "description": "An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1."
+      }
+    },
+    "required": [
+      "source"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_ask": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "question": {
+        "type": "string",
+        "description": "The question to answer using RAG across ALL documents in the notebook."
+      },
+      "top_k": {
+        "description": "How many passages to retrieve (default 10).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30
+      }
+    },
+    "required": [
+      "question"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_create": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string",
+        "description": "Name of the notebook (collection of documents)."
+      },
+      "description": {
+        "description": "Optional description of what the notebook is for.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "title"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "notebook_source_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "notebook_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "notebook_use": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to make the active notebook for this conversation."
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
+  "notebooklm_ask": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "question": {
+        "type": "string",
+        "description": "The question to answer using RAG across ALL documents in the notebook."
+      },
+      "top_k": {
+        "description": "How many passages to retrieve (default 10).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30
+      }
+    },
+    "required": [
+      "question"
+    ],
+    "additionalProperties": false
+  },
+  "notebooklm_create": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string",
+        "description": "Name of the notebook (collection of documents)."
+      },
+      "description": {
+        "description": "Optional description of what the notebook is for.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "title"
+    ],
+    "additionalProperties": false
+  },
+  "notebooklm_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "notebooklm_source_add": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook for this conversation.",
+        "type": "string"
+      },
+      "source": {
+        "type": "string",
+        "description": "An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1."
+      }
+    },
+    "required": [
+      "source"
+    ],
+    "additionalProperties": false
+  },
+  "notebooklm_source_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "notebooklm_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "notebooklm_use": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to make the active notebook for this conversation."
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
   "notify_user": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1706,6 +2000,124 @@
     },
     "required": [
       "message"
+    ],
+    "additionalProperties": false
+  },
+  "read_note": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "note_id": {
+        "description": "Id of the note to read (from list_notes).",
+        "type": "string"
+      },
+      "title": {
+        "description": "Exact title of the note to read (alternative to note_id).",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "register_media": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "url": {
+        "description": "Remote https URL of the generated media to store (e.g. an image/video/audio link returned by a generation tool). Provide this OR base64.",
+        "type": "string"
+      },
+      "base64": {
+        "description": "Base64 (or data: URL) of the media bytes. Provide this OR url.",
+        "type": "string"
+      },
+      "kind": {
+        "description": "Media kind. If omitted it is inferred from the MIME type.",
+        "type": "string",
+        "enum": [
+          "image",
+          "video",
+          "audio"
+        ]
+      },
+      "title": {
+        "description": "Short human label shown in the Media gallery card.",
+        "type": "string"
+      },
+      "prompt": {
+        "description": "The prompt or description that produced this media.",
+        "type": "string"
+      },
+      "mime_type": {
+        "description": "MIME type, e.g. image/png, video/mp4, audio/mpeg. Inferred from the source when omitted.",
+        "type": "string"
+      },
+      "source_tool": {
+        "description": "Which tool/model produced it, e.g. voidai_image, chatgpt_image.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "render_remote": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "engine": {
+        "type": "string",
+        "enum": [
+          "hyperframes",
+          "remotion"
+        ],
+        "description": "Which render stack to use. \"hyperframes\" = an HTML+GSAP composition folder containing index.html (Puppeteer capture → FFmpeg NVENC). \"remotion\" = a React/TypeScript Remotion project folder."
+      },
+      "project_path": {
+        "type": "string",
+        "description": "Absolute local path to the composition folder on the app box. For hyperframes: a folder containing index.html. For remotion: the Remotion project root (containing package.json). node_modules/.git are excluded from upload automatically."
+      },
+      "title": {
+        "description": "Human label for the resulting video in the Media gallery. Defaults to the folder name.",
+        "type": "string"
+      },
+      "duration_seconds": {
+        "description": "HyperFrames only: clip length in seconds (default 5).",
+        "type": "number",
+        "minimum": 0.1,
+        "maximum": 600
+      },
+      "fps": {
+        "description": "HyperFrames only: frames per second (default 30).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 120
+      },
+      "width": {
+        "description": "HyperFrames only: viewport width in px (default 1280).",
+        "type": "integer",
+        "minimum": 16,
+        "maximum": 7680
+      },
+      "height": {
+        "description": "HyperFrames only: viewport height in px (default 720).",
+        "type": "integer",
+        "minimum": 16,
+        "maximum": 4320
+      },
+      "composition_id": {
+        "description": "Remotion only: the composition id to render (default \"Main\").",
+        "type": "string"
+      },
+      "entry": {
+        "description": "Remotion only: entry file relative to the project root (e.g. src/index.ts). Auto-detected when omitted.",
+        "type": "string"
+      },
+      "register": {
+        "description": "Auto-register the resulting MP4 into the Media gallery (Studio › Media). Default true.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "engine",
+      "project_path"
     ],
     "additionalProperties": false
   },
@@ -1956,6 +2368,31 @@
     ],
     "additionalProperties": false
   },
+  "search_document": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "The attachment_id of the uploaded document to search — the UUID after \"attachment_id:\" in the system context block."
+      },
+      "query": {
+        "type": "string",
+        "description": "A natural-language question or keywords. Returns the most semantically relevant passages from the document instead of the whole thing — use this for LARGE pre-parsed documents flagged \"use search_document\" rather than dumping the full markdown into context."
+      },
+      "top_k": {
+        "description": "How many passages to return (default 6).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 20
+      }
+    },
+    "required": [
+      "id",
+      "query"
+    ],
+    "additionalProperties": false
+  },
   "search_knowledge_base": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2140,6 +2577,79 @@
     ],
     "additionalProperties": false
   },
+  "ssh_download": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "machine": {
+        "type": "string",
+        "description": "Registered machine name or id."
+      },
+      "remote_path": {
+        "type": "string",
+        "description": "Absolute path of the remote file to download."
+      },
+      "local_path": {
+        "type": "string",
+        "description": "Destination absolute path on the local host."
+      }
+    },
+    "required": [
+      "machine",
+      "remote_path",
+      "local_path"
+    ],
+    "additionalProperties": false
+  },
+  "ssh_run": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "machine": {
+        "type": "string",
+        "description": "Registered machine name or id (from the Connect → Machines tab)."
+      },
+      "command": {
+        "type": "string",
+        "description": "Shell command to run on the remote host."
+      },
+      "timeout_ms": {
+        "description": "Command timeout in ms (default 60000, max 300000).",
+        "type": "integer",
+        "minimum": 1000,
+        "maximum": 300000
+      }
+    },
+    "required": [
+      "machine",
+      "command"
+    ],
+    "additionalProperties": false
+  },
+  "ssh_upload": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "machine": {
+        "type": "string",
+        "description": "Registered machine name or id."
+      },
+      "local_path": {
+        "type": "string",
+        "description": "Absolute path of the local file to upload."
+      },
+      "remote_path": {
+        "type": "string",
+        "description": "Destination absolute path on the remote host."
+      }
+    },
+    "required": [
+      "machine",
+      "local_path",
+      "remote_path"
+    ],
+    "additionalProperties": false
+  },
   "update_job": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2171,6 +2681,105 @@
     },
     "required": [
       "job_id"
+    ],
+    "additionalProperties": false
+  },
+  "voidai_gemini_pro_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate, or the edit instruction to apply to input_image."
+      },
+      "operation": {
+        "description": "Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image.",
+        "type": "string",
+        "enum": [
+          "generate",
+          "edit"
+        ]
+      },
+      "input_image": {
+        "description": "For edit: the source image as an https URL or a base64 data URL. Ignored for generate.",
+        "type": "string"
+      },
+      "aspect_ratio": {
+        "description": "Aspect ratio, e.g. \"1:1\", \"16:9\", \"2:3\", \"3:4\". Default \"1:1\".",
+        "type": "string"
+      },
+      "resolution": {
+        "description": "Output resolution. STANDARD≈1K (default), plus 2K and 4K. Gemini Pro is the right model for 2K/4K.",
+        "type": "string",
+        "enum": [
+          "STANDARD",
+          "2K",
+          "4K"
+        ]
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "voidai_gpt_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate, or the edit instruction to apply to input_image."
+      },
+      "operation": {
+        "description": "Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image.",
+        "type": "string",
+        "enum": [
+          "generate",
+          "edit"
+        ]
+      },
+      "input_image": {
+        "description": "For edit: the source image as an https URL or a base64 data URL. Ignored for generate.",
+        "type": "string"
+      },
+      "mask": {
+        "description": "For edit: optional mask (https URL or base64 data URL). Transparent areas of the mask mark the region to change (inpaint). Ignored for generate.",
+        "type": "string"
+      },
+      "size": {
+        "description": "Output size. Default \"1024x1024\"; 1024x1536 (portrait) and 1536x1024 (landscape) also supported.",
+        "type": "string",
+        "enum": [
+          "1024x1024",
+          "1024x1536",
+          "1536x1024",
+          "512x512"
+        ]
+      },
+      "model": {
+        "description": "VoidAI gpt-image model id. Default \"gpt-image-2\". Others: \"gpt-image-1.5\", \"gpt-image-1\".",
+        "type": "string"
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
     ],
     "additionalProperties": false
   },
@@ -2266,6 +2875,29 @@
     },
     "required": [
       "query"
+    ],
+    "additionalProperties": false
+  },
+  "write_note": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string",
+        "description": "Short title for the note (shown in the Notes tab list)."
+      },
+      "content": {
+        "type": "string",
+        "description": "The note body in Markdown. No length limit — use this to hand the user a long, continuous document instead of a truncated Discord message."
+      },
+      "pinned": {
+        "description": "Pin to the top of the Notes list. Default false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "title",
+      "content"
     ],
     "additionalProperties": false
   },

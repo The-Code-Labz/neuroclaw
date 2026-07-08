@@ -7,6 +7,8 @@ import './page-neurolab.jsx';
 import './page-terminal.jsx';
 import './page-neuroroom.jsx';
 import './page-interactive.jsx';
+import './page-gallery.jsx';
+import './page-media.jsx';
 
 const Studio = () => (
   <SubTabs pageId="studio" tabs={[
@@ -15,6 +17,8 @@ const Studio = () => (
     { id: 'terminal',    label: 'Terminal',    render: () => <Terminal/> },
     { id: 'neuroroom',   label: 'Neuro Room',  render: () => <NeuroRoom/> },
     { id: 'interactive', label: 'Interactive', render: () => <Interactive/> },
+    { id: 'gallery',     label: 'Gallery',     render: () => <Gallery/> },
+    { id: 'media',       label: 'Media',       render: () => <Media/> },
   ]}/>
 );
 

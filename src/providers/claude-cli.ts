@@ -185,6 +185,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   let gaveUpCount = 0;
   let lastToolResult = '';                       // scrubbed tail of the most recent tool result
   let failedToolCalls = 0;                        // count of is_error tool results this turn
+  let recoverableReadErrors = 0;                  // self-correcting "read-before-write" hits (kept OUT of the give-up budget)
   const toolSigCounts  = new Map<string, number>();
   const toolUseIdCmd   = new Map<string, string>(); // tool_use_id → command, to name a failing step
   const softTimer = config.claude.softTimeoutMs > 0
@@ -282,14 +283,32 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
           // failure (verified reliable on Bash). Count them; bail once a turn has
           // failed maxFailedToolCalls times — that's "it keeps failing".
           if (b.is_error === true) {
-            failedToolCalls++;
-            const fc = toolUseIdCmd.get(String(b.tool_use_id));
-            if (fc) gaveUpCmd = scrubOutput(fc.slice(0, 300), scrubSecrets).scrubbed;
-            if (!gaveUp && config.claude.maxFailedToolCalls > 0 && failedToolCalls >= config.claude.maxFailedToolCalls) {
-              gaveUp = true;
-              gaveUpKind = 'failures';
-              gaveUpCount = failedToolCalls;
-              abort.abort();
+            // The SDK's Edit/Write read-before-write guard is SELF-CORRECTING: the
+            // model just needs to Read the file, then re-Edit. Don't let it consume
+            // the general give-up budget (mixing it with real failures trips the
+            // 3-strike bail while the agent is one Read away from succeeding). Track
+            // it separately with a looser bound so only a truly stuck agent bails.
+            const isReadBeforeWrite = typeof txt === 'string' &&
+              /has not been read yet|Read it first before/i.test(txt);
+            if (isReadBeforeWrite) {
+              recoverableReadErrors++;
+              if (!gaveUp && config.claude.maxFailedToolCalls > 0 &&
+                  recoverableReadErrors >= config.claude.maxFailedToolCalls * 2) {
+                gaveUp = true;
+                gaveUpKind = 'failures';
+                gaveUpCount = recoverableReadErrors;
+                abort.abort();
+              }
+            } else {
+              failedToolCalls++;
+              const fc = toolUseIdCmd.get(String(b.tool_use_id));
+              if (fc) gaveUpCmd = scrubOutput(fc.slice(0, 300), scrubSecrets).scrubbed;
+              if (!gaveUp && config.claude.maxFailedToolCalls > 0 && failedToolCalls >= config.claude.maxFailedToolCalls) {
+                gaveUp = true;
+                gaveUpKind = 'failures';
+                gaveUpCount = failedToolCalls;
+                abort.abort();
+              }
             }
           }
         }

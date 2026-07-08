@@ -202,6 +202,27 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_comms_notes_agent      ON comms_notes(agent_id);
     CREATE INDEX IF NOT EXISTS idx_comms_notes_ref        ON comms_notes(ref_message_id);
 
+    -- v2.x: agent_notes — the shared Notepad. Long-form MARKDOWN documents any
+    -- agent can create and append to at any time, read/copied by the human in the
+    -- Notes tab. Purpose: escape Discord's message-length limit — an agent keeps
+    -- appending to one note to build a single continuous document. Distinct from
+    -- comms_notes (short, comms-channel scoped): these are durable notepads.
+    CREATE TABLE IF NOT EXISTS agent_notes (
+      id          TEXT PRIMARY KEY,
+      title       TEXT NOT NULL DEFAULT 'Untitled note',
+      content     TEXT NOT NULL DEFAULT '',
+      author      TEXT NOT NULL DEFAULT 'agent',
+      agent_id    TEXT REFERENCES agents(id),
+      pinned      INTEGER NOT NULL DEFAULT 0,
+      archived    INTEGER NOT NULL DEFAULT 0,
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_agent_notes_recent   ON agent_notes(updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_notes_pinned   ON agent_notes(pinned);
+    CREATE INDEX IF NOT EXISTS idx_agent_notes_archived ON agent_notes(archived);
+
     -- v2.x: agent_user_messages — messages from agents to the human user.
     --   kind = 'info' | 'question' | 'alert' | 'update' controls display styling.
     --   read_at and dismissed_at track user interaction state.
@@ -222,6 +243,33 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_agent_user_messages_recent   ON agent_user_messages(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_user_messages_unread   ON agent_user_messages(read_at) WHERE read_at IS NULL;
     CREATE INDEX IF NOT EXISTS idx_agent_user_messages_agent    ON agent_user_messages(from_agent_id);
+
+    -- v2.x: agent_media — the Media gallery (Studio › Media). One row per piece
+    -- of generated media (image/video/audio) that lives in S3-compatible object
+    -- storage (Cloudflare R2). The bytes live in R2 under object_key; this row is
+    -- provenance + index. The dashboard streams playback via short-lived presigned
+    -- URLs derived from object_key, so nothing here is a public link. Any agent can
+    -- register media (register_media tool) or generation tools auto-register.
+    CREATE TABLE IF NOT EXISTS agent_media (
+      id          TEXT PRIMARY KEY,
+      kind        TEXT NOT NULL DEFAULT 'image'
+                  CHECK(kind IN ('image','video','audio')),
+      title       TEXT NOT NULL DEFAULT '',
+      prompt      TEXT NOT NULL DEFAULT '',
+      object_key  TEXT NOT NULL,              -- key within the R2 bucket
+      mime_type   TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size        INTEGER NOT NULL DEFAULT 0, -- bytes
+      source_tool TEXT NOT NULL DEFAULT '',   -- which tool/model produced it
+      author      TEXT NOT NULL DEFAULT 'agent',
+      agent_id    TEXT REFERENCES agents(id),
+      session_id  TEXT,
+      archived    INTEGER NOT NULL DEFAULT 0,
+      created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_agent_media_recent   ON agent_media(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_media_kind     ON agent_media(kind);
+    CREATE INDEX IF NOT EXISTS idx_agent_media_archived ON agent_media(archived);
 
     -- v1.4: long-term memory index. Mirrors notes that live in NeuroVault MCP.
     -- One row per memory; vault_note_id/vault_path point at the canonical copy.
@@ -520,6 +568,16 @@ function initSchema(database: Database.Database): void {
       parsed_stats    TEXT,
       parsed_at       INTEGER,
       parse_error     TEXT,
+      -- spec: uploaded-document-handling-overhaul — decouple RAW-file lifecycle
+      -- from PARSED-content lifecycle. storage_* point at the Supabase 'chat-docs'
+      -- bucket object; raw_expires_at drives the raw-only prune. parsed_markdown +
+      -- doc_chunks (pgvector) persist INDEPENDENTLY and are never dropped by the
+      -- raw-file sweep. parse_status/parse_attempts drive the background re-parse.
+      storage_bucket  TEXT,
+      storage_path    TEXT,
+      raw_expires_at  INTEGER,
+      parse_status    TEXT,
+      parse_attempts  INTEGER NOT NULL DEFAULT 0,
       created_at      INTEGER NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_chat_attachments_session ON chat_attachments(session_id, created_at);
@@ -994,9 +1052,146 @@ function runMigrations(database: Database.Database): void {
   // and pin flag. title_source drives the auto-titler's "never clobber a manual rename" guard.
   "ALTER TABLE sessions ADD COLUMN title_source TEXT DEFAULT 'default'",
   'ALTER TABLE sessions ADD COLUMN pinned INTEGER DEFAULT 0',
+
+  // spec: uploaded-document-handling-overhaul — raw/parsed lifecycle decouple.
+  // storage_* reference the Supabase 'chat-docs' bucket object (raw file, 24h TTL
+  // touch-to-extend); parsed_markdown + doc_chunks persist independently. The raw
+  // prune clears storage_path/bytes/raw_expires_at only — never the parsed cols.
+  'ALTER TABLE chat_attachments ADD COLUMN storage_bucket TEXT',
+  'ALTER TABLE chat_attachments ADD COLUMN storage_path TEXT',
+  'ALTER TABLE chat_attachments ADD COLUMN raw_expires_at INTEGER',
+  'ALTER TABLE chat_attachments ADD COLUMN parse_status TEXT',
+  'ALTER TABLE chat_attachments ADD COLUMN parse_attempts INTEGER NOT NULL DEFAULT 0',
+  'CREATE INDEX IF NOT EXISTS idx_chat_attachments_raw_expires ON chat_attachments(raw_expires_at)',
+  'CREATE INDEX IF NOT EXISTS idx_chat_attachments_parse_status ON chat_attachments(parse_status)',
+
+  // spec: ssh-machine-connections — agent SSH capability + machine registry.
+  // Per-agent ssh_enabled mirrors exec_enabled (DB-driven capability gate).
+  // ssh_machines holds METADATA ONLY — the private key/password lives in the
+  // broker as SHARED_SSH_<name>_KEY / _PASSWORD; secret_name references it and
+  // is resolved at call time via broker.withSecrets (never enters agent ctx).
+  // host_fingerprint is TOFU-pinned on first connect (refuse + alert on mismatch).
+  'ALTER TABLE agents ADD COLUMN ssh_enabled INTEGER DEFAULT 0',
+  // Fresh DBs get the full §11.1 schema; existing dormant DBs are brought up via
+  // the idempotent ADD COLUMN block below (ALTER, not DROP/recreate — ASAGI).
+  `CREATE TABLE IF NOT EXISTS ssh_machines (
+     id                     TEXT PRIMARY KEY,
+     name                   TEXT NOT NULL,
+     host                   TEXT NOT NULL,
+     port                   INTEGER NOT NULL DEFAULT 22,
+     username               TEXT NOT NULL,
+     auth_method            TEXT NOT NULL DEFAULT 'key',
+     secret_name            TEXT NOT NULL,
+     passphrase_secret_name TEXT,
+     host_fingerprint       TEXT,
+     fingerprint_status     TEXT NOT NULL DEFAULT 'pending_verification',
+     sensitivity            TEXT NOT NULL DEFAULT 'low',
+     allowed_agents         TEXT NOT NULL DEFAULT '[]',
+     disabled               INTEGER NOT NULL DEFAULT 0,
+     legacy_algos           INTEGER NOT NULL DEFAULT 0,
+     jump_host              TEXT,
+     tags                   TEXT DEFAULT '[]',
+     notes                  TEXT,
+     last_connected_at      TEXT,
+     created_at             TEXT NOT NULL,
+     updated_at             TEXT NOT NULL
+   )`,
+  // §11.1 decouple/hardening columns — idempotent ADD COLUMN (swallow-on-duplicate).
+  // allowed_agents is the fail-closed containment layer; sensitivity drives confirm-before-run.
+  `ALTER TABLE ssh_machines ADD COLUMN passphrase_secret_name TEXT`,
+  `ALTER TABLE ssh_machines ADD COLUMN fingerprint_status TEXT NOT NULL DEFAULT 'pending_verification'`,
+  `ALTER TABLE ssh_machines ADD COLUMN sensitivity TEXT NOT NULL DEFAULT 'low'`,
+  `ALTER TABLE ssh_machines ADD COLUMN allowed_agents TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE ssh_machines ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ssh_machines ADD COLUMN legacy_algos INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ssh_machines ADD COLUMN jump_host TEXT`,
+  'CREATE INDEX IF NOT EXISTS idx_ssh_machines_name ON ssh_machines(name)',
+  // §11.3 ssh_audit — dedicated typed/indexed forensic table (hive_mind blob is wrong shape).
+  `CREATE TABLE IF NOT EXISTS ssh_audit (
+     id                 TEXT PRIMARY KEY,
+     ts                 TEXT NOT NULL,
+     agent_id           TEXT,
+     session_id         TEXT,
+     task_id            TEXT,
+     delegation_chain   TEXT,
+     machine_id         TEXT,
+     host               TEXT,
+     port               INTEGER,
+     auth_method        TEXT,
+     fingerprint_result TEXT,
+     command_scrubbed   TEXT,
+     exit_code          INTEGER,
+     stdout_bytes       INTEGER,
+     stderr_bytes       INTEGER,
+     duration_ms        INTEGER,
+     outcome            TEXT,
+     exec_id            TEXT
+   )`,
+  'CREATE INDEX IF NOT EXISTS idx_ssh_audit_ts ON ssh_audit(ts)',
+  'CREATE INDEX IF NOT EXISTS idx_ssh_audit_machine ON ssh_audit(machine_id)',
+  'CREATE INDEX IF NOT EXISTS idx_ssh_audit_outcome ON ssh_audit(outcome)',
+  'CREATE INDEX IF NOT EXISTS idx_ssh_audit_fingerprint ON ssh_audit(fingerprint_result)',
+  // §4.3 pending_confirmations — ONE shared block-until-human primitive (critical-run + TOFU-pin).
+  `CREATE TABLE IF NOT EXISTS pending_confirmations (
+     id           TEXT PRIMARY KEY,
+     kind         TEXT NOT NULL,
+     subject_ref  TEXT,
+     agent_id     TEXT,
+     session_id   TEXT,
+     payload      TEXT,
+     status       TEXT NOT NULL DEFAULT 'pending',
+     created_at   TEXT NOT NULL,
+     expires_at   TEXT NOT NULL,
+     resolved_at  TEXT,
+     resolved_by  TEXT
+   )`,
+  'CREATE INDEX IF NOT EXISTS idx_pending_conf_status ON pending_confirmations(status)',
+  // spec: native-notebook-rag — ephemeral per-session "active notebook" pointer.
+  // NOT authoritative: every notebook tool accepts an explicit notebook_id and
+  // falls back to this pointer only when omitted. The notebook corpus itself
+  // lives in Supabase (neuroclaw_kb.doc_notebooks / doc_notebook_sources).
+  `CREATE TABLE IF NOT EXISTS doc_notebook_context (
+     session_id   TEXT PRIMARY KEY,
+     notebook_id  TEXT NOT NULL,
+     updated_at   TEXT NOT NULL
+   )`,
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
+  }
+
+  // spec: uploaded-document-handling-overhaul — Stage-1 correctness (A.S.A.G.I review).
+  // (Catch 2) The shared alters loop above swallows EVERY error silently, so a
+  //   non-"duplicate" ALTER failure would be invisible and downstream code would
+  //   assume columns that don't exist. PRAGMA table_info is the deterministic
+  //   existence check — assert the 5 raw/parsed-decouple columns actually landed
+  //   and log loudly if any is missing instead of letting it fail closed-silent.
+  // (Catch 1) One-shot legacy backfill: existing rows predate parse_status (the
+  //   ALTER leaves them NULL). Mark already-parsed rows 'done' and unparsed legacy
+  //   rows 'skipped' — both terminal — so the background re-parse pipeline never
+  //   wakes thousands of dead pre-migration rows. New funnel rows are inserted
+  //   'pending' explicitly. `WHERE parse_status IS NULL` makes it idempotent.
+  try {
+    const cols = new Set(
+      (database.prepare('PRAGMA table_info(chat_attachments)').all() as Array<{ name: string }>)
+        .map((c) => c.name),
+    );
+    const required = ['storage_bucket', 'storage_path', 'raw_expires_at', 'parse_status', 'parse_attempts'];
+    const missing = required.filter((c) => !cols.has(c));
+    if (missing.length) {
+      logger.error('migration: chat_attachments raw/parsed columns missing — an ALTER was swallowed', { missing });
+    } else {
+      database.prepare(`
+        UPDATE chat_attachments
+           SET parse_status = CASE
+             WHEN parsed_markdown IS NOT NULL AND parsed_markdown != '' THEN 'done'
+             ELSE 'skipped'
+           END
+         WHERE parse_status IS NULL
+      `).run();
+    }
+  } catch (err) {
+    logger.warn('migration: chat_attachments Stage-1 backfill failed', { error: (err as Error).message });
   }
 
   // v3.x: one-time backfill of sessions.source from legacy title/external_id
@@ -1857,6 +2052,7 @@ export interface AgentRecord {
   expires_at:          string | null;
   provider:            string;
   exec_enabled:        number;
+  ssh_enabled:         number;            // 0/1 — may this agent use ssh_run/upload/download
   chat_mode:           number;            // 0/1 — plain-completion mode (no tools/skills/MCP)
   model_tier:          string;
   area_id:             string | null;
@@ -2361,6 +2557,7 @@ export function updateAgentRecord(
     status?: string;
     provider?: string;
     exec_enabled?: boolean;
+    ssh_enabled?: boolean;
     chat_mode?: boolean;
     model_tier?: string;
     skills?: string[];
@@ -2394,6 +2591,7 @@ export function updateAgentRecord(
   if (fields.status        !== undefined) { sets.push('status = ?');        params.push(fields.status); }
   if (fields.provider      !== undefined) { sets.push('provider = ?');      params.push(fields.provider); }
   if (fields.exec_enabled  !== undefined) { sets.push('exec_enabled = ?');  params.push(fields.exec_enabled ? 1 : 0); }
+  if (fields.ssh_enabled   !== undefined) { sets.push('ssh_enabled = ?');   params.push(fields.ssh_enabled ? 1 : 0); }
   if (fields.chat_mode     !== undefined) { sets.push('chat_mode = ?');     params.push(fields.chat_mode ? 1 : 0); }
   if (fields.model_tier    !== undefined) { sets.push('model_tier = ?');    params.push(fields.model_tier); }
   if (fields.skills        !== undefined) { sets.push('skills = ?');        params.push(JSON.stringify(fields.skills)); }
@@ -2464,6 +2662,254 @@ export function deactivateAgent(id: string): { ok: boolean; reason?: string } {
 
 export function activateAgent(id: string): void {
   updateAgentRecord(id, { status: 'active' });
+}
+
+// ── SSH machine registry (spec: ssh-machine-connections) ───────────────────
+// METADATA ONLY. The private key / password lives in the broker as
+// SHARED_SSH_<name>_KEY / _PASSWORD; secret_name references it. host_fingerprint
+// is TOFU-pinned on first connect. Never store credential VALUES here.
+export interface SshMachineRow {
+  id:                     string;
+  name:                   string;
+  host:                   string;
+  port:                   number;
+  username:               string;
+  auth_method:            string;   // 'key' | 'password'
+  secret_name:            string;   // broker secret name holding the key/password
+  passphrase_secret_name: string | null; // optional broker secret for key passphrase
+  host_fingerprint:       string | null; // sha256, append-only (TOFU-pinned)
+  fingerprint_status:     string;   // 'pending_verification' | 'verified' | 'mismatch'
+  sensitivity:            string;   // 'low' | 'high' | 'critical'
+  allowed_agents:         string;   // JSON array of agent IDs (fail-closed empty)
+  disabled:               number;   // 0/1 quarantine flag
+  legacy_algos:           number;   // 0/1 weak-kex opt-in
+  jump_host:              string | null; // nullable v2 bastion stub
+  tags:                   string;   // JSON array
+  notes:                  string | null;
+  last_connected_at:      string | null;
+  created_at:             string;
+  updated_at:             string;
+}
+
+export function listSshMachines(): SshMachineRow[] {
+  return getDb().prepare('SELECT * FROM ssh_machines ORDER BY name COLLATE NOCASE').all() as SshMachineRow[];
+}
+
+export function getSshMachine(id: string): SshMachineRow | undefined {
+  return getDb().prepare('SELECT * FROM ssh_machines WHERE id = ?').get(id) as SshMachineRow | undefined;
+}
+
+export function getSshMachineByName(name: string): SshMachineRow | undefined {
+  return getDb().prepare('SELECT * FROM ssh_machines WHERE name = ? COLLATE NOCASE').get(name) as SshMachineRow | undefined;
+}
+
+export function createSshMachine(opts: {
+  name: string; host: string; port?: number; username: string;
+  auth_method?: string; secret_name: string; tags?: string[]; notes?: string | null;
+  passphrase_secret_name?: string | null; sensitivity?: string;
+  allowed_agents?: string[]; legacy_algos?: boolean; jump_host?: string | null;
+}): SshMachineRow {
+  const id = randomUUID();
+  const now = new Date().toISOString();
+  const auth = opts.auth_method === 'password' ? 'password' : 'key';
+  const sens = ['low', 'high', 'critical'].includes(opts.sensitivity ?? '') ? opts.sensitivity! : 'low';
+  getDb().prepare(
+    `INSERT INTO ssh_machines
+       (id, name, host, port, username, auth_method, secret_name, passphrase_secret_name,
+        fingerprint_status, sensitivity, allowed_agents, disabled, legacy_algos, jump_host,
+        tags, notes, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_verification', ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id, opts.name, opts.host, opts.port ?? 22, opts.username, auth,
+    opts.secret_name, opts.passphrase_secret_name ?? null,
+    sens, JSON.stringify(opts.allowed_agents ?? []), opts.legacy_algos ? 1 : 0,
+    opts.jump_host ?? null, JSON.stringify(opts.tags ?? []), opts.notes ?? null, now, now,
+  );
+  logAudit('ssh_machine_created', 'ssh_machine', id, {
+    name: opts.name, host: opts.host, auth_method: auth, sensitivity: sens,
+  });
+  return getSshMachine(id)!;
+}
+
+export function updateSshMachine(id: string, fields: {
+  name?: string; host?: string; port?: number; username?: string;
+  auth_method?: string; secret_name?: string; tags?: string[]; notes?: string | null;
+  host_fingerprint?: string | null; last_connected_at?: string | null;
+  passphrase_secret_name?: string | null; fingerprint_status?: string; sensitivity?: string;
+  allowed_agents?: string[]; disabled?: boolean; legacy_algos?: boolean; jump_host?: string | null;
+}): void {
+  const sets: string[] = ['updated_at = ?'];
+  const params: unknown[] = [new Date().toISOString()];
+  if (fields.name                   !== undefined) { sets.push('name = ?');                   params.push(fields.name); }
+  if (fields.host                   !== undefined) { sets.push('host = ?');                   params.push(fields.host); }
+  if (fields.port                   !== undefined) { sets.push('port = ?');                   params.push(fields.port); }
+  if (fields.username               !== undefined) { sets.push('username = ?');               params.push(fields.username); }
+  if (fields.auth_method            !== undefined) { sets.push('auth_method = ?');            params.push(fields.auth_method === 'password' ? 'password' : 'key'); }
+  if (fields.secret_name            !== undefined) { sets.push('secret_name = ?');            params.push(fields.secret_name); }
+  if (fields.passphrase_secret_name !== undefined) { sets.push('passphrase_secret_name = ?'); params.push(fields.passphrase_secret_name); }
+  if (fields.tags                   !== undefined) { sets.push('tags = ?');                   params.push(JSON.stringify(fields.tags)); }
+  if (fields.notes                  !== undefined) { sets.push('notes = ?');                  params.push(fields.notes); }
+  if (fields.host_fingerprint       !== undefined) { sets.push('host_fingerprint = ?');       params.push(fields.host_fingerprint); }
+  if (fields.fingerprint_status     !== undefined) { sets.push('fingerprint_status = ?');     params.push(fields.fingerprint_status); }
+  if (fields.sensitivity            !== undefined) { sets.push('sensitivity = ?');            params.push(['low','high','critical'].includes(fields.sensitivity) ? fields.sensitivity : 'low'); }
+  if (fields.allowed_agents         !== undefined) { sets.push('allowed_agents = ?');         params.push(JSON.stringify(fields.allowed_agents)); }
+  if (fields.disabled               !== undefined) { sets.push('disabled = ?');               params.push(fields.disabled ? 1 : 0); }
+  if (fields.legacy_algos           !== undefined) { sets.push('legacy_algos = ?');           params.push(fields.legacy_algos ? 1 : 0); }
+  if (fields.jump_host              !== undefined) { sets.push('jump_host = ?');              params.push(fields.jump_host); }
+  if (fields.last_connected_at      !== undefined) { sets.push('last_connected_at = ?');      params.push(fields.last_connected_at); }
+  if (sets.length === 1) return;
+  params.push(id);
+  getDb().prepare(`UPDATE ssh_machines SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+  // Redact secret-shaped fields from the audit detail (names only, never values).
+  logAudit('ssh_machine_updated', 'ssh_machine', id, {
+    ...fields, host_fingerprint: fields.host_fingerprint ? '<pinned>' : fields.host_fingerprint,
+  });
+}
+
+export function deleteSshMachine(id: string): { ok: boolean } {
+  const r = getDb().prepare('DELETE FROM ssh_machines WHERE id = ?').run(id);
+  if (r.changes > 0) logAudit('ssh_machine_deleted', 'ssh_machine', id, {});
+  return { ok: r.changes > 0 };
+}
+
+// ─── ssh_audit (§11.3) — typed/indexed forensic store for §9.1 alerting ──────
+export interface SshAuditRow {
+  id:                 string;
+  ts:                 string;
+  agent_id:           string | null;
+  session_id:         string | null;
+  task_id:            string | null;
+  delegation_chain:   string | null;
+  machine_id:         string | null;
+  host:               string | null;
+  port:               number | null;
+  auth_method:        string | null;
+  fingerprint_result: string | null; // 'match' | 'first-seen-pending' | 'mismatch-blocked'
+  command_scrubbed:   string | null;
+  exit_code:          number | null;
+  stdout_bytes:       number | null;
+  stderr_bytes:       number | null;
+  duration_ms:        number | null;
+  outcome:            string | null; // success|auth-fail|fingerprint-mismatch|denied-no-grant|denied-gate|error
+  exec_id:            string | null;
+}
+
+export function insertSshAudit(row: Partial<Omit<SshAuditRow, 'id' | 'ts'>> & { id?: string; ts?: string; outcome?: string | null }): string {
+  const id = row.id ?? randomUUID();
+  const ts = row.ts ?? new Date().toISOString();
+  getDb().prepare(
+    `INSERT INTO ssh_audit
+       (id, ts, agent_id, session_id, task_id, delegation_chain, machine_id, host, port,
+        auth_method, fingerprint_result, command_scrubbed, exit_code, stdout_bytes,
+        stderr_bytes, duration_ms, outcome, exec_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id, ts, row.agent_id ?? null, row.session_id ?? null, row.task_id ?? null,
+    row.delegation_chain ?? null, row.machine_id ?? null, row.host ?? null, row.port ?? null,
+    row.auth_method ?? null, row.fingerprint_result ?? null, row.command_scrubbed ?? null,
+    row.exit_code ?? null, row.stdout_bytes ?? null, row.stderr_bytes ?? null,
+    row.duration_ms ?? null, row.outcome ?? null, row.exec_id ?? null,
+  );
+  return id;
+}
+
+/** Recent ssh_audit rows, optionally filtered by machine/outcome — feeds §9.1 alerting + the Machines tab. */
+export function querySshAudit(opts: { machineId?: string; outcome?: string; sinceIso?: string; limit?: number } = {}): SshAuditRow[] {
+  const where: string[] = [];
+  const params: unknown[] = [];
+  if (opts.machineId) { where.push('machine_id = ?'); params.push(opts.machineId); }
+  if (opts.outcome)   { where.push('outcome = ?');    params.push(opts.outcome); }
+  if (opts.sinceIso)  { where.push('ts >= ?');        params.push(opts.sinceIso); }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  params.push(Math.min(Math.max(opts.limit ?? 100, 1), 1000));
+  return getDb().prepare(`SELECT * FROM ssh_audit ${clause} ORDER BY ts DESC LIMIT ?`).all(...params) as SshAuditRow[];
+}
+
+// ─── pending_confirmations (§4.3) — ONE shared block-until-human primitive ────
+export interface PendingConfirmationRow {
+  id:          string;
+  kind:        string;  // 'ssh_critical_run' | 'ssh_tofu_pin'
+  subject_ref: string | null;
+  agent_id:    string | null;
+  session_id:  string | null;
+  payload:     string | null; // JSON
+  status:      string;  // 'pending' | 'approved' | 'denied' | 'expired'
+  created_at:  string;
+  expires_at:  string;
+  resolved_at: string | null;
+  resolved_by: string | null;
+}
+
+export function createPendingConfirmation(opts: {
+  kind: string; subjectRef?: string | null; agentId?: string | null;
+  sessionId?: string | null; payload?: unknown; ttlMs?: number;
+}): PendingConfirmationRow {
+  const id = randomUUID();
+  const now = Date.now();
+  const created = new Date(now).toISOString();
+  const expires = new Date(now + (opts.ttlMs ?? 10 * 60_000)).toISOString(); // §4.3 default ~10 min
+  getDb().prepare(
+    `INSERT INTO pending_confirmations
+       (id, kind, subject_ref, agent_id, session_id, payload, status, created_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+  ).run(
+    id, opts.kind, opts.subjectRef ?? null, opts.agentId ?? null, opts.sessionId ?? null,
+    opts.payload !== undefined ? JSON.stringify(opts.payload) : null, created, expires,
+  );
+  return getPendingConfirmation(id)!;
+}
+
+export function getPendingConfirmation(id: string): PendingConfirmationRow | undefined {
+  return getDb().prepare('SELECT * FROM pending_confirmations WHERE id = ?').get(id) as PendingConfirmationRow | undefined;
+}
+
+export function listPendingConfirmations(): PendingConfirmationRow[] {
+  return getDb().prepare(
+    `SELECT * FROM pending_confirmations WHERE status = 'pending' ORDER BY created_at ASC`,
+  ).all() as PendingConfirmationRow[];
+}
+
+/** Approve/deny a pending confirmation. Only transitions rows still in 'pending' (idempotent, race-safe). */
+export function resolvePendingConfirmation(id: string, status: 'approved' | 'denied', by: string): { ok: boolean } {
+  const r = getDb().prepare(
+    `UPDATE pending_confirmations SET status = ?, resolved_at = ?, resolved_by = ?
+      WHERE id = ? AND status = 'pending'`,
+  ).run(status, new Date().toISOString(), by, id);
+  return { ok: r.changes > 0 };
+}
+
+/** Fail-closed sweep: mark still-pending rows past their TTL as expired. Returns count expired. */
+export function expireStalePendingConfirmations(): number {
+  const r = getDb().prepare(
+    `UPDATE pending_confirmations SET status = 'expired', resolved_at = ?
+      WHERE status = 'pending' AND expires_at < ?`,
+  ).run(new Date().toISOString(), new Date().toISOString());
+  return r.changes;
+}
+
+// ── Notebook active-context pointer (spec: native-notebook-rag) ────────────
+// Ephemeral per-session "current notebook". Not authoritative — every notebook
+// tool takes an explicit notebook_id and only falls back here when omitted.
+export function setActiveNotebook(sessionId: string, notebookId: string): void {
+  if (!sessionId) return;
+  getDb().prepare(
+    `INSERT INTO doc_notebook_context (session_id, notebook_id, updated_at)
+       VALUES (?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET notebook_id = excluded.notebook_id, updated_at = excluded.updated_at`,
+  ).run(sessionId, notebookId, new Date().toISOString());
+}
+
+export function getActiveNotebook(sessionId: string): string | null {
+  if (!sessionId) return null;
+  const row = getDb().prepare(
+    'SELECT notebook_id FROM doc_notebook_context WHERE session_id = ?',
+  ).get(sessionId) as { notebook_id?: string } | undefined;
+  return row?.notebook_id ?? null;
+}
+
+export function clearActiveNotebook(sessionId: string): void {
+  if (!sessionId) return;
+  getDb().prepare('DELETE FROM doc_notebook_context WHERE session_id = ?').run(sessionId);
 }
 
 /**
@@ -4948,6 +5394,12 @@ export interface ChatAttachmentRow {
   parsed_stats:    string | null;
   parsed_at:       number | null;
   parse_error:     string | null;
+  // spec: uploaded-document-handling-overhaul — raw/parsed lifecycle decouple.
+  storage_bucket:  string | null;
+  storage_path:    string | null;
+  raw_expires_at:  number | null;
+  parse_status:    string | null;   // pending | done | failed
+  parse_attempts:  number;
   created_at:      number;
 }
 
@@ -5004,6 +5456,61 @@ export function updateChatAttachmentParse(id: string, fields: {
 
 export function refreshChatAttachmentCreatedAt(id: string, ts: number): void {
   getDb().prepare('UPDATE chat_attachments SET created_at = ? WHERE id = ?').run(ts, id);
+}
+
+// ── uploaded-document-handling-overhaul: raw/parsed lifecycle decouple ──────────
+
+/** Record the Supabase bucket location + raw-file TTL for an attachment. */
+export function updateChatAttachmentStorage(id: string, fields: {
+  storageBucket?: string; storagePath?: string; rawExpiresAt?: number;
+  parseStatus?: string; parseAttempts?: number;
+}): void {
+  getDb().prepare(
+    `UPDATE chat_attachments
+        SET storage_bucket = COALESCE(@storageBucket, storage_bucket),
+            storage_path   = COALESCE(@storagePath,   storage_path),
+            raw_expires_at = COALESCE(@rawExpiresAt,   raw_expires_at),
+            parse_status   = COALESCE(@parseStatus,    parse_status),
+            parse_attempts = COALESCE(@parseAttempts,  parse_attempts)
+      WHERE id = @id`
+  ).run({
+    id,
+    storageBucket: fields.storageBucket ?? null,
+    storagePath:   fields.storagePath   ?? null,
+    rawExpiresAt:  fields.rawExpiresAt   ?? null,
+    parseStatus:   fields.parseStatus    ?? null,
+    parseAttempts: fields.parseAttempts  ?? null,
+  });
+}
+
+/** Touch a raw file's TTL — bump raw_expires_at forward on reference so active
+ *  documents don't get swept while a conversation is still using them. */
+export function touchChatAttachmentRawTtl(id: string, expiresAt: number): void {
+  getDb().prepare('UPDATE chat_attachments SET raw_expires_at = ? WHERE id = ?').run(expiresAt, id);
+}
+
+/** Rows whose RAW file has expired but whose PARSED content is retained. The
+ *  caller deletes the bucket object + clears raw-only columns; parsed_markdown
+ *  and doc_chunks are left intact (the core no-data-loss guarantee). */
+export function listExpiredRawAttachments(nowMs: number, limit = 200): Array<{ id: string; storage_bucket: string | null; storage_path: string | null }> {
+  return getDb().prepare(
+    `SELECT id, storage_bucket, storage_path
+       FROM chat_attachments
+      WHERE raw_expires_at IS NOT NULL AND raw_expires_at < ?
+        AND (storage_path IS NOT NULL OR bytes IS NOT NULL)
+      ORDER BY raw_expires_at ASC
+      LIMIT ?`
+  ).all(nowMs, limit) as Array<{ id: string; storage_bucket: string | null; storage_path: string | null }>;
+}
+
+/** Clear ONLY the raw-file columns (bucket object bytes) after the object is
+ *  deleted from storage. Parsed markdown + parse metadata are preserved. */
+export function clearChatAttachmentRaw(id: string): void {
+  getDb().prepare(
+    `UPDATE chat_attachments
+        SET bytes = NULL, storage_path = NULL, raw_expires_at = NULL
+      WHERE id = ?`
+  ).run(id);
 }
 
 export function pruneChatAttachments(maxAgeMs: number): number {
@@ -5144,4 +5651,9 @@ export function countAgentImages(opts?: { agentId?: string; sessionId?: string }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const row = getDb().prepare(`SELECT COUNT(*) AS n FROM agent_images ${clause}`).get(params) as { n: number };
   return row?.n ?? 0;
+}
+
+export function getAgentImage(id: string): AgentImageRecord | null {
+  const row = getDb().prepare(`SELECT * FROM agent_images WHERE id = ?`).get(id) as AgentImageRecord | undefined;
+  return row ?? null;
 }

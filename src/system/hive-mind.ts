@@ -157,7 +157,12 @@ export type HiveAction =
   | 'autonomous_task_failed'
   | 'autonomous_stopped'
   | 'task_claimed'
-  | 'task_self_updated';
+  | 'task_self_updated'
+  // SSH machine connections (see src/system/ssh-connect.ts, pending-confirmation.ts)
+  | 'ssh_confirm_requested'
+  | 'ssh_confirm_resolved'
+  | 'ssh_invocation'
+  | 'ssh_alert';
 
 export interface HiveEvent {
   id:         string;

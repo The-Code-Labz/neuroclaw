@@ -10,6 +10,66 @@ export const searchMemoryShape = {
 };
 export const searchMemorySchema = z.object(searchMemoryShape);
 
+// ── Shared Notepad (agent_notes) ────────────────────────────────────────────
+export const writeNoteShape = {
+  title:   z.string().describe('Short title for the note (shown in the Notes tab list).'),
+  content: z.string().describe('The note body in Markdown. No length limit — use this to hand the user a long, continuous document instead of a truncated Discord message.'),
+  pinned:  z.boolean().optional().describe('Pin to the top of the Notes list. Default false.'),
+};
+export const writeNoteSchema = z.object(writeNoteShape);
+
+export const appendNoteShape = {
+  note_id: z.string().optional().describe('Id of the note to append to (from list_notes). Preferred when known.'),
+  title:   z.string().optional().describe('Title of the note to append to. If no note with this title exists it is created. Use this to keep building ONE continuous note across turns.'),
+  content: z.string().describe('Markdown to append to the end of the note.'),
+  attribution: z.boolean().optional().describe('Insert a "— author · timestamp" divider before this block. Default true; set false to append seamlessly into one flowing document.'),
+};
+export const appendNoteSchema = z.object(appendNoteShape);
+
+export const listNotesShape = {
+  include_archived: z.boolean().optional().describe('Include archived notes. Default false.'),
+};
+export const listNotesSchema = z.object(listNotesShape);
+
+export const readNoteShape = {
+  note_id: z.string().optional().describe('Id of the note to read (from list_notes).'),
+  title:   z.string().optional().describe('Exact title of the note to read (alternative to note_id).'),
+};
+export const readNoteSchema = z.object(readNoteShape);
+
+// ── Media gallery (agent_media) ─────────────────────────────────────────────
+export const registerMediaShape = {
+  url:    z.string().optional().describe('Remote https URL of the generated media to store (e.g. an image/video/audio link returned by a generation tool). Provide this OR base64.'),
+  base64: z.string().optional().describe('Base64 (or data: URL) of the media bytes. Provide this OR url.'),
+  kind:   z.enum(['image', 'video', 'audio']).optional().describe('Media kind. If omitted it is inferred from the MIME type.'),
+  title:  z.string().optional().describe('Short human label shown in the Media gallery card.'),
+  prompt: z.string().optional().describe('The prompt or description that produced this media.'),
+  mime_type:   z.string().optional().describe('MIME type, e.g. image/png, video/mp4, audio/mpeg. Inferred from the source when omitted.'),
+  source_tool: z.string().optional().describe('Which tool/model produced it, e.g. voidai_image, chatgpt_image.'),
+};
+export const registerMediaSchema = z.object(registerMediaShape);
+
+export const listMediaShape = {
+  kind:  z.enum(['image', 'video', 'audio']).optional().describe('Filter to one media kind.'),
+  limit: z.number().int().min(1).max(1000).optional().describe('Max items to return (default 100).'),
+};
+export const listMediaSchema = z.object(listMediaShape);
+
+// ── Remote render forge (HyperFrames / Remotion → render-node → R2) ──────────
+export const renderRemoteShape = {
+  engine:       z.enum(['hyperframes', 'remotion']).describe('Which render stack to use. "hyperframes" = an HTML+GSAP composition folder containing index.html (Puppeteer capture → FFmpeg NVENC). "remotion" = a React/TypeScript Remotion project folder.'),
+  project_path: z.string().describe('Absolute local path to the composition folder on the app box. For hyperframes: a folder containing index.html. For remotion: the Remotion project root (containing package.json). node_modules/.git are excluded from upload automatically.'),
+  title:        z.string().optional().describe('Human label for the resulting video in the Media gallery. Defaults to the folder name.'),
+  duration_seconds: z.number().min(0.1).max(600).optional().describe('HyperFrames only: clip length in seconds (default 5).'),
+  fps:          z.number().int().min(1).max(120).optional().describe('HyperFrames only: frames per second (default 30).'),
+  width:        z.number().int().min(16).max(7680).optional().describe('HyperFrames only: viewport width in px (default 1280).'),
+  height:       z.number().int().min(16).max(4320).optional().describe('HyperFrames only: viewport height in px (default 720).'),
+  composition_id: z.string().optional().describe('Remotion only: the composition id to render (default "Main").'),
+  entry:        z.string().optional().describe('Remotion only: entry file relative to the project root (e.g. src/index.ts). Auto-detected when omitted.'),
+  register:     z.boolean().optional().describe('Auto-register the resulting MP4 into the Media gallery (Studio › Media). Default true.'),
+};
+export const renderRemoteSchema = z.object(renderRemoteShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),
@@ -148,6 +208,19 @@ export const fsSearchShape = {
   max_results: z.number().int().optional(),
 };
 export const fsSearchSchema = z.object(fsSearchShape);
+
+export const fsEditShape = {
+  path:      z.string(),
+  oldString: z.string().describe('Exact text to find. Must appear exactly once in the file.'),
+  newString: z.string().describe('Text to replace it with.'),
+};
+export const fsEditSchema = z.object(fsEditShape);
+
+export const globShape = {
+  pattern: z.string().describe("Glob pattern, e.g. 'src/**/*.ts' or '**/*.md'."),
+  path:    z.string().optional().describe('Base directory to search from. Defaults to the workspace root.'),
+};
+export const globSchema = z.object(globShape);
 
 // ── Session uploads (files the user sent from Discord / web GUI) ────────────
 
@@ -500,6 +573,71 @@ export const getAttachmentParsedShape = {
   id: z.string().describe('The attachment_id from the system context block — the UUID after "attachment_id:". Use this tool for files marked "✓ pre-parsed"; use get_attachment for the base64 fallback path.'),
 };
 export const getAttachmentParsedSchema = z.object(getAttachmentParsedShape);
+
+export const searchDocumentShape = {
+  id:    z.string().describe('The attachment_id of the uploaded document to search — the UUID after "attachment_id:" in the system context block.'),
+  query: z.string().describe('A natural-language question or keywords. Returns the most semantically relevant passages from the document instead of the whole thing — use this for LARGE pre-parsed documents flagged "use search_document" rather than dumping the full markdown into context.'),
+  top_k: z.number().int().min(1).max(20).optional().describe('How many passages to return (default 6).'),
+};
+export const searchDocumentSchema = z.object(searchDocumentShape);
+
+// ── Notebook / collection RAG (spec: native-notebook-rag) ──────────────────
+export const notebookCreateShape = {
+  title:       z.string().describe('Name of the notebook (collection of documents).'),
+  description: z.string().optional().describe('Optional description of what the notebook is for.'),
+};
+export const notebookCreateSchema = z.object(notebookCreateShape);
+
+export const notebookListShape = {} as const;
+export const notebookListSchema = z.object(notebookListShape);
+
+export const notebookUseShape = {
+  notebook_id: z.string().describe('The notebook id to make the active notebook for this conversation.'),
+};
+export const notebookUseSchema = z.object(notebookUseShape);
+
+export const notebookStatusShape = {} as const;
+export const notebookStatusSchema = z.object(notebookStatusShape);
+
+export const notebookAddSourceShape = {
+  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook for this conversation.'),
+  source:      z.string().describe('An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1.'),
+};
+export const notebookAddSourceSchema = z.object(notebookAddSourceShape);
+
+export const notebookSourceListShape = {
+  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
+};
+export const notebookSourceListSchema = z.object(notebookSourceListShape);
+
+export const notebookAskShape = {
+  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
+  question:    z.string().describe('The question to answer using RAG across ALL documents in the notebook.'),
+  top_k:       z.number().int().min(1).max(30).optional().describe('How many passages to retrieve (default 10).'),
+};
+export const notebookAskSchema = z.object(notebookAskShape);
+
+// ── SSH machine connections (spec: ssh-machine-connections) ────────────────
+export const sshRunShape = {
+  machine: z.string().describe('Registered machine name or id (from the Connect → Machines tab).'),
+  command: z.string().describe('Shell command to run on the remote host.'),
+  timeout_ms: z.number().int().min(1000).max(300000).optional().describe('Command timeout in ms (default 60000, max 300000).'),
+};
+export const sshRunSchema = z.object(sshRunShape);
+
+export const sshUploadShape = {
+  machine: z.string().describe('Registered machine name or id.'),
+  local_path: z.string().describe('Absolute path of the local file to upload.'),
+  remote_path: z.string().describe('Destination absolute path on the remote host.'),
+};
+export const sshUploadSchema = z.object(sshUploadShape);
+
+export const sshDownloadShape = {
+  machine: z.string().describe('Registered machine name or id.'),
+  remote_path: z.string().describe('Absolute path of the remote file to download.'),
+  local_path: z.string().describe('Destination absolute path on the local host.'),
+};
+export const sshDownloadSchema = z.object(sshDownloadShape);
 
 export const generateImageShape = {
   prompt:  z.string().describe('What to generate.'),

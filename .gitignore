@@ -99,3 +99,11 @@ docs/specs/**
 GEMINI.md
 .codex/
 .codex/**tmp/audio/
+
+# Local diagnostic dumps (contain live tokens — never commit)
+forge_api_gateway_inspection.json
+forge_api_gateway_inspection.redacted.json
+forge_api_gateway_http_responses_raw.md
+# Agent-generated product scaffolds (own repos / node_modules)
+forge/
+projects/

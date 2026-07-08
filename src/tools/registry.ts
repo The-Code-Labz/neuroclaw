@@ -58,7 +58,8 @@ import { type TaskNotifyPolicy } from '../system/task-notify-policy';
 import {
   createBackgroundTask, completeBackgroundTask, failBackgroundTask, taskEvents,
 } from '../system/background-tasks';
-import { bashRun, fsRead, fsWrite, fsList, fsSearch, checkFsBoundary } from '../system/exec-tools';
+import { bashRun, fsRead, fsWrite, fsList, fsSearch, fsEdit, globFiles, checkFsBoundary } from '../system/exec-tools';
+import { tryRelay } from '../system/relay';
 import { listAccessible } from '../broker/agentSecrets';
 import { browserlessRequest, bingSearchViaBrowser, renderViaProxyClearingChallenge } from '../system/browser';
 import { braveSearch } from '../system/brave-search';
@@ -66,6 +67,10 @@ import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
 import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
+import { docNotebooksEnabled } from '../system/doc-notebooks';
+import { listNotes, getNote, getNoteByTitle, createNote, appendNote } from '../system/notes-store';
+import { mediaEnabled, listMedia as listMediaStore, registerMediaFromUrl, registerMediaFromBase64 } from '../system/media-store';
+import { renderRemote } from '../system/render-forge';
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
@@ -177,6 +182,90 @@ function gateHermes(ctx: ToolContext): GateResult {
     return { allowed: false, reason: 'hermes media tools not available at spawn depth >= 3' };
   }
   return ALLOW;
+}
+// spec: ssh-machine-connections — two-layer gate. Global kill-switch
+// (SSH_TOOLS_ENABLED) + per-agent ssh_enabled (mirrors exec_enabled), and never
+// available to sub-agents (they can't hold broker identity for the credential).
+function gateSsh(ctx: ToolContext): GateResult {
+  if (!config.ssh.enabled) return { allowed: false, reason: 'SSH tools disabled (SSH_TOOLS_ENABLED=false)' };
+  if (!ctx.agentId) return { allowed: false, reason: 'ssh requires an agent context' };
+  if ((ctx.spawnDepth ?? 0) >= 1) return { allowed: false, reason: 'ssh not available to sub-agents' };
+  const agent = getAgentById(ctx.agentId);
+  if (!agent?.ssh_enabled) return { allowed: false, reason: 'ssh is not enabled for this agent' };
+  return ALLOW;
+}
+// render_remote is a CONSTRAINED tool (fixed machine, no arbitrary shell), so it
+// gets a lighter gate than raw ssh_run: it honours the master SSH switch and
+// needs agent context, but does NOT require the per-agent ssh_enabled capability
+// — the goal is that any agent can dispatch a render to the forge.
+function gateRender(ctx: ToolContext): GateResult {
+  if (!config.ssh.enabled) return { allowed: false, reason: 'render forge unavailable (SSH_TOOLS_ENABLED=false)' };
+  if (!ctx.agentId) return { allowed: false, reason: 'render requires an agent context' };
+  return ALLOW;
+}
+// spec: native-notebook-rag — runtime flag flip, no restart (mirrors gateKb).
+function gateNotebooks(_ctx: ToolContext): GateResult {
+  return docNotebooksEnabled()
+    ? ALLOW
+    : { allowed: false, reason: 'notebooks disabled (DOC_NOTEBOOKS_ENABLED=false)' };
+}
+
+// Media gallery — gated on R2 object-storage creds being present.
+function gateMedia(_ctx: ToolContext): GateResult {
+  return mediaEnabled()
+    ? ALLOW
+    : { allowed: false, reason: 'media storage not configured (R2 creds missing)' };
+}
+
+// ── Notebook handlers (shared by notebook_* and notebooklm_* aliases) ───────
+async function nbCreate(args: { title: string; description?: string }, ctx: ToolContext) {
+  const { createNotebook } = await import('../system/doc-notebooks');
+  const r = await createNotebook({ sessionId: ctx.sessionId ?? null, title: args.title, description: args.description });
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'create failed' };
+  return { ok: true, notebook: { id: r.data.id, title: r.data.title, session_id: r.data.session_id, created_at: r.data.created_at } };
+}
+async function nbList(_args: unknown, _ctx: ToolContext) {
+  const { listNotebooks } = await import('../system/doc-notebooks');
+  const r = await listNotebooks();
+  if (!r.ok) return { ok: false, error: r.error ?? 'list failed' };
+  return { ok: true, notebooks: (r.data ?? []).map(n => ({ id: n.id, title: n.title, source_count: n.source_count, updated_at: n.updated_at })) };
+}
+async function nbUse(args: { notebook_id: string }, ctx: ToolContext) {
+  const { getNotebook, useNotebook } = await import('../system/doc-notebooks');
+  const nb = await getNotebook(args.notebook_id);
+  if (!nb) return { ok: false, error: `notebook "${args.notebook_id}" not found` };
+  useNotebook(ctx.sessionId ?? null, nb.id);
+  return { ok: true, notebook: { id: nb.id, title: nb.title } };
+}
+async function nbStatus(_args: unknown, ctx: ToolContext) {
+  const { getActiveNotebook } = await import('../db');
+  const { getNotebook } = await import('../system/doc-notebooks');
+  const id = ctx.sessionId ? getActiveNotebook(ctx.sessionId) : null;
+  if (!id) return { ok: true, active: null };
+  const nb = await getNotebook(id);
+  return { ok: true, active: nb ? { id: nb.id, title: nb.title } : null };
+}
+async function nbAddSource(args: { notebook_id?: string; source: string }, ctx: ToolContext) {
+  const { addNotebookSource, resolveNotebookId } = await import('../system/doc-notebooks');
+  const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
+  if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
+  const r = await addNotebookSource({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'add source failed' };
+  return { ok: true, source: { notebook_id: nbId, attachment_id: r.data.attachment_id, source_title: r.data.source_title, source_kind: r.data.source_kind }, embedded: r.data.embedded };
+}
+async function nbSourceList(args: { notebook_id?: string }, ctx: ToolContext) {
+  const { listNotebookSources, resolveNotebookId } = await import('../system/doc-notebooks');
+  const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
+  if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
+  const r = await listNotebookSources(nbId);
+  if (!r.ok) return { ok: false, error: r.error ?? 'list failed' };
+  return { ok: true, notebook_id: nbId, sources: (r.data ?? []).map(s => ({ attachment_id: s.attachment_id, title: s.source_title, kind: s.source_kind })) };
+}
+async function nbAsk(args: { notebook_id?: string; question: string; top_k?: number }, ctx: ToolContext) {
+  const { askNotebook, resolveNotebookId } = await import('../system/doc-notebooks');
+  const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
+  if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
+  return askNotebook({ notebookId: nbId, question: args.question, topK: args.top_k });
 }
 
 // ── Sub-agent tool lockdown gate ──────────────────────────────────────────
@@ -432,6 +521,144 @@ export const registry: ToolDef[] = [
         agent_name:   agent?.name,
         session_id:   ctx.sessionId ?? null,
       });
+    },
+  },
+
+  // ── Shared Notepad (agent_notes) ──────────────────────────────────────────
+  // Escape Discord's message-length limit: write / keep appending to a single
+  // Markdown note the user reads and copies in the dashboard Notes tab.
+  {
+    name:        'write_note',
+    core:        true,
+    description: 'Write a Markdown note to the shared Notepad (the dashboard Notes tab). Use this whenever you need to hand the user a LONG or continuous document that would be truncated by Discord\'s message-length limit — reports, plans, full logs, code dumps. Returns the note id (append to it later with append_note).',
+    schema:      S.writeNoteSchema,
+    shape:       S.writeNoteShape,
+    gate:        gateMcp,
+    handler: async (args, ctx) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const note = createNote({
+        title:   args.title,
+        content: args.content,
+        pinned:  args.pinned,
+        author:  agent?.name ?? 'agent',
+        agentId: ctx.agentId ?? null,
+      });
+      return { ok: true, id: note.id, title: note.title, chars: note.content.length, url: `/dashboard#notes` };
+    },
+  },
+  {
+    name:        'append_note',
+    core:        true,
+    description: 'Append Markdown to an existing shared Notepad note (by note_id, or by title). If a title is given and no such note exists, it is created. Use this to build ONE continuous document across turns instead of sending many capped messages.',
+    schema:      S.appendNoteSchema,
+    shape:       S.appendNoteShape,
+    gate:        gateMcp,
+    handler: async (args, ctx) => {
+      if (!args.note_id && !args.title) return { ok: false, error: 'provide note_id or title' };
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const { note, created } = appendNote({
+        id:          args.note_id,
+        title:       args.title,
+        content:     args.content,
+        attribution: args.attribution,
+        author:      agent?.name ?? 'agent',
+        agentId:     ctx.agentId ?? null,
+      });
+      return { ok: true, id: note.id, title: note.title, created, chars: note.content.length, url: `/dashboard#notes` };
+    },
+  },
+  {
+    name:        'list_notes',
+    description: 'List the shared Notepad notes (titles, ids, authors, size) — newest first. Use to find a note id before append_note / read_note.',
+    schema:      S.listNotesSchema,
+    shape:       S.listNotesShape,
+    gate:        gateMcp,
+    handler: async (args) => {
+      const items = listNotes({ includeArchived: args.include_archived });
+      return { ok: true, count: items.length, items };
+    },
+  },
+  {
+    name:        'read_note',
+    description: 'Read the full Markdown content of a shared Notepad note by note_id or exact title.',
+    schema:      S.readNoteSchema,
+    shape:       S.readNoteShape,
+    gate:        gateMcp,
+    handler: async (args) => {
+      const note = args.note_id ? getNote(args.note_id) : (args.title ? getNoteByTitle(args.title) : null);
+      if (!note) return { ok: false, error: 'note not found' };
+      return { ok: true, id: note.id, title: note.title, author: note.author, content: note.content, updated_at: note.updated_at };
+    },
+  },
+
+  // ── Media gallery (agent_media) ──────────────────────────────────────────
+  // Register generated media (image/video/audio) into the Studio › Media tab.
+  // Bytes are stored in R2; the human watches/hears them in the gallery.
+  {
+    name:        'register_media',
+    description: 'Store a piece of generated media (image, video, or audio) in the Media gallery (dashboard Studio › Media tab) so the user can view/play it. Pass the media as a remote https `url` OR a `base64` payload. Use this after generating an image/video/audio so it is saved and playable instead of lost. Returns the media id.',
+    schema:      S.registerMediaSchema,
+    shape:       S.registerMediaShape,
+    gate:        gateMedia,
+    handler: async (args, ctx) => {
+      if (!args.url && !args.base64) return { ok: false, error: 'provide url or base64' };
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const common = {
+        kind:       args.kind,
+        title:      args.title,
+        prompt:     args.prompt,
+        mimeType:   args.mime_type,
+        sourceTool: args.source_tool,
+        author:     agent?.name ?? 'agent',
+        agentId:    ctx.agentId ?? null,
+        sessionId:  ctx.sessionId ?? null,
+      };
+      try {
+        const item = args.url
+          ? await registerMediaFromUrl(args.url, common)
+          : await registerMediaFromBase64(args.base64!, common);
+        return { ok: true, id: item.id, kind: item.kind, size: item.size, url: '/dashboard#studio' };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+  },
+  {
+    name:        'list_media',
+    description: 'List media stored in the Media gallery (newest first) — id, kind, title, prompt, source tool, author. Optionally filter by kind.',
+    schema:      S.listMediaSchema,
+    shape:       S.listMediaShape,
+    gate:        gateMedia,
+    handler: async (args) => {
+      const items = await listMediaStore({ kind: args.kind, limit: args.limit ?? 100 });
+      return { ok: true, count: items.length, items: items.map(({ url: _url, ...rest }) => rest) };
+    },
+  },
+  {
+    name:        'render_remote',
+    description: 'Render a video composition on the GPU render-node and pull the finished MP4 back, auto-landing it in the Media gallery (Studio › Media). Supports two engines: "hyperframes" (an HTML+GSAP folder with index.html — Puppeteer capture → FFmpeg NVENC) and "remotion" (a React/TypeScript Remotion project). Author the composition locally; this dispatches the heavy render off the app box. Returns { ok, mediaId, localPath, renderMs, frames }.',
+    schema:  S.renderRemoteSchema,
+    shape:   S.renderRemoteShape,
+    gate:    gateRender,
+    handler: async (args, ctx) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      const res = await renderRemote({
+        engine:          args.engine,
+        projectPath:     args.project_path,
+        title:           args.title,
+        durationSeconds: args.duration_seconds,
+        fps:             args.fps,
+        width:           args.width,
+        height:          args.height,
+        compositionId:   args.composition_id,
+        entry:           args.entry,
+        register:        args.register,
+        agentId:         ctx.agentId ?? null,
+        agentName:       agent?.name ?? 'agent',
+        sessionId:       ctx.sessionId ?? null,
+        runId:           ctx.runId ?? null,
+      });
+      return res;
     },
   },
 
@@ -1465,12 +1692,18 @@ Requires ABACUS_API_KEY in .env.`,
   {
     name:        'bash_run',
     core:        true,
-    description: 'Run a shell command on the host. Returns stdout, stderr, exit code, duration. Output is byte-capped; some destructive patterns are hard-blocked.',
+    description: 'Run a shell command on the host. Returns stdout, stderr, exit code, duration. Output is byte-capped; some destructive patterns are hard-blocked. When called from an nclaw-cli session, this runs LOCALLY on the client machine, not the server.',
     schema:      S.bashRunSchema,
     shape:       S.bashRunShape,
     gate:        gateExec,
-    handler: async (args, ctx) =>
-      bashRun({
+    handler: async (args, ctx) => {
+      // Secrets/purpose are broker-scoped server concerns — a relay-attached
+      // CLI client has no access to the broker, so those args only make sense
+      // for local (server-side) execution and are intentionally dropped when
+      // relayed.
+      const relayed = await tryRelay(ctx.sessionId, 'bash_run', { command: args.command, cwd: args.cwd, timeout_ms: args.timeout_ms });
+      if (relayed !== undefined) return relayed;
+      return bashRun({
         command:    args.command,
         cwd:        args.cwd,
         timeout_ms: args.timeout_ms,
@@ -1478,7 +1711,8 @@ Requires ABACUS_API_KEY in .env.`,
         sessionId:  ctx.sessionId ?? undefined,
         secrets:    args.secrets,
         purpose:    args.purpose,
-      }),
+      });
+    },
   },
   {
     // Ungated by design — discovery is available to every agent. Secret NAMES
@@ -1497,40 +1731,80 @@ Requires ABACUS_API_KEY in .env.`,
   {
     name:        'fs_read',
     core:        true,
-    description: 'Read the contents of a file on the host. Output is byte-capped; truncated if too large.',
+    description: 'Read the contents of a file on the host. Output is byte-capped; truncated if too large. When called from an nclaw-cli session, this reads LOCALLY from the client machine, not the server.',
     schema:      S.fsReadSchema,
     shape:       S.fsReadShape,
     gate:        gateExec,
-    handler: async (args, ctx) => fsRead({ path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
+    handler: async (args, ctx) => {
+      const relayed = await tryRelay(ctx.sessionId, 'fs_read', { path: args.path });
+      if (relayed !== undefined) return relayed;
+      return fsRead({ path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined });
+    },
   },
   {
     name:        'fs_write',
     core:        true,
-    description: 'Write to a file on the host. mode=overwrite (default), append, or create (fails if exists). Creates parent dirs.',
+    description: 'Write to a file on the host. mode=overwrite (default), append, or create (fails if exists). Creates parent dirs. When called from an nclaw-cli session, this writes LOCALLY on the client machine, not the server.',
     schema:      S.fsWriteSchema,
     shape:       S.fsWriteShape,
     gate:        gateExec,
-    handler: async (args, ctx) =>
-      fsWrite({ path: args.path, content: args.content, mode: args.mode ?? 'overwrite', agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
+    handler: async (args, ctx) => {
+      const relayed = await tryRelay(ctx.sessionId, 'fs_write', { path: args.path, content: args.content, mode: args.mode ?? 'overwrite' });
+      if (relayed !== undefined) return relayed;
+      return fsWrite({ path: args.path, content: args.content, mode: args.mode ?? 'overwrite', agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined });
+    },
+  },
+  {
+    name:        'fs_edit',
+    core:        true,
+    description: 'Replace an exact, unique substring in a file (must occur exactly once). Prefer this over fs_write for small changes to existing files. When called from an nclaw-cli session, this edits LOCALLY on the client machine, not the server.',
+    schema:      S.fsEditSchema,
+    shape:       S.fsEditShape,
+    gate:        gateExec,
+    handler: async (args, ctx) => {
+      const relayed = await tryRelay(ctx.sessionId, 'fs_edit', { path: args.path, oldString: args.oldString, newString: args.newString });
+      if (relayed !== undefined) return relayed;
+      return fsEdit({ path: args.path, oldString: args.oldString, newString: args.newString, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined });
+    },
   },
   {
     name:        'fs_list',
     core:        true,
-    description: 'List the contents of a directory.',
+    description: 'List the contents of a directory. When called from an nclaw-cli session, this lists LOCALLY on the client machine, not the server.',
     schema:      S.fsListSchema,
     shape:       S.fsListShape,
     gate:        gateExec,
-    handler: async (args, ctx) => fsList({ path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
+    handler: async (args, ctx) => {
+      const relayed = await tryRelay(ctx.sessionId, 'fs_list', { path: args.path });
+      if (relayed !== undefined) return relayed;
+      return fsList({ path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined });
+    },
+  },
+  {
+    name:        'glob',
+    core:        true,
+    description: "Find files by glob pattern (e.g. 'src/**/*.ts'). When called from an nclaw-cli session, this searches LOCALLY on the client machine, not the server.",
+    schema:      S.globSchema,
+    shape:       S.globShape,
+    gate:        gateExec,
+    handler: async (args, ctx) => {
+      const relayed = await tryRelay(ctx.sessionId, 'glob', { pattern: args.pattern, path: args.path });
+      if (relayed !== undefined) return relayed;
+      return globFiles({ pattern: args.pattern, path: args.path, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined });
+    },
   },
   {
     name:        'fs_search',
     core:        true,
-    description: 'Recursively search for a regex/pattern across files (uses ripgrep when available, else grep -rn).',
+    description: 'Recursively search for a regex/pattern across files (uses ripgrep when available, else grep -rn). When called from an nclaw-cli session, this searches LOCALLY on the client machine, not the server.',
     schema:      S.fsSearchSchema,
     shape:       S.fsSearchShape,
     gate:        gateExec,
-    handler: async (args, ctx) =>
-      fsSearch({ pattern: args.pattern, path: args.path, max_results: args.max_results, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined }),
+    handler: async (args, ctx) => {
+      const relayed = await tryRelay(ctx.sessionId, 'fs_search', { pattern: args.pattern, path: args.path, max_results: args.max_results });
+      if (relayed !== undefined) return relayed;
+      return fsSearch({ pattern: args.pattern, path: args.path, max_results: args.max_results, agentId: ctx.agentId ?? undefined, sessionId: ctx.sessionId ?? undefined });
+    },
   },
 
   // ── Session uploads (files the user sent from Discord / web GUI) ──────────
@@ -3166,6 +3440,113 @@ Requires ABACUS_API_KEY in .env.`,
         markdown: rec.parsedContent.markdown,
         stats:    rec.parsedContent.stats,
       };
+    },
+  },
+  {
+    name:        'search_document',
+    core:        true,
+    description: 'Semantic search over a LARGE pre-parsed uploaded document — returns only the passages most relevant to your query instead of the whole markdown. Use this for documents flagged "use search_document" in the context block (too big to inline). For small docs, get_attachment_parsed (full markdown) is fine. Returns { ok, id, name, hits: [{ chunkIndex, content, score }] }.',
+    schema:      S.searchDocumentSchema,
+    shape:       S.searchDocumentShape,
+    handler: async (args: { id: string; query: string; top_k?: number }, ctx: ToolContext) => {
+      // Authz: resolve the attachment and confirm it belongs to THIS session
+      // before searching — an agent must not pull chunks from another session's
+      // document by guessing an attachment_id (A.S.A.G.I by-id authz review).
+      const { getAttachment } = await import('../system/attachment-registry');
+      const { searchDocument, docRagEnabled } = await import('../system/doc-rag');
+      const rec = getAttachment(args.id);
+      if (!rec) {
+        return { ok: false, error: `no attachment with id "${args.id}" — it may have expired or never existed` };
+      }
+      if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
+        return { ok: false, error: 'attachment belongs to a different session' };
+      }
+      if (!docRagEnabled()) {
+        return { ok: false, id: rec.id, name: rec.name, error: 'document search is not enabled — use get_attachment_parsed to read the full markdown instead' };
+      }
+      const hits = await searchDocument({
+        query:        args.query,
+        attachmentId: rec.id,
+        sessionId:    ctx.sessionId ?? rec.sessionId,
+        topK:         args.top_k,
+      });
+      if (!hits.length) {
+        return { ok: true, id: rec.id, name: rec.name, hits: [], note: 'no relevant passages found (the document may not be embedded yet — fall back to get_attachment_parsed for the full text)' };
+      }
+      return {
+        ok:   true,
+        id:   rec.id,
+        name: rec.name,
+        hits: hits.map(h => ({ chunkIndex: h.chunkIndex, content: h.content, score: Number(h.score.toFixed(3)) })),
+      };
+    },
+  },
+  // ── Notebook / collection RAG (spec: native-notebook-rag) ────────────────
+  // NotebookLM replacement: build a named collection of documents and ask
+  // questions across ALL of them with cited answers. notebooklm_* aliases give
+  // drop-in compat during the MCP cutover. All gated by DOC_NOTEBOOKS_ENABLED.
+  { name: 'notebook_create', description: 'Create a named notebook (a collection of documents you can query together, like NotebookLM). Returns { ok, notebook }.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
+  { name: 'notebook_list', description: 'List all notebooks with their source counts. Returns { ok, notebooks }.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
+  { name: 'notebook_use', description: 'Set the active notebook for this conversation so later notebook tools can omit notebook_id. Returns { ok, notebook }.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
+  { name: 'notebook_status', description: 'Show the active notebook for this conversation. Returns { ok, active }.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
+  { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Returns { ok, source, embedded }.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
+  { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
+  { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  // notebooklm_* aliases (same handlers) — drop-in for the MCP contract.
+  { name: 'notebooklm_create', description: 'Alias of notebook_create.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
+  { name: 'notebooklm_list', description: 'Alias of notebook_list.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
+  { name: 'notebooklm_use', description: 'Alias of notebook_use.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
+  { name: 'notebooklm_status', description: 'Alias of notebook_status.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
+  { name: 'notebooklm_source_add', description: 'Alias of notebook_add_source.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
+  { name: 'notebooklm_source_list', description: 'Alias of notebook_source_list.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
+  { name: 'notebooklm_ask', description: 'Alias of notebook_ask.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  {
+    name:        'ssh_run',
+    description: 'Run a shell command on a registered remote machine over SSH. The machine (host, user, and its broker-stored key/password) is configured in the Connect → Machines tab; you reference it by name. Credentials are resolved server-side via the broker — you never see the key. Returns { ok, machine, exitCode, stdout, stderr }.',
+    schema:  S.sshRunSchema,
+    shape:   S.sshRunShape,
+    gate:    gateSsh,
+    handler: async (args: { machine: string; command: string; timeout_ms?: number }, ctx: ToolContext) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      if (!agent) return { ok: false, error: 'no agent context' };
+      const { sshRunCommand } = await import('../system/ssh-connect');
+      return sshRunCommand({
+        machineRef: args.machine, command: args.command,
+        agentId: agent.id, agentName: agent.name, sessionId: ctx.sessionId ?? '',
+        runId: ctx.runId ?? null, timeoutMs: args.timeout_ms,
+      });
+    },
+  },
+  {
+    name:        'ssh_upload',
+    description: 'Upload a local file to a registered remote machine over SFTP. Reference the machine by its name from the Connect → Machines tab. Returns { ok, machine, error? }.',
+    schema:  S.sshUploadSchema,
+    shape:   S.sshUploadShape,
+    gate:    gateSsh,
+    handler: async (args: { machine: string; local_path: string; remote_path: string }, ctx: ToolContext) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      if (!agent) return { ok: false, error: 'no agent context' };
+      const { sshUpload } = await import('../system/ssh-connect');
+      return sshUpload({
+        machineRef: args.machine, localPath: args.local_path, remotePath: args.remote_path,
+        agentId: agent.id, agentName: agent.name, sessionId: ctx.sessionId ?? '', runId: ctx.runId ?? null,
+      });
+    },
+  },
+  {
+    name:        'ssh_download',
+    description: 'Download a remote file from a registered machine over SFTP to a local path. Reference the machine by its name from the Connect → Machines tab. Returns { ok, machine, error? }.',
+    schema:  S.sshDownloadSchema,
+    shape:   S.sshDownloadShape,
+    gate:    gateSsh,
+    handler: async (args: { machine: string; remote_path: string; local_path: string }, ctx: ToolContext) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      if (!agent) return { ok: false, error: 'no agent context' };
+      const { sshDownload } = await import('../system/ssh-connect');
+      return sshDownload({
+        machineRef: args.machine, remotePath: args.remote_path, localPath: args.local_path,
+        agentId: agent.id, agentName: agent.name, sessionId: ctx.sessionId ?? '', runId: ctx.runId ?? null,
+      });
     },
   },
   {

@@ -189,6 +189,15 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   // ── Inngest (durable job queue) — NOTE: Infisical keys are spelled INGEST_* ─
   { brokerNames: ['INGEST_EVENT_KEY',   'SHARED_INGEST_EVENT_KEY'],   envVar: 'INNGEST_EVENT_KEY' },
   { brokerNames: ['INGEST_SIGNING_KEY', 'SHARED_INGEST_SIGNING_KEY'], envVar: 'INNGEST_SIGNING_KEY' },
+
+  // ── Cloudflare R2 (Media gallery object storage). S3-compatible; the endpoint
+  // is derived from the account id (https://<account>.r2.cloudflarestorage.com),
+  // so no separate endpoint secret is needed. Values are .trim()'d on inject,
+  // which also strips the trailing newline the bucket name was pasted with.
+  { brokerNames: ['R2_ACCOUNT_ID',        'SHARED_R2_ACCOUNT_ID'],        envVar: 'R2_ACCOUNT_ID' },
+  { brokerNames: ['R2_ACCESS_KEY_ID',     'SHARED_R2_ACCESS_KEY_ID'],     envVar: 'R2_ACCESS_KEY_ID' },
+  { brokerNames: ['R2_SECRET_ACCESS_KEY', 'SHARED_R2_SECRET_ACCESS_KEY'], envVar: 'R2_SECRET_ACCESS_KEY' },
+  { brokerNames: ['R2_BUCKET_NAME',       'SHARED_R2_BUCKET_NAME'],       envVar: 'R2_BUCKET_NAME' },
 ];
 
 /**

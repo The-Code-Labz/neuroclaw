@@ -67,10 +67,10 @@ const PAGES = {
   chat:        { label: 'Chat',            cmp: lazyPage(() => import('./page-chat.jsx'),         'Chat')        },
   agents:      { label: 'Agents',          cmp: lazyPage(() => import('./page-agents-hub.jsx'),   'AgentsHub')   }, // Agents · Comms · Hive Mind
   tasks:       { label: 'Mission Control', cmp: lazyPage(() => import('./page-tasks-hub.jsx'),    'TasksHub')    }, // Tasks · Automation
-  studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · NeuroLab · Terminal · Neuro Room
-  gallery:     { label: 'Gallery',         cmp: lazyPage(() => import('./page-gallery.jsx'),      'Gallery')     }, // Agent-generated image archive
+  studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · NeuroLab · Terminal · Neuro Room · Gallery
   // ── MIND ──
   memory:      { label: 'Memory',          cmp: lazyPage(() => import('./page-memory-hub.jsx'),   'MemoryHub')   }, // Memory · Vault · Dream
+  notes:       { label: 'Notes',           cmp: lazyPage(() => import('./page-notes.jsx'),        'Notes')       }, // Shared notepad — agents write markdown, user reads/copies
   // ── SYSTEM ──
   connect:     { label: 'Connect',         cmp: lazyPage(() => import('./page-connect-hub.jsx'),  'ConnectHub')  }, // Providers · MCP · Skills · Channels · Composio
   security:    { label: 'Security',        cmp: lazyPage(() => import('./page-security.jsx'),     'Security')    }, // Sentinel · Approvals · Secrets
@@ -146,6 +146,7 @@ const REDIRECTS = {
   // Memory
   vault:     'memory/vault',
   dream:     'memory/dream',
+  notebooks: 'memory/notebooks',
   // Agents
   comms:     'agents/comms',
   hivemind:  'agents/hivemind',
@@ -156,6 +157,7 @@ const REDIRECTS = {
   neurolab:  'studio/neurolab',
   terminal:  'studio/terminal',
   neuroroom: 'studio/neuroroom',
+  gallery:   'studio/gallery',
   // Connect
   providers:   'connect/providers',
   mcp:         'connect/mcp',

@@ -122,7 +122,8 @@ function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: 
     'early. Return your result as text and the parent agent performs any writes, memory persistence, or actions.' +
     RESEARCH_DISCIPLINE;
   const note = bashAllowed
-    ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.' + toolNote
+    ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.' +
+      '\n\nCRITICAL — READ BEFORE EDIT: The Edit/Write tools enforce a read-before-write guard. Before you Edit or overwrite ANY existing file, you MUST call Read on that exact file first in this same turn — even if you already know its contents from context. If an Edit fails with "File has not been read yet", do NOT retry the same Edit: call Read on that file, then Edit. Never repeat a failing Edit.' + toolNote
     : '\n\nNOTE: You are a sub-agent. You cannot write to disk or run shell commands. OUTPUT CONTRACT for code tasks: return complete file content in fenced code blocks annotated with the target path (e.g. ```typescript src/foo.ts\n...\n```), stacked for multiple files — the parent applies them. For research/analysis tasks, return the actual findings/answer as text.' + toolNote;
   return sanitized + note;
 }

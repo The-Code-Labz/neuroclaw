@@ -54,6 +54,13 @@ export const config = {
       model:         process.env.ROUTER_MODEL?.trim() || undefined,
     };
   },
+  // spec: ssh-machine-connections — agent SSH capability kill-switch.
+  // Fail-closed: absent env → disabled. Per-agent ssh_enabled is the second gate.
+  get ssh() {
+    return {
+      enabled: process.env.SSH_TOOLS_ENABLED === 'true',
+    };
+  },
   get spawning() {
     return {
       enabled:            process.env.SPAWN_AGENTS_ENABLED === 'true',
@@ -107,36 +114,23 @@ export const config = {
   },
   get background() {
     return {
-      // The OpenRouter *backup* tier for the VoidAI-first path below (and the
-      // client getBgClient() returns). `model` is the single OpenRouter backup
-      // model for every gemini-tier background task — gemini-3.5-flash per user
-      // (was flash-lite). bgChatCompletion() falls back to this when the VoidAI
-      // haiku attempt errors/times out. NOTE: OpenRouter account is currently
-      // out of credits (402), so this backup only works once it's funded.
-      provider: process.env.BG_PROVIDER?.trim() || 'openrouter',
-      model:    process.env.BG_MODEL?.trim()    || 'google/gemini-3.5-flash',
-      // ── VoidAI-first background routing ──────────────────────────────────
-      // When enabled, bgChatCompletion() tries a VoidAI model first and falls
-      // back to the OpenRouter `model` above on any error/timeout.
-      // Default model is claude-haiku-4-5: benchmarked at ~1-2s and rock-solid
-      // on VoidAI. (Every VoidAI *gemini* is far worse — 2.5-flash reasons for
-      // ~8-40s, 3.5-flash ~55s, flash-lite ~21s; the OpenAI minis were 9-30s or
-      // flaky.) Kill switch: BG_VOIDAI_FIRST=false reverts every background call
-      // to OpenRouter-primary with no VoidAI attempt.
-      voidaiFirst:  (process.env.BG_VOIDAI_FIRST ?? 'true').toLowerCase() !== 'false',
-      voidaiModel:  process.env.BG_VOIDAI_MODEL?.trim() || 'claude-haiku-4-5-20251001',
-      // For reasoning models (e.g. if BG_VOIDAI_MODEL is switched to a gemini),
-      // VoidAI spends the token budget thinking before answering, so a small
-      // max_tokens returns empty content. Cap reasoning low and floor the budget
-      // so the VoidAI attempt always has room for actual content. Harmless for
-      // non-reasoning models like haiku (param ignored). '' disables the param.
-      voidaiReasoningEffort: (process.env.BG_VOIDAI_REASONING_EFFORT ?? 'low').trim(),
-      voidaiMinTokens:       parseInt(process.env.BG_VOIDAI_MIN_TOKENS ?? '512', 10),
-      // Per-attempt timeout (ms) on the VoidAI try. Set generously (90s) because
-      // the OpenRouter fallback is only a real safety net when that account has
-      // credit — when it doesn't, cutting VoidAI off early just hard-fails the
-      // call. haiku normally returns in ~2s, so this is just a hang ceiling.
-      voidaiTimeoutMs: parseInt(process.env.BG_VOIDAI_TIMEOUT_MS ?? '90000', 10),
+      // Split-provider background routing (per user 2026-07-07):
+      //  - Default tier  = VoidAI gpt-4.1-nano. Non-reasoning, cheap, on the flat
+      //    VoidAI plan we already pay for, accepts temperature:0. Handles the 7
+      //    "wash" bg tasks (session-namer, decomposer, dream-cycle,
+      //    context-compactor, skill-forge, holdout-reviewer, doc-notebooks).
+      //  - Gemini tier   = OpenRouter google/gemini-2.5-flash-lite. Used ONLY by
+      //    the nuanced-inference callers that pass { preferGemini: true }
+      //    (memory-extractor, user-profiler) where gemini's reasoning edge and
+      //    memory-quality compounding actually matter.
+      // No cross-provider fallback: each caller has one lane. `provider`/`model`
+      // are kept for getBgClient()/embeddings compatibility.
+      provider:    process.env.BG_PROVIDER?.trim()      || 'openrouter',
+      model:       process.env.BG_MODEL?.trim()         || 'google/gemini-2.5-flash-lite',
+      // Default VoidAI model for the "rest" of the background tasks.
+      voidaiModel: process.env.BG_VOIDAI_MODEL?.trim()  || 'gpt-4.1-nano',
+      // Gemini model for preferGemini callers (extractor, profiler).
+      geminiModel: process.env.BG_GEMINI_MODEL?.trim()  || 'google/gemini-2.5-flash-lite',
     };
   },
   get skillForge() {
@@ -526,7 +520,7 @@ export const config = {
       // fs_read/fs_list are read-only and allowed — sub-agents need them to inspect cloned repos etc.
       // See specs/sub-agent-tool-lockdown.md Fix 1.
       blockedTools: (process.env.SUB_AGENT_BLOCKED_TOOLS ?? [
-        'fs_write', 'fs_search',
+        'fs_write', 'fs_edit', 'fs_search',
         'bash_run',
         'write_vault_note', 'save_session_summary',
         'manage_task', 'manage_project',
@@ -628,7 +622,7 @@ export const config = {
       // (default pipeline, universal describer); hermesModel = Grok via Hermes
       // (allowlist agents whose images Gemini refuses). Each provider resolves to
       // its OWN model so the hermes path never sends a gemini model string to xAI.
-      openrouterModel: process.env.VISION_OPENROUTER_MODEL?.trim() || 'google/gemini-3.1-flash',
+      openrouterModel: process.env.VISION_OPENROUTER_MODEL?.trim() || 'google/gemini-3.5-flash',
       hermesModel:     process.env.VISION_HERMES_MODEL?.trim() || 'grok-4',
       prompt:     process.env.VISION_PROMPT?.trim()
                   || 'Describe this image in detail, including text, objects, layout, and any notable visual elements. Be concise but complete — your description is the only context an LLM will see.',

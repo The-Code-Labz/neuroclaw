@@ -89,7 +89,24 @@ import {
   type CronJob,
 } from '../db';
 import { getSkillTelemetry } from '../db';
-import { getGallery } from '../image/image-archive';
+import { listPendingConfirmations, resolvePendingConfirmation, getPendingConfirmation } from '../db';
+import {
+  listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
+} from '../db';
+import { getGallery, archiveUploadedImage, fetchStoredImage } from '../image/image-archive';
+import {
+  docNotebooksEnabled, listNotebooks, createNotebook, deleteNotebook,
+  listNotebookSources, addNotebookSource, askNotebook,
+} from '../system/doc-notebooks';
+import {
+  listNotes as listAgentNotes, getNote as getAgentNote,
+  createNote as createAgentNote, updateNote as updateAgentNote, deleteNote as deleteAgentNote,
+} from '../system/notes-store';
+import {
+  mediaEnabled, listMedia, getMediaItem, presignDownload as presignMediaDownload,
+  setArchived as setMediaArchived, deleteMedia, registerMediaFromUrl, registerMediaFromBase64,
+  type MediaKind,
+} from '../system/media-store';
 import cron from 'node-cron';
 import { syncJob, executeJobNow, cronEvents } from '../system/cron-scheduler';
 import {
@@ -1120,6 +1137,456 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // ── Pending human confirmations (SSH critical-run + TOFU host-key pin) ──────
+  // The block-until-human primitive (§4.3). The dashboard lists open requests
+  // here and approves/denies them; the waiting turn polls the row. Inherits the
+  // /api/* auth guard — only an authenticated operator can resolve.
+  app.get('/api/ssh/confirmations', (c) => {
+    try {
+      return c.json({ ok: true, items: listPendingConfirmations() });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), items: [] }, 500);
+    }
+  });
+
+  app.post('/api/ssh/confirmations/:id', async (c) => {
+    const id = c.req.param('id');
+    let body: { decision?: string } = {};
+    try { body = await c.req.json(); } catch { /* empty body ok */ }
+    const decision = (body.decision ?? '').toLowerCase();
+    if (decision !== 'approve' && decision !== 'deny') {
+      return c.json({ ok: false, error: 'decision must be "approve" or "deny"' }, 400);
+    }
+    const row = getPendingConfirmation(id);
+    if (!row) return c.json({ ok: false, error: 'confirmation not found' }, 404);
+    const status = decision === 'approve' ? 'approved' : 'denied';
+    const res = resolvePendingConfirmation(id, status, 'dashboard:operator');
+    // race-safe: ok:false means it was already resolved/expired — surface that.
+    if (!res.ok) return c.json({ ok: false, error: `already ${getPendingConfirmation(id)?.status ?? 'resolved'}` }, 409);
+    return c.json({ ok: true, id, status });
+  });
+
+  // ── SSH Machines (Connect → Machines tab, spec deliverable #6) ─────────────
+  // All routes inherit the dashboard-token guard. Credentials never touch these
+  // routes — machines hold only the broker secret NAME. Reject secret-shaped
+  // notes/tags (§9.2 — someone WILL paste a password into "notes").
+  const SECRET_SHAPE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|\bAKIA[0-9A-Z]{16}\b|\b(?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*\S+/i;
+
+  app.get('/api/ssh/machines', (c) => {
+    try {
+      // Never surface fingerprint bytes beyond a short display prefix; no secrets exist here anyway.
+      return c.json({ ok: true, items: listSshMachines() });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), items: [] }, 500);
+    }
+  });
+
+  app.post('/api/ssh/machines', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const name = String(b.name ?? '').trim();
+    const host = String(b.host ?? '').trim();
+    const username = String(b.username ?? '').trim();
+    const secret_name = String(b.secret_name ?? '').trim();
+    if (!name || !host || !username || !secret_name) {
+      return c.json({ ok: false, error: 'name, host, username and secret_name are required' }, 400);
+    }
+    if (SECRET_SHAPE.test(String(b.notes ?? '')) || (Array.isArray(b.tags) && b.tags.some((t) => SECRET_SHAPE.test(String(t))))) {
+      return c.json({ ok: false, error: 'notes/tags look like they contain a credential — store keys/passwords in the broker, not here' }, 400);
+    }
+    try {
+      const row = createSshMachine({
+        name, host, username, secret_name,
+        port: b.port ? Number(b.port) : 22,
+        auth_method: b.auth_method === 'password' ? 'password' : 'key',
+        passphrase_secret_name: b.passphrase_secret_name ? String(b.passphrase_secret_name).trim() : null,
+        sensitivity: ['low', 'high', 'critical'].includes(String(b.sensitivity)) ? String(b.sensitivity) : 'low',
+        allowed_agents: Array.isArray(b.allowed_agents) ? b.allowed_agents.map(String) : [],
+        legacy_algos: b.legacy_algos === true,
+        tags: Array.isArray(b.tags) ? b.tags.map(String) : [],
+        notes: b.notes ? String(b.notes) : null,
+      });
+      return c.json({ ok: true, machine: row });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  app.patch('/api/ssh/machines/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!getSshMachine(id)) return c.json({ ok: false, error: 'machine not found' }, 404);
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    if (SECRET_SHAPE.test(String(b.notes ?? '')) || (Array.isArray(b.tags) && b.tags.some((t) => SECRET_SHAPE.test(String(t))))) {
+      return c.json({ ok: false, error: 'notes/tags look like they contain a credential' }, 400);
+    }
+    const fields: Record<string, unknown> = {};
+    for (const k of ['name', 'host', 'username', 'auth_method', 'secret_name', 'passphrase_secret_name', 'sensitivity', 'notes', 'jump_host'] as const) {
+      if (b[k] !== undefined) fields[k] = b[k];
+    }
+    if (b.port !== undefined) fields.port = Number(b.port);
+    if (b.allowed_agents !== undefined) fields.allowed_agents = Array.isArray(b.allowed_agents) ? b.allowed_agents.map(String) : [];
+    if (b.tags !== undefined) fields.tags = Array.isArray(b.tags) ? b.tags.map(String) : [];
+    if (b.disabled !== undefined) fields.disabled = b.disabled === true;
+    if (b.legacy_algos !== undefined) fields.legacy_algos = b.legacy_algos === true;
+    // Security: if the endpoint (host/port) changed, the pinned TOFU host key is
+    // now stale — re-arm verification so the next connect re-captures it instead
+    // of false-tripping the mismatch → auto-quarantine path on a legitimate move.
+    const cur = getSshMachine(id);
+    const hostChanged = fields.host !== undefined && String(fields.host) !== String(cur?.host ?? '');
+    const portChanged = fields.port !== undefined && Number(fields.port) !== Number(cur?.port ?? 22);
+    if (hostChanged || portChanged) {
+      fields.host_fingerprint = null;
+      fields.fingerprint_status = 'pending_verification';
+    }
+    try {
+      updateSshMachine(id, fields);
+      return c.json({ ok: true, machine: getSshMachine(id), reverified: hostChanged || portChanged });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  app.delete('/api/ssh/machines/:id', (c) => {
+    return c.json(deleteSshMachine(c.req.param('id')));
+  });
+
+  // Operator "Test Connection" — bypasses the per-agent grant (operator:true).
+  // First-seen triggers the TOFU pin-confirm flow; surfaces the captured fingerprint.
+  app.post('/api/ssh/machines/:id/test', async (c) => {
+    const id = c.req.param('id');
+    const m = getSshMachine(id);
+    if (!m) return c.json({ ok: false, error: 'machine not found' }, 404);
+    try {
+      const { sshTestConnection } = await import('../system/ssh-connect');
+      const res = await sshTestConnection({ machineRef: id });
+      const after = getSshMachine(id);
+      return c.json({
+        ok: res.ok, result: res,
+        fingerprint: after?.host_fingerprint ?? null,
+        fingerprint_status: after?.fingerprint_status ?? null,
+      });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  // Operator confirms a captured (pending) host key → mark verified (§10).
+  app.post('/api/ssh/machines/:id/verify-fingerprint', (c) => {
+    const id = c.req.param('id');
+    const m = getSshMachine(id);
+    if (!m) return c.json({ ok: false, error: 'machine not found' }, 404);
+    if (!m.host_fingerprint) return c.json({ ok: false, error: 'no fingerprint captured yet — run Test Connection first' }, 400);
+    updateSshMachine(id, { fingerprint_status: 'verified' });
+    return c.json({ ok: true, machine: getSshMachine(id) });
+  });
+
+  app.get('/api/ssh/audit', (c) => {
+    const machineId = c.req.query('machine') || undefined;
+    const limit = Number(c.req.query('limit') || 100);
+    try {
+      return c.json({ ok: true, items: querySshAudit({ machineId, limit }) });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), items: [] }, 500);
+    }
+  });
+
+  // ── Notebooks (Memory → Notebooks tab, native NotebookLM replacement) ───────
+  // Global collections of parsed+embedded docs. Flag-gated (DOC_NOTEBOOKS_ENABLED);
+  // when off, GET returns enabled:false so the tab shows the enable hint. All
+  // routes inherit the dashboard-token guard. Operator context → sessionId is the
+  // stable dashboard session (keeps attachment-ownership self-consistent).
+  const NB_SESSION = 'dashboard-notebooks';
+
+  app.get('/api/notebooks', async (c) => {
+    if (!docNotebooksEnabled()) return c.json({ ok: true, enabled: false, items: [] });
+    const r = await listNotebooks();
+    return c.json({ ok: r.ok, enabled: true, items: r.data ?? [], error: r.error });
+  });
+
+  app.post('/api/notebooks', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const r = await createNotebook({
+      sessionId: NB_SESSION,
+      title: String(b.title ?? '').trim(),
+      description: b.description ? String(b.description) : undefined,
+    });
+    return c.json(r.ok ? { ok: true, notebook: r.data } : { ok: false, error: r.error }, r.ok ? 200 : 400);
+  });
+
+  app.delete('/api/notebooks/:id', async (c) => {
+    const r = await deleteNotebook(c.req.param('id'));
+    return c.json(r.ok ? { ok: true } : { ok: false, error: r.error }, r.ok ? 200 : 400);
+  });
+
+  app.get('/api/notebooks/:id/sources', async (c) => {
+    const r = await listNotebookSources(c.req.param('id'));
+    return c.json({ ok: r.ok, items: r.data ?? [], error: r.error });
+  });
+
+  // Add a source by attachment_id OR URL (mirrors the notebook_add_source tool).
+  app.post('/api/notebooks/:id/sources', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const source = String(b.source ?? '').trim();
+    if (!source) return c.json({ ok: false, error: 'source (attachment_id or URL) required' }, 400);
+    const r = await addNotebookSource({ notebookId: c.req.param('id'), source, sessionId: NB_SESSION });
+    return c.json(r.ok ? { ok: true, source: r.data } : { ok: false, error: r.error }, r.ok ? 200 : 400);
+  });
+
+  // Upload one or more document files directly into a notebook (the core
+  // NotebookLM interaction): register each as an attachment → add as a source
+  // (parse via DocuFlow /parse/url → embed → membership). Multipart "file" fields.
+  app.post('/api/notebooks/:id/upload', async (c) => {
+    const id = c.req.param('id');
+    if (!docNotebooksEnabled()) return c.json({ ok: false, error: 'notebooks disabled' }, 400);
+    const ct = c.req.header('content-type') || '';
+    if (!ct.includes('multipart/form-data')) {
+      return c.json({ ok: false, error: 'expected multipart/form-data with one or more "file" fields' }, 400);
+    }
+    let form: FormData;
+    try { form = await c.req.formData(); } catch { return c.json({ ok: false, error: 'invalid form data' }, 400); }
+    const files = form.getAll('file').filter((f): f is File => f instanceof File);
+    if (files.length === 0) return c.json({ ok: false, error: 'no files provided' }, 400);
+    if (files.length > 25) return c.json({ ok: false, error: 'too many files in one request (max 25)' }, 400);
+
+    const { registerAttachment } = await import('../system/attachment-registry');
+    let added = 0, failed = 0;
+    const results: Array<{ name: string; ok: boolean; error?: string }> = [];
+    for (const file of files) {
+      const name = file.name || 'document';
+      try {
+        const buf = Buffer.from(await file.arrayBuffer());
+        const reg = registerAttachment({
+          sessionId: NB_SESSION, name,
+          data: buf.toString('base64'),
+          mime: file.type || 'application/octet-stream',
+        });
+        if (!reg.ok) { failed++; results.push({ name, ok: false, error: reg.error }); continue; }
+        const r = await addNotebookSource({ notebookId: id, source: reg.descriptor.id, sessionId: NB_SESSION });
+        if (r.ok) { added++; results.push({ name, ok: true }); }
+        else      { failed++; results.push({ name, ok: false, error: r.error }); }
+      } catch (err) {
+        failed++; results.push({ name, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return c.json({ ok: failed === 0, added, failed, results });
+  });
+
+  app.post('/api/notebooks/:id/ask', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const question = String(b.question ?? '').trim();
+    if (!question) return c.json({ ok: false, error: 'question required' }, 400);
+    const r = await askNotebook({
+      notebookId: c.req.param('id'), question,
+      topK: b.top_k ? Number(b.top_k) : undefined,
+    });
+    return c.json(r);
+  });
+
+  // ── Shared Notepad (agent_notes) ──────────────────────────────────────────
+  // Long-form Markdown notes any agent can write/append; the human reads and
+  // copies them here (escapes the Discord message-length limit). Always on.
+  app.get('/api/notes', (c) => {
+    const includeArchived = c.req.query('archived') === '1' || c.req.query('archived') === 'true';
+    return c.json({ ok: true, items: listAgentNotes({ includeArchived }) });
+  });
+
+  app.get('/api/notes/:id', (c) => {
+    const note = getAgentNote(c.req.param('id'));
+    return note ? c.json({ ok: true, note }) : c.json({ ok: false, error: 'not found' }, 404);
+  });
+
+  app.post('/api/notes', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const note = createAgentNote({
+      title:   typeof b.title === 'string' ? b.title : undefined,
+      content: typeof b.content === 'string' ? b.content : '',
+      author:  typeof b.author === 'string' && b.author.trim() ? b.author : 'User',
+      pinned:  b.pinned === true,
+    });
+    return c.json({ ok: true, note });
+  });
+
+  app.patch('/api/notes/:id', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const note = updateAgentNote(c.req.param('id'), {
+      title:    typeof b.title === 'string' ? b.title : undefined,
+      content:  typeof b.content === 'string' ? b.content : undefined,
+      pinned:   typeof b.pinned === 'boolean' ? b.pinned : undefined,
+      archived: typeof b.archived === 'boolean' ? b.archived : undefined,
+    });
+    return note ? c.json({ ok: true, note }) : c.json({ ok: false, error: 'not found' }, 404);
+  });
+
+  app.delete('/api/notes/:id', (c) => {
+    const removed = deleteAgentNote(c.req.param('id'));
+    return c.json(removed ? { ok: true } : { ok: false, error: 'not found' }, removed ? 200 : 404);
+  });
+
+  // ── Media gallery (agent_media) ───────────────────────────────────────────
+  // Generated images/video/audio stored in R2; the human watches/hears them in
+  // Studio › Media. Playback via short-lived presigned URLs (bucket stays
+  // private). Gated on R2 creds being present (broker-injected at boot).
+  const VALID_KINDS = new Set(['image', 'video', 'audio']);
+
+  app.get('/api/media', async (c) => {
+    if (!mediaEnabled()) return c.json({ ok: false, error: 'media storage not configured', items: [] }, 200);
+    const kindQ = c.req.query('kind');
+    const kind = kindQ && VALID_KINDS.has(kindQ) ? (kindQ as MediaKind) : undefined;
+    const includeArchived = c.req.query('archived') === '1' || c.req.query('archived') === 'true';
+    try {
+      return c.json({ ok: true, items: await listMedia({ kind, includeArchived }) });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message, items: [] }, 500);
+    }
+  });
+
+  app.get('/api/media/:id', async (c) => {
+    const item = await getMediaItem(c.req.param('id'));
+    return item ? c.json({ ok: true, item }) : c.json({ ok: false, error: 'not found' }, 404);
+  });
+
+  // Redirect to a presigned download URL (forces attachment).
+  app.get('/api/media/:id/download', async (c) => {
+    if (!mediaEnabled()) return c.json({ ok: false, error: 'media storage not configured' }, 503);
+    const url = await presignMediaDownload(c.req.param('id'));
+    return url ? c.redirect(url, 302) : c.json({ ok: false, error: 'not found' }, 404);
+  });
+
+  // Register media from a remote URL or base64 payload (manual/HTTP ingest).
+  app.post('/api/media', async (c) => {
+    if (!mediaEnabled()) return c.json({ ok: false, error: 'media storage not configured' }, 503);
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const common = {
+      kind: typeof b.kind === 'string' && VALID_KINDS.has(b.kind) ? (b.kind as MediaKind) : undefined,
+      title: typeof b.title === 'string' ? b.title : undefined,
+      prompt: typeof b.prompt === 'string' ? b.prompt : undefined,
+      mimeType: typeof b.mimeType === 'string' ? b.mimeType : undefined,
+      sourceTool: typeof b.sourceTool === 'string' ? b.sourceTool : 'dashboard',
+      author: typeof b.author === 'string' && b.author.trim() ? b.author : 'User',
+    };
+    try {
+      let item;
+      if (typeof b.url === 'string' && b.url.trim()) item = await registerMediaFromUrl(b.url.trim(), common);
+      else if (typeof b.base64 === 'string' && b.base64.trim()) item = await registerMediaFromBase64(b.base64, common);
+      else return c.json({ ok: false, error: 'provide a url or base64 payload' }, 400);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message }, 500);
+    }
+  });
+
+  app.patch('/api/media/:id', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    if (typeof b.archived !== 'boolean') return c.json({ ok: false, error: 'nothing to update' }, 400);
+    const item = await setMediaArchived(c.req.param('id'), b.archived);
+    return item ? c.json({ ok: true, item }) : c.json({ ok: false, error: 'not found' }, 404);
+  });
+
+  app.delete('/api/media/:id', async (c) => {
+    const r = await deleteMedia(c.req.param('id'));
+    return c.json(r, r.ok ? 200 : (r.error === 'not found' ? 404 : 500));
+  });
+
+  // Upload one image or a batch (folder) into the gallery. Accepts multipart
+  // with one or more "file" fields, an optional shared "note" (description),
+  // and an optional "session". Each file is pushed to the private Supabase
+  // bucket + indexed; returns per-file results. Inherits /api/* auth guard.
+  app.post('/api/gallery/upload', async (c) => {
+    const ct = c.req.header('content-type') || '';
+    if (!ct.includes('multipart/form-data')) {
+      return c.json({ ok: false, error: 'expected multipart/form-data with one or more "file" fields' }, 400);
+    }
+    let form: FormData;
+    try { form = await c.req.formData(); } catch { return c.json({ ok: false, error: 'invalid form data' }, 400); }
+
+    const files = form.getAll('file').filter((f): f is File => f instanceof File);
+    if (files.length === 0) return c.json({ ok: false, error: 'no files provided' }, 400);
+    const MAX_FILES = 50;
+    if (files.length > MAX_FILES) {
+      return c.json({ ok: false, error: `too many files in one request (max ${MAX_FILES}) — send in smaller batches` }, 400);
+    }
+
+    const note      = ((form.get('note') as string | null) ?? '').trim();
+    const sessionId = ((form.get('session') as string | null) ?? '').trim() || null;
+
+    // Accept by MIME when the browser provides it, else fall back to the file
+    // extension — folder uploads / some OS-browser combos leave file.type empty.
+    const IMAGE_EXT = /\.(png|jpe?g|jfif|gif|webp|bmp|svg|avif|heic|heif|tiff?|ico)$/i;
+    const mimeForName = (n: string): string => {
+      const ext = (n.match(/\.([^.]+)$/)?.[1] || '').toLowerCase();
+      switch (ext) {
+        case 'jpg': case 'jpeg': case 'jfif': return 'image/jpeg';
+        case 'png':  return 'image/png';
+        case 'gif':  return 'image/gif';
+        case 'webp': return 'image/webp';
+        case 'bmp':  return 'image/bmp';
+        case 'svg':  return 'image/svg+xml';
+        case 'avif': return 'image/avif';
+        case 'heic': return 'image/heic';
+        case 'heif': return 'image/heif';
+        case 'tif': case 'tiff': return 'image/tiff';
+        case 'ico':  return 'image/x-icon';
+        default:     return 'image/png';
+      }
+    };
+
+    let uploaded = 0, failed = 0;
+    const results: Array<{ name: string; ok: boolean; id?: string; error?: string }> = [];
+    for (const file of files) {
+      const name = file.name || 'image';
+      const isImage = file.type.startsWith('image/') || IMAGE_EXT.test(name);
+      if (!isImage) {
+        failed++; results.push({ name, ok: false, error: 'not an image' }); continue;
+      }
+      try {
+        const buf  = Buffer.from(await file.arrayBuffer());
+        const base = (name.split('/').pop() || name).replace(/\.[^.]+$/, '');
+        const r = await archiveUploadedImage({
+          buf, mime: file.type || mimeForName(name), filename: name,
+          prompt: note || base, agentName: 'upload', sessionId,
+        });
+        if (r.ok) { uploaded++; results.push({ name, ok: true, id: r.id }); }
+        else      { failed++;   results.push({ name, ok: false, error: r.error }); }
+      } catch (err) {
+        failed++; results.push({ name, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return c.json({ ok: failed === 0, uploaded, failed, results });
+  });
+
+  // Force-download a gallery image by id. Streams the bytes from the private
+  // Supabase bucket through the backend with Content-Disposition: attachment,
+  // so the browser saves the file instead of navigating — reliable even though
+  // the grid uses cross-origin signed URLs (where the HTML download attr is
+  // ignored). Inherits the global /api/* auth guard.
+  app.get('/api/gallery/:id/download', async (c) => {
+    const id = c.req.param('id');
+    try {
+      const img = await fetchStoredImage(id);
+      if (!img) return c.json({ ok: false, error: 'image not found' }, 404);
+      const safe = (img.filename || 'image').replace(/[^\w.\-]+/g, '_') || 'image';
+      return new Response(new Uint8Array(img.buf), {
+        status: 200,
+        headers: {
+          'Content-Type':        img.mime || 'application/octet-stream',
+          'Content-Disposition': `attachment; filename="${safe}"`,
+          'Content-Length':      String(img.buf.length),
+          'Cache-Control':       'private, no-store',
+        },
+      });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
   app.get('/api/sessions/search', (c) => {
     const q       = c.req.query('q')?.trim() || undefined;
     const source  = c.req.query('source')?.trim() || undefined;
@@ -1288,7 +1755,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     const agent = getAgentById(id);
     if (!agent) return c.json({ error: 'Agent not found' }, 404);
 
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; extra_core_tools?: string[] | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; ssh_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; extra_core_tools?: string[] | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
@@ -1314,6 +1781,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       status:        body.status,
       provider:      body.provider,
       exec_enabled:  body.exec_enabled,
+      ssh_enabled:   body.ssh_enabled,
       chat_mode:     body.chat_mode,
       model_tier:    body.model_tier,
       skills:        Array.isArray(body.skills) ? body.skills : undefined,

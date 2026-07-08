@@ -102,7 +102,7 @@ export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict>
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user',   content: userPrompt },
       ],
-    }, { voidaiModel: config.voidai.model, openrouterModel: config.openrouter.model, label: 'holdout-reviewer' });
+    }, { label: 'holdout-reviewer' });
     raw = resp.choices[0]?.message?.content ?? '';
   } catch (err) {
     logger.warn('holdout: LLM call failed (fail-open)', {

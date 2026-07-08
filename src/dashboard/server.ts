@@ -229,15 +229,34 @@ app.get('/icon.svg', (c) => {
   return c.body(NEUROCLAW_SVG);
 });
 
+// Service-worker cache version, derived ONCE at boot from the built entry-chunk hash
+// (dist/index.html → index-<hash>.js). Because that hash changes on every frontend
+// rebuild, the SW cache name changes too — so `activate` purges every stale chunk on
+// the next load after ANY deploy, with no manual v4→v5 bump. This is the permanent fix
+// for "PWA keeps running old code": a byte-identical sw.js never re-activated, so
+// cache-first JS chunks lingered forever. Falls back to a boot timestamp if the built
+// HTML can't be read (dev / no-build).
+const SW_CACHE_VERSION: string = (() => {
+  try {
+    const html = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/dashboard/v2/dist/index.html'),
+      'utf-8',
+    );
+    const m = html.match(/index-([A-Za-z0-9_-]+)\.js/);
+    if (m) return m[1];
+  } catch { /* fall through to boot timestamp */ }
+  return 'boot-' + Date.now();
+})();
+
 app.get('/sw.js', (c) => {
   c.header('Content-Type', 'application/javascript; charset=utf-8');
   c.header('Cache-Control', 'no-cache');
-  // Cache name bump (v3->v4) so 'activate' purges every old cache — including the
-  // previously-cached '/chat-mode' HTML that was served stale forever (see fetch below).
-  // SHELL holds ONLY static assets. '/chat-mode' is intentionally NOT precached: it is a
-  // navigation document whose HTML is generated per-request (the server injects the auth
-  // token into it), so caching it cache-first served a stale, broken shell after deploys.
-  return c.body(`const CACHE='neuroclaw-v4-dash';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg'];
+  // Cache name is tied to the built entry hash (SW_CACHE_VERSION) so 'activate' purges
+  // every old cache on each deploy automatically. SHELL holds ONLY static assets.
+  // '/chat-mode' is intentionally NOT precached: it is a navigation document whose HTML
+  // is generated per-request (the server injects the auth token into it), so caching it
+  // cache-first served a stale, broken shell after deploys.
+  return c.body(`const CACHE='neuroclaw-${SW_CACHE_VERSION}-dash';const SHELL=['/manifest.json','/chat-mode-manifest.json','/icon.svg','/favicon.svg'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL)));self.skipWaiting();});
 self.addEventListener('activate',e=>{e.waitUntil(Promise.all([clients.claim(),caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k))))]));});
 self.addEventListener('fetch',e=>{const u=new URL(e.request.url);if(e.request.method!=='GET'||u.origin!==location.origin||u.pathname.startsWith('/api/')||u.pathname.endsWith('.jsx'))return;

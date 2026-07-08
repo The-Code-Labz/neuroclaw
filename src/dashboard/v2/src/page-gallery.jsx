@@ -22,6 +22,22 @@ function formatDate(ts) {
   return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
 
+// Force a real file download. Hits the backend /download endpoint (same-origin,
+// Content-Disposition: attachment) rather than the cross-origin signed URL —
+// the HTML download attr is ignored cross-origin, so a signed-URL link would
+// just open the image in a tab instead of saving it.
+function downloadImage(item) {
+  if (!item?.id) return;
+  const tok = window.NC_API?.token;
+  const tq  = tok ? `?token=${encodeURIComponent(tok)}` : '';
+  const a = document.createElement('a');
+  a.href = `/api/gallery/${item.id}/download${tq}`;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function makeQuery({ limit, offset, agent, session }) {
   const q = new URLSearchParams();
   q.set('limit', String(limit));
@@ -50,7 +66,10 @@ const Lightbox = ({ item, onClose, onPrev, onNext, hasPrev, hasNext }) => {
     }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--line-soft)' }}>
         <span className="label-tiny" style={{ color: 'var(--accent)' }}>// IMAGE · {item.id.slice(0, 8)}</span>
-        <button className="nc-btn" onClick={onClose} style={{ fontSize: 11 }}>✕ close</button>
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <button className="nc-btn" onClick={() => downloadImage(item)} style={{ fontSize: 11 }}>⤓ download</button>
+          <button className="nc-btn" onClick={onClose} style={{ fontSize: 11 }}>✕ close</button>
+        </div>
       </div>
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', overflow: 'hidden', padding: 16 }}>
         {item.url ? (
@@ -109,6 +128,22 @@ const Gallery = () => {
   const [lightboxIndex, setLightboxIndex] = React.useState(null);
   const loaderRef = React.useRef(null);
 
+  // ── Upload (single image or a whole folder) ──────────────────────────────
+  const [uploading, setUploading] = React.useState(false);
+  const [uploadNote, setUploadNote] = React.useState('');
+  const [uploadStat, setUploadStat] = React.useState({ done: 0, total: 0, failed: 0 });
+  const fileInputRef = React.useRef(null);
+  const folderInputRef = React.useRef(null);
+
+  // webkitdirectory is a non-standard attribute React won't reliably emit —
+  // set it on the DOM node directly so the folder picker actually recurses.
+  React.useEffect(() => {
+    if (folderInputRef.current) {
+      folderInputRef.current.setAttribute('webkitdirectory', '');
+      folderInputRef.current.setAttribute('directory', '');
+    }
+  }, []);
+
   const load = React.useCallback(async (reset = false) => {
     if (loading) return;
     const nextOffset = reset ? 0 : offset;
@@ -139,6 +174,56 @@ const Gallery = () => {
       setLoading(false);
     }
   }, [loading, offset, hasMore, filterAgent, filterSession]);
+
+  // Upload a FileList (from the image picker or a folder picker). Images are
+  // filtered client-side, then POSTed to /api/gallery/upload in small batches
+  // so a big folder doesn't create one giant request body. Refreshes on done.
+  const doUpload = React.useCallback(async (fileList) => {
+    // Accept by MIME when the browser provides it, else fall back to the file
+    // extension — folder (webkitdirectory) uploads and some OS/browser combos
+    // leave file.type empty even for obvious images.
+    const IMAGE_EXT = /\.(png|jpe?g|jfif|gif|webp|bmp|svg|avif|heic|heif|tiff?|ico)$/i;
+    const isImageFile = (f) => (f.type && f.type.startsWith('image/')) || IMAGE_EXT.test(f.name || '');
+    const all = Array.from(fileList || []).filter(isImageFile);
+    if (all.length === 0) { setError('No image files in the selection'); return; }
+
+    setUploading(true);
+    setError(null);
+    setUploadStat({ done: 0, total: all.length, failed: 0 });
+
+    const BATCH = 6;
+    const tok = window.NC_API?.token;
+    const tq  = tok ? `?token=${tok}` : '';
+    let done = 0, failed = 0;
+    try {
+      for (let i = 0; i < all.length; i += BATCH) {
+        const chunk = all.slice(i, i + BATCH);
+        const form = new FormData();
+        chunk.forEach(f => form.append('file', f));
+        if (uploadNote.trim()) form.append('note', uploadNote.trim());
+        const res = await fetch(`/api/gallery/upload${tq}`, { method: 'POST', body: form, credentials: 'same-origin' });
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) { failed += chunk.length; }
+        else { done += (json.uploaded || 0); failed += (json.failed || 0); }
+        setUploadStat({ done: done + failed, total: all.length, failed });
+      }
+      if (failed > 0) setError(`${failed} of ${all.length} file(s) failed to upload`);
+    } catch (e) {
+      setError(e?.message || String(e));
+    } finally {
+      setUploading(false);
+      load(true); // pull the freshly-archived images into the grid
+    }
+  }, [uploadNote, load]);
+
+  const onPick = (e) => {
+    // Materialize a real array BEFORE clearing the input — `e.target.files` is a
+    // live FileList, and resetting `value` empties it, which would drop every
+    // file on the floor (the "No image files in the selection" bug).
+    const f = Array.from(e.target.files || []);
+    e.target.value = '';
+    doUpload(f);
+  };
 
   // Initial load + refetch when filters change
   React.useEffect(() => {
@@ -199,6 +284,32 @@ const Gallery = () => {
         }
       />
 
+      {/* Upload bar — single image or a whole folder */}
+      <div className="nc-panel" style={{ padding: 10, marginBottom: 14, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+        <span className="label-tiny" style={{ color: 'var(--accent)' }}>UPLOAD</span>
+        <input
+          className="nc-input mono"
+          placeholder="note / description for these images (optional)…"
+          value={uploadNote}
+          onChange={e => setUploadNote(e.target.value)}
+          disabled={uploading}
+          style={{ fontSize: 11, padding: '6px 8px', flex: 1, minWidth: 180 }}
+        />
+        <button className="nc-btn" onClick={() => fileInputRef.current?.click()} disabled={uploading} style={{ fontSize: 11 }}>
+          <Icon name="image" size={12}/> Image(s)
+        </button>
+        <button className="nc-btn" onClick={() => folderInputRef.current?.click()} disabled={uploading} style={{ fontSize: 11 }}>
+          ▤ Folder
+        </button>
+        {uploading && (
+          <span className="mono" style={{ fontSize: 11, color: 'var(--accent-2)' }}>
+            uploading {uploadStat.done}/{uploadStat.total}{uploadStat.failed > 0 ? ` · ${uploadStat.failed} failed` : ''}…
+          </span>
+        )}
+        <input ref={fileInputRef}   type="file" accept="image/*" multiple style={{ display: 'none' }} onChange={onPick} />
+        <input ref={folderInputRef} type="file" multiple                style={{ display: 'none' }} onChange={onPick} />
+      </div>
+
       {error && (
         <div className="nc-panel" style={{ padding: 12, marginBottom: 14, borderColor: 'var(--danger)' }}>
           <div className="mono" style={{ fontSize: 11, color: 'var(--danger)' }}>! {error}</div>
@@ -209,7 +320,7 @@ const Gallery = () => {
         <div className="nc-panel glow" style={{ padding: 40, textAlign: 'center' }}>
           <Icon name="image" size={48} className="neonc" style={{ opacity: 0.6 }}/>
           <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// no archived images yet</div>
-          <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>generated images appear here after the image-archive indexer runs</div>
+          <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>agent-generated images land here automatically — or upload your own above</div>
         </div>
       )}
 
@@ -230,6 +341,16 @@ const Gallery = () => {
                 position: 'relative', overflow: 'hidden',
               }}
             >
+              <button
+                className="nc-btn"
+                title="download"
+                onClick={(e) => { e.stopPropagation(); downloadImage(it); }}
+                style={{
+                  position: 'absolute', top: 12, right: 12, zIndex: 3,
+                  fontSize: 13, lineHeight: 1, padding: '4px 7px',
+                  background: 'rgba(0,4,12,0.7)', backdropFilter: 'blur(2px)',
+                }}
+              >⤓</button>
               <div style={{
                 aspectRatio: '1 / 1', background: 'rgba(0,4,12,0.5)', borderRadius: 3,
                 display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
