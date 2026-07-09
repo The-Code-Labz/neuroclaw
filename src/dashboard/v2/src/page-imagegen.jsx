@@ -11,9 +11,27 @@
  */
 
 const PROVIDERS = [
-  { id: 'voidai', label: 'VoidAI · gemini-3.1-flash-image', model: 'gemini-3.1-flash-image', countNote: '1 image per prompt', degraded: true, degradedNote: 'VoidAI image is experiencing a temporary upstream outage — try again later.' },
-  { id: 'abacus', label: 'Abacus AI · flux pro',            model: 'flux_pro',               countNote: 'up to 4 images' },
+  { id: 'voidai', label: 'VoidAI', countNote: '1 image per prompt', degraded: true, degradedNote: 'VoidAI image is experiencing a temporary upstream outage — try again later.' },
+  { id: 'abacus', label: 'Abacus AI', countNote: 'up to 4 images' },
 ];
+
+// Generate-only Abacus image models. Edit/upscale models (flux_kontext_edit, magnific, …)
+// are intentionally excluded; they belong to the future Editor tab.
+const ABACUS_IMAGE_MODELS = [
+  'flux_pro', 'flux_pro_ultra', 'flux2', 'flux2_pro', 'flux_kontext',
+  'flux_pro_canny', 'flux_pro_depth', 'gpt_image15', 'gpt_image2',
+  'imagen', 'nano_banana', 'nano_banana2', 'nano_banana_lite',
+  'nano_banana_pro', 'ideogram', 'ideogram_character', 'midjourney',
+  'seedream', 'recraft', 'recraft_svg', 'dreamina', 'hunyuan_image',
+  'imagine_art', 'grok_imagine_image', 'grok_imagine_image_quality',
+];
+
+const VOIDAI_IMAGE_MODELS = ['gemini-3.1-flash-image', 'gemini-3-pro-image'];
+const DEFAULT_MODELS = { voidai: 'gemini-3.1-flash-image', abacus: 'flux_pro' };
+
+function modelLabel(id) {
+  return id.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
 
 const SIZES = [
   { id: 'square',    label: 'Square',    ratio: '1:1' },
@@ -287,6 +305,11 @@ const SectionLabel = ({ children }) => (
 const ImageGen = () => {
   const [prompt, setPrompt] = React.useState('');
   const [provider, setProvider] = React.useState('abacus');
+  const [model, setModel] = React.useState(DEFAULT_MODELS.abacus);
+  const [availableModels, setAvailableModels] = React.useState({
+    abacus: ABACUS_IMAGE_MODELS,
+    voidai: VOIDAI_IMAGE_MODELS,
+  });
   const [size, setSize] = React.useState('square');
   const [count, setCount] = React.useState(1);
   const [negative, setNegative] = React.useState('');
@@ -311,6 +334,36 @@ const ImageGen = () => {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, []);
+
+  // Load the live Abacus image-model catalog; fall back to the static list.
+  React.useEffect(() => {
+    const load = async () => {
+      try {
+        const rows = await window.NC_API.get('/api/models?provider=abacus&media_type=image');
+        if (!Array.isArray(rows)) return;
+        // Only keep IDs that are in our curated generate-only list; fall back to the
+        // static list for any models the live catalog didn't return.
+        const ids = rows.map(r => r.model_id).filter(id => id && ABACUS_IMAGE_MODELS.includes(id));
+        const seen = new Set(ids);
+        const merged = [...ids, ...ABACUS_IMAGE_MODELS.filter(m => !seen.has(m))];
+        setAvailableModels(prev => ({ ...prev, abacus: merged }));
+      } catch {
+        // Static fallback already seeded.
+      }
+    };
+    load();
+  }, []);
+
+  // Keep the selected model valid when the provider changes.
+  React.useEffect(() => {
+    const list = availableModels[provider] || [];
+    const defaultModel = DEFAULT_MODELS[provider];
+    if (defaultModel && list.includes(defaultModel)) {
+      setModel(defaultModel);
+    } else if (list.length > 0) {
+      setModel(list[0]);
+    }
+  }, [provider]);
 
   const loadQuota = React.useCallback(async () => {
     try {
@@ -360,7 +413,6 @@ const ImageGen = () => {
     setLoadingCount(provider === 'abacus' ? count : 1);
 
     const sizeRatio = selectedRatio;
-    const model = p?.model;
 
     const r = await studioApi('gen', 'POST', {
       provider,
@@ -394,7 +446,7 @@ const ImageGen = () => {
       if (r.data?.reason) setRateLimitReason(r.data.reason);
       if (r.data?.quota) setQuota(r.data.quota);
     }
-  }, [prompt, provider, size, count, negative, status, sessionId, selectedRatio]);
+  }, [prompt, provider, model, size, count, negative, status, sessionId, selectedRatio]);
 
   const isDegraded = PROVIDERS.find(p => p.id === provider)?.degraded;
   const canGenerate = prompt.trim().length > 0 && status !== 'loading' && status !== 'rate-limited' && !isDegraded;
@@ -465,11 +517,24 @@ const ImageGen = () => {
             value={provider}
             onChange={(e) => setProvider(e.target.value)}
             disabled={status === 'loading'}
-            style={{ fontSize: 11, padding: '6px 8px', minWidth: 220, flex: '1 1 auto' }}
+            style={{ fontSize: 11, padding: '6px 8px', minWidth: 140, flex: '1 1 auto' }}
             aria-label="Image provider"
           >
             {PROVIDERS.map(p => (
               <option key={p.id} value={p.id}>{p.degraded ? `${p.label} (degraded)` : p.label}</option>
+            ))}
+          </select>
+
+          <select
+            className="nc-input mono"
+            value={model}
+            onChange={(e) => setModel(e.target.value)}
+            disabled={status === 'loading'}
+            style={{ fontSize: 11, padding: '6px 8px', minWidth: 160, flex: '2 1 auto' }}
+            aria-label="Image model"
+          >
+            {(availableModels[provider] || []).map(m => (
+              <option key={m} value={m}>{modelLabel(m)}</option>
             ))}
           </select>
 

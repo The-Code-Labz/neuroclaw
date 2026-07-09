@@ -117,7 +117,10 @@ import {
   type MediaKind,
 } from '../system/media-store';
 import {
-  listSubAgentProviderStatus, setFamilyEnabled as setSubAgentFamilyEnabled,
+  listSubAgentProviderStatus,
+  setFamilyEnabled as setSubAgentFamilyEnabled,
+  setFamilyModel as setSubAgentFamilyModel,
+  setFamilyBaseURL as setSubAgentFamilyBaseURL,
 } from '../system/subagent-providers-store';
 import cron from 'node-cron';
 import { syncJob, executeJobNow, cronEvents } from '../system/cron-scheduler';
@@ -1746,18 +1749,29 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({ ok: true, providers: listSubAgentProviderStatus() });
   });
 
+  // Accepts any combination of { enabled?: boolean, model?: string|null,
+  // baseURL?: string|null }. model/baseURL of '' or null CLEARS that override
+  // (falls back to the env default). The API key is never accepted here — keys
+  // live in the Live .env tab / the broker.
   app.patch('/api/subagent-providers/:family', async (c) => {
     const family = c.req.param('family');
     let body: any = {};
     try { body = await c.req.json(); } catch { /* empty body ⇒ 400 below */ }
-    if (typeof body?.enabled !== 'boolean') {
-      return c.json({ ok: false, error: 'body must include { enabled: boolean }' }, 400);
+
+    const hasEnabled = typeof body?.enabled === 'boolean';
+    const hasModel   = 'model' in (body ?? {});
+    const hasBaseURL = 'baseURL' in (body ?? {}) || 'base_url' in (body ?? {});
+    if (!hasEnabled && !hasModel && !hasBaseURL) {
+      return c.json({ ok: false, error: 'body must include at least one of { enabled: boolean, model: string|null, baseURL: string|null }' }, 400);
     }
+
     try {
-      setSubAgentFamilyEnabled(family, body.enabled);
+      if (hasEnabled) setSubAgentFamilyEnabled(family, body.enabled);
+      if (hasModel)   setSubAgentFamilyModel(family, body.model ?? null);
+      if (hasBaseURL) setSubAgentFamilyBaseURL(family, (body.baseURL ?? body.base_url) ?? null);
       return c.json({ ok: true, providers: listSubAgentProviderStatus() });
     } catch (e: any) {
-      // Unknown family or "enable without key" → client error, not a 500.
+      // Unknown family / enable-without-key / invalid URL → client error, not 500.
       return c.json({ ok: false, error: String(e?.message ?? e) }, 400);
     }
   });
@@ -2578,7 +2592,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     const provider = c.req.query('provider');
     const tier = c.req.query('tier') as ModelTier | undefined;
     const includeUnavailable = c.req.query('includeUnavailable') === '1';
-    return c.json(listCatalog({ provider, tier, includeUnavailable }));
+    const mediaType = c.req.query('media_type') as 'image' | 'video' | 'audio' | undefined;
+    return c.json(listCatalog({ provider, tier, includeUnavailable, mediaType }));
   });
 
   app.post('/api/models/refresh', async (c) => {
