@@ -11,8 +11,8 @@
  */
 
 const PROVIDERS = [
-  { id: 'voidai',       label: 'VoidAI · gemini-3.1-flash-image', model: 'gemini-3.1-flash-image', countNote: '1 image per prompt' },
-  { id: 'abacus',       label: 'Abacus AI · flux pro',            model: 'flux_pro',               countNote: 'up to 4 images' },
+  { id: 'voidai', label: 'VoidAI · gemini-3.1-flash-image', model: 'gemini-3.1-flash-image', countNote: '1 image per prompt', degraded: true, degradedNote: 'VoidAI image is experiencing a temporary upstream outage — try again later.' },
+  { id: 'abacus', label: 'Abacus AI · flux pro',            model: 'flux_pro',               countNote: 'up to 4 images' },
 ];
 
 const SIZES = [
@@ -264,8 +264,14 @@ const ProviderHint = ({ provider }) => {
   if (!p) return null;
   return (
     <div className="mono muted" style={{ fontSize: 10, marginTop: 8, display: 'flex', gap: 6, alignItems: 'center' }}>
-      <span className="dot blue" style={{ width: 6, height: 6 }}/>
-      {p.countNote}
+      {p.degraded ? (
+        <span className="dot boundary" style={{ width: 6, height: 6 }}/>
+      ) : (
+        <span className="dot blue" style={{ width: 6, height: 6 }}/>
+      )}
+      <span style={p.degraded ? { color: 'var(--boundary)' } : undefined}>
+        {p.degraded ? p.degradedNote : p.countNote}
+      </span>
     </div>
   );
 };
@@ -280,7 +286,7 @@ const SectionLabel = ({ children }) => (
 
 const ImageGen = () => {
   const [prompt, setPrompt] = React.useState('');
-  const [provider, setProvider] = React.useState('voidai');
+  const [provider, setProvider] = React.useState('abacus');
   const [size, setSize] = React.useState('square');
   const [count, setCount] = React.useState(1);
   const [negative, setNegative] = React.useState('');
@@ -340,6 +346,12 @@ const ImageGen = () => {
   const onGenerate = React.useCallback(async () => {
     const clean = prompt.trim();
     if (!clean || status === 'loading') return;
+    const p = PROVIDERS.find(x => x.id === provider);
+    if (p?.degraded) {
+      setStatus('error');
+      setError(p.degradedNote);
+      return;
+    }
     setStatus('loading');
     setError('');
     setResetAt(null);
@@ -348,7 +360,7 @@ const ImageGen = () => {
     setLoadingCount(provider === 'abacus' ? count : 1);
 
     const sizeRatio = selectedRatio;
-    const model = PROVIDERS.find(p => p.id === provider)?.model;
+    const model = p?.model;
 
     const r = await studioApi('gen', 'POST', {
       provider,
@@ -384,7 +396,8 @@ const ImageGen = () => {
     }
   }, [prompt, provider, size, count, negative, status, sessionId, selectedRatio]);
 
-  const canGenerate = prompt.trim().length > 0 && status !== 'loading' && status !== 'rate-limited';
+  const isDegraded = PROVIDERS.find(p => p.id === provider)?.degraded;
+  const canGenerate = prompt.trim().length > 0 && status !== 'loading' && status !== 'rate-limited' && !isDegraded;
 
   const textareaRows = React.useMemo(() => {
     const lines = prompt.split('\n').length;
@@ -456,7 +469,7 @@ const ImageGen = () => {
             aria-label="Image provider"
           >
             {PROVIDERS.map(p => (
-              <option key={p.id} value={p.id}>{p.label}</option>
+              <option key={p.id} value={p.id}>{p.degraded ? `${p.label} (degraded)` : p.label}</option>
             ))}
           </select>
 
