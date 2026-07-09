@@ -509,12 +509,24 @@ export const config = {
         apiKey:    process.env.KIMI_ANTHROPIC_KEY?.trim()       || '',
         model:     process.env.SUBAGENT_KIMI_MODEL?.trim()      || 'kimi-for-coding',
         userAgent: process.env.SUBAGENT_KIMI_USER_AGENT?.trim() || 'claude-code/1.0.0',
+        // Whether this family may be used for sub-agent routing. Explicit env
+        // wins; otherwise defaults to enabled only when a key is present, so a
+        // fresh install without a Kimi key simply skips this family instead of
+        // 401-failing every code-routed sub-agent. Set SUBAGENT_KIMI_ENABLED=false
+        // to disable even with a valid key (e.g. cost/quota control).
+        enabled:   process.env.SUBAGENT_KIMI_ENABLED !== undefined
+                     ? process.env.SUBAGENT_KIMI_ENABLED === 'true'
+                     : !!(process.env.KIMI_ANTHROPIC_KEY?.trim()),
       },
       // Native prose/general sub-agent route — MiniMax direct, OpenAI-compatible.
       minimax: {
         baseURL: process.env.SUBAGENT_MINIMAX_BASE_URL?.trim() || 'https://api.minimax.io/v1',
         apiKey:  process.env.MINIMAX_ANTHROPIC_KEY?.trim()     || '',
         model:   process.env.SUBAGENT_MINIMAX_MODEL?.trim()    || process.env.MINIMAX_ANTHROPIC_MODEL?.trim() || 'MiniMax-M3',
+        // See kimi.enabled above — same semantics for the MiniMax family.
+        enabled: process.env.SUBAGENT_MINIMAX_ENABLED !== undefined
+                   ? process.env.SUBAGENT_MINIMAX_ENABLED === 'true'
+                   : !!(process.env.MINIMAX_ANTHROPIC_KEY?.trim()),
       },
       // Comma-separated tools blocked for sub-agents (spawnDepth >= 1).
       // fs_read/fs_list are read-only and allowed — sub-agents need them to inspect cloned repos etc.
@@ -955,6 +967,55 @@ export const config = {
       idleReapMin:    parseInt(process.env.CLAUDE_INTERACTIVE_IDLE_REAP_MIN    ?? '10',      10),
       turnTimeoutMs:  parseInt(process.env.CLAUDE_INTERACTIVE_TURN_TIMEOUT_MS  ?? '600000',  10),
       maxSessionMs:   parseInt(process.env.CLAUDE_INTERACTIVE_MAX_SESSION_MS   ?? '3600000', 10),
+    };
+  },
+  get studio() {
+    // Studio Gen tab cost estimation + server-side spend circuit breaker.
+    // Grayfia's thresholds (per-user burst 6 calls / 5 min, concurrency 2,
+    // daily $8 USD-equivalent, global daily $40 USD-equivalent).
+    const costMap: Record<string, number> = {
+      // VoidAI image models (per-image USD estimate).
+      'voidai_image':                        0.018,
+      'voidai_image/gemini-3.1-flash-image': 0.018,
+      'voidai_image/gemini-3-pro-image':     0.20,
+      'voidai_gpt_image':                    0.15,
+      'voidai_gpt_image/gpt-image-2':        0.15,
+      // Abacus image models (gated out of launch providers, but priced for cap math).
+      'abacus_image':                        0.03,
+      'abacus_image/flux_pro':               0.03,
+      'abacus_image/flux_pro_ultra':         0.06,
+      // Pollinations is free-tier / ad-supported; nominal cost for cap math.
+      'pollinations':                        0.00,
+    };
+    // Allow operator overrides as JSON: STUDIO_COST_MAP='{"voidai_image":0.04}'
+    try {
+      const override = process.env.STUDIO_COST_MAP?.trim();
+      if (override) {
+        const parsed = JSON.parse(override);
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'number') costMap[k] = v;
+        }
+      }
+    } catch { /* ignore malformed env */ }
+    return {
+      costMap,
+      spendBreaker: {
+        enabled:        (process.env.STUDIO_BREAKER_ENABLED ?? 'true').toLowerCase() !== 'false',
+        // Grayfia: 5 minute rolling burst window.
+        burstWindowMs:  parseInt(process.env.STUDIO_BREAKER_BURST_WINDOW_MS ?? '300000', 10),
+        // Max concurrent in-flight image generations per user/session.
+        maxConcurrent:  parseInt(process.env.STUDIO_BREAKER_MAX_CONCURRENT ?? '2', 10),
+        // Grayfia: 6 calls per 5 minutes.
+        burstMaxCalls:  parseInt(process.env.STUDIO_BREAKER_BURST_MAX_CALLS ?? '6', 10),
+        // Secondary hard cap: max calls per calendar day per user/session.
+        dailyMaxCalls:  parseInt(process.env.STUDIO_BREAKER_DAILY_MAX_CALLS ?? '200', 10),
+        // Grayfia: $25 USD-equivalent per user per day.
+        dailyMaxUsd:    parseFloat(process.env.STUDIO_BREAKER_DAILY_MAX_USD ?? '25.00'),
+        // Grayfia: $20 USD-equivalent org-wide daily ceiling.
+        globalDailyMaxUsd: parseFloat(process.env.STUDIO_BREAKER_GLOBAL_DAILY_MAX_USD ?? '20.00'),
+        // Soft-warning threshold (internal alert) before org ceiling is hit.
+        orgWarnUsd:     parseFloat(process.env.STUDIO_BREAKER_ORG_WARN_USD ?? '32.00'),
+      },
     };
   },
 };

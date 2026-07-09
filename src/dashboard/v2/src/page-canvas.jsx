@@ -789,6 +789,27 @@ const Canvas = () => {
     } catch { /* noop */ }
   }, [project, loadProjects]);
 
+  React.useEffect(() => {
+    const onSend = (e) => {
+      const { imageUrl, prompt: imgPrompt, provider: imgProvider } = e.detail || {};
+      if (!imageUrl) return;
+      setChatLog(l => [...l, {
+        role: 'asia',
+        text: `Reference image received from Generate · ${imgProvider || 'studio'}${imgPrompt ? ' · "' + imgPrompt.slice(0, 60) + (imgPrompt.length > 60 ? '…"' : '"') : ''}`,
+      }]);
+      // Also surface the image in the brief as a visual anchor.
+      setForm(f => ({ ...f, brief: (f.brief ? f.brief + '\n\n' : '') + `[Reference image] ${imageUrl}` }));
+    };
+    window.addEventListener('nc-studio-send-to-editor', onSend);
+    // If the user sent an image while Canvas was not mounted, pick it up now.
+    const pending = window.__ncStudioEditorImage;
+    if (pending?.url) {
+      onSend({ detail: pending });
+      window.__ncStudioEditorImage = null;
+    }
+    return () => window.removeEventListener('nc-studio-send-to-editor', onSend);
+  }, []);
+
   return (
     <div className="page" style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }}>
       <PageHeader

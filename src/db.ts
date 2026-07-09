@@ -271,6 +271,19 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_agent_media_kind     ON agent_media(kind);
     CREATE INDEX IF NOT EXISTS idx_agent_media_archived ON agent_media(archived);
 
+    -- v2.x: subagent_providers — per-family dashboard override for which sub-agent
+    -- provider families (kimi/minimax/…) are usable for routing. One row per
+    -- family that has been explicitly toggled in the UI. Absence of a row means
+    -- "no override" → fall back to the env/key-presence default in config.subAgent.
+    -- This exists so an operator can enable/disable a family live from Settings ›
+    -- Sub-Agents WITHOUT editing .env or restarting — the runner reads this on
+    -- every task. A family with no API key can never be enabled regardless.
+    CREATE TABLE IF NOT EXISTS subagent_providers (
+      family      TEXT PRIMARY KEY,
+      enabled     INTEGER NOT NULL DEFAULT 1,
+      updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+
     -- v1.4: long-term memory index. Mirrors notes that live in NeuroVault MCP.
     -- One row per memory; vault_note_id/vault_path point at the canonical copy.
     CREATE TABLE IF NOT EXISTS memory_index (
@@ -628,6 +641,8 @@ function runMigrations(database: Database.Database): void {
     // WS1: provider-reported prompt-cache hits per call. Lets the usage page
     // show whether the stable-prefix work is actually producing cache reads.
     'ALTER TABLE model_spend ADD COLUMN cached_input_tokens INTEGER DEFAULT 0',
+    // Studio Phase 1: per-call USD cost for image generation and other non-token spend.
+    'ALTER TABLE model_spend ADD COLUMN cost_usd REAL DEFAULT 0',
     'ALTER TABLE model_catalog ADD COLUMN price_overridden INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE agents ADD COLUMN area_id TEXT',
     "ALTER TABLE agents ADD COLUMN skills TEXT DEFAULT '[]'",
@@ -1155,6 +1170,50 @@ function runMigrations(database: Database.Database): void {
      notebook_id  TEXT NOT NULL,
      updated_at   TEXT NOT NULL
    )`,
+
+  // Studio Phase 1 — server-side spend circuit breaker state.
+  // These tables are enforcement state, NOT a parallel meter; actual provider
+  // spend continues to flow through model_spend / src/infra/*-usage.ts.
+  `CREATE TABLE IF NOT EXISTS spend_in_flight (
+     id          TEXT PRIMARY KEY,
+     user_id     TEXT NOT NULL,
+     tool        TEXT NOT NULL,
+     model       TEXT,
+     started_at  INTEGER NOT NULL,
+     est_usd     REAL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_spend_in_flight_user    ON spend_in_flight(user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_spend_in_flight_started ON spend_in_flight(started_at)`,
+  `CREATE TABLE IF NOT EXISTS spend_counters (
+     scope    TEXT NOT NULL,            -- 'user' | 'global'
+     user_id  TEXT NOT NULL,
+     window   TEXT NOT NULL,            -- 'burst' | 'day'
+     bucket   TEXT NOT NULL,            -- burst=timestamp/window ; day=YYYY-MM-DD
+     calls    INTEGER NOT NULL DEFAULT 0,
+     usd      REAL NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL,
+     PRIMARY KEY (scope, user_id, window, bucket)
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_spend_counters_user_window ON spend_counters(user_id, window, bucket)`,
+  `CREATE TABLE IF NOT EXISTS spend_breaker_trips (
+     id            TEXT PRIMARY KEY,
+     user_id       TEXT NOT NULL,
+     reason        TEXT NOT NULL,
+     spend_at_trip REAL NOT NULL DEFAULT 0,
+     created_at    INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_spend_breaker_trips_created ON spend_breaker_trips(created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_spend_breaker_trips_user    ON spend_breaker_trips(user_id)`,
+
+  // Sub-agent provider selection (Settings › Sub-Agents): per-family live
+  // overrides for the MODEL and provider ENDPOINT (base URL), layered on top of
+  // the env defaults in config.subAgent.<family>. NULL = "no override, use the
+  // env default". The API KEY is deliberately NOT stored here — keys stay in
+  // Live .env / the broker; base_url only repoints which OpenAI-compatible
+  // endpoint the family's existing key authenticates against. Resolved by
+  // subagent-providers-store on every task, so changes take effect with no restart.
+  `ALTER TABLE subagent_providers ADD COLUMN model TEXT`,
+  `ALTER TABLE subagent_providers ADD COLUMN base_url TEXT`,
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }

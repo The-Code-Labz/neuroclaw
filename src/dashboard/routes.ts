@@ -60,7 +60,7 @@ import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
   MODEL_PROVIDERS, type ModelTier, type ModelProvider,
 } from '../system/model-catalog';
-import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent } from '../system/model-spend';
+import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent, logSpend } from '../system/model-spend';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import {
   listSkills, clearSkillCache, getSkill,
@@ -93,7 +93,16 @@ import { listPendingConfirmations, resolvePendingConfirmation, getPendingConfirm
 import {
   listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
 } from '../db';
-import { getGallery, archiveUploadedImage, fetchStoredImage } from '../image/image-archive';
+import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage } from '../image/image-archive';
+import { generateVoidaiImage } from '../image/voidai-image';
+import { generateAbacusMedia } from '../agent/abacus-media';
+import {
+  gateSpendBreaker,
+  releaseSpendBreaker,
+  estimateCost,
+  getQuota,
+  checkOrgSpendWarning,
+} from '../infra/spend-breaker';
 import {
   docNotebooksEnabled, listNotebooks, createNotebook, deleteNotebook,
   listNotebookSources, addNotebookSource, askNotebook,
@@ -107,6 +116,9 @@ import {
   setArchived as setMediaArchived, deleteMedia, registerMediaFromUrl, registerMediaFromBase64,
   type MediaKind,
 } from '../system/media-store';
+import {
+  listSubAgentProviderStatus, setFamilyEnabled as setSubAgentFamilyEnabled,
+} from '../system/subagent-providers-store';
 import cron from 'node-cron';
 import { syncJob, executeJobNow, cronEvents } from '../system/cron-scheduler';
 import {
@@ -400,6 +412,14 @@ function providerBackend(provider: string): string {
   if (provider === 'mcp') return 'mcp';
   return 'custom';
 }
+
+function normalizeImageMime(m: string): string {
+  const lower = (m || '').toLowerCase();
+  if (lower === 'image/jpg') return 'image/jpeg';
+  if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(lower)) return lower;
+  return 'image/png';
+}
+
 
 interface ProviderSummary {
   id: string;
@@ -1171,6 +1191,195 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // ── Studio Gen — image generation with server-side spend breaker ──────────
+  // The breaker gates every outbound call. Per-user/session limits + an org-wide
+  // daily USD ceiling are enforced BEFORE any provider request is sent.
+  app.post('/api/studio/gen', async (c) => {
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) return c.json({ ok: false, error: 'prompt is required' }, 400);
+
+    const provider = String(body.provider ?? 'voidai').toLowerCase();
+    if (!['voidai', 'abacus'].includes(provider)) {
+      return c.json({ ok: false, error: 'provider must be voidai or abacus' }, 400);
+    }
+
+    const sessionId = String(body.sessionId ?? '').trim() || 'default';
+    const model = String(body.model ?? '').trim() || undefined;
+    const aspectRatio = String(body.aspect_ratio ?? body.aspectRatio ?? '1:1').trim();
+    const resolution = String(body.resolution ?? '').trim() || undefined;
+    const numImages = Math.min(4, Math.max(1, parseInt(String(body.num_images ?? body.numImages ?? 1), 10) || 1));
+
+    const toolName = provider === 'voidai' ? 'voidai_image' : 'abacus_image';
+    const estUsd = estimateCost(toolName, model) * numImages;
+
+    const gate = gateSpendBreaker({ userId: sessionId, tool: toolName, model, operation: 'generate', estUsd });
+    if (!gate.ok) {
+      const quota = getQuota(sessionId);
+      const warning = checkOrgSpendWarning();
+      return c.json({
+        ...gate.body,
+        rateLimited: true,
+        quota: {
+          used: quota.usedCalls,
+          limit: quota.limitCalls,
+          usedUsd: quota.usedUsd,
+          limitUsd: quota.limitUsd,
+          orgUsedUsd: quota.orgUsedUsd,
+          orgLimitUsd: quota.orgLimitUsd,
+          resetAt: quota.resetAt,
+          warning: warning.warning,
+        },
+      }, gate.status);
+    }
+    const inFlightId = gate.inFlightId;
+
+    const released = { done: false };
+    const finish = (actualUsd?: number) => {
+      if (!released.done) {
+        released.done = true;
+        releaseSpendBreaker(inFlightId, actualUsd);
+      }
+    };
+
+    try {
+      const images: { url: string; mime: string; width?: number; height?: number }[] = [];
+
+      if (provider === 'voidai') {
+        const result = await generateVoidaiImage({
+          operation: 'generate',
+          prompt,
+          aspectRatio,
+          resolution: resolution as 'STANDARD' | '2K' | '4K' | undefined,
+          model,
+        });
+        for (const item of result.items) {
+          const mime = normalizeImageMime(item.mime);
+          images.push({ url: `data:${mime};base64,${item.base64}`, mime });
+        }
+      } else if (provider === 'abacus') {
+        const imageConfig: Record<string, unknown> = { num_images: numImages };
+        if (aspectRatio) imageConfig.aspect_ratio = aspectRatio;
+        if (resolution) imageConfig.resolution = resolution;
+        const result = await generateAbacusMedia({
+          model: model || 'flux_pro',
+          prompt,
+          modalities: ['image'],
+          imageConfig,
+        });
+        for (const item of result.items) {
+          const mime = normalizeImageMime(item.mime);
+          if (item.base64) {
+            images.push({ url: `data:${mime};base64,${item.base64}`, mime });
+          } else if (item.url) {
+            images.push({ url: item.url, mime });
+          }
+        }
+      }
+
+      if (images.length === 0) throw new Error('No images were produced.');
+
+      // Archive to gallery (best-effort, fire-and-forget).
+      for (const img of images) {
+        const base64 = img.url.startsWith('data:') ? img.url.split(',')[1] : undefined;
+        void archiveGeneratedImage({
+          source: toolName,
+          prompt,
+          alt: prompt,
+          caption: null,
+          base64: base64 ?? null,
+          sourceUrl: base64 ? null : img.url,
+          mime: img.mime,
+          agentId: null,
+          agentName: 'Studio',
+          sessionId,
+          runId: null,
+        }).catch(() => { /* non-fatal */ });
+      }
+
+      // Meter in the shared model_spend ledger (non-token spend path).
+      try {
+        logSpend({
+          provider: toolName,
+          model_id: model || toolName,
+          input_tokens: 0,
+          output_tokens: 0,
+          cost_usd: estUsd,
+          session_id: sessionId,
+        });
+      } catch (spendErr) {
+        logger.warn('studio/gen: model_spend logging failed', { error: (spendErr as Error).message, sessionId });
+      }
+
+      finish(estUsd); // actual cost unknown; keep estimate
+      const successQuota = getQuota(sessionId);
+      const successWarning = checkOrgSpendWarning();
+      return c.json({
+        ok: true,
+        images,
+        provider,
+        model: model || 'default',
+        prompt,
+        quota: {
+          used: successQuota.usedCalls,
+          limit: successQuota.limitCalls,
+          usedUsd: successQuota.usedUsd,
+          limitUsd: successQuota.limitUsd,
+          orgUsedUsd: successQuota.orgUsedUsd,
+          orgLimitUsd: successQuota.orgLimitUsd,
+          resetAt: successQuota.resetAt,
+          warning: successWarning.warning,
+        },
+      });
+    } catch (err) {
+      finish(0);
+      logger.warn('studio/gen failed', { provider, model, sessionId, error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message }, 502);
+    }
+  });
+
+  app.get('/api/studio/gen/history', async (c) => {
+    const sessionId = c.req.query('sessionId')?.trim();
+    const limit = intQuery(c.req.query('limit'), 24, 100);
+    try {
+      const data = await getGallery({ sessionId: sessionId || 'default', limit, expiresIn: 3600 });
+      return c.json({ ok: true, images: data.items });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), images: [] }, 500);
+    }
+  });
+
+  app.get('/api/studio/quota', async (c) => {
+    const sessionId = c.req.query('sessionId')?.trim() || 'default';
+    try {
+      const quota = getQuota(sessionId);
+      const warning = checkOrgSpendWarning();
+      if (warning.warning) {
+        logger.warn('studio: org-wide spend warning threshold crossed', {
+          orgUsedUsd: warning.orgUsedUsd,
+          orgWarnUsd: warning.orgWarnUsd,
+        });
+      }
+      return c.json({
+        ok: true,
+        quota: {
+          used: quota.usedCalls,
+          limit: quota.limitCalls,
+          usedUsd: quota.usedUsd,
+          limitUsd: quota.limitUsd,
+          orgUsedUsd: quota.orgUsedUsd,
+          orgLimitUsd: quota.orgLimitUsd,
+          resetAt: quota.resetAt,
+          warning: warning.warning,
+        },
+      });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
   // ── Pending human confirmations (SSH critical-run + TOFU host-key pin) ──────
   // The block-until-human primitive (§4.3). The dashboard lists open requests
   // here and approves/denies them; the waiting turn polls the row. Inherits the
@@ -1527,6 +1736,30 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.delete('/api/media/:id', async (c) => {
     const r = await deleteMedia(c.req.param('id'));
     return c.json(r, r.ok ? 200 : (r.error === 'not found' ? 404 : 500));
+  });
+
+  // ── Sub-agent provider selection (Settings › Sub-Agents) ────────────────
+  // Live enable/disable per provider family (kimi/minimax). Backed by the
+  // subagent_providers store; toggles take effect on the next sub-agent task
+  // with no restart. Never returns the API key, only whether one is present.
+  app.get('/api/subagent-providers', (c) => {
+    return c.json({ ok: true, providers: listSubAgentProviderStatus() });
+  });
+
+  app.patch('/api/subagent-providers/:family', async (c) => {
+    const family = c.req.param('family');
+    let body: any = {};
+    try { body = await c.req.json(); } catch { /* empty body ⇒ 400 below */ }
+    if (typeof body?.enabled !== 'boolean') {
+      return c.json({ ok: false, error: 'body must include { enabled: boolean }' }, 400);
+    }
+    try {
+      setSubAgentFamilyEnabled(family, body.enabled);
+      return c.json({ ok: true, providers: listSubAgentProviderStatus() });
+    } catch (e: any) {
+      // Unknown family or "enable without key" → client error, not a 500.
+      return c.json({ ok: false, error: String(e?.message ?? e) }, 400);
+    }
   });
 
   // Upload one image or a batch (folder) into the gallery. Accepts multipart

@@ -17,6 +17,7 @@ import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
 import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../agent/subagent-clients';
+import { resolveFamilyEnabled } from './subagent-providers-store';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
@@ -52,7 +53,7 @@ export interface SubAgentHandle {
   model:    string;
 }
 
-// ── Provider fallback map (quota-aware routing) ────────────────────────────
+// ── Provider fallback map (quota-aware + capability-aware routing) ─────────
 // See specs/sub-agent-quota-fallback.md
 
 interface SubAgentRoute {
@@ -61,16 +62,36 @@ interface SubAgentRoute {
   family:   string;
 }
 
-// Two-provider fallback chain: kimi ↔ minimax (native gateways).
-// If the primary quota-exhausts, the other picks up; no other providers are used.
-const PROVIDER_FALLBACK_MAP: Record<string, SubAgentRoute[]> = {
-  'kimi': [
-    { provider: 'minimax', model: '', family: 'minimax' },  // model resolved at runtime
-  ],
-  'minimax': [
-    { provider: 'kimi',    model: '', family: 'kimi'    },  // model resolved at runtime
-  ],
-};
+// Which provider families exist. The fallback chain is derived dynamically
+// from whichever of these are ENABLED (key present + not explicitly disabled),
+// so a deployment that only configures one family degrades gracefully instead
+// of 401-failing the family it lacks. Adding a new sub-agent family = one entry.
+const ALL_FAMILIES: SubAgentRoute[] = [
+  { provider: 'kimi',    model: '', family: 'kimi'    },  // model resolved at runtime
+  { provider: 'minimax', model: '', family: 'minimax' },  // model resolved at runtime
+];
+
+/**
+ * A provider family is usable only if it's flagged enabled AND actually has a
+ * key. Empty key ⇒ every request 401s, so we treat it as not-configured and
+ * skip it entirely rather than burning a failover on a guaranteed failure.
+ *
+ * Resolution is delegated to the subagent-providers store — the single source
+ * of truth that layers a live dashboard override (Settings › Sub-Agents) on top
+ * of the env/key-presence default. So flipping a family off in the UI takes
+ * effect on the very next task, no restart.
+ */
+function isFamilyEnabled(family: string): boolean {
+  return resolveFamilyEnabled(family);
+}
+
+/**
+ * Dynamic fallback chain: every enabled family OTHER than the primary. Replaces
+ * the old hardcoded kimi↔minimax ping-pong so single-provider deployments work.
+ */
+function buildFallbackRoutes(primaryFamily: string): SubAgentRoute[] {
+  return ALL_FAMILIES.filter(r => r.family !== primaryFamily && isFamilyEnabled(r.family));
+}
 
 // ── Quota exhaustion cache (60s TTL, process-scoped) ──────────────────────
 
@@ -343,11 +364,23 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
   const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt, opts.allowedToolOverrides);
 
   const primaryRoute: SubAgentRoute = { provider: triage.provider, model: triage.model, family: triage.family };
-  const fallbacks = PROVIDER_FALLBACK_MAP[triage.family] ?? [];
-  const routes = [primaryRoute, ...fallbacks].filter(r => !isQuotaExhausted(r.family));
+  const fallbacks = buildFallbackRoutes(triage.family);
+  // Drop disabled/unconfigured families (incl. a disabled PRIMARY — e.g. a code
+  // task triaged to kimi on a MiniMax-only box routes to minimax instead), then
+  // drop any family in the 60s quota-exhaustion window.
+  const routes = [primaryRoute, ...fallbacks]
+    .filter(r => isFamilyEnabled(r.family))
+    .filter(r => !isQuotaExhausted(r.family));
 
   if (routes.length === 0) {
-    throw new Error(`sub-agent-runner: all providers quota-exhausted for task (primary: ${triage.family})`);
+    const anyEnabled = ALL_FAMILIES.some(r => isFamilyEnabled(r.family));
+    if (!anyEnabled) {
+      throw new Error(
+        'sub-agent-runner: no sub-agent provider is configured — set a key for at least one family ' +
+        '(KIMI_ANTHROPIC_KEY and/or MINIMAX_ANTHROPIC_KEY) or enable one via SUBAGENT_KIMI_ENABLED / SUBAGENT_MINIMAX_ENABLED',
+      );
+    }
+    throw new Error(`sub-agent-runner: all enabled providers quota-exhausted for task (primary: ${triage.family})`);
   }
 
   let lastError: unknown;

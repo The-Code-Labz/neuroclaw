@@ -1,0 +1,616 @@
+/* Studio › Generate — image generation workbench.
+ *
+ * New sub-tab upstream of Gallery. Lets the operator generate images through
+ * the configured providers (voidai, abacus) with a calm,
+ * constrained composer and a results grid that shares Gallery's card grammar.
+ *
+ * Backend contract:
+ *   GET  /api/studio/quota?sessionId=... → { ok, quota: { used, limit, resetAt, usedUsd, limitUsd, orgUsedUsd, orgLimitUsd, warning } }
+ *   POST /api/studio/gen → { ok, images:[{ url, mime }], quota }
+ *                     429 → { ok:false, rateLimited:true, error, reason, retryAfterMs, quota }
+ */
+
+const PROVIDERS = [
+  { id: 'voidai',       label: 'VoidAI · gemini-3.1-flash-image', model: 'gemini-3.1-flash-image', countNote: '1 image per prompt' },
+  { id: 'abacus',       label: 'Abacus AI · flux pro',            model: 'flux_pro',               countNote: 'up to 4 images' },
+];
+
+const SIZES = [
+  { id: 'square',    label: 'Square',    ratio: '1:1' },
+  { id: 'portrait',  label: 'Portrait',  ratio: '9:16' },
+  { id: 'landscape', label: 'Landscape', ratio: '16:9' },
+];
+
+const ALLOWED_COUNTS = [1, 2, 4];
+
+const EXAMPLES = [
+  'a neon cyberpunk alley at night, rain on wet asphalt',
+  'a calm Japanese tea room in watercolor',
+  'a retro-futuristic dashboard interface, cyan glow',
+  'a bioluminescent deep-sea creature, macro photography',
+];
+
+function getStudioSession() {
+  let s = localStorage.getItem('nc_studio_session');
+  if (!s) {
+    s = (typeof crypto !== 'undefined' && crypto.randomUUID)
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    localStorage.setItem('nc_studio_session', s);
+  }
+  return s;
+}
+
+function formatDate(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
+function formatCountdown(ms) {
+  if (ms <= 0) return 'soon';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function ratioToCss(ratio) {
+  const [w, h] = String(ratio || '1:1').split(':').map(Number);
+  if (!w || !h || !isFinite(w) || !isFinite(h)) return '1 / 1';
+  return `${w} / ${h}`;
+}
+
+function downloadImage(url, name) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name || `generated-${Date.now()}.png`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+function studioApi(path, method, body) {
+  const tok = window.NC_API?.token || new URLSearchParams(location.search).get('token') || '';
+  const sep = path.includes('?') ? '&' : '?';
+  const qs = tok ? `${sep}token=${encodeURIComponent(tok)}` : '';
+  return fetch(`/api/studio/${path}${qs}`, {
+    method: method || 'GET',
+    credentials: 'same-origin',
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  }).then(async (r) => {
+    const data = await r.json().catch(() => ({ ok: false, error: 'bad response' }));
+    return { ok: r.ok && data.ok !== false, status: r.status, data };
+  });
+}
+
+function normalizeHistoryItem(it) {
+  const provider =
+    it.source_tool === 'voidai_image' ? 'voidai' :
+    it.source_tool === 'abacus_image' ? 'abacus' :
+    it.source_tool;
+  return {
+    ...it,
+    _id: it.id,
+    provider,
+    model: it.model_id || provider,
+    prompt: it.prompt || '',
+  };
+}
+
+const QuotaBadge = ({ quota, now }) => {
+  if (!quota) return null;
+  const resetMs = quota.resetAt ? new Date(quota.resetAt).getTime() - now : 0;
+  const label = resetMs > 0
+    ? `${quota.used}/${quota.limit} today · resets in ${formatCountdown(resetMs)}`
+    : `${quota.used}/${quota.limit} today`;
+  const pct = quota.limit > 0 ? quota.used / quota.limit : 0;
+  const nearLimit = pct >= 0.8 || quota.warning || quota.used >= quota.limit;
+  return (
+    <span className={`tag ${nearLimit ? 'boundary' : 'blue'}`} title={`Daily image budget · ${quota.limit} generations per day`}>
+      {label}
+    </span>
+  );
+};
+
+const StatusStrip = ({ status, error, resetAt, now, onRetry, reason }) => {
+  if (status !== 'error' && status !== 'rate-limited') return null;
+  const boundary = status === 'rate-limited';
+  const resetMs = resetAt ? new Date(resetAt).getTime() - now : 0;
+  const isConcurrency = reason === 'user_concurrent_limit';
+  const headline = isConcurrency
+    ? 'Too many generations running at once'
+    : boundary
+      ? "You've reached today's generation limit"
+      : `! ${error || 'Generation failed'}`;
+  return (
+    <div
+      className="nc-panel"
+      style={{
+        padding: 12,
+        marginBottom: 14,
+        borderLeft: `3px solid var(${boundary ? '--boundary' : '--danger'})`,
+        background: boundary ? 'rgba(224,169,73,0.06)' : undefined,
+      }}
+      role="status"
+      aria-live="polite"
+    >
+      <div className="mono" style={{ fontSize: 12, color: `var(${boundary ? '--boundary' : '--danger'})` }}>
+        {headline}
+      </div>
+      {boundary && isConcurrency && (
+        <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>
+          Wait for an in-flight image to finish, then retry.
+        </div>
+      )}
+      {boundary && !isConcurrency && resetMs > 0 && (
+        <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>
+          Resets in {formatCountdown(resetMs)} · the cap keeps shared usage sustainable.
+        </div>
+      )}
+      {(!boundary || isConcurrency) && (
+        <div style={{ marginTop: 8 }}>
+          <button className="nc-btn" onClick={onRetry} style={{ fontSize: 11 }}>Retry</button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+const SkeletonCard = ({ ratio }) => (
+  <div className="nc-panel glow tilt" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+    <div style={{
+      aspectRatio: ratioToCss(ratio), background: 'rgba(0,4,12,0.5)', borderRadius: 3,
+      backgroundImage: 'linear-gradient(90deg, rgba(0,183,255,0.04) 25%, rgba(0,183,255,0.12) 50%, rgba(0,183,255,0.04) 75%)',
+      backgroundSize: '200% 100%',
+      animation: 'shimmer 1.4s infinite',
+    }}/>
+    <div style={{ height: 28, background: 'rgba(0,183,255,0.06)', borderRadius: 2 }}/>
+    <div style={{ height: 14, background: 'rgba(0,183,255,0.04)', borderRadius: 2, width: '60%' }}/>
+  </div>
+);
+
+const ImageError = () => (
+  <div style={{
+    width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center',
+    color: 'var(--muted)', fontSize: 10, textAlign: 'center', padding: 12,
+  }}>
+    <span className="mono">// image unavailable</span>
+  </div>
+);
+
+const ResultCard = ({ item, onDiscard, isNew, onSendToEditor, staggerIndex, ratio }) => {
+  const [discarding, setDiscarding] = React.useState(false);
+  const [imgError, setImgError] = React.useState(false);
+  const doDiscard = (e) => {
+    e.stopPropagation();
+    setDiscarding(true);
+    onDiscard();
+  };
+  const animations = [
+    isNew ? 'pulseGlow 0.45s ease-out' : '',
+    staggerIndex >= 0 ? `fadeIn 0.35s ease-out ${Math.min(staggerIndex, 7) * 0.06}s backwards` : '',
+  ].filter(Boolean).join(', ');
+  return (
+    <div
+      className="nc-panel glow tilt"
+      style={{
+        padding: 8, display: 'flex', flexDirection: 'column', gap: 8,
+        position: 'relative', overflow: 'hidden',
+        animation: animations || undefined,
+      }}
+    >
+      <div style={{
+        position: 'absolute', top: 12, right: 12, zIndex: 3,
+        display: 'flex', gap: 6,
+      }}>
+        <button
+          className="nc-btn"
+          title="Download image"
+          aria-label="Download image"
+          onClick={(e) => { e.stopPropagation(); downloadImage(item.url, `generated-${Date.now()}.png`); }}
+          style={{ fontSize: 13, lineHeight: 1, padding: '4px 7px', background: 'rgba(0,4,12,0.7)', backdropFilter: 'blur(2px)' }}
+        >⤓</button>
+        <button
+          className="nc-btn"
+          title="Send to Editor"
+          aria-label="Send to Editor"
+          onClick={(e) => { e.stopPropagation(); onSendToEditor(item); }}
+          style={{ fontSize: 13, lineHeight: 1, padding: '4px 7px', background: 'rgba(0,4,12,0.7)', backdropFilter: 'blur(2px)' }}
+        >✎</button>
+        <button
+          className="nc-btn"
+          title="Remove from this list"
+          aria-label="Remove from this list"
+          onClick={doDiscard}
+          disabled={discarding}
+          style={{ fontSize: 13, lineHeight: 1, padding: '4px 7px', background: 'rgba(0,4,12,0.7)', backdropFilter: 'blur(2px)', color: 'var(--danger)' }}
+        >✕</button>
+      </div>
+      <div style={{
+        aspectRatio: ratioToCss(ratio), background: 'rgba(0,4,12,0.5)', borderRadius: 3,
+        display: 'flex', alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
+        border: '1px solid var(--line-soft)',
+      }}>
+        {imgError ? <ImageError /> : (
+          <img
+            src={item.url}
+            alt={item.prompt}
+            loading="lazy"
+            onError={() => setImgError(true)}
+            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+          />
+        )}
+      </div>
+      <div style={{ minWidth: 0 }}>
+        <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', lineHeight: 1.45, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
+          {item.prompt || '(no prompt)'}
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 6, alignItems: 'center' }}>
+          <span className="tag mono" style={{ fontSize: 9, textTransform: 'uppercase' }}>{item.provider}</span>
+          <span className="tag muted mono" style={{ fontSize: 9 }}>{item.model}</span>
+          <span className="mono muted" style={{ fontSize: 9, marginLeft: 'auto' }}>{formatDate(item.created_at)}</span>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const ProviderHint = ({ provider }) => {
+  const p = PROVIDERS.find(x => x.id === provider);
+  if (!p) return null;
+  return (
+    <div className="mono muted" style={{ fontSize: 10, marginTop: 8, display: 'flex', gap: 6, alignItems: 'center' }}>
+      <span className="dot blue" style={{ width: 6, height: 6 }}/>
+      {p.countNote}
+    </div>
+  );
+};
+
+const SectionLabel = ({ children }) => (
+  <div className="label-tiny" style={{ margin: '18px 0 10px', color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 8 }}>
+    <span style={{ flex: 1, height: 1, background: 'var(--line-soft)' }}/>
+    {children}
+    <span style={{ flex: 1, height: 1, background: 'var(--line-soft)' }}/>
+  </div>
+);
+
+const ImageGen = () => {
+  const [prompt, setPrompt] = React.useState('');
+  const [provider, setProvider] = React.useState('voidai');
+  const [size, setSize] = React.useState('square');
+  const [count, setCount] = React.useState(1);
+  const [negative, setNegative] = React.useState('');
+  const [advanced, setAdvanced] = React.useState(false);
+
+  const [status, setStatus] = React.useState('idle'); // idle | loading | success | error | rate-limited
+  const [error, setError] = React.useState('');
+  const [resetAt, setResetAt] = React.useState(null);
+  const [rateLimitReason, setRateLimitReason] = React.useState(null);
+  const [loadingCount, setLoadingCount] = React.useState(1);
+
+  const [results, setResults] = React.useState([]);
+  const [historyIds, setHistoryIds] = React.useState(new Set());
+  const [quota, setQuota] = React.useState(null);
+  const [now, setNow] = React.useState(Date.now());
+
+  const sessionId = React.useMemo(() => getStudioSession(), []);
+  const selectedRatio = SIZES.find(s => s.id === size)?.ratio || '1:1';
+
+  // Live countdown for reset time.
+  React.useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+
+  const loadQuota = React.useCallback(async () => {
+    try {
+      const r = await studioApi(`quota?sessionId=${encodeURIComponent(sessionId)}`, 'GET');
+      if (r.ok && r.data.quota) setQuota(r.data.quota);
+    } catch { /* silent — badge hides if unavailable */ }
+  }, [sessionId]);
+
+  const loadHistory = React.useCallback(async () => {
+    try {
+      const r = await studioApi(`gen/history?sessionId=${encodeURIComponent(sessionId)}&limit=48`, 'GET');
+      if (!r.ok || !Array.isArray(r.data.images)) return;
+      const history = r.data.images.map(normalizeHistoryItem);
+      setResults(prev => {
+        const existingIds = new Set(prev.map(it => it._id || it.id).filter(Boolean));
+        const fresh = history.filter(it => !existingIds.has(it._id));
+        return [...fresh, ...prev];
+      });
+      setHistoryIds(prev => {
+        const next = new Set(prev);
+        history.forEach(it => { if (it._id) next.add(it._id); });
+        return next;
+      });
+    } catch { /* non-fatal: history is a convenience, not a requirement */ }
+  }, [sessionId]);
+
+  React.useEffect(() => { loadQuota(); loadHistory(); }, [loadQuota, loadHistory]);
+  React.useEffect(() => {
+    const t = setInterval(loadQuota, 30000);
+    return () => clearInterval(t);
+  }, [loadQuota]);
+
+  const onGenerate = React.useCallback(async () => {
+    const clean = prompt.trim();
+    if (!clean || status === 'loading') return;
+    setStatus('loading');
+    setError('');
+    setResetAt(null);
+    setRateLimitReason(null);
+    // VoidAI returns one image per prompt; Abacus respects the count.
+    setLoadingCount(provider === 'abacus' ? count : 1);
+
+    const sizeRatio = selectedRatio;
+    const model = PROVIDERS.find(p => p.id === provider)?.model;
+
+    const r = await studioApi('gen', 'POST', {
+      provider,
+      model,
+      prompt: clean,
+      aspect_ratio: sizeRatio,
+      num_images: count,
+      sessionId,
+      negative: negative.trim(),
+    });
+
+    if (r.ok && Array.isArray(r.data.images)) {
+      const imgs = r.data.images.map((it, i) => ({
+        ...it,
+        provider,
+        model: model || provider,
+        prompt: clean,
+        created_at: new Date().toISOString(),
+        _id: `${Date.now()}-${i}`,
+      }));
+      setResults(prev => [...imgs, ...prev]);
+      setStatus('success');
+      if (r.data.quota) setQuota(r.data.quota);
+      // The pulse is brief — keep the success register only long enough to animate.
+      setTimeout(() => setStatus(s => s === 'success' ? 'idle' : s), 650);
+    } else {
+      const isRate = r.status === 429 || r.status === 503 || r.data?.rateLimited || /limit reached/i.test(r.data?.error || '');
+      setStatus(isRate ? 'rate-limited' : 'error');
+      setError(r.data?.error || 'Generation failed');
+      setResetAt(r.data?.resetAt || (r.data?.retryAfterMs ? Date.now() + r.data.retryAfterMs : null));
+      if (r.data?.reason) setRateLimitReason(r.data.reason);
+      if (r.data?.quota) setQuota(r.data.quota);
+    }
+  }, [prompt, provider, size, count, negative, status, sessionId, selectedRatio]);
+
+  const canGenerate = prompt.trim().length > 0 && status !== 'loading' && status !== 'rate-limited';
+
+  const textareaRows = React.useMemo(() => {
+    const lines = prompt.split('\n').length;
+    return Math.min(8, Math.max(3, lines));
+  }, [prompt]);
+
+  const sendToEditor = React.useCallback((item) => {
+    // Persist the image URL so the Canvas (or future Editor) tab can pick it up
+    // even if it is not currently mounted. Also dispatch an event for any
+    // already-mounted listener.
+    const { url, prompt: imgPrompt, provider: imgProvider } = item || {};
+    if (!url) return;
+    try {
+      window.__ncStudioEditorImage = { url, prompt: imgPrompt, provider: imgProvider, createdAt: Date.now() };
+      window.dispatchEvent(new CustomEvent('nc-studio-send-to-editor', { detail: { imageUrl: url, prompt: imgPrompt, provider: imgProvider } }));
+      // Switch to the Canvas / Editor sub-tab.
+      location.hash = 'studio/canvas';
+    } catch {
+      // Non-fatal: the image stays in the gallery regardless.
+    }
+  }, []);
+
+  const currentRun = results.filter(it => !historyIds.has(it._id));
+  const history = results.filter(it => historyIds.has(it._id));
+  const showGrid = currentRun.length > 0 || status === 'loading';
+
+  return (
+    <div className="page" style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }}>
+      <style>{`
+        @keyframes shimmer {
+          0% { background-position: 200% 0; }
+          100% { background-position: -200% 0; }
+        }
+        @keyframes pulseGlow {
+          0% { box-shadow: 0 0 0 0 rgba(0,183,255,0.25); }
+          70% { box-shadow: 0 0 0 10px rgba(0,183,255,0); }
+          100% { box-shadow: 0 0 0 0 rgba(0,183,255,0); }
+        }
+        @keyframes fadeIn {
+          from { opacity: 0; transform: translateY(8px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+      `}</style>
+
+      <PageHeader
+        title="Generate"
+        subtitle="// image generation · voidai · abacus"
+        right={<QuotaBadge quota={quota} now={now} />}
+      />
+
+      {/* Composer */}
+      <div className="nc-panel glow" style={{ padding: 14, marginBottom: 14 }}>
+        <textarea
+          className="nc-textarea"
+          placeholder="Describe the image you're imagining…"
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+          rows={textareaRows}
+          disabled={status === 'loading'}
+          style={{ resize: 'vertical', minHeight: 72 }}
+        />
+        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 10, flexWrap: 'wrap' }}>
+          <select
+            className="nc-input mono"
+            value={provider}
+            onChange={(e) => setProvider(e.target.value)}
+            disabled={status === 'loading'}
+            style={{ fontSize: 11, padding: '6px 8px', minWidth: 220, flex: '1 1 auto' }}
+            aria-label="Image provider"
+          >
+            {PROVIDERS.map(p => (
+              <option key={p.id} value={p.id}>{p.label}</option>
+            ))}
+          </select>
+
+          <select
+            className="nc-input mono"
+            value={size}
+            onChange={(e) => setSize(e.target.value)}
+            disabled={status === 'loading'}
+            style={{ fontSize: 11, padding: '6px 8px', minWidth: 110 }}
+            aria-label="Aspect ratio"
+          >
+            {SIZES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+          </select>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button
+              className="nc-btn ghost"
+              onClick={() => setCount(c => {
+                const i = ALLOWED_COUNTS.indexOf(c);
+                return ALLOWED_COUNTS[Math.max(0, i - 1)];
+              })}
+              disabled={status === 'loading' || count <= ALLOWED_COUNTS[0]}
+              style={{ padding: '6px 9px' }}
+              aria-label="Decrease count"
+            >−</button>
+            <span className="mono" style={{ minWidth: 20, textAlign: 'center', fontSize: 12 }}>{count}</span>
+            <button
+              className="nc-btn ghost"
+              onClick={() => setCount(c => {
+                const i = ALLOWED_COUNTS.indexOf(c);
+                return ALLOWED_COUNTS[Math.min(ALLOWED_COUNTS.length - 1, i + 1)];
+              })}
+              disabled={status === 'loading' || count >= ALLOWED_COUNTS[ALLOWED_COUNTS.length - 1]}
+              style={{ padding: '6px 9px' }}
+              aria-label="Increase count"
+            >+</button>
+          </div>
+
+          <button
+            className="nc-btn ghost"
+            onClick={() => setAdvanced(a => !a)}
+            disabled={status === 'loading'}
+            style={{ fontSize: 10 }}
+            aria-label="Toggle advanced options"
+          >
+            {advanced ? '▾ Advanced' : '▸ Advanced'}
+          </button>
+
+          <button
+            className={`nc-btn primary ${canGenerate ? '' : 'disabled'}`}
+            onClick={onGenerate}
+            disabled={!canGenerate}
+            style={{ marginLeft: 'auto', fontSize: 11 }}
+            aria-label="Generate images"
+          >
+            {status === 'loading' ? 'Generating…' : 'Generate'}
+          </button>
+        </div>
+
+        <ProviderHint provider={provider} />
+
+        {advanced && (
+          <div style={{ marginTop: 10 }}>
+            <textarea
+              className="nc-textarea mono"
+              placeholder="Negative prompt — things to avoid (optional)…"
+              value={negative}
+              onChange={(e) => setNegative(e.target.value)}
+              rows={2}
+              disabled={status === 'loading'}
+              style={{ fontSize: 11, resize: 'vertical', minHeight: 44 }}
+            />
+          </div>
+        )}
+      </div>
+
+      <StatusStrip status={status} error={error} resetAt={resetAt} now={now} onRetry={onGenerate} reason={rateLimitReason} />
+
+      {/* Empty state */}
+      {!showGrid && history.length === 0 && (
+        <div className="nc-panel glow" style={{ padding: 40, textAlign: 'center' }}>
+          <Icon name="image" size={48} className="neonc" style={{ opacity: 0.6 }}/>
+          <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// nothing generated yet</div>
+          <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>pick a provider, write a prompt, and hit Generate</div>
+          <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap', marginTop: 18 }}>
+            {EXAMPLES.map(ex => (
+              <button
+                key={ex}
+                className="tag blue"
+                onClick={() => setPrompt(ex)}
+                style={{ cursor: 'pointer', fontSize: 9 }}
+              >{ex}</button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Current run */}
+      {showGrid && (
+        <div style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))',
+          gap: 12,
+          alignContent: 'start',
+        }}>
+          {status === 'loading' && Array.from({ length: loadingCount }).map((_, i) => <SkeletonCard key={`sk-${i}`} ratio={selectedRatio} />)}
+          {currentRun.map((it, idx) => (
+            <ResultCard
+              key={it._id || idx}
+              item={it}
+              ratio={selectedRatio}
+              onDiscard={() => setResults(prev => prev.filter(p => p._id !== it._id))}
+              onSendToEditor={sendToEditor}
+              isNew={status === 'success' && idx < loadingCount}
+              staggerIndex={idx}
+            />
+          ))}
+        </div>
+      )}
+
+      {/* History */}
+      {history.length > 0 && (
+        <>
+          <SectionLabel>Earlier in this session</SectionLabel>
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))',
+            gap: 12,
+            alignContent: 'start',
+            opacity: 0.85,
+          }}>
+            {history.map((it, idx) => (
+              <ResultCard
+                key={it._id || idx}
+                item={it}
+                ratio={it.aspect_ratio || '1:1'}
+                onDiscard={() => {
+                  setResults(prev => prev.filter(p => p._id !== it._id));
+                  setHistoryIds(prev => {
+                    const next = new Set(prev);
+                    next.delete(it._id);
+                    return next;
+                  });
+                }}
+                onSendToEditor={sendToEditor}
+                isNew={false}
+                staggerIndex={-1}
+              />
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+};
+
+window.ImageGen = ImageGen;

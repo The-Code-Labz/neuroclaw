@@ -561,6 +561,86 @@ const DreamTab = () => {
   );
 };
 
+/* ── Sub-Agents Tab (live provider-family selection) ───────────────────── */
+const SubAgentsTab = () => {
+  const [providers, setProviders] = React.useState(null);
+  const [err, setErr]   = React.useState(null);
+  const [busy, setBusy] = React.useState(null); // family currently toggling
+
+  const load = () => {
+    window.NC_API.get('/api/subagent-providers')
+      .then(res => { if (res?.error) throw new Error(res.error); setProviders(res.providers || []); })
+      .catch(e => setErr(e.message));
+  };
+  React.useEffect(load, []);
+
+  const toggle = async (family, next) => {
+    setBusy(family); setErr(null);
+    try {
+      const res = await window.NC_API.patch(`/api/subagent-providers/${family}`, { enabled: next });
+      if (!res?.ok) throw new Error(res?.error || 'toggle failed');
+      setProviders(res.providers);
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(null); }
+  };
+
+  if (err && !providers) return <div className="mono" style={{ color: 'var(--danger)', fontSize: 11 }}>// {err}</div>;
+  if (!providers) return <div className="mono muted" style={{ fontSize: 11 }}>// loading sub-agent providers…</div>;
+
+  const anyEnabled = providers.some(p => p.enabled);
+
+  return (
+    <>
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
+      <div className="mono muted" style={{ fontSize: 10, marginBottom: 16 }}>
+        // pick which provider families run your sub-agents. Toggles take effect on the next
+        task — no restart. A family with no API key can't be enabled. Code tasks prefer Kimi,
+        prose tasks prefer MiniMax; whatever's enabled forms the fallback chain.
+      </div>
+
+      {providers.map(p => {
+        const noKey = !p.keyPresent;
+        return (
+          <SettingRow key={p.family}
+            label={p.label}
+            hint={`${p.role} · ${p.model || 'model n/a'}`}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+              {noKey ? (
+                <span className="mono" style={{ fontSize: 10, color: 'var(--amber)' }}>
+                  ⚠ no API key — set it in Live .env, then enable
+                </span>
+              ) : busy === p.family ? (
+                <span className="mono muted" style={{ fontSize: 10 }}>// saving…</span>
+              ) : (
+                <InteractiveToggle value={p.enabled} onChange={v => toggle(p.family, v)}/>
+              )}
+              <span className="tag" style={{ fontSize: 8, opacity: 0.8 }}>
+                {p.keyPresent ? 'KEY ✓' : 'NO KEY'}
+              </span>
+              {p.override !== null && (
+                <span className="tag amber" style={{ fontSize: 8 }} title="overrides the .env default">
+                  OVERRIDE
+                </span>
+              )}
+            </div>
+          </SettingRow>
+        );
+      })}
+
+      {!anyEnabled && (
+        <div className="mono" style={{ fontSize: 10, color: 'var(--danger)', marginTop: 14, padding: '8px 12px', background: 'rgba(251,59,95,0.1)', border: '1px solid rgba(251,59,95,0.3)', borderRadius: 4 }}>
+          ⚠ no sub-agent provider is enabled — every run_subtask call will fail. Enable at least one family above.
+        </div>
+      )}
+
+      <div className="mono muted" style={{ fontSize: 10, marginTop: 20, padding: '12px 0', borderTop: '1px solid var(--line-soft)' }}>
+        // OVERRIDE = flipped here, taking precedence over the SUBAGENT_*_ENABLED env default ·
+        keys are managed in the Live .env tab · this panel never shows the key itself
+      </div>
+    </>
+  );
+};
+
 /* ── Providers Tab ──────────────────────────────────────────────────────── */
 const ProvidersTab = () => {
   const KEYS = ['ANTHROPIC_API_KEY','VOIDAI_API_KEY','VOIDAI_BASE_URL','VOIDAI_MODEL','CLAUDE_CLI_COMMAND','GEMINI_API_KEY'];
@@ -727,7 +807,7 @@ const DashboardTab = () => {
 };
 
 const Settings = () => {
-  const tabs = ['Routing','Spawn','Memory','Dream Cycle','Providers','MCP','Exec & Safety','Dashboard','Live .env'];
+  const tabs = ['Routing','Spawn','Sub-Agents','Memory','Dream Cycle','Providers','MCP','Exec & Safety','Dashboard','Live .env'];
   const [tab, setTab] = React.useState('Routing');
   return (
     <div>
@@ -744,6 +824,7 @@ const Settings = () => {
       <div className="nc-panel glow" style={{ padding: 18 }}>
         {tab === 'Routing'    && <RoutingTab/>}
         {tab === 'Spawn'      && <SpawnTab/>}
+        {tab === 'Sub-Agents' && <SubAgentsTab/>}
         {tab === 'Memory'     && <MemoryTab/>}
         {tab === 'Dream Cycle'&& <DreamTab/>}
         {tab === 'Providers'  && <ProvidersTab/>}
