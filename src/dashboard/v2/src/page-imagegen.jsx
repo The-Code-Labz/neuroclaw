@@ -1,37 +1,16 @@
 /* Studio › Generate — image generation workbench.
  *
  * New sub-tab upstream of Gallery. Lets the operator generate images through
- * the configured providers (voidai, abacus) with a calm,
- * constrained composer and a results grid that shares Gallery's card grammar.
+ * the full set of registered image-generation providers. The provider+model
+ * dropdowns are rendered from the server-side manifest so future image tools
+ * appear automatically.
  *
  * Backend contract:
+ *   GET  /api/studio/image-providers → { ok, providers:[{id,label,tier,mode,models[],requiresSession,healthy,degraded,note}], defaultProvider }
  *   GET  /api/studio/quota?sessionId=... → { ok, quota: { used, limit, resetAt, usedUsd, limitUsd, orgUsedUsd, orgLimitUsd, warning } }
  *   POST /api/studio/gen → { ok, images:[{ url, mime }], quota }
  *                     429 → { ok:false, rateLimited:true, error, reason, retryAfterMs, quota }
  */
-
-const PROVIDERS = [
-  { id: 'voidai', label: 'VoidAI', countNote: '1 image per prompt', degraded: true, degradedNote: 'VoidAI image is experiencing a temporary upstream outage — try again later.' },
-  { id: 'abacus', label: 'Abacus AI', countNote: 'up to 4 images' },
-];
-
-// Generate-only Abacus image models. Edit/upscale models (flux_kontext_edit, magnific, …)
-// are intentionally excluded; they belong to the future Editor tab.
-const ABACUS_IMAGE_MODELS = [
-  'flux_pro', 'flux_pro_ultra', 'flux2', 'flux2_pro', 'flux_kontext',
-  'flux_pro_canny', 'flux_pro_depth', 'gpt_image15', 'gpt_image2',
-  'imagen', 'nano_banana', 'nano_banana2', 'nano_banana_lite',
-  'nano_banana_pro', 'ideogram', 'ideogram_character', 'midjourney',
-  'seedream', 'recraft', 'recraft_svg', 'dreamina', 'hunyuan_image',
-  'imagine_art', 'grok_imagine_image', 'grok_imagine_image_quality',
-];
-
-const VOIDAI_IMAGE_MODELS = ['gemini-3.1-flash-image', 'gemini-3-pro-image'];
-const DEFAULT_MODELS = { voidai: 'gemini-3.1-flash-image', abacus: 'flux_pro' };
-
-function modelLabel(id) {
-  return id.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-}
 
 const SIZES = [
   { id: 'square',    label: 'Square',    ratio: '1:1' },
@@ -81,6 +60,14 @@ function ratioToCss(ratio) {
   return `${w} / ${h}`;
 }
 
+function ratioToDimensions(ratio) {
+  const [w, h] = String(ratio || '1:1').split(':').map(Number);
+  if (!w || !h || !isFinite(w) || !isFinite(h)) return [1024, 1024];
+  const area = 1024 * 1024;
+  const scale = Math.sqrt(area / (w * h));
+  return [Math.round(w * scale), Math.round(h * scale)];
+}
+
 function downloadImage(url, name) {
   const a = document.createElement('a');
   a.href = url;
@@ -105,11 +92,12 @@ function studioApi(path, method, body) {
   });
 }
 
+function modelLabel(id) {
+  return String(id || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+}
+
 function normalizeHistoryItem(it) {
-  const provider =
-    it.source_tool === 'voidai_image' ? 'voidai' :
-    it.source_tool === 'abacus_image' ? 'abacus' :
-    it.source_tool;
+  const provider = it.source_tool || it.source || 'unknown';
   return {
     ...it,
     _id: it.id,
@@ -277,18 +265,18 @@ const ResultCard = ({ item, onDiscard, isNew, onSendToEditor, staggerIndex, rati
   );
 };
 
-const ProviderHint = ({ provider }) => {
-  const p = PROVIDERS.find(x => x.id === provider);
+const ProviderHint = ({ providers, provider }) => {
+  const p = providers.find(x => x.id === provider);
   if (!p) return null;
   return (
     <div className="mono muted" style={{ fontSize: 10, marginTop: 8, display: 'flex', gap: 6, alignItems: 'center' }}>
-      {p.degraded ? (
+      {p.degraded || !p.healthy ? (
         <span className="dot boundary" style={{ width: 6, height: 6 }}/>
       ) : (
         <span className="dot blue" style={{ width: 6, height: 6 }}/>
       )}
-      <span style={p.degraded ? { color: 'var(--boundary)' } : undefined}>
-        {p.degraded ? p.degradedNote : p.countNote}
+      <span style={p.degraded || !p.healthy ? { color: 'var(--boundary)' } : undefined}>
+        {p.degraded || !p.healthy ? p.note : p.note}
       </span>
     </div>
   );
@@ -303,13 +291,13 @@ const SectionLabel = ({ children }) => (
 );
 
 const ImageGen = () => {
+  const [providers, setProviders] = React.useState([]);
+  const [provider, setProvider] = React.useState('abacus_image');
+  const [models, setModels] = React.useState([]);
+  const [model, setModel] = React.useState('');
+  const [manifestLoaded, setManifestLoaded] = React.useState(false);
+
   const [prompt, setPrompt] = React.useState('');
-  const [provider, setProvider] = React.useState('abacus');
-  const [model, setModel] = React.useState(DEFAULT_MODELS.abacus);
-  const [availableModels, setAvailableModels] = React.useState({
-    abacus: ABACUS_IMAGE_MODELS,
-    voidai: VOIDAI_IMAGE_MODELS,
-  });
   const [size, setSize] = React.useState('square');
   const [count, setCount] = React.useState(1);
   const [negative, setNegative] = React.useState('');
@@ -335,35 +323,31 @@ const ImageGen = () => {
     return () => clearInterval(t);
   }, []);
 
-  // Load the live Abacus image-model catalog; fall back to the static list.
+  // Load the server-side provider manifest once on mount.
   React.useEffect(() => {
     const load = async () => {
       try {
-        const rows = await window.NC_API.get('/api/models?provider=abacus&media_type=image');
-        if (!Array.isArray(rows)) return;
-        // Only keep IDs that are in our curated generate-only list; fall back to the
-        // static list for any models the live catalog didn't return.
-        const ids = rows.map(r => r.model_id).filter(id => id && ABACUS_IMAGE_MODELS.includes(id));
-        const seen = new Set(ids);
-        const merged = [...ids, ...ABACUS_IMAGE_MODELS.filter(m => !seen.has(m))];
-        setAvailableModels(prev => ({ ...prev, abacus: merged }));
-      } catch {
-        // Static fallback already seeded.
+        const data = await window.NC_API.get('/api/studio/image-providers');
+        if (!data?.providers?.length) return;
+        setProviders(data.providers);
+        const defaultId = data.defaultProvider || data.providers[0].id;
+        setProvider(prev => data.providers.some(p => p.id === prev) ? prev : defaultId);
+        setManifestLoaded(true);
+      } catch (err) {
+        // Static fallback: keep the original Abacus default.
+        console.error('studio/image-providers failed', err);
       }
     };
     load();
   }, []);
 
-  // Keep the selected model valid when the provider changes.
+  // Keep the selected model valid when the provider (or manifest) changes.
   React.useEffect(() => {
-    const list = availableModels[provider] || [];
-    const defaultModel = DEFAULT_MODELS[provider];
-    if (defaultModel && list.includes(defaultModel)) {
-      setModel(defaultModel);
-    } else if (list.length > 0) {
-      setModel(list[0]);
-    }
-  }, [provider]);
+    const p = providers.find(x => x.id === provider);
+    const list = p?.models || [];
+    setModels(list);
+    setModel(prev => (list.includes(prev) ? prev : list[0] || ''));
+  }, [provider, providers]);
 
   const loadQuota = React.useCallback(async () => {
     try {
@@ -396,33 +380,53 @@ const ImageGen = () => {
     return () => clearInterval(t);
   }, [loadQuota]);
 
+  const currentProvider = providers.find(p => p.id === provider);
+  const supportsCount = provider === 'abacus_image';
+  const supportsNegative = provider === 'generate_image_venice';
+
   const onGenerate = React.useCallback(async () => {
     const clean = prompt.trim();
     if (!clean || status === 'loading') return;
-    const p = PROVIDERS.find(x => x.id === provider);
-    if (p?.degraded) {
+    if (currentProvider?.degraded) {
       setStatus('error');
-      setError(p.degradedNote);
+      setError(currentProvider.note || 'This provider is temporarily unavailable.');
       return;
     }
     setStatus('loading');
     setError('');
     setResetAt(null);
     setRateLimitReason(null);
-    // VoidAI returns one image per prompt; Abacus respects the count.
-    setLoadingCount(provider === 'abacus' ? count : 1);
+    setLoadingCount(supportsCount ? count : 1);
 
     const sizeRatio = selectedRatio;
-
-    const r = await studioApi('gen', 'POST', {
+    const body = {
       provider,
       model,
       prompt: clean,
       aspect_ratio: sizeRatio,
-      num_images: count,
+      num_images: supportsCount ? count : 1,
       sessionId,
-      negative: negative.trim(),
-    });
+    };
+
+    if (provider === 'generate_image') {
+      body.quality = model?.includes('quality') ? 'hd' : 'standard';
+    }
+    if (provider === 'generate_image_venice') {
+      const [width, height] = ratioToDimensions(sizeRatio);
+      body.width = width;
+      body.height = height;
+      body.negative = negative.trim();
+    }
+    if (provider === 'voidai_gpt_image') {
+      const sizeMap = { '1:1': '1024x1024', '9:16': '1024x1536', '16:9': '1536x1024', '3:4': '1024x1536', '4:3': '1536x1024' };
+      body.size = sizeMap[sizeRatio] || '1024x1024';
+    }
+    if (provider === 'gpt_image_generate') {
+      const styleMap = { 'dall-e-3': 'auto', vivid: 'vivid', natural: 'natural' };
+      body.style = styleMap[model] || 'auto';
+    }
+
+    const r = await studioApi('gen', 'POST', body);
 
     if (r.ok && Array.isArray(r.data.images)) {
       const imgs = r.data.images.map((it, i) => ({
@@ -436,7 +440,6 @@ const ImageGen = () => {
       setResults(prev => [...imgs, ...prev]);
       setStatus('success');
       if (r.data.quota) setQuota(r.data.quota);
-      // The pulse is brief — keep the success register only long enough to animate.
       setTimeout(() => setStatus(s => s === 'success' ? 'idle' : s), 650);
     } else {
       const isRate = r.status === 429 || r.status === 503 || r.data?.rateLimited || /limit reached/i.test(r.data?.error || '');
@@ -446,9 +449,9 @@ const ImageGen = () => {
       if (r.data?.reason) setRateLimitReason(r.data.reason);
       if (r.data?.quota) setQuota(r.data.quota);
     }
-  }, [prompt, provider, model, size, count, negative, status, sessionId, selectedRatio]);
+  }, [prompt, provider, model, size, count, negative, status, sessionId, selectedRatio, currentProvider, supportsCount]);
 
-  const isDegraded = PROVIDERS.find(p => p.id === provider)?.degraded;
+  const isDegraded = currentProvider?.degraded;
   const canGenerate = prompt.trim().length > 0 && status !== 'loading' && status !== 'rate-limited' && !isDegraded;
 
   const textareaRows = React.useMemo(() => {
@@ -457,15 +460,11 @@ const ImageGen = () => {
   }, [prompt]);
 
   const sendToEditor = React.useCallback((item) => {
-    // Persist the image URL so the Canvas (or future Editor) tab can pick it up
-    // even if it is not currently mounted. Also dispatch an event for any
-    // already-mounted listener.
     const { url, prompt: imgPrompt, provider: imgProvider } = item || {};
     if (!url) return;
     try {
       window.__ncStudioEditorImage = { url, prompt: imgPrompt, provider: imgProvider, createdAt: Date.now() };
       window.dispatchEvent(new CustomEvent('nc-studio-send-to-editor', { detail: { imageUrl: url, prompt: imgPrompt, provider: imgProvider } }));
-      // Switch to the Canvas / Editor sub-tab.
       location.hash = 'studio/canvas';
     } catch {
       // Non-fatal: the image stays in the gallery regardless.
@@ -496,7 +495,7 @@ const ImageGen = () => {
 
       <PageHeader
         title="Generate"
-        subtitle="// image generation · voidai · abacus"
+        subtitle="// image generation · registered providers"
         right={<QuotaBadge quota={quota} now={now} />}
       />
 
@@ -517,11 +516,13 @@ const ImageGen = () => {
             value={provider}
             onChange={(e) => setProvider(e.target.value)}
             disabled={status === 'loading'}
-            style={{ fontSize: 11, padding: '6px 8px', minWidth: 140, flex: '1 1 auto' }}
+            style={{ fontSize: 11, padding: '6px 8px', minWidth: 160, flex: '1 1 auto' }}
             aria-label="Image provider"
           >
-            {PROVIDERS.map(p => (
-              <option key={p.id} value={p.id}>{p.degraded ? `${p.label} (degraded)` : p.label}</option>
+            {providers.filter(p => (p.mode || 'generate') === 'generate').map(p => (
+              <option key={p.id} value={p.id}>
+                {p.degraded ? `${p.label} (degraded)` : p.label}
+              </option>
             ))}
           </select>
 
@@ -529,11 +530,11 @@ const ImageGen = () => {
             className="nc-input mono"
             value={model}
             onChange={(e) => setModel(e.target.value)}
-            disabled={status === 'loading'}
+            disabled={status === 'loading' || models.length === 0}
             style={{ fontSize: 11, padding: '6px 8px', minWidth: 160, flex: '2 1 auto' }}
             aria-label="Image model"
           >
-            {(availableModels[provider] || []).map(m => (
+            {models.map(m => (
               <option key={m} value={m}>{modelLabel(m)}</option>
             ))}
           </select>
@@ -556,7 +557,7 @@ const ImageGen = () => {
                 const i = ALLOWED_COUNTS.indexOf(c);
                 return ALLOWED_COUNTS[Math.max(0, i - 1)];
               })}
-              disabled={status === 'loading' || count <= ALLOWED_COUNTS[0]}
+              disabled={status === 'loading' || count <= ALLOWED_COUNTS[0] || !supportsCount}
               style={{ padding: '6px 9px' }}
               aria-label="Decrease count"
             >−</button>
@@ -567,7 +568,7 @@ const ImageGen = () => {
                 const i = ALLOWED_COUNTS.indexOf(c);
                 return ALLOWED_COUNTS[Math.min(ALLOWED_COUNTS.length - 1, i + 1)];
               })}
-              disabled={status === 'loading' || count >= ALLOWED_COUNTS[ALLOWED_COUNTS.length - 1]}
+              disabled={status === 'loading' || count >= ALLOWED_COUNTS[ALLOWED_COUNTS.length - 1] || !supportsCount}
               style={{ padding: '6px 9px' }}
               aria-label="Increase count"
             >+</button>
@@ -594,17 +595,17 @@ const ImageGen = () => {
           </button>
         </div>
 
-        <ProviderHint provider={provider} />
+        <ProviderHint providers={providers} provider={provider} />
 
         {advanced && (
           <div style={{ marginTop: 10 }}>
             <textarea
               className="nc-textarea mono"
-              placeholder="Negative prompt — things to avoid (optional)…"
+              placeholder={supportsNegative ? 'Negative prompt — things to avoid (optional)…' : 'Negative prompt is only supported by Venice.'}
               value={negative}
               onChange={(e) => setNegative(e.target.value)}
               rows={2}
-              disabled={status === 'loading'}
+              disabled={status === 'loading' || !supportsNegative}
               style={{ fontSize: 11, resize: 'vertical', minHeight: 44 }}
             />
           </div>

@@ -94,8 +94,9 @@ import {
   listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
 } from '../db';
 import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage } from '../image/image-archive';
-import { generateVoidaiImage } from '../image/voidai-image';
-import { generateAbacusMedia } from '../agent/abacus-media';
+import { registry } from '../tools/registry';
+import type { ToolContext } from '../tools/context';
+import { homedir } from 'os';
 import {
   gateSpendBreaker,
   releaseSpendBreaker,
@@ -1197,6 +1198,158 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Studio Gen — image generation with server-side spend breaker ──────────
   // The breaker gates every outbound call. Per-user/session limits + an org-wide
   // daily USD ceiling are enforced BEFORE any provider request is sent.
+
+  const ABACUS_IMAGE_MODELS = [
+    'flux_pro', 'flux_pro_ultra', 'flux2', 'flux2_pro', 'flux_kontext',
+    'flux_pro_canny', 'flux_pro_depth', 'gpt_image15', 'gpt_image2',
+    'imagen', 'nano_banana', 'nano_banana2', 'nano_banana_lite',
+    'nano_banana_pro', 'ideogram', 'ideogram_character', 'midjourney',
+    'seedream', 'recraft', 'recraft_svg', 'dreamina', 'hunyuan_image',
+    'imagine_art', 'grok_imagine_image', 'grok_imagine_image_quality',
+  ];
+  const STATIC_VENICE_IMAGE_MODELS = ['flux-2-pro', 'flux-2-dev', 'flux-dev', 'stable-diffusion-3-5'];
+
+  type StudioProviderMode = 'generate' | 'edit';
+  interface StudioProviderMeta {
+    id:              string;
+    label:           string;
+    tier:            number;
+    mode?:           StudioProviderMode;
+    modelsSource?:   'abacus' | 'venice';
+    models:          string[];
+    requiresSession: boolean;
+    degraded?:       boolean;
+    note?:           string;
+    argHint?:        string;
+    qualityMap?:     Record<string, 'standard' | 'hd'>;
+  }
+
+  const STUDIO_IMAGE_PROVIDERS: StudioProviderMeta[] = [
+    { id: 'abacus_image', label: 'Abacus AI', tier: 1, modelsSource: 'abacus', models: ABACUS_IMAGE_MODELS, requiresSession: false, argHint: 'up to 4 images' },
+    { id: 'generate_image', label: 'xAI · Grok Imagine', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality'], requiresSession: false, argHint: '1 image per prompt', qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd' } },
+    { id: 'generate_image_venice', label: 'Venice', tier: 1, modelsSource: 'venice', models: STATIC_VENICE_IMAGE_MODELS, requiresSession: false, argHint: 'supports width/height/negative prompt' },
+    { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, degraded: true, note: 'VoidAI image is experiencing a temporary upstream outage — try again later.', argHint: '1 image per prompt' },
+    { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
+    { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt' },
+    { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
+    { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
+    { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
+    { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, mode: 'edit', models: ['grok-edit'], requiresSession: true, note: 'Edit-only via Grok web session. Generation is covered by xAI · Grok Imagine.' },
+    { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, mode: 'edit', models: ['grok-compose'], requiresSession: true, note: 'Compose/blend via Grok web session. Generation is covered by xAI · Grok Imagine.' },
+  ];
+
+  const STUDIO_IMAGE_PROVIDER_IDS = new Set(STUDIO_IMAGE_PROVIDERS.map(p => p.id));
+
+  function getAbacusImageModels(): string[] {
+    try {
+      const rows = listCatalog({ provider: 'abacus', mediaType: 'image', includeUnavailable: false });
+      const ids = rows.map(r => r.model_id).filter(id => id && ABACUS_IMAGE_MODELS.includes(id));
+      const seen = new Set(ids);
+      return [...ids, ...ABACUS_IMAGE_MODELS.filter(m => !seen.has(m))];
+    } catch {
+      return ABACUS_IMAGE_MODELS;
+    }
+  }
+
+  let veniceModelsCache: { at: number; models: string[] } | null = null;
+  const VENICE_MODELS_TTL_MS = 60_000;
+  async function fetchVeniceImageModels(): Promise<string[]> {
+    if (!config.venice.apiKey) return STATIC_VENICE_IMAGE_MODELS;
+    if (veniceModelsCache && Date.now() - veniceModelsCache.at < VENICE_MODELS_TTL_MS) return veniceModelsCache.models;
+    try {
+      const resp = await fetch(`${config.venice.baseURL}/models?type=image`, {
+        headers: { Authorization: `Bearer ${config.venice.apiKey}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = await resp.json() as { data?: Array<{ id: string }> };
+      const ids = (json.data ?? []).map(m => m.id).filter(Boolean);
+      const merged = ids.length ? [...ids, ...STATIC_VENICE_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_VENICE_IMAGE_MODELS;
+      veniceModelsCache = { at: Date.now(), models: merged };
+      return merged;
+    } catch {
+      return STATIC_VENICE_IMAGE_MODELS;
+    }
+  }
+
+  function inferImageMime(url: string): string {
+    const lower = url.split('?')[0].toLowerCase();
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    return 'image/png';
+  }
+
+  function aspectRatioToDimensions(ratio: string): [number, number] {
+    const [w, h] = String(ratio || '1:1').split(':').map(Number);
+    if (!w || !h || !isFinite(w) || !isFinite(h)) return [1024, 1024];
+    const area = 1024 * 1024;
+    const scale = Math.sqrt(area / (w * h));
+    return [Math.round(w * scale), Math.round(h * scale)];
+  }
+
+  function isStudioProviderHealthy(meta: StudioProviderMeta, mcpServers: ReturnType<typeof listMcpServers>): boolean {
+    switch (meta.id) {
+      case 'abacus_image':
+        return config.abacus.enabled;
+      case 'generate_image':
+        return !!(process.env.XAI_API_KEY?.trim()) || fs.existsSync(path.join(homedir(), '.hermes', 'auth.json'));
+      case 'generate_image_venice':
+        return config.venice.enabled;
+      case 'voidai_image':
+      case 'voidai_gpt_image':
+      case 'voidai_gemini_pro_image':
+        return !!config.voidai.apiKey;
+      case 'gpt_image_generate':
+        return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
+      case 'gemini_image_generate':
+      case 'gemini_web_generate_image':
+        return mcpServers.some(s => s.name === 'gemini_web' && s.enabled);
+      case 'grok_image_edit':
+      case 'grok_image_compose':
+        return mcpServers.some(s => s.name === 'grok_image_edit' && s.enabled);
+      default:
+        return false;
+    }
+  }
+
+  app.get('/api/studio/image-providers', async (c) => {
+    try {
+      const mcpServers = listMcpServers(false);
+      const [veniceModels, abacusModels] = await Promise.all([
+        fetchVeniceImageModels(),
+        Promise.resolve(getAbacusImageModels()),
+      ]);
+      const providers = STUDIO_IMAGE_PROVIDERS.map(meta => {
+        const models = meta.modelsSource === 'abacus' ? abacusModels
+          : meta.modelsSource === 'venice' ? veniceModels
+          : meta.models;
+        const healthy = isStudioProviderHealthy(meta, mcpServers);
+        const degraded = meta.degraded || (meta.requiresSession && !healthy);
+        const note = meta.note
+          || (meta.requiresSession ? 'Requires a provisioned browser/X session.'
+              : healthy ? meta.argHint ?? 'Ready.'
+              : 'Provider is not configured.');
+        return {
+          id: meta.id,
+          label: meta.label,
+          tier: meta.tier,
+          mode: meta.mode ?? 'generate',
+          models,
+          requiresSession: meta.requiresSession,
+          healthy,
+          degraded,
+          note,
+        };
+      });
+      return c.json({ ok: true, providers, defaultProvider: 'abacus_image' });
+    } catch (err) {
+      logger.warn('studio/image-providers failed', { error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message, providers: [] }, 500);
+    }
+  });
+
   app.post('/api/studio/gen', async (c) => {
     let body: Record<string, unknown> = {};
     try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
@@ -1204,21 +1357,43 @@ export function registerApiRoutes(app: Hono<any>): void {
     const prompt = String(body.prompt ?? '').trim();
     if (!prompt) return c.json({ ok: false, error: 'prompt is required' }, 400);
 
-    const provider = String(body.provider ?? 'voidai').toLowerCase();
-    if (!['voidai', 'abacus'].includes(provider)) {
-      return c.json({ ok: false, error: 'provider must be voidai or abacus' }, 400);
+    let provider = String(body.provider ?? 'abacus_image').toLowerCase();
+    // Backwards compatibility for the previous voidai/abacus short names.
+    if (provider === 'abacus') provider = 'abacus_image';
+    if (provider === 'voidai') provider = 'voidai_image';
+
+    if (!STUDIO_IMAGE_PROVIDER_IDS.has(provider)) {
+      return c.json({ ok: false, error: `unsupported provider: ${provider}` }, 400);
+    }
+
+    const meta = STUDIO_IMAGE_PROVIDERS.find(p => p.id === provider)!;
+    if (meta.mode === 'edit') {
+      return c.json({ ok: false, error: `${provider} is an edit-only provider; use it from the Editor tab.` }, 400);
+    }
+    if (meta.degraded) {
+      return c.json({ ok: false, error: meta.note || 'This provider is temporarily unavailable.' }, 503);
+    }
+
+    const tool = registry.find(t => t.name === provider);
+    if (!tool) {
+      return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
     }
 
     const sessionId = String(body.sessionId ?? '').trim() || 'default';
     const model = String(body.model ?? '').trim() || undefined;
     const aspectRatio = String(body.aspect_ratio ?? body.aspectRatio ?? '1:1').trim();
     const resolution = String(body.resolution ?? '').trim() || undefined;
-    const numImages = Math.min(4, Math.max(1, parseInt(String(body.num_images ?? body.numImages ?? 1), 10) || 1));
+    const negative = String(body.negative ?? '').trim() || undefined;
+    const rawQuality = String(body.quality ?? '').trim() as 'standard' | 'hd' | '';
+    const rawSize = String(body.size ?? '').trim() || undefined;
+    const rawStyle = String(body.style ?? 'auto').trim() as 'auto' | 'vivid' | 'natural';
+    const numImages = provider === 'abacus_image'
+      ? Math.min(4, Math.max(1, parseInt(String(body.num_images ?? body.numImages ?? 1), 10) || 1))
+      : 1;
 
-    const toolName = provider === 'voidai' ? 'voidai_image' : 'abacus_image';
-    const estUsd = estimateCost(toolName, model) * numImages;
+    const estUsd = estimateCost(provider, model) * numImages;
 
-    const gate = gateSpendBreaker({ userId: sessionId, tool: toolName, model, operation: 'generate', estUsd });
+    const gate = gateSpendBreaker({ userId: sessionId, tool: provider, model, operation: 'generate', estUsd });
     if (!gate.ok) {
       const quota = getQuota(sessionId);
       const warning = checkOrgSpendWarning();
@@ -1248,65 +1423,71 @@ export function registerApiRoutes(app: Hono<any>): void {
     };
 
     try {
-      const images: { url: string; mime: string; width?: number; height?: number }[] = [];
-
-      if (provider === 'voidai') {
-        const result = await generateVoidaiImage({
+      // Build provider-specific tool arguments from the generic Studio form.
+      let toolArgs: Record<string, unknown> = { prompt };
+      if (provider === 'abacus_image') {
+        toolArgs = {
           operation: 'generate',
-          prompt,
-          aspectRatio,
-          resolution: resolution as 'STANDARD' | '2K' | '4K' | undefined,
           model,
-        });
-        for (const item of result.items) {
-          const mime = normalizeImageMime(item.mime);
-          images.push({ url: `data:${mime};base64,${item.base64}`, mime });
-        }
-      } else if (provider === 'abacus') {
-        const imageConfig: Record<string, unknown> = { num_images: numImages };
-        if (aspectRatio) imageConfig.aspect_ratio = aspectRatio;
-        if (resolution) imageConfig.resolution = resolution;
-        const result = await generateAbacusMedia({
-          model: model || 'flux_pro',
           prompt,
-          modalities: ['image'],
-          imageConfig,
-        });
-        for (const item of result.items) {
-          const mime = normalizeImageMime(item.mime);
-          if (item.base64) {
-            images.push({ url: `data:${mime};base64,${item.base64}`, mime });
-          } else if (item.url) {
-            images.push({ url: item.url, mime });
-          }
-        }
+          num_images: numImages,
+          aspect_ratio: aspectRatio,
+          resolution,
+        };
+      } else if (provider === 'voidai_image') {
+        toolArgs = { operation: 'generate', model, prompt, aspect_ratio: aspectRatio, resolution };
+      } else if (provider === 'voidai_gemini_pro_image') {
+        toolArgs = { operation: 'generate', prompt, aspect_ratio: aspectRatio, resolution };
+      } else if (provider === 'voidai_gpt_image') {
+        const sizeMap: Record<string, string> = {
+          '1:1': '1024x1024', '9:16': '1024x1536', '16:9': '1536x1024',
+          '3:4': '1024x1536', '4:3': '1536x1024',
+        };
+        toolArgs = { operation: 'generate', model, prompt, size: rawSize || sizeMap[aspectRatio] || '1024x1024' };
+      } else if (provider === 'generate_image') {
+        const quality = meta.qualityMap?.[model || ''] ?? rawQuality ?? 'standard';
+        toolArgs = { prompt, quality };
+      } else if (provider === 'generate_image_venice') {
+        const [width, height] = aspectRatioToDimensions(aspectRatio);
+        toolArgs = { prompt, model, width, height, ...(negative ? { negative_prompt: negative } : {}) };
+      } else if (provider === 'gpt_image_generate') {
+        const styleMap: Record<string, 'auto' | 'vivid' | 'natural'> = { 'dall-e-3': 'auto', vivid: 'vivid', natural: 'natural' };
+        toolArgs = { prompt, style: styleMap[model || ''] ?? rawStyle };
+      } else if (provider === 'gemini_image_generate' || provider === 'gemini_web_generate_image') {
+        toolArgs = { prompt };
       }
 
-      if (images.length === 0) throw new Error('No images were produced.');
-
-      // Archive to gallery (best-effort, fire-and-forget).
-      for (const img of images) {
-        const base64 = img.url.startsWith('data:') ? img.url.split(',')[1] : undefined;
-        void archiveGeneratedImage({
-          source: toolName,
-          prompt,
-          alt: prompt,
-          caption: null,
-          base64: base64 ?? null,
-          sourceUrl: base64 ? null : img.url,
-          mime: img.mime,
-          agentId: null,
-          agentName: 'Studio',
-          sessionId,
-          runId: null,
-        }).catch(() => { /* non-fatal */ });
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      if (tool.gate) {
+        const gateRes = tool.gate(ctx);
+        if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
       }
+
+      const rawResult = await tool.handler(toolArgs as never, ctx);
+      if (!rawResult || typeof rawResult !== 'object' || (rawResult as { ok?: boolean }).ok === false) {
+        throw new Error((rawResult as { error?: string }).error || `${provider} returned no image.`);
+      }
+
+      const result = rawResult as { url?: string; urls?: string[]; images?: Array<{ url?: string; mime?: string }>; result?: unknown };
+      const urls: string[] = [];
+      if (Array.isArray(result.urls)) {
+        urls.push(...result.urls);
+      } else if (typeof result.url === 'string') {
+        urls.push(result.url);
+      } else if (Array.isArray(result.images)) {
+        urls.push(...result.images.map(i => i.url).filter((u): u is string => typeof u === 'string'));
+      }
+      if (urls.length === 0) {
+        throw new Error(`${provider} returned a successful response but no image URLs.`);
+      }
+
+      const images = urls.map(u => ({ url: u, mime: inferImageMime(u) }));
 
       // Meter in the shared model_spend ledger (non-token spend path).
       try {
         logSpend({
-          provider: toolName,
-          model_id: model || toolName,
+          provider,
+          model_id: model || provider,
           input_tokens: 0,
           output_tokens: 0,
           cost_usd: estUsd,
