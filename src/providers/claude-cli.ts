@@ -113,13 +113,23 @@ function buildChildEnv(): Record<string, string | undefined> {
   // timeout → "MCP error -32001: Request timed out" while the sidecar finishes
   // fine server-side. These sidecars run ~304s (measured), so 300s was a dead
   // heat that cut them off; 420s gives headroom above the tool's ceiling.
-  if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '420000';
+  //
+  // Internal agent-to-agent messages (message_agent / assign_task_to_agent) are
+  // a DIFFERENT beast: the recipient can run a full build+test turn that legit
+  // takes many minutes, and cutting the caller off at 420s just orphans the work
+  // (it keeps running; we lose the reply and have to poll). So the TOTAL ceiling
+  // is raised to 30min — long enough for a real agent turn to complete. The idle
+  // ceiling below is kept tight (hang-detection for genuinely-silent tools);
+  // agent tools stay alive under it via the heartbeat in claude-sdk.ts, which
+  // emits MCP progress every ~20s to reset the idle timer while the peer works.
+  if (!env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '1800000';
   if (!env.MCP_TIMEOUT)      env.MCP_TIMEOUT      = '120000';
   // THE binding one for silent long tools: Claude Code (2.1.x) aborts an MCP
   // tool that emits NO output for CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT ms (default
   // 300s), SEPARATE from the total above. grok/gemini/chatgpt image gen streams
   // nothing for ~304s, so the idle timer — not the total — killed every call at
-  // exactly 300s. Raise it above the tool ceiling to match the total.
+  // exactly 300s. Kept at 420s so a truly-hung non-agent tool still gets caught;
+  // agent-comms tools defeat it cooperatively via the progress heartbeat.
   if (!env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT) env.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT = '420000';
   return env;
 }
