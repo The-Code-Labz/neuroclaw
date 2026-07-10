@@ -198,6 +198,14 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['R2_ACCESS_KEY_ID',     'SHARED_R2_ACCESS_KEY_ID'],     envVar: 'R2_ACCESS_KEY_ID' },
   { brokerNames: ['R2_SECRET_ACCESS_KEY', 'SHARED_R2_SECRET_ACCESS_KEY'], envVar: 'R2_SECRET_ACCESS_KEY' },
   { brokerNames: ['R2_BUCKET_NAME',       'SHARED_R2_BUCKET_NAME'],       envVar: 'R2_BUCKET_NAME' },
+
+  // ── MinIO (NeuroArchive — long-term reusable asset store). Self-hosted,
+  // S3-compatible. Requires forcePathStyle:true (MinIO, unlike R2/AWS, needs
+  // path-style addressing unless a wildcard DNS/virtual-host setup exists).
+  { brokerNames: ['MINIO_ENDPOINT',    'SHARED_MINIO_ENDPOINT'],    envVar: 'MINIO_ENDPOINT' },
+  { brokerNames: ['MINIO_ACCESS_KEY',  'SHARED_MINIO_ACCESS_KEY'],  envVar: 'MINIO_ACCESS_KEY' },
+  { brokerNames: ['MINIO_SECRET_KEY',  'SHARED_MINIO_SECRET_KEY'],  envVar: 'MINIO_SECRET_KEY' },
+  { brokerNames: ['MINIO_BUCKET_NAME', 'SHARED_MINIO_BUCKET_NAME'], envVar: 'MINIO_BUCKET_NAME' },
 ];
 
 /**

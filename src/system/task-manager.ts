@@ -230,7 +230,20 @@ function deactivateIdleTempAgent(agentId: string | null, exceptTaskId: string): 
   }
 }
 
+/** Tasks whose holdout verdict is currently being computed (reentrancy guard). */
+const inFlightHoldout = new Set<string>();
+
 async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
+  // Reentrancy guard: the 5-min recoverStuckReviewTasks sweep can re-fire this
+  // for a task still in 'review'; without it, two passes race failure_count /
+  // status writes on the same row. In-process only — a restart clears it, which
+  // is correct because the boot sweep re-drives anything genuinely stranded.
+  if (inFlightHoldout.has(id)) {
+    logger.info('task-mgr: holdout verdict already in flight — skipping duplicate', { taskId: id });
+    return;
+  }
+  inFlightHoldout.add(id);
+  try {
   let verdict;
   try {
     verdict = await runHoldoutReview(task);
@@ -279,6 +292,9 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
       last_error: verdict.feedback,
     });
     deactivateIdleTempAgent(task.agent_id, id);
+  }
+  } finally {
+    inFlightHoldout.delete(id);
   }
 }
 

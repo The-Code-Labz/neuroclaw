@@ -19,6 +19,7 @@
     "mcp:stdio:built": "node dist/mcp/stdio-server.js",
     "build": "tsc && mkdir -p dist/workflows/defaults && cp src/workflows/defaults/*.yaml dist/workflows/defaults/",
     "build:dashboard": "vite build --config src/dashboard/v2/vite.config.ts",
+    "build:dashboard:v4": "vite build --config src/dashboard/v4/vite.config.ts",
     "start": "node dist/index.js",
     "check:claude": "tsx src/diagnostics/claude-check.ts",
     "check:memory": "tsx src/diagnostics/memory-check.ts",

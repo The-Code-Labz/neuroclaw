@@ -17,8 +17,6 @@ python -m web_research.agent &
 WR_PID=$!
 python -m notebooklm.agent &
 NLM_PID=$!
-python -m reviewer_council.agent &
-RC_PID=$!
 python -m crawl4ai_agent.agent &
 CA_PID=$!
 python -m image_agent.agent &
@@ -28,13 +26,13 @@ CGI_PID=$!
 python -m gemini_web_agent.agent &
 GWA_PID=$!
 
-trap "kill $DR_PID $WR_PID $NLM_PID $RC_PID $CA_PID $IA_PID $CGI_PID $GWA_PID 2>/dev/null || true" EXIT INT TERM
+trap "kill $DR_PID $WR_PID $NLM_PID $CA_PID $IA_PID $CGI_PID $GWA_PID 2>/dev/null || true" EXIT INT TERM
 
 # wait -n returns the exit code of the first child to exit. If either agent
 # crashes (e.g. boot failure), tear down the survivors and propagate non-zero.
 if ! wait -n; then
     rc=$?
-    kill $DR_PID $WR_PID $NLM_PID $RC_PID $CA_PID $IA_PID $CGI_PID $GWA_PID 2>/dev/null || true
+    kill $DR_PID $WR_PID $NLM_PID $CA_PID $IA_PID $CGI_PID $GWA_PID 2>/dev/null || true
     exit "$rc"
 fi
 # First child exited cleanly (rare for long-running servers, but handle it).

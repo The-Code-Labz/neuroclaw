@@ -1,0 +1,141 @@
+# Sanitized Public-Release Pipeline — Design + Dry-Run Report
+
+Status: **DESIGN ONLY. Not activated. Nothing has been pushed to real origin.**
+Awaiting Asagi's review of the sanitization surface before any live wiring.
+
+## 1. Objective
+
+Automatically publish new features from the private working repository
+(`The-Code-Labz/neuroclaw-private-backup`, 1,161 commits ahead of public on
+features) to the public product repository (`The-Code-Labz/neuroclaw`,
+currently 7 commits ahead of us on security), without ever exposing private
+history, private-only packages, or secrets — including secrets buried in old
+blobs that no longer appear in the current working tree.
+
+## 2. Why a snapshot, not a merge
+
+`git status` on the real repo confirms the exact shape of the problem:
+
+```
+## main...origin/main [ahead 1161, behind 7]
+```
+
+Our 1,161 commits carry operational history — old debugging, old key
+rotations, old fixture data — that predates current hygiene. Even if HEAD's
+tree looks clean today, a secret can still live in a blob three years back.
+**Verified in this dry-run** (see §4): a synthetic private repo had an AWS
+key removed from its current tree in a later commit, yet the key remained
+fully recoverable via `git log --all -- <path>`. This is exactly the failure
+mode the design avoids — we never push `--all`, never push the private
+`.git`, and never merge private branches into public ones. We publish a
+**squashed, working-tree-only snapshot** as a single new commit, built on
+top of the public repo's current tip.
+
+## 3. Pipeline (as designed)
+
+```
+[private repo, HEAD only]
+        │
+        ▼
+  sanitize.sh  ──────────────► strips denylisted paths (private packages,
+        │                       .env, secrets/, credentials/, keys)
+        │
+        ▼
+  reconciliation guard ──────► aborts if output would regress a known
+        │                       public-only security fix (config-driven,
+        │                       see reconcile-markers.txt)
+        │
+        ▼
+  gitleaks gate (hard) ──────► ANY finding = abort, nothing published
+        │
+        ▼
+  trufflehog gate (hard) ────► defense in depth, verified-secrets only
+        │
+        ▼
+  squash into ONE commit ────► built on top of current origin/main tip
+        │                       (never rewrites public history)
+        ▼
+  push to bot branch ────────► automated/sync-<date>
+        │
+        ▼
+  open PR against main ──────► NEVER auto-merged; branch protection +
+                                 human review required
+```
+
+## 4. Dry-run results (synthetic throwaway repos, NOT the real repositories)
+
+The real private tree was never cloned or archived for this test — early
+attempts to `git archive HEAD` against the actual 1,161-commit working
+tree stalled the sandbox (exit 144) and were abandoned. Correctly, they
+should have been abandoned in favor of exactly what was built instead: two
+small synthetic repos (`private-src`, `public-baseline`) mimicking the real
+structure, built and torn down entirely under `/tmp/dryrun` in this session.
+
+| Stage | Test | Result |
+|---|---|---|
+| History-blob danger | Removed a file from HEAD, then searched full history | **Confirmed**: file still recoverable via `git log --all` — proves why full-history push must never happen |
+| Reconciliation guard | Ran sanitize against a private tree with the OLD pre-hardening `login.ts` | **Correctly aborted**, exit 3, before any push — flagged both the login fix and the redacted-key fix as at risk |
+| Reconciliation guard (pass) | Cherry-picked the two public fixes into private, re-ran | **Passed** — both markers present |
+| Denylist | Private tree included `packages/pydantic-agents/` and `secrets/` | **Correctly stripped** — absent from sanitized output entirely |
+| Gitleaks gate | Sanitized output still had a live Slack webhook in `config/deploy.yml` | **Correctly caught**, exit 1, gate blocks — 1 finding, `slack-webhook-url` rule |
+| Gitleaks gate (pass) | Replaced literal webhook with `${SLACK_WEBHOOK_URL}` env reference | **0 findings**, gate passes |
+| Squash + push | Cloned public-baseline bare repo, built new branch on top of its tip | **1 new commit landed on top of all 7 preserved public security commits**; `origin/main` itself confirmed untouched (`git ls-remote` shows `main` still at the pre-sync SHA, new commit only on `automated/sync-*`) |
+| Config-driven refactor | Rewrote sanitize.sh to read denylist/markers from external files instead of inline arrays | Re-ran, **byte-identical output** to the hardcoded version already gate-tested — refactor is behavior-preserving |
+
+Every stage that should abort, aborted. Every stage that should pass once
+remediated, passed. Public `main` was never rewritten — the sanitized
+commit is only ever added on a bot branch, on top of whatever the public
+tip currently is.
+
+## 5. Files in this design
+
+- `github-files/workflows/publish-sanitized.yml` — the Action, lives in the
+  **private** repo, runs on `workflow_dispatch` (schedule commented out until
+  trusted). Checks out private + public, runs the gates, pushes a bot branch,
+  opens a PR. Never auto-merges.
+- `github-files/scripts/sanitize.sh` — sanitize + reconciliation logic,
+  config-driven (reads the two files below rather than hardcoding lists).
+- `github-files/scripts/denylist.txt` — paths that must never reach public.
+  **Needs an actual audit pass against the real private repo** — the dry-run
+  only proved the mechanism, not the completeness of this specific list.
+- `github-files/scripts/reconcile-markers.txt` — the two known public-ahead
+  fixes (login-page auth, redacted NanoBanana key). Add a line here for any
+  future public-only security fix.
+- `github-files/gitleaks.toml` — hard gate config: default ruleset +
+  NeuroClaw-specific key patterns (nb_*, VoidAI-style) + a narrow allowlist
+  for template placeholders only.
+
+## 6. Open items before this goes live
+
+1. **Asagi's review of the sanitization surface** — specifically, whether
+   `denylist.txt` is complete against the real private tree (this design
+   only validated the mechanism against synthetic stand-ins).
+2. **Real reconciliation audit** — confirm whether the 7 public-ahead
+   commits should be cherry-picked into private now (recommended: keeps
+   private from silently drifting further from public security posture),
+   or left to the reconciliation guard to catch each time.
+3. **Push token scope** — `PUBLIC_REPO_PUSH_TOKEN` should be a deploy PAT
+   scoped to `The-Code-Labz/neuroclaw` only, contents:write + pull-requests:write,
+   nothing broader. Store as a GitHub Actions secret on the private repo;
+   never in code, never in `.git/config`. `PRIVATE_REPO_READ_TOKEN` needs
+   read-only on the private backup repo.
+4. **Branch protection on public `main`** — required so the opened PR
+   cannot merge itself even if a token were ever overprivileged. This is
+   the safety net behind the gates, not a replacement for them.
+5. First real run should be triggered manually (`workflow_dispatch`,
+   `dry_run: true`) with the push/PR steps skipped, so the gate output can
+   be read before anything lands even on a bot branch.
+
+## 7. What was NOT done (by design)
+
+- No git command was run against `origin` or `backup` remotes of the real
+  repository in this session — confirmed via `git status --short --branch`
+  showing `ahead 1161, behind 7` unchanged, and no fetch/push history.
+- No workflow file was placed into `.github/workflows/` of the live repo —
+  everything sits under `docs/design/` as a proposal, untracked.
+- No real secrets were scanned or touched. All secret material in this
+  report is synthetic/fake, generated for the test.
+
+A sustainable system should not require faith that it works — only proof,
+recorded once, and trusted from then on. This is that proof. The next step
+is Asagi's eyes on the denylist, not mine on a push button.

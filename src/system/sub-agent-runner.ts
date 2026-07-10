@@ -17,7 +17,7 @@ import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider } from './sub-agent-triage';
 import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../agent/subagent-clients';
-import { resolveFamilyEnabled } from './subagent-providers-store';
+import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
@@ -125,22 +125,34 @@ const SUB_AGENT_TOOL_INSTRUCTION_PATTERNS = [
 ];
 
 function sanitizeSystemPromptForSubAgent(prompt: string, allowedToolOverrides?: string[]): string {
-  const bashAllowed = allowedToolOverrides?.includes('bash_run') ?? false;
+  const bashAllowed     = allowedToolOverrides?.includes('bash_run') ?? false;
+  const composioAllowed = allowedToolOverrides?.includes('composio') ?? false;
   let sanitized = prompt;
   if (!bashAllowed) {
     for (const pattern of SUB_AGENT_TOOL_INSTRUCTION_PATTERNS) {
       sanitized = sanitized.replace(pattern, '[not available in text-only sub-agent mode]');
     }
   }
+  // The "may NOT ... take external (Composio) actions" clause is dropped when the
+  // parent spawned with allow_composio: true — otherwise the model self-censors
+  // and never attempts Composio even though the dispatch gate is open for it.
+  const composioClause = composioAllowed ? '' : ', or take external (Composio) actions';
+  const composioGrant = composioAllowed
+    ? '\n\nCOMPOSIO ACCESS (granted for this spawn): You MAY call Composio tools (COMPOSIO_SEARCH_TOOLS, ' +
+      'COMPOSIO_MULTI_EXECUTE_TOOL, COMPOSIO_GET_TOOL_SCHEMAS) via call_tool for READ / lookup / pagination work ' +
+      '(e.g. driving a multi-page YouTube/Gmail/Notion list loop). Do NOT invoke destructive actions ' +
+      '(delete/send/modify) — return the collected data as text and let the parent perform any mutations under review.'
+    : '';
   const toolNote =
     '\n\nTOOLS: You have the same tool surface as a main agent. Use `search_tools(query)` to find a capability, ' +
     '`get_tool_schema(name)` to inspect its parameters, then `call_tool(name, args)` to invoke it. This reaches the full ' +
     'registry, the MCP research servers (web_search, browserless_fetch, perplexity, crawl4ai, deep_research, web_research, ' +
     'browser_agent, etc.), and skills. You may NOT ' +
     'write files, run shell, persist memory (write_vault_note / save_session_summary), manage tasks / projects / skills, ' +
-    'schedule jobs, spawn further sub-agents, delegate to other agents, or take external (Composio) actions — those are ' +
+    'schedule jobs, spawn further sub-agents, delegate to other agents' + composioClause + ' — those are ' +
     'blocked for sub-agents. Do NOT attempt them: a blocked call is wasted and repeated blocked calls will end your turn ' +
     'early. Return your result as text and the parent agent performs any writes, memory persistence, or actions.' +
+    composioGrant +
     RESEARCH_DISCIPLINE;
   const note = bashAllowed
     ? '\n\nNOTE: You are running as a sub-agent with shell access. Use Write/Edit/Bash tools directly to make changes. Broker credentials (e.g. SHARED_GITHUB_PAT, API keys) are already injected as env vars — use $SECRET_NAME directly in shell commands. Return a concise summary of what you did and which files changed.' +
@@ -273,7 +285,7 @@ async function runOnRoute(opts: RunSubAgentOptions, route: SubAgentRoute, ctx: s
   ];
 
   const resolveModel = (r: SubAgentRoute): string =>
-    r.model || (r.provider === 'kimi' ? config.subAgent.kimi.model : config.subAgent.minimax.model);
+    r.model || resolveFamilyModel(r.family);
 
   const toolCtx: ToolContext = {
     agentId:              opts.parentAgentId ?? null,

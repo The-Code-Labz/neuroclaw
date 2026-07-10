@@ -70,6 +70,17 @@ import { listUploads, getUpload, recordProcessing } from '../system/session-uplo
 import { docNotebooksEnabled } from '../system/doc-notebooks';
 import { listNotes, getNote, getNoteByTitle, createNote, appendNote } from '../system/notes-store';
 import { mediaEnabled, listMedia as listMediaStore, registerMediaFromUrl, registerMediaFromBase64 } from '../system/media-store';
+import {
+  archiveEnabled,
+  listArchive as listArchiveStore,
+  searchArchive as searchArchiveStore,
+  getArchiveItem as getArchiveItemStore,
+  fetchArchiveBytes as fetchArchiveBytesStore,
+  registerArchiveFromUrl,
+  registerArchiveFromBase64,
+  setArchivePinned,
+  deleteArchiveItem,
+} from '../system/archive-store';
 import { renderRemote } from '../system/render-forge';
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
@@ -217,6 +228,13 @@ function gateMedia(_ctx: ToolContext): GateResult {
     : { allowed: false, reason: 'media storage not configured (R2 creds missing)' };
 }
 
+// NeuroArchive — gated on MinIO object-storage creds being present.
+function gateArchive(_ctx: ToolContext): GateResult {
+  return archiveEnabled()
+    ? ALLOW
+    : { allowed: false, reason: 'archive storage not configured (MINIO creds missing)' };
+}
+
 // ── Notebook handlers (shared by notebook_* and notebooklm_* aliases) ───────
 async function nbCreate(args: { title: string; description?: string }, ctx: ToolContext) {
   const { createNotebook } = await import('../system/doc-notebooks');
@@ -284,7 +302,15 @@ export function isToolBlockedForSubAgent(
   // default. MCP research tools (mcp__server__tool) are intentionally NOT
   // blocked here — sub-agents should reach them.
   if (config.subAgent.blockAgentDelegation && toolName.startsWith('agent__')) return true;
-  if (config.subAgent.blockComposio && toolName.startsWith('COMPOSIO_')) return true;
+  if (config.subAgent.blockComposio && toolName.startsWith('COMPOSIO_')) {
+    // Category sentinel: a parent that spawned with allow_composio: true passes
+    // the 'composio' pseudo-override, blessing the whole COMPOSIO_ surface for
+    // this spawn only. Checked here (before the prefix returns true) because the
+    // override list is exact-match and Composio tool names are dynamic — a
+    // category flag survives new toolkits where an enumerated list would rot.
+    if (allowedOverrides?.includes('composio')) return false;
+    return true;
+  }
   return config.subAgent.blockedTools.includes(toolName);
 }
 
@@ -659,6 +685,118 @@ export const registry: ToolDef[] = [
         runId:           ctx.runId ?? null,
       });
       return res;
+    },
+  },
+
+  // ── NeuroArchive (MinIO long-term reusable asset store) ────────────────────
+  // Distinct from the Media gallery: these are durable, deliberately reusable
+  // assets (b-roll, brand assets, code templates) kept indefinitely.
+  {
+    name:        'register_archive',
+    description: 'Store a file in NeuroArchive — the long-term, reusable asset library backed by MinIO. Use for b-roll, reference footage, brand assets, reusable image sets, code snippets/templates, or any file you want to pull back into future workflows. Pass the file as a remote https `url` OR a `base64` payload. Include category + tags so it is findable later. Returns the archive item id.',
+    schema:      S.registerArchiveSchema,
+    shape:       S.registerArchiveShape,
+    gate:        gateArchive,
+    handler: async (args, ctx) => {
+      if (!args.url && !args.base64) return { ok: false, error: 'provide url or base64' };
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const common = {
+        category:    args.category,
+        title:       args.title,
+        description: args.description,
+        tags:        args.tags,
+        mimeType:    args.mime_type,
+        sourceTool:  args.source_tool,
+        author:      agent?.name ?? 'agent',
+        agentId:     ctx.agentId ?? null,
+        sessionId:   ctx.sessionId ?? null,
+      };
+      try {
+        const item = args.url
+          ? await registerArchiveFromUrl(args.url, common)
+          : await registerArchiveFromBase64(args.base64!, common);
+        return { ok: true, id: item.id, category: item.category, size: item.size, checksum: item.checksum_sha256 };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+  },
+  {
+    name:        'list_archive',
+    description: 'List items stored in NeuroArchive (newest first, or pinned-first). Filter by category and/or exact tag. Soft-deleted items are excluded by default.',
+    schema:      S.listArchiveSchema,
+    shape:       S.listArchiveShape,
+    gate:        gateArchive,
+    handler: async (args) => {
+      const items = await listArchiveStore({
+        category: args.category,
+        tag: args.tag,
+        includeArchived: args.include_archived,
+        pinnedFirst: args.pinned_first,
+        limit: args.limit ?? 100,
+      });
+      return { ok: true, count: items.length, items: items.map(({ url: _url, ...rest }) => rest) };
+    },
+  },
+  {
+    name:        'search_archive',
+    description: 'Search NeuroArchive by substring across title, description, and tags. Useful for finding that b-roll clip or code template again.',
+    schema:      S.searchArchiveSchema,
+    shape:       S.searchArchiveShape,
+    gate:        gateArchive,
+    handler: async (args) => {
+      const items = await searchArchiveStore(args.query, { category: args.category, limit: args.limit ?? 100 });
+      return { ok: true, count: items.length, items: items.map(({ url: _url, ...rest }) => rest) };
+    },
+  },
+  {
+    name:        'get_archive_item',
+    description: 'Fetch one NeuroArchive item\'s metadata + presigned URL by id. Bumps last_used_at.',
+    schema:      S.getArchiveItemSchema,
+    shape:       S.getArchiveItemShape,
+    gate:        gateArchive,
+    handler: async (args) => {
+      const item = await getArchiveItemStore(args.id);
+      if (!item) return { ok: false, error: 'archive item not found' };
+      return { ok: true, item };
+    },
+  },
+  {
+    name:        'fetch_archive_bytes',
+    description: 'Download a NeuroArchive object to a local path and return the path — for agents/tools that need actual bytes (e.g. video composition pulling a b-roll clip, code-gen pulling a template). Writes to a persistent scratch path so the orphan sweeper does not delete it. Bumps last_used_at.',
+    schema:      S.fetchArchiveBytesSchema,
+    shape:       S.fetchArchiveBytesShape,
+    gate:        gateArchive,
+    handler: async (args, ctx) => {
+      try {
+        const r = await fetchArchiveBytesStore(args.id, { sessionId: ctx.sessionId, destPath: args.dest_path });
+        return { ok: true, path: r.path, size: r.size, checksum: r.checksum };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+  },
+  {
+    name:        'pin_archive_item',
+    description: 'Pin or unpin a NeuroArchive item so it surfaces at the top of list_archive (pinned_first=true).',
+    schema:      S.pinArchiveItemSchema,
+    shape:       S.pinArchiveItemShape,
+    gate:        gateArchive,
+    handler: async (args) => {
+      const item = await setArchivePinned(args.id, args.pinned);
+      if (!item) return { ok: false, error: 'archive item not found' };
+      return { ok: true, id: item.id, pinned: item.pinned };
+    },
+  },
+  {
+    name:        'archive_item_delete',
+    description: 'Soft-delete a NeuroArchive item by default (sets archived=1 so it disappears from normal lists). Pass permanent=true to permanently delete the MinIO object and DB row. Soft-delete is preferred — archive items are meant to be durable.',
+    schema:      S.archiveItemDeleteSchema,
+    shape:       S.archiveItemDeleteShape,
+    gate:        gateArchive,
+    handler: async (args) => {
+      const r = await deleteArchiveItem(args.id, args.permanent ?? false);
+      return r.ok ? { ok: true, id: args.id, permanent: args.permanent ?? false } : { ok: false, error: r.error };
     },
   },
 
@@ -3121,6 +3259,7 @@ Requires ABACUS_API_KEY in .env.`,
       priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
       allow_bash:    z.boolean().optional().describe('Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.'),
+      allow_composio: z.boolean().optional().describe('Set true to let this sub-agent call Composio tools (COMPOSIO_*) for READ/lookup/pagination work — e.g. driving a multi-page YouTube/Gmail/Notion list loop without burning the parent context. Off by default. Blast-radius note: this blesses the whole Composio surface for the spawn, so keep destructive actions (delete/send) on the parent for human review and scope the sub-agent task to fetch-only.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
       force:         z.boolean().optional().describe('Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.'),
     }),
@@ -3131,11 +3270,12 @@ Requires ABACUS_API_KEY in .env.`,
       priority:      z.enum(['simple', 'complex', 'frontier']).optional().describe('Override automatic complexity triage'),
       notify_policy: z.enum(['done_only', 'all_updates', 'never']).optional().describe('Controls when proactive updates are delivered. done_only (default): notify on completion/failure/blocked only. all_updates: also notify on progress heartbeats. never: silent — result queryable only via get_subtask_result.'),
       allow_bash:    z.boolean().optional().describe('Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.'),
+      allow_composio: z.boolean().optional().describe('Set true to let this sub-agent call Composio tools (COMPOSIO_*) for READ/lookup/pagination work — e.g. driving a multi-page YouTube/Gmail/Notion list loop without burning the parent context. Off by default. Blast-radius note: this blesses the whole Composio surface for the spawn, so keep destructive actions (delete/send) on the parent for human review and scope the sub-agent task to fetch-only.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
       force:         z.boolean().optional().describe('Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.'),
     },
     gate: gateSubAgent,
-    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; kind?: 'code' | 'prose'; force?: boolean }, ctx: ToolContext) => {
+    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; allow_composio?: boolean; kind?: 'code' | 'prose'; force?: boolean }, ctx: ToolContext) => {
       // Dedup backstop: if an IDENTICAL task is already running in this session,
       // return that task instead of spawning a duplicate. Root cause it guards:
       // across turns (esp. Discord, where history is restored from DB as
@@ -3222,7 +3362,16 @@ Requires ABACUS_API_KEY in .env.`,
         priorityOverride:     args.priority,
         kind:                 args.kind,
         notifyPolicy:         args.notify_policy as TaskNotifyPolicy | undefined,
-        allowedToolOverrides: args.allow_bash ? ['bash_run'] : undefined,
+        allowedToolOverrides: (() => {
+          // Per-spawn tool blessings. bash_run enables the shell executor;
+          // the 'composio' sentinel (honored by isToolBlockedForSubAgent BEFORE
+          // the COMPOSIO_ prefix scan) lifts the default Composio lockdown for
+          // this one sub-agent only — the global default-deny gate is untouched.
+          const overrides: string[] = [];
+          if (args.allow_bash) overrides.push('bash_run');
+          if (args.allow_composio) overrides.push('composio');
+          return overrides.length > 0 ? overrides : undefined;
+        })(),
       });
       const SHELL_HINT_RE = /\b(?:curl|wget|git\s+(?:clone|push|pull|commit|log)|npm|pip|gh\s+run|fetch\s+logs?|ci\s+logs?|github\s+actions?|bash|shell|execute|docker|ssh|scp)\b/i;
       const shellWarning = !args.allow_bash && SHELL_HINT_RE.test(args.task)

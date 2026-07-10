@@ -1,31 +1,17 @@
+// Holdout reviewer — the task-board's review→done gate.
+//
+// This is now a thin ADAPTER: it builds a ReviewInput from an AppTask and hands
+// it to the in-process tiered review-service (pre-gate → Tier-1 → Tier-2). It is
+// the ONLY task-board entry point into review; task-manager calls this and
+// nothing else calls the service in v1.
+
 import type { AppTask } from './task-manager';
-import { AggregateVerdict, IssueSeverity, ReviewerIssue } from './review-council';
-import { bgChatCompletion } from '../agent/openai-client';
+import { AggregateVerdict } from './review-types';
+import { reviewInput } from './review-service';
 import { getDb } from '../db';
-import { config } from '../config';
 import { logger } from '../utils/logger';
-import { logHive } from './hive-mind';
 
 const MAX_ARTIFACT_CHARS = 6000;
-
-function coerceSeverity(v: unknown): IssueSeverity {
-  const s = typeof v === 'string' ? v.toLowerCase() : '';
-  if (s === 'critical' || s === 'high' || s === 'medium' || s === 'low' || s === 'none') return s;
-  return 'none';
-}
-
-function coerceIssues(v: unknown): ReviewerIssue[] {
-  if (!Array.isArray(v)) return [];
-  return v.map(raw => {
-    const o = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-    return {
-      location: typeof o.location === 'string' ? o.location : '',
-      problem:  typeof o.problem  === 'string' ? o.problem  : '',
-      fix:      typeof o.fix      === 'string' ? o.fix      : '',
-      severity: coerceSeverity(o.severity),
-    };
-  });
-}
 
 function buildArtifact(task: AppTask): string {
   // Prefer the task's own recorded output — it is the literal produced artifact
@@ -51,95 +37,26 @@ function buildArtifact(task: AppTask): string {
     : combined;
 }
 
-const SYSTEM_PROMPT = `You are a holdout reviewer. You did not implement this task. \
-Evaluate whether the produced output satisfies the original specification. \
-Do NOT consider how the task was done — only whether the result matches what was asked.
-
-Return JSON with this exact shape:
-{
-  "passed": boolean,
-  "severity": "none" | "low" | "medium" | "high" | "critical",
-  "issues": [{ "location": string, "problem": string, "fix": string, "severity": "none"|"low"|"medium"|"high"|"critical" }],
-  "summary": string
-}
-
-If there is no agent output to evaluate, return:
-{ "passed": true, "severity": "none", "issues": [], "summary": "fail-open: no artifact" }`;
-
-function failOpen(): AggregateVerdict {
-  return {
-    passed: true,
-    verdicts: [{
-      reviewer:  'completion',
-      passed:    true,
-      severity:  'none',
-      issues:    [],
-      summary:   'holdout reviewer unavailable (fail-open)',
-    }],
-    blocking: [],
-    feedback: '',
-  };
-}
-
 export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict> {
-  const artifact      = buildArtifact(task);
-  const priorFeedback = task.reviewer_feedback
-    ? `\n\nPRIOR REVIEWER FEEDBACK:\n${task.reviewer_feedback}`
-    : '';
-  const userPrompt = `SPEC:\n${task.title}\n${task.description ?? ''}${priorFeedback}\n\nAGENT OUTPUT:\n${artifact}`;
-
-  let raw: string;
+  const artifact = buildArtifact(task);
   try {
-    // The holdout reviewer is a quality gate — keep its STRONG model on both
-    // tiers (VoidAI gpt-5.1 first, OpenRouter claude-sonnet-4 fallback), not the
-    // gemini-flash background default.
-    const resp = await bgChatCompletion({
-      model:           config.voidai.model,
-      max_tokens:      3000,
-      temperature:     0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user',   content: userPrompt },
-      ],
-    }, { label: 'holdout-reviewer' });
-    raw = resp.choices[0]?.message?.content ?? '';
-  } catch (err) {
-    logger.warn('holdout: LLM call failed (fail-open)', {
-      taskId: task.id,
-      error:  (err as Error).message,
+    // Task-board tasks carry no diff (see review-service §diff-acquisition) — the
+    // artifact is a narrative summary, so this routes through the prose path.
+    return await reviewInput({
+      request:       `${task.title}\n${task.description ?? ''}`,
+      artifact,
+      artifactKind:  'unknown',
+      priorFeedback: task.reviewer_feedback ?? undefined,
+      taskType:      (task as { type?: string }).type,
     });
-    return failOpen();
+  } catch (err) {
+    // reviewInput never throws, but keep a fail-open backstop.
+    logger.warn('holdout: review-service threw (fail-open)', { taskId: task.id, error: (err as Error).message });
+    return {
+      passed:   true,
+      verdicts: [{ reviewer: 'tier1', passed: true, severity: 'none', issues: [], summary: 'review-service error (fail-open)' }],
+      blocking: [],
+      feedback: '',
+    };
   }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    logger.warn('holdout: JSON parse failed (fail-open)', { taskId: task.id, raw });
-    return failOpen();
-  }
-
-  const obj = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
-  const verdict = {
-    reviewer: 'completion' as const,
-    passed:   obj.passed === true,
-    severity: coerceSeverity(obj.severity),
-    issues:   coerceIssues(obj.issues),
-    summary:  typeof obj.summary === 'string' ? obj.summary : '',
-  };
-
-  const blocking = verdict.issues.filter(i => i.severity === 'high' || i.severity === 'critical');
-  const passed   = verdict.passed && blocking.length === 0;
-
-  const feedback = passed
-    ? ''
-    : `### holdout review (${verdict.severity})\n${verdict.summary}\n` +
-      verdict.issues
-        .map(i => `- [${i.severity}] ${i.location || '(unspecified)'}: ${i.problem}\n  Fix: ${i.fix}`)
-        .join('\n');
-
-  logHive(passed ? 'review_passed' : 'review_failed', `holdout: Holdout review for task "${task.title}": ${passed ? 'PASSED' : `FAILED (${verdict.severity})`}`, undefined, { taskId: task.id, passed, severity: verdict.severity, issues: verdict.issues.length });
-
-  return { passed, verdicts: [verdict], blocking, feedback };
 }

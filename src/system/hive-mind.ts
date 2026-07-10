@@ -19,6 +19,7 @@ function pushToHiveRing(ev: HiveEvent): void {
     'llm_error', 'llm_auth_error', 'llm_rate_limit', 'llm_server_error',
     'tool_error', 'mcp_probe_failed', 'mcp_agent_call_failed',
     'background_task_failed', 'dream_cycle_failed', 'review_failed',
+    'review_failopen_risky',
   ]);
   if (errorActions.has(ev.action)) {
     if (errorRing.length >= HIVE_RING_SIZE) errorRing.shift();
@@ -82,6 +83,8 @@ export type HiveAction =
   | 'mcp_agent_call_failed'
   | 'review_passed'
   | 'review_failed'
+  | 'review_degraded_no_diff'
+  | 'review_failopen_risky'
   | 'browser_action'
   | 'web_search'
   | 'provider_cooldown_set'

@@ -1,0 +1,3 @@
+# Never commit MinIO root/scoped credentials or the data volume.
+.env
+minio-data/

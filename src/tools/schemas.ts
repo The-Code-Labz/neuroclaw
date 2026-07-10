@@ -55,6 +55,58 @@ export const listMediaShape = {
 };
 export const listMediaSchema = z.object(listMediaShape);
 
+// ── NeuroArchive (MinIO long-term reusable asset store) ──────────────────────
+export const registerArchiveShape = {
+  url:         z.string().optional().describe('Remote https URL of the file to archive. Provide this OR base64.'),
+  base64:      z.string().optional().describe('Base64 (or data: URL) of the file bytes. Provide this OR url.'),
+  category:    z.enum(['video', 'image', 'audio', 'broll', 'code', 'document', 'other']).optional().describe('Archive category. If omitted it is inferred from the MIME type.'),
+  title:       z.string().optional().describe('Short human label shown in the archive.'),
+  description: z.string().optional().describe('Longer description of the asset and how to use it.'),
+  tags:        z.array(z.string()).optional().describe('Reusable tags for finding this asset later, e.g. ["b-roll", "city", "night"].'),
+  mime_type:   z.string().optional().describe('MIME type, e.g. video/mp4, image/png, text/markdown. Inferred from the source when omitted.'),
+  source_tool: z.string().optional().describe('Which tool/model produced it, e.g. render_remote, abacus_image.'),
+};
+export const registerArchiveSchema = z.object(registerArchiveShape);
+
+export const listArchiveShape = {
+  category:        z.enum(['video', 'image', 'audio', 'broll', 'code', 'document', 'other']).optional().describe('Filter to one archive category.'),
+  tag:             z.string().optional().describe('Filter to items that include this exact tag.'),
+  include_archived: z.boolean().optional().describe('Include soft-deleted items. Default false.'),
+  pinned_first:    z.boolean().optional().describe('Sort pinned items to the top. Default false (newest first).'),
+  limit:           z.number().int().min(1).max(1000).optional().describe('Max items to return (default 100).'),
+};
+export const listArchiveSchema = z.object(listArchiveShape);
+
+export const searchArchiveShape = {
+  query:    z.string().describe('Substring to search across title, description, and tags.'),
+  category: z.enum(['video', 'image', 'audio', 'broll', 'code', 'document', 'other']).optional().describe('Restrict search to one category.'),
+  limit:    z.number().int().min(1).max(1000).optional().describe('Max items to return (default 100).'),
+};
+export const searchArchiveSchema = z.object(searchArchiveShape);
+
+export const getArchiveItemShape = {
+  id: z.string().describe('Archive item id from list_archive or register_archive.'),
+};
+export const getArchiveItemSchema = z.object(getArchiveItemShape);
+
+export const fetchArchiveBytesShape = {
+  id:         z.string().describe('Archive item id to download locally.'),
+  dest_path:  z.string().optional().describe('Optional absolute destination path. If omitted, writes to a persistent scratch path under _shared/archive-fetch/.'),
+};
+export const fetchArchiveBytesSchema = z.object(fetchArchiveBytesShape);
+
+export const pinArchiveItemShape = {
+  id:     z.string().describe('Archive item id.'),
+  pinned: z.boolean().describe('Pin (true) or unpin (false) the item.'),
+};
+export const pinArchiveItemSchema = z.object(pinArchiveItemShape);
+
+export const archiveItemDeleteShape = {
+  id:        z.string().describe('Archive item id.'),
+  permanent: z.boolean().optional().describe('When true, permanently delete the MinIO object and DB row. Default false (soft-delete via archived flag).'),
+};
+export const archiveItemDeleteSchema = z.object(archiveItemDeleteShape);
+
 // ── Remote render forge (HyperFrames / Remotion → render-node → R2) ──────────
 export const renderRemoteShape = {
   engine:       z.enum(['hyperframes', 'remotion']).describe('Which render stack to use. "hyperframes" = an HTML+GSAP composition folder containing index.html (Puppeteer capture → FFmpeg NVENC). "remotion" = a React/TypeScript Remotion project folder.'),

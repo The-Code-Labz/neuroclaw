@@ -230,22 +230,31 @@ app.get('/icon.svg', (c) => {
   return c.body(NEUROCLAW_SVG);
 });
 
-// Service-worker cache version, derived ONCE at boot from the built entry-chunk hash
-// (dist/index.html → index-<hash>.js). Because that hash changes on every frontend
-// rebuild, the SW cache name changes too — so `activate` purges every stale chunk on
-// the next load after ANY deploy, with no manual v4→v5 bump. This is the permanent fix
+// Service-worker cache version, derived ONCE at boot from the built entry-chunk hashes
+// of BOTH dashboard v2 and v4 (dist/index.html → index-<hash>.js). Because that hash
+// changes on every frontend rebuild, the SW cache name changes too — so `activate`
+// purges every stale chunk on the next load after ANY deploy. This is the permanent fix
 // for "PWA keeps running old code": a byte-identical sw.js never re-activated, so
 // cache-first JS chunks lingered forever. Falls back to a boot timestamp if the built
 // HTML can't be read (dev / no-build).
-const SW_CACHE_VERSION: string = (() => {
+function hashFromDashboardDist(distDir: string): string | null {
   try {
     const html = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/dashboard/v2/dist/index.html'),
+      path.resolve(process.cwd(), `src/dashboard/${distDir}/dist/index.html`),
       'utf-8',
     );
     const m = html.match(/index-([A-Za-z0-9_-]+)\.js/);
-    if (m) return m[1];
-  } catch { /* fall through to boot timestamp */ }
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+const SW_CACHE_VERSION: string = (() => {
+  const v2Hash = hashFromDashboardDist('v2') ?? 'none';
+  const v4Hash = hashFromDashboardDist('v4') ?? 'none';
+  // Combine both hashes so a v4-only rebuild still busts the cache.
+  if (v2Hash !== 'none' || v4Hash !== 'none') return `${v2Hash}-${v4Hash}`;
   return 'boot-' + Date.now();
 })();
 
@@ -470,11 +479,47 @@ app.use('/dashboard/*', serveStatic({
   },
 }));
 
+// Built dashboard v4 assets — served with immutable caching, no auth required.
+const V4_ROOT = path.resolve(process.cwd(), 'src/dashboard/v4');
+const V4_DIST = path.join(V4_ROOT, 'dist');
+app.use('/dashboard-v4/assets/*', serveStatic({
+  root: V4_DIST,
+  rewriteRequestPath: (p) => p.replace(/^\/dashboard-v4/, ''),
+  onFound: (_fp, c) => {
+    c.header('Cache-Control', 'public, max-age=31536000, immutable');
+  },
+}));
+
 // Legacy /dashboard-v2 redirect for any old bookmarks
 app.get('/dashboard-v2', (c) => c.redirect(`/dashboard?token=${c.req.query('token') || ''}`));
 app.get('/dashboard-v2/*', (c) => {
   const subpath = c.req.path.replace('/dashboard-v2', '/dashboard');
   return c.redirect(subpath);
+});
+
+// Token guard for /dashboard-v4 — accepts ?token query OR persistent cookie
+app.use('/dashboard-v4', async (c, next) => {
+  const cookie = c.req.header('cookie') ?? '';
+  const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
+  const token = c.req.query('token') ?? cookieToken ?? '';
+  if (!tokenMatches(token, config.dashboard.token)) {
+    return c.redirect('/login?next=' + encodeURIComponent('/dashboard-v4'));
+  }
+  await next();
+});
+
+// Main Dashboard v4 (React + Vite build)
+app.get('/dashboard-v4', (c) => {
+  try {
+    const distHtml = path.join(V4_DIST, 'index.html');
+    if (!fs.existsSync(distHtml)) {
+      return c.text('Dashboard v4 has not been built. Run npm run build:dashboard:v4', 500);
+    }
+    setAuthCookie(c);
+    return c.html(fs.readFileSync(distHtml, 'utf-8'));
+  } catch (err) {
+    return c.text(`Dashboard v4 not found: ${(err as Error).message}`, 500);
+  }
 });
 
 // Serve uploaded agent avatars + agent-sent chat images

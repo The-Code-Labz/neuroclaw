@@ -271,6 +271,34 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_agent_media_kind     ON agent_media(kind);
     CREATE INDEX IF NOT EXISTS idx_agent_media_archived ON agent_media(archived);
 
+    -- v3.x: archive_items — NeuroArchive long-term reusable asset store (MinIO).
+    -- Distinct from agent_media (ephemeral R2 Media gallery). Objects are kept
+    -- indefinitely; bucket versioning provides overwrite/delete protection.
+    CREATE TABLE IF NOT EXISTS archive_items (
+      id              TEXT PRIMARY KEY,
+      category        TEXT NOT NULL DEFAULT 'other'
+                      CHECK(category IN ('video','image','audio','broll','code','document','other')),
+      title           TEXT NOT NULL DEFAULT '',
+      description     TEXT NOT NULL DEFAULT '',
+      tags            TEXT NOT NULL DEFAULT '[]',   -- JSON array, e.g. ["b-roll","city","night"]
+      object_key      TEXT NOT NULL,                -- key within the MinIO archive bucket
+      mime_type       TEXT NOT NULL DEFAULT 'application/octet-stream',
+      size            INTEGER NOT NULL DEFAULT 0,   -- bytes
+      checksum_sha256 TEXT NOT NULL DEFAULT '',     -- integrity check on ingest + re-verify
+      source_tool     TEXT NOT NULL DEFAULT '',
+      author          TEXT NOT NULL DEFAULT 'agent',
+      agent_id        TEXT REFERENCES agents(id),
+      session_id      TEXT,
+      pinned          INTEGER NOT NULL DEFAULT 0,   -- pin frequently reused items
+      archived        INTEGER NOT NULL DEFAULT 0,   -- soft-delete flag
+      created_at      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      last_used_at    TEXT                          -- bump on every fetch/download
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_archive_recent   ON archive_items(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_archive_category ON archive_items(category);
+    CREATE INDEX IF NOT EXISTS idx_archive_archived ON archive_items(archived);
+
     -- v2.x: subagent_providers — per-family dashboard override for which sub-agent
     -- provider families (kimi/minimax/…) are usable for routing. One row per
     -- family that has been explicitly toggled in the UI. Absence of a row means
@@ -559,6 +587,23 @@ function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_agent_images_created ON agent_images(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_images_agent   ON agent_images(agent_id);
+
+    -- Codex app-server persistent thread registry.
+    -- Non-ephemeral Codex threads survive a \`codex app-server\` child-process
+    -- restart on disk under ~/.codex/sessions/, but we need a durable map from
+    -- our (session_id, agent_id) pair back to the thread_id. The tool_fingerprint
+    -- gates rebuilds: only an actual add/remove of a tool name forces a fresh
+    -- thread/start; prompt/model changes ride the per-turn thread/resume override.
+    CREATE TABLE IF NOT EXISTS codex_threads (
+      session_id       TEXT NOT NULL,
+      agent_id         TEXT NOT NULL DEFAULT '',
+      thread_id        TEXT NOT NULL,
+      tool_fingerprint TEXT NOT NULL,
+      last_used_at     TEXT NOT NULL,
+      created_at       TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      PRIMARY KEY (session_id, agent_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_codex_threads_last_used ON codex_threads(last_used_at);
   `);
   // Durable chat-document attachments (PDF/DOCX/EPUB/HTML uploaded via dashboard
   // or Discord). The attachment-registry keeps a hot in-memory cache, but this

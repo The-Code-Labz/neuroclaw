@@ -55,16 +55,6 @@ services:
     ports:
       - "127.0.0.1:7101:7101"
 
-  reviewer-council:
-    <<: *base
-    container_name: pa-reviewer-council
-    environment:
-      HOST: 0.0.0.0
-      AGENT_MODULE: reviewer_council.agent
-      PORT: 7102
-    ports:
-      - "127.0.0.1:7102:7102"
-
   notebooklm:
     <<: *base
     container_name: pa-notebooklm

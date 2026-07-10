@@ -1,0 +1,17 @@
+# denylist.txt — paths that must NEVER appear in the public snapshot.
+# One path/glob per line, relative to repo root. Lines starting with # are comments.
+# Edit this file when private-only packages are added — do not bury the list in YAML or bash.
+
+packages/pydantic-agents
+packages/private-internal
+.env
+.env.local
+.env.*
+secrets/
+credentials/
+infra/private-only/
+**/*.pem
+**/*.key
+**/*_rsa
+**/*_ed25519
+.claude/skills/private/

@@ -122,6 +122,24 @@
     ],
     "additionalProperties": false
   },
+  "archive_item_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "Archive item id."
+      },
+      "permanent": {
+        "description": "When true, permanently delete the MinIO object and DB row. Default false (soft-delete via archived flag).",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "additionalProperties": false
+  },
   "ask_alfred": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -716,6 +734,24 @@
     ],
     "additionalProperties": false
   },
+  "fetch_archive_bytes": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "Archive item id to download locally."
+      },
+      "dest_path": {
+        "description": "Optional absolute destination path. If omitted, writes to a persistent scratch path under _shared/archive-fetch/.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "additionalProperties": false
+  },
   "find_projects": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1068,6 +1104,20 @@
     ],
     "additionalProperties": false
   },
+  "get_archive_item": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "Archive item id from list_archive or register_archive."
+      }
+    },
+    "required": [
+      "id"
+    ],
+    "additionalProperties": false
+  },
   "get_attachment": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1346,6 +1396,44 @@
       },
       "include_temp": {
         "type": "boolean"
+      }
+    },
+    "additionalProperties": false
+  },
+  "list_archive": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "category": {
+        "description": "Filter to one archive category.",
+        "type": "string",
+        "enum": [
+          "video",
+          "image",
+          "audio",
+          "broll",
+          "code",
+          "document",
+          "other"
+        ]
+      },
+      "tag": {
+        "description": "Filter to items that include this exact tag.",
+        "type": "string"
+      },
+      "include_archived": {
+        "description": "Include soft-deleted items. Default false.",
+        "type": "boolean"
+      },
+      "pinned_first": {
+        "description": "Sort pinned items to the top. Default false (newest first).",
+        "type": "boolean"
+      },
+      "limit": {
+        "description": "Max items to return (default 100).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
       }
     },
     "additionalProperties": false
@@ -2003,6 +2091,25 @@
     ],
     "additionalProperties": false
   },
+  "pin_archive_item": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "id": {
+        "type": "string",
+        "description": "Archive item id."
+      },
+      "pinned": {
+        "type": "boolean",
+        "description": "Pin (true) or unpin (false) the item."
+      }
+    },
+    "required": [
+      "id",
+      "pinned"
+    ],
+    "additionalProperties": false
+  },
   "read_note": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2013,6 +2120,57 @@
       },
       "title": {
         "description": "Exact title of the note to read (alternative to note_id).",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "register_archive": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "url": {
+        "description": "Remote https URL of the file to archive. Provide this OR base64.",
+        "type": "string"
+      },
+      "base64": {
+        "description": "Base64 (or data: URL) of the file bytes. Provide this OR url.",
+        "type": "string"
+      },
+      "category": {
+        "description": "Archive category. If omitted it is inferred from the MIME type.",
+        "type": "string",
+        "enum": [
+          "video",
+          "image",
+          "audio",
+          "broll",
+          "code",
+          "document",
+          "other"
+        ]
+      },
+      "title": {
+        "description": "Short human label shown in the archive.",
+        "type": "string"
+      },
+      "description": {
+        "description": "Longer description of the asset and how to use it.",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Reusable tags for finding this asset later, e.g. [\"b-roll\", \"city\", \"night\"].",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "mime_type": {
+        "description": "MIME type, e.g. video/mp4, image/png, text/markdown. Inferred from the source when omitted.",
+        "type": "string"
+      },
+      "source_tool": {
+        "description": "Which tool/model produced it, e.g. render_remote, abacus_image.",
         "type": "string"
       }
     },
@@ -2341,6 +2499,39 @@
       "name",
       "job_type",
       "config"
+    ],
+    "additionalProperties": false
+  },
+  "search_archive": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Substring to search across title, description, and tags."
+      },
+      "category": {
+        "description": "Restrict search to one category.",
+        "type": "string",
+        "enum": [
+          "video",
+          "image",
+          "audio",
+          "broll",
+          "code",
+          "document",
+          "other"
+        ]
+      },
+      "limit": {
+        "description": "Max items to return (default 100).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1000
+      }
+    },
+    "required": [
+      "query"
     ],
     "additionalProperties": false
   },

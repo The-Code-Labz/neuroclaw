@@ -561,11 +561,116 @@ const DreamTab = () => {
   );
 };
 
-/* ── Sub-Agents Tab (live provider-family selection) ───────────────────── */
+/* ── Sub-Agents Tab (live provider + model selection) ──────────────────── */
+// Per-family editor: enable toggle + model override + endpoint (base URL)
+// override. Each override is live (no restart) and blank = env default.
+const FamilyEditor = ({ p, onSaved, onError }) => {
+  const [model, setModel]     = React.useState(p.modelOverride ?? '');
+  const [baseURL, setBaseURL] = React.useState(p.baseURLOverride ?? '');
+  const [busy, setBusy]       = React.useState(null); // 'toggle' | 'model' | 'baseURL'
+  const [showAdv, setShowAdv] = React.useState(!!p.baseURLOverride);
+
+  // Re-sync local fields whenever the server state changes (after any save).
+  React.useEffect(() => {
+    setModel(p.modelOverride ?? '');
+    setBaseURL(p.baseURLOverride ?? '');
+  }, [p.modelOverride, p.baseURLOverride]);
+
+  const patch = async (kind, body) => {
+    setBusy(kind); onError(null);
+    try {
+      const res = await window.NC_API.patch(`/api/subagent-providers/${p.family}`, body);
+      if (!res?.ok) throw new Error(res?.error || 'save failed');
+      onSaved(res.providers);
+    } catch (e) { onError(e.message); }
+    finally { setBusy(null); }
+  };
+
+  const noKey        = !p.keyPresent;
+  const modelDirty   = (model.trim() || null) !== (p.modelOverride ?? null);
+  const baseURLDirty = (baseURL.trim() || null) !== (p.baseURLOverride ?? null);
+
+  return (
+    <div style={{ padding: '14px 0', borderBottom: '1px solid var(--line-soft)' }}>
+      {/* Header row: name · role · enable toggle · key badge */}
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 600 }}>{p.label}</div>
+          <div className="mono muted" style={{ fontSize: 10 }}>{p.role}</div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {noKey ? (
+            <span className="mono" style={{ fontSize: 10, color: 'var(--amber)' }}>
+              ⚠ no key ({p.keyEnv}) — set it in Live .env
+            </span>
+          ) : busy === 'toggle' ? (
+            <span className="mono muted" style={{ fontSize: 10 }}>// saving…</span>
+          ) : (
+            <InteractiveToggle value={p.enabled} onChange={v => patch('toggle', { enabled: v })}/>
+          )}
+          <span className="tag" style={{ fontSize: 8, opacity: 0.8 }}>{p.keyPresent ? 'KEY ✓' : 'NO KEY'}</span>
+          {p.enabledOverride !== null && (
+            <span className="tag amber" style={{ fontSize: 8 }} title="enable state overrides the .env default">ENABLED OVERRIDE</span>
+          )}
+        </div>
+      </div>
+
+      {/* Model row */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12, flexWrap: 'wrap' }}>
+        <span className="mono muted" style={{ fontSize: 10, width: 54 }}>model</span>
+        <input className="nc-input" value={model} style={{ flex: 1, maxWidth: 320, fontSize: 11 }}
+          placeholder={`default: ${p.modelDefault || 'n/a'}`}
+          onChange={e => setModel(e.target.value)}/>
+        <button className="nc-btn" disabled={!modelDirty || busy === 'model'} style={{ fontSize: 10, padding: '4px 10px' }}
+          onClick={() => patch('model', { model: model.trim() || null })}>
+          {busy === 'model' ? 'saving…' : 'Save'}
+        </button>
+        {p.modelOverride && (
+          <button className="nc-btn ghost" style={{ fontSize: 10, padding: '4px 8px' }}
+            title="clear override → use env default"
+            onClick={() => { setModel(''); patch('model', { model: null }); }}>Reset</button>
+        )}
+        {p.modelOverride && <span className="tag amber" style={{ fontSize: 8 }}>OVERRIDE</span>}
+      </div>
+
+      {/* Advanced: endpoint (base URL) */}
+      <div style={{ marginTop: 8 }}>
+        {!showAdv ? (
+          <button className="nc-btn ghost" style={{ fontSize: 10, padding: '2px 6px' }} onClick={() => setShowAdv(true)}>
+            ▸ advanced: change provider endpoint
+          </button>
+        ) : (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span className="mono muted" style={{ fontSize: 10, width: 54 }}>endpoint</span>
+            <input className="nc-input" value={baseURL} style={{ flex: 1, maxWidth: 320, fontSize: 11 }}
+              placeholder={`default: ${p.baseURLDefault || 'n/a'}`}
+              onChange={e => setBaseURL(e.target.value)}/>
+            <button className="nc-btn" disabled={!baseURLDirty || busy === 'baseURL'} style={{ fontSize: 10, padding: '4px 10px' }}
+              onClick={() => patch('baseURL', { baseURL: baseURL.trim() || null })}>
+              {busy === 'baseURL' ? 'saving…' : 'Save'}
+            </button>
+            {p.baseURLOverride && (
+              <button className="nc-btn ghost" style={{ fontSize: 10, padding: '4px 8px' }}
+                title="clear override → use env default"
+                onClick={() => { setBaseURL(''); patch('baseURL', { baseURL: null }); }}>Reset</button>
+            )}
+            {p.baseURLOverride && <span className="tag amber" style={{ fontSize: 8 }}>OVERRIDE</span>}
+          </div>
+        )}
+        {showAdv && (
+          <div className="mono muted" style={{ fontSize: 9, marginTop: 4, marginLeft: 62 }}>
+            // repoints this family's <b>{p.keyEnv}</b> key at any OpenAI-compatible endpoint (VoidAI / OpenRouter / DeepSeek / Ollama…).
+            The key is unchanged — make sure it's valid for the endpoint you pick.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
 const SubAgentsTab = () => {
   const [providers, setProviders] = React.useState(null);
-  const [err, setErr]   = React.useState(null);
-  const [busy, setBusy] = React.useState(null); // family currently toggling
+  const [err, setErr] = React.useState(null);
 
   const load = () => {
     window.NC_API.get('/api/subagent-providers')
@@ -573,16 +678,6 @@ const SubAgentsTab = () => {
       .catch(e => setErr(e.message));
   };
   React.useEffect(load, []);
-
-  const toggle = async (family, next) => {
-    setBusy(family); setErr(null);
-    try {
-      const res = await window.NC_API.patch(`/api/subagent-providers/${family}`, { enabled: next });
-      if (!res?.ok) throw new Error(res?.error || 'toggle failed');
-      setProviders(res.providers);
-    } catch (e) { setErr(e.message); }
-    finally { setBusy(null); }
-  };
 
   if (err && !providers) return <div className="mono" style={{ color: 'var(--danger)', fontSize: 11 }}>// {err}</div>;
   if (!providers) return <div className="mono muted" style={{ fontSize: 11 }}>// loading sub-agent providers…</div>;
@@ -592,40 +687,15 @@ const SubAgentsTab = () => {
   return (
     <>
       {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
-      <div className="mono muted" style={{ fontSize: 10, marginBottom: 16 }}>
-        // pick which provider families run your sub-agents. Toggles take effect on the next
-        task — no restart. A family with no API key can't be enabled. Code tasks prefer Kimi,
-        prose tasks prefer MiniMax; whatever's enabled forms the fallback chain.
+      <div className="mono muted" style={{ fontSize: 10, marginBottom: 8 }}>
+        // choose the provider + model for your sub-agents. Every change is live — no restart.
+        Code tasks prefer Kimi, prose tasks prefer MiniMax; whatever's enabled forms the fallback
+        chain. A family with no API key can't be enabled. Blank field = the .env default.
       </div>
 
-      {providers.map(p => {
-        const noKey = !p.keyPresent;
-        return (
-          <SettingRow key={p.family}
-            label={p.label}
-            hint={`${p.role} · ${p.model || 'model n/a'}`}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-              {noKey ? (
-                <span className="mono" style={{ fontSize: 10, color: 'var(--amber)' }}>
-                  ⚠ no API key — set it in Live .env, then enable
-                </span>
-              ) : busy === p.family ? (
-                <span className="mono muted" style={{ fontSize: 10 }}>// saving…</span>
-              ) : (
-                <InteractiveToggle value={p.enabled} onChange={v => toggle(p.family, v)}/>
-              )}
-              <span className="tag" style={{ fontSize: 8, opacity: 0.8 }}>
-                {p.keyPresent ? 'KEY ✓' : 'NO KEY'}
-              </span>
-              {p.override !== null && (
-                <span className="tag amber" style={{ fontSize: 8 }} title="overrides the .env default">
-                  OVERRIDE
-                </span>
-              )}
-            </div>
-          </SettingRow>
-        );
-      })}
+      {providers.map(p => (
+        <FamilyEditor key={p.family} p={p} onSaved={setProviders} onError={setErr}/>
+      ))}
 
       {!anyEnabled && (
         <div className="mono" style={{ fontSize: 10, color: 'var(--danger)', marginTop: 14, padding: '8px 12px', background: 'rgba(251,59,95,0.1)', border: '1px solid rgba(251,59,95,0.3)', borderRadius: 4 }}>
@@ -634,8 +704,8 @@ const SubAgentsTab = () => {
       )}
 
       <div className="mono muted" style={{ fontSize: 10, marginTop: 20, padding: '12px 0', borderTop: '1px solid var(--line-soft)' }}>
-        // OVERRIDE = flipped here, taking precedence over the SUBAGENT_*_ENABLED env default ·
-        keys are managed in the Live .env tab · this panel never shows the key itself
+        // OVERRIDE = set here, taking precedence over the SUBAGENT_* env default ·
+        API keys are managed in the Live .env tab · this panel never shows a key itself
       </div>
     </>
   );

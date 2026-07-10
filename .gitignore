@@ -107,3 +107,8 @@ forge_api_gateway_http_responses_raw.md
 # Agent-generated product scaffolds (own repos / node_modules)
 forge/
 projects/
+
+# Built dashboard bundles (regenerable)
+src/dashboard/v4/dist/
+# Scratch rescue dir
+.wip-rescue/

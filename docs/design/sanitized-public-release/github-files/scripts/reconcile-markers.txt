@@ -1,0 +1,8 @@
+# reconcile-markers.txt — public security fixes that must never be regressed.
+# Format: <path-relative-to-repo-root>|<required-substring>
+# When the public repo lands a NEW security fix, add a line here so the sanitize
+# gate keeps protecting it even if private hasn't caught up yet (it will abort
+# instead of silently reverting the fix).
+
+src/auth/login.ts|issueSessionCookie
+src/skills/nanobanana-image.md|NANOBANANA_API_KEY

@@ -1,0 +1,129 @@
+name: Publish Sanitized Snapshot (private → public)
+
+# DESIGN NOTE: this workflow lives in the PRIVATE repo
+# (The-Code-Labz/neuroclaw-private-backup). It never runs against the
+# public repo directly — it only ever pushes a bot branch + opens a PR
+# there. Nothing merges to public main without human review.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "If true, run the full gate but skip the final push/PR"
+        type: boolean
+        default: false
+  # Optional: uncomment to auto-run on a schedule instead of manual trigger
+  # schedule:
+  #   - cron: "0 6 * * 1"   # weekly, Monday 06:00 UTC
+
+permissions:
+  contents: read   # this job never needs write on the PRIVATE repo
+
+concurrency:
+  group: publish-sanitized
+  cancel-in-progress: false   # never cancel a gate mid-scan
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout private source (full depth not required — HEAD only)
+        uses: actions/checkout@v4
+        with:
+          repository: The-Code-Labz/neuroclaw-private-backup
+          token: ${{ secrets.PRIVATE_REPO_READ_TOKEN }}
+          path: private-src
+          fetch-depth: 1        # working tree only — history intentionally NOT fetched
+
+      - name: Checkout public baseline (for reconciliation reference)
+        uses: actions/checkout@v4
+        with:
+          repository: The-Code-Labz/neuroclaw
+          path: public-baseline
+          fetch-depth: 1
+          ref: main
+
+      - name: Run sanitize script
+        id: sanitize
+        run: |
+          chmod +x private-src/.github/scripts/sanitize.sh
+          export PUBLIC_REF_DIR="${GITHUB_WORKSPACE}/public-baseline"
+          private-src/.github/scripts/sanitize.sh \
+            "${GITHUB_WORKSPACE}/private-src" \
+            "${GITHUB_WORKSPACE}/sanitized-out"
+        # Non-zero exit here (denylist error or reconciliation failure) hard-fails the job.
+        # No later step runs; nothing is published. See sanitize.sh exit codes:
+        #   3 = reconciliation failure (would regress a public security fix)
+
+      - name: Secret-scan gate (gitleaks — HARD GATE)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITLEAKS_CONFIG: private-src/.github/gitleaks.toml
+          GITLEAKS_NO_GIT: "true"   # scan the sanitized directory as plain files, not git history
+        with:
+          path: ${{ github.workspace }}/sanitized-out
+        # This action exits non-zero on ANY finding. Combined with the job having
+        # no `continue-on-error`, that failure stops the workflow here — no commit,
+        # no branch, no push. This step is NOT allowed to be soft-failed or ignored.
+
+      - name: Secondary secret-scan (trufflehog, defense in depth)
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: ${{ github.workspace }}/sanitized-out
+          extra_args: --only-verified --fail
+
+      - name: Squash into single commit on top of public/main
+        if: ${{ inputs.dry_run != true }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          git clone --depth 1 \
+            https://x-access-token:${{ secrets.PUBLIC_REPO_PUSH_TOKEN }}@github.com/The-Code-Labz/neuroclaw.git \
+            publish-work
+          cd publish-work
+          BRANCH="automated/sync-$(date -u +%Y-%m-%d)"
+          git checkout -b "${BRANCH}"
+
+          # Wipe tree (keep .git) and drop in the sanitized snapshot
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a "${GITHUB_WORKSPACE}/sanitized-out/." .
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish — skipping commit/push."
+            exit 0
+          fi
+
+          git -c user.name="neuroclaw-publish-bot" \
+              -c user.email="publish-bot@users.noreply.github.com" \
+              commit -m "sync: publish sanitized snapshot from private source ($(date -u +%Y-%m-%d))
+
+          Squashed single commit — private history is never included.
+          Passed reconciliation check + gitleaks + trufflehog gates.
+          Source: private main @ ${GITHUB_SHA}"
+
+          git push origin "${BRANCH}"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+        id: push
+
+      - name: Open PR against public main (never auto-merge)
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_REPO_PUSH_TOKEN }}
+        run: |
+          gh pr create \
+            --repo The-Code-Labz/neuroclaw \
+            --base main \
+            --head "${{ steps.push.outputs.branch }}" \
+            --title "Automated sync: sanitized snapshot ($(date -u +%Y-%m-%d))" \
+            --body "Automated publish from private source. Gitleaks + trufflehog: 0 findings. Reconciliation check: passed against current public/main tip. Requires manual review before merge — branch protection on main enforces this."
+
+      - name: Upload gate reports (audit trail)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitize-gate-reports
+          path: |
+            results.sarif
+            gitleaks-report.json
+          retention-days: 90

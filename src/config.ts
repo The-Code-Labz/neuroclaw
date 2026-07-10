@@ -212,10 +212,27 @@ export const config = {
     };
   },
   get review() {
+    const parseList = (v: string | undefined, def: string[]): string[] =>
+      (v?.trim() ? v.split(',').map(s => s.trim().toLowerCase()).filter(Boolean) : def);
     return {
+      // Legacy merge-loop (dormant; kept for the flagged consumer / holdout path).
       loopEnabled:   (process.env.REVIEW_LOOP_ENABLED ?? 'false').toLowerCase() === 'true',
       councilUrl:    process.env.REVIEWER_COUNCIL_URL?.trim() || 'http://127.0.0.1:7102/mcp',
       maxIterations: parseInt(process.env.REVIEW_LOOP_MAX_ITERATIONS ?? '3', 10),
+
+      // In-process tiered review service (pre-gate → Tier-1 → Tier-2).
+      enabled:            (process.env.REVIEW_ENABLED ?? 'true').toLowerCase() !== 'false',
+      tier1CodeModel:     process.env.REVIEW_T1_CODE_MODEL?.trim()  || 'gpt-4.1-mini',
+      tier1NonCodeModel:  process.env.REVIEW_T1_PROSE_MODEL?.trim() || 'gpt-4.1-nano',
+      tier2Model:         process.env.REVIEW_T2_MODEL?.trim()       || 'claude-sonnet-4-6',
+      tier2Fallback:      process.env.REVIEW_T2_FALLBACK?.trim()    || 'kimi-for-coding',
+      tier2MaxConcurrent: parseInt(process.env.REVIEW_T2_MAX_CONCURRENT ?? '2', 10),
+      tier1MaxDiffLines:  parseInt(process.env.REVIEW_T1_MAX_DIFF_LINES ?? '400', 10),
+      tierTimeoutMs:      parseInt(process.env.REVIEW_TIER_TIMEOUT_MS ?? '45000', 10),
+      riskyGlobs:         parseList(process.env.REVIEW_RISKY_GLOBS,
+        ['auth', 'payment', 'migration', 'config.ts', 'registry.ts', 'routes.ts', '.sql', '.env']),
+      trivialTaskTypes:   parseList(process.env.REVIEW_TRIVIAL_TYPES,
+        ['session_name', 'tagging', 'naming']),
     };
   },
   get compaction() {
