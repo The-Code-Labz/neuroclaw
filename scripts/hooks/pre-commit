@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# pre-commit — advisory guard against direct-to-main commits in the shared
+# checkout.
+#
+# WHY: /home/neuroclaw-v1 is the stable deploy tree that every agent shares.
+# A commit made there directly (instead of in an isolated worktree) is the
+# single biggest source of the "uncommitted work piling up + agents clobbering
+# each other" problem this repo has had. This hook does NOT block the commit —
+# it is advisory, per repo convention (see CLAUDE.md) — it just makes it
+# impossible to do by accident.
+#
+# Installed via scripts/install-git-hooks.sh. Lives here (tracked) rather than
+# only in .git/hooks (untracked) so it survives fresh clones/worktree setups
+# and can be reviewed/edited like any other repo file.
+set -euo pipefail
+
+REPO_ROOT="/home/neuroclaw-v1"
+branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo "DETACHED")
+toplevel=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
+
+# Only fire for the shared main checkout, on the main branch. Worktrees have
+# their own toplevel path (/home/nclaw-worktrees/<name>) and are exempt —
+# that's the whole point of them.
+if [ "$toplevel" = "$REPO_ROOT" ] && [ "$branch" = "main" ]; then
+  # Allow an explicit, deliberate override (e.g. Shorekeeper doing repo
+  # maintenance, or a genuinely intentional main-only change).
+  if [ "${ALLOW_MAIN_COMMIT:-}" = "1" ]; then
+    exit 0
+  fi
+  cat >&2 <<'EOF'
+
+⚠️  You are committing directly to `main` in the SHARED checkout (/home/neuroclaw-v1).
+
+   This is almost always the wrong move — main is the stable deploy tree every
+   agent reads from. Feature work belongs in an isolated worktree:
+
+     scripts/agent-worktree.sh new <task-name>
+     cd /home/nclaw-worktrees/<task-name>
+     # ... implement, commit on agent/<task-name> ...
+
+   If this really is intentional (repo maintenance, a hotfix meant to land on
+   main directly), re-run with:
+
+     ALLOW_MAIN_COMMIT=1 git commit ...
+
+   This is a WARNING ONLY — the commit is proceeding. See CLAUDE.md.
+
+EOF
+fi
+
+exit 0
