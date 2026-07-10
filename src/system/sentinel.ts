@@ -147,13 +147,13 @@ function updateState(taskId: string, patch: Partial<Omit<SentinelTaskState, 'id'
 
 function taskWasActedOn(taskId: string, beforeUpdatedAt: string): boolean {
   const row = getDb().prepare(
-    'SELECT status, updated_at, agent_id, last_heartbeat_at FROM tasks WHERE id = ?',
-  ).get(taskId) as { status: string; updated_at: string; agent_id: string | null; last_heartbeat_at: number | null } | undefined;
+    'SELECT status, updated_at, agent_id, session_id, last_heartbeat_at FROM tasks WHERE id = ?',
+  ).get(taskId) as { status: string; updated_at: string; agent_id: string | null; session_id: string | null; last_heartbeat_at: number | null } | undefined;
   if (!row) return false;
   if (row.status !== 'doing') return true;
   if (row.updated_at !== beforeUpdatedAt) return true;
   // A task that has become live again (agent resumed work) counts as acted-on.
-  if (isTaskLive({ id: taskId, agent_id: row.agent_id, last_heartbeat_at: row.last_heartbeat_at })) return true;
+  if (isTaskLive({ id: taskId, agent_id: row.agent_id, session_id: row.session_id, last_heartbeat_at: row.last_heartbeat_at })) return true;
   return false;
 }
 
@@ -164,6 +164,7 @@ interface StaleTask {
   title:             string;
   description:       string | null;
   agent_id:          string | null;
+  session_id:        string | null;
   updated_at:        string;
   last_heartbeat_at: number | null;
 }
@@ -173,7 +174,7 @@ function findStaleTasks(): StaleTask[] {
   // 'dashboard' tasks are ever monitored; 'subtask', 'background', and any
   // future source are excluded by construction.
   const rows = getDb().prepare(`
-    SELECT id, title, description, agent_id, updated_at, last_heartbeat_at FROM tasks
+    SELECT id, title, description, agent_id, session_id, updated_at, last_heartbeat_at FROM tasks
     WHERE status = 'doing'
       AND datetime(updated_at) < datetime('now', ?)
       AND task_source = 'dashboard'
@@ -181,7 +182,7 @@ function findStaleTasks(): StaleTask[] {
 
   if (!USE_LIVENESS) return rows; // kill-switch: legacy behavior
   // Drop any task that is actually being worked on right now.
-  return rows.filter(t => !isTaskLive({ id: t.id, agent_id: t.agent_id, last_heartbeat_at: t.last_heartbeat_at }));
+  return rows.filter(t => !isTaskLive({ id: t.id, agent_id: t.agent_id, session_id: t.session_id, last_heartbeat_at: t.last_heartbeat_at }));
 }
 
 // ── Escalation steps ──────────────────────────────────────────────────────────
