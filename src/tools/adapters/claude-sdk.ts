@@ -11,7 +11,7 @@ import { visibleCoreTools, isToolBlockedForSubAgent } from '../registry';
 import { META_TOOL_DEFS, handleSearchTools, handleGetToolSchema, handleCallTool } from '../meta-tools';
 import type { ToolContext } from '../context';
 import { isRunSuperseded } from '../../system/run-ownership';
-import { logToolCall } from '../../system/hive-mind';
+import { invokeTool } from '../tool-middleware';
 
 export interface NeuroclawMcpOptions {
   agentId?:   string | null;
@@ -90,18 +90,18 @@ export function createNeuroclawMcpServer(opts: NeuroclawMcpOptions = {}) {
         if (ctx.sessionId && ctx.agentId && isRunSuperseded(ctx.sessionId, ctx.agentId)) {
           return err('This task was reassigned to another agent or closed. Stop working on it and do not call further tools.');
         }
-        // Trace: record the direct (core) tool invocation on the Claude plane.
-        // call_tool'd tools are logged inside handleCallTool (the call_tool
-        // wrapper below routes there), so this fires once per real direct call.
-        logToolCall(t.name, args, ctx);
         try {
           // Agent-comms tools await a peer's whole turn — keep the idle timer
           // fresh with a progress heartbeat so a legit-long hand-off isn't
           // aborted as "silent". Every other tool runs plain (hang-detection on).
           const run = () => t.handler(args as never, ctx);
-          const out = HEARTBEAT_TOOLS.has(t.name)
-            ? await withHeartbeat(extra, run)
-            : await run();
+          const exec = () => (HEARTBEAT_TOOLS.has(t.name) ? withHeartbeat(extra, run) : run());
+          // Unified boundary: trace (once per real direct call — call_tool'd
+          // tools log inside handleCallTool) + output compression w/ retrieval
+          // exemption. Same choke point as the OpenAI and HTTP-MCP planes.
+          const out = await invokeTool({
+            name: t.name, args, ctx, category: t.category, run: exec,
+          });
           return ok(out);
         }
         catch (e) { return err((e as Error).message); }
