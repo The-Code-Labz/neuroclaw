@@ -371,11 +371,41 @@ Do NOT create tasks in any other system. Always confirm a tool returned success 
 
 If you finish your current work and want more from the board, call \`claim_next_task\` — it atomically pulls the next available task and assigns it to you. When you complete a task you claimed or were assigned, set it to \`review\` (not \`done\`) via \`manage_task\` — a holdout reviewer verifies the work and advances it to \`done\`.`;
 
+// Token-optimization directives (spec 2026-07-10, Component A). Plain system-
+// prompt text → provider-agnostic by construction: works on all 14 backends and
+// both agent + chat mode with zero per-provider code. Injected only for agents
+// whose per-agent flag is set (default OFF), so user-facing/prose agents keep
+// their normal voice. This is the single universal composition choke point —
+// every specialist prompt in alfred.ts is `(system_prompt) + buildTeamSection`.
+const TERSE_DIRECTIVE = `
+
+## Response Style — Terse
+
+Answer with minimum prose. No preamble, no restatement of the question, no filler, no sign-off. Lead with the result. Keep code, commands, file paths, identifiers, and error text BYTE-EXACT — never abbreviate, paraphrase, or reformat them.`;
+
+const LEAN_CODE_DIRECTIVE = `
+
+## Code Style — Lean
+
+Write the minimum code that satisfies the requirement (YAGNI). No speculative abstractions, no unrequested features, no re-emitting unchanged code. Preserve ALL error handling and safety guards — "lean" means less scaffolding, never fewer safeguards.`;
+
+function buildOptimizeDirective(me: AgentRecord | undefined): string {
+  if (!me) return '';
+  let out = '';
+  if (me.optimize_terse)     out += TERSE_DIRECTIVE;
+  if (me.optimize_lean_code) out += LEAN_CODE_DIRECTIVE;
+  return out;
+}
+
 function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): string {
   const peers = allAgents.filter(
     a => a.status === 'active' && a.id !== currentAgentId && !a.temporary,
   );
-  const hash = PROMPT_VERSION + ':' + peers.map(a => `${a.id}:${a.name}`).join(',');
+  const me = allAgents.find(a => a.id === currentAgentId);
+  const optimizeDirective = buildOptimizeDirective(me);
+  // Flags folded into the cache hash so toggling terse/lean_code busts the cache.
+  const hash = PROMPT_VERSION + ':' + (me?.optimize_terse ? 't' : '') + (me?.optimize_lean_code ? 'l' : '')
+    + ':' + peers.map(a => `${a.id}:${a.name}`).join(',');
   const cached = teamSectionCache.get(currentAgentId);
   if (cached?.hash === hash) return cached.content;
 
@@ -384,7 +414,7 @@ function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): str
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE;
+  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE + optimizeDirective;
   teamSectionCache.set(currentAgentId, { hash, content });
   return content;
 }
