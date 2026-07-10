@@ -158,6 +158,9 @@ export type HiveAction =
   | 'autonomous_stopped'
   | 'task_claimed'
   | 'task_self_updated'
+  // Durable synchronous agent hand-off recovery (src/system/handoff-recovery.ts)
+  | 'handoff_recovered'
+  | 'handoff_orphaned'
   // SSH machine connections (see src/system/ssh-connect.ts, pending-confirmation.ts)
   | 'ssh_confirm_requested'
   | 'ssh_confirm_resolved'
