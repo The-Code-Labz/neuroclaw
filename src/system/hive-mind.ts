@@ -85,6 +85,8 @@ export type HiveAction =
   | 'review_failed'
   | 'review_degraded_no_diff'
   | 'review_failopen_risky'
+  | 'self_heal_storm'
+  | 'self_heal_learned'
   | 'browser_action'
   | 'web_search'
   | 'provider_cooldown_set'

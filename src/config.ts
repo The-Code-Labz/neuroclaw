@@ -235,6 +235,30 @@ export const config = {
         ['session_name', 'tagging', 'naming']),
     };
   },
+  get selfHeal() {
+    return {
+      // Master switch. When false, no failure observation, no learning, no repair.
+      enabled:      (process.env.SELF_HEAL_ENABLED ?? 'true').toLowerCase() !== 'false',
+      // SHADOW-MODE default ON: observe + build failure-memory + LOG would-repair
+      // decisions, but never actually inject a stored fix or trip a live repair.
+      // Flip to false only after the promotion bar is met (ASAGI Q4).
+      shadowMode:   (process.env.SELF_HEAL_SHADOW ?? 'true').toLowerCase() !== 'false',
+      // Learn stage (Verify-gated). Off ⇒ observe-only, never persists verified fixes.
+      learnEnabled: (process.env.SELF_HEAL_LEARN ?? 'true').toLowerCase() !== 'false',
+      // Per-task bounded repair attempts before escalate. Matches task max_retries intent.
+      maxRepairAttempts: parseInt(process.env.SELF_HEAL_MAX_REPAIR ?? '2', 10),
+      // Run-level signature-storm breaker: same signature this many times in one
+      // autonomous run ⇒ stop repairing it, escalate once, suppress the rest.
+      stormThreshold:    parseInt(process.env.SELF_HEAL_STORM_THRESHOLD ?? '3', 10),
+      // Confidence gate: a stored fix is blind-trusted only at/above this hit-count
+      // with a clean verify record; below it, the fix is fed as a PRIOR, not injected.
+      trustHitCount:     parseInt(process.env.SELF_HEAL_TRUST_HITS ?? '2', 10),
+      // Phases permanently excluded from Learn (noise / footgun automation).
+      // vcs = git-state artifacts; infra = host/liveness timing coincidences.
+      neverLearnPhases:  (process.env.SELF_HEAL_NEVER_LEARN ?? 'vcs')
+        .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+    };
+  },
   get compaction() {
     const contextWindow = parseInt(process.env.COMPACT_CONTEXT_WINDOW ?? '200000', 10);
     return {

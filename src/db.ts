@@ -312,6 +312,35 @@ function initSchema(database: Database.Database): void {
       updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
     );
 
+    -- Self-healing loop failure-memory (Hermes learn stage). One row per distinct
+    -- failure SIGNATURE (error-class + normalized message + phase + module ident).
+    -- This is the SOURCE OF TRUTH for learned fixes; a human-readable copy is
+    -- mirrored into the vault on each newly-verified learn (audit only).
+    --
+    -- Invariants enforced by failure-memory.ts, NOT the schema:
+    --   • 'recoverable'-class + 'vcs'-phase failures are NEVER inserted (noise).
+    --   • verified_fix is only set once Verify re-confirms the original symptom
+    --     is gone (Verify GATES Learn). observations accrue before that.
+    --   • confidence = a stored fix is only blind-trusted at hit_count>=2 with
+    --     100% prior verify success; below that it is a PRIOR, not an auto-inject.
+    CREATE TABLE IF NOT EXISTS self_heal_memory (
+      signature     TEXT PRIMARY KEY,
+      phase         TEXT NOT NULL,            -- review | tool | exec | task | infra
+      error_class   TEXT NOT NULL,
+      module_ident  TEXT,                     -- coarse module/fn identity (collision guard)
+      sample_msg    TEXT,                      -- scrubbed representative message
+      observations  INTEGER NOT NULL DEFAULT 1,
+      verify_pass   INTEGER NOT NULL DEFAULT 0,
+      verify_fail   INTEGER NOT NULL DEFAULT 0,
+      verified_fix  TEXT,                      -- the guidance that made Verify pass
+      status        TEXT NOT NULL DEFAULT 'observing', -- observing | learned | demoted
+      first_seen    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      last_seen     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      last_verified TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_self_heal_phase  ON self_heal_memory(phase);
+    CREATE INDEX IF NOT EXISTS idx_self_heal_status ON self_heal_memory(status);
+
     -- v1.4: long-term memory index. Mirrors notes that live in NeuroVault MCP.
     -- One row per memory; vault_note_id/vault_path point at the canonical copy.
     CREATE TABLE IF NOT EXISTS memory_index (

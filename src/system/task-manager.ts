@@ -4,6 +4,7 @@ import { classifyRoute } from './router';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { runHoldoutReview } from './holdout-reviewer';
+import { onReviewFailed, onReviewPassed } from './self-heal/heal-loop';
 
 export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed' | 'blocked' | 'cancelled';
 /** Canonical task status set — mirrors the tasks.status CHECK constraint in db.ts.
@@ -255,21 +256,55 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
   }
 
   if (verdict.passed) {
+    // Self-heal LEARN: if this task carried a prior critique, the re-review just
+    // verified (function-level) that the fix held — credit it. Shadow-safe:
+    // observe/learn only, never alters control flow.
+    onReviewPassed({
+      taskId:        id,
+      title:         task.title,
+      priorFeedback: task.reviewer_feedback,
+      runId:         task.session_id ?? undefined,
+    });
     updateTask(id, { status: 'done' });
     deactivateIdleTempAgent(task.agent_id, id);
     return;
   }
+
+  // Self-heal OBSERVE + STORM. In shadow mode this only records + logs; the
+  // returned decision cannot alter behavior (suppress=false, injectFix=null).
+  const heal = onReviewFailed({
+    taskId:      id,
+    title:       task.title,
+    description: task.description ?? undefined,
+    feedback:    verdict.feedback,
+    runId:       task.session_id ?? undefined,
+  });
 
   const maxRetries = task.max_retries ?? 3;
   // `task` is a snapshot captured before the multi-second review LLM call — read
   // failure_count fresh so a concurrent bump isn't lost, and increment atomically.
   const cur = (getDb().prepare('SELECT failure_count FROM tasks WHERE id = ?')
     .get(id) as { failure_count: number } | undefined)?.failure_count ?? task.failure_count;
+
+  // Live-mode storm breaker: a systemic signature (same failure ≥ threshold this
+  // run) short-circuits straight to failed instead of burning more retry cycles.
+  // In shadow mode heal.suppress is always false, so this is inert.
+  if (heal.suppress) {
+    updateTask(id, { status: 'failed', last_error: `[self-heal: systemic signature ${heal.signature}] ${verdict.feedback}` });
+    deactivateIdleTempAgent(task.agent_id, id);
+    return;
+  }
+
   if (cur < maxRetries) {
     bumpFailureCount(id);
+    // Live-mode only: fold a confidence-gated stored fix into the critique fed
+    // back to the agent. In shadow mode heal.injectFix is null (no change).
+    const feedbackOut = heal.injectFix
+      ? `${verdict.feedback}\n\n---\nKNOWN FIX (self-heal, previously verified):\n${heal.injectFix}`
+      : verdict.feedback;
     updateTask(id, {
       status:            'todo',
-      reviewer_feedback: verdict.feedback,
+      reviewer_feedback: feedbackOut,
     });
     // Re-dispatch immediately. The job that produced this output already
     // completed (status was 'review'), so without this the bounced task strands
