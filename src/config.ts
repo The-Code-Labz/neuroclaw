@@ -381,6 +381,19 @@ export const config = {
       enabled: !!(process.env.ABACUS_API_KEY?.trim()),
     };
   },
+  get omniroute() {
+    // Self-hosted OpenAI-compatible gateway (200+ upstream providers, auto-fallback,
+    // RTK/Caveman compression). Local service like Ollama: key is OPTIONAL (the
+    // gateway's REQUIRE_API_KEY defaults false), so `enabled` is not key-gated —
+    // an offline gateway simply fails at chat time. Disable explicitly with
+    // OMNIROUTE_ENABLED=false.
+    return {
+      apiKey:  process.env.OMNIROUTE_API_KEY?.trim() ?? '',
+      baseURL: process.env.OMNIROUTE_BASE_URL?.trim() || 'http://127.0.0.1:20128/v1',
+      model:   process.env.OMNIROUTE_MODEL?.trim()    || 'auto/best-coding',
+      enabled: process.env.OMNIROUTE_ENABLED?.trim() !== 'false',
+    };
+  },
   get pollinations() {
     return {
       apiKey:  process.env.POLLINATIONS_API_KEY?.trim() || undefined,

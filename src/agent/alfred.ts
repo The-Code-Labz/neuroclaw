@@ -14,6 +14,7 @@ import { getHermesProxyClient } from './hermes-proxy-client';
 import { getKimiApiClient } from './kimi-api-client';
 import { getLiteLlmClient } from './litellm-client';
 import { getAbacusClient } from './abacus-client';
+import { getOmniRouteClient } from './omniroute-client';
 import {
   streamClaudeCliChat,
   ClaudeCliRateLimitError,
@@ -277,6 +278,8 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getLiteLlmClient(),    key: 'litellm',    label: 'LiteLLM',     defaultModel: config.litellm.model };
     case 'abacus':
       return { client: getAbacusClient(),     key: 'abacus',     label: 'Abacus AI',   defaultModel: config.abacus.model };
+    case 'omniroute':
+      return { client: getOmniRouteClient(),  key: 'omniroute',  label: 'OmniRoute',   defaultModel: config.omniroute.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
