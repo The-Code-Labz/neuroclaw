@@ -59,3 +59,35 @@ Per project: `PROJECTS_DIR/<project_id>/`
 Vendor onto the render node + prove `ToolRegistry` discovers both shims and reports them
 `AVAILABLE` with P2-injected keys. That's the capstone verification that P1+P2 compose inside
 the real framework, before wiring Sachi's loop and the tab.
+
+## uv dependency bootstrap — ✅ LIVE (2026-07-10)
+
+The render node has python3.12 but **no pip / ensurepip**. Bootstrapped a
+self-contained env via the standalone `uv` binary (no root, no system pip):
+
+- `scripts/_bootstrap_openmontage_deps.ts` — idempotent: installs uv →
+  `uv venv ~/openmontage/.venv --python 3.12` → `uv pip install -r requirements.txt`.
+- **uv 0.11.28** installed to `~/.local/bin/uv`; venv at `~/openmontage/.venv`.
+- Full core requirements installed (pydantic, pyyaml, jsonschema, python-dotenv,
+  Pillow, numpy, requests, google-auth, google-genai, openai, fastapi, uvicorn,
+  watchfiles) — the entire base import surface.
+
+**Full-tree discovery proven under the venv:**
+- `TOOLS_DISCOVERED=97`, `IMAGE_GROUP=13`, `TTS_GROUP=8`.
+- Both shims register in their capability families
+  (`voidai_image`→image_generation, `kokoro_tts`→tts), `status=unavailable`
+  (correct: no key injected in the probe; P2 flips to available at exec time).
+- **Zero import failures** — proven structurally: `ToolRegistry.discover()` calls
+  `importlib.import_module` with no try/except, so it's all-or-nothing. It
+  returned a 97-element list instead of raising → every module imported clean.
+
+**Gotcha banked:** `discover()` returns `list[str]` (discovered tool names), NOT
+failure tuples. Any probe that unpacks its return as `(module, error)` will throw
+*after* discovery already succeeded — a false-negative on a green result.
+
+### Phase 1 chain status
+1. ✅ P2 — secrets-aware remote exec (live-verified)
+2. ✅ P1 — provider shims (registered live on node)
+3. ✅ Vendoring — framework on node, discovery proven
+4. ✅ **uv dep bootstrap — venv ready, full tree loads clean**
+5. 🔜 Sachi stage-loop → Backlot tab → first zero-key render
