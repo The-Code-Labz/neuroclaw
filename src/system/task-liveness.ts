@@ -44,28 +44,15 @@ export function isTaskLive(task: LivenessInput, now: number = Date.now()): boole
   // L2 — task-scoped run heartbeat. _runAgentTask creates a dedicated work
   // session and stores it on tasks.session_id; chatStream then writes the run
   // with that same session_id. A busy agent working on SOME OTHER task must NOT
-  // keep THIS task alive (the immortal-live bug). If the task has no session_id
-  // we fall back to matching an unscoped run for the same agent — narrower than
-  // the old agent-only check, but it still protects legacy in-flight rows.
-  if (task.agent_id) {
-    const conditions = [
-      'initiating_agent_id = ?',
-      'last_heartbeat_at IS NOT NULL',
-    ];
-    const params: unknown[] = [task.agent_id];
-
-    if (task.session_id) {
-      conditions.push('session_id = ?');
-      params.push(task.session_id);
-    } else {
-      conditions.push('session_id IS NULL');
-    }
-
+  // keep THIS task alive (the immortal-live bug). No caller creates a task run
+  // with a null session, so the legacy `session_id IS NULL` fallback was dead
+  // code and has been removed.
+  if (task.agent_id && task.session_id) {
     const run = db.prepare(`
       SELECT last_heartbeat_at FROM runs
-      WHERE ${conditions.join(' AND ')}
+      WHERE initiating_agent_id = ? AND session_id = ? AND last_heartbeat_at IS NOT NULL
       ORDER BY last_heartbeat_at DESC LIMIT 1
-    `).get(...params) as { last_heartbeat_at: string | null } | undefined;
+    `).get(task.agent_id, task.session_id) as { last_heartbeat_at: string | null } | undefined;
 
     if (run?.last_heartbeat_at && now - Date.parse(run.last_heartbeat_at) < LIVENESS_WINDOW_MS) {
       return true;
