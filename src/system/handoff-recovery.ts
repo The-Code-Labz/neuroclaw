@@ -18,6 +18,8 @@ import {
   saveMessage,
   updateAgentMessageResponse,
   createAgentUserMessage,
+  wasHandoffDelivered,
+  markHandoffDelivered,
 } from '../db';
 import { updateTask } from './task-manager';
 import { agentBus } from './event-bus';
@@ -206,6 +208,19 @@ function deliverRecoveredResult(
   staleAfterMs: number,
 ): void {
   const targetName = agentName(record.target_agent_id);
+  const deliveryTarget = record.caller_session_id ?? '';
+
+  // Gate: a recovered result must be delivered into a target session exactly once.
+  // Without this, a nested A→B→C chain recovered in one sweep can be delivered
+  // twice into A's session (the sweep recovers C, cascades through B, then later
+  // iterates B directly). The ledger is the same tts_deliveries pattern.
+  if (wasHandoffDelivered(record.id, deliveryTarget)) {
+    logger.debug('handoff-recovery: recovered result already delivered, skipping', {
+      handoffId: record.id,
+      callerSessionId: record.caller_session_id,
+    });
+    return;
+  }
 
   // 1) Update the durable linked rows that the two tool handlers already own.
   if (record.agent_message_id) {
@@ -283,6 +298,10 @@ function deliverRecoveredResult(
     );
   }
 
+  // Record successful delivery (or best-effort attempt) so a later sweep in the
+  // same recovery cycle cannot duplicate it.
+  markHandoffDelivered(record.id, deliveryTarget);
+
   // 4) Cascade through evaporated intermediate frames (A→B→C).
   //    The innermost child recovered first. Walk up the chain while each parent
   //    is also stale (i.e. its process frame evaporated). Use the parent's own
@@ -315,6 +334,15 @@ function deliverRecoveredResult(
 }
 
 function recoverOneHandoff(record: HandoffRecord, staleAfterMs: number): void {
+  // Re-fetch: another recovery pass (or an in-sweep cascade) may have already
+  // completed this record. If it is no longer running, do not harvest again and
+  // do not re-deliver.
+  const live = getHandoffRecord(record.id);
+  if (!live || live.status !== 'running') {
+    logger.debug('handoff-recovery: record already terminal, skipping', { handoffId: record.id, status: live?.status });
+    return;
+  }
+
   const response = harvestResponse(record);
   const targetName = agentName(record.target_agent_id);
 
@@ -381,4 +409,35 @@ export function recoverStuckHandoffs(staleAfterMs: number = HANDOFF_STALE_MS): n
   }
 
   return rows.length;
+}
+
+const RECOVERY_SWEEP_INTERVAL_MS = HANDOFF_STALE_MS; // 60s
+let recoverySweepTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Start the periodic recovery sweep. Runs an immediate sweep and then every
+ * 60s so wedge-without-crash cases are recovered, not just restart cases.
+ */
+export function startHandoffRecoverySweep(intervalMs: number = RECOVERY_SWEEP_INTERVAL_MS): number {
+  if (recoverySweepTimer) {
+    logger.warn('handoff-recovery: sweep already running — skipping duplicate start');
+    return 0;
+  }
+  const initial = recoverStuckHandoffs();
+  recoverySweepTimer = setInterval(() => {
+    try {
+      recoverStuckHandoffs();
+    } catch (err) {
+      logger.error('handoff-recovery: periodic sweep failed', { error: (err as Error).message });
+    }
+  }, intervalMs);
+  logger.info('handoff-recovery: periodic sweep started', { intervalMs });
+  return initial;
+}
+
+export function stopHandoffRecoverySweep(): void {
+  if (recoverySweepTimer) {
+    clearInterval(recoverySweepTimer);
+    recoverySweepTimer = null;
+  }
 }

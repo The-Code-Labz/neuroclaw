@@ -39,7 +39,7 @@ import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy } from '../kb/kb
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
-import { recoverStuckHandoffs as recoverStuckHandoffsAtBoot } from '../system/handoff-recovery';
+import { startHandoffRecoverySweep } from '../system/handoff-recovery';
 import { startHandoffArchivist } from '../system/handoff-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
@@ -639,7 +639,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   if (stuck > 0) logger.info(`startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
   const orphans = recoverOrphanAgentTasks();
   if (orphans > 0) logger.info(`startup: re-enqueued ${orphans} orphaned agent task(s)`);
-  const handoffs = recoverStuckHandoffsAtBoot();
+  const handoffs = startHandoffRecoverySweep();
   if (handoffs > 0) logger.info(`startup: recovered ${handoffs} stale synchronous hand-off(s)`);
   // Tasks stranded in 'review' — the holdout verdict fires via a non-durable
   // setImmediate, so a restart mid-review leaves them with nothing to advance

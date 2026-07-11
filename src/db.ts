@@ -5105,6 +5105,40 @@ export function markTtsDelivered(deliveryKey: string): void {
     .run(deliveryKey, new Date().toISOString());
 }
 
+// ── Hand-off delivery ledger (idempotent recovered-result delivery) ─────────
+// A single recovery sweep can encounter a nested hand-off chain (A→B→C) more
+// than once: recovering C cascades through B and A, and then the sweep later
+// iterates B directly. This ledger guarantees a recovered result is delivered
+// into a target session exactly once, mirroring the tts_deliveries pattern.
+let _handoffDeliveriesReady = false;
+function ensureHandoffDeliveriesTable(): void {
+  if (_handoffDeliveriesReady) return;
+  getDb().prepare(`
+    CREATE TABLE IF NOT EXISTS handoff_deliveries (
+      handoff_id        TEXT NOT NULL,
+      target_session_id TEXT NOT NULL,
+      created_at        TEXT NOT NULL,
+      PRIMARY KEY (handoff_id, target_session_id)
+    )
+  `).run();
+  _handoffDeliveriesReady = true;
+}
+
+export function wasHandoffDelivered(handoffId: string, targetSessionId: string): boolean {
+  ensureHandoffDeliveriesTable();
+  return !!getDb()
+    .prepare('SELECT 1 FROM handoff_deliveries WHERE handoff_id = ? AND target_session_id = ?')
+    .get(handoffId, targetSessionId);
+}
+
+export function markHandoffDelivered(handoffId: string, targetSessionId: string): boolean {
+  ensureHandoffDeliveriesTable();
+  const result = getDb()
+    .prepare('INSERT OR IGNORE INTO handoff_deliveries (handoff_id, target_session_id, created_at) VALUES (?, ?, ?)')
+    .run(handoffId, targetSessionId, new Date().toISOString());
+  return result.changes > 0;
+}
+
 /**
  * On startup, find any tasks that are 'todo' with an agent assigned but have
  * no pending/claimed job_queue row. Enqueue an agent_task job for each so
