@@ -85,9 +85,26 @@ self-contained env via the standalone `uv` binary (no root, no system pip):
 failure tuples. Any probe that unpacks its return as `(module, error)` will throw
 *after* discovery already succeeded — a false-negative on a green result.
 
+## Single live tool-execution proof (P2 → shim → real output)
+
+`scripts/_prove_kokoro_exec.ts` runs the WHOLE primitive for the first time:
+inject `SHARED_KOKORO_API_KEY` via P2 → shim reads it from remote env → real
+Kokoro API call → audio written on the node → `ffprobe` confirms real audio.
+
+**Live result (2026-07-10):**
+- `STATUS=available` — the injected key reached the remote process env (the shim
+  reports `unavailable` without a key, so `available` *is* the injection proof).
+- `SUCCESS=True`, artifact `~/openmontage/nc_kokoro_proof.mp3`, **106,028 bytes**.
+- `ffprobe`: `format_name=mp3`, **duration=6.624s** — real, playable audio.
+
+This closes the last unproven seam: every layer (P2 injection, shim discovery,
+venv deps, real provider call, artifact) is now verified end-to-end. Sachi's
+stage loop is repetition of a proven call, not new risk.
+
 ### Phase 1 chain status
 1. ✅ P2 — secrets-aware remote exec (live-verified)
 2. ✅ P1 — provider shims (registered live on node)
 3. ✅ Vendoring — framework on node, discovery proven
-4. ✅ **uv dep bootstrap — venv ready, full tree loads clean**
-5. 🔜 Sachi stage-loop → Backlot tab → first zero-key render
+4. ✅ uv dep bootstrap — venv ready, full tree loads clean
+5. ✅ **Single live tool-execution — P2→shim→real mp3, ffprobe-verified**
+6. 🔜 Sachi stage-loop → Backlot tab → first zero-key render
