@@ -10,6 +10,7 @@ import { config as appConfig } from '../config';
 import { getAgentById } from '../db';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
+import { recordGiveUp } from '../system/give-up-telemetry';
 
 function resolveCliBinary(): string | undefined {
   const cmd = config.claude.cliCommand;
@@ -533,6 +534,18 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         recoverableReadErrors,
         elapsedMs,
         ...activitySnapshot(),
+      });
+      // Structured telemetry → the async give-up pattern detector clusters these
+      // across turns and proposes carve-outs. Fail-safe: never breaks the bail.
+      recordGiveUp({
+        plane:      'claude-cli',
+        kind:       gaveUpKind ?? 'unknown',
+        agentId:    opts.agentId ?? null,
+        model:      opts.model,
+        cmd:        gaveUpCmd || null,
+        count:      gaveUpCount || null,
+        failStreak,
+        output:     lastToolResult,
       });
       const lastOut = lastToolResult.trim().slice(-600);
       const hardMin = Math.round(config.claude.timeoutMs / 60000);

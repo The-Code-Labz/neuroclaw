@@ -14,6 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { classifyProviderError } from './provider-error';
 import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
+import { recordGiveUp } from '../system/give-up-telemetry';
 
 // Without this the SDK tries to export OpenAI tracing spans and warns/errors
 // when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
@@ -131,6 +132,17 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     if (gaveUp) {
       logger.warn('openai-agents-backbone: gave up early after failed tool calls', {
         agent: opts.agentName, failedToolCalls, lastFailedTool, toolCalls,
+      });
+      // Structured telemetry → async give-up pattern detector (fail-safe).
+      recordGiveUp({
+        plane:      'backbone',
+        kind:       'failures',
+        agentName:  opts.agentName ?? null,
+        model:      opts.model,
+        cmd:        lastFailedTool || null,
+        count:      failedToolCalls,
+        failStreak,
+        output:     lastFailure,
       });
       note = `\n\n---\n🛑 **Stopping early to report back.**\n\n` +
         `A step kept failing — ${failedToolCalls} failed tool calls this turn` +
