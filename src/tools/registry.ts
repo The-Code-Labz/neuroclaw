@@ -53,6 +53,7 @@ import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
 import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
 import { logHive } from '../system/hive-mind';
+import { classifyComplexity } from '../system/model-triage';
 import { runSubAgentAsync } from '../system/sub-agent-runner';
 import { type TaskNotifyPolicy } from '../system/task-notify-policy';
 import {
@@ -3353,6 +3354,38 @@ Requires ABACUS_API_KEY in .env.`,
           }
         }
       }
+      // Spawn-triviality telemetry (advisory only — never blocks the spawn).
+      // The decision to delegate is prompt-driven and biased hard toward
+      // spawning; there is no code throttle counterbalancing it. This scores
+      // the task with the same classifier the model-tier triage uses and logs
+      // whether the work looks trivial enough to have run inline. A cold
+      // sub-agent context forfeits the warm-context prompt-cache discount, so a
+      // 'low'-tier task with no code/multi-step signal is a candidate that
+      // likely cost more delegated than done inline. We MEASURE this before
+      // ever enforcing it — the log is the whole point.
+      try {
+        const triage = classifyComplexity(args.task);
+        const trivial =
+          triage.tier === 'low' &&
+          !triage.reasons.hasCode &&
+          !triage.reasons.multiStep &&
+          !args.kind;
+        logger.info('run_subtask: spawn triviality advisory', {
+          agentId:      ctx.agentId,
+          sessionId:    ctx.sessionId,
+          tier:         triage.tier,
+          score:        triage.score,
+          taskLength:   triage.reasons.length,
+          hasCode:      triage.reasons.hasCode,
+          multiStep:    triage.reasons.multiStep,
+          allowBash:    !!args.allow_bash,
+          explicitKind: args.kind ?? null,
+          inlineCandidate: trivial,
+          ...(trivial
+            ? { advisory: 'Task scored low-complexity with no code/multi-step signal — could likely have run inline. Delegate for context hygiene/parallelism, not for trivial work (cold sub-agent forfeits the prompt-cache discount).' }
+            : {}),
+        });
+      } catch { /* advisory only — never let telemetry break a spawn */ }
       const handle = runSubAgentAsync({
         task:                 args.task,
         context:              args.context,

@@ -144,19 +144,29 @@ const SPAWN_GUIDANCE_TEXT =
 // Bump PROMPT_VERSION whenever a prompt constant changes. The caches
 // (orchSectionCache, teamSectionCache) key on agent IDs + this version string,
 // so incrementing it forces a rebuild on next turn without a restart.
-const PROMPT_VERSION = '3';
+const PROMPT_VERSION = '4';
 
 const RUN_SUBTASK_GUIDANCE =
-  '\n\n## run_subtask — USE THIS AGGRESSIVELY\n\n' +
-  'Call run_subtask when:\n' +
-  '- The user\'s request has 2+ independent components (research + code,\n' +
-  '  compare A vs B, fetch X and summarize Y)\n' +
-  '- Any single step would take more than ~300 tokens of your own output\n' +
-  '- You need to read/analyze multiple sources in parallel\n' +
-  '- Context is getting long — offload new work instead of growing it further\n\n' +
-  'CALL IT MULTIPLE TIMES IN ONE TURN — parallel calls fire simultaneously.\n\n' +
-  'DO NOT do the work yourself. DO NOT summarize what you are delegating.\n' +
-  'Just call the tool and tell the user what is in flight.\n\n' +
+  '\n\n## run_subtask — DELEGATE FOR CONTEXT HYGIENE & PARALLELISM\n\n' +
+  'A sub-agent does NOT make work cheaper — it moves work into a SEPARATE, COLD\n' +
+  'context. That forfeits the prompt-cache discount your warm main context gets,\n' +
+  'and adds handoff + cold-start overhead. So delegate to keep your context clean\n' +
+  'and to run things in parallel — NOT because it saves tokens (it usually costs\n' +
+  'more per task). For trivial or iterative work, just do it inline.\n\n' +
+  'Delegate when:\n' +
+  '- The request has 2+ INDEPENDENT components you can run in parallel\n' +
+  '  (research + code, compare A vs B, fetch X and summarize Y)\n' +
+  '- The work is CONTEXT-HEAVY — reading many files / large outputs that would\n' +
+  '  bloat your main thread\n' +
+  '- You want to ISOLATE a retry/failure loop so it can\'t pollute your context\n\n' +
+  'Do it INLINE (do NOT delegate) when:\n' +
+  '- The task is trivial (spawn overhead > the task itself)\n' +
+  '- It is interactive/iterative — needs tight back-and-forth with the user\n' +
+  '- It is context-bound — needs so much of the current conversation that the\n' +
+  '  handoff erases any benefit\n\n' +
+  'When you DO delegate: scope the task NARROWLY (a broad task burns its whole\n' +
+  'budget on re-investigation), and CALL IT MULTIPLE TIMES IN ONE TURN for\n' +
+  'independent components — parallel calls fire simultaneously.\n\n' +
   'Use agent_name to route to a specialist:\n' +
   '  "Researcher" → web research, knowledge retrieval\n' +
   '  "Coder"      → implementation, debugging, refactoring\n' +
