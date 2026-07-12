@@ -1133,6 +1133,29 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/kie/usage', async (c) => {
+    try {
+      // KIE AI prepaid credit balance via REST /chat/credit. Plain HTTP, no PTY.
+      // Capless balance → high-water-mark gauge. See src/infra/kie-usage.ts.
+      const { fetchKieUsage } = await import('../infra/kie-usage');
+      return c.json(await fetchKieUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'kie', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/fal/usage', async (c) => {
+    try {
+      // fal.ai account balance via REST /billing/user_details (ADMIN-key gated).
+      // Fail-softs with an actionable message until SHARED_FAL_ADMIN_KEY is added.
+      // See src/infra/fal-usage.ts.
+      const { fetchFalUsage } = await import('../infra/fal-usage');
+      return c.json(await fetchFalUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'fal', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {
