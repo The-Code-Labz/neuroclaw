@@ -88,6 +88,9 @@ import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
 import { generateVoidaiImage } from '../image/voidai-image';
 import { generateVoidaiGptImage } from '../image/voidai-gpt-image';
+import { runMediaJob } from '../infra/media-jobs';
+import { kieAdapter } from '../infra/media-adapters/kie';
+import { falAdapter } from '../infra/media-adapters/fal';
 import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
@@ -1394,6 +1397,113 @@ Requires VOIDAI_API_KEY in .env.`,
         operation,
         urls: delivered,
         usage: result.usage,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'kie_image',
+    description: `Generate an image via KIE AI's async media job API (default model google/nano-banana) and display it inline in chat.
+
+Submits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). Params: aspect_ratio (default "1:1"), output_format (png/jpeg), model (KIE media model id — e.g. "google/nano-banana-pro", "bytedance/seedream-v5"). Access to KIE's premium model catalog at 30-80% below official APIs.
+
+Requires SHARED_KIE_API_KEY in the broker.`,
+    schema: S.kieImageSchema,
+    shape:  S.kieImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
+
+      const model = args.model?.trim() || config.kie.imageModel;
+      const input: Record<string, unknown> = {
+        prompt,
+        aspect_ratio:  args.aspect_ratio?.trim() || '1:1',
+        output_format: args.output_format || 'png',
+      };
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(kieAdapter, model, input, { apiKey: config.kie.apiKey, kind: 'image', timeoutMs: 120_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      // 🔒 bytes-only: the primitive returns downloaded base64, never a KIE URL.
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'kie_image', prompt, model: result.model },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `kie_image ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'KIE produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        urls: delivered,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'fal_image',
+    description: `Generate an image via fal.ai's async media queue (default model fal-ai/flux/schnell) and display it inline in chat.
+
+Submits a queue job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). Params: image_size (e.g. "square_hd", "landscape_16_9"), num_images (default 1), model (fal model id — e.g. "fal-ai/flux/dev", "fal-ai/nano-banana-2"). Fast, cheap FLUX/Nano-Banana generation.
+
+Requires SHARED_FAL_API_KEY in the broker.`,
+    schema: S.falImageSchema,
+    shape:  S.falImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
+
+      const model = args.model?.trim() || config.fal.imageModel;
+      const input: Record<string, unknown> = { prompt, num_images: args.num_images ?? 1 };
+      if (args.image_size?.trim()) input.image_size = args.image_size.trim();
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(falAdapter, model, input, { apiKey: config.fal.apiKey, kind: 'image', timeoutMs: 120_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      // 🔒 bytes-only: the primitive returns downloaded base64, never a fal URL.
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'fal_image', prompt, model: result.model },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `fal_image ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'fal produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        urls: delivered,
         instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
       };
     },

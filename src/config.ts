@@ -381,6 +381,26 @@ export const config = {
       enabled: !!(process.env.ABACUS_API_KEY?.trim()),
     };
   },
+  // KIE AI — async media job API (Surface B). Key resolved from the broker
+  // (SHARED_KIE_API_KEY → KIE_API_KEY) at boot; never written to .env.
+  get kie() {
+    return {
+      apiKey:      process.env.KIE_API_KEY?.trim() ?? '',
+      baseURL:     process.env.KIE_BASE_URL?.trim() || 'https://api.kie.ai/api/v1',
+      imageModel:  process.env.KIE_IMAGE_MODEL?.trim() || 'google/nano-banana',
+      enabled:     !!(process.env.KIE_API_KEY?.trim()),
+    };
+  },
+  // fal — async media queue (queue.fal.run). Auth is `Key <k>`, not Bearer.
+  // Key resolved from the broker (SHARED_FAL_API_KEY → FAL_API_KEY) at boot.
+  get fal() {
+    return {
+      apiKey:      process.env.FAL_API_KEY?.trim() ?? '',
+      baseURL:     process.env.FAL_BASE_URL?.trim() || 'https://queue.fal.run',
+      imageModel:  process.env.FAL_IMAGE_MODEL?.trim() || 'fal-ai/flux/schnell',
+      enabled:     !!(process.env.FAL_API_KEY?.trim()),
+    };
+  },
   get omniroute() {
     // Self-hosted OpenAI-compatible gateway (200+ upstream providers, auto-fallback,
     // RTK/Caveman compression). Local service like Ollama: key is OPTIONAL (the
