@@ -1424,6 +1424,23 @@ function runMigrations(database: Database.Database): void {
     logger.warn('migration: task_source backfill failed', { error: (err as Error).message });
   }
 
+  // spec: task-attribution-sentinel — sync assignee to the real doer for legacy
+  // rows where an agent is assigned but the label is still the default 'User'.
+  // No marker needed: all four producer write-sites now sync assignee to agent_id,
+  // so "agent_id set AND assignee='User'" is unreproducible going forward — the
+  // WHERE clause is self-limiting to legacy rows on every boot.
+  try {
+    database.prepare(`
+      UPDATE tasks
+      SET assignee = (SELECT name FROM agents WHERE agents.id = tasks.agent_id)
+      WHERE agent_id IS NOT NULL
+        AND (assignee IS NULL OR assignee = 'User')
+        AND EXISTS (SELECT 1 FROM agents WHERE agents.id = tasks.agent_id)
+    `).run();
+  } catch (err) {
+    logger.warn('migration: assignee attribution backfill failed', { error: (err as Error).message });
+  }
+
   // v2.x → v3.x: extend job_queue CHECK to include the newer job types.
   // Guard checks for 'maintenance' (last type added) so any DB still on the
   // older 3- or 4-type CHECK gets re-migrated. Previously this guard only
@@ -4808,6 +4825,11 @@ export interface AgentTaskPayload {
   agentName:       string;
   taskTitle:       string;
   taskDescription: string;
+  /** L3 same-agent retry: force a brand-new work session instead of resuming the
+   *  task's existing agent_task session. Prevents a late-waking zombie run and the
+   *  retry (which share agent_id, so stillOwner() passes for both) from interleaving
+   *  writes into one shared conversation. Worst case degrades to a duplicate row. */
+  freshSession?:   boolean;
 }
 
 export interface TtsPayload {

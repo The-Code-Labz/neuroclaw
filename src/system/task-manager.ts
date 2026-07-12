@@ -104,6 +104,14 @@ export async function createTask(
   const resolvedAgentId = opts.agentId ?? await autoAssign(title, opts.description);
   const projectId       = opts.project_id ?? getDefaultProject().id;
 
+  // L1 — attribution sync at source. Precedence:
+  //   1. explicit caller-provided assignee (respects non-agent owners like "AI IDE Agent")
+  //   2. resolved agent's name (the real doer) — keeps card/table/monitors in agreement
+  //   3. "User" only when genuinely unassigned
+  const explicitAssignee = opts.assignee?.trim();
+  const resolvedAssignee = explicitAssignee
+    || (resolvedAgentId ? (getAgentById(resolvedAgentId)?.name ?? 'User') : 'User');
+
   const id = randomUUID();
   const db = getDb();
   db.prepare(`
@@ -122,7 +130,7 @@ export async function createTask(
     priority,
     projectId,
     opts.parent_task_id ?? null,
-    opts.assignee?.trim() || 'User',
+    resolvedAssignee,
     opts.task_order ?? 0,
     opts.feature ?? null,
     JSON.stringify(opts.sources       ?? []),

@@ -44,7 +44,7 @@ async function recoverOrphanedTasks(): Promise<void> {
 
   for (const task of orphaned) {
     try {
-      updateTask(task.id, { status: 'todo', agent_id: null });
+      updateTask(task.id, { status: 'todo', agent_id: null, assignee: 'User' });
       logHive('orphaned_doing_task_requeued', `task-watchdog: Task "${task.title}" reset to todo — agent ${task.previous_agent_id} is inactive/deleted`, undefined, { taskId: task.id, previousAgentId: task.previous_agent_id, source: 'watchdog' });
       logger.info(`task-watchdog: orphaned task "${task.title}" (${task.id}) reset — previous agent ${task.previous_agent_id}`);
     } catch (err) {

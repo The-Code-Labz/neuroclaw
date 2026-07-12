@@ -2375,14 +2375,22 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   app.post('/api/tasks', async (c) => {
-    let body: { title?: string; description?: string; agent_id?: string; priority?: number; session_id?: string };
+    let body: { title?: string; description?: string; agent_id?: string; priority?: number; session_id?: string; assignee?: string };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     const title = (body.title ?? '').trim();
     if (!title) return c.json({ error: 'title is required' }, 400);
 
-    // createTask is now async (may call classifier for auto-assign)
-    const task = await createTask(title, body.description?.trim(), body.session_id, body.agent_id, body.priority);
+    // createTask is now async (may call classifier for auto-assign). Use the options
+    // form so an explicit assignee from the New Task modal actually sticks (the old
+    // positional call dropped it — the modal field never worked).
+    const task = await createTask(title, {
+      description: body.description?.trim(),
+      sessionId:   body.session_id,
+      agentId:     body.agent_id,
+      priority:    body.priority,
+      assignee:    body.assignee?.trim() || undefined,
+    });
     return c.json(task, 201);
   });
 

@@ -100,6 +100,7 @@ export type HiveAction =
   | 'task_monitor_alert'
   | 'sentinel_check_in'
   | 'sentinel_reassign'
+  | 'sentinel_same_agent_retry'
   | 'sentinel_blocked'
   | 'archivist_extracted'
   | 'agent_thought'
