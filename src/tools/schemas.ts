@@ -435,6 +435,7 @@ export const manageTaskShape = {
   feature:       z.string().optional().describe('Free-text feature label that cuts across projects (e.g. "auth", "billing").'),
   sources:       z.unknown().optional().describe('JSON array of citations. Each entry typically {url, title, relevance}. Hooks NeuroVault retrievals onto the task.'),
   code_examples: z.unknown().optional().describe('JSON array of code snippet references. Each entry typically {file, line, summary}.'),
+  verification_mode: z.enum(['reconcile', 'review']).optional().describe("Dispatcher-only discriminator for the deterministic reconcile gate. 'reconcile' asserts main HEAD moved during the task; 'review' bypasses that assertion because a review is supposed to leave main untouched. Ignored on update — a task cannot mutate its own mode."),
   hard:          z.boolean().optional().describe('On delete: when true, permanently remove. Default false (archive).'),
 };
 export const manageTaskSchema = z.object(manageTaskShape);

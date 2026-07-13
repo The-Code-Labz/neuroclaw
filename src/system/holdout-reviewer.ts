@@ -48,6 +48,19 @@ function mainHead(): { iso: string; sha: string } | null {
  *  Returns null to proceed to the normal review path. */
 function verifyReconcileClaim(task: AppTask): AggregateVerdict | null {
   if (!isReconcileTask(task)) return null;
+
+  // A review-only task is *supposed* to leave main untouched. The dispatcher
+  // sets verification_mode='review' at creation; this bypasses the HEAD-moved
+  // assertion while keeping all other integrity checks.
+  if (task.verification_mode === 'review') {
+    logger.info('holdout: reconcile regex matched but verification_mode=review — skipping HEAD-moved gate', {
+      taskId: task.id,
+    });
+    return null;
+  }
+
+  // Fail-closed: unknown/absent mode on a reconcile-matched task is treated as
+  // 'reconcile' and still asserts main HEAD advanced during the task's life.
   const head = mainHead();
   if (!head) return null; // can't verify → don't block (fail-open on tooling error)
   const createdAt = Date.parse(task.created_at);

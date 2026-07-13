@@ -734,6 +734,42 @@
     ],
     "additionalProperties": false
   },
+  "fal_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate."
+      },
+      "image_size": {
+        "description": "fal image_size, e.g. \"square_hd\", \"landscape_16_9\", \"portrait_4_3\". Model-dependent.",
+        "type": "string"
+      },
+      "num_images": {
+        "description": "How many images to generate. Default 1.",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      },
+      "model": {
+        "description": "fal model id. Default \"fal-ai/flux/schnell\". Others: \"fal-ai/flux/dev\", \"fal-ai/nano-banana-2\", etc.",
+        "type": "string"
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
   "fetch_archive_bytes": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1387,6 +1423,44 @@
     ],
     "additionalProperties": false
   },
+  "kie_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate."
+      },
+      "aspect_ratio": {
+        "description": "Aspect ratio, e.g. \"1:1\", \"16:9\", \"3:4\". Default \"1:1\".",
+        "type": "string"
+      },
+      "output_format": {
+        "description": "Output format. Default \"png\".",
+        "type": "string",
+        "enum": [
+          "png",
+          "jpeg"
+        ]
+      },
+      "model": {
+        "description": "KIE media model id. Default \"google/nano-banana\". Others: \"bytedance/seedream-v5\", \"google/nano-banana-pro\", etc.",
+        "type": "string"
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
   "list_agents": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1786,6 +1860,14 @@
       },
       "code_examples": {
         "description": "JSON array of code snippet references. Each entry typically {file, line, summary}."
+      },
+      "verification_mode": {
+        "description": "Dispatcher-only discriminator for the deterministic reconcile gate. 'reconcile' asserts main HEAD moved during the task; 'review' bypasses that assertion because a review is supposed to leave main untouched. Ignored on update — a task cannot mutate its own mode.",
+        "type": "string",
+        "enum": [
+          "reconcile",
+          "review"
+        ]
       },
       "hard": {
         "description": "On delete: when true, permanently remove. Default false (archive).",
@@ -2388,6 +2470,10 @@
       },
       "allow_bash": {
         "description": "Set true to route this sub-agent through the shell-capable executor (supports git, npm, file writes). Off by default — sub-agents use Kimi K2.6/MiniMax and return output as text.",
+        "type": "boolean"
+      },
+      "allow_composio": {
+        "description": "Set true to let this sub-agent call Composio tools (COMPOSIO_*) for READ/lookup/pagination work — e.g. driving a multi-page YouTube/Gmail/Notion list loop without burning the parent context. Off by default. Blast-radius note: this blesses the whole Composio surface for the spawn, so keep destructive actions (delete/send) on the parent for human review and scope the sub-agent task to fetch-only.",
         "type": "boolean"
       },
       "kind": {

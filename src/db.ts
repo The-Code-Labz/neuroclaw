@@ -1858,6 +1858,21 @@ function runMigrations(database: Database.Database): void {
   } catch (err) {
     logger.warn('tasks status-extension migration skipped', { err: String(err) });
   }
+  // spec: review-vs-reconcile-gate-fix — deterministic gate discriminator.
+  // Set-once-at-creation by the dispatcher. 'reconcile' asserts main HEAD moved;
+  // 'review' bypasses that assertion because a review is supposed to leave main
+  // untouched. NULL/absent keeps the existing outer regex gate behavior.
+  try {
+    const hasVerificationMode = (database.prepare(
+      "SELECT COUNT(*) as c FROM pragma_table_info('tasks') WHERE name='verification_mode'"
+    ).get() as { c: number }).c;
+    if (!hasVerificationMode) {
+      database.exec(`ALTER TABLE tasks ADD COLUMN verification_mode TEXT CHECK(verification_mode IS NULL OR verification_mode IN ('reconcile','review'));`);
+      logger.info('Tasks migration: added verification_mode discriminator');
+    }
+  } catch (err) {
+    logger.warn('tasks verification_mode migration skipped', { err: String(err) });
+  }
 }
 
 function migrateDeprecatedProviders(database: Database.Database): void {
