@@ -70,6 +70,29 @@ const connectionState = () => {
   return { tone: 'green', label: 'connected' };
 };
 
+const getDashboardToken = () => {
+  try {
+    return new URLSearchParams(location.search).get('token')
+      || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
+      || '';
+  } catch { return ''; }
+};
+
+const VersionSwitch = () => {
+  const token = getDashboardToken();
+  const isV4 = location.pathname.startsWith('/dashboard-v4');
+  const href = isV4
+    ? (token ? `/dashboard?token=${encodeURIComponent(token)}` : '/dashboard')
+    : (token ? `/dashboard-v4?token=${encodeURIComponent(token)}` : '/dashboard-v4');
+  const label = isV4 ? 'v4 → v3' : 'v3 → v4';
+  return (
+    <a href={href} className="nc-btn version-switch" title={`Switch to ${isV4 ? 'v3' : 'v4'} dashboard`}>
+      <Icon name={isV4 ? 'arrow-left' : 'arrow-right'} size={14} style={{ color: 'var(--icon-default)' }} />
+      <span className="mono" style={{ fontSize: 10, fontWeight: 700, letterSpacing: '0.06em' }}>{label}</span>
+    </a>
+  );
+};
+
 const RestartButton = ({ iconOnly = false }) => {
   const [state, setState] = React.useState('idle');
 
@@ -149,7 +172,7 @@ const Sidebar = ({ active, setActive, collapsed, setCollapsed }) => {
             )}
             {g.items.map(it => (
               <a key={it.id}
-                 href={'/dashboard#' + it.id}
+                 href={'/dashboard-v4#' + it.id}
                  className={(active === it.id ? 'active ' : '') + (it.soon ? 'disabled ' : '')}
                  onClick={(e) => {
                    if (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0) return;
@@ -346,6 +369,8 @@ const TopBar = ({ activeLabel, onCmd }) => {
 
       <NotificationBell />
 
+      <VersionSwitch />
+
       <button onClick={onCmd} className="nc-btn topbar-search" style={{ minWidth: 'auto', justifyContent: 'center', background: 'var(--surface-1)', gap: 10, padding: '9px 16px', minHeight: 42 }}>
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
           <Icon name="search" size={18} style={{ color: 'var(--icon-default)' }} />
@@ -488,7 +513,7 @@ const SubTabs = ({ pageId, tabs }) => {
 
   const go = (id) => {
     setActive(id);
-    history.pushState(null, '', '/dashboard#' + pageId + '/' + id);
+    history.pushState(null, '', '/dashboard-v4#' + pageId + '/' + id);
     window.dispatchEvent(new Event('nc-subtab-changed'));
   };
 

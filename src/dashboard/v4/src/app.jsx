@@ -15,7 +15,7 @@ const MobileBottomNav = ({ active, setActive }) => {
       <div className="mobile-bottom-nav-inner">
         {quickNavItems.map(item => (
           <a key={item.id}
-             href={`/dashboard#${item.id}`}
+             href={`/dashboard-v4#${item.id}`}
              className={active === item.id ? 'active' : ''}
              onClick={e => { e.preventDefault(); setActive(item.id); }}>
             <Icon name={item.icon} size={20} />
@@ -62,9 +62,9 @@ const PAGES = {
   tasks:       { label: 'Mission Control', cmp: lazyPage(() => import('../../v2/src/page-tasks-hub.jsx'),    'TasksHub')    },
   memory:      { label: 'Memory',          cmp: lazyPage(() => import('./page-memory-hub.jsx'),             'MemoryHub')   },
   connect:     { label: 'Connect',         cmp: lazyPage(() => import('../../v2/src/page-connect-hub.jsx'),  'ConnectHub')  },
-  security:    { label: 'Security',        cmp: lazyPage(() => import('../../v2/src/page-security.jsx'),     'Security')    },
+  security:    { label: 'Security',        cmp: lazyPage(() => import('./page-security-hub.jsx'),           'Security')    },
   observability: { label: 'Observability', cmp: lazyPage(() => import('../../v2/src/page-observability.jsx'), 'Observability') },
-  settings:    { label: 'Settings',        cmp: lazyPage(() => import('../../v2/src/page-settings.jsx'),     'Settings')    },
+  settings:    { label: 'Settings',        cmp: lazyPage(() => import('./page-settings.jsx'),               'Settings')    },
   docs:        { label: 'Docs',            cmp: lazyPage(() => import('../../v2/src/page-docs.jsx'),         'Docs')        },
 };
 
@@ -148,7 +148,7 @@ const resolvePage = () => {
   if (!raw) return null;
   let page = raw.split('/')[0];
   if (REDIRECTS[page]) {
-    history.replaceState(null, '', '/dashboard#' + REDIRECTS[page]);
+    history.replaceState(null, '', '/dashboard-v4#' + REDIRECTS[page]);
     page = REDIRECTS[page].split('/')[0];
   }
   return PAGES[page] ? page : null;
@@ -176,7 +176,7 @@ const App = () => {
   const [active, setActiveState] = React.useState(initialPage);
   const setActive = React.useCallback((page) => {
     setActiveState(page);
-    history.pushState(null, '', '/dashboard#' + page);
+    history.pushState(null, '', '/dashboard-v4#' + page);
   }, []);
 
   const getInitialCollapsed = () => window.innerWidth < 1024;
@@ -212,7 +212,7 @@ const App = () => {
       if (e?.detail?.page) {
         const page = e.detail.page;
         if (REDIRECTS[page]) {
-          history.pushState(null, '', '/dashboard#' + REDIRECTS[page]);
+          history.pushState(null, '', '/dashboard-v4#' + REDIRECTS[page]);
           setActiveState(REDIRECTS[page].split('/')[0]);
         } else { setActive(page); }
       }

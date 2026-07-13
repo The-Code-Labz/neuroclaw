@@ -464,6 +464,92 @@ const EnvEditorTab = () => {
   );
 };
 
+/* ── Themes Tab (Dashboard version + accent) ─────────────────────────────── */
+const ACCENTS = [
+  { id: 'cyan',  name: 'Cyan',  accent: '#00b7ff', accent2: '#00f5d4' },
+  { id: 'violet', name: 'Violet', accent: '#a78bfa', accent2: '#c4b5fd' },
+  { id: 'amber', name: 'Amber', accent: '#e8b341', accent2: '#fbd38d' },
+  { id: 'green', name: 'Emerald', accent: '#2dd4a7', accent2: '#6ee7b7' },
+];
+
+const ThemesTab = () => {
+  const token = (() => {
+    try {
+      return new URLSearchParams(location.search).get('token')
+        || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
+        || '';
+    } catch { return ''; }
+  })();
+  const [accent, setAccent] = React.useState(() => {
+    try { return localStorage.getItem('nc_dashboard_accent') || 'cyan'; } catch { return 'cyan'; }
+  });
+
+  const applyAccent = (id) => {
+    const cfg = ACCENTS.find(a => a.id === id) || ACCENTS[0];
+    try {
+      document.documentElement.style.setProperty('--accent', cfg.accent);
+      document.documentElement.style.setProperty('--accent-2', cfg.accent2);
+      localStorage.setItem('nc_dashboard_accent', id);
+    } catch {}
+    setAccent(id);
+  };
+
+  React.useEffect(() => {
+    const saved = ACCENTS.find(a => a.id === accent);
+    if (saved) {
+      document.documentElement.style.setProperty('--accent', saved.accent);
+      document.documentElement.style.setProperty('--accent-2', saved.accent2);
+    }
+  }, []);
+
+  return (
+    <>
+      <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
+        <div className="label-tiny neonc" style={{ marginBottom: 12 }}>Dashboard Version</div>
+        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+          <a href={token ? `/dashboard?token=${encodeURIComponent(token)}` : '/dashboard'}
+             className={`nc-btn ${location.pathname === '/dashboard' ? 'primary' : ''}`}
+             style={{ textDecoration: 'none' }}>
+            v3 — Current
+          </a>
+          <a href={token ? `/dashboard-v4?token=${encodeURIComponent(token)}` : '/dashboard-v4'}
+             className={`nc-btn ${location.pathname.startsWith('/dashboard-v4') ? 'primary' : ''}`}
+             style={{ textDecoration: 'none' }}>
+            v4 — Preview
+          </a>
+        </div>
+        <div className="mono muted" style={{ fontSize: 10, marginTop: 12 }}>
+          // v4 is the experimental redesign. Switching preserves your dashboard token.
+        </div>
+      </div>
+
+      <div className="nc-panel glow" style={{ padding: 18 }}>
+        <div className="label-tiny neonc" style={{ marginBottom: 12 }}>Accent Color</div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {ACCENTS.map(a => (
+            <button
+              key={a.id}
+              onClick={() => applyAccent(a.id)}
+              className="nc-btn"
+              style={{
+                borderColor: accent === a.id ? a.accent : 'var(--line)',
+                background: accent === a.id ? `${a.accent}22` : undefined,
+                color: accent === a.id ? '#fff' : 'var(--text-soft)',
+              }}
+            >
+              <span style={{ width: 12, height: 12, borderRadius: '50%', background: a.accent, display: 'inline-block' }} />
+              {a.name}
+            </button>
+          ))}
+        </div>
+        <div className="mono muted" style={{ fontSize: 10, marginTop: 12 }}>
+          // applies to this browser only · stored in localStorage
+        </div>
+      </div>
+    </>
+  );
+};
+
 /* ── Routing Tab ────────────────────────────────────────────────────────── */
 const RoutingTab = () => {
   const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig([
@@ -877,8 +963,8 @@ const DashboardTab = () => {
 };
 
 const Settings = () => {
-  const tabs = ['Routing','Spawn','Sub-Agents','Memory','Dream Cycle','Providers','MCP','Exec & Safety','Dashboard','Live .env'];
-  const [tab, setTab] = React.useState('Routing');
+  const tabs = ['Themes','Routing','Spawn','Sub-Agents','Memory','Dream Cycle','Providers','MCP','Exec & Safety','Dashboard','Live .env'];
+  const [tab, setTab] = React.useState('Themes');
   return (
     <div>
       <PageHeader title="Settings" subtitle="// configuration · safety · secrets" right={<>
@@ -892,6 +978,7 @@ const Settings = () => {
       </div>
 
       <div className="nc-panel glow" style={{ padding: 18 }}>
+        {tab === 'Themes'     && <ThemesTab/>}
         {tab === 'Routing'    && <RoutingTab/>}
         {tab === 'Spawn'      && <SpawnTab/>}
         {tab === 'Sub-Agents' && <SubAgentsTab/>}
