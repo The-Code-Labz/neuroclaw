@@ -14,6 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { classifyProviderError } from './provider-error';
 import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
+import { recordGiveUp } from '../system/give-up-telemetry';
 
 // Without this the SDK tries to export OpenAI tracing spans and warns/errors
 // when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
@@ -62,7 +63,8 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   // `ok: false`, both of which only the dispatch error envelopes emit.
   const abort = new AbortController();
   let gaveUp = false;
-  let failedToolCalls = 0;
+  let failedToolCalls = 0;                 // CUMULATIVE (reporting only)
+  let failStreak = 0;                      // CONSECUTIVE failure streak — resets on any clean result; drives the bail
   let lastFailedTool = '';
   let lastFailure = '';
   // Inactivity watchdog: a provider that stalls mid-generation otherwise leaves
@@ -101,16 +103,20 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   const clearAbsolute = () => { if (absTimer) { clearTimeout(absTimer); absTimer = undefined; } };
   const onToolResult = (name: string, result: string) => {
     let parsed: unknown;
-    try { parsed = JSON.parse(result); } catch { return; }
-    if (!parsed || typeof parsed !== 'object') return;
+    // Non-JSON result = a tool that ran and returned plain text → progress, wipe streak.
+    try { parsed = JSON.parse(result); } catch { failStreak = 0; return; }
+    if (!parsed || typeof parsed !== 'object') { failStreak = 0; return; }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const p = parsed as any;
-    if (!p.error && p.ok !== false) return;
-    failedToolCalls++;
+    // Clean result (no error envelope) = real progress → reset the streak. The
+    // give-up means "it KEEPS failing" — a CONSECUTIVE notion, not a running total.
+    if (!p.error && p.ok !== false) { failStreak = 0; return; }
+    failedToolCalls++;                       // cumulative (reporting)
+    failStreak++;                            // consecutive (drives bail)
     lastFailedTool = name;
     lastFailure = String(p.error ?? '').slice(0, 600);
     const cap = config.openaiAgents.maxFailedToolCalls;
-    if (!gaveUp && cap > 0 && failedToolCalls >= cap) {
+    if (!gaveUp && cap > 0 && failStreak >= cap) {
       gaveUp = true;
       abort.abort();
     }
@@ -126,6 +132,17 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     if (gaveUp) {
       logger.warn('openai-agents-backbone: gave up early after failed tool calls', {
         agent: opts.agentName, failedToolCalls, lastFailedTool, toolCalls,
+      });
+      // Structured telemetry → async give-up pattern detector (fail-safe).
+      recordGiveUp({
+        plane:      'backbone',
+        kind:       'failures',
+        agentName:  opts.agentName ?? null,
+        model:      opts.model,
+        cmd:        lastFailedTool || null,
+        count:      failedToolCalls,
+        failStreak,
+        output:     lastFailure,
       });
       note = `\n\n---\n🛑 **Stopping early to report back.**\n\n` +
         `A step kept failing — ${failedToolCalls} failed tool calls this turn` +

@@ -283,7 +283,10 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     `SELECT t.session_id AS session_id, s.source AS source
      FROM tasks t LEFT JOIN sessions s ON s.id = t.session_id WHERE t.id = ?`,
   ).get(payload.taskId) as { session_id: string | null; source: string | null } | undefined;
-  const sessionId = (existing?.session_id && existing.source === 'agent_task')
+  // freshSession (L3 same-agent retry) forces a new session so a zombie run of the
+  // same agent can't interleave into the resumed conversation (stillOwner() can't
+  // distinguish them — same agent_id). Otherwise resume the dedicated work session.
+  const sessionId = (!payload.freshSession && existing?.session_id && existing.source === 'agent_task')
     ? existing.session_id
     : createSession(payload.agentId, `Task: ${payload.taskTitle.slice(0, 60)}`, 'agent_task');
   // Link the work session to the task so the holdout reviewer (buildArtifact in

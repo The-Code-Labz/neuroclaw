@@ -232,7 +232,9 @@ async function drive(): Promise<void> {
       // dispatched here often have a null agent_id (assignee was free text like
       // "User"), so without this the result write is silently skipped and the
       // task gets stranded in 'doing'.
-      if (next.agent_id !== agent.id) updateTask(next.id, { agent_id: agent.id });
+      // Write-site #3 — sync assignee alongside agent_id so the card/monitors
+      // don't strand a stale "User" label on a task we just took ownership of.
+      if (next.agent_id !== agent.id) updateTask(next.id, { agent_id: agent.id, assignee: agent.name });
       enqueueJob('agent_task', {
         taskId:          next.id,
         agentId:         agent.id,

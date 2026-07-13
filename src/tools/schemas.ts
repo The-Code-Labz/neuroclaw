@@ -742,6 +742,28 @@ export const voidaiImageShape = {
 };
 export const voidaiImageSchema = z.object(voidaiImageShape);
 
+// ── KIE AI media-job image tool (async: submit→poll→download bytes) ──────────
+export const kieImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "3:4". Default "1:1".'),
+  output_format:z.enum(['png', 'jpeg']).optional().describe('Output format. Default "png".'),
+  model:        z.string().optional().describe('KIE media model id. Default "google/nano-banana". Others: "bytedance/seedream-v5", "google/nano-banana-pro", etc.'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const kieImageSchema = z.object(kieImageShape);
+
+// ── fal media-queue image tool (async: submit→poll→download bytes) ───────────
+export const falImageShape = {
+  prompt:      z.string().describe('Text describing the image to generate.'),
+  image_size:  z.string().optional().describe('fal image_size, e.g. "square_hd", "landscape_16_9", "portrait_4_3". Model-dependent.'),
+  num_images:  z.number().int().optional().describe('How many images to generate. Default 1.'),
+  model:       z.string().optional().describe('fal model id. Default "fal-ai/flux/schnell". Others: "fal-ai/flux/dev", "fal-ai/nano-banana-2", etc.'),
+  alt:         z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:     z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const falImageSchema = z.object(falImageShape);
+
 // ── VoidAI gpt-image (OpenAI Images API) image tool ─────────────────────────
 export const voidaiGptImageShape = {
   prompt:      z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),

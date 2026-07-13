@@ -53,6 +53,15 @@ import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
 import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
 import { logHive } from '../system/hive-mind';
+import { classifyComplexity } from '../system/model-triage';
+import {
+  startHandoffRecord,
+  touchHandoffHeartbeat,
+  completeHandoffRecord,
+  failHandoffRecord,
+  findRunningHandoffByTargetSession,
+  type HandoffCallContext,
+} from '../system/handoff-recovery';
 import { runSubAgentAsync } from '../system/sub-agent-runner';
 import { type TaskNotifyPolicy } from '../system/task-notify-policy';
 import {
@@ -87,6 +96,9 @@ import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
 import { generateVoidaiImage } from '../image/voidai-image';
 import { generateVoidaiGptImage } from '../image/voidai-gpt-image';
+import { runMediaJob } from '../infra/media-jobs';
+import { kieAdapter } from '../infra/media-adapters/kie';
+import { falAdapter } from '../infra/media-adapters/fal';
 import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
@@ -114,6 +126,11 @@ export interface ToolDef<Schema extends z.ZodType = z.ZodType<any, any>> {
    *  call_tool. Keep the core set small — every core tool costs tokens on
    *  every single request. */
   core?: boolean;
+  /** Coarse output class for the token-optimization layer. 'retrieval' results
+   *  (memory, KB, RAG, uploads, vision) are NEVER compressed — their output is
+   *  signal, not noise. Omit for ordinary tools; the compression middleware
+   *  treats undefined as compressible (unless the name is on the exempt set). */
+  category?: 'retrieval' | 'action' | 'compute';
 }
 
 const ALLOW: GateResult = { allowed: true };
@@ -322,24 +339,63 @@ async function runAgentTurn(
   sessionLabel: string,
   runId?: string | null,
   source: string = 'unknown',
+  sessionId?: string,
+  handoffCtx?: HandoffCallContext,
 ): Promise<{ sessionId: string; response: string }> {
   const { chatStream } = await import('../agent/alfred');
-  const sessId = createSession(recipient.id, sessionLabel, source);
+  // Reuse a pre-created session when the caller stamped one (e.g. execute_now's
+  // dedicated execution session, needed for L2 liveness correlation); otherwise
+  // create a fresh one as before.
+  const sessId = sessionId ?? createSession(recipient.id, sessionLabel, source);
+
+  const handoffId = handoffCtx
+    ? startHandoffRecord({ ...handoffCtx, targetAgentId: recipient.id, targetSessionId: sessId, message })
+    : null;
+
+  let heartbeat: NodeJS.Timeout | null = null;
+  if (handoffId) {
+    heartbeat = setInterval(() => {
+      try { touchHandoffHeartbeat(handoffId); } catch { /* best-effort */ }
+    }, 20_000);
+    if (typeof (heartbeat as { unref?: () => void }).unref === 'function') {
+      (heartbeat as unknown as { unref: () => void }).unref();
+    }
+  }
+
   let response = '';
-  await chatStream(
-    message,
-    sessId,
-    (c) => { response += c; },
-    recipient.system_prompt ?? '',
-    recipient.id,
-    undefined,
-    undefined,
-    undefined,
-    runId ?? undefined,
-  );
-  // chatStream already saves both the user and assistant messages internally;
-  // a second saveMessage here would double-write every agent-to-agent response.
-  return { sessionId: sessId, response };
+  try {
+    await chatStream(
+      message,
+      sessId,
+      (c) => { response += c; },
+      recipient.system_prompt ?? '',
+      recipient.id,
+      undefined,
+      undefined,
+      undefined,
+      runId ?? undefined,
+    );
+
+    // Some provider planes persist the assistant turn to the session but do not
+    // feed the streamed accumulator. Mirror the agent_task safety net: if the
+    // accumulator is empty, recover the actual output from the session.
+    if (!response.trim()) {
+      const { getSessionMessages } = await import('../db');
+      const lastAssistant = getSessionMessages(sessId).reverse().find(m => m.role === 'assistant');
+      if (lastAssistant?.content?.trim()) {
+        response = lastAssistant.content;
+      }
+    }
+
+    if (handoffId) completeHandoffRecord(handoffId, response);
+    return { sessionId: sessId, response };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (handoffId) failHandoffRecord(handoffId, errMsg);
+    throw err;
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+  }
 }
 
 // ── Image-wrapper delivery helper ───────────────────────────────────────────
@@ -491,6 +547,7 @@ export const registry: ToolDef[] = [
   // ── memory / vault ───────────────────────────────────────────────────────
   {
     name:            'search_memory',
+    category:        'retrieval',
     core:            true,
     externalSurface: true,
     description: 'Search across memory_index + NeuroVault. Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
@@ -803,6 +860,7 @@ export const registry: ToolDef[] = [
   // ── knowledge base (Supabase RAG) ────────────────────────────────────────
   {
     name:        'search_knowledge_base',
+    category:    'retrieval',
     core:        true,
     externalSurface: true,
     description: 'Semantic search over the crawled documentation knowledge base. Use BEFORE answering questions about external libraries/docs the team has indexed.',
@@ -873,7 +931,23 @@ export const registry: ToolDef[] = [
       logHive('agent_message_sent', `registry: ${senderName} → ${recipient.name}: "${args.message.slice(0, 60)}"`, sender?.id, { toAgentId: recipient.id, preview: args.message.slice(0, 80) });
 
       try {
-        const { sessionId, response } = await runAgentTurn(fullMessage, recipient, `Comms: ${senderName} → ${recipient.name}`, ctx.runId, 'comms');
+        const parentHandoff = ctx.sessionId ? findRunningHandoffByTargetSession(ctx.sessionId) : null;
+        const { sessionId, response } = await runAgentTurn(
+          fullMessage,
+          recipient,
+          `Comms: ${senderName} → ${recipient.name}`,
+          ctx.runId,
+          'comms',
+          undefined,
+          {
+            callerSessionId: ctx.sessionId ?? null,
+            callerAgentId: ctx.agentId ?? null,
+            callerRunId: ctx.runId ?? null,
+            source: 'message_agent',
+            agentMessageId: msgRecord?.id ?? null,
+            parentHandoffId: parentHandoff?.id ?? null,
+          },
+        );
         if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded');
         return { ok: true, from: recipient.name, response, sessionId };
       } catch (err) {
@@ -1398,6 +1472,117 @@ Requires VOIDAI_API_KEY in .env.`,
     },
   },
   {
+    name:        'kie_image',
+    description: `Generate an image via KIE AI's async media job API (default model google/nano-banana) and display it inline in chat.
+
+Submits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). Params: aspect_ratio (default "1:1"), output_format (png/jpeg), model (KIE media model id — e.g. "google/nano-banana-pro", "bytedance/seedream-v5"). Access to KIE's premium model catalog at 30-80% below official APIs.
+
+Requires SHARED_KIE_API_KEY in the broker.`,
+    schema: S.kieImageSchema,
+    shape:  S.kieImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
+
+      const model = args.model?.trim() || config.kie.imageModel;
+      const input: Record<string, unknown> = {
+        prompt,
+        aspect_ratio:  args.aspect_ratio?.trim() || '1:1',
+        output_format: args.output_format || 'png',
+      };
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(kieAdapter, model, input, { apiKey: config.kie.apiKey, kind: 'image', timeoutMs: 120_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      // 🔒 bytes-only: the primitive returns downloaded base64, never a KIE URL.
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          // NOTE: model-tagging in the gallery deferred until the archive-model-tracking
+          // feature (image-archive.ts `model` field) lands on main. Re-add `model: result.model` then.
+          { source: 'kie_image', prompt },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `kie_image ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'KIE produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        urls: delivered,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'fal_image',
+    description: `Generate an image via fal.ai's async media queue (default model fal-ai/flux/schnell) and display it inline in chat.
+
+Submits a queue job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). Params: image_size (e.g. "square_hd", "landscape_16_9"), num_images (default 1), model (fal model id — e.g. "fal-ai/flux/dev", "fal-ai/nano-banana-2"). Fast, cheap FLUX/Nano-Banana generation.
+
+Requires SHARED_FAL_API_KEY in the broker.`,
+    schema: S.falImageSchema,
+    shape:  S.falImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
+
+      const model = args.model?.trim() || config.fal.imageModel;
+      const input: Record<string, unknown> = { prompt, num_images: args.num_images ?? 1 };
+      if (args.image_size?.trim()) input.image_size = args.image_size.trim();
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(falAdapter, model, input, { apiKey: config.fal.apiKey, kind: 'image', timeoutMs: 120_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      // 🔒 bytes-only: the primitive returns downloaded base64, never a fal URL.
+      const delivered: string[] = [];
+      for (const item of result.items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          // NOTE: model-tagging in the gallery deferred until the archive-model-tracking
+          // feature (image-archive.ts `model` field) lands on main. Re-add `model: result.model` then.
+          { source: 'fal_image', prompt },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `fal_image ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'fal produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model: result.model,
+        urls: delivered,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
     name:        'voidai_gpt_image',
     description: `Generate or edit an image via VoidAI's direct API using OpenAI's gpt-image models (default gpt-image-2) and display it inline in chat.
 
@@ -1662,10 +1847,31 @@ Requires ABACUS_API_KEY in .env.`,
       taskEvents.emit('task_created', { taskId: task.id, title: task.title, toName: recipient.name, fromName: senderName, status: task.status });
 
       if (args.execute_now) {
-        updateTask(task.id, { status: 'doing' });
+        // Create a dedicated execution session for this task so liveness (L2)
+        // correlates the task with the run it actually executes in, not the
+        // caller's session. This closes the false-DEAD gap where L2 could match
+        // the wrong session, and gives the holdout reviewer the real work session.
+        const execSessionId = createSession(recipient.id, `Task: ${args.title.slice(0, 50)}`, 'agent_task');
+        updateTask(task.id, { status: 'doing', session_id: execSessionId });
         try {
           const taskMsg = args.description ? `${args.title}\n\n${args.description}` : args.title;
-          const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId, 'agent_task');
+          const parentHandoff = ctx.sessionId ? findRunningHandoffByTargetSession(ctx.sessionId) : null;
+          const { response } = await runAgentTurn(
+            taskMsg,
+            recipient,
+            `Task: ${args.title.slice(0, 50)}`,
+            ctx.runId,
+            'agent_task',
+            execSessionId,
+            {
+              callerSessionId: ctx.sessionId ?? null,
+              callerAgentId: ctx.agentId ?? null,
+              callerRunId: ctx.runId ?? null,
+              source: 'execute_now',
+              taskId: task.id,
+              parentHandoffId: parentHandoff?.id ?? null,
+            },
+          );
           // No agent_messages record exists for assign_task_to_agent — result is
           // returned directly to the caller; do NOT call updateAgentMessageResponse
           // here because task.id will never match any agent_messages row.
@@ -1948,6 +2154,7 @@ Requires ABACUS_API_KEY in .env.`,
   // ── Session uploads (files the user sent from Discord / web GUI) ──────────
   {
     name:        'list_uploads',
+    category:    'retrieval',
     core:        true,
     description: 'List every file the user uploaded in this session (documents, images, audio, video, or other) — id, name, type, size, on-disk path, and any processing already done (parsed/transcribed/described). Use get_upload to open one, analyze_image to look at a picture, or get_attachment_parsed for a pre-parsed document.',
     schema:      S.listUploadsSchema,
@@ -1977,6 +2184,7 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'analyze_image',
+    category:    'retrieval',
     core:        true,
     description: 'Look at an uploaded image and describe it. Pass an image upload id from list_uploads and an optional question to focus on. Returns a text description from the vision model and caches it on the upload.',
     schema:      S.analyzeImageSchema,
@@ -3353,6 +3561,38 @@ Requires ABACUS_API_KEY in .env.`,
           }
         }
       }
+      // Spawn-triviality telemetry (advisory only — never blocks the spawn).
+      // The decision to delegate is prompt-driven and biased hard toward
+      // spawning; there is no code throttle counterbalancing it. This scores
+      // the task with the same classifier the model-tier triage uses and logs
+      // whether the work looks trivial enough to have run inline. A cold
+      // sub-agent context forfeits the warm-context prompt-cache discount, so a
+      // 'low'-tier task with no code/multi-step signal is a candidate that
+      // likely cost more delegated than done inline. We MEASURE this before
+      // ever enforcing it — the log is the whole point.
+      try {
+        const triage = classifyComplexity(args.task);
+        const trivial =
+          triage.tier === 'low' &&
+          !triage.reasons.hasCode &&
+          !triage.reasons.multiStep &&
+          !args.kind;
+        logger.info('run_subtask: spawn triviality advisory', {
+          agentId:      ctx.agentId,
+          sessionId:    ctx.sessionId,
+          tier:         triage.tier,
+          score:        triage.score,
+          taskLength:   triage.reasons.length,
+          hasCode:      triage.reasons.hasCode,
+          multiStep:    triage.reasons.multiStep,
+          allowBash:    !!args.allow_bash,
+          explicitKind: args.kind ?? null,
+          inlineCandidate: trivial,
+          ...(trivial
+            ? { advisory: 'Task scored low-complexity with no code/multi-step signal — could likely have run inline. Delegate for context hygiene/parallelism, not for trivial work (cold sub-agent forfeits the prompt-cache discount).' }
+            : {}),
+        });
+      } catch { /* advisory only — never let telemetry break a spawn */ }
       const handle = runSubAgentAsync({
         task:                 args.task,
         context:              args.context,
@@ -3555,6 +3795,7 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'get_attachment_parsed',
+    category:    'retrieval',
     core:        true,
     description: 'Retrieve pre-parsed text from a document the user uploaded. Returns the extracted title, markdown body, and stats from the docuflow parse — no base64 involved. Only works for documents marked "✓ pre-parsed" in the system context block. If the document was not pre-parsed (docuflow was unreachable at upload time), use get_attachment instead.',
     schema:      S.getAttachmentParsedSchema,
@@ -3593,6 +3834,7 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'search_document',
+    category:    'retrieval',
     core:        true,
     description: 'Semantic search over a LARGE pre-parsed uploaded document — returns only the passages most relevant to your query instead of the whole markdown. Use this for documents flagged "use search_document" in the context block (too big to inline). For small docs, get_attachment_parsed (full markdown) is fine. Returns { ok, id, name, hits: [{ chunkIndex, content, score }] }.',
     schema:      S.searchDocumentSchema,

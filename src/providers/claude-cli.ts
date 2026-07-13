@@ -10,6 +10,7 @@ import { config as appConfig } from '../config';
 import { getAgentById } from '../db';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
+import { recordGiveUp } from '../system/give-up-telemetry';
 
 function resolveCliBinary(): string | undefined {
   const cmd = config.claude.cliCommand;
@@ -194,8 +195,9 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   let gaveUpCmd = '';
   let gaveUpCount = 0;
   let lastToolResult = '';                       // scrubbed tail of the most recent tool result
-  let failedToolCalls = 0;                        // count of is_error tool results this turn
-  let recoverableReadErrors = 0;                  // self-correcting "read-before-write" hits (kept OUT of the give-up budget)
+  let failedToolCalls = 0;                        // CUMULATIVE is_error count this turn (reporting only)
+  let recoverableReadErrors = 0;                  // self-correcting "read-before-write" hits (observability)
+  let failStreak = 0;                             // CONSECUTIVE failure streak — resets on any clean result; drives the give-up bail
   const toolSigCounts  = new Map<string, number>();
   const toolUseIdCmd   = new Map<string, string>(); // tool_use_id → command, to name a failing step
   const softTimer = config.claude.softTimeoutMs > 0
@@ -293,33 +295,36 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
           // failure (verified reliable on Bash). Count them; bail once a turn has
           // failed maxFailedToolCalls times — that's "it keeps failing".
           if (b.is_error === true) {
-            // The SDK's Edit/Write read-before-write guard is SELF-CORRECTING: the
-            // model just needs to Read the file, then re-Edit. Don't let it consume
-            // the general give-up budget (mixing it with real failures trips the
-            // 3-strike bail while the agent is one Read away from succeeding). Track
-            // it separately with a looser bound so only a truly stuck agent bails.
-            const isReadBeforeWrite = typeof txt === 'string' &&
-              /has not been read yet|Read it first before/i.test(txt);
-            if (isReadBeforeWrite) {
-              recoverableReadErrors++;
-              if (!gaveUp && config.claude.maxFailedToolCalls > 0 &&
-                  recoverableReadErrors >= config.claude.maxFailedToolCalls * 2) {
-                gaveUp = true;
-                gaveUpKind = 'failures';
-                gaveUpCount = recoverableReadErrors;
-                abort.abort();
-              }
-            } else {
-              failedToolCalls++;
-              const fc = toolUseIdCmd.get(String(b.tool_use_id));
-              if (fc) gaveUpCmd = scrubOutput(fc.slice(0, 300), scrubSecrets).scrubbed;
-              if (!gaveUp && config.claude.maxFailedToolCalls > 0 && failedToolCalls >= config.claude.maxFailedToolCalls) {
-                gaveUp = true;
-                gaveUpKind = 'failures';
-                gaveUpCount = failedToolCalls;
-                abort.abort();
-              }
+            // SELF-CORRECTING model mistakes are NOT task blockers — the model just
+            // needs to adjust and retry (Read the file again, re-emit valid JSON),
+            // so they carry HALF weight toward the streak. Covers:
+            //   • read-before-write / stale-read guard (Edit/Write)
+            //   • malformed tool input (JSON parse / InputValidationError) — the
+            //     tool never even RAN, so it can't be a real failure
+            const isSelfCorrecting = typeof txt === 'string' && (
+              /has not been read yet|Read it first before|has been modified since read|Read it again/i.test(txt) ||
+              /could not be parsed as JSON|InputValidationError|InputValidation/i.test(txt)
+            );
+            failedToolCalls++;                                 // cumulative (reporting)
+            if (isSelfCorrecting) recoverableReadErrors++;     // observability
+            // CONSECUTIVE streak drives the bail: a real failure counts full, a
+            // self-correcting mistake counts half (needs ~2x to trip). Any clean
+            // result below wipes it — so only a genuine unbroken run of failures,
+            // not scattered benign errors across a productive turn, gives up.
+            failStreak += isSelfCorrecting ? 0.5 : 1;
+            const fc = toolUseIdCmd.get(String(b.tool_use_id));
+            if (fc) gaveUpCmd = scrubOutput(fc.slice(0, 300), scrubSecrets).scrubbed;
+            if (!gaveUp && config.claude.maxFailedToolCalls > 0 && failStreak >= config.claude.maxFailedToolCalls) {
+              gaveUp = true;
+              gaveUpKind = 'failures';
+              gaveUpCount = failedToolCalls;
+              abort.abort();
             }
+          } else {
+            // A clean tool result = real progress → reset the streak. This is the
+            // root-cause fix: the give-up condition means "it KEEPS failing", which
+            // is a consecutive notion, not a running total across the whole turn.
+            failStreak = 0;
           }
         }
       }
@@ -525,8 +530,22 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         cmd:         gaveUpCmd || undefined,
         count:       gaveUpCount || undefined,
         failedToolCalls,
+        failStreak,
+        recoverableReadErrors,
         elapsedMs,
         ...activitySnapshot(),
+      });
+      // Structured telemetry → the async give-up pattern detector clusters these
+      // across turns and proposes carve-outs. Fail-safe: never breaks the bail.
+      recordGiveUp({
+        plane:      'claude-cli',
+        kind:       gaveUpKind ?? 'unknown',
+        agentId:    opts.agentId ?? null,
+        model:      opts.model,
+        cmd:        gaveUpCmd || null,
+        count:      gaveUpCount || null,
+        failStreak,
+        output:     lastToolResult,
       });
       const lastOut = lastToolResult.trim().slice(-600);
       const hardMin = Math.round(config.claude.timeoutMs / 60000);

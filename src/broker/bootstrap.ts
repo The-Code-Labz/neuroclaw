@@ -206,6 +206,15 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['MINIO_ACCESS_KEY',  'SHARED_MINIO_ACCESS_KEY'],  envVar: 'MINIO_ACCESS_KEY' },
   { brokerNames: ['MINIO_SECRET_KEY',  'SHARED_MINIO_SECRET_KEY'],  envVar: 'MINIO_SECRET_KEY' },
   { brokerNames: ['MINIO_BUCKET_NAME', 'SHARED_MINIO_BUCKET_NAME'], envVar: 'MINIO_BUCKET_NAME' },
+
+  // ── Media job providers (async image/video/music). Keys live in the broker
+  // only; hydrated into process.env at boot so config.kie/config.fal read them
+  // like any other provider. Never written to .env.
+  { brokerNames: ['KIE_API_KEY', 'SHARED_KIE_API_KEY'], envVar: 'KIE_API_KEY' },
+  { brokerNames: ['FAL_API_KEY', 'SHARED_FAL_API_KEY'], envVar: 'FAL_API_KEY' },
+  // fal balance (usage panel) is ADMIN-key gated — a SEPARATE key from the queue
+  // key above. Optional; when present the fal.ai usage panel lights up.
+  { brokerNames: ['FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_KEY'], envVar: 'FAL_ADMIN_API_KEY' },
 ];
 
 /**

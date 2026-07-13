@@ -405,6 +405,39 @@ export const config = {
       enabled: !!(process.env.ABACUS_API_KEY?.trim()),
     };
   },
+  // KIE AI — async media job API (Surface B). Key resolved from the broker
+  // (SHARED_KIE_API_KEY → KIE_API_KEY) at boot; never written to .env.
+  get kie() {
+    return {
+      apiKey:      process.env.KIE_API_KEY?.trim() ?? '',
+      baseURL:     process.env.KIE_BASE_URL?.trim() || 'https://api.kie.ai/api/v1',
+      imageModel:  process.env.KIE_IMAGE_MODEL?.trim() || 'google/nano-banana',
+      enabled:     !!(process.env.KIE_API_KEY?.trim()),
+    };
+  },
+  // fal — async media queue (queue.fal.run). Auth is `Key <k>`, not Bearer.
+  // Key resolved from the broker (SHARED_FAL_API_KEY → FAL_API_KEY) at boot.
+  get fal() {
+    return {
+      apiKey:      process.env.FAL_API_KEY?.trim() ?? '',
+      baseURL:     process.env.FAL_BASE_URL?.trim() || 'https://queue.fal.run',
+      imageModel:  process.env.FAL_IMAGE_MODEL?.trim() || 'fal-ai/flux/schnell',
+      enabled:     !!(process.env.FAL_API_KEY?.trim()),
+    };
+  },
+  get omniroute() {
+    // Self-hosted OpenAI-compatible gateway (200+ upstream providers, auto-fallback,
+    // RTK/Caveman compression). Local service like Ollama: key is OPTIONAL (the
+    // gateway's REQUIRE_API_KEY defaults false), so `enabled` is not key-gated —
+    // an offline gateway simply fails at chat time. Disable explicitly with
+    // OMNIROUTE_ENABLED=false.
+    return {
+      apiKey:  process.env.OMNIROUTE_API_KEY?.trim() ?? '',
+      baseURL: process.env.OMNIROUTE_BASE_URL?.trim() || 'http://127.0.0.1:20128/v1',
+      model:   process.env.OMNIROUTE_MODEL?.trim()    || 'auto/best-coding',
+      enabled: process.env.OMNIROUTE_ENABLED?.trim() !== 'false',
+    };
+  },
   get pollinations() {
     return {
       apiKey:  process.env.POLLINATIONS_API_KEY?.trim() || undefined,
@@ -582,6 +615,28 @@ export const config = {
         'schedule_job', 'delete_job', 'update_job',
         'spawn_agent', 'assign_task_to_agent',
       ].join(',')).split(',').map((s: string) => s.trim()).filter(Boolean),
+    };
+  },
+  // Universal token-optimization layer (spec 2026-07-10). Two independent
+  // components; both default-safe.
+  //  - Component A (verbosity directives) is per-agent opt-in via the agents
+  //    table, not env — no global flag here.
+  //  - Component B (tool-output compression) is a global middleware with a
+  //    kill switch + byte cap. Retrieval results are ALWAYS exempt regardless.
+  get tokenOpt() {
+    return {
+      // Compress noisy command/tool output before it re-enters model context.
+      // Default ON; flip TOKEN_OPT_TOOL_COMPRESSION=false to disable entirely.
+      toolCompression:  process.env.TOKEN_OPT_TOOL_COMPRESSION !== 'false',
+      // Per-result byte cap (final backstop; head+tail preserved). Only strings
+      // ABOVE this many bytes are ever touched; small results pass untouched.
+      compressionMaxBytes: parseInt(process.env.TOKEN_OPT_COMPRESSION_MAX_BYTES ?? '8000', 10),
+      // Minimum string length (bytes) before any compression rule engages. Keeps
+      // short results byte-identical and avoids churning tiny payloads.
+      compressionMinBytes: parseInt(process.env.TOKEN_OPT_COMPRESSION_MIN_BYTES ?? '2000', 10),
+      // Lines of context to protect on either side of an error/diagnostic line
+      // (stack-trace continuation guard).
+      keepVerbatimContext: parseInt(process.env.TOKEN_OPT_KEEP_VERBATIM_CONTEXT ?? '3', 10),
     };
   },
   get ollama() {

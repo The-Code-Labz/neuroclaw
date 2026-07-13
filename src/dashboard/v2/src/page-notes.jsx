@@ -118,9 +118,9 @@ const Notes = () => {
       </div>}
 
       {loading ? <div className="mono muted" style={{ padding: 24 }}>loading notes…</div> : (
-      <div className="stack" style={{ gap: 12, alignItems: 'flex-start' }}>
+      <div className="stack" style={{ gap: 32, alignItems: 'flex-start' }}>
         {/* Note list */}
-        <div style={{ flex: '0 0 300px', maxWidth: 340, display: 'grid', gap: 8, alignContent: 'start' }}>
+        <div style={{ flex: '0 0 300px', maxWidth: 340, display: 'grid', gap: 8, alignContent: 'start', paddingRight: 8 }}>
           {notes.length === 0 && <div className="nc-panel" style={{ padding: 14 }}>
             <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.6 }}>No notes yet.<br/><span className="muted">Agents can write here with <span className="neonc">write_note</span> / <span className="neonc">append_note</span>, or make one yourself.</span></div>
           </div>}

@@ -398,6 +398,7 @@ function providerName(provider: string): string {
   if (provider === 'venice') return 'Venice';
   if (provider === 'ollama') return 'Ollama';
   if (provider === 'abacus') return 'Abacus AI';
+  if (provider === 'omniroute') return 'OmniRoute';
   if (provider === 'mcp') return 'MCP-backed';
   return provider.split(/[-_]/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') || 'Provider';
 }
@@ -413,6 +414,7 @@ function providerBackend(provider: string): string {
   if (provider === 'venice') return 'openai-compatible';
   if (provider === 'ollama') return 'openai-compatible';
   if (provider === 'abacus') return 'openai-compatible';
+  if (provider === 'omniroute') return 'openai-compatible';
   if (provider === 'mcp') return 'mcp';
   return 'custom';
 }
@@ -547,6 +549,13 @@ async function buildProviderSummaries(): Promise<ProviderSummary[]> {
       model = config.abacus.model || model;
       status = configured ? 'online' : rows.length > 0 ? 'warn' : 'offline';
       detail = configured ? config.abacus.baseURL : 'ABACUS_API_KEY not set';
+    } else if (provider === 'omniroute') {
+      // Self-hosted local gateway (key optional) — like Ollama, treat as configured
+      // and let agent presence drive online/idle. A dead gateway surfaces at chat time.
+      configured = config.omniroute.enabled;
+      model = config.omniroute.model || model;
+      status = (agentCounts.get(provider) ?? 0) > 0 ? 'online' : 'idle';
+      detail = config.omniroute.baseURL;
     } else if (provider === 'mcp') {
       configured = (agentCounts.get(provider) ?? 0) > 0;
       status = configured ? 'online' : 'idle';
@@ -1124,6 +1133,29 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/kie/usage', async (c) => {
+    try {
+      // KIE AI prepaid credit balance via REST /chat/credit. Plain HTTP, no PTY.
+      // Capless balance → high-water-mark gauge. See src/infra/kie-usage.ts.
+      const { fetchKieUsage } = await import('../infra/kie-usage');
+      return c.json(await fetchKieUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'kie', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/fal/usage', async (c) => {
+    try {
+      // fal.ai account balance via REST /billing/user_details (ADMIN-key gated).
+      // Fail-softs with an actionable message until SHARED_FAL_ADMIN_KEY is added.
+      // See src/infra/fal-usage.ts.
+      const { fetchFalUsage } = await import('../infra/fal-usage');
+      return c.json(await fetchFalUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'fal', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {
@@ -1231,6 +1263,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, degraded: true, note: 'VoidAI image is experiencing a temporary upstream outage — try again later.', argHint: '1 image per prompt' },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt' },
+    { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana', 'google/nano-banana-pro', 'bytedance/seedream-v5'], requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
+    { id: 'fal_image', label: 'fal.ai', tier: 1, models: ['fal-ai/flux/schnell', 'fal-ai/flux/dev', 'fal-ai/nano-banana-2'], requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt' },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1301,6 +1335,10 @@ export function registerApiRoutes(app: Hono<any>): void {
       case 'voidai_gpt_image':
       case 'voidai_gemini_pro_image':
         return !!config.voidai.apiKey;
+      case 'kie_image':
+        return config.kie.enabled;
+      case 'fal_image':
+        return config.fal.enabled;
       case 'gpt_image_generate':
         return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
       case 'gemini_image_generate':
@@ -1455,6 +1493,14 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { prompt, style: styleMap[model || ''] ?? rawStyle };
       } else if (provider === 'gemini_image_generate' || provider === 'gemini_web_generate_image') {
         toolArgs = { prompt };
+      } else if (provider === 'kie_image') {
+        toolArgs = { prompt, model, aspect_ratio: aspectRatio, output_format: 'png' };
+      } else if (provider === 'fal_image') {
+        const falSizeMap: Record<string, string> = {
+          '1:1': 'square_hd', '9:16': 'portrait_16_9', '16:9': 'landscape_16_9',
+          '3:4': 'portrait_4_3', '4:3': 'landscape_4_3',
+        };
+        toolArgs = { prompt, model, image_size: falSizeMap[aspectRatio] || 'square_hd', num_images: 1 };
       }
 
       const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
@@ -2366,14 +2412,22 @@ export function registerApiRoutes(app: Hono<any>): void {
   });
 
   app.post('/api/tasks', async (c) => {
-    let body: { title?: string; description?: string; agent_id?: string; priority?: number; session_id?: string };
+    let body: { title?: string; description?: string; agent_id?: string; priority?: number; session_id?: string; assignee?: string };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     const title = (body.title ?? '').trim();
     if (!title) return c.json({ error: 'title is required' }, 400);
 
-    // createTask is now async (may call classifier for auto-assign)
-    const task = await createTask(title, body.description?.trim(), body.session_id, body.agent_id, body.priority);
+    // createTask is now async (may call classifier for auto-assign). Use the options
+    // form so an explicit assignee from the New Task modal actually sticks (the old
+    // positional call dropped it — the modal field never worked).
+    const task = await createTask(title, {
+      description: body.description?.trim(),
+      sessionId:   body.session_id,
+      agentId:     body.agent_id,
+      priority:    body.priority,
+      assignee:    body.assignee?.trim() || undefined,
+    });
     return c.json(task, 201);
   });
 

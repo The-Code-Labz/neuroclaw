@@ -5,6 +5,7 @@
 // the ONLY task-board entry point into review; task-manager calls this and
 // nothing else calls the service in v1.
 
+import { execFileSync } from 'child_process';
 import type { AppTask } from './task-manager';
 import { AggregateVerdict } from './review-types';
 import { reviewInput } from './review-service';
@@ -12,6 +13,72 @@ import { getDb } from '../db';
 import { logger } from '../utils/logger';
 
 const MAX_ARTIFACT_CHARS = 6000;
+
+// ── Deterministic git-reconcile gate ──────────────────────────────────────────
+// A task that claims to reconcile the git tree / merge worktrees CANNOT pass
+// review→done if `main` was never touched. This is the durable fix for the
+// "false-done" pattern where Keeper (Shorekeeper) marked a reconcile task done
+// while main's HEAD sat unchanged and every branch stayed unmerged.
+//
+// The whole review pipeline is fail-OPEN; this single gate is deliberately the
+// exception — it is a cheaply, deterministically verifiable claim, so it is
+// fail-CLOSED on a positive detection and fail-OPEN only on tooling error.
+const RECONCILE_RE =
+  /\b(reconcile|merge)\b[^.\n]*\b(worktree|worktrees|branch|branches|git tree|main|approved work)\b|worktree[- ]policy|merge all/i;
+
+function isReconcileTask(task: AppTask): boolean {
+  const text = `${task.title} ${task.description ?? ''}`;
+  return RECONCILE_RE.test(text);
+}
+
+/** main's HEAD commit timestamp (ISO) + short SHA, or null if git is unreadable. */
+function mainHead(): { iso: string; sha: string } | null {
+  try {
+    const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8', timeout: 5000 }).trim();
+    const iso = execFileSync('git', ['log', '-1', '--format=%cI', 'main'], { cwd: root, encoding: 'utf8', timeout: 5000 }).trim();
+    const sha = execFileSync('git', ['rev-parse', '--short', 'main'], { cwd: root, encoding: 'utf8', timeout: 5000 }).trim();
+    return iso && sha ? { iso, sha } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Returns a BLOCKING verdict if a reconcile/merge task is being marked complete
+ *  while main's HEAD predates the task's creation (i.e. main was never touched).
+ *  Returns null to proceed to the normal review path. */
+function verifyReconcileClaim(task: AppTask): AggregateVerdict | null {
+  if (!isReconcileTask(task)) return null;
+  const head = mainHead();
+  if (!head) return null; // can't verify → don't block (fail-open on tooling error)
+  const createdAt = Date.parse(task.created_at);
+  const mainAt = Date.parse(head.iso);
+  if (!Number.isFinite(createdAt) || !Number.isFinite(mainAt)) return null;
+  if (mainAt >= createdAt) return null; // main advanced during the task's life → legit
+
+  const feedback =
+    `Reconcile/merge verification FAILED (deterministic gate): main HEAD ${head.sha} ` +
+    `(committed ${head.iso}) predates this task's creation (${task.created_at}). ` +
+    `main was never touched, so no merge or reconciliation actually landed. ` +
+    `Either (a) perform the merges and re-submit for review, or (b) if there was ` +
+    `genuinely nothing to merge, say so explicitly in the output and note that main ` +
+    `was intentionally left unchanged — do not report a reconcile as complete when ` +
+    `the tree is unchanged.`;
+  logger.warn('holdout: reconcile gate BLOCKED review→done (main untouched)', {
+    taskId: task.id, mainSha: head.sha, mainAt: head.iso, createdAt: task.created_at,
+  });
+  const issue = {
+    location: `git main @ ${head.sha}`,
+    problem:  'Reconcile/merge task marked complete while main HEAD is unchanged since task creation — no merge actually landed.',
+    fix:      'Perform the merges (or explicitly report there was nothing to merge and that main was left unchanged), then re-submit for review.',
+    severity: 'high' as const,
+  };
+  return {
+    passed:   false,
+    verdicts: [{ reviewer: 'tier1', passed: false, severity: 'high', issues: [issue], summary: 'deterministic reconcile gate: main HEAD unchanged since task creation' }],
+    blocking: [issue],
+    feedback,
+  };
+}
 
 function buildArtifact(task: AppTask): string {
   // Prefer the task's own recorded output — it is the literal produced artifact
@@ -38,6 +105,10 @@ function buildArtifact(task: AppTask): string {
 }
 
 export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict> {
+  // Deterministic pre-gate: block a reconcile/merge "done" when main is untouched.
+  const reconcileBlock = verifyReconcileClaim(task);
+  if (reconcileBlock) return reconcileBlock;
+
   const artifact = buildArtifact(task);
   try {
     // Task-board tasks carry no diff (see review-service §diff-acquisition) — the

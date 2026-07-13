@@ -147,13 +147,13 @@ function updateState(taskId: string, patch: Partial<Omit<SentinelTaskState, 'id'
 
 function taskWasActedOn(taskId: string, beforeUpdatedAt: string): boolean {
   const row = getDb().prepare(
-    'SELECT status, updated_at, agent_id, last_heartbeat_at FROM tasks WHERE id = ?',
-  ).get(taskId) as { status: string; updated_at: string; agent_id: string | null; last_heartbeat_at: number | null } | undefined;
+    'SELECT status, updated_at, agent_id, session_id, last_heartbeat_at FROM tasks WHERE id = ?',
+  ).get(taskId) as { status: string; updated_at: string; agent_id: string | null; session_id: string | null; last_heartbeat_at: number | null } | undefined;
   if (!row) return false;
   if (row.status !== 'doing') return true;
   if (row.updated_at !== beforeUpdatedAt) return true;
   // A task that has become live again (agent resumed work) counts as acted-on.
-  if (isTaskLive({ id: taskId, agent_id: row.agent_id, last_heartbeat_at: row.last_heartbeat_at })) return true;
+  if (isTaskLive({ id: taskId, agent_id: row.agent_id, session_id: row.session_id, last_heartbeat_at: row.last_heartbeat_at })) return true;
   return false;
 }
 
@@ -164,6 +164,7 @@ interface StaleTask {
   title:             string;
   description:       string | null;
   agent_id:          string | null;
+  session_id:        string | null;
   updated_at:        string;
   last_heartbeat_at: number | null;
 }
@@ -173,7 +174,7 @@ function findStaleTasks(): StaleTask[] {
   // 'dashboard' tasks are ever monitored; 'subtask', 'background', and any
   // future source are excluded by construction.
   const rows = getDb().prepare(`
-    SELECT id, title, description, agent_id, updated_at, last_heartbeat_at FROM tasks
+    SELECT id, title, description, agent_id, session_id, updated_at, last_heartbeat_at FROM tasks
     WHERE status = 'doing'
       AND datetime(updated_at) < datetime('now', ?)
       AND task_source = 'dashboard'
@@ -181,7 +182,7 @@ function findStaleTasks(): StaleTask[] {
 
   if (!USE_LIVENESS) return rows; // kill-switch: legacy behavior
   // Drop any task that is actually being worked on right now.
-  return rows.filter(t => !isTaskLive({ id: t.id, agent_id: t.agent_id, last_heartbeat_at: t.last_heartbeat_at }));
+  return rows.filter(t => !isTaskLive({ id: t.id, agent_id: t.agent_id, session_id: t.session_id, last_heartbeat_at: t.last_heartbeat_at }));
 }
 
 // ── Escalation steps ──────────────────────────────────────────────────────────
@@ -273,6 +274,64 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   const sentinelAgent = getSentinelAgent();
   const alfred = getAlfredAgent();
 
+  // L3 — same-agent retry FIRST. A stalled task is usually a transient job crash,
+  // not a wrong-specialist problem. Give the ORIGINAL agent one clean re-run before
+  // yanking work to someone else. The retry is "burned" once reassigned_to_agent_id
+  // is set → the next pass falls through to different-agent selection below.
+  // (Marker reuses reassigned_to_agent_id, NOT escalation_level: MAX_ESCALATIONS is
+  //  dead code — markBlocked deletes state at level 2 — so renumbering the ladder
+  //  would break the abandon-check. This sidesteps the whole state-machine rework.)
+  const retryBurned   = state.reassigned_to_agent_id != null;
+  const originalAgent  = state.original_agent_id ? getAgentById(state.original_agent_id) : null;
+  if (!retryBurned && originalAgent && originalAgent.status === 'active') {
+    try {
+      getDb().prepare(`
+        UPDATE job_queue
+        SET status = 'failed', error = 'cancelled: same-agent retry by Sentinel'
+        WHERE status IN ('pending','claimed')
+          AND json_extract(payload,'$.taskId') = ?
+      `).run(task.id);
+    } catch (err) {
+      logger.warn('sentinel: failed to cancel job before same-agent retry', { taskId: task.id, error: (err as Error).message });
+    }
+
+    // Re-enqueue to the SAME agent + sync assignee. Do NOT bump escalation_level —
+    // the retry is tracked via reassigned_to_agent_id so a second stall escalates.
+    getDb().prepare(
+      `UPDATE tasks SET agent_id = ?, assignee = ?, status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+    ).run(originalAgent.id, originalAgent.name, task.id);
+
+    enqueueJob('agent_task', {
+      taskId:          task.id,
+      agentId:         originalAgent.id,
+      agentName:       originalAgent.name,
+      taskTitle:       task.title,
+      taskDescription: task.description ?? '',
+      freshSession:    true,   // L3 race guard — avoid zombie/retry session interleave
+    });
+
+    updateState(task.id, {
+      reassigned_to_agent_id: originalAgent.id,
+      agent_response:         `same-agent retry (${originalAgent.name}); original run cancelled`,
+      last_check_in_at:       new Date().toISOString(),
+    });
+
+    lifetimeReassigns++;
+    cfgSet(CFG_REASSIGNS, String(lifetimeReassigns));
+
+    logHive('sentinel_same_agent_retry', `sentinel: Sentinel re-ran "${task.title}" on ${originalAgent.name} (transient stall — fresh session)`, sentinelAgent?.id, { taskId: task.id, agentId: originalAgent.id });
+    logger.info('sentinel: same-agent retry dispatched', { taskId: task.id, agentName: originalAgent.name });
+    sendAlert({
+      severity: 'info',
+      source:   'sentinel',
+      title:    `Sentinel re-ran "${task.title}" on ${originalAgent.name}`,
+      body:     `Task stalled; gave the original agent a fresh-session retry before escalating to a different specialist.`,
+      dedupKey: `sentinel_retry_${task.id}`,
+    }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
+    return;
+  }
+
+  // ── Different-agent reassignment (retry already burned, or original inactive) ──
   const candidates = getAllAgents().filter(a =>
     a.status === 'active' &&
     a.role !== 'orchestrator' &&
@@ -334,9 +393,10 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
 
   // Reassign + reset to 'todo', then re-enqueue through the normal job pipeline.
   // _runAgentTask will set it back to 'doing' with a fresh heartbeat (→ live).
+  // L2 — sync assignee to the NEW owner so the card/monitors follow the real doer.
   getDb().prepare(
-    `UPDATE tasks SET agent_id = ?, status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
-  ).run(newAgentId, task.id);
+    `UPDATE tasks SET agent_id = ?, assignee = ?, status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
+  ).run(newAgentId, newAgent.name, task.id);
 
   enqueueJob('agent_task', {
     taskId:          task.id,
@@ -441,7 +501,7 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     const agentId = task.agent_id ?? state.original_agent_id;
     if (!agentId) {
       try {
-        updateTask(task.id, { status: 'todo', agent_id: null });
+        updateTask(task.id, { status: 'todo', agent_id: null, assignee: 'User' });
         getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
         logHive('sentinel_reset_agentless', `sentinel: Reset agentless stuck task "${task.title}" to todo`, undefined, { taskId: task.id });
         logger.info('sentinel: reset agentless stuck task to todo', { taskId: task.id });
@@ -453,7 +513,7 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     const agent = getAgentById(agentId);
     if (!agent || agent.status !== 'active') {
       try {
-        updateTask(task.id, { status: 'todo', agent_id: null });
+        updateTask(task.id, { status: 'todo', agent_id: null, assignee: 'User' });
         getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
         logHive('orphaned_doing_task_requeued', `sentinel: Sentinel reset task "${task.title}" to todo — agent ${agentId} is inactive/deleted`, undefined, { taskId: task.id, previousAgentId: agentId, source: 'sentinel' });
         logger.info('sentinel: orphaned task reset to todo', { taskId: task.id, agentId });

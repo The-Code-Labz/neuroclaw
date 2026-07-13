@@ -296,7 +296,7 @@ const TaskCard = ({ task, agents, onEdit, onDragStart }) => {
         {agent
           ? <span style={{ width: 18, height: 18, borderRadius: 4, background: 'rgba(0,183,255,0.15)', border: '1px solid var(--line)', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 10, fontWeight: 700 }}>{agent.name[0]}</span>
           : null}
-        <span className="mono" style={{ fontSize: 10, color: 'var(--text-soft)' }}>{task.assignee}</span>
+        <span className="mono" style={{ fontSize: 10, color: 'var(--text-soft)' }}>{agent ? '@' + agent.name : (task.assignee || 'Unassigned')}</span>
       </div>
       {(sourcesCount > 0 || examplesCount > 0) && (
         <div className="mono muted" style={{ fontSize: 10, display: 'flex', gap: 8 }}>

@@ -97,6 +97,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [ollamaModels,     setOllamaModels]      = React.useState([]);
   const [veniceModels,     setVeniceModels]      = React.useState([]);
   const [abacusModels,     setAbacusModels]      = React.useState([]);
+  const [omnirouteModels,  setOmnirouteModels]   = React.useState([]);
   const [hermesModels,     setHermesModels]      = React.useState([
     { model_id: 'grok-4.3',                    tier: 'high', provider: 'hermes', is_available: true },
     { model_id: 'grok-4.20-multi-agent-0309',  tier: 'high', provider: 'hermes', is_available: true },
@@ -161,7 +162,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm, ci, ab] = await Promise.all([
+      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm, ci, ab, omr] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -179,6 +180,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         window.NC_API.get('/api/models?provider=minimax').catch(() => []),
         window.NC_API.get('/api/models?provider=claude-interactive').catch(() => []),
         window.NC_API.get('/api/models?provider=abacus&includeUnavailable=0').catch(() => []),
+        window.NC_API.get('/api/models?provider=omniroute').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
@@ -186,6 +188,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       if (Array.isArray(ag) && ag.length > 0) setAntigravityModels(ag);
       setVeniceModels(Array.isArray(ve) ? ve : []);
       setAbacusModels(Array.isArray(ab) ? ab : []);
+      setOmnirouteModels(Array.isArray(omr) ? omr : []);
       if (Array.isArray(oc) && oc.length > 0) setOpencodeModels(oc);
       if (Array.isArray(kma) && kma.length > 0) setKimiApiModels(kma);
       if (Array.isArray(ll)  && ll.length  > 0) setLitellmModels(ll);
@@ -313,6 +316,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                       : provider === 'openrouter'  ? 'openrouter'
                       : provider === 'venice'      ? 'venice'
                       : provider === 'abacus'      ? 'abacus'
+                      : provider === 'omniroute'   ? 'omniroute'
                       : provider === 'kimi-api'    ? 'kimi-api'
                       : provider === 'kimi'        ? 'kimi'
                       : provider === 'minimax'     ? 'minimax'
@@ -334,6 +338,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'openrouter'  ? openrouterModels
                             : provider === 'venice'      ? veniceModels
                             : provider === 'abacus'      ? abacusModels
+                            : provider === 'omniroute'   ? omnirouteModels
                             : provider === 'ollama'      ? ollamaModels
                             : provider === 'hermes'      ? hermesModels
                             : provider === 'kimi-api'    ? kimiApiModels
@@ -349,6 +354,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                             : provider === 'openrouter'  ? 'OpenRouter'
                             : provider === 'venice'      ? 'Venice'
                             : provider === 'abacus'      ? 'Abacus AI'
+                            : provider === 'omniroute'   ? 'OmniRoute'
                             : provider === 'ollama'      ? 'Ollama'
                             : provider === 'hermes'      ? 'Hermes/Grok'
                             : provider === 'kimi-api'    ? 'Kimi Code API'
@@ -474,7 +480,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         </div>
         <div className="field" style={{ marginTop: 10 }}><label>Description</label><input className="nc-input" value={desc} onChange={e => setDesc(e.target.value)}/></div>
         <div className="grid-responsive-sm" style={{ marginTop: 10 }}>
-          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="voidai">VoidAI (OpenAI-compatible)</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="claude-interactive">Claude (interactive / tmux REPL)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama (Local)</option><option value="abacus">Abacus AI (media models)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
+          <div className="field"><label>Provider</label><select className="nc-select" value={provider} onChange={e => setProvider(e.target.value)}><option value="voidai">VoidAI (OpenAI-compatible)</option><option value="anthropic">Anthropic / Claude CLI</option><option value="claude-gateway">Claude Gateway (any model via LiteLLM)</option><option value="kimi">Kimi (native Anthropic endpoint)</option><option value="minimax">MiniMax (native Anthropic endpoint)</option><option value="claude-interactive">Claude (interactive / tmux REPL)</option><option value="codex">Codex / ChatGPT CLI</option><option value="antigravity">Antigravity (Google)</option><option value="openrouter">OpenRouter</option><option value="ollama">Ollama (Local)</option><option value="abacus">Abacus AI (media models)</option><option value="omniroute">OmniRoute (200+ providers, self-hosted)</option><option value="hermes">Hermes / Grok (xAI OAuth)</option><option value="litellm">LiteLLM (Proxy)</option><option value="mcp">MCP-backed (Pydantic AI / external)</option></select></div>
           <div className="field"><label>Model strategy</label><select className="nc-select" value={tier} onChange={e => setTier(e.target.value)}><option value="pinned">Pinned</option><option value="auto">Auto-triage</option><option value="low">Low</option><option value="mid">Mid</option><option value="high">High</option></select></div>
         </div>
         <div className="field" style={{ marginTop: 10 }}>

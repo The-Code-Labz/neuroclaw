@@ -692,6 +692,38 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_session_uploads_session ON session_uploads(session_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_session_uploads_hash ON session_uploads(session_id, content_hash);
   `);
+
+  // v4.1: durable synchronous agent hand-off recovery (message_agent / execute_now).
+  // Write-ahead recovery record so a restart can harvest a peer turn's output from
+  // its child session instead of re-running it. Terminal rows are pruned by the
+  // handoff-archivist after HANDOFF_RECOVERY_TTL_DAYS.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS handoff_recovery (
+      id                  TEXT PRIMARY KEY,
+      caller_session_id   TEXT,
+      caller_agent_id     TEXT,
+      caller_run_id       TEXT,
+      target_agent_id     TEXT NOT NULL,
+      target_session_id   TEXT NOT NULL,
+      message             TEXT NOT NULL,
+      source              TEXT NOT NULL CHECK(source IN ('message_agent', 'execute_now')),
+      agent_message_id    TEXT,
+      task_id             TEXT,
+      parent_handoff_id   TEXT REFERENCES handoff_recovery(id),
+      depth               INTEGER NOT NULL DEFAULT 0,
+      status              TEXT NOT NULL DEFAULT 'running'
+                          CHECK(status IN ('running', 'done', 'failed', 'orphaned')),
+      response            TEXT,
+      error               TEXT,
+      created_at          TEXT NOT NULL,
+      heartbeat_at        INTEGER NOT NULL,
+      completed_at        TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_handoff_recovery_poll    ON handoff_recovery(status, heartbeat_at);
+    CREATE INDEX IF NOT EXISTS idx_handoff_recovery_target  ON handoff_recovery(target_session_id);
+    CREATE INDEX IF NOT EXISTS idx_handoff_recovery_parent  ON handoff_recovery(parent_handoff_id);
+  `);
+
   logger.info('Database schema initialized');
 }
 
@@ -1070,6 +1102,10 @@ function runMigrations(database: Database.Database): void {
   'ALTER TABLE agents ADD COLUMN max_turns_soft INTEGER',
   'ALTER TABLE agents ADD COLUMN max_turns_hard INTEGER',
   "ALTER TABLE agents ADD COLUMN workload_profile TEXT DEFAULT 'normal'",
+  // Token-optimization directives (spec 2026-07-10, Component A). Opt-in per
+  // agent; default OFF so prose/user-facing agents keep their normal voice.
+  'ALTER TABLE agents ADD COLUMN optimize_terse INTEGER DEFAULT 0',
+  'ALTER TABLE agents ADD COLUMN optimize_lean_code INTEGER DEFAULT 0',
   // Per-session override (rare — used when a single conversation needs a
   // bigger budget than the agent's default).
   'ALTER TABLE sessions ADD COLUMN max_turns_override INTEGER',
@@ -1288,6 +1324,32 @@ function runMigrations(database: Database.Database): void {
   // subagent-providers-store on every task, so changes take effect with no restart.
   `ALTER TABLE subagent_providers ADD COLUMN model TEXT`,
   `ALTER TABLE subagent_providers ADD COLUMN base_url TEXT`,
+
+  // v4.1: durable synchronous agent hand-off recovery table for existing DBs.
+  `CREATE TABLE IF NOT EXISTS handoff_recovery (
+    id                  TEXT PRIMARY KEY,
+    caller_session_id   TEXT,
+    caller_agent_id     TEXT,
+    caller_run_id       TEXT,
+    target_agent_id     TEXT NOT NULL,
+    target_session_id   TEXT NOT NULL,
+    message             TEXT NOT NULL,
+    source              TEXT NOT NULL CHECK(source IN ('message_agent', 'execute_now')),
+    agent_message_id    TEXT,
+    task_id             TEXT,
+    parent_handoff_id   TEXT REFERENCES handoff_recovery(id),
+    depth               INTEGER NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL DEFAULT 'running'
+                        CHECK(status IN ('running', 'done', 'failed', 'orphaned')),
+    response            TEXT,
+    error               TEXT,
+    created_at          TEXT NOT NULL,
+    heartbeat_at        INTEGER NOT NULL,
+    completed_at        TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_poll    ON handoff_recovery(status, heartbeat_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_target  ON handoff_recovery(target_session_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_parent  ON handoff_recovery(parent_handoff_id)`,
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -1387,6 +1449,42 @@ function runMigrations(database: Database.Database): void {
     logger.warn('workload_profile seed skipped', { err: String(err) });
   }
 
+  // Token-optimization directive seed (spec 2026-07-10, Component A). Runs ONCE
+  // — guarded by a config_items marker so a user who later toggles flags off is
+  // never re-stomped on the next boot. Defaults chosen from the live roster:
+  //   terse: pure code/build agents only (verbosity costs output tokens; their
+  //          answers are code+commands, not conversation).
+  //   lean_code: code builders + infra-as-code agents that emit YAML / compose /
+  //          migrations / workflows. User-facing & prose agents get NEITHER.
+  try {
+    const marker = database
+      .prepare("SELECT value FROM config_items WHERE key = 'seed:optimize_directives_v1'")
+      .get() as { value: string } | undefined;
+    if (!marker) {
+      database.exec(`
+        UPDATE agents
+           SET optimize_terse = 1
+         WHERE name IN ('Jarvis','A.S.A.G.I','F.R.I.D.A.Y')
+      `);
+      database.exec(`
+        UPDATE agents
+           SET optimize_lean_code = 1
+         WHERE name IN (
+           'Jarvis','A.S.A.G.I','F.R.I.D.A.Y','Lucius',
+           'Angelina','Raphtalia','Shorekeeper','Mayumi Saegusa',
+           'Rossweisse','Yukina Himeragi','Liese Sherlock'
+         )
+      `);
+      database
+        .prepare("INSERT OR REPLACE INTO config_items (key, value, description) VALUES (?, ?, ?)")
+        .run('seed:optimize_directives_v1', new Date().toISOString(),
+             'One-time token-optimization directive seed (Component A). Do not delete — its presence blocks re-seeding.');
+      logger.info('token-opt: seeded optimize directives for code/infra agents');
+    }
+  } catch (err) {
+    logger.warn('optimize_directives seed skipped', { err: String(err) });
+  }
+
   // Backfill the FTS5 index for memory_index rows that pre-date v1.7. The
   // triggers keep new writes in sync; this catches everything that was in
   // the DB before the FTS table existed. Idempotent — INSERT-OR-IGNORE on
@@ -1451,6 +1549,23 @@ function runMigrations(database: Database.Database): void {
     ).run();
   } catch (err) {
     logger.warn('migration: task_source backfill failed', { error: (err as Error).message });
+  }
+
+  // spec: task-attribution-sentinel — sync assignee to the real doer for legacy
+  // rows where an agent is assigned but the label is still the default 'User'.
+  // No marker needed: all four producer write-sites now sync assignee to agent_id,
+  // so "agent_id set AND assignee='User'" is unreproducible going forward — the
+  // WHERE clause is self-limiting to legacy rows on every boot.
+  try {
+    database.prepare(`
+      UPDATE tasks
+      SET assignee = (SELECT name FROM agents WHERE agents.id = tasks.agent_id)
+      WHERE agent_id IS NOT NULL
+        AND (assignee IS NULL OR assignee = 'User')
+        AND EXISTS (SELECT 1 FROM agents WHERE agents.id = tasks.agent_id)
+    `).run();
+  } catch (err) {
+    logger.warn('migration: assignee attribution backfill failed', { error: (err as Error).message });
   }
 
   // v2.x → v3.x: extend job_queue CHECK to include the newer job types.
@@ -2216,6 +2331,10 @@ export interface AgentRecord {
   max_turns_soft:      number | null;
   max_turns_hard:      number | null;
   workload_profile:    string;            // 'light' | 'normal' | 'heavy' | 'marathon'
+  // Token-optimization directives (spec 2026-07-10, Component A). Opt-in per
+  // agent; default OFF so user-facing/prose agents keep their normal voice.
+  optimize_terse:      number;            // 0/1 — minimum-prose output directive (caveman-derived)
+  optimize_lean_code:  number;            // 0/1 — minimum-code / YAGNI directive (ponytail-derived)
   created_at:          string;
   updated_at:          string;
 }
@@ -2710,6 +2829,8 @@ export function updateAgentRecord(
     mcp_input_field?: string | null;
     spawn_exempt?:    boolean;
     avatar_url?:      string | null;
+    optimize_terse?:     boolean;
+    optimize_lean_code?: boolean;
   },
 ): void {
   const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
@@ -2777,6 +2898,8 @@ export function updateAgentRecord(
   if (fields.mcp_input_field !== undefined) { sets.push('mcp_input_field = ?'); params.push(fields.mcp_input_field); }
   if (fields.spawn_exempt    !== undefined) { sets.push('spawn_exempt = ?');    params.push(fields.spawn_exempt ? 1 : 0); }
   if (fields.avatar_url      !== undefined) { sets.push('avatar_url = ?');      params.push(fields.avatar_url); }
+  if (fields.optimize_terse     !== undefined) { sets.push('optimize_terse = ?');     params.push(fields.optimize_terse ? 1 : 0); }
+  if (fields.optimize_lean_code !== undefined) { sets.push('optimize_lean_code = ?'); params.push(fields.optimize_lean_code ? 1 : 0); }
 
   if (sets.length === 1) return;
   params.push(id);
@@ -4837,6 +4960,11 @@ export interface AgentTaskPayload {
   agentName:       string;
   taskTitle:       string;
   taskDescription: string;
+  /** L3 same-agent retry: force a brand-new work session instead of resuming the
+   *  task's existing agent_task session. Prevents a late-waking zombie run and the
+   *  retry (which share agent_id, so stillOwner() passes for both) from interleaving
+   *  writes into one shared conversation. Worst case degrades to a duplicate row. */
+  freshSession?:   boolean;
 }
 
 export interface TtsPayload {
@@ -5119,6 +5247,40 @@ export function markTtsDelivered(deliveryKey: string): void {
   ensureTtsDeliveriesTable();
   getDb().prepare('INSERT OR IGNORE INTO tts_deliveries (delivery_key, created_at) VALUES (?, ?)')
     .run(deliveryKey, new Date().toISOString());
+}
+
+// ── Hand-off delivery ledger (idempotent recovered-result delivery) ─────────
+// A single recovery sweep can encounter a nested hand-off chain (A→B→C) more
+// than once: recovering C cascades through B and A, and then the sweep later
+// iterates B directly. This ledger guarantees a recovered result is delivered
+// into a target session exactly once, mirroring the tts_deliveries pattern.
+let _handoffDeliveriesReady = false;
+function ensureHandoffDeliveriesTable(): void {
+  if (_handoffDeliveriesReady) return;
+  getDb().prepare(`
+    CREATE TABLE IF NOT EXISTS handoff_deliveries (
+      handoff_id        TEXT NOT NULL,
+      target_session_id TEXT NOT NULL,
+      created_at        TEXT NOT NULL,
+      PRIMARY KEY (handoff_id, target_session_id)
+    )
+  `).run();
+  _handoffDeliveriesReady = true;
+}
+
+export function wasHandoffDelivered(handoffId: string, targetSessionId: string): boolean {
+  ensureHandoffDeliveriesTable();
+  return !!getDb()
+    .prepare('SELECT 1 FROM handoff_deliveries WHERE handoff_id = ? AND target_session_id = ?')
+    .get(handoffId, targetSessionId);
+}
+
+export function markHandoffDelivered(handoffId: string, targetSessionId: string): boolean {
+  ensureHandoffDeliveriesTable();
+  const result = getDb()
+    .prepare('INSERT OR IGNORE INTO handoff_deliveries (handoff_id, target_session_id, created_at) VALUES (?, ?, ?)')
+    .run(handoffId, targetSessionId, new Date().toISOString());
+  return result.changes > 0;
 }
 
 /**
