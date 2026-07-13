@@ -281,3 +281,28 @@ ever changes.
 (✅ proven + independently reproduced), concurrency cap (✅ implemented +
 proven, bug in the proof itself caught and fixed), AGPLv3 (tracked, no owner
 needed yet). Ready for A.S.A.G.I's P3.1 kickoff re-review.
+
+**A.S.A.G.I P3.1 kickoff review (2026-07-13): APPROVED.** She independently
+re-ran both `_prove_render_node_concurrency.ts` and
+`_prove_checkpoint_resume.ts` herself (not just reviewed the writeup) and
+reproduced identical results, plus re-checked the manifest fix against the
+schema. Conditions 1-3 confirmed closed with evidence she reproduced
+personally. Condition 4 (AGPLv3) stays open/tracked — not a P3.1 blocker, but
+needs an owner before anything OpenMontage-derived ever ships externally.
+
+**Forward-looking design note requested (not a blocker):** the checkpoint
+layer's exactly-once guarantee is at the *stage* level only —
+`video_compose` is `resume_support=FROM_START`, so a SIGKILL 90% through a
+long compose still means a full redo of that stage's render work. Fine for
+the MVP's short synthetic/ffmpeg clips (a few seconds); needs revisiting
+before P3.1 scope grows past the zero-key MVP into multi-minute renders.
+Sketch, not a spec: if/when real render durations climb, the cheapest
+segment-level resume shape is likely (a) `video_compose`'s ffmpeg path
+writing each concatenated segment to disk as it completes rather than only
+at the end, (b) a `partial_segments` list persisted into
+`checkpoint_compose.json` alongside `status=in_progress`, and (c) on resume,
+skipping segments already on disk and only re-running the concat+mux tail.
+That keeps the same checkpoint-per-stage contract Jarvis proved — it's an
+enhancement *inside* the tool's own resume logic, not a change to the
+stage-driver loop. Not required to unblock P3.1; flagging so it's designed
+deliberately rather than retrofitted under pressure once renders get long.
