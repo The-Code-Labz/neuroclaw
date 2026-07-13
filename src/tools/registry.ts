@@ -1449,7 +1449,9 @@ Requires SHARED_KIE_API_KEY in the broker.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'kie_image', prompt, model: result.model },
+          // NOTE: model-tagging in the gallery deferred until the archive-model-tracking
+          // feature (image-archive.ts `model` field) lands on main. Re-add `model: result.model` then.
+          { source: 'kie_image', prompt },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -1501,7 +1503,9 @@ Requires SHARED_FAL_API_KEY in the broker.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'fal_image', prompt, model: result.model },
+          // NOTE: model-tagging in the gallery deferred until the archive-model-tracking
+          // feature (image-archive.ts `model` field) lands on main. Re-add `model: result.model` then.
+          { source: 'fal_image', prompt },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
