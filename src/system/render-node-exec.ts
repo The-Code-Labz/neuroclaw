@@ -33,11 +33,32 @@ import path from 'path';
 import { agentStore, broker } from '../broker';
 import { sshRunCommand, sshUpload } from './ssh-connect';
 import { logger } from '../utils/logger';
+import { Semaphore, envConcurrency } from '../utils/semaphore';
 
 const MACHINE = () => (process.env['RENDER_NODE_MACHINE'] || 'render-node').trim();
 const EXEC_ROOT = '.nc-exec'; // under $HOME on the node
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
 const MAX_TIMEOUT_MS = 9 * 60_000; // SSH exec ceiling is 10m; stay under it
+
+/** Default concurrency caps per render-node operation group. */
+const DEFAULT_GROUP_LIMITS: Record<string, number> = {
+  openmontage: 2, // pipeline stage runs; ffmpeg/Remotion are CPU/IO heavy
+  voidai: 3,      // image-gen provider: avoid 429 user_concurrent_limit
+  kokoro: 4,      // TTS provider: cheap, but cap to be safe
+  default: 4,
+};
+
+const semaphoreMap = new Map<string, Semaphore>();
+
+function getSemaphore(group: string): Semaphore {
+  const existing = semaphoreMap.get(group);
+  if (existing) return existing;
+  const envName = `NC_EXEC_CONCURRENCY_${group.toUpperCase()}`;
+  const limit = envConcurrency(envName, DEFAULT_GROUP_LIMITS[group] ?? DEFAULT_GROUP_LIMITS.default);
+  const sem = new Semaphore(limit);
+  semaphoreMap.set(group, sem);
+  return sem;
+}
 
 export interface RemoteExecOpts {
   /** Shell command to run on the render node. */
@@ -52,6 +73,12 @@ export interface RemoteExecOpts {
   agentName: string;
   sessionId?: string | null;
   runId?: string | null;
+  /**
+   * Optional concurrency group. Calls sharing a group are limited by a semaphore
+   * so the render node (or an upstream provider) is not swamped. Examples:
+   * "openmontage" for pipeline stage runs, "voidai" for image-gen calls.
+   */
+  concurrencyGroup?: string;
 }
 
 export interface RemoteExecResult {
@@ -82,8 +109,23 @@ function ssh(command: string, opts: RemoteExecOpts, timeoutMs: number) {
 /**
  * Run a command on the render node with optional provider-secret injection.
  * When secretNames is empty this is a thin, credential-free ssh passthrough.
+ * If opts.concurrencyGroup is set, the call participates in a per-group semaphore
+ * to avoid swamping the node or upstream providers.
  */
 export async function execRemoteWithSecrets(opts: RemoteExecOpts): Promise<RemoteExecResult> {
+  const group = opts.concurrencyGroup;
+  if (!group) return execRemoteWithSecretsUnlimited(opts);
+
+  const sem = getSemaphore(group);
+  const permit = await sem.acquire();
+  try {
+    return await execRemoteWithSecretsUnlimited(opts);
+  } finally {
+    permit.release();
+  }
+}
+
+async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<RemoteExecResult> {
   const machine = MACHINE();
   const timeoutMs = Math.max(1_000, Math.min(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS));
   const secretNames = (opts.secretNames ?? []).filter(Boolean);

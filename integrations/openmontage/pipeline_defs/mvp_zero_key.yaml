@@ -10,15 +10,15 @@ description: >
   a real end-to-end render without a scaffolded Remotion project (Node
   presence on the render node was only ever confirmed by a reachability ping,
   never a working `remotion-composer`).
-category: mvp
-stability: experimental
+category: custom
+stability: beta
 default_checkpoint_policy: guided
 
 # No executive-producer orchestration for the MVP — checkpoint-per-stage,
 # driven directly by Sachi per the P3.1 design (§10-P3 of the studio-tab
 # spec), one short agent_task per stage. Revisit once P3.1's orchestration
-# loop is proven (blocked pending Jarvis's reaped-task/resume demonstration —
-# see gate-review conditions, 2026-07-13).
+# loop is proven (checkpoint-resume idempotency demonstrated by Jarvis,
+# 2026-07-13 — see scripts/_prove_checkpoint_resume.ts).
 orchestration:
   mode: none
 
@@ -28,10 +28,13 @@ extensions:
   custom_skills: false
   custom_tools: false
 
-# Governance note carried as manifest-level data so any orchestrator (Sachi's
-# stage loop, or a future automated one) can assert it before calling
-# video_compose, rather than trusting proposal-stage free text:
-render_runtime_lock: ffmpeg
+# Governance note carried as manifest data (under the schema's free-form
+# `metadata` object — a top-level render_runtime_lock key fails schema
+# validation, additionalProperties:false) so any orchestrator (Sachi's stage
+# loop, or a future automated one) can assert it before calling video_compose,
+# rather than trusting proposal-stage free text:
+metadata:
+  render_runtime_lock: ffmpeg
 
 required_skills:
   - meta/checkpoint-protocol

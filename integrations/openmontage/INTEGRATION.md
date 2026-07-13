@@ -177,7 +177,107 @@ proposal-stage choice, no silent fallback, and every stage's
 - Condition 4: AGPLv3 stays a tracked open item (§8.1 of the spec), no owner
   assigned yet, no action needed for P3.
 
-**Status: both P3.0 deliverables that were actionable are done** (manifest +
-ffmpeg proof). VoidAI image proof is code-complete and correctly diagnosed as
-blocked by a live upstream 503 — re-run once VoidAI recovers, then ping
-A.S.A.G.I for the P3.1 re-review as requested.
+---
+
+## P3.1 gate proof — checkpoint resume under reaped stage task ✅ (2026-07-13)
+
+**Driver:** `scripts/_prove_checkpoint_resume.ts` — run with `npx tsx scripts/_prove_checkpoint_resume.ts`.
+
+**What it proves (live on the render node):**
+1. A minimal schema-valid pipeline (`jarvis-resume-proof`) is written to the
+   render node's `pipeline_defs/`.
+2. A project is bootstrapped with `assets` and `edit` already `completed`.
+3. A `compose` stage child process writes `checkpoint_compose.json` with
+   `status=in_progress`, begins long render work, and is killed with **SIGKILL**
+   after ~5 s.
+4. Post-kill inspection shows:
+   - `checkpoint_compose.json` parses cleanly (atomic tmp→replace write).
+   - `checkpoint_compose.json` status is `in_progress`.
+   - `get_next_stage()` returns **`compose`** — the stage is not skipped and
+     not double-marked complete.
+5. The `compose` stage is re-run from the same entry point, completes, and
+   writes `checkpoint_compose.json` with `status=completed`.
+6. `get_next_stage()` then returns **`publish`** — the pipeline advances
+   exactly one stage.
+7. `history/` contains **no** archived `checkpoint_compose_*.json` entries,
+   confirming no duplicate completed checkpoints were produced.
+
+**Result:** checkpoint resume is idempotent at the stage-driver layer. A
+reaped `agent_task` mid-stage can be re-driven via `get_next_stage()` without
+corrupting the checkpoint JSON, without skipping the stage, and without
+double-completing it.
+
+**Caveat:** the tool layer itself (`video_compose` `resume_support =
+FROM_START`) restarts the render from scratch on resume. The checkpoint layer
+guarantees the *stage* is resumed exactly once; idempotency of the actual
+render work inside the tool is a separate concern that P3.1 can address by
+writing a deterministic `output_path` and, if needed, segment-level resume
+later. For the MVP ffmpeg path this is acceptable because re-executing a
+short compose is bounded and cheap.
+
+**Side finding:** `pipeline_defs/mvp_zero_key.yaml` fails schema validation
+(`category: mvp` not in enum, `stability: experimental` not in enum,
+`render_runtime_lock` is an unexpected top-level property). The proof above
+uses a temporary schema-valid manifest for the gate demonstration. The
+`mvp_zero_key` manifest should be cleaned up before it is used in a real
+Sachi loop.
+
+---
+
+## P3.1 gate follow-ups closed (2026-07-13, same day)
+
+**Independent re-verification.** Re-ran `_prove_checkpoint_resume.ts` myself
+(not just reviewed the writeup) — reproduced the identical result: kill mid
+`compose`, `checkpoint_compose.json` stays `in_progress` and parses clean,
+`get_next_stage()` returns `compose`, resume completes and `get_next_stage()`
+then returns `publish`, zero duplicate `history/` entries. Condition 2 is
+genuinely closed, not just asserted.
+
+**`mvp_zero_key.yaml` schema fix — done.** Per Jarvis's side finding, fixed
+against `schemas/pipelines/pipeline_manifest.schema.json` directly (both
+top-level and stage objects are `additionalProperties: false`):
+- `category: mvp` → `category: custom` (valid enum: talking_head, generated,
+  hybrid, screen_recording, animation, cinematic, custom).
+- `stability: experimental` → `stability: beta` (valid enum: production, beta).
+- `render_runtime_lock: ffmpeg` moved from a top-level key (rejected) into
+  `metadata.render_runtime_lock` (the schema's designated free-form escape
+  hatch). Re-vendored and validated with the render node's own `jsonschema`
+  validator: `SCHEMA_VALID=True`. The manifest is now real, not just
+  YAML-parseable.
+
+**Condition 3 — render-node concurrency cap, ✅ implemented and proven.**
+Jarvis added `src/utils/semaphore.ts` (tiny async semaphore, zero deps) and
+wired it into `execRemoteWithSecrets` via an opt-in `concurrencyGroup` field
+— fully backward-compatible (no group = old unlimited behavior, so nothing
+else in the codebase is affected). Default caps: `openmontage`→2 (ffmpeg/
+Remotion CPU/IO-heavy), `voidai`→3 (headroom under VoidAI's 100 req/min
+`user_concurrent_limit`), `kokoro`→4, override via `NC_EXEC_CONCURRENCY_*`
+env vars.
+
+`scripts/_prove_render_node_concurrency.ts` launches 4 concurrent workers
+under group `"openmontage"` (cap 2) and each worker prints its own
+`date +%s.%N` start/end markers *on the render node* so overlap is measured
+from the real remote execution window, not local call-site timing. First run
+of this proof produced a false-negative (`max overlap: 4`) because it
+measured overlap from the JS call-site timestamp taken *before* the semaphore
+acquire — queued workers "start" near t=0 in JS terms, which inflates their
+interval to include the queue-wait and makes 4 workers look like they overlap
+when only 2 were ever actually executing on the node. Fixed to parse the
+embedded remote epoch markers instead. Live corrected result:
+`worker-0/1` execute 1783972830.92→1783972837.10 (batch 1),
+`worker-2/3` execute 1783972838.10→1783972844.35 (batch 2, after batch 1
+fully drains) — **max real overlap = 2**, remote span 13,426ms ≥ the
+expected ≥12,000ms for cap-2 serialised scheduling. Cap is genuinely
+respected, not just asserted.
+
+**Known limitation (flagged, not blocking):** the semaphore is in-process —
+it caps concurrency from a single NeuroClaw process instance, not globally
+across every process that might hit the render node or a shared VoidAI key.
+Fine for the current single-instance deployment; worth revisiting if that
+ever changes.
+
+**P3.1 status:** all four gate conditions are now closed with live proof
+(not design notes): vendor-to-main (✅ prior), checkpoint-resume idempotency
+(✅ proven + independently reproduced), concurrency cap (✅ implemented +
+proven, bug in the proof itself caught and fixed), AGPLv3 (tracked, no owner
+needed yet). Ready for A.S.A.G.I's P3.1 kickoff re-review.
