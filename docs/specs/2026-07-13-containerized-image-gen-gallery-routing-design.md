@@ -1,7 +1,7 @@
 # Route containerized image-gen output into the Supabase gallery
 
 **Date:** 2026-07-13
-**Status:** Design — pending review (Asagi)
+**Status:** Design — reviewed by Asagi (2026-07-13), revised per review
 **Branch:** `agent/image-gallery-routing`
 
 ## Problem
@@ -39,7 +39,7 @@ The direct-API tools (`voidai_image`, `abacus_image`) work because they return *
 `https://` URLs**. The four containerized tools return a container-internal **file path**, and
 the host-side code cannot bridge it:
 
-- `proxyMcpImageTool` (`registry.ts:408-468`) guards on `fs.existsSync(filePath)` → **false
+- `proxyMcpImageTool` (`registry.ts:408-462`) guards on `fs.existsSync(filePath)` → **false
   on the host** → falls through, returns raw path text, **no inline delivery, no archive**.
 - `gemini_web_generate_image` (`registry.ts:1223-1301`) does `fs.readFileSync(absPath)` →
   **throws** → caught → returns `{ ok:false, error:'Could not read generated image at
@@ -60,98 +60,133 @@ correct prompt/agent metadata — with zero new storage system introduced. Plus 
 backfill of the images already orphaned in the volumes.
 
 Non-goals: no new storage backend (Supabase `agent-images` is the target, consistent with
-every other image tool); no change to the Gallery UI, `agent_images` schema, or
+every other image tool); no change to the Gallery UI, the `agent_images` **schema**, or
 `archiveGeneratedImage` internals; no MinIO/R2 involvement.
 
 ## Approach
 
-### Decision: cross the container boundary with base64 (Approach A)
+### Decision: cross the container boundary with the image bytes, in-band (Approach A)
 
 The root cause is a transport problem — the bytes are stuck inside the container. Options
 considered:
 
-- **A. Return the bytes as base64 (chosen).** Each MCP agent appends the image's base64 to
-  its returned blob; each host wrapper prefers that base64 and feeds it to the existing
-  `deliverAndArchive()`. This is exactly how `voidai_image`/`abacus_image` already behave, and
-  `archiveGeneratedImage` already prefers base64 — it plugs straight in. No Docker volume/mount
-  surgery; works regardless of where the container runs. `gemini_web` already passes base64
-  into `archiveGeneratedImage` host-side once it can read the file, so base64-as-archive-input
-  is a proven path; the only new element is base64-as-transport-out-of-the-container (a larger
-  string in the MCP text response).
+- **A. Return the image bytes in-band from the MCP tool (chosen).** Each MCP agent returns
+  the actual image bytes alongside its text; each host wrapper prefers those bytes and feeds
+  them to the existing `deliverAndArchive()`. This is how `voidai_image`/`abacus_image` already
+  behave (they hand base64 straight to the chokepoint), and `archiveGeneratedImage` already
+  prefers base64 — so it plugs in with no change to the chokepoint or the schema. No Docker
+  volume/mount surgery; works regardless of where the container runs.
 - **B. Bind-mount `/data/outputs` to a host dir + translate the returned path host-side.**
-  Rejected as primary: no Python change to the three wrapped agents, but introduces a shared
-  host directory that grows unbounded and needs its own cleanup, plus a path-translation shim;
-  more ops-fragile, and still needs a `grok_web` wrapper and container recreate anyway.
+  Rejected: introduces a shared host directory that grows unbounded and needs its own cleanup,
+  plus a path-translation shim — "now you own a directory forever" ops debt. Still needs a
+  `grok_web` wrapper and a container recreate anyway.
 - **C. Agents upload to Supabase themselves.** Rejected: spreads the Supabase service key into
   four containers and bypasses the single chokepoint.
 
-### Transport contract
+### Transport contract: native MCP `ImageContent`, not a hand-rolled text field
 
-Each image MCP agent's return blob gains one delimited field carrying the raw image bytes,
-base64-encoded:
+**(Revised per Asagi review.)** The bytes cross the boundary as MCP's **native `ImageContent`
+content block** (`{ type: "image", data: <base64>, mimeType: <mime> }`), *not* as a bespoke
+`image_b64:` line inside the plaintext blob. The repo already has the plumbing for this:
 
-```
-path: /data/outputs/<uuid>.<ext>
-description: <prompt>
-image_b64: <base64 of the image bytes>
-```
+- `src/mcp/mcp-client.ts:178-183` already special-cases image content blocks (`hasImageBlocks`).
+- `src/agent/mcp-backed-agent.ts:228-235` already decodes `c.type === 'image'`.
+- FastMCP ships an `Image` helper and supports mixed list returns
+  (`fastmcp/tools/base.py:556-581`): a tool can `return [f"path: {p}\ndescription: {prompt}",
+  Image(data=body, format=ext)]` and FastMCP emits a proper text block **plus** a proper
+  `ImageContent` block automatically.
 
-- `path`/`description` are retained unchanged for backward compatibility.
-- `image_b64` is the load-bearing field going forward. Host wrappers parse `image_b64:` and,
-  when present, hand it to `deliverAndArchive()` as base64 (never touching the filesystem).
-- Field is last in the blob (single-line base64) so a naive `image_b64:\s*(\S+)` parse is
-  unambiguous and cheap.
-- Mime is inferred from the file extension in `path` (fallback `image/png`), matching how the
-  existing wrappers tag mime.
+Why this over a custom `image_b64:` text field (both were on the table; this is the deciding
+rationale for the record):
 
-### Volume growth
+- **No regex fragility.** A `image_b64:\s*(\S+)` parse silently truncates if the base64 ever
+  contains whitespace (e.g. `base64.encodebytes()` wraps at 76 chars), archiving corrupt bytes
+  with no error surfaced. A typed content block has no such failure mode.
+- **No delimiter collision.** `description:` carries the raw, unescaped user prompt; a prompt
+  containing a line like `path:` or `image_b64:` would misparse a text pseudo-protocol. The
+  content block is out-of-band from the prompt text by construction.
+- **One convention, not two.** The fleet already consumes `ImageContent` blocks; adding a
+  second hand-rolled image-in-text convention would leave two ways to get an image out of MCP
+  living side by side.
 
-`image_b64` makes the on-disk file non-load-bearing. To avoid unbounded volume growth, each
-agent writes its temp file under an **ephemeral** dir (e.g. `/tmp` inside the container)
-rather than the named `pa-*-outputs` volume, OR unlinks the file after encoding. The chosen
-mechanism per agent is an implementation detail; the invariant is: **no unbounded growth of a
-named volume from this path going forward.** (This does not affect the one-time backfill,
-which reads the historical volume contents before any cleanup.)
+The returned **text** block retains `path:`/`description:` unchanged for backward
+compatibility and logging. The **image** block is the load-bearing transport going forward.
+
+### Volume growth: no disk write on the transport path (hard requirement)
+
+**(Revised per Asagi review — this is a requirement, not an option.)** In every agent the raw
+image bytes are already an in-memory `bytes` object *before* the current `Path(path).write_bytes(...)`
+call (confirmed in `gemini_web_agent.py:558-566`, where `body` is built from a CDP
+`Uint8Array` read prior to the write). The transport path **base64-encodes those in-memory
+bytes directly and does not write to the named volume at all.**
+
+Writing to `/tmp` instead is explicitly **not** an acceptable substitute: none of these four
+containers mount `/tmp` as `tmpfs` (verified in `pydantic-agents/docker-compose.yml`), so that
+merely relocates the leak from an observable named volume into the container's overlay2
+writable layer — less visible, still unbounded. If a debug artifact on disk is genuinely
+wanted, an **unconditional `unlink` after encoding** is mandatory (not optional), plus a
+size/TTL sweep as defense-in-depth (same pattern as `project_sandbox_cleanup_persistent`).
 
 ### Changes
 
 **1. MCP agents (Python — `pydantic-agents/`)**
 - `grok_image_agent/agent.py`, `grok_web_agent/agent.py`, `gemini_web_agent/agent.py`,
   `chatgpt_image_agent/agent.py` (and any gpt/gemini API agent reached via
-  `proxyMcpImageTool`): after producing bytes, append `image_b64: <base64>` to the returned
-  text blob. Address volume growth per above.
+  `proxyMcpImageTool`): return the in-memory image bytes as a FastMCP `Image` block in a mixed
+  list return, alongside the existing `path:`/`description:` text. Encode from the in-memory
+  `bytes` — no volume write on the transport path (see Volume growth).
 
 **2. Host wrappers (`src/tools/registry.ts`) — one shared fix covers most tools**
-- `proxyMcpImageTool` (408–468): parse `image_b64:` from the returned text; when present, pass
-  it as `base64` to `deliverAndArchive()` and skip the `fs.existsSync`/path branch entirely.
-  Retain the existing path branch as a fallback for tools not yet emitting base64. (Covers
-  `gpt_image_*`, `grok_image_edit`, `grok_image_compose`, `gemini_image_generate/edit`.)
-- `gemini_web_generate_image` handler (1223–1301): same — prefer `image_b64:` over
-  `fs.readFileSync`.
+- `proxyMcpImageTool` (~408–462): when the MCP result carries an image content block
+  (`b?.type === 'image'`), pass `b.data` as `base64` (with `b.mimeType`) to
+  `deliverAndArchive()` and skip the `fs.existsSync`/path branch. **Keep the existing path
+  branch untouched as the fallback** for results without an image block. (Covers `gpt_image_*`,
+  `grok_image_edit`, `grok_image_compose`, `gemini_image_generate/edit`.) The diff is strictly
+  additive — do **not** touch `voidai_image`/`abacus_image` (separate handlers; Asagi confirmed
+  they never route through `proxyMcpImageTool`, so zero blast radius).
+- `gemini_web_generate_image` handler (1223–1301): same — prefer the image content block over
+  `fs.readFileSync`. Note this tool has **two** independent host parsers (this bespoke
+  raw-fetch handler *and* the registered-MCP route via `proxyMcpImageTool`); both must be
+  patched, and this duplication is called out as tech debt (they can drift independently).
 
 **3. New wrapper for `grok_web` (7113)**
 - Add the missing host wrapper + tool registration (mirroring the other web-image
   registrations) so `grok_web` is callable and its output archives through the same chokepoint.
 
 **4. One-time backfill script (`scripts/`)**
-- Enumerate the orphaned files under `/var/lib/docker/volumes/pa-*-outputs/_data/` (via
-  `docker cp` / `docker run` reading the named volume, or direct FS read where permitted).
-- For each: upload to the `agent-images` bucket and insert an `agent_images` row via the same
-  `archiveGeneratedImage`/`recordAgentImage` path, `source_tool` tagged `backfill:<tool>`.
-- **Idempotent:** skip files already imported (dedup on a deterministic key, e.g. original
-  filename recorded in metadata), so re-runs are safe.
+- **Volume read (concrete choice):** enumerate/copy the orphaned files with a throwaway helper
+  container — `docker run --rm -v pa-<tool>-outputs:/data alpine ...` (or `docker cp` from a
+  transient container) — rather than assuming host access to `/var/lib/docker/volumes/...`
+  (which needs root/docker-group). Committing to the helper-container path avoids the
+  "where permitted" ambiguity.
+- For each file: upload to the `agent-images` bucket and insert an `agent_images` row via the
+  same `archiveGeneratedImage`/`recordAgentImage` path, `source_tool` tagged `backfill:<tool>`.
+- **Idempotency (revised):** `agent_images` has **no** metadata/filename column and **no**
+  unique constraint (`db.ts:601-616`), and a schema change is out of scope — so dedup lives
+  **entirely in a script-local ledger** (e.g. `scripts/.backfill-state.json` or a small
+  sidecar SQLite), keyed by `sha256(bytes)`. The script checks the ledger before uploading;
+  re-runs skip known hashes. This touches neither the `agent_images` schema nor gallery
+  display fields.
+- **Post-backfill volume prune:** after a file is successfully archived **and** recorded in the
+  ledger, delete it from its source volume (via the same helper container). Otherwise the
+  historical bloat sits in the volumes forever — the Volume-growth requirement only covers the
+  *new* code path.
 
 **5. Rollout**
 - Rebuild/recreate the four containers to pick up the new agent output (`docker compose ...`
-  in `pydantic-agents/`). Done from this worktree per multi-agent repo discipline — not by
+  in `pydantic-agents/`), done from this worktree per multi-agent repo discipline — not by
   editing the shared `/home/neuroclaw-v1` deploy tree directly.
+- **Login state is safe:** each browser agent's logged-in profile lives in a **separate
+  profile volume** (`gemini-web-profile`, `grok-web-profile`, …), distinct from its
+  `-outputs` volume (verified in compose). Recreating the compose service does **not** wipe
+  login state — no re-auth of the four browser sessions required.
 
 ## Data flow (after)
 
 ```
 MCP image tool (container)
-  → returns blob incl. image_b64
-  → host wrapper (registry.ts) parses image_b64
+  → returns text block (path/description) + ImageContent block (base64 bytes)
+  → host wrapper (registry.ts) reads the image content block
   → deliverAndArchive()                     [unchanged]
       → send_image_to_user  (inline render — now works)
       → archiveGeneratedImage()             [unchanged]
@@ -164,22 +199,27 @@ MCP image tool (container)
 
 - Archive stays **fire-and-forget / never-throws** (`archiveGeneratedImage` contract
   preserved): a failed upload never blocks inline delivery.
-- If an agent fails to produce `image_b64` (old container, encode error), the host wrapper
-  falls back to today's behavior (path text / `ok:false`) — no regression versus current
-  state.
-- Backfill failures are per-file isolated and logged; a bad file never aborts the run.
-- Base64 payload size: web images are ~0.5–3 MB → ~0.7–4 MB of text over the MCP HTTP
-  transport. Acceptable; matches the base64 volume the working tools already move.
+- **Old container / new host code:** if a result carries no image content block (agent not yet
+  rebuilt, or encode error), the host wrapper falls back to today's path branch — no regression
+  versus current state. This ordering (deploy host code before / independent of container
+  rebuild) must not throw.
+- Backfill failures are per-file isolated and logged; a bad file never aborts the run, and a
+  file is pruned from its volume only after both a successful archive and a ledger write.
+- Payload size: web images are ~0.5–3 MB → ~0.7–4 MB base64 over the MCP HTTP transport.
+  Acceptable; matches the base64 volume the working tools already move. (`send_image_to_user`
+  imposes no explicit size cap of its own; it relies on downstream/Express body limits.)
 
 ## Testing / verification
 
 1. Generate one image via **each** of the four tools (`grok_web`, `grok_image`, `gemini_web`,
    `chatgpt`) → confirm (a) it renders inline in chat and (b) it appears in the Studio Gallery
    tab with correct `prompt` + `agent_name` + `source_tool`.
-2. Confirm a fresh generation no longer grows a `pa-*-outputs` named volume unbounded.
-3. Run the backfill → confirm orphaned images populate the gallery; run it a **second** time →
-   confirm no duplicates (idempotency).
-4. `npx tsc --noEmit` clean in the worktree.
+2. Confirm a fresh generation writes **no** file to a `pa-*-outputs` named volume.
+3. **Fallback case:** run new host code against a not-yet-rebuilt container (no image block) →
+   confirm it degrades to today's behavior without throwing.
+4. Run the backfill → confirm orphaned images populate the gallery and their source-volume
+   files are pruned; run it a **second** time → confirm no duplicates (ledger idempotency).
+5. `npx tsc --noEmit` clean in the worktree.
 
 ## Rollback
 
@@ -187,4 +227,14 @@ MCP image tool (container)
   prior behavior.
 - No schema change, no new storage, no config flag flip required — revert is a code revert +
   container recreate.
-```
+
+## Review trail
+
+- **Asagi (2026-07-13):** "Ship it, with three changes." Applied: (1) native `ImageContent`
+  block instead of `image_b64:` text field; (2) no-disk-write made a hard requirement with
+  in-memory encoding; (3) backfill idempotency moved to a script-local `sha256` ledger (schema
+  has no dedup column). Also folded in: concrete helper-container volume-read, post-backfill
+  volume prune, explicit fallback/old-container test case, confirmation that profile volumes
+  are distinct from output volumes, and the note that `voidai_image`/`abacus_image` are
+  out-of-blast-radius. Asagi confirmed clean: chokepoint reuse, fallback contract,
+  non-regression on the direct-API tools, rollback story.
