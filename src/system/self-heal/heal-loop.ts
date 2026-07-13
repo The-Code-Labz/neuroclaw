@@ -16,10 +16,10 @@
 //                times in one autonomous run is a SYSTEMIC blocker; stop feeding
 //                the retry loop, escalate once, suppress the rest (ASAGI #8).
 //
-// SHADOW MODE (default): steps 1-3 run and log, but the returned decision never
-// alters the holdout loop's behavior. Flipping SELF_HEAL_SHADOW=false lets the
-// storm-breaker suppression + trusted-fix injection take effect (gated on the
-// promotion bar).
+// PHASE 2 SPLIT GATE (default): SELF_HEAL_SHADOW=false leaves two independent
+// sub-gates. SELF_HEAL_STORM_BREAKER=true (default ON) arms the runaway-retry
+// storm-breaker immediately. SELF_HEAL_FIX_INJECTION=false (default OFF) keeps
+// trusted-fix injection dark until a human reviews candidate fixes and flips it.
 
 import { config } from '../../config';
 import { logger } from '../../utils/logger';
@@ -90,9 +90,9 @@ export function onReviewFailed(opts: {
 
     const decision: ReviewFailureDecision = {
       signature:  ev.signature,
-      suppress:   storm && !shadow,           // shadow never suppresses
+      suppress:   storm && config.selfHeal.stormBreakerActive, // split-gate: storm-breaker
       stormCount,
-      injectFix:  (!shadow && fix.kind === 'trusted') ? fix.fix : null,
+      injectFix:  (config.selfHeal.fixInjectionActive && fix.kind === 'trusted') ? fix.fix : null, // split-gate: injection
       fixKind:    fix.kind,
       shadow,
     };
@@ -155,4 +155,4 @@ export function onReviewPassed(opts: {
   }
 }
 
-export { healMemoryStats } from './failure-memory';
+export { healMemoryStats, candidateFixes } from './failure-memory';

@@ -236,22 +236,36 @@ export const config = {
     };
   },
   get selfHeal() {
+    // Master shadow / panic switch. When true it forces BOTH action mechanisms
+    // inert, preserving the observe/learn-only posture. When false, two
+    // independent sub-gates control the action surface.
+    const shadow = (process.env.SELF_HEAL_SHADOW ?? 'true').toLowerCase() !== 'false';
     return {
       // Master switch. When false, no failure observation, no learning, no repair.
       enabled:      (process.env.SELF_HEAL_ENABLED ?? 'true').toLowerCase() !== 'false',
       // SHADOW-MODE default ON: observe + build failure-memory + LOG would-repair
       // decisions, but never actually inject a stored fix or trip a live repair.
-      // Flip to false only after the promotion bar is met (ASAGI Q4).
-      shadowMode:   (process.env.SELF_HEAL_SHADOW ?? 'true').toLowerCase() !== 'false',
+      shadowMode:   shadow,
       // Learn stage (Verify-gated). Off ⇒ observe-only, never persists verified fixes.
       learnEnabled: (process.env.SELF_HEAL_LEARN ?? 'true').toLowerCase() !== 'false',
-      // Per-task bounded repair attempts before escalate. Matches task max_retries intent.
-      maxRepairAttempts: parseInt(process.env.SELF_HEAL_MAX_REPAIR ?? '2', 10),
       // Run-level signature-storm breaker: same signature this many times in one
       // autonomous run ⇒ stop repairing it, escalate once, suppress the rest.
+      // Default ON when out of shadow; flip SELF_HEAL_STORM_BREAKER=false to disable.
+      stormBreakerActive: shadow
+        ? false
+        : (process.env.SELF_HEAL_STORM_BREAKER ?? 'true').toLowerCase() !== 'false',
+      // Verified-fix injection: folds a trusted stored fix into the critique fed
+      // back to the agent. Default OFF even out of shadow; must be explicitly
+      // armed with SELF_HEAL_FIX_INJECTION=true after human review of candidates.
+      fixInjectionActive: shadow
+        ? false
+        : (process.env.SELF_HEAL_FIX_INJECTION ?? 'false').toLowerCase() === 'true',
+      // Per-task bounded repair attempts before escalate. Matches task max_retries intent.
+      maxRepairAttempts: parseInt(process.env.SELF_HEAL_MAX_REPAIR ?? '2', 10),
       stormThreshold:    parseInt(process.env.SELF_HEAL_STORM_THRESHOLD ?? '3', 10),
       // Confidence gate: a stored fix is blind-trusted only at/above this hit-count
-      // with a clean verify record; below it, the fix is fed as a PRIOR, not injected.
+      // with a clean verify record AND with verify passes from at least this many
+      // distinct sessions. Below the bar the fix is fed as a PRIOR, not injected.
       trustHitCount:     parseInt(process.env.SELF_HEAL_TRUST_HITS ?? '2', 10),
       // Phases permanently excluded from Learn (noise / footgun automation).
       // vcs = git-state artifacts; infra = host/liveness timing coincidences.
