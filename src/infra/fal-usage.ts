@@ -1,21 +1,21 @@
 // src/infra/fal-usage.ts
 // fal.ai account balance. Plain authenticated REST — no PTY, instant.
-//   GET https://rest.alpha.fal.ai/billing/user_details
+//   GET https://rest.alpha.fal.ai/billing/user_balance
 //     Authorization: Key $FAL_ADMIN_API_KEY
-//   → { ...balance fields... }  (shape unverified — admin-key gated)
+//   → raw numeric body, e.g. `9.914`  (USD credit balance, NOT JSON)
 //
 // GOTCHA (verified live 2026-07-12): fal's balance surface is ADMIN-key gated.
 // A standard queue key (the one the fal_image tool uses) returns:
 //   403 "This operation is only supported for ADMIN keys"
-// So this fetcher prefers a DEDICATED FAL_ADMIN_API_KEY (broker: SHARED_FAL_ADMIN_KEY)
+// So this fetcher prefers a DEDICATED FAL_ADMIN_API_KEY (broker: SHARED_FAL_ADMIN_API_KEY)
 // and falls back to FAL_API_KEY only to surface the actionable 403. This avoids
-// forcing the user to swap their working queue key for an admin key. Until an admin
-// key is added it fail-softs with a clear "needs ADMIN key" message — the moment
-// SHARED_FAL_ADMIN_KEY lands in the broker, the panel lights up.
+// forcing the user to swap their working queue key for an admin key.
 //
-// The response shape could not be verified without an admin key, so parsing is
-// defensive: scan for the first plausible numeric balance field. Like KIE this is a
-// capless balance → high-water-mark drain gauge, absolute value in the note.
+// ENDPOINT NOTE (verified live 2026-07-12): /billing/user_details returns account
+// STATUS (is_locked, payment_verification_status) with NO balance number. The actual
+// credit balance lives at /billing/user_balance and comes back as a bare number
+// (text/plain, no JSON envelope). Like KIE this is a capless prepaid balance →
+// high-water-mark drain gauge, absolute value in the note.
 import { logger } from '../utils/logger';
 import type { ProviderLimits, LimitWindow } from './provider-limits';
 
@@ -61,7 +61,7 @@ export async function fetchFalUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Pro
 
   let res: Response;
   try {
-    res = await fetch(`${BILLING_HOST}/billing/user_details`, {
+    res = await fetch(`${BILLING_HOST}/billing/user_balance`, {
       headers: { Authorization: `Key ${key}` },
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -78,21 +78,27 @@ export async function fetchFalUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Pro
       windows: [],
       error: hasDedicatedAdminKey()
         ? 'admin key rejected (403)'
-        : 'needs ADMIN key (fal.ai/dashboard/keys → SHARED_FAL_ADMIN_KEY)',
+        : 'needs ADMIN key (fal.ai/dashboard/keys → SHARED_FAL_ADMIN_API_KEY)',
     };
   }
   if (!res.ok) return { ok: false, provider: 'fal', windows: [], error: `HTTP ${res.status}` };
 
-  let data: unknown;
+  // /billing/user_balance returns a bare number as text/plain (e.g. "9.914").
+  // Parse defensively: try raw-number first, fall back to a JSON balance field
+  // in case fal ever wraps it.
+  let balance: number | null = null;
   try {
-    data = await res.json();
+    const raw = (await res.text()).trim();
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum)) balance = asNum;
+    else {
+      try { balance = extractBalance(JSON.parse(raw)); } catch { /* not JSON */ }
+    }
   } catch {
-    return { ok: false, provider: 'fal', windows: [], error: 'Failed to parse response JSON' };
+    return { ok: false, provider: 'fal', windows: [], error: 'Failed to read balance response' };
   }
-
-  const balance = extractBalance(data);
   if (balance === null) {
-    return { ok: false, provider: 'fal', windows: [], error: 'no balance field in response' };
+    return { ok: false, provider: 'fal', windows: [], error: 'no balance in response' };
   }
 
   peakBalance = Math.max(peakBalance, balance);

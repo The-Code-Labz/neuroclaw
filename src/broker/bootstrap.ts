@@ -214,7 +214,7 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['FAL_API_KEY', 'SHARED_FAL_API_KEY'], envVar: 'FAL_API_KEY' },
   // fal balance (usage panel) is ADMIN-key gated — a SEPARATE key from the queue
   // key above. Optional; when present the fal.ai usage panel lights up.
-  { brokerNames: ['FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_KEY'], envVar: 'FAL_ADMIN_API_KEY' },
+  { brokerNames: ['FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_KEY'], envVar: 'FAL_ADMIN_API_KEY' },
 ];
 
 /**
