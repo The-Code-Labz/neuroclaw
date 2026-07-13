@@ -26,7 +26,7 @@ import {
 import { searchKnowledgeBase, searchCodeExamples, listSources } from '../kb/kb-search';
 import { crawlAndIndex, ingestKbContent } from '../kb/kb-ingest';
 import {
-  getAllAgents, getAgentByName, getAgentById, getDb,
+  getAllAgents, getAgentByName, getAgentById, getDb, logAudit,
   createSession, saveMessage,
   createAgentMessage, updateAgentMessageResponse, markAgentMessagesDelivered,
   createAgentUserMessage,
@@ -2673,15 +2673,16 @@ Requires ABACUS_API_KEY in .env.`,
         if (!args.title) return { ok: false, error: 'title is required for create' };
         const projectId = args.project_id ?? getDefaultProject().id;
         const t = await createTask(args.title, {
-          description:    args.description,
-          project_id:     projectId,
-          parent_task_id: args.parent_task_id,
-          assignee:       args.assignee,
-          priority_level: args.priority_level,
-          task_order:     args.task_order,
-          feature:        args.feature,
-          sources:        args.sources,
-          code_examples:  args.code_examples,
+          description:       args.description,
+          project_id:        projectId,
+          parent_task_id:    args.parent_task_id,
+          assignee:          args.assignee,
+          priority_level:    args.priority_level,
+          task_order:        args.task_order,
+          feature:           args.feature,
+          sources:           args.sources,
+          code_examples:     args.code_examples,
+          verification_mode: args.verification_mode,
         });
         if (args.status && args.status !== 'todo') {
           updateTask(t.id, { status: args.status });
@@ -2693,6 +2694,23 @@ Requires ABACUS_API_KEY in .env.`,
       if (!existing) return { ok: false, error: `task "${args.task_id}" not found` };
 
       if (args.action === 'update') {
+        // Self-declare bypass guard: verification_mode is creation-only and
+        // immutable. Stripping it here prevents an assignee from flipping its
+        // own reconcile task to 'review' and skipping the HEAD-moved gate.
+        if (args.verification_mode !== undefined) {
+          const isSelf = ctx.agentId != null && ctx.agentId === existing.agent_id;
+          logAudit('task_verification_mode_rejected', 'task', existing.id, {
+            attempted: args.verification_mode,
+            actorAgentId: ctx.agentId ?? null,
+            isAssignee: isSelf,
+          });
+          logger.warn('registry: verification_mode ignored on task update (creation-only)', {
+            taskId: existing.id,
+            actorAgentId: ctx.agentId,
+            isAssignee: isSelf,
+            attempted: args.verification_mode,
+          });
+        }
         updateTask(existing.id, {
           title:          args.title,
           description:    args.description,
@@ -4213,6 +4231,7 @@ function serializeTask(t: AppTask): Record<string, unknown> {
     archived_by:    t.archived_by,
     session_id:     t.session_id,
     agent_id:       t.agent_id,
+    verification_mode: t.verification_mode,
     created_at:     t.created_at,
     updated_at:     t.updated_at,
   };

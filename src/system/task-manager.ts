@@ -11,6 +11,7 @@ export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed' | 'b
  *  Single source of truth for runtime validation (API + tools). */
 export const TASK_STATUSES: readonly string[] = ['todo', 'doing', 'review', 'done', 'failed', 'blocked', 'cancelled'];
 export type PriorityLevel = 'low' | 'medium' | 'high' | 'critical';
+export type TaskVerificationMode = 'reconcile' | 'review';
 
 export interface AppTask {
   id:             string;
@@ -40,6 +41,7 @@ export interface AppTask {
   max_retries:       number;
   task_source:       string;           // 'dashboard' | 'subtask' | 'background'
   archon_task_id:    string | null;    // legacy cross-reference column (unused; retained for schema compat)
+  verification_mode: TaskVerificationMode | null; // 'reconcile' | 'review' — set at creation by dispatcher
   created_at:        string;
   updated_at:        string;
 }
@@ -76,6 +78,7 @@ export interface CreateTaskOptions {
   code_examples?:   unknown;           // JSON-serialized into `code_examples`
   task_source?:     string;            // 'dashboard' | 'archon' | 'subtask' | 'background'
   archon_task_id?:  string;            // cross-reference to Archon/Supabase task ID
+  verification_mode?: TaskVerificationMode; // dispatcher-only: 'reconcile' asserts main moved, 'review' bypasses
   status?:          TaskStatus;        // initial status (defaults to 'todo')
 }
 
@@ -119,9 +122,10 @@ export async function createTask(
     INSERT INTO tasks (
       id, title, description, session_id, agent_id, priority,
       project_id, parent_task_id, assignee, task_order, feature,
-      sources, code_examples, priority_level, status, task_source, archon_task_id
+      sources, code_examples, priority_level, status, task_source, archon_task_id,
+      verification_mode
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     title,
@@ -140,6 +144,7 @@ export async function createTask(
     opts.status ?? 'todo',
     opts.task_source ?? 'dashboard',
     opts.archon_task_id ?? null,
+    opts.verification_mode ?? null,
   );
   logAudit('task_created', 'task', id, { title, agentId: resolvedAgentId, projectId });
   if (!opts.agentId && resolvedAgentId) {
