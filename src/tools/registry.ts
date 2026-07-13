@@ -118,6 +118,11 @@ export interface ToolDef<Schema extends z.ZodType = z.ZodType<any, any>> {
    *  call_tool. Keep the core set small — every core tool costs tokens on
    *  every single request. */
   core?: boolean;
+  /** Coarse output class for the token-optimization layer. 'retrieval' results
+   *  (memory, KB, RAG, uploads, vision) are NEVER compressed — their output is
+   *  signal, not noise. Omit for ordinary tools; the compression middleware
+   *  treats undefined as compressible (unless the name is on the exempt set). */
+  category?: 'retrieval' | 'action' | 'compute';
 }
 
 const ALLOW: GateResult = { allowed: true };
@@ -495,6 +500,7 @@ export const registry: ToolDef[] = [
   // ── memory / vault ───────────────────────────────────────────────────────
   {
     name:            'search_memory',
+    category:        'retrieval',
     core:            true,
     externalSurface: true,
     description: 'Search across memory_index + NeuroVault. Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
@@ -807,6 +813,7 @@ export const registry: ToolDef[] = [
   // ── knowledge base (Supabase RAG) ────────────────────────────────────────
   {
     name:        'search_knowledge_base',
+    category:    'retrieval',
     core:        true,
     externalSurface: true,
     description: 'Semantic search over the crawled documentation knowledge base. Use BEFORE answering questions about external libraries/docs the team has indexed.',
@@ -2059,6 +2066,7 @@ Requires ABACUS_API_KEY in .env.`,
   // ── Session uploads (files the user sent from Discord / web GUI) ──────────
   {
     name:        'list_uploads',
+    category:    'retrieval',
     core:        true,
     description: 'List every file the user uploaded in this session (documents, images, audio, video, or other) — id, name, type, size, on-disk path, and any processing already done (parsed/transcribed/described). Use get_upload to open one, analyze_image to look at a picture, or get_attachment_parsed for a pre-parsed document.',
     schema:      S.listUploadsSchema,
@@ -2088,6 +2096,7 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'analyze_image',
+    category:    'retrieval',
     core:        true,
     description: 'Look at an uploaded image and describe it. Pass an image upload id from list_uploads and an optional question to focus on. Returns a text description from the vision model and caches it on the upload.',
     schema:      S.analyzeImageSchema,
@@ -3698,6 +3707,7 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'get_attachment_parsed',
+    category:    'retrieval',
     core:        true,
     description: 'Retrieve pre-parsed text from a document the user uploaded. Returns the extracted title, markdown body, and stats from the docuflow parse — no base64 involved. Only works for documents marked "✓ pre-parsed" in the system context block. If the document was not pre-parsed (docuflow was unreachable at upload time), use get_attachment instead.',
     schema:      S.getAttachmentParsedSchema,
@@ -3736,6 +3746,7 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'search_document',
+    category:    'retrieval',
     core:        true,
     description: 'Semantic search over a LARGE pre-parsed uploaded document — returns only the passages most relevant to your query instead of the whole markdown. Use this for documents flagged "use search_document" in the context block (too big to inline). For small docs, get_attachment_parsed (full markdown) is fine. Returns { ok, id, name, hits: [{ chunkIndex, content, score }] }.',
     schema:      S.searchDocumentSchema,

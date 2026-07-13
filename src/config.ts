@@ -593,6 +593,28 @@ export const config = {
       ].join(',')).split(',').map((s: string) => s.trim()).filter(Boolean),
     };
   },
+  // Universal token-optimization layer (spec 2026-07-10). Two independent
+  // components; both default-safe.
+  //  - Component A (verbosity directives) is per-agent opt-in via the agents
+  //    table, not env — no global flag here.
+  //  - Component B (tool-output compression) is a global middleware with a
+  //    kill switch + byte cap. Retrieval results are ALWAYS exempt regardless.
+  get tokenOpt() {
+    return {
+      // Compress noisy command/tool output before it re-enters model context.
+      // Default ON; flip TOKEN_OPT_TOOL_COMPRESSION=false to disable entirely.
+      toolCompression:  process.env.TOKEN_OPT_TOOL_COMPRESSION !== 'false',
+      // Per-result byte cap (final backstop; head+tail preserved). Only strings
+      // ABOVE this many bytes are ever touched; small results pass untouched.
+      compressionMaxBytes: parseInt(process.env.TOKEN_OPT_COMPRESSION_MAX_BYTES ?? '8000', 10),
+      // Minimum string length (bytes) before any compression rule engages. Keeps
+      // short results byte-identical and avoids churning tiny payloads.
+      compressionMinBytes: parseInt(process.env.TOKEN_OPT_COMPRESSION_MIN_BYTES ?? '2000', 10),
+      // Lines of context to protect on either side of an error/diagnostic line
+      // (stack-trace continuation guard).
+      keepVerbatimContext: parseInt(process.env.TOKEN_OPT_KEEP_VERBATIM_CONTEXT ?? '3', 10),
+    };
+  },
   get ollama() {
     return {
       baseURL:      process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434/v1',
