@@ -171,8 +171,26 @@ Ship the backend + tools first; UI can follow once the human confirms the workfl
 
 ## 9. Open questions for Oracle/Jarvis to resolve during build
 
-- Which host runs the MinIO container — same box as the app, or a dedicated storage box? (Affects
-  whether the endpoint is a private Docker network hostname or a public HTTPS URL.)
+- ~~Which host runs the MinIO container — same box as the app, or a dedicated storage box?~~
+  **RESOLVED 2026-07-10 (user):** MinIO is **remote** — a separate server we do not host on this
+  box. This is a hard constraint, not a preference, and changes §3.2 and §6 as follows:
+  - `MINIO_ENDPOINT` **must be a routable HTTPS URL** (e.g. `https://minio.example.com` or a
+    private-VPN/Tailscale address), not a Docker-network hostname like `http://nc-minio:9000`.
+    `new S3Client({ endpoint, forcePathStyle: true })` is unaffected code-side — this only changes
+    *what value* Oracle puts into the `MINIO_ENDPOINT` broker secret.
+  - The *Private loopback binding simplifies TLS* memory note **does not apply here** — that
+    pattern assumes MinIO bound to `127.0.0.1` on the same host as the app. A remote MinIO crosses
+    a real network boundary, so TLS must be terminated somewhere in front of it (Traefik/Caddy, or
+    MinIO's own TLS certs) — Oracle must confirm the remote endpoint is HTTPS-only and not a bare
+    `:9000` port reachable over plaintext.
+  - Latency: presigned-URL fetches and `fetch_archive_bytes` downloads now pay real WAN/VPN RTT.
+    Not a blocker for v1 (this tier is "pull it back out next month," not a hot path), but don't
+    wire archive fetches into any latency-sensitive inline flow later without re-checking this.
+  - Oracle: the *NeuroArchive MinIO infra provisioned* memory note references an `nc-minio`
+    container already stood up (loopback-only, bind-mounted `./minio-data`, bucket
+    `neuroclaw-archive` versioned) — confirm whether that's actually the remote box in question or
+    a stale/different deployment, and hand Jarvis the real reachable HTTPS endpoint. Do not let the
+    app default to `localhost`/`127.0.0.1` anywhere.
 - Approximate expected archive size/growth — affects volume provisioning, not code.
 - Should `fetch_archive_bytes` write into the same per-session workspace sandbox
   (`workspaces/<session>/_uploads/`-style convention) so it's covered by existing cleanup/exemption

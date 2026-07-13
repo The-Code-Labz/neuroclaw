@@ -1,63 +1,33 @@
 /**
- * scripts/push-minio-secrets.ts — one-shot: push NeuroArchive MinIO creds to the broker.
+ * scripts/push-minio-secrets.ts — RETIRED.
  *
- * Reads the 4 values from infra/minio/.env, creates (or updates if present) the
- * corresponding SHARED_MINIO_* secrets in Infisical. Idempotent.
+ * This script used to provision broker secrets for a LOCAL `nc-minio` container
+ * (infra/minio/docker-compose.yml) and — critically — it hardcoded
+ * `SHARED_MINIO_ENDPOINT: 'http://127.0.0.1:9000'` unconditionally on every run.
  *
- *   npx tsx scripts/push-minio-secrets.ts
+ * NeuroArchive MinIO is NOT hosted on this box. It runs on a remote server; the
+ * canonical connection details already live in the broker as
+ * SHARED_MINIO_ENDPOINT / SHARED_MINIO_ACCESS_KEY / SHARED_MINIO_SECRET_KEY /
+ * SHARED_MINIO_BUCKET_NAME (see src/broker/bootstrap.ts SECRET_REGISTRY).
+ *
+ * Running this script would silently overwrite the correct remote endpoint back
+ * to loopback and break archive-store.ts for every agent until someone noticed —
+ * this happened twice. The local infra/minio/ stack has been decommissioned
+ * (see infra/minio/README.md), so there is nothing left for this script to read
+ * or push. It is kept only as a guard rail / historical marker — it refuses to
+ * run rather than silently doing nothing.
+ *
+ * If NeuroArchive MinIO connection details ever legitimately need to change,
+ * update the SHARED_MINIO_* secrets directly in the broker (Infisical UI/API)
+ * with the real remote values. Do NOT reintroduce a script that hardcodes an
+ * endpoint value.
  */
-import 'dotenv/config';
-import { readFileSync } from 'node:fs';
-import { InfisicalSDK } from '@infisical/sdk';
 
-const SITE = process.env.NC_BROKER_INFISICAL_SITE_URL ?? '';
-const CID  = process.env.NC_BROKER_INFISICAL_CLIENT_ID ?? '';
-const CSEC = process.env.NC_BROKER_INFISICAL_CLIENT_SECRET ?? '';
-const PROJ = process.env.NC_BROKER_INFISICAL_PROJECT_ID ?? '';
-const ENV  = process.env.NC_BROKER_INFISICAL_ENVIRONMENT ?? 'prod';
-const PATH_ = process.env.NC_BROKER_INFISICAL_PATH ?? '/';
-
-function fromEnvFile(path: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of readFileSync(path, 'utf8').split('\n')) {
-    const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
-    if (m) out[m[1]] = m[2];
-  }
-  return out;
-}
-
-(async () => {
-  const cfg = fromEnvFile('/home/neuroclaw-v1/infra/minio/.env');
-  const secrets: Record<string, string> = {
-    SHARED_MINIO_ENDPOINT:    'http://127.0.0.1:9000',
-    SHARED_MINIO_ACCESS_KEY:  cfg.ARCHIVE_ACCESS_KEY,
-    SHARED_MINIO_SECRET_KEY:  cfg.ARCHIVE_SECRET_KEY,
-    SHARED_MINIO_BUCKET_NAME: cfg.ARCHIVE_BUCKET,
-  };
-
-  const sdk = new InfisicalSDK({ siteUrl: SITE });
-  await sdk.auth().universalAuth.login({ clientId: CID, clientSecret: CSEC });
-  console.log('✓ auth ok →', SITE, ENV, PATH_);
-
-  for (const [key, value] of Object.entries(secrets)) {
-    if (!value) { console.error(`✗ ${key}: empty value, skipping`); process.exitCode = 1; continue; }
-    try {
-      await sdk.secrets().createSecret(key, {
-        projectId: PROJ, environment: ENV, secretPath: PATH_,
-        secretValue: value,
-        secretComment: 'NeuroArchive MinIO — scoped to neuroclaw-archive bucket. Provisioned by Oracle 2026-07-09.',
-      });
-      console.log(`✓ created ${key}`);
-    } catch (e) {
-      const msg = (e as Error).message ?? '';
-      if (/exist|duplicate|conflict/i.test(msg)) {
-        await sdk.secrets().updateSecret(key, {
-          projectId: PROJ, environment: ENV, secretPath: PATH_, secretValue: value,
-        });
-        console.log(`↻ updated ${key} (already existed)`);
-      } else {
-        console.error(`✗ ${key}: ${msg}`); process.exitCode = 1;
-      }
-    }
-  }
-})();
+console.error(
+  '✗ push-minio-secrets.ts is retired. Local MinIO infra has been decommissioned; ' +
+  'NeuroArchive now uses the remote instance exclusively via SHARED_MINIO_* broker ' +
+  'secrets, which are already correct. This script no longer does anything — see ' +
+  'the file header for why. Update broker secret values directly if they ever need ' +
+  'to change.',
+);
+process.exit(1);
