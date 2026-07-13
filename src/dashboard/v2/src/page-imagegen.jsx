@@ -465,7 +465,7 @@ const ImageGen = () => {
     try {
       window.__ncStudioEditorImage = { url, prompt: imgPrompt, provider: imgProvider, createdAt: Date.now() };
       window.dispatchEvent(new CustomEvent('nc-studio-send-to-editor', { detail: { imageUrl: url, prompt: imgPrompt, provider: imgProvider } }));
-      location.hash = 'studio/canvas';
+      location.hash = 'studio/photopea';
     } catch {
       // Non-fatal: the image stays in the gallery regardless.
     }

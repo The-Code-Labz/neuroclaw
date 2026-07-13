@@ -119,6 +119,20 @@ The Python shims (P1) need provider API keys, but **SSH remote exec has no broke
 **P3 — Job infra is the wrong shape for a long adaptive render.**
 `agent_task` has a ~15–25 min wedge/liveness cap; a multi-stage render will run longer and would be killed as "stalled." `workflow_run` is a fixed DAG — wrong shape for an *adaptive* agent loop that re-plans per stage. Neither fits as-is. Decide: (a) new long-lived job type with its own liveness contract, or (b) checkpoint-per-stage so each stage is its own short `agent_task` and the pipeline resumes across them (leverages OpenMontage's existing JSON checkpointing — likely the cleaner path). Resolve before wiring the runner (old §5 item 5 / §8 open decision).
 
+## 11. Backlot tab — resolved build plan (Oracle, 2026-07-13)
+
+**Decision #4 RESOLVED — pull-over-SSH on poll.** The Backlot tab reads project state *live* off the render node via a backend route that reuses the already-built P2 transport (`sshRunCommand` / `execRemoteWithSecrets`). No sync-back, no second copy to drift.
+
+Rationale: the checkpoint artifacts are **tiny JSON** (`project.json`, `checkpoint_<stage>.json`, `events.jsonl`, `decision_log.json`) — a whole project is KBs, not MBs (the heavy MP4/PNG assets stay on the node and are surfaced only as archived/served URLs, never streamed through the tab). Pulling them on a poll costs one cheap SSH `cat` per refresh. Sync-back would add a mirror to keep consistent for zero benefit at this data size — reject it. Coupling to the node is acceptable because the tab is *inherently* a window into node-side work; if the node is down there is nothing to show anyway (fail-soft to "render node unreachable").
+
+**Backend route:** `GET /api/openmontage/projects` → SSH `ls ~/openmontage/projects/*/project.json` → list; `GET /api/openmontage/projects/:id` → SSH `cat` the four JSON files for that project, parse, return `{ project, stages[], events[], gate }`. 60s cache; fail-soft on node-unreachable.
+
+**Frontend:** `page-backlot.jsx` as a Studio sub-tab (same `SubTabs` pattern as Photopea) — project list → selected project shows the 7-stage rail (`research→proposal→script→scene_plan→assets→edit→compose`) with per-stage status pills from the checkpoints, the storyboard/asset thumbnails (served URLs), the decision/cost audit log, and — when a stage is `awaiting_human` — an **Approve / Reject** button that POSTs the gate resolution back (flips checkpoint `awaiting_human`→`completed`).
+
+**SEQUENCING (the honest gate):** the Backlot tab is a *glass wall over data that does not exist yet*. Phase 1 delivered shims + discovery + a single live tool-exec — but **no full pipeline has run, so there are zero `project.json` files on the node.** Building the tab now ships an empty shell. Therefore: **build the Backlot tab in lockstep with the first Sachi stage-loop run** (the next OpenMontage domino), so the tab is validated against real checkpoint output instead of a mock. It is spec-ready; it should not ship ahead of the pipeline that feeds it.
+
+---
+
 ## 9. What ASAGI should pressure-test
 
 - Does "lift not vendor" actually hold given OpenMontage's tools assume their own directory layout + Python entrypoints? Where's the real seam?
