@@ -663,6 +663,38 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_session_uploads_session ON session_uploads(session_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_session_uploads_hash ON session_uploads(session_id, content_hash);
   `);
+
+  // v4.1: durable synchronous agent hand-off recovery (message_agent / execute_now).
+  // Write-ahead recovery record so a restart can harvest a peer turn's output from
+  // its child session instead of re-running it. Terminal rows are pruned by the
+  // handoff-archivist after HANDOFF_RECOVERY_TTL_DAYS.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS handoff_recovery (
+      id                  TEXT PRIMARY KEY,
+      caller_session_id   TEXT,
+      caller_agent_id     TEXT,
+      caller_run_id       TEXT,
+      target_agent_id     TEXT NOT NULL,
+      target_session_id   TEXT NOT NULL,
+      message             TEXT NOT NULL,
+      source              TEXT NOT NULL CHECK(source IN ('message_agent', 'execute_now')),
+      agent_message_id    TEXT,
+      task_id             TEXT,
+      parent_handoff_id   TEXT REFERENCES handoff_recovery(id),
+      depth               INTEGER NOT NULL DEFAULT 0,
+      status              TEXT NOT NULL DEFAULT 'running'
+                          CHECK(status IN ('running', 'done', 'failed', 'orphaned')),
+      response            TEXT,
+      error               TEXT,
+      created_at          TEXT NOT NULL,
+      heartbeat_at        INTEGER NOT NULL,
+      completed_at        TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_handoff_recovery_poll    ON handoff_recovery(status, heartbeat_at);
+    CREATE INDEX IF NOT EXISTS idx_handoff_recovery_target  ON handoff_recovery(target_session_id);
+    CREATE INDEX IF NOT EXISTS idx_handoff_recovery_parent  ON handoff_recovery(parent_handoff_id);
+  `);
+
   logger.info('Database schema initialized');
 }
 
@@ -1263,6 +1295,32 @@ function runMigrations(database: Database.Database): void {
   // subagent-providers-store on every task, so changes take effect with no restart.
   `ALTER TABLE subagent_providers ADD COLUMN model TEXT`,
   `ALTER TABLE subagent_providers ADD COLUMN base_url TEXT`,
+
+  // v4.1: durable synchronous agent hand-off recovery table for existing DBs.
+  `CREATE TABLE IF NOT EXISTS handoff_recovery (
+    id                  TEXT PRIMARY KEY,
+    caller_session_id   TEXT,
+    caller_agent_id     TEXT,
+    caller_run_id       TEXT,
+    target_agent_id     TEXT NOT NULL,
+    target_session_id   TEXT NOT NULL,
+    message             TEXT NOT NULL,
+    source              TEXT NOT NULL CHECK(source IN ('message_agent', 'execute_now')),
+    agent_message_id    TEXT,
+    task_id             TEXT,
+    parent_handoff_id   TEXT REFERENCES handoff_recovery(id),
+    depth               INTEGER NOT NULL DEFAULT 0,
+    status              TEXT NOT NULL DEFAULT 'running'
+                        CHECK(status IN ('running', 'done', 'failed', 'orphaned')),
+    response            TEXT,
+    error               TEXT,
+    created_at          TEXT NOT NULL,
+    heartbeat_at        INTEGER NOT NULL,
+    completed_at        TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_poll    ON handoff_recovery(status, heartbeat_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_target  ON handoff_recovery(target_session_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_parent  ON handoff_recovery(parent_handoff_id)`,
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -5160,6 +5218,40 @@ export function markTtsDelivered(deliveryKey: string): void {
   ensureTtsDeliveriesTable();
   getDb().prepare('INSERT OR IGNORE INTO tts_deliveries (delivery_key, created_at) VALUES (?, ?)')
     .run(deliveryKey, new Date().toISOString());
+}
+
+// ── Hand-off delivery ledger (idempotent recovered-result delivery) ─────────
+// A single recovery sweep can encounter a nested hand-off chain (A→B→C) more
+// than once: recovering C cascades through B and A, and then the sweep later
+// iterates B directly. This ledger guarantees a recovered result is delivered
+// into a target session exactly once, mirroring the tts_deliveries pattern.
+let _handoffDeliveriesReady = false;
+function ensureHandoffDeliveriesTable(): void {
+  if (_handoffDeliveriesReady) return;
+  getDb().prepare(`
+    CREATE TABLE IF NOT EXISTS handoff_deliveries (
+      handoff_id        TEXT NOT NULL,
+      target_session_id TEXT NOT NULL,
+      created_at        TEXT NOT NULL,
+      PRIMARY KEY (handoff_id, target_session_id)
+    )
+  `).run();
+  _handoffDeliveriesReady = true;
+}
+
+export function wasHandoffDelivered(handoffId: string, targetSessionId: string): boolean {
+  ensureHandoffDeliveriesTable();
+  return !!getDb()
+    .prepare('SELECT 1 FROM handoff_deliveries WHERE handoff_id = ? AND target_session_id = ?')
+    .get(handoffId, targetSessionId);
+}
+
+export function markHandoffDelivered(handoffId: string, targetSessionId: string): boolean {
+  ensureHandoffDeliveriesTable();
+  const result = getDb()
+    .prepare('INSERT OR IGNORE INTO handoff_deliveries (handoff_id, target_session_id, created_at) VALUES (?, ?, ?)')
+    .run(handoffId, targetSessionId, new Date().toISOString());
+  return result.changes > 0;
 }
 
 /**

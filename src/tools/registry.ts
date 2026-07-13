@@ -54,6 +54,14 @@ import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
 import { logHive } from '../system/hive-mind';
 import { classifyComplexity } from '../system/model-triage';
+import {
+  startHandoffRecord,
+  touchHandoffHeartbeat,
+  completeHandoffRecord,
+  failHandoffRecord,
+  findRunningHandoffByTargetSession,
+  type HandoffCallContext,
+} from '../system/handoff-recovery';
 import { runSubAgentAsync } from '../system/sub-agent-runner';
 import { type TaskNotifyPolicy } from '../system/task-notify-policy';
 import {
@@ -332,24 +340,62 @@ async function runAgentTurn(
   runId?: string | null,
   source: string = 'unknown',
   sessionId?: string,
+  handoffCtx?: HandoffCallContext,
 ): Promise<{ sessionId: string; response: string }> {
   const { chatStream } = await import('../agent/alfred');
+  // Reuse a pre-created session when the caller stamped one (e.g. execute_now's
+  // dedicated execution session, needed for L2 liveness correlation); otherwise
+  // create a fresh one as before.
   const sessId = sessionId ?? createSession(recipient.id, sessionLabel, source);
+
+  const handoffId = handoffCtx
+    ? startHandoffRecord({ ...handoffCtx, targetAgentId: recipient.id, targetSessionId: sessId, message })
+    : null;
+
+  let heartbeat: NodeJS.Timeout | null = null;
+  if (handoffId) {
+    heartbeat = setInterval(() => {
+      try { touchHandoffHeartbeat(handoffId); } catch { /* best-effort */ }
+    }, 20_000);
+    if (typeof (heartbeat as { unref?: () => void }).unref === 'function') {
+      (heartbeat as unknown as { unref: () => void }).unref();
+    }
+  }
+
   let response = '';
-  await chatStream(
-    message,
-    sessId,
-    (c) => { response += c; },
-    recipient.system_prompt ?? '',
-    recipient.id,
-    undefined,
-    undefined,
-    undefined,
-    runId ?? undefined,
-  );
-  // chatStream already saves both the user and assistant messages internally;
-  // a second saveMessage here would double-write every agent-to-agent response.
-  return { sessionId: sessId, response };
+  try {
+    await chatStream(
+      message,
+      sessId,
+      (c) => { response += c; },
+      recipient.system_prompt ?? '',
+      recipient.id,
+      undefined,
+      undefined,
+      undefined,
+      runId ?? undefined,
+    );
+
+    // Some provider planes persist the assistant turn to the session but do not
+    // feed the streamed accumulator. Mirror the agent_task safety net: if the
+    // accumulator is empty, recover the actual output from the session.
+    if (!response.trim()) {
+      const { getSessionMessages } = await import('../db');
+      const lastAssistant = getSessionMessages(sessId).reverse().find(m => m.role === 'assistant');
+      if (lastAssistant?.content?.trim()) {
+        response = lastAssistant.content;
+      }
+    }
+
+    if (handoffId) completeHandoffRecord(handoffId, response);
+    return { sessionId: sessId, response };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    if (handoffId) failHandoffRecord(handoffId, errMsg);
+    throw err;
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+  }
 }
 
 // ── Image-wrapper delivery helper ───────────────────────────────────────────
@@ -885,7 +931,23 @@ export const registry: ToolDef[] = [
       logHive('agent_message_sent', `registry: ${senderName} → ${recipient.name}: "${args.message.slice(0, 60)}"`, sender?.id, { toAgentId: recipient.id, preview: args.message.slice(0, 80) });
 
       try {
-        const { sessionId, response } = await runAgentTurn(fullMessage, recipient, `Comms: ${senderName} → ${recipient.name}`, ctx.runId, 'comms');
+        const parentHandoff = ctx.sessionId ? findRunningHandoffByTargetSession(ctx.sessionId) : null;
+        const { sessionId, response } = await runAgentTurn(
+          fullMessage,
+          recipient,
+          `Comms: ${senderName} → ${recipient.name}`,
+          ctx.runId,
+          'comms',
+          undefined,
+          {
+            callerSessionId: ctx.sessionId ?? null,
+            callerAgentId: ctx.agentId ?? null,
+            callerRunId: ctx.runId ?? null,
+            source: 'message_agent',
+            agentMessageId: msgRecord?.id ?? null,
+            parentHandoffId: parentHandoff?.id ?? null,
+          },
+        );
         if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded');
         return { ok: true, from: recipient.name, response, sessionId };
       } catch (err) {
@@ -1793,7 +1855,23 @@ Requires ABACUS_API_KEY in .env.`,
         updateTask(task.id, { status: 'doing', session_id: execSessionId });
         try {
           const taskMsg = args.description ? `${args.title}\n\n${args.description}` : args.title;
-          const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId, 'agent_task', execSessionId);
+          const parentHandoff = ctx.sessionId ? findRunningHandoffByTargetSession(ctx.sessionId) : null;
+          const { response } = await runAgentTurn(
+            taskMsg,
+            recipient,
+            `Task: ${args.title.slice(0, 50)}`,
+            ctx.runId,
+            'agent_task',
+            execSessionId,
+            {
+              callerSessionId: ctx.sessionId ?? null,
+              callerAgentId: ctx.agentId ?? null,
+              callerRunId: ctx.runId ?? null,
+              source: 'execute_now',
+              taskId: task.id,
+              parentHandoffId: parentHandoff?.id ?? null,
+            },
+          );
           // No agent_messages record exists for assign_task_to_agent — result is
           // returned directly to the caller; do NOT call updateAgentMessageResponse
           // here because task.id will never match any agent_messages row.

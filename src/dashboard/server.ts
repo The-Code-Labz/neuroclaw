@@ -39,6 +39,8 @@ import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy } from '../kb/kb
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
+import { startHandoffRecoverySweep } from '../system/handoff-recovery';
+import { startHandoffArchivist } from '../system/handoff-archivist';
 import { startCurator } from '../system/curator';
 import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { validateRegistryShapes } from '../tools/registry';
@@ -676,11 +678,14 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startStephanieScheduler();
   startCronScheduler();
   startTaskArchivist();
+  startHandoffArchivist();
   startCurator();
   const stuck = recoverStuckDoingTasks();
   if (stuck > 0) logger.info(`startup: reset ${stuck} task(s) stuck in 'doing' back to 'todo'`);
   const orphans = recoverOrphanAgentTasks();
   if (orphans > 0) logger.info(`startup: re-enqueued ${orphans} orphaned agent task(s)`);
+  const handoffs = startHandoffRecoverySweep();
+  if (handoffs > 0) logger.info(`startup: recovered ${handoffs} stale synchronous hand-off(s)`);
   // Tasks stranded in 'review' — the holdout verdict fires via a non-durable
   // setImmediate, so a restart mid-review leaves them with nothing to advance
   // them. At boot every review task is stranded (minAge=0); re-fire the verdict.
