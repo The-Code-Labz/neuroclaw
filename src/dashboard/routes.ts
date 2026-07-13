@@ -1263,6 +1263,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, degraded: true, note: 'VoidAI image is experiencing a temporary upstream outage — try again later.', argHint: '1 image per prompt' },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt' },
+    { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana', 'google/nano-banana-pro', 'bytedance/seedream-v5'], requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
+    { id: 'fal_image', label: 'fal.ai', tier: 1, models: ['fal-ai/flux/schnell', 'fal-ai/flux/dev', 'fal-ai/nano-banana-2'], requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt' },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1333,6 +1335,10 @@ export function registerApiRoutes(app: Hono<any>): void {
       case 'voidai_gpt_image':
       case 'voidai_gemini_pro_image':
         return !!config.voidai.apiKey;
+      case 'kie_image':
+        return config.kie.enabled;
+      case 'fal_image':
+        return config.fal.enabled;
       case 'gpt_image_generate':
         return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
       case 'gemini_image_generate':
@@ -1487,6 +1493,14 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { prompt, style: styleMap[model || ''] ?? rawStyle };
       } else if (provider === 'gemini_image_generate' || provider === 'gemini_web_generate_image') {
         toolArgs = { prompt };
+      } else if (provider === 'kie_image') {
+        toolArgs = { prompt, model, aspect_ratio: aspectRatio, output_format: 'png' };
+      } else if (provider === 'fal_image') {
+        const falSizeMap: Record<string, string> = {
+          '1:1': 'square_hd', '9:16': 'portrait_16_9', '16:9': 'landscape_16_9',
+          '3:4': 'portrait_4_3', '4:3': 'landscape_4_3',
+        };
+        toolArgs = { prompt, model, image_size: falSizeMap[aspectRatio] || 'square_hd', num_images: 1 };
       }
 
       const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
