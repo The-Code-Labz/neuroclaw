@@ -1,12 +1,12 @@
-// Universal tool-output compression middleware (spec 2026-07-10, Component B /
-// rtk-derived). Sits at the single tool-result boundary reached through
-// `invokeTool` (registry.ts), so one implementation covers all 3 adapters
-// (OpenAI plane, Claude SDK plane, HTTP MCP) and therefore every provider and
-// both agent + chat mode.
+// Universal tool-output compression middleware (spec 2026-07-10 / Phase 1).
+// Sits at the single tool-result boundary reached through `invokeTool`
+// (registry.ts), so one implementation covers all 3 adapters (OpenAI plane,
+// Claude SDK plane, HTTP MCP) and therefore every provider and both agent +
+// chat mode.
 //
-// THE CRITICAL GUARD: retrieval-class results (memory, KB, RAG, uploads, vision)
-// are NEVER compressed. Blind compression of a recalled memory is the exact
-// "why did it forget what I just told it" regression. Exemption is hybrid:
+// THE CRITICAL GUARD: retrieval-class results (memory, KB, uploads, vision) are
+// NEVER compressed. Blind compression of a recalled memory is the exact "why did
+// it forget what I just told it" regression. Exemption is hybrid:
 //   - static tool name denylist (below)
 //   - ToolDef.category === 'retrieval'
 //   - dynamic tool classes (agent__*, mcp__*, COMPOSIO_*) — exempt BY DEFAULT
@@ -17,7 +17,14 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logToolCall } from '../system/hive-mind';
+import { getAgentById } from '../db';
 import type { ToolContext } from './context';
+import {
+  liteCompressString,
+  headroomCompressString,
+  mapStringLeaves,
+} from './compression-engines';
+import { recordCompressionTelemetry } from './compression-telemetry';
 
 // ── Exemption ──────────────────────────────────────────────────────────────
 
@@ -66,21 +73,58 @@ export function isCompressionExempt(name: string, category?: ToolCategory): bool
   return false;
 }
 
-// ── Compression telemetry (byte proxy, NOT a token claim) ────────────────────
+// ── Engine resolution (global default + per-agent override) ──────────────────
 
-interface CompressionStats {
-  calls: number;        // non-exempt calls that actually ran compression
-  bytesIn: number;
-  bytesOut: number;
-}
-const stats: CompressionStats = { calls: 0, bytesIn: 0, bytesOut: 0 };
-
-export function getCompressionStats(): Readonly<CompressionStats> & { ratio: number } {
-  const ratio = stats.bytesIn > 0 ? stats.bytesOut / stats.bytesIn : 1;
-  return { ...stats, ratio };
+interface CompressionOptions {
+  lite: boolean;
+  headroom: boolean;
+  rtk: boolean;
 }
 
-// ── Core text compression (rtk-derived rules) ────────────────────────────────
+function resolveCompressionOptions(ctx: ToolContext): CompressionOptions | null {
+  const globalLite = config.optimize.engines.lite;
+  const globalHeadroom = config.optimize.engines.headroom;
+  const globalRtk = config.tokenOpt.toolCompression;
+  if (!globalLite && !globalHeadroom && !globalRtk) return null;
+
+  const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+  const lite     = agent?.compress_lite     !== null && agent?.compress_lite     !== undefined
+                   ? !!agent.compress_lite
+                   : globalLite;
+  const headroom = agent?.compress_headroom !== null && agent?.compress_headroom !== undefined
+                   ? !!agent.compress_headroom
+                   : globalHeadroom;
+  const rtk      = agent?.compress_rtk      !== null && agent?.compress_rtk      !== undefined
+                   ? !!agent.compress_rtk
+                   : globalRtk;
+
+  if (!lite && !headroom && !rtk) return null;
+  return { lite, headroom, rtk };
+}
+
+// ── Measurement helper ───────────────────────────────────────────────────────
+
+function measureBytes(value: unknown): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(value) ?? '');
+  } catch {
+    return 0;
+  }
+}
+
+// ── Engine: Lite (whitespace/format normalize) ───────────────────────────────
+
+function applyLite(value: unknown): unknown {
+  return mapStringLeaves(value, liteCompressString);
+}
+
+// ── Engine: Headroom (JSON/tabular compaction) ───────────────────────────────
+
+function applyHeadroom(value: unknown): unknown {
+  return mapStringLeaves(value, headroomCompressString);
+}
+
+// ── Engine: rtk (existing text compression) ──────────────────────────────────
 
 // eslint-disable-next-line no-control-regex
 const ANSI_RE = /\x1B\[[0-9;?]*[ -/]*[@-~]/g;
@@ -117,7 +161,7 @@ export function compressText(input: string): string {
   // 2. collapse carriage-return redraws — keep only the final segment per line
   text = text
     .split('\n')
-    .map(l => (l.includes('\r') ? l.slice(l.lastIndexOf('\r') + 1) : l))
+    .map((l) => (l.includes('\r') ? l.slice(l.lastIndexOf('\r') + 1) : l))
     .join('\n');
 
   const lines = text.split('\n');
@@ -203,12 +247,12 @@ const COMPRESS_STRING_MIN = 400; // only walk into strings worth compressing
  * fields. Returns a NEW value; input is not mutated.
  */
 function compressResultTree(value: unknown, depth = 0): unknown {
-  if (depth > 6) return value; // bound recursion on pathological shapes
+  if (depth > 6) return value;
   if (typeof value === 'string') {
     return value.length >= COMPRESS_STRING_MIN ? compressText(value) : value;
   }
   if (Array.isArray(value)) {
-    return value.map(v => compressResultTree(v, depth + 1));
+    return value.map((v) => compressResultTree(v, depth + 1));
   }
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
@@ -220,39 +264,66 @@ function compressResultTree(value: unknown, depth = 0): unknown {
   return value;
 }
 
+function applyRtk(value: unknown): unknown {
+  return compressResultTree(value);
+}
+
+// ── Pipeline entry point ─────────────────────────────────────────────────────
+
 /**
  * Apply compression to a tool result unless the tool is exempt or the layer is
- * disabled. Records byte telemetry. Safe on any result shape.
+ * disabled. Runs the ordered engine pipeline: Lite → Headroom → rtk. Records
+ * per-engine byte telemetry. Safe on any result shape.
  */
 export function maybeCompressToolResult(
   name: string,
   category: ToolCategory,
   result: unknown,
+  ctx: ToolContext,
 ): unknown {
-  if (!config.tokenOpt.toolCompression) return result;
-  if (isCompressionExempt(name, category)) return result;
+  if (isCompressionExempt(name, category)) {
+    recordCompressionTelemetry('exempt', 0, 0);
+    return result;
+  }
   // Never touch error envelopes — they're already small and diagnostic.
   if (result && typeof result === 'object' && (result as { ok?: unknown }).ok === false) {
     return result;
   }
 
-  let bytesIn = 0;
-  try { bytesIn = Buffer.byteLength(JSON.stringify(result) ?? ''); } catch { return result; }
-  if (bytesIn <= config.tokenOpt.compressionMinBytes) return result;
+  const opts = resolveCompressionOptions(ctx);
+  if (!opts) return result;
 
-  const compressed = compressResultTree(result);
-  let bytesOut = bytesIn;
-  try { bytesOut = Buffer.byteLength(JSON.stringify(compressed) ?? ''); } catch { return result; }
+  const bytesIn = measureBytes(result);
+  const minBytes = config.tokenOpt.compressionMinBytes;
+  if (bytesIn <= minBytes) return result;
 
-  if (bytesOut < bytesIn) {
-    stats.calls++;
-    stats.bytesIn += bytesIn;
-    stats.bytesOut += bytesOut;
-    if (bytesIn - bytesOut > 4000) {
-      logger.debug('tool-compression: shrank result', { tool: name, bytesIn, bytesOut });
-    }
+  let value = result;
+
+  if (opts.lite) {
+    const next = applyLite(value);
+    recordCompressionTelemetry('lite', bytesIn, measureBytes(next));
+    value = next;
   }
-  return compressed;
+  if (opts.headroom) {
+    const before = measureBytes(value);
+    const next = applyHeadroom(value);
+    recordCompressionTelemetry('headroom', before, measureBytes(next));
+    value = next;
+  }
+  if (opts.rtk) {
+    const before = measureBytes(value);
+    const next = applyRtk(value);
+    recordCompressionTelemetry('rtk', before, measureBytes(next));
+    value = next;
+  }
+
+  const bytesOut = measureBytes(value);
+  if (bytesOut >= bytesIn) return result;
+
+  if (bytesIn - bytesOut > 4000) {
+    logger.debug('tool-compression: shrank result', { tool: name, bytesIn, bytesOut });
+  }
+  return value;
 }
 
 // ── Unified tool-call wrapper (Step 0 — single choke point) ──────────────────
@@ -283,5 +354,5 @@ export async function invokeTool(params: {
     logToolCall(params.name, params.args, params.ctx);
   }
   const result = await params.run();
-  return maybeCompressToolResult(params.name, params.category, result);
+  return maybeCompressToolResult(params.name, params.category, result, params.ctx);
 }

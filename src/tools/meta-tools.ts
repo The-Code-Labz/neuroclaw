@@ -262,7 +262,7 @@ export async function handleCallTool(
     // here for the call_tool path (trace already emitted above). Dynamic classes
     // (agent__*, mcp__*, COMPOSIO_*) below are exempt-by-default, so only the
     // static-registry path needs the wrap.
-    return maybeCompressToolResult(name, staticTool.category, await staticTool.handler(v.data, ctx));
+    return maybeCompressToolResult(name, staticTool.category, await staticTool.handler(v.data, ctx), ctx);
   }
 
   // 2. MCP-backed agents (agent__<name> tools)
