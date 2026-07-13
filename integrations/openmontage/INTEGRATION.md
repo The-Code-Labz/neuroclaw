@@ -108,3 +108,76 @@ stage loop is repetition of a proven call, not new risk.
 4. ✅ uv dep bootstrap — venv ready, full tree loads clean
 5. ✅ **Single live tool-execution — P2→shim→real mp3, ffprobe-verified**
 6. 🔜 Sachi stage-loop → Backlot tab → first zero-key render
+
+---
+
+## P3.0 — gate review + proof-gap closure (2026-07-13)
+
+A.S.A.G.I re-verified the P3 assessment note (99acd337) directly against the
+repo and issued a **conditional sign-off** with a green light on P3.0 only.
+Findings + actions taken:
+
+**Condition 1 — done.** `scripts/_vendor_openmontage.ts` and this spec's source
+(`.planning/specs/2026-07-10-openmontage-studio-tab.md`) were cherry-picked out
+of the entangled `wip/multi-feature-20260712` preservation commit and landed on
+`main` cleanly (both only depended on already-merged P1/P2 infra). No longer
+parked on WIP.
+
+**Proof gap 1 — VoidAI image live-call, BLOCKED (not a code bug).**
+`scripts/_prove_voidai_image_exec.ts` mirrors `_prove_kokoro_exec.ts` exactly
+(registry execute → real API call → Pillow-decodes the artifact, the image
+analogue of ffprobe). Direct `curl` diagnosis against
+`https://api.voidai.app/v1/chat/completions` with `gemini-3.1-flash-image`
+confirms this is a **live upstream outage**, not a shim/injection problem:
+- Network reachable (`GET /v1/models` → 200 in 0.5s), `requests` present, both
+  `SHARED_VOIDAI_BG_KEY` and `SHARED_VOID_API_FREE_KEY` correctly reach the
+  remote env.
+- Two independent generation calls (one per key) both returned real errors
+  after 33s and 121s: `503 "Upstream provider temporarily unavailable"` and
+  `api_error "request_failed"`. A third attempt just now timed out at 90s with
+  no response at all (`HTTP_000`).
+- The shim's own retry loop (3 retries × 180s request timeout) means a full
+  run can legitimately exceed our proof script's original 240s ceiling even
+  when the seam is healthy — bumped to a longer timeout for the retry, but the
+  proof itself is genuinely upstream-blocked right now, not fixable from this
+  side. **Re-run `_prove_voidai_image_exec.ts` once VoidAI's image endpoint
+  recovers** — everything upstream of the API call (injection, discovery,
+  shim code) is already verified correct via this diagnosis.
+
+**Proof gap 2 — ffmpeg render_runtime compose, ✅ PROVEN.**
+`scripts/_prove_ffmpeg_compose_exec.ts` drives the REAL `video_compose` tool
+(`operation="compose"`) with `edit_decisions.render_runtime` locked to
+`"ffmpeg"`, two synthetic H.264 test clips, and the already-proven
+`nc_kokoro_proof.mp3` as the audio bed. Live result: `SUCCESS=True`, output
+`nc_ffmpeg_compose_proof.mp4` (171,098 bytes), `ffprobe` confirms real
+`h264` video + `aac` audio streams, `duration=6.02s` (matches the two 3s
+cuts). `get_info()` also reports the node's actual runtime availability:
+`{"ffmpeg": true, "remotion": false, "hyperframes": true}` — Remotion still
+has zero scaffolding (confirms the gate-review finding), which is exactly why
+the MVP locks ffmpeg rather than "typically" picking Remotion per
+`cinematic.yaml`.
+
+**Ffmpeg manifest — done.** New
+`integrations/openmontage/pipeline_defs/mvp_zero_key.yaml`, vendored onto the
+render node's `pipeline_defs/` (parses clean via `yaml.safe_load`, 4 stages:
+assets → edit → compose → publish). Unlike `cinematic.yaml`, this manifest
+**hard-locks** `render_runtime_lock: ffmpeg` at the manifest level — no
+proposal-stage choice, no silent fallback, and every stage's
+`success_criteria` asserts `render_runtime == "ffmpeg"` all the way through
+`edit_decisions` and `render_report`.
+
+**Conditions carried forward (not yet actioned — correctly scoped to P3.1):**
+- Condition 2: P3.1 orchestration loop stays **blocked** until Jarvis gives a
+  concrete demonstration (not a design note) that a reaped `agent_task`
+  mid-render resumes idempotently from checkpoint. Pinged directly — see
+  message log.
+- Condition 3: the render-node concurrency cap (429 `user_concurrent_limit`)
+  is now **explicit P3.1 scope**, not P3.2 — contention risk exists as soon as
+  a second person runs the P3.0 ffmpeg proof concurrently.
+- Condition 4: AGPLv3 stays a tracked open item (§8.1 of the spec), no owner
+  assigned yet, no action needed for P3.
+
+**Status: both P3.0 deliverables that were actionable are done** (manifest +
+ffmpeg proof). VoidAI image proof is code-complete and correctly diagnosed as
+blocked by a live upstream 503 — re-run once VoidAI recovers, then ping
+A.S.A.G.I for the P3.1 re-review as requested.

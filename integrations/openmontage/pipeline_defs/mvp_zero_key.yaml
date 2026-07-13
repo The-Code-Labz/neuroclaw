@@ -1,0 +1,107 @@
+name: mvp_zero_key
+version: "1.0"
+description: >
+  P3 MVP pipeline manifest for the zero-paid-key first render loop. Vendors
+  alongside cinematic.yaml / framework-smoke.yaml onto the render node's
+  pipeline_defs/. Unlike cinematic.yaml (whose compose stage "typically picks"
+  render_runtime=remotion for video-led pieces), this manifest HARD-LOCKS
+  render_runtime=ffmpeg for every project run under it — no proposal-stage
+  choice, no silent fallback. This exists specifically so the P3 MVP can prove
+  a real end-to-end render without a scaffolded Remotion project (Node
+  presence on the render node was only ever confirmed by a reachability ping,
+  never a working `remotion-composer`).
+category: mvp
+stability: experimental
+default_checkpoint_policy: guided
+
+# No executive-producer orchestration for the MVP — checkpoint-per-stage,
+# driven directly by Sachi per the P3.1 design (§10-P3 of the studio-tab
+# spec), one short agent_task per stage. Revisit once P3.1's orchestration
+# loop is proven (blocked pending Jarvis's reaped-task/resume demonstration —
+# see gate-review conditions, 2026-07-13).
+orchestration:
+  mode: none
+
+extensions:
+  custom_scripts: false
+  custom_playbooks: false
+  custom_skills: false
+  custom_tools: false
+
+# Governance note carried as manifest-level data so any orchestrator (Sachi's
+# stage loop, or a future automated one) can assert it before calling
+# video_compose, rather than trusting proposal-stage free text:
+render_runtime_lock: ffmpeg
+
+required_skills:
+  - meta/checkpoint-protocol
+
+stages:
+  - name: assets
+    produces:
+      - asset_manifest
+    tools_available:
+      - voidai_image     # proven provider — image_generation (P1)
+      - kokoro_tts        # proven provider — tts (P1, ffprobe-verified 2026-07-10)
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Every referenced asset file actually exists on disk
+      - No paid-tier provider was silently substituted
+    success_criteria:
+      - Schema-valid asset_manifest artifact
+      - All referenced asset files exist on disk
+
+  - name: edit
+    required_artifacts_in:
+      - asset_manifest
+    produces:
+      - edit_decisions
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - render_runtime is explicitly "ffmpeg" in the produced edit_decisions
+      - Cuts reference only asset_manifest entries with real video sources
+        (video_compose's ffmpeg `compose` operation rejects still images —
+        see tools/video/video_compose.py; use operation="render" instead if
+        the asset set is stills-only)
+    success_criteria:
+      - Schema-valid edit_decisions artifact
+      - "edit_decisions.render_runtime == \"ffmpeg\" (governance: must match render_runtime_lock above, no exceptions for this manifest)"
+
+  - name: compose
+    required_artifacts_in:
+      - edit_decisions
+      - asset_manifest
+    produces:
+      - render_report
+    required_tools:
+      - video_compose
+      - audio_mixer
+    tools_available:
+      - video_compose
+      - audio_mixer
+    checkpoint_required: true
+    human_approval_default: false
+    review_focus:
+      - "render_runtime in edit_decisions matches render_runtime_lock — silent swap to remotion/hyperframes is a CRITICAL governance violation for this manifest"
+      - Output file exists and ffprobe reports both a video and an audio stream
+    success_criteria:
+      - Schema-valid render_report artifact
+      - Output file exists and passes ffprobe validation
+      - "render_report.render_runtime_used == \"ffmpeg\""
+
+  - name: publish
+    required_artifacts_in:
+      - render_report
+    produces:
+      - publish_log
+    tools_available: []
+    checkpoint_required: true
+    human_approval_default: true
+    review_focus:
+      - Export package is labeled clearly as an MVP/zero-key proof render
+    success_criteria:
+      - Schema-valid publish_log artifact
+      - Export package contains the video output
