@@ -44,6 +44,7 @@ import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } f
 import { registerStream, clearStream, stopStream } from '../system/stream-control';
 import { startHeartbeat } from '../agent/heartbeat';
 import { agentBus, type AgentEvent } from '../system/event-bus';
+import { execRemoteWithSecrets, renderNodePing } from '../system/render-node-exec';
 import { markTurnDone, startTurn, clearTurn } from '../agent/turn-state';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
@@ -1607,6 +1608,205 @@ export function registerApiRoutes(app: Hono<any>): void {
       });
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
+  });
+
+  // ── OpenMontage Backlot — glass wall over the render-node pipeline ──────────
+  // Reads the project JSON checkpoints the pipeline writes on the render node
+  // (pull-over-SSH on poll — spec open-decision #4). Read-only + a human-gate
+  // action. Never mutates state except through the pipeline's own checkpoint API.
+  const OM_REMOTE_DIR = 'openmontage';
+  const isSafeOmId = (s: string) => /^[A-Za-z0-9._-]+$/.test(s) && !s.includes('..');
+
+  // Python readers run via the vendored venv on the node. base64-wrapped so no
+  // shell-quoting can corrupt them; validated argv appended for the project id.
+  const OM_LIST_PY = `
+import sys, os, json, glob
+sys.path.insert(0, '.')
+try:
+    from lib.paths import PROJECTS_DIR
+    PD = str(PROJECTS_DIR)
+except Exception:
+    PD = os.path.join(os.getcwd(), 'projects')
+out = []
+if os.path.isdir(PD):
+    for p in sorted(glob.glob(os.path.join(PD, '*'))):
+        pj = os.path.join(p, 'project.json')
+        if not os.path.isfile(pj):
+            continue
+        try: d = json.load(open(pj))
+        except Exception: d = {}
+        stages = {}
+        for cf in glob.glob(os.path.join(p, 'checkpoint_*.json')):
+            try:
+                cd = json.load(open(cf)); stages[os.path.basename(cf)[11:-5]] = cd.get('status')
+            except Exception: pass
+        try: mt = os.path.getmtime(pj)
+        except Exception: mt = 0
+        out.append({'id': os.path.basename(p), 'project': d, 'stages': stages,
+                    'has_render': os.path.isfile(os.path.join(p, 'renders', 'final.mp4')), 'mtime': mt})
+print(json.dumps({'projects_dir': PD, 'projects': out}))
+`;
+
+  const OM_DETAIL_PY = `
+import sys, os, json, glob
+sys.path.insert(0, '.')
+try:
+    from lib.paths import PROJECTS_DIR
+    PD = str(PROJECTS_DIR)
+except Exception:
+    PD = os.path.join(os.getcwd(), 'projects')
+pid = sys.argv[1] if len(sys.argv) > 1 else ''
+base = os.path.join(PD, pid)
+if not pid or not os.path.isdir(base):
+    print(json.dumps({'error': 'not_found'})); sys.exit(0)
+def rd(f):
+    try: return json.load(open(f))
+    except Exception: return None
+proj = rd(os.path.join(base, 'project.json')) or {}
+checkpoints = {}
+for cf in sorted(glob.glob(os.path.join(base, 'checkpoint_*.json'))):
+    checkpoints[os.path.basename(cf)[11:-5]] = rd(cf)
+decisions = rd(os.path.join(base, 'decision_log.json'))
+events = []
+ef = os.path.join(base, 'events.jsonl')
+if os.path.isfile(ef):
+    try:
+        for ln in open(ef).read().splitlines()[-60:]:
+            try: events.append(json.loads(ln))
+            except Exception: pass
+    except Exception: pass
+renders = []
+rdir = os.path.join(base, 'renders')
+if os.path.isdir(rdir):
+    renders = [os.path.basename(x) for x in sorted(glob.glob(os.path.join(rdir, '*')))]
+print(json.dumps({'id': pid, 'project': proj, 'checkpoints': checkpoints,
+                  'decisions': decisions, 'events': events, 'renders': renders}))
+`;
+
+  const OM_GATE_PY = `
+import sys, os, json
+sys.path.insert(0, '.')
+from lib.paths import PROJECTS_DIR
+from lib import checkpoint as cp
+pid, stage, action = sys.argv[1], sys.argv[2], sys.argv[3]
+reason = sys.argv[4] if len(sys.argv) > 4 else ''
+cf = os.path.join(str(PROJECTS_DIR), pid, 'checkpoint_%s.json' % stage)
+if not os.path.isfile(cf):
+    print(json.dumps({'ok': False, 'error': 'checkpoint not found'})); sys.exit(0)
+data = json.load(open(cf))
+if data.get('status') != 'awaiting_human':
+    print(json.dumps({'ok': False, 'error': 'stage not awaiting approval (status=%s)' % data.get('status')})); sys.exit(0)
+artifacts = data.get('artifacts') or {}
+ptype = data.get('pipeline_type')
+try:
+    if action == 'approve':
+        cp.write_checkpoint(PROJECTS_DIR, pid, stage, 'completed', artifacts,
+                            pipeline_type=ptype, human_approval_required=True, human_approved=True)
+        print(json.dumps({'ok': True, 'status': 'completed'}))
+    else:
+        cp.write_checkpoint(PROJECTS_DIR, pid, stage, 'awaiting_human', artifacts,
+                            pipeline_type=ptype, human_approval_required=True, human_approved=False,
+                            metadata={'rejected': True, 'rejection_reason': reason})
+        print(json.dumps({'ok': True, 'status': 'rejected'}))
+except Exception as e:
+    print(json.dumps({'ok': False, 'error': str(e)}))
+`;
+
+  const OM_RENDER_PY = `
+import sys, os, json, base64
+sys.path.insert(0, '.')
+try:
+    from lib.paths import PROJECTS_DIR
+    PD = str(PROJECTS_DIR)
+except Exception:
+    PD = os.path.join(os.getcwd(), 'projects')
+pid = sys.argv[1] if len(sys.argv) > 1 else ''
+f = os.path.join(PD, pid, 'renders', 'final.mp4')
+if not pid or not os.path.isfile(f):
+    print(json.dumps({'ok': False, 'error': 'render not found'})); sys.exit(0)
+sz = os.path.getsize(f)
+if sz > 25 * 1024 * 1024:
+    print(json.dumps({'ok': False, 'error': 'render too large to preview (%d MB)' % (sz // 1048576)})); sys.exit(0)
+print(json.dumps({'ok': True, 'mime': 'video/mp4', 'bytes': sz,
+                  'base64': base64.b64encode(open(f, 'rb').read()).decode()}))
+`;
+
+  async function runNodePython(py: string, args: string[] = [], timeoutMs = 30_000) {
+    const b64 = Buffer.from(py, 'utf8').toString('base64');
+    const argStr = args.map(a => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
+    // $HOME expands remotely (double quotes); cd inlined because the exec helper
+    // single-quotes its cwd option (which would break $HOME expansion).
+    const command =
+      `cd "$HOME/${OM_REMOTE_DIR}" && ` +
+      `.venv/bin/python -c "import base64;exec(base64.b64decode('${b64}').decode())" ${argStr}`;
+    return execRemoteWithSecrets({
+      command, agentName: 'operator', sessionId: 'backlot',
+      concurrencyGroup: 'openmontage', timeoutMs,
+    });
+  }
+
+  function parseLastJson(stdout: string): Record<string, unknown> {
+    const line = stdout.trim().split('\n').pop() || '{}';
+    try { return JSON.parse(line); } catch { return {}; }
+  }
+
+  app.get('/api/openmontage/projects', async (c) => {
+    try {
+      const r = await runNodePython(OM_LIST_PY, [], 30_000);
+      if (!r.ok) {
+        const ping = await renderNodePing('operator');
+        return c.json({ ok: false, node: ping.detail || r.error || 'render node exec failed', projects: [] });
+      }
+      const parsed = parseLastJson(r.stdout);
+      return c.json({ ok: true, node: 'render-node', projects: parsed.projects || [], projectsDir: parsed.projects_dir });
+    } catch (err) {
+      return c.json({ ok: false, node: (err as Error).message, projects: [] });
+    }
+  });
+
+  app.get('/api/openmontage/projects/:id', async (c) => {
+    const id = c.req.param('id');
+    if (!isSafeOmId(id)) return c.json({ ok: false, error: 'invalid project id' }, 400);
+    try {
+      const r = await runNodePython(OM_DETAIL_PY, [id], 30_000);
+      if (!r.ok) return c.json({ ok: false, error: r.error || 'render node exec failed' });
+      const parsed = parseLastJson(r.stdout);
+      if (parsed.error) return c.json({ ok: false, error: String(parsed.error) });
+      return c.json({ ok: true, ...parsed });
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/openmontage/projects/:id/gate', async (c) => {
+    const id = c.req.param('id');
+    if (!isSafeOmId(id)) return c.json({ ok: false, error: 'invalid project id' }, 400);
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const stage = String(body.stage ?? '').trim();
+    const action = String(body.action ?? '').trim();
+    const reason = String(body.reason ?? '').slice(0, 500);
+    if (!isSafeOmId(stage)) return c.json({ ok: false, error: 'invalid stage' }, 400);
+    if (action !== 'approve' && action !== 'reject') return c.json({ ok: false, error: 'action must be approve|reject' }, 400);
+    try {
+      const r = await runNodePython(OM_GATE_PY, [id, stage, action, reason], 40_000);
+      if (!r.ok) return c.json({ ok: false, error: r.error || 'gate exec failed' });
+      return c.json(parseLastJson(r.stdout));
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/openmontage/projects/:id/render', async (c) => {
+    const id = c.req.param('id');
+    if (!isSafeOmId(id)) return c.json({ ok: false, error: 'invalid project id' }, 400);
+    try {
+      const r = await runNodePython(OM_RENDER_PY, [id], 60_000);
+      if (!r.ok) return c.json({ ok: false, error: r.error || 'render fetch failed' });
+      return c.json(parseLastJson(r.stdout));
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message });
     }
   });
 

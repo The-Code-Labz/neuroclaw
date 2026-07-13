@@ -10,6 +10,7 @@ import './page-interactive.jsx';
 import './page-imagegen.jsx';
 import './page-gallery.jsx';
 import './page-media.jsx';
+import './page-backlot.jsx';
 
 const Studio = () => (
   <SubTabs pageId="studio" tabs={[
@@ -21,6 +22,7 @@ const Studio = () => (
     { id: 'imagegen',    label: 'Generate',    render: () => <ImageGen/> },
     { id: 'gallery',     label: 'Gallery',     render: () => <Gallery/> },
     { id: 'media',       label: 'Media',       render: () => <Media/> },
+    { id: 'backlot',     label: 'Backlot',     render: () => <Backlot/> },
   ]}/>
 );
 
