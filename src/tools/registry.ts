@@ -331,9 +331,10 @@ async function runAgentTurn(
   sessionLabel: string,
   runId?: string | null,
   source: string = 'unknown',
+  sessionId?: string,
 ): Promise<{ sessionId: string; response: string }> {
   const { chatStream } = await import('../agent/alfred');
-  const sessId = createSession(recipient.id, sessionLabel, source);
+  const sessId = sessionId ?? createSession(recipient.id, sessionLabel, source);
   let response = '';
   await chatStream(
     message,
@@ -1784,10 +1785,15 @@ Requires ABACUS_API_KEY in .env.`,
       taskEvents.emit('task_created', { taskId: task.id, title: task.title, toName: recipient.name, fromName: senderName, status: task.status });
 
       if (args.execute_now) {
-        updateTask(task.id, { status: 'doing' });
+        // Create a dedicated execution session for this task so liveness (L2)
+        // correlates the task with the run it actually executes in, not the
+        // caller's session. This closes the false-DEAD gap where L2 could match
+        // the wrong session, and gives the holdout reviewer the real work session.
+        const execSessionId = createSession(recipient.id, `Task: ${args.title.slice(0, 50)}`, 'agent_task');
+        updateTask(task.id, { status: 'doing', session_id: execSessionId });
         try {
           const taskMsg = args.description ? `${args.title}\n\n${args.description}` : args.title;
-          const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId, 'agent_task');
+          const { response } = await runAgentTurn(taskMsg, recipient, `Task: ${args.title.slice(0, 50)}`, ctx.runId, 'agent_task', execSessionId);
           // No agent_messages record exists for assign_task_to_agent — result is
           // returned directly to the caller; do NOT call updateAgentMessageResponse
           // here because task.id will never match any agent_messages row.
