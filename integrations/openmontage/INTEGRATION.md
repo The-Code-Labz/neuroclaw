@@ -306,3 +306,57 @@ That keeps the same checkpoint-per-stage contract Jarvis proved — it's an
 enhancement *inside* the tool's own resume logic, not a change to the
 stage-driver loop. Not required to unblock P3.1; flagging so it's designed
 deliberately rather than retrofitted under pressure once renders get long.
+
+---
+
+## P3.1 — first END-TO-END STAGE-LOOP run ✅ (2026-07-13)
+
+**Driver:** `scripts/_run_mvp_stage_loop.ts` — `npx tsx scripts/_run_mvp_stage_loop.ts`.
+
+The first run that **composes** the proven primitives instead of testing them in
+isolation. Drives ONE real project (`nc-first-montage`) through the full
+`mvp_zero_key` pipeline via the native `get_next_stage()` loop —
+**assets → edit → compose → publish** — writing the complete Backlot data set
+on the render node.
+
+**Live result (green):**
+- `PIPELINE_STAGES=["assets","edit","compose","publish"]` (manifest resolved, not
+  the 9-stage canonical fallback — proves `mvp_zero_key.yaml` loads correctly).
+- **assets** — real AI narration via `kokoro_tts` (`STATUS=available`, 170,540 B),
+  two decodable H.264 clips; written `awaiting_human` → approved → `completed`
+  (so `history/` carries the gate transition).
+- **edit** — schema-valid `edit_decisions` (`render_runtime=ffmpeg`) → `completed`.
+- **compose** — REAL `video_compose` (`operation=compose`) → `renders/final.mp4`
+  (222,339 B, ffprobe: **h264 video + aac audio, duration 8.02s**) → `completed`.
+- **publish** — written `awaiting_human` and **LEFT PARKED at the gate**
+  (`human_approved=false`) — the ideal Backlot demo state: three stages done,
+  a fully rendered MP4, sitting on a live approve button.
+
+**Complete Backlot data set produced** (`projects/nc-first-montage/`):
+`project.json`, `checkpoint_{assets,edit,compose,publish}.json`,
+`history/checkpoint_assets_*.json` (gate transition), `decision_log.json`
+(two real decisions: the VoidAI-blocked→ffmpeg-synthetic *fallback_decision*,
+and the *render_runtime_selection* ffmpeg lock), `events.jsonl` (12 lines),
+`assets/{audio,video}/…`, `renders/final.mp4`. All JSON confirmed to parse
+and match the tab contract (`project.json` marker + `awaiting_human` publish
+checkpoint eyeballed off the node).
+
+**Two banked gotchas** (both cost a re-run, now fixed in the driver):
+1. `publish_log.entries[].status` enum is
+   `['published','exported','failed','draft','pending_review']` — `"pending"`
+   is **not** valid; use `pending_review` for the awaiting-approval state.
+2. `decision_log.json` is written **only** when a `decision_log` artifact
+   (`{version, project_id, decisions:[…]}`) is passed to `write_checkpoint` —
+   `cost_snapshot` alone stores cost inline on the checkpoint but does **not**
+   create the standalone audit file the Backlot contract expects.
+
+**Honest scope:** narration is real AI TTS; the visual cuts are synthetic H.264
+placeholders because the VoidAI image endpoint is upstream-blocked (P3.0). The
+loop is otherwise identical to a real-stills run — swapping placeholders for
+VoidAI Ken-Burns stills is a one-stage change once the endpoint recovers, and
+that decision is already recorded in `decision_log.json` as a fallback.
+
+### Phase 1/3 chain status
+1-5. ✅ (P2, P1, vendoring, uv deps, single-exec, ffmpeg-compose, resume, concurrency)
+6. ✅ **First stage-loop run — full mvp_zero_key pipeline, real MP4, parked at publish gate**
+7. 🔜 **Backlot tab** — now has real data to build against (this run is its fixture)
