@@ -300,10 +300,11 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
     .get(id) as { failure_count: number } | undefined)?.failure_count ?? task.failure_count;
 
   // Live-mode storm breaker: a systemic signature (same failure ≥ threshold this
-  // run) short-circuits straight to failed instead of burning more retry cycles.
+  // run) is parked as `blocked` (not `failed`) so a human sees the systemic
+  // blocker instead of it being silently auto-archived as a failure.
   // In shadow mode heal.suppress is always false, so this is inert.
   if (heal.suppress) {
-    updateTask(id, { status: 'failed', last_error: `[self-heal: systemic signature ${heal.signature}] ${verdict.feedback}` });
+    updateTask(id, { status: 'blocked', last_error: `[self-heal: systemic signature ${heal.signature}] ${verdict.feedback}` });
     deactivateIdleTempAgent(task.agent_id, id);
     return;
   }

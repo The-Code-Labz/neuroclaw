@@ -324,19 +324,20 @@ function initSchema(database: Database.Database): void {
     --   • confidence = a stored fix is only blind-trusted at hit_count>=2 with
     --     100% prior verify success; below that it is a PRIOR, not an auto-inject.
     CREATE TABLE IF NOT EXISTS self_heal_memory (
-      signature     TEXT PRIMARY KEY,
-      phase         TEXT NOT NULL,            -- review | tool | exec | task | infra
-      error_class   TEXT NOT NULL,
-      module_ident  TEXT,                     -- coarse module/fn identity (collision guard)
-      sample_msg    TEXT,                      -- scrubbed representative message
-      observations  INTEGER NOT NULL DEFAULT 1,
-      verify_pass   INTEGER NOT NULL DEFAULT 0,
-      verify_fail   INTEGER NOT NULL DEFAULT 0,
-      verified_fix  TEXT,                      -- the guidance that made Verify pass
-      status        TEXT NOT NULL DEFAULT 'observing', -- observing | learned | demoted
-      first_seen    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-      last_seen     TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
-      last_verified TEXT
+      signature       TEXT PRIMARY KEY,
+      phase           TEXT NOT NULL,            -- review | tool | exec | task | infra
+      error_class     TEXT NOT NULL,
+      module_ident    TEXT,                     -- coarse module/fn identity (collision guard)
+      sample_msg      TEXT,                      -- scrubbed representative message
+      observations    INTEGER NOT NULL DEFAULT 1,
+      verify_pass     INTEGER NOT NULL DEFAULT 0,
+      verify_fail     INTEGER NOT NULL DEFAULT 0,
+      verify_sessions TEXT NOT NULL DEFAULT '[]', -- capped JSON array of distinct session/run ids
+      verified_fix    TEXT,                      -- the guidance that made Verify pass
+      status          TEXT NOT NULL DEFAULT 'observing', -- observing | learned | demoted
+      first_seen      TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      last_seen       TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+      last_verified   TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_self_heal_phase  ON self_heal_memory(phase);
     CREATE INDEX IF NOT EXISTS idx_self_heal_status ON self_heal_memory(status);
@@ -1355,6 +1356,11 @@ function runMigrations(database: Database.Database): void {
   'ALTER TABLE agents ADD COLUMN compress_lite INTEGER DEFAULT NULL',
   'ALTER TABLE agents ADD COLUMN compress_headroom INTEGER DEFAULT NULL',
   'ALTER TABLE agents ADD COLUMN compress_rtk INTEGER DEFAULT NULL',
+
+  // Self-heal Phase 2: distinct-session verification gate. Capped JSON array
+  // of session/run ids that produced a verify_pass, so trusted-fix promotion
+  // requires corroboration from multiple autonomous runs, not one flapping run.
+  `ALTER TABLE self_heal_memory ADD COLUMN verify_sessions TEXT NOT NULL DEFAULT '[]'`,
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }

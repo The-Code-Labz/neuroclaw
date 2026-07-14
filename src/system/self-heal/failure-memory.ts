@@ -18,19 +18,37 @@ import { writeVaultNoteTool } from '../../memory/memory-tools';
 import { FailureEvent, isRecoverable } from './failure-event';
 
 export interface HealMemoryRow {
-  signature:     string;
-  phase:         string;
-  error_class:   string;
-  module_ident:  string | null;
-  sample_msg:    string | null;
-  observations:  number;
-  verify_pass:   number;
-  verify_fail:   number;
-  verified_fix:  string | null;
-  status:        'observing' | 'learned' | 'demoted';
-  first_seen:    string;
-  last_seen:     string;
-  last_verified: string | null;
+  signature:       string;
+  phase:           string;
+  error_class:     string;
+  module_ident:    string | null;
+  sample_msg:      string | null;
+  observations:    number;
+  verify_pass:     number;
+  verify_fail:     number;
+  verify_sessions: string;          // JSON array of distinct session/run ids that verified this fix
+  verified_fix:    string | null;
+  status:          'observing' | 'learned' | 'demoted';
+  first_seen:      string;
+  last_seen:       string;
+  last_verified:   string | null;
+}
+
+const MAX_SESSIONS_STORED = 10;
+
+function parseDistinctSessions(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((s): s is string => typeof s === 'string');
+  } catch { /* malformed JSON — treat as empty */ }
+  return [];
+}
+
+function addDistinctSession(raw: string | null | undefined, sessionId: string): string {
+  const sessions = new Set(parseDistinctSessions(raw));
+  sessions.add(sessionId);
+  return JSON.stringify([...sessions].slice(-MAX_SESSIONS_STORED));
 }
 
 /** True when this phase may never produce a trusted, auto-injectable fix. */
@@ -81,9 +99,9 @@ export interface TrustedFix {
 
 /**
  * Confidence-gated fix lookup. A stored fix is blind-trusted only when it is
- * 'learned', has hit trustHitCount verified passes, and has NEVER failed verify.
- * Below that bar the fix is returned as a 'prior'. never-learn phases can never
- * be 'trusted'.
+ * 'learned', has hit trustHitCount verified passes from DISTINCT sessions, and
+ * has NEVER failed verify. Below that bar the fix is returned as a 'prior'.
+ * never-learn phases can never be 'trusted'.
  */
 export function getFix(ev: FailureEvent): TrustedFix {
   const row = lookup(ev.signature);
@@ -91,10 +109,12 @@ export function getFix(ev: FailureEvent): TrustedFix {
 
   const gate = config.selfHeal.trustHitCount;
   const clean = row.verify_fail === 0;
+  const distinctSessions = parseDistinctSessions(row.verify_sessions).length;
   const trusted =
     row.status === 'learned' &&
     !isNeverLearnPhase(row.phase) &&
     row.verify_pass >= gate &&
+    distinctSessions >= gate &&
     clean;
 
   return { fix: row.verified_fix, kind: trusted ? 'trusted' : 'prior', row };
@@ -121,11 +141,15 @@ export async function recordVerify(
   if (!before) return; // must have been observed first
 
   if (passed) {
+    const sessionId = ev.runId ?? ev.taskId ?? '_ambient';
+    const verifySessions = addDistinctSession(before.verify_sessions, sessionId);
+
     if (isNeverLearnPhase(ev.phase)) {
       db.prepare(
         `UPDATE self_heal_memory SET verify_pass = verify_pass + 1,
+           verify_sessions = ?,
            last_verified = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE signature = ?`,
-      ).run(ev.signature);
+      ).run(verifySessions, ev.signature);
       logger.info('self-heal: verify pass on never-learn phase — NOT persisting fix', {
         signature: ev.signature, phase: ev.phase,
       });
@@ -134,11 +158,12 @@ export async function recordVerify(
     db.prepare(
       `UPDATE self_heal_memory SET
          verify_pass   = verify_pass + 1,
+         verify_sessions = ?,
          verified_fix  = COALESCE(?, verified_fix),
          status        = 'learned',
          last_verified = strftime('%Y-%m-%dT%H:%M:%SZ','now')
        WHERE signature = ?`,
-    ).run(fix, ev.signature);
+    ).run(verifySessions, fix, ev.signature);
 
     // Mirror to vault only on the FIRST transition into 'learned'.
     if (before.status !== 'learned') {
@@ -192,4 +217,43 @@ export function healMemoryStats(): { total: number; learned: number; observing: 
     observing: row.observing ?? 0,
     demoted:   row.demoted ?? 0,
   };
+}
+
+export interface HealCandidateFix {
+  signature:        string;
+  phase:            string;
+  error_class:      string;
+  module_ident:     string | null;
+  verify_pass:      number;
+  verify_fail:      number;
+  distinct_sessions: number;
+  status:           string;
+  first_seen:       string;
+  last_seen:        string;
+  verified_fix:     string;
+}
+
+/** Read-only telemetry: every stored fix a human can review before arming injection. */
+export function candidateFixes(): HealCandidateFix[] {
+  const db = getDb();
+  const rows = db.prepare(
+    `SELECT signature, phase, error_class, module_ident, verify_pass, verify_fail,
+            verify_sessions, status, first_seen, last_seen, verified_fix
+     FROM self_heal_memory
+     WHERE verified_fix IS NOT NULL
+     ORDER BY last_verified DESC`
+  ).all() as HealMemoryRow[];
+  return rows.map((r) => ({
+    signature:         r.signature,
+    phase:             r.phase,
+    error_class:       r.error_class,
+    module_ident:      r.module_ident,
+    verify_pass:       r.verify_pass,
+    verify_fail:       r.verify_fail,
+    distinct_sessions: parseDistinctSessions(r.verify_sessions).length,
+    status:            r.status,
+    first_seen:        r.first_seen,
+    last_seen:         r.last_seen,
+    verified_fix:      r.verified_fix ?? '',
+  }));
 }
