@@ -118,7 +118,7 @@ const SshMachines = () => {
             Remote SSH targets. Keys/passwords live in the broker as <code>SSH</code>-class secrets — this only stores the secret name. Enable an agent below, then grant it per machine.
           </div>
         </div>
-        <button onClick={() => setShowAdd(v => !v)} style={{ padding: '7px 14px', background: 'var(--accent)', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
+        <button onClick={() => setShowAdd(v => !v)} style={{ padding: '7px 14px', background: 'var(--accent)', color: 'var(--icon-on-accent, #fff)', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
           {showAdd ? 'Cancel' : '+ Add machine'}
         </button>
       </div>
@@ -136,7 +136,7 @@ const SshMachines = () => {
                 {' · '}<code style={{ fontSize: 11 }}>{(() => { try { return JSON.stringify(JSON.parse(p.payload || '{}')).slice(0, 90); } catch { return p.subject_ref || ''; } })()}</code>
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
-                <button onClick={() => resolveConfirm(p.id, 'approve')} style={{ padding: '4px 10px', background: 'var(--accent-2)', color: '#fff', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 12 }}>Approve</button>
+                <button onClick={() => resolveConfirm(p.id, 'approve')} style={{ padding: '4px 10px', background: 'var(--accent-2)', color: 'var(--icon-on-accent, #fff)', border: 'none', borderRadius: 5, cursor: 'pointer', fontSize: 12 }}>Approve</button>
                 <button onClick={() => resolveConfirm(p.id, 'deny')} style={{ padding: '4px 10px', background: 'transparent', color: 'var(--danger)', border: '1px solid var(--danger)', borderRadius: 5, cursor: 'pointer', fontSize: 12 }}>Deny</button>
               </div>
             </div>
@@ -175,7 +175,7 @@ const SshMachines = () => {
           </div>
           <textarea placeholder="notes (no credentials — they get rejected)" value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} style={{ ...inp, minHeight: 44 }} />
           <div style={{ fontSize: 11, color: 'var(--muted)' }}>Tip: create a dedicated least-privilege <code>neuroclaw</code> login on the target — not root, not your personal account.</div>
-          <button onClick={create} disabled={busy === 'create'} style={{ padding: '8px 14px', background: 'var(--accent)', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', justifySelf: 'start' }}>
+          <button onClick={create} disabled={busy === 'create'} style={{ padding: '8px 14px', background: 'var(--accent)', color: 'var(--icon-on-accent, #fff)', border: 'none', borderRadius: 6, cursor: 'pointer', justifySelf: 'start' }}>
             {busy === 'create' ? 'Adding…' : 'Add machine'}
           </button>
         </div>
@@ -248,7 +248,7 @@ const SshMachines = () => {
                       <textarea placeholder="notes (no credentials — they get rejected)" value={editForm.notes} onChange={e => setEditForm({ ...editForm, notes: e.target.value })} style={{ ...inp, minHeight: 40 }} />
                       <div style={{ fontSize: 11, color: 'var(--amber)' }}>Changing host or port clears the pinned host key — you'll re-verify via Test connection.</div>
                       <div style={{ display: 'flex', gap: 8 }}>
-                        <button onClick={() => saveEdit(m.id)} disabled={busy === 'edit:' + m.id} style={{ padding: '7px 14px', background: 'var(--accent)', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}>{busy === 'edit:' + m.id ? 'Saving…' : 'Save config'}</button>
+                        <button onClick={() => saveEdit(m.id)} disabled={busy === 'edit:' + m.id} style={{ padding: '7px 14px', background: 'var(--accent)', color: 'var(--icon-on-accent, #fff)', border: 'none', borderRadius: 6, cursor: 'pointer' }}>{busy === 'edit:' + m.id ? 'Saving…' : 'Save config'}</button>
                         <button onClick={() => setEditing(null)} style={btn}>Cancel</button>
                       </div>
                     </div>

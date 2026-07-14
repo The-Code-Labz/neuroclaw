@@ -335,7 +335,7 @@ const Usage = () => {
                       cursor: 'pointer',
                       transition: 'background 0.1s',
                     }}
-                    onMouseEnter={e => e.currentTarget.style.background = 'rgba(0,183,255,0.04)'}
+                    onMouseEnter={e => e.currentTarget.style.background = 'color-mix(in srgb, var(--accent) 4%, transparent)'}
                     onMouseLeave={e => e.currentTarget.style.background = ''}
                   >
                     <span className="mono" style={{ fontSize: 12, display: 'flex', alignItems: 'center', gap: 7 }}>

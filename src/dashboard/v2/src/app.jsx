@@ -114,13 +114,13 @@ const CommandPalette = ({ open, onClose, setActive }) => {
       <div className="nc-panel glow" onClick={e => e.stopPropagation()} style={{ width: 560, maxHeight: '70vh', overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '12px 16px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', gap: 10 }}>
           <Icon name="cmd" size={14} className="neonc"/>
-          <input autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="type a command or page..." style={{ flex: 1, background: 'transparent', border: 0, outline: 0, color: '#fff', fontFamily: 'var(--mono)', fontSize: 13 }}/>
+          <input autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="type a command or page..." style={{ flex: 1, background: 'transparent', border: 0, outline: 0, color: 'var(--text)', fontFamily: 'var(--mono)', fontSize: 13 }}/>
           <span className="blink neonc">▌</span>
         </div>
         <div style={{ overflow: 'auto', maxHeight: '50vh' }}>
           {filtered.map((it, i) => (
-            <div key={i} onClick={it.do} className="mono" style={{ padding: '10px 16px', display: 'flex', justifyContent: 'space-between', cursor: 'pointer', borderBottom: '1px dashed rgba(0,183,255,0.06)', fontSize: 12 }}
-                 onMouseOver={e => e.currentTarget.style.background = 'rgba(0,183,255,0.08)'}
+            <div key={i} onClick={it.do} className="mono" style={{ padding: '10px 16px', display: 'flex', justifyContent: 'space-between', cursor: 'pointer', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)', fontSize: 12 }}
+                 onMouseOver={e => e.currentTarget.style.background = 'color-mix(in srgb, var(--accent) 8%, transparent)'}
                  onMouseOut={e => e.currentTarget.style.background = 'transparent'}>
               <span><span className={`tag ${it.kind === 'goto' ? 'blue' : 'cyan'}`} style={{ fontSize: 9, marginRight: 8 }}>{it.kind}</span>{it.label}</span>
               <span className="muted" style={{ fontSize: 10 }}>{it.hint}</span>

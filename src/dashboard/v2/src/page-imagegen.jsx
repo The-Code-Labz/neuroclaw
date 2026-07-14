@@ -170,12 +170,12 @@ const SkeletonCard = ({ ratio }) => (
   <div className="nc-panel glow tilt" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
     <div style={{
       aspectRatio: ratioToCss(ratio), background: 'rgba(0,4,12,0.5)', borderRadius: 3,
-      backgroundImage: 'linear-gradient(90deg, rgba(0,183,255,0.04) 25%, rgba(0,183,255,0.12) 50%, rgba(0,183,255,0.04) 75%)',
+      backgroundImage: 'linear-gradient(90deg, color-mix(in srgb, var(--accent) 4%, transparent) 25%, color-mix(in srgb, var(--accent) 12%, transparent) 50%, color-mix(in srgb, var(--accent) 4%, transparent) 75%)',
       backgroundSize: '200% 100%',
       animation: 'shimmer 1.4s infinite',
     }}/>
-    <div style={{ height: 28, background: 'rgba(0,183,255,0.06)', borderRadius: 2 }}/>
-    <div style={{ height: 14, background: 'rgba(0,183,255,0.04)', borderRadius: 2, width: '60%' }}/>
+    <div style={{ height: 28, background: 'color-mix(in srgb, var(--accent) 6%, transparent)', borderRadius: 2 }}/>
+    <div style={{ height: 14, background: 'color-mix(in srgb, var(--accent) 4%, transparent)', borderRadius: 2, width: '60%' }}/>
   </div>
 );
 
@@ -483,9 +483,9 @@ const ImageGen = () => {
           100% { background-position: -200% 0; }
         }
         @keyframes pulseGlow {
-          0% { box-shadow: 0 0 0 0 rgba(0,183,255,0.25); }
-          70% { box-shadow: 0 0 0 10px rgba(0,183,255,0); }
-          100% { box-shadow: 0 0 0 0 rgba(0,183,255,0); }
+          0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 25%, transparent); }
+          70% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--accent) 0%, transparent); }
+          100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 0%, transparent); }
         }
         @keyframes fadeIn {
           from { opacity: 0; transform: translateY(8px); }

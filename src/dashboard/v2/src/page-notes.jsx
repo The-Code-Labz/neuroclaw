@@ -128,9 +128,9 @@ const Notes = () => {
             <div key={n.id} className="nc-panel glow tilt" onClick={() => setActiveId(n.id)}
               style={{ padding: 12, cursor: 'pointer', position: 'relative',
                 opacity: n.archived ? 0.6 : 1,
-                boxShadow: activeId === n.id ? '0 0 0 1px var(--accent), 0 0 18px rgba(0,183,255,0.22)' : undefined }}>
+                boxShadow: activeId === n.id ? '0 0 0 1px var(--accent), 0 0 18px color-mix(in srgb, var(--accent) 22%, transparent)' : undefined }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                <div className="mono" style={{ fontSize: 13, color: '#fff', wordBreak: 'break-word' }}>
+                <div className="mono" style={{ fontSize: 13, color: 'var(--text)', wordBreak: 'break-word' }}>
                   {n.pinned ? <span title="pinned" style={{ color: 'var(--accent-2)' }}>📌 </span> : null}{n.title}
                 </div>
               </div>
@@ -156,7 +156,7 @@ const Notes = () => {
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '10px 14px', borderBottom: '1px solid var(--line-soft)', flexWrap: 'wrap' }}>
                 {mode === 'edit'
                   ? <input className="nc-input" value={draft.title} onChange={e => setDraft(d => ({ ...d, title: e.target.value }))} placeholder="note title" style={{ flex: 1, minWidth: 160 }} />
-                  : <div className="mono" style={{ flex: 1, minWidth: 160, fontSize: 14, color: '#fff', wordBreak: 'break-word' }}>{note.title}</div>}
+                  : <div className="mono" style={{ flex: 1, minWidth: 160, fontSize: 14, color: 'var(--text)', wordBreak: 'break-word' }}>{note.title}</div>}
                 {mode === 'edit' ? (
                   <>
                     <button className="nc-btn" onClick={save} disabled={busy === 'save'}>{busy === 'save' ? 'Saving…' : '💾 Save'}</button>

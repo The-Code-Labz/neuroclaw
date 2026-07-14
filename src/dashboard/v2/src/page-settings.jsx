@@ -1,8 +1,10 @@
 /* Settings */
+import { THEMES, DEFAULT_THEME_ID } from './themes/registry.ts';
+
 const SettingRow = ({ label, hint, children }) => (
-  <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 16, padding: '12px 0', borderBottom: '1px dashed rgba(0,183,255,0.06)', alignItems: 'center' }}>
+  <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 16, padding: '12px 0', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)', alignItems: 'center' }}>
     <div>
-      <div className="mono" style={{ fontSize: 12, color: '#fff' }}>{label}</div>
+      <div className="mono" style={{ fontSize: 12, color: 'var(--text)' }}>{label}</div>
       {hint && <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>{hint}</div>}
     </div>
     <div>{children}</div>
@@ -11,7 +13,7 @@ const SettingRow = ({ label, hint, children }) => (
 
 const InteractiveToggle = ({ value, onChange }) => (
   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }} onClick={() => onChange(!value)}>
-    <span style={{ width: 32, height: 16, borderRadius: 999, background: value ? 'rgba(0,183,255,0.4)' : 'rgba(100,116,139,0.3)', border: '1px solid var(--line)', position: 'relative', boxShadow: value ? '0 0 8px rgba(0,183,255,0.5)' : 'none' }}>
+    <span style={{ width: 32, height: 16, borderRadius: 999, background: value ? 'color-mix(in srgb, var(--accent) 40%, transparent)' : 'rgba(100,116,139,0.3)', border: '1px solid var(--line)', position: 'relative', boxShadow: value ? '0 0 8px color-mix(in srgb, var(--accent) 50%, transparent)' : 'none' }}>
       <span style={{ position: 'absolute', top: 1, left: value ? 17 : 2, width: 12, height: 12, borderRadius: '50%', background: value ? 'var(--accent)' : '#334155', boxShadow: value ? '0 0 6px var(--accent)' : 'none', transition: 'left 0.15s' }}/>
     </span>
     <span className="mono" style={{ fontSize: 10, color: value ? 'var(--accent-2)' : 'var(--muted)' }}>{value ? 'ENABLED' : 'DISABLED'}</span>
@@ -160,7 +162,7 @@ const SpawnTab = () => {
         ) : (
           <div style={{ marginBottom: 12 }}>
             {exemptAgents.map(a => (
-              <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px dashed rgba(0,183,255,0.06)' }}>
+              <div key={a.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)' }}>
                 <span className="dot green" style={{ flexShrink: 0 }}/>
                 <span className="mono" style={{ fontSize: 12, color: 'var(--accent-2)', flex: 1 }}>{a.name}</span>
                 <span className="tag" style={{ fontSize: 9 }}>{a.role}</span>
@@ -382,13 +384,13 @@ const EnvEditorTab = () => {
                 gridTemplateColumns: '200px 1fr auto', 
                 gap: 12, 
                 padding: '10px 0', 
-                borderBottom: '1px dashed rgba(0,183,255,0.06)',
+                borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)',
                 alignItems: 'center',
                 background: isModified ? 'rgba(250,204,21,0.03)' : 'transparent'
               }}>
                 {/* Key + description */}
                 <div>
-                  <div className="mono" style={{ fontSize: 11, color: isModified ? 'var(--amber)' : '#fff', display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <div className="mono" style={{ fontSize: 11, color: isModified ? 'var(--amber)' : 'var(--text)', display: 'flex', alignItems: 'center', gap: 6 }}>
                     {v.key}
                     {isModified && <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--amber)' }}/>}
                   </div>
@@ -464,7 +466,9 @@ const EnvEditorTab = () => {
   );
 };
 
-/* ── Themes Tab (Dashboard version + accent) ─────────────────────────────── */
+/* ── Themes Tab (live theme picker + accent) ─────────────────────────────── */
+const THEME_STORAGE_KEY = 'nc_dashboard_theme';
+
 const ACCENTS = [
   { id: 'cyan',  name: 'Cyan',  accent: '#00b7ff', accent2: '#00f5d4' },
   { id: 'violet', name: 'Violet', accent: '#a78bfa', accent2: '#c4b5fd' },
@@ -472,14 +476,39 @@ const ACCENTS = [
   { id: 'green', name: 'Emerald', accent: '#2dd4a7', accent2: '#6ee7b7' },
 ];
 
+const ThemeSwatch = ({ theme }) => (
+  <div
+    data-theme={theme.id}
+    style={{
+      width: 56, height: 40, borderRadius: 8, flexShrink: 0,
+      background: 'var(--bg-0, var(--bg-canvas))',
+      border: '1px solid var(--line, var(--border-default))',
+      position: 'relative', overflow: 'hidden',
+    }}
+  >
+    <div style={{ position: 'absolute', left: 6, right: 6, bottom: 6, height: 12, borderRadius: 3, background: 'var(--panel, var(--surface-1))' }} />
+    <div style={{ position: 'absolute', right: 6, top: 6, width: 10, height: 10, borderRadius: '50%', background: 'var(--accent)' }} />
+  </div>
+);
+
 const ThemesTab = () => {
-  const token = (() => {
+  const [themeId, setThemeId] = React.useState(() => {
     try {
-      return new URLSearchParams(location.search).get('token')
-        || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
-        || '';
-    } catch { return ''; }
-  })();
+      return document.documentElement.dataset.theme || localStorage.getItem(THEME_STORAGE_KEY) || DEFAULT_THEME_ID;
+    } catch { return DEFAULT_THEME_ID; }
+  });
+
+  const applyTheme = (id) => {
+    document.documentElement.dataset.theme = id;
+    try { localStorage.setItem(THEME_STORAGE_KEY, id); } catch {}
+    setThemeId(id);
+  };
+
+  const groups = [
+    { mode: 'dark', label: 'Dark' },
+    { mode: 'light', label: 'Light' },
+  ].map(g => ({ ...g, themes: THEMES.filter(t => t.mode === g.mode) })).filter(g => g.themes.length);
+
   const [accent, setAccent] = React.useState(() => {
     try { return localStorage.getItem('nc_dashboard_accent') || 'cyan'; } catch { return 'cyan'; }
   });
@@ -505,21 +534,40 @@ const ThemesTab = () => {
   return (
     <>
       <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
-        <div className="label-tiny neonc" style={{ marginBottom: 12 }}>Dashboard Version</div>
-        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
-          <a href={token ? `/dashboard?token=${encodeURIComponent(token)}` : '/dashboard'}
-             className={`nc-btn ${location.pathname === '/dashboard' ? 'primary' : ''}`}
-             style={{ textDecoration: 'none' }}>
-            v3 — Current
-          </a>
-          <a href={token ? `/dashboard-v4?token=${encodeURIComponent(token)}` : '/dashboard-v4'}
-             className={`nc-btn ${location.pathname.startsWith('/dashboard-v4') ? 'primary' : ''}`}
-             style={{ textDecoration: 'none' }}>
-            v4 — Preview
-          </a>
-        </div>
-        <div className="mono muted" style={{ fontSize: 10, marginTop: 12 }}>
-          // v4 is the experimental redesign. Switching preserves your dashboard token.
+        <div className="label-tiny neonc" style={{ marginBottom: 12 }}>Theme</div>
+        {groups.map(g => (
+          <div key={g.mode} style={{ marginBottom: 14 }}>
+            {groups.length > 1 && (
+              <div className="mono muted" style={{ fontSize: 10, marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.1em' }}>{g.label}</div>
+            )}
+            <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+              {g.themes.map(t => {
+                const active = themeId === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => applyTheme(t.id)}
+                    className="nc-btn"
+                    title={t.description}
+                    style={{
+                      alignItems: 'center', gap: 12, padding: 10, minHeight: 0,
+                      borderColor: active ? 'var(--accent)' : 'var(--line)',
+                      background: active ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : undefined,
+                    }}
+                  >
+                    <ThemeSwatch theme={t} />
+                    <div style={{ textAlign: 'left' }}>
+                      <div style={{ color: active ? 'var(--text)' : 'var(--text-soft)', fontWeight: 600 }}>{t.label}{active ? ' ✓' : ''}</div>
+                      <div className="mono muted" style={{ fontSize: 10, maxWidth: 220 }}>{t.description}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        <div className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>
+          // applies instantly · stored in localStorage · more palettes drop into themes/registry.ts
         </div>
       </div>
 
@@ -534,7 +582,7 @@ const ThemesTab = () => {
               style={{
                 borderColor: accent === a.id ? a.accent : 'var(--line)',
                 background: accent === a.id ? `${a.accent}22` : undefined,
-                color: accent === a.id ? '#fff' : 'var(--text-soft)',
+                color: accent === a.id ? 'var(--text)' : 'var(--text-soft)',
               }}
             >
               <span style={{ width: 12, height: 12, borderRadius: '50%', background: a.accent, display: 'inline-block' }} />
@@ -543,7 +591,7 @@ const ThemesTab = () => {
           ))}
         </div>
         <div className="mono muted" style={{ fontSize: 10, marginTop: 12 }}>
-          // applies to this browser only · stored in localStorage
+          // overrides the current theme's accent for this browser only · stored in localStorage
         </div>
       </div>
     </>

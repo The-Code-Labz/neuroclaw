@@ -8,6 +8,9 @@ const AgentCard = ({ a, onEdit, onDelete, onActivate, onHardDelete }) => {
       {a.temp && <div className="stripe-bg" style={{ position: 'absolute', inset: 0, opacity: 0.2 }}/>}
       <div style={{ position: 'relative' }}>
         <div style={{ display: 'flex', gap: 12, alignItems: 'center', marginBottom: 10 }}>
+          {/* NOTE: `accent` here is this agent's own custom color (per-agent,
+              not the dashboard theme's --accent) — text color intentionally
+              stays a fixed white, independent of the active theme. */}
           <div style={{ width: 46, height: 46, flex: 'none', borderRadius: 10, background: `radial-gradient(circle at 35% 30%, rgba(255,255,255,0.4), transparent 30%), radial-gradient(circle, ${accent}, rgba(0,0,0,0))`, border: `1px solid ${accent}`, boxShadow: `0 0 14px ${accent}66`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 18, color: '#fff', textShadow: `0 0 6px ${accent}`, overflow: 'hidden' }}>
             {a._raw?.avatar_url
               ? <img src={a._raw.avatar_url} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 10 }} />
@@ -58,7 +61,7 @@ const AgentCard = ({ a, onEdit, onDelete, onActivate, onHardDelete }) => {
           {a._raw?.chat_mode === 1 && <span className="tag cyan" style={{ fontSize: 9, padding: '1px 6px' }}>chat</span>}
         </div>
 
-        <div style={{ display: 'flex', gap: 6, paddingTop: 10, borderTop: '1px dashed rgba(0,183,255,0.1)' }}>
+        <div style={{ display: 'flex', gap: 6, paddingTop: 10, borderTop: '1px dashed color-mix(in srgb, var(--accent) 10%, transparent)' }}>
           <button className="nc-btn ghost" style={{ flex: 1, fontSize: 10, padding: '5px 6px' }} onClick={onEdit}>edit</button>
           {inactive
             ? <button className="nc-btn ghost" style={{ flex: 1, fontSize: 10, padding: '5px 6px' }} onClick={onActivate}>activate</button>
@@ -441,7 +444,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 14 }}>
           <div
             onClick={() => avatarFileRef.current && avatarFileRef.current.click()}
-            style={{ width: 72, height: 72, flex: 'none', borderRadius: '50%', background: 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.3), transparent 30%), radial-gradient(circle, var(--accent), rgba(0,0,0,0))', border: '2px solid var(--accent)', boxShadow: '0 0 14px var(--accent)66', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 26, color: '#fff', textShadow: '0 0 6px var(--accent)' }}
+            style={{ width: 72, height: 72, flex: 'none', borderRadius: '50%', background: 'radial-gradient(circle at 35% 30%, rgba(255,255,255,0.3), transparent 30%), radial-gradient(circle, var(--accent), rgba(0,0,0,0))', border: '2px solid var(--accent)', boxShadow: '0 0 14px var(--accent)66', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer', overflow: 'hidden', fontFamily: 'var(--mono)', fontWeight: 700, fontSize: 26, color: 'var(--icon-on-accent, #fff)', textShadow: '0 0 6px var(--accent)' }}
             title="Click to upload avatar"
           >
             {pendingAvatarUrl
