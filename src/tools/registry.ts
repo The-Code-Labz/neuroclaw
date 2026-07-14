@@ -398,13 +398,6 @@ async function runAgentTurn(
   }
 }
 
-// ── Image-wrapper delivery helper ───────────────────────────────────────────
-// The curated image wrappers (gpt_image_*, grok_image_*, gemini_image_*) proxy
-// to their MCP server via callRegisteredTool. Those servers save the result to
-// disk and return a "path: /abs/...\ndescription: ..." text blob. Best-effort:
-// if the path is locally readable, deliver it inline via send_image_to_user
-// (same UX as abacus_image); otherwise return the raw text so the agent can
-// reference the path itself. Never throws into the tool loop.
 // ── MCP image content-block delivery ────────────────────────────────────────
 // The containerized image agents now return the image bytes as a native MCP
 // ImageContent block ({ type:'image', data:<base64>, mimeType }). callTool()
@@ -427,20 +420,29 @@ async function deliverMcpImage(
   const img = arr.find(b => b?.type === 'image' && typeof b?.data === 'string' && (b.data as string).length > 0);
   if (!img) return null;
 
-  const res = await deliverAndArchive(
-    { base64: img.data, mime_type: typeof img.mimeType === 'string' ? img.mimeType : 'image/png', alt: meta.alt },
-    ctx,
-    { source: meta.source, prompt: meta.alt },
-  );
-  if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
-    logHive('tool_result', `${meta.label}: delivered inline (image block)`, ctx.agentId ?? undefined,
-      { label: meta.label }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-    return { ok: true, source: meta.label, url: (res as { url: string }).url,
-      instructions: 'Image already delivered inline. Reference it in your reply.' };
-  }
+  try {
+    const res = await deliverAndArchive(
+      { base64: img.data, mime_type: typeof img.mimeType === 'string' ? img.mimeType : 'image/png', alt: meta.alt },
+      ctx,
+      { source: meta.source, prompt: meta.alt },
+    );
+    if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
+      logHive('tool_result', `${meta.label}: delivered inline (image block)`, ctx.agentId ?? undefined,
+        { label: meta.label }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      return { ok: true, source: meta.label, url: (res as { url: string }).url,
+        instructions: 'Image already delivered inline. Reference it in your reply.' };
+    }
+  } catch { /* fall through — caller degrades to its legacy path/text handling */ }
   return null;
 }
 
+// ── Image-wrapper delivery helper ───────────────────────────────────────────
+// The curated image wrappers (gpt_image_*, grok_image_*, gemini_image_*) proxy
+// to their MCP server via callRegisteredTool. Those servers save the result to
+// disk and return a "path: /abs/...\ndescription: ..." text blob. Best-effort:
+// if the path is locally readable, deliver it inline via send_image_to_user
+// (same UX as abacus_image); otherwise return the raw text so the agent can
+// reference the path itself. Never throws into the tool loop.
 async function proxyMcpImageTool(
   server: string,
   remoteTool: string,
