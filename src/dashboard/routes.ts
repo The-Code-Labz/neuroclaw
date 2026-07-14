@@ -1158,6 +1158,17 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/venice/usage', async (c) => {
+    try {
+      // Venice account balance + daily epoch reset via REST /api_keys/rate_limits.
+      // Plain Bearer auth (VENICE_API_KEY from broker). See src/infra/venice-usage.ts.
+      const { fetchVeniceUsage } = await import('../infra/venice-usage');
+      return c.json(await fetchVeniceUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'venice', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {

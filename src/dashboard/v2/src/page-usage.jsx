@@ -68,6 +68,7 @@ const QUOTA_PROVIDERS = [
   { key: 'voidai',      label: 'VoidAI',     color: '#c084fc',     endpoint: '/api/providers/voidai/usage',      style: 'windows' },
   { key: 'kie',         label: 'KIE AI',     color: '#2dd4bf',     endpoint: '/api/providers/kie/usage',          style: 'windows' },
   { key: 'fal',         label: 'fal.ai',     color: '#f472b6',     endpoint: '/api/providers/fal/usage',          style: 'windows' },
+  { key: 'venice',      label: 'Venice',     color: '#fb7185',     endpoint: '/api/providers/venice/usage',       style: 'windows' },
 ];
 
 function QuotaPanel({ providerCfg }) {
