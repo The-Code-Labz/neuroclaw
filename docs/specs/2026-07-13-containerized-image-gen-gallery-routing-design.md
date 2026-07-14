@@ -112,20 +112,34 @@ rationale for the record):
 The returned **text** block retains `path:`/`description:` unchanged for backward
 compatibility and logging. The **image** block is the load-bearing transport going forward.
 
-### Volume growth: no disk write on the transport path (hard requirement)
+### Volume growth: bounded retention sweep (no unbounded growth — hard requirement)
 
-**(Revised per Asagi review — this is a requirement, not an option.)** In every agent the raw
-image bytes are already an in-memory `bytes` object *before* the current `Path(path).write_bytes(...)`
-call (confirmed in `gemini_web_agent.py:558-566`, where `body` is built from a CDP
-`Uint8Array` read prior to the write). The transport path **base64-encodes those in-memory
-bytes directly and does not write to the named volume at all.**
+The invariant is that no `pa-*-outputs` named volume may grow **unbounded** going forward.
 
-Writing to `/tmp` instead is explicitly **not** an acceptable substitute: none of these four
-containers mount `/tmp` as `tmpfs` (verified in `pydantic-agents/docker-compose.yml`), so that
-merely relocates the leak from an observable named volume into the container's overlay2
-writable layer — less visible, still unbounded. If a debug artifact on disk is genuinely
-wanted, an **unconditional `unlink` after encoding** is mandatory (not optional), plus a
-size/TTL sweep as defense-in-depth (same pattern as `project_sandbox_cleanup_persistent`).
+**Implementation decision (revised during code review — supersedes the earlier
+"unconditional unlink" wording).** Asagi's review proposed an unconditional `unlink` after
+encoding. During implementation the review surfaced that the image agents have a *local-path
+recall / edit-chaining* feature that an unconditional per-file delete would break:
+`grok_image_agent` stashes `_last_image = saved_path` and `grok_recall_image()` returns it for a
+later `grok_image_edit`/`grok_image_compose`, which reads the file off disk; `gemini_edit_image`
+and `chatgpt_image_edit` similarly accept a previously-generated local path. Deleting each file
+immediately after generating it would leave those recalled paths dangling.
+
+The chosen mechanism therefore bounds growth **without** breaking recall: the shared helper
+`image_tool_result()` (`pydantic-agents/shared/image_delivery.py`) reads the freshly-saved file's
+bytes for the MCP `Image` block, then runs a **retention sweep** over the output directory that
+keeps the newest `IMAGE_OUTPUT_RETAIN` files (default **50**, env-overridable) and deletes only
+older ones. The just-generated file is always the newest, so it survives for immediate
+recall/edit chaining, while each output directory stays capped at ~50 files. This is exactly the
+"size/TTL sweep as defense-in-depth" Asagi's review also endorsed — used here as the primary
+bound rather than as an add-on to per-file unlink.
+
+Writing to `/tmp` instead of the named volume was rejected: none of these four containers mount
+`/tmp` as `tmpfs` (verified in `pydantic-agents/docker-compose.yml`), so it merely relocates the
+leak into the container's overlay2 writable layer — less visible, still unbounded.
+
+The sweep is best-effort and never raises into the tool return; on any failure the helper
+degrades to returning the plain text blob (see Error handling).
 
 ### Changes
 

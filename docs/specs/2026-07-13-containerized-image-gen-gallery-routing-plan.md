@@ -17,7 +17,7 @@
 - **No schema change** to `agent_images`; **no change to `archiveGeneratedImage` internals**; **no new storage backend** — Supabase `agent-images` bucket is the only image destination.
 - **TS correctness gate:** `npx tsc --noEmit` must stay clean (there is no unit-test suite; typecheck + targeted runtime probes are the gates).
 - **Additive host diffs:** never touch `voidai_image`/`abacus_image` handlers (separate code paths; must stay regression-free). Every host change keeps the legacy path branch as a fallback for not-yet-rebuilt containers.
-- **Volume growth:** the transport path must not leave a growing file in a `pa-*-outputs` named volume — encode then `unlink`.
+- **Volume growth:** no `pa-*-outputs` named volume may grow **unbounded**. Mechanism (revised during review): the shared helper reads the saved file's bytes for the MCP `Image` block, then runs a **retention sweep** keeping the newest `IMAGE_OUTPUT_RETAIN` files (default 50) — not an unconditional per-file `unlink`, which would break the agents' local-path recall/edit chaining. See the spec's "Volume growth" section.
 - **Backfill source tag:** `source_tool = "backfill:<tool>"`; idempotency key = `sha256(bytes)` in a script-local ledger.
 - **Specs/plans dir is gitignored** (`docs/specs/**`) — commit spec/plan files with `git add -f`.
 
