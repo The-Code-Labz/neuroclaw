@@ -393,7 +393,7 @@ async def chatgpt_setup_complete() -> str:
         return f"Error saving profile: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
     """Generate a new image from a text prompt via ChatGPT.
     style: 'auto' | 'vivid' | 'natural'
@@ -434,7 +434,7 @@ async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
             return f"Error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
     """Edit an existing image using a prompt via ChatGPT.
     Returns: 'path: /abs/path/image.png\\ndescription: <prompt>'"""

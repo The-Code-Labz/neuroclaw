@@ -830,7 +830,7 @@ async def gemini_load_storage_state(
             await pw.stop()
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def gemini_generate_image(prompt: str) -> str:
     """Generate an image via Gemini's web UI (Nano Banana / Imagen 3).
     Requires a saved session (run gemini_setup or gemini_import_cookies first).
@@ -970,7 +970,7 @@ async def gemini_search(query: str) -> str:
             return f"Error: {exc}"
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def gemini_edit_image(image_path: str, prompt: str) -> str:
     """Upload a local image to Gemini and apply an edit prompt.
     Requires a saved session (run gemini_setup or gemini_import_cookies first).

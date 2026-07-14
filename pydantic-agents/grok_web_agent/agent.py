@@ -622,7 +622,7 @@ async def grok_web_import_cookies(
                 pass
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def grok_web_generate_image(prompt: str) -> str:
     """Generate an image via grok.com (Aurora model) using the web UI quota.
 

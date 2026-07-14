@@ -171,7 +171,7 @@ async def _generate_and_save(client: AsyncOpenAI, prompt: str, quality: str) -> 
     return os.path.abspath(path)
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def grok_image_edit(
     prompt: str, image_path: str, quality: str = "standard"
 ) -> str:
@@ -215,7 +215,7 @@ async def grok_image_edit(
 _ORDINALS = ["First", "Second", "Third", "Fourth", "Fifth"]
 
 
-@mcp.tool()
+@mcp.tool(output_schema=None)
 async def grok_image_compose(
     prompt: str, image_paths: list[str], quality: str = "standard"
 ) -> str:
