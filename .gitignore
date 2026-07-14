@@ -112,3 +112,6 @@ projects/
 src/dashboard/v4/dist/
 # Scratch rescue dir
 .wip-rescue/
+
+# one-time image backfill ledger
+scripts/.backfill-images-state.json

@@ -25,7 +25,7 @@ from playwright.async_api import async_playwright, BrowserContext, Page, Playwri
 import sys as _sys
 import os as _os
 _sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))))
-from shared.image_delivery import deliver_image
+from shared.image_delivery import deliver_image, image_tool_result
 
 load_dotenv()
 
@@ -427,7 +427,7 @@ async def chatgpt_image_generate(prompt: str, style: str = "auto") -> str:
             if delivery.public_url:
                 lines.append(f"public_url: {delivery.public_url}")
             lines.append(f"description: {prompt}")
-            return "\n".join(lines)
+            return image_tool_result(result, "\n".join(lines))
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
@@ -488,7 +488,7 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
             if delivery.public_url:
                 lines.append(f"public_url: {delivery.public_url}")
             lines.append(f"description: {prompt}")
-            return "\n".join(lines)
+            return image_tool_result(result, "\n".join(lines))
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:

@@ -106,6 +106,7 @@ import type { ToolContext } from './context';
 import { archiveGeneratedImage } from '../image/image-archive';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
 import { callRegisteredTool } from '../mcp/mcp-registry';
+import { callTool } from '../mcp/mcp-client';
 
 export interface GateResult { allowed: boolean; reason?: string }
 
@@ -399,6 +400,44 @@ async function runAgentTurn(
   }
 }
 
+// ── MCP image content-block delivery ────────────────────────────────────────
+// The containerized image agents now return the image bytes as a native MCP
+// ImageContent block ({ type:'image', data:<base64>, mimeType }). callTool()
+// returns the raw content array whenever an image block is present. If we find
+// one, deliver + archive it through the same chokepoint the direct-API tools
+// use. Returns null when there is no usable image block, so callers can fall
+// back to their legacy path/text handling (old, not-yet-rebuilt containers).
+async function deliverMcpImage(
+  raw: unknown,
+  ctx: ToolContext,
+  meta: { source: string; alt: string; label: string },
+): Promise<unknown | null> {
+  const arr: Array<{ type?: string; data?: string; mimeType?: string }> | null =
+    Array.isArray(raw)
+      ? (raw as Array<{ type?: string; data?: string; mimeType?: string }>)
+      : (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)
+          ? (raw as { content: Array<{ type?: string; data?: string; mimeType?: string }> }).content
+          : null);
+  if (!arr) return null;
+  const img = arr.find(b => b?.type === 'image' && typeof b?.data === 'string' && (b.data as string).length > 0);
+  if (!img) return null;
+
+  try {
+    const res = await deliverAndArchive(
+      { base64: img.data, mime_type: typeof img.mimeType === 'string' ? img.mimeType : 'image/png', alt: meta.alt },
+      ctx,
+      { source: meta.source, prompt: meta.alt },
+    );
+    if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
+      logHive('tool_result', `${meta.label}: delivered inline (image block)`, ctx.agentId ?? undefined,
+        { label: meta.label }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      return { ok: true, source: meta.label, url: (res as { url: string }).url,
+        instructions: 'Image already delivered inline. Reference it in your reply.' };
+    }
+  } catch { /* fall through — caller degrades to its legacy path/text handling */ }
+  return null;
+}
+
 // ── Image-wrapper delivery helper ───────────────────────────────────────────
 // The curated image wrappers (gpt_image_*, grok_image_*, gemini_image_*) proxy
 // to their MCP server via callRegisteredTool. Those servers save the result to
@@ -420,13 +459,21 @@ async function proxyMcpImageTool(
     return { ok: false, error: `${server}/${remoteTool} failed: ${(err as Error).message}` };
   }
 
-  // Flatten the MCP content array to text.
+  // Preferred path: native MCP image content block (new containers).
+  const viaBlock = await deliverMcpImage(raw, ctx, { source: `mcp:${remoteTool}`, alt, label: `${server}/${remoteTool}` });
+  if (viaBlock) return viaBlock;
+
+  // Flatten the MCP content array to text (raw may be the array itself when
+  // image blocks are present, or an object with a .content array, or a string).
   let text = '';
-  if (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)) {
-    text = ((raw as { content: Array<{ type?: string; text?: string }> }).content)
-      .map(c => (c?.type === 'text' ? c.text ?? '' : ''))
-      .join('\n')
-      .trim();
+  const contentArr: Array<{ type?: string; text?: string }> | null =
+    Array.isArray(raw)
+      ? (raw as Array<{ type?: string; text?: string }>)
+      : (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)
+          ? (raw as { content: Array<{ type?: string; text?: string }> }).content
+          : null);
+  if (contentArr) {
+    text = contentArr.map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
   } else if (typeof raw === 'string') {
     text = raw.trim();
   }
@@ -1334,6 +1381,11 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
         if (!last) return { ok: false, error: 'No response from gemini-web-agent' };
         const payload = JSON.parse(last.slice(5).trim());
         const content = payload?.result?.content;
+        // Preferred path: native MCP image content block (rebuilt container).
+        const viaBlock = await deliverMcpImage(content, ctx, {
+          source: 'gemini_web_generate_image', alt: prompt, label: 'gemini_web/gemini_generate_image',
+        });
+        if (viaBlock) return viaBlock;
         rawText = Array.isArray(content)
           ? content.map((c: { text?: string }) => c.text ?? '').join('\n')
           : (payload?.result?.structuredContent?.result ?? '');
@@ -1365,6 +1417,43 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
 
       // 5. Delegate display to send_image_to_user (SSE + persistence)
       return deliverAndArchive({ base64, mime_type: mime, alt: prompt }, ctx, { source: 'gemini_web_generate_image', prompt });
+    },
+  },
+  {
+    name:        'grok_web_generate_image',
+    description: `Generate an image via grok.com (Aurora) using the logged-in X web session — no xAI API key or API rate limits. Proxies to the grok-web sidecar (port 7113) and displays the image inline in chat.
+
+⚠️ Requires a provisioned grok.com browser session on the sidecar (grok_web_import_cookies). Prefer the direct-API tools (abacus_image, generate_image_venice, generate_image) for everyday generation; use this only when the user specifically wants Grok/Aurora web output.`,
+    schema:      S.generateImageSchema,
+    shape:       S.generateImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+
+      let raw: unknown;
+      try {
+        raw = await callTool('http://127.0.0.1:7113/mcp', 'grok_web_generate_image', { prompt });
+      } catch (err) {
+        return { ok: false, error: `grok-web-agent (7113) call failed: ${(err as Error).message.slice(0, 200)}` };
+      }
+
+      // Preferred path: native MCP image content block (rebuilt container).
+      const viaBlock = await deliverMcpImage(raw, ctx, {
+        source: 'grok_web_generate_image', alt: prompt, label: 'grok_web/grok_web_generate_image',
+      });
+      if (viaBlock) return viaBlock;
+
+      // Fallback: text (old container without an image block, or an Error/REFUSAL string).
+      let text = '';
+      if (Array.isArray(raw)) {
+        text = (raw as Array<{ type?: string; text?: string }>)
+          .map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
+      } else if (typeof raw === 'string') {
+        text = raw.trim();
+      }
+      if (text.startsWith('Error')) return { ok: false, error: text };
+      return { ok: true, source: 'grok_web/grok_web_generate_image', result: text || raw,
+        instructions: 'Image was generated on the grok-web sidecar but no inline bytes were returned. Rebuild the grok-web-agent container (Task 7) to get inline delivery + gallery archiving.' };
     },
   },
   {
