@@ -80,7 +80,15 @@ class KokoroTTS(BaseTool):
         "properties": {
             "text": {"type": "string"},
             "voice": {"type": "string", "default": DEFAULT_VOICE},
+            # voice_id/model_id are ALIASES for voice/model. tts_selector (the
+            # narration path for explainer/animation/cinematic pipelines) passes
+            # voice_id/model_id per its declared schema; without these aliases a
+            # selector-routed voice override silently reverts to af_heart. Accept
+            # either key so the override works on BOTH the direct-call (MVP) and
+            # selector-passthrough paths. (ASAGI-verified v1 fix.)
+            "voice_id": {"type": "string"},
             "model": {"type": "string", "default": DEFAULT_MODEL},
+            "model_id": {"type": "string"},
             "response_format": {"type": "string", "enum": ["mp3", "wav", "opus", "flac"], "default": "mp3"},
             "output_path": {"type": "string"},
         },
@@ -117,8 +125,9 @@ class KokoroTTS(BaseTool):
         import requests
 
         start = time.time()
-        voice = (inputs.get("voice") or DEFAULT_VOICE).strip() or DEFAULT_VOICE
-        model = (inputs.get("model") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
+        # voice_id/model_id aliases (selector-passthrough path) — see input_schema.
+        voice = (inputs.get("voice") or inputs.get("voice_id") or DEFAULT_VOICE).strip() or DEFAULT_VOICE
+        model = (inputs.get("model") or inputs.get("model_id") or DEFAULT_MODEL).strip() or DEFAULT_MODEL
         fmt = (inputs.get("response_format") or "mp3").strip() or "mp3"
         text = inputs["text"]
 

@@ -360,3 +360,26 @@ that decision is already recorded in `decision_log.json` as a fallback.
 1-5. ✅ (P2, P1, vendoring, uv deps, single-exec, ffmpeg-compose, resume, concurrency)
 6. ✅ **First stage-loop run — full mvp_zero_key pipeline, real MP4, parked at publish gate**
 7. 🔜 **Backlot tab** — now has real data to build against (this run is its fixture)
+
+### Media-override — Python engine layer (feat/montage-media-override, 2026-07-13)
+Image (provider+model) and Kokoro-voice override, engine half — LIVE-VERIFIED on
+the render node via surgical delta-vendor (preserves projects/):
+- **NEW shims** `tools/graphics/{kie_image,fal_image}.py` — sync submit→poll→download
+  BaseTool providers (contracts from src/infra/media-adapters/{kie,fal}.ts). Both
+  register `capability=image_generation`; report `unavailable` without a key
+  (flip `available` when P2 injects SHARED_KIE_API_KEY / SHARED_FAL_API_KEY).
+- **kokoro_tts.py** — accepts `voice_id`/`model_id` as aliases for `voice`/`model`,
+  so a selector-passthrough override (explainer/animation/cinematic) no longer
+  silently reverts to af_heart. REAL keyed call proved requested am_michael → got
+  am_michael.
+- **image_selector.py** — `model` first-class; `_normalize_provider` (kie_image→kie);
+  `provider_override_honored` objective telemetry. rank confirms kie+fal discovered.
+- **lib/checkpoint.py** — `set_project_overrides()`/`get_project_overrides()`
+  read-merge-write `project.json["overrides"]` (both axes, one path); round-trip OK.
+
+Tracked in-repo: `providers/{kie_image,fal_image,kokoro_tts}.py` +
+`upstream-mods/{tools/graphics/image_selector.py,lib/checkpoint.py}`.
+
+REMAINING (backend/UI layer): overrides route POST /api/openmontage/projects/:id/
+overrides (OM_OVERRIDE_PY); Backlot dropdowns (image provider+model, kokoro voice);
+directive skills wired into the 3 asset-directors; E2E both axes.
