@@ -105,6 +105,7 @@ import type { ToolContext } from './context';
 import { archiveGeneratedImage } from '../image/image-archive';
 import { getMcpRegistryTools, findMcpRegistryTool } from './adapters/mcp-registry-adapter';
 import { callRegisteredTool } from '../mcp/mcp-registry';
+import { callTool } from '../mcp/mcp-client';
 
 export interface GateResult { allowed: boolean; reason?: string }
 
@@ -1349,6 +1350,43 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
 
       // 5. Delegate display to send_image_to_user (SSE + persistence)
       return deliverAndArchive({ base64, mime_type: mime, alt: prompt }, ctx, { source: 'gemini_web_generate_image', prompt });
+    },
+  },
+  {
+    name:        'grok_web_generate_image',
+    description: `Generate an image via grok.com (Aurora) using the logged-in X web session — no xAI API key or API rate limits. Proxies to the grok-web sidecar (port 7113) and displays the image inline in chat.
+
+⚠️ Requires a provisioned grok.com browser session on the sidecar (grok_web_import_cookies). Prefer the direct-API tools (abacus_image, generate_image_venice, generate_image) for everyday generation; use this only when the user specifically wants Grok/Aurora web output.`,
+    schema:      S.generateImageSchema,
+    shape:       S.generateImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+
+      let raw: unknown;
+      try {
+        raw = await callTool('http://127.0.0.1:7113/mcp', 'grok_web_generate_image', { prompt });
+      } catch (err) {
+        return { ok: false, error: `grok-web-agent (7113) call failed: ${(err as Error).message.slice(0, 200)}` };
+      }
+
+      // Preferred path: native MCP image content block (rebuilt container).
+      const viaBlock = await deliverMcpImage(raw, ctx, {
+        source: 'grok_web_generate_image', alt: prompt, label: 'grok_web/grok_web_generate_image',
+      });
+      if (viaBlock) return viaBlock;
+
+      // Fallback: text (old container without an image block, or an Error/REFUSAL string).
+      let text = '';
+      if (Array.isArray(raw)) {
+        text = (raw as Array<{ type?: string; text?: string }>)
+          .map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
+      } else if (typeof raw === 'string') {
+        text = raw.trim();
+      }
+      if (text.startsWith('Error')) return { ok: false, error: text };
+      return { ok: true, source: 'grok_web/grok_web_generate_image', result: text || raw,
+        instructions: 'Image was generated on the grok-web sidecar but no inline bytes were returned. Rebuild the grok-web-agent container (Task 7) to get inline delivery + gallery archiving.' };
     },
   },
   {
