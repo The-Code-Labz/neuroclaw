@@ -83,6 +83,103 @@ const StageRail = ({ checkpoints }) => (
   </div>
 );
 
+// Providers with an OpenMontage Python shim on the render node. The image
+// manifest lists many more (abacus/grok/venice…) but the montage pipeline can
+// only route to providers that have a tools/graphics/*.py shim — offering the
+// others would set an override the selector can't honor (silent fallback).
+const MONTAGE_IMAGE_PROVIDERS = ['voidai_image', 'kie_image', 'fal_image'];
+
+// ── media override panel (image provider/model + Kokoro voice) ───────────────
+const OverridePanel = ({ id, overrides, onSaved }) => {
+  const [providers, setProviders] = React.useState([]);
+  const [voices, setVoices] = React.useState([]);
+  const [imageProvider, setImageProvider] = React.useState(overrides?.image_provider || '');
+  const [imageModel, setImageModel] = React.useState(overrides?.image_model || '');
+  const [ttsVoice, setTtsVoice] = React.useState(overrides?.tts_voice || '');
+  const [saving, setSaving] = React.useState(false);
+  const [msg, setMsg] = React.useState('');
+
+  React.useEffect(() => {
+    (async () => {
+      try {
+        const r = await window.NC_API.get('/api/studio/image-providers');
+        const list = (r?.providers || []).filter(p => MONTAGE_IMAGE_PROVIDERS.includes(p.id));
+        setProviders(list);
+      } catch { /* leave empty */ }
+      try {
+        const v = await window.NC_API.get('/api/audio/voices?provider=kokoro');
+        setVoices(Array.isArray(v?.voices) ? v.voices : []);
+      } catch { /* leave empty */ }
+    })();
+  }, []);
+
+  const modelsForProvider = React.useMemo(() => {
+    const p = providers.find(x => x.id === imageProvider);
+    return p?.models || [];
+  }, [providers, imageProvider]);
+
+  const save = async () => {
+    setSaving(true); setMsg('');
+    try {
+      // Empty string → null: clears the override (revert to pipeline default).
+      const body = {
+        image_provider: imageProvider || null,
+        image_model:    imageModel || null,
+        tts_voice:      ttsVoice || null,
+      };
+      const r = await window.NC_API.post('/api/openmontage/projects/' + encodeURIComponent(id) + '/overrides', body);
+      if (r?.ok) { setMsg('saved'); onSaved && onSaved(); }
+      else setMsg(r?.error || 'save failed');
+    } catch (e) { setMsg(String(e?.message || e)); }
+    finally { setSaving(false); }
+  };
+
+  const sel = { padding: '6px 8px', borderRadius: 6, background: 'rgba(255,255,255,0.04)',
+                border: '1px solid rgba(255,255,255,0.12)', color: 'inherit', fontSize: 12, minWidth: 150 };
+  const lbl = { fontSize: 10, color: '#8892a0', marginBottom: 4, display: 'block' };
+
+  return (
+    <div className="nc-panel" style={{ padding: 14, marginBottom: 14 }}>
+      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Media overrides</div>
+      <div className="muted" style={{ fontSize: 10.5, marginBottom: 10 }}>
+        Pin the image provider/model and narration voice for this project. Leave blank to use the pipeline default.
+        Applied when the asset stage next runs.
+      </div>
+      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+        <div>
+          <label style={lbl}>Image provider</label>
+          <select style={sel} value={imageProvider}
+            onChange={e => { setImageProvider(e.target.value); setImageModel(''); }}>
+            <option value="">(pipeline default)</option>
+            {providers.map(p => (
+              <option key={p.id} value={p.id}>{p.label}{p.degraded ? ' ⚠' : ''}</option>
+            ))}
+          </select>
+        </div>
+        <div>
+          <label style={lbl}>Image model</label>
+          <select style={sel} value={imageModel} disabled={!imageProvider}
+            onChange={e => setImageModel(e.target.value)}>
+            <option value="">(provider default)</option>
+            {modelsForProvider.map(m => <option key={m} value={m}>{m}</option>)}
+          </select>
+        </div>
+        <div>
+          <label style={lbl}>Narration voice (Kokoro)</label>
+          <select style={sel} value={ttsVoice} onChange={e => setTtsVoice(e.target.value)}>
+            <option value="">(default · af_heart)</option>
+            {voices.map(v => <option key={v.id} value={v.id}>{v.name || v.id}</option>)}
+          </select>
+        </div>
+        <button className="nc-btn primary" disabled={saving} onClick={save} style={{ height: 32 }}>
+          {saving ? 'Saving…' : 'Save overrides'}
+        </button>
+        {msg && <span className="muted" style={{ fontSize: 11, color: msg === 'saved' ? '#00f5d4' : '#ff4060' }}>{msg}</span>}
+      </div>
+    </div>
+  );
+};
+
 // ── detail pane ─────────────────────────────────────────────────────────────
 const ProjectDetail = ({ id }) => {
   const [detail, setDetail] = React.useState(null);
@@ -149,6 +246,9 @@ const ProjectDetail = ({ id }) => {
       </div>
 
       <StageRail checkpoints={checkpoints} />
+
+      {/* Media overrides — image provider/model + Kokoro voice */}
+      <OverridePanel id={id} overrides={project.overrides} onSaved={load} />
 
       {/* Human-approval gate */}
       {gateStage && (

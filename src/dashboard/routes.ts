@@ -1654,6 +1654,9 @@ export function registerApiRoutes(app: Hono<any>): void {
   // action. Never mutates state except through the pipeline's own checkpoint API.
   const OM_REMOTE_DIR = 'openmontage';
   const isSafeOmId = (s: string) => /^[A-Za-z0-9._-]+$/.test(s) && !s.includes('..');
+  // Model/voice ids carry a namespace slash (e.g. 'google/nano-banana-pro') that
+  // isSafeOmId rejects. Allow '/' here; still no traversal, no shell metachars.
+  const isSafeOmModel = (s: string) => /^[A-Za-z0-9._/-]+$/.test(s) && !s.includes('..');
 
   // Python readers run via the vendored venv on the node. base64-wrapped so no
   // shell-quoting can corrupt them; validated argv appended for the project id.
@@ -1769,6 +1772,19 @@ print(json.dumps({'ok': True, 'mime': 'video/mp4', 'bytes': sz,
                   'base64': base64.b64encode(open(f, 'rb').read()).decode()}))
 `;
 
+  const OM_OVERRIDE_PY = `
+import sys, json
+sys.path.insert(0, '.')
+from lib import checkpoint as cp
+pid = sys.argv[1]
+overrides = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+try:
+    result = cp.set_project_overrides(pid, overrides)
+    print(json.dumps({'ok': True, 'overrides': result}))
+except Exception as e:
+    print(json.dumps({'ok': False, 'error': str(e)}))
+`;
+
   async function runNodePython(py: string, args: string[] = [], timeoutMs = 30_000) {
     const b64 = Buffer.from(py, 'utf8').toString('base64');
     const argStr = args.map(a => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
@@ -1829,6 +1845,34 @@ print(json.dumps({'ok': True, 'mime': 'video/mp4', 'bytes': sz,
     try {
       const r = await runNodePython(OM_GATE_PY, [id, stage, action, reason], 40_000);
       if (!r.ok) return c.json({ ok: false, error: r.error || 'gate exec failed' });
+      return c.json(parseLastJson(r.stdout));
+    } catch (err) {
+      return c.json({ ok: false, error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/openmontage/projects/:id/overrides', async (c) => {
+    const id = c.req.param('id');
+    if (!isSafeOmId(id)) return c.json({ ok: false, error: 'invalid project id' }, 400);
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    // provider-like fields validate as ids; model/voice fields may carry '/'.
+    const providerFields = ['image_provider', 'tts_provider'] as const;
+    const modelFields = ['image_model', 'tts_model', 'tts_voice'] as const;
+    const ov: Record<string, string | null> = {};
+    for (const key of [...providerFields, ...modelFields]) {
+      if (!(key in body)) continue;                 // absent = leave untouched
+      const raw = body[key];
+      if (raw === null || raw === '' || raw === undefined) { ov[key] = null; continue; } // clear → default
+      const val = String(raw).trim();
+      const valid = (providerFields as readonly string[]).includes(key) ? isSafeOmId(val) : isSafeOmModel(val);
+      if (!valid) return c.json({ ok: false, error: `invalid value for ${key}` }, 400);
+      ov[key] = val;
+    }
+    if (Object.keys(ov).length === 0) return c.json({ ok: false, error: 'no recognized override fields' }, 400);
+    try {
+      const r = await runNodePython(OM_OVERRIDE_PY, [id, JSON.stringify(ov)], 30_000);
+      if (!r.ok) return c.json({ ok: false, error: r.error || 'overrides exec failed' });
       return c.json(parseLastJson(r.stdout));
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message });
