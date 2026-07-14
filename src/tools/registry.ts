@@ -54,6 +54,7 @@ import { spawnAgentAsync, countActiveTempAgents } from '../system/spawner';
 import { evaluateSpawn } from '../system/decomposer';
 import { getSpawnConfig } from '../db';
 import { logHive } from '../system/hive-mind';
+import { logSpend } from '../system/model-spend';
 import { classifyComplexity } from '../system/model-triage';
 import {
   startHandoffRecord,
@@ -1546,6 +1547,11 @@ Requires ABACUS_API_KEY in .env.`,
         return { ok: false, error: (err as Error).message };
       }
 
+      // Meter the compute points Abacus actually consumed (ground truth from
+      // resp.usage.compute_points_used) into the durable spend ledger — logged
+      // before delivery so burned points are recorded even if delivery fails.
+      logSpend({ provider: 'abacus_image', model_id: model, input_tokens: 0, output_tokens: 0, compute_points: media.computePoints, agent_id: ctx.agentId ?? null, session_id: ctx.sessionId ?? null });
+
       const delivered: string[] = [];
       for (const item of media.items) {
         const res = await deliverAndArchive(
@@ -2019,6 +2025,9 @@ Requires ABACUS_API_KEY in .env.`,
 
       const item = media.items.find(i => i.mime.startsWith('audio/')) ?? media.items[0];
       if (!item?.base64 && !item?.url) return { ok: false, error: 'Abacus returned no audio.' };
+      // Meter the compute points Abacus consumed — fires once for both the url
+      // and base64 return paths below.
+      logSpend({ provider: 'abacus_speech', model_id: model, input_tokens: 0, output_tokens: 0, compute_points: media.computePoints, agent_id: ctx.agentId ?? null, session_id: ctx.sessionId ?? null });
       if (item.url) {
         logHive('tool_result', `abacus_speech ${model}: url, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, computePoints: media.computePoints }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
         return { ok: true, model, audio_url: item.url, compute_points_used: media.computePoints };

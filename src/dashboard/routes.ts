@@ -1169,6 +1169,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/abacus/usage', async (c) => {
+    try {
+      // Abacus has no usage API — this is a LOCAL compute-point meter summing the
+      // provider-reported points from instrumented abacus_image/abacus_speech
+      // calls over the monthly billing cycle. See src/infra/abacus-usage.ts.
+      const { fetchAbacusUsage } = await import('../infra/abacus-usage');
+      return c.json(await fetchAbacusUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'abacus', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {

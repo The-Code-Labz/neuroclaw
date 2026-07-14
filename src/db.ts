@@ -750,6 +750,10 @@ function runMigrations(database: Database.Database): void {
     'ALTER TABLE model_spend ADD COLUMN cached_input_tokens INTEGER DEFAULT 0',
     // Studio Phase 1: per-call USD cost for image generation and other non-token spend.
     'ALTER TABLE model_spend ADD COLUMN cost_usd REAL DEFAULT 0',
+    // Abacus compute-point metering: Abacus has no usage API, so we record its
+    // per-call reported compute points (resp.usage.compute_points_used) into the
+    // durable spend ledger and sum them over the billing cycle. See abacus-usage.ts.
+    'ALTER TABLE model_spend ADD COLUMN compute_points INTEGER DEFAULT 0',
     'ALTER TABLE model_catalog ADD COLUMN price_overridden INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE agents ADD COLUMN area_id TEXT',
     "ALTER TABLE agents ADD COLUMN skills TEXT DEFAULT '[]'",
