@@ -27,6 +27,7 @@ import { listManagedSessions, capturePane, isAlive as tmuxIsAlive } from '../sys
 import { approvalEvents } from '../system/approval-events';
 import { notificationEvents } from '../system/notification-events';
 import { config } from '../config';
+import { getCompressionTelemetry } from '../tools/compression-telemetry';
 import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageSparkline, getTopTools, getActivityHeatmap, getHealthSummary, getDowntimeEvents, getUptimeTimeline } from '../system/analytics';
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, logger, type ParsedLogLine } from '../utils/logger';
@@ -2493,7 +2494,7 @@ except Exception as e:
   app.get('/api/agents', (c) => c.json(getAllAgents()));
 
   app.post('/api/agents', async (c) => {
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; mcp_server_id?: string; mcp_tool_name?: string; mcp_input_field?: string };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; mcp_server_id?: string; mcp_tool_name?: string; mcp_input_field?: string; optimize_terse?: boolean; optimize_lean_code?: boolean; compress_lite?: boolean | null; compress_headroom?: boolean | null; compress_rtk?: boolean | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     const name = (body.name ?? '').trim();
@@ -2534,6 +2535,11 @@ except Exception as e:
       mcp_server_id:   body.mcp_server_id ?? null,
       mcp_tool_name:   body.mcp_tool_name ?? null,
       mcp_input_field: body.mcp_input_field ?? null,
+      optimize_terse:     body.optimize_terse,
+      optimize_lean_code: body.optimize_lean_code,
+      compress_lite:      body.compress_lite,
+      compress_headroom:  body.compress_headroom,
+      compress_rtk:       body.compress_rtk,
     });
     broadcastIntroduction(agent);
     return c.json(agent, 201);
@@ -2544,7 +2550,7 @@ except Exception as e:
     const agent = getAgentById(id);
     if (!agent) return c.json({ error: 'Agent not found' }, 404);
 
-    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; ssh_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; extra_core_tools?: string[] | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null };
+    let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; status?: string; provider?: string; exec_enabled?: boolean; ssh_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; vision_mode?: string; vision_provider?: string | null; extra_core_tools?: string[] | null; composio_enabled?: boolean; composio_user_id?: string | null; composio_toolkits?: string[] | null; tts_enabled?: boolean; tts_provider?: string; tts_voice?: string | null; mcp_server_id?: string | null; mcp_tool_name?: string | null; mcp_input_field?: string | null; spawn_exempt?: boolean; avatar_url?: string | null; optimize_terse?: boolean; optimize_lean_code?: boolean; compress_lite?: boolean | null; compress_headroom?: boolean | null; compress_rtk?: boolean | null };
     try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'Invalid JSON' }, 400); }
 
     if (agent.name === 'Alfred' && body.name && body.name.trim() !== 'Alfred') {
@@ -2590,6 +2596,11 @@ except Exception as e:
       mcp_input_field: body.mcp_input_field,
       spawn_exempt:    body.spawn_exempt,
       avatar_url:      body.avatar_url !== undefined ? body.avatar_url : undefined,
+      optimize_terse:     body.optimize_terse,
+      optimize_lean_code: body.optimize_lean_code,
+      compress_lite:      body.compress_lite,
+      compress_headroom:  body.compress_headroom,
+      compress_rtk:       body.compress_rtk,
     });
     return c.json(getAgentById(id));
   });
@@ -2644,6 +2655,9 @@ except Exception as e:
     activateAgent(id);
     return c.json({ ok: true });
   });
+
+  // ── Compression telemetry (Phase 1) ────────────────────────────────────────
+  app.get('/api/compression/telemetry', (c) => c.json(getCompressionTelemetry()));
 
   // ── Spawn config (runtime-mutable gating settings) ───────────────────────
   app.get('/api/spawn/config', (c) => c.json(getSpawnConfig()));

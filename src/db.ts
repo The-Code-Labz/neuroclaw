@@ -1350,6 +1350,11 @@ function runMigrations(database: Database.Database): void {
   `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_poll    ON handoff_recovery(status, heartbeat_at)`,
   `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_target  ON handoff_recovery(target_session_id)`,
   `CREATE INDEX IF NOT EXISTS idx_handoff_recovery_parent  ON handoff_recovery(parent_handoff_id)`,
+
+  // Compression Phase 1 — per-agent engine toggles (nullable → inherit global).
+  'ALTER TABLE agents ADD COLUMN compress_lite INTEGER DEFAULT NULL',
+  'ALTER TABLE agents ADD COLUMN compress_headroom INTEGER DEFAULT NULL',
+  'ALTER TABLE agents ADD COLUMN compress_rtk INTEGER DEFAULT NULL',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2350,6 +2355,10 @@ export interface AgentRecord {
   // agent; default OFF so user-facing/prose agents keep their normal voice.
   optimize_terse:      number;            // 0/1 — minimum-prose output directive (caveman-derived)
   optimize_lean_code:  number;            // 0/1 — minimum-code / YAGNI directive (ponytail-derived)
+  // Compression Phase 1 engine toggles (null = inherit global default).
+  compress_lite:       number | null;
+  compress_headroom:   number | null;
+  compress_rtk:        number | null;
   created_at:          string;
   updated_at:          string;
 }
@@ -2775,6 +2784,11 @@ export function createAgentRecord(
     mcp_server_id?: string | null;
     mcp_tool_name?: string | null;
     mcp_input_field?: string | null;
+    optimize_terse?: boolean;
+    optimize_lean_code?: boolean;
+    compress_lite?: boolean | null;
+    compress_headroom?: boolean | null;
+    compress_rtk?: boolean | null;
   } = {},
 ): AgentRecord {
   const id = randomUUID();
@@ -2807,6 +2821,21 @@ export function createAgentRecord(
     opts.mcp_tool_name ?? null,
     opts.mcp_input_field ?? 'query',
   );
+  if (
+    opts.optimize_terse !== undefined ||
+    opts.optimize_lean_code !== undefined ||
+    opts.compress_lite !== undefined ||
+    opts.compress_headroom !== undefined ||
+    opts.compress_rtk !== undefined
+  ) {
+    updateAgentRecord(id, {
+      optimize_terse: opts.optimize_terse,
+      optimize_lean_code: opts.optimize_lean_code,
+      compress_lite: opts.compress_lite,
+      compress_headroom: opts.compress_headroom,
+      compress_rtk: opts.compress_rtk,
+    });
+  }
   logAudit('agent_created', 'agent', id, { name, provider, exec_enabled: !!opts.exec_enabled });
   invalidateAgentsCache();
   return db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as AgentRecord;
@@ -2846,6 +2875,9 @@ export function updateAgentRecord(
     avatar_url?:      string | null;
     optimize_terse?:     boolean;
     optimize_lean_code?: boolean;
+    compress_lite?:      boolean | null;
+    compress_headroom?:  boolean | null;
+    compress_rtk?:       boolean | null;
   },
 ): void {
   const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
@@ -2915,6 +2947,9 @@ export function updateAgentRecord(
   if (fields.avatar_url      !== undefined) { sets.push('avatar_url = ?');      params.push(fields.avatar_url); }
   if (fields.optimize_terse     !== undefined) { sets.push('optimize_terse = ?');     params.push(fields.optimize_terse ? 1 : 0); }
   if (fields.optimize_lean_code !== undefined) { sets.push('optimize_lean_code = ?'); params.push(fields.optimize_lean_code ? 1 : 0); }
+  if (fields.compress_lite     !== undefined) { sets.push('compress_lite = ?');     params.push(fields.compress_lite === null ? null : fields.compress_lite ? 1 : 0); }
+  if (fields.compress_headroom !== undefined) { sets.push('compress_headroom = ?'); params.push(fields.compress_headroom === null ? null : fields.compress_headroom ? 1 : 0); }
+  if (fields.compress_rtk      !== undefined) { sets.push('compress_rtk = ?');      params.push(fields.compress_rtk === null ? null : fields.compress_rtk ? 1 : 0); }
 
   if (sets.length === 1) return;
   params.push(id);

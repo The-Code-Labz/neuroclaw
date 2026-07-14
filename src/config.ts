@@ -178,6 +178,19 @@ export const config = {
       enabled: (process.env.AGENT_INBOX_ENABLED ?? 'true').toLowerCase() !== 'false',
     };
   },
+  get optimize() {
+    return {
+      // Phase 1 per-agent compression engines. Default OFF so operators opt in
+      // after validation; per-agent toggles override these globals.
+      engines: {
+        lite:     process.env.TOKEN_OPT_LITE_ENABLED     === 'true',
+        headroom: process.env.TOKEN_OPT_HEADROOM_ENABLED === 'true',
+        // rtk reuses the existing global kill-switch in tokenOpt.toolCompression.
+      },
+      // Roll-up telemetry TTL. Buckets older than this many hours are pruned.
+      telemetryTtlHours: Math.max(1, parseInt(process.env.TOKEN_OPT_TELEMETRY_TTL_HOURS ?? '168', 10)),
+    };
+  },
   get autonomous() {
     return {
       // Autonomous Mission Control loop (src/system/autonomous-loop.ts).

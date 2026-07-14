@@ -153,6 +153,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [mcpServerId,  setMcpServerId]  = React.useState('');
   const [mcpToolName,  setMcpToolName]  = React.useState('');
   const [mcpInputField,setMcpInputField]= React.useState('');
+  const [optimizeTerse, setOptimizeTerse] = React.useState(false);
+  const [optimizeLeanCode, setOptimizeLeanCode] = React.useState(false);
+  const [compressLite, setCompressLite] = React.useState(false);
+  const [compressHeadroom, setCompressHeadroom] = React.useState(false);
+  const [compressRtk, setCompressRtk] = React.useState(false);
   const [pendingAvatarUrl, setPendingAvatarUrl] = React.useState(null);
   const avatarFileRef = React.useRef(null);
   const [busy,    setBusy]    = React.useState(false);
@@ -265,6 +270,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setMcpServerId(agent._raw?.mcp_server_id || '');
       setMcpToolName(agent._raw?.mcp_tool_name || '');
       setMcpInputField(agent._raw?.mcp_input_field || '');
+      setOptimizeTerse(!!agent._raw?.optimize_terse);
+      setOptimizeLeanCode(!!agent._raw?.optimize_lean_code);
+      setCompressLite(!!agent._raw?.compress_lite);
+      setCompressHeadroom(!!agent._raw?.compress_headroom);
+      setCompressRtk(!!agent._raw?.compress_rtk);
       setPendingAvatarUrl(agent._raw?.avatar_url || null);
     } else {
       setName(''); setDesc(''); setRole('specialist'); setProvider('voidai');
@@ -276,6 +286,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setTtsEnabled(false); setTtsProvider('voidai'); setTtsVoice('');
       setVoiceProvider('default'); setGeminiVoice('Zephyr');
       setMcpServerId(''); setMcpToolName(''); setMcpInputField('');
+      setOptimizeTerse(false); setOptimizeLeanCode(false);
+      setCompressLite(false); setCompressHeadroom(false); setCompressRtk(false);
       setPendingAvatarUrl(null);
     }
     setErr(null);
@@ -393,6 +405,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       gemini_live_voice:    geminiVoice,
       gemini_tools_enabled: 1,
       avatar_url:   pendingAvatarUrl !== undefined ? pendingAvatarUrl : undefined,
+      optimize_terse: optimizeTerse,
+      optimize_lean_code: optimizeLeanCode,
+      compress_lite: compressLite,
+      compress_headroom: compressHeadroom,
+      compress_rtk: compressRtk,
       ...(provider === 'mcp' ? {
         mcp_server_id:   mcpServerId || null,
         mcp_tool_name:   mcpToolName || null,
@@ -805,6 +822,29 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
             )}
           </div>
         )}
+        <div className="field" style={{ marginTop: 10 }}>
+          <label style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>Token optimization</span>
+            <span className="muted" style={{ fontSize: 10 }}>directives + tool-output compression</span>
+          </label>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, padding: 10, border: '1px solid var(--border)', borderRadius: 6 }}>
+            {[
+              ['optimize_terse', optimizeTerse, setOptimizeTerse, 'Terse directive — minimize prose'],
+              ['optimize_lean_code', optimizeLeanCode, setOptimizeLeanCode, 'Lean code directive — YAGNI code volume'],
+              ['compress_lite', compressLite, setCompressLite, 'Lite — normalize whitespace'],
+              ['compress_headroom', compressHeadroom, setCompressHeadroom, 'Headroom — compact JSON'],
+              ['compress_rtk', compressRtk, setCompressRtk, 'RTK — collapse noisy output'],
+            ].map(([key, checked, setter, label]) => (
+              <label key={String(key)} style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                <input type="checkbox" style={{ width: 'auto' }} checked={checked} onChange={e => setter(e.target.checked)} />
+                <span>{label}</span>
+              </label>
+            ))}
+          </div>
+          <div className="mono muted" style={{ fontSize: 9, marginTop: 6 }}>
+            // Retrieval results (memory, KB, uploads, vision) are always exempt from compression.
+          </div>
+        </div>
         <div className="field" style={{ marginTop: 10 }}><label>System prompt</label><textarea className="nc-input" rows={6} value={prompt} onChange={e => setPrompt(e.target.value)}/></div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
           <button className="nc-btn ghost" onClick={onClose}>Cancel</button>
