@@ -56,7 +56,7 @@ import {
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
-import { resolveEquivalentApiModels } from '../system/model-catalog';
+import { resolveEquivalentApiModels, listCatalog } from '../system/model-catalog';
 import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
@@ -1475,11 +1475,15 @@ async function chatStreamCodexCli(
     : activeSystemPrompt;
 
   const configuredModel = agentRecord?.model;
-  const isValidCodexModel = configuredModel && (CODEX_CHATGPT_MODELS as readonly string[]).includes(configuredModel);
+  const liveCodexModels = listCatalog({ provider: 'codex' }).map(r => r.model_id);
+  // Cold-boot fallback: catalog not yet populated/refreshed — use the static
+  // allowlist so the gate still functions before the first catalog sync.
+  const codexAllowlist = liveCodexModels.length > 0 ? liveCodexModels : (CODEX_CHATGPT_MODELS as readonly string[]);
+  const isValidCodexModel = !!configuredModel && codexAllowlist.includes(configuredModel);
   if (configuredModel && !isValidCodexModel) {
     logger.warn('chatStreamCodexCli: configured model not in Codex ChatGPT allowlist, falling back to gpt-5.5', { configured: configuredModel });
   }
-  const model = isValidCodexModel ? configuredModel : 'gpt-5.5';
+  const model = isValidCodexModel ? configuredModel! : 'gpt-5.5';
   const trace = createChatTrace(sessionId, agentId, agentRecord?.name, userMessage);
   const generation = trace?.generation({
     name: 'codex-cli-completion',
