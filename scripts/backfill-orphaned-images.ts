@@ -56,7 +56,7 @@ function listVolumeFiles(vol: string): string[] {
 // Read one file out of a volume as a Buffer (base64 over the container stdout to stay binary-safe).
 function readVolumeFile(vol: string, rel: string): Buffer {
   const b64 = execFileSync('docker', ['run', '--rm', '-v', `${vol}:/data`, 'alpine',
-    'sh', '-c', `base64 "/data/${rel}"`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    'sh', '-c', 'base64 -- "$1"', 'sh', `/data/${rel}`], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return Buffer.from(b64.replace(/\s+/g, ''), 'base64');
 }
 
@@ -90,23 +90,36 @@ async function main(): Promise<void> {
       try { buf = readVolumeFile(vol, rel); } catch (err) { console.warn(`  read fail ${rel}: ${(err as Error).message.slice(0, 100)}`); failed++; continue; }
       if (buf.length === 0) { failed++; continue; }
       const sha = createHash('sha256').update(buf).digest('hex');
-      if (ledger[sha]) { skipped++; continue; }
+
+      // Already archived under this sha (earlier file this run, or a prior run):
+      // prune the redundant copy so duplicate-content files don't linger.
+      if (ledger[sha]) {
+        if (!DRY && !NO_PRUNE) { try { pruneVolumeFile(vol, rel); } catch (err) { console.warn(`  prune fail ${rel}: ${(err as Error).message.slice(0, 100)}`); } }
+        skipped++;
+        continue;
+      }
 
       const ext = (path.extname(rel).slice(1) || 'png').toLowerCase();
       if (DRY) { console.log(`  [dry-run] would upload ${rel} (${buf.length} bytes, sha ${sha.slice(0, 12)})`); continue; }
 
-      const storagePath = await uploadToBucket(buf, mimeFor(ext), ext === 'jpg' ? 'jpeg' : ext);
-      if (!storagePath) { failed++; continue; }
-      recordAgentImage({
-        id: randomUUID(), bucket: 'agent-images', storage_path: storagePath,
-        prompt: '', alt: '', caption: null,
-        source_tool: `backfill:${tool}`, agent_id: null, agent_name: 'backfill',
-        session_id: null, run_id: null, mime: mimeFor(ext), bytes: buf.length,
-      });
-      ledger[sha] = true; saveLedger(ledger);
-      if (!NO_PRUNE) { try { pruneVolumeFile(vol, rel); } catch (err) { console.warn(`  prune fail ${rel}: ${(err as Error).message.slice(0, 100)}`); } }
-      uploaded++;
-      console.log(`  ✓ ${rel} → ${storagePath}`);
+      try {
+        const storagePath = await uploadToBucket(buf, mimeFor(ext), ext === 'jpg' ? 'jpeg' : ext);
+        if (!storagePath) { failed++; continue; }
+        recordAgentImage({
+          id: randomUUID(), bucket: 'agent-images', storage_path: storagePath,
+          prompt: '', alt: '', caption: null,
+          source_tool: `backfill:${tool}`, agent_id: null, agent_name: 'backfill',
+          session_id: null, run_id: null, mime: mimeFor(ext), bytes: buf.length,
+        });
+        ledger[sha] = true; saveLedger(ledger);
+        if (!NO_PRUNE) { try { pruneVolumeFile(vol, rel); } catch (err) { console.warn(`  prune fail ${rel}: ${(err as Error).message.slice(0, 100)}`); } }
+        uploaded++;
+        console.log(`  ✓ ${rel} → ${storagePath}`);
+      } catch (err) {
+        console.warn(`  upload/record fail ${rel}: ${(err as Error).message.slice(0, 120)}`);
+        failed++;
+        continue;
+      }
     }
   }
   console.log(`\nDone. uploaded=${uploaded} skipped=${skipped} failed=${failed}`);
