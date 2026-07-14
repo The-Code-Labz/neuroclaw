@@ -1313,6 +1313,11 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
         if (!last) return { ok: false, error: 'No response from gemini-web-agent' };
         const payload = JSON.parse(last.slice(5).trim());
         const content = payload?.result?.content;
+        // Preferred path: native MCP image content block (rebuilt container).
+        const viaBlock = await deliverMcpImage(content, ctx, {
+          source: 'gemini_web_generate_image', alt: prompt, label: 'gemini_web/gemini_generate_image',
+        });
+        if (viaBlock) return viaBlock;
         rawText = Array.isArray(content)
           ? content.map((c: { text?: string }) => c.text ?? '').join('\n')
           : (payload?.result?.structuredContent?.result ?? '');
