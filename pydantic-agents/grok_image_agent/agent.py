@@ -27,6 +27,8 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from openai import AsyncOpenAI
 
+from shared.image_delivery import image_tool_result
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -205,7 +207,7 @@ async def grok_image_edit(
             global _last_image
             _last_image = saved_path
 
-        return f"path: {saved_path}\ndescription: {prompt}"
+        return image_tool_result(saved_path, f"path: {saved_path}\ndescription: {prompt}")
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"
 
@@ -257,7 +259,7 @@ async def grok_image_compose(
             global _last_image
             _last_image = saved_path
 
-        return f"path: {saved_path}\ndescription: {prompt}"
+        return image_tool_result(saved_path, f"path: {saved_path}\ndescription: {prompt}")
     except Exception as e:
         return f"Error: {type(e).__name__}: {e}"
 

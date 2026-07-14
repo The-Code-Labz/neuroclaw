@@ -28,6 +28,8 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
 
+from shared.image_delivery import image_tool_result
+
 load_dotenv()
 
 PORT      = int(os.getenv("GROK_WEB_AGENT_PORT", "7113"))
@@ -674,7 +676,7 @@ async def grok_web_generate_image(prompt: str) -> str:
             if result.startswith("REFUSAL:"):
                 return result[8:]
 
-            return f"path: {result}\ndescription: {prompt}"
+            return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
 
         except FileNotFoundError:
             return "Error: Playwright Chromium not installed — run: playwright install chromium"

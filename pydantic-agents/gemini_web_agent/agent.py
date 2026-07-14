@@ -33,6 +33,8 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
 
+from shared.image_delivery import image_tool_result
+
 load_dotenv()
 
 PORT      = int(os.getenv("GEMINI_WEB_AGENT_PORT", "7111"))
@@ -857,7 +859,7 @@ async def gemini_generate_image(prompt: str) -> str:
 
             if result.startswith("REFUSAL:"):
                 return result[8:]
-            return f"path: {result}\ndescription: {prompt}"
+            return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
