@@ -1034,7 +1034,7 @@ async def gemini_edit_image(image_path: str, prompt: str) -> str:
 
             if result.startswith("REFUSAL:"):
                 return result[8:]
-            return f"path: {result}\ndescription: {prompt}"
+            return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
