@@ -1466,7 +1466,10 @@ async function chatStreamCodexCli(
   // Per-turn extra context (Discord ids etc.).
   if (extraSystemContext) activeSystemPrompt += extraSystemContext;
 
-  const priorHistoryText = flattenAnthropicHistoryAsText(history);
+  // App-server path uses persistent threads: history is injected as structured
+  // Responses-API items, so the lossy text flatten is omitted to avoid duplicate
+  // context. The CLI path remains stateless and still needs the flatten.
+  const priorHistoryText = useCodexAppServer ? '' : flattenAnthropicHistoryAsText(history);
   const finalSystemPrompt = priorHistoryText
     ? `${activeSystemPrompt}\n\n## Recent conversation\n${priorHistoryText}`
     : activeSystemPrompt;
@@ -1496,6 +1499,7 @@ async function chatStreamCodexCli(
       model,
       agentId,
       sessionId,
+      history:      useCodexAppServer ? history : undefined,
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
