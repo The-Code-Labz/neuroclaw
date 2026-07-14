@@ -110,3 +110,30 @@ def _upload_supabase(
     except Exception as exc:
         logger.warning("Supabase upload failed: %s", exc)
     return result
+
+
+def image_tool_result(source_path: str, text: str):
+    """Return a FastMCP mixed result ``[text, Image]`` for a generated image and
+    remove the on-disk file so container volumes do not grow.
+
+    The image bytes cross the MCP boundary as a native ``ImageContent`` block
+    (via FastMCP's ``Image`` helper), which the NeuroClaw host wrappers prefer
+    over the legacy ``path:`` text. Falls back to the plain ``text`` string when
+    the file cannot be read or FastMCP's ``Image`` is unavailable, so callers
+    never regress versus the old text-only contract.
+    """
+    try:
+        from fastmcp.utilities.types import Image  # type: ignore
+        data = Path(source_path).read_bytes()
+        ext = Path(source_path).suffix.lstrip(".").lower() or "png"
+        if ext == "jpg":
+            ext = "jpeg"
+        img = Image(data=data, format=ext)
+        try:
+            os.remove(source_path)
+        except OSError:
+            pass
+        return [text, img]
+    except Exception as exc:  # noqa: BLE001 — degrade to text on ANY failure
+        logger.warning("image_tool_result: falling back to text-only: %s", exc)
+        return text
