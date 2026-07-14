@@ -70,6 +70,29 @@ const connectionState = () => {
   return { tone: 'green', label: 'connected' };
 };
 
+const getDashboardToken = () => {
+  try {
+    return new URLSearchParams(location.search).get('token')
+      || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
+      || '';
+  } catch { return ''; }
+};
+
+const VersionSwitch = () => {
+  const token = getDashboardToken();
+  const isV4 = location.pathname.startsWith('/dashboard-v4');
+  const href = isV4
+    ? (token ? `/dashboard?token=${encodeURIComponent(token)}` : '/dashboard')
+    : (token ? `/dashboard-v4?token=${encodeURIComponent(token)}` : '/dashboard-v4');
+  const label = isV4 ? 'v4 → v3' : 'v3 → v4';
+  return (
+    <a href={href} className="nc-btn version-switch" title={`Switch to ${isV4 ? 'v3' : 'v4'} dashboard`}>
+      <Icon name={isV4 ? 'arrow-left' : 'arrow-right'} size={12} />
+      <span className="mono" style={{ fontSize: 10, fontWeight: 700 }}>{label}</span>
+    </a>
+  );
+};
+
 const RestartButton = ({ iconOnly = false }) => {
   const [state, setState] = React.useState('idle'); // idle | confirm | restarting
 
@@ -384,6 +407,8 @@ const TopBar = ({ activeLabel, onCmd }) => {
       </div>
 
       <NotificationBell />
+
+      <VersionSwitch />
 
       {/* Search / Cmd - compact on mobile */}
       <button onClick={onCmd} className="nc-btn topbar-search" style={{ minWidth: 'auto', justifyContent: 'center' }}>

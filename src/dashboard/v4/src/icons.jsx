@@ -35,6 +35,7 @@ const Icon = ({ name, size = 16, className = '', style = {} }) => {
     case 'search': return <svg {...p}><circle cx="11" cy="11" r="6"/><path d="M16 16l4 4"/></svg>;
     case 'bolt': return <svg {...p}><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8Z"/></svg>;
     case 'shield': return <svg {...p}><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3Z"/></svg>;
+    case 'alert': return <svg {...p}><path d="M10.3 3.9L1.8 17A2 2 0 0 0 3.5 20h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><line x1="12" y1="9" x2="12" y2="14"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>;
     case 'play': return <svg {...p}><path d="M6 4l14 8-14 8V4Z"/></svg>;
     case 'pause': return <svg {...p}><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>;
     case 'refresh': return <svg {...p}><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/></svg>;
