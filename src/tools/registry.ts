@@ -405,6 +405,42 @@ async function runAgentTurn(
 // if the path is locally readable, deliver it inline via send_image_to_user
 // (same UX as abacus_image); otherwise return the raw text so the agent can
 // reference the path itself. Never throws into the tool loop.
+// ── MCP image content-block delivery ────────────────────────────────────────
+// The containerized image agents now return the image bytes as a native MCP
+// ImageContent block ({ type:'image', data:<base64>, mimeType }). callTool()
+// returns the raw content array whenever an image block is present. If we find
+// one, deliver + archive it through the same chokepoint the direct-API tools
+// use. Returns null when there is no usable image block, so callers can fall
+// back to their legacy path/text handling (old, not-yet-rebuilt containers).
+async function deliverMcpImage(
+  raw: unknown,
+  ctx: ToolContext,
+  meta: { source: string; alt: string; label: string },
+): Promise<unknown | null> {
+  const arr: Array<{ type?: string; data?: string; mimeType?: string }> | null =
+    Array.isArray(raw)
+      ? (raw as Array<{ type?: string; data?: string; mimeType?: string }>)
+      : (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)
+          ? (raw as { content: Array<{ type?: string; data?: string; mimeType?: string }> }).content
+          : null);
+  if (!arr) return null;
+  const img = arr.find(b => b?.type === 'image' && typeof b?.data === 'string' && (b.data as string).length > 0);
+  if (!img) return null;
+
+  const res = await deliverAndArchive(
+    { base64: img.data, mime_type: typeof img.mimeType === 'string' ? img.mimeType : 'image/png', alt: meta.alt },
+    ctx,
+    { source: meta.source, prompt: meta.alt },
+  );
+  if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
+    logHive('tool_result', `${meta.label}: delivered inline (image block)`, ctx.agentId ?? undefined,
+      { label: meta.label }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+    return { ok: true, source: meta.label, url: (res as { url: string }).url,
+      instructions: 'Image already delivered inline. Reference it in your reply.' };
+  }
+  return null;
+}
+
 async function proxyMcpImageTool(
   server: string,
   remoteTool: string,
@@ -419,13 +455,21 @@ async function proxyMcpImageTool(
     return { ok: false, error: `${server}/${remoteTool} failed: ${(err as Error).message}` };
   }
 
-  // Flatten the MCP content array to text.
+  // Preferred path: native MCP image content block (new containers).
+  const viaBlock = await deliverMcpImage(raw, ctx, { source: `mcp:${remoteTool}`, alt, label: `${server}/${remoteTool}` });
+  if (viaBlock) return viaBlock;
+
+  // Flatten the MCP content array to text (raw may be the array itself when
+  // image blocks are present, or an object with a .content array, or a string).
   let text = '';
-  if (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)) {
-    text = ((raw as { content: Array<{ type?: string; text?: string }> }).content)
-      .map(c => (c?.type === 'text' ? c.text ?? '' : ''))
-      .join('\n')
-      .trim();
+  const contentArr: Array<{ type?: string; text?: string }> | null =
+    Array.isArray(raw)
+      ? (raw as Array<{ type?: string; text?: string }>)
+      : (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)
+          ? (raw as { content: Array<{ type?: string; text?: string }> }).content
+          : null);
+  if (contentArr) {
+    text = contentArr.map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
   } else if (typeof raw === 'string') {
     text = raw.trim();
   }
