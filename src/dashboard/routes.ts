@@ -1241,6 +1241,22 @@ export function registerApiRoutes(app: Hono<any>): void {
     'imagine_art', 'grok_imagine_image', 'grok_imagine_image_quality',
   ];
   const STATIC_VENICE_IMAGE_MODELS = ['flux-2-pro', 'flux-2-dev', 'flux-dev', 'stable-diffusion-3-5'];
+  const STATIC_KIE_IMAGE_MODELS = [
+    'google/nano-banana', 'google/nano-banana-pro', 'google/nano-banana-2', 'google/nano-banana-2-lite',
+    'google/imagen4', 'google/imagen4-fast', 'google/imagen4-ultra',
+    'bytedance/seedream-v5', 'bytedance/seedream-v4.5',
+    'flux2/pro-text-to-image', 'flux2/text-to-image',
+    'grok-imagine/text-to-image',
+    'gpt/gpt-image-1.5-text-to-image', 'gpt/gpt-image-2-text-to-image',
+    'qwen/text-to-image', 'ideogram/v3-text-to-image', 'wan/2.7-image',
+  ];
+  const STATIC_FAL_IMAGE_MODELS = [
+    'fal-ai/flux/schnell', 'fal-ai/flux/dev', 'fal-ai/nano-banana-2', 'fal-ai/nano-banana-pro',
+    'fal-ai/flux-pro/v1.1', 'fal-ai/flux-2', 'fal-ai/seedream/v4', 'fal-ai/ideogram/v3',
+    'fal-ai/recraft/v3', 'fal-ai/qwen-image', 'gpt-image-1',
+  ];
+  const FAL_MODELS_TTL_MS = 60_000;
+  let falModelsCache: { at: number; models: string[] } | null = null;
 
   type StudioProviderMode = 'generate' | 'edit';
   interface StudioProviderMeta {
@@ -1248,7 +1264,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     label:           string;
     tier:            number;
     mode?:           StudioProviderMode;
-    modelsSource?:   'abacus' | 'venice';
+    modelsSource?:   'abacus' | 'venice' | 'fal';
     models:          string[];
     requiresSession: boolean;
     degraded?:       boolean;
@@ -1264,8 +1280,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, degraded: true, note: 'VoidAI image is experiencing a temporary upstream outage — try again later.', argHint: '1 image per prompt' },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt' },
-    { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana', 'google/nano-banana-pro', 'bytedance/seedream-v5'], requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
-    { id: 'fal_image', label: 'fal.ai', tier: 1, models: ['fal-ai/flux/schnell', 'fal-ai/flux/dev', 'fal-ai/nano-banana-2'], requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt' },
+    { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
+    { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt' },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1304,6 +1320,25 @@ export function registerApiRoutes(app: Hono<any>): void {
       return merged;
     } catch {
       return STATIC_VENICE_IMAGE_MODELS;
+    }
+  }
+
+  async function fetchFalImageModels(): Promise<string[]> {
+    if (!config.fal.apiKey) return STATIC_FAL_IMAGE_MODELS;
+    if (falModelsCache && Date.now() - falModelsCache.at < FAL_MODELS_TTL_MS) return falModelsCache.models;
+    try {
+      const resp = await fetch('https://api.fal.ai/v1/models?category=text-to-image&per_page=100', {
+        headers: { Authorization: `Key ${config.fal.apiKey}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = await resp.json() as { items?: Array<{ id: string }>; models?: Array<{ id: string }> };
+      const ids = (json.items ?? json.models ?? []).map(m => m.id).filter(Boolean);
+      const merged = ids.length ? [...ids, ...STATIC_FAL_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_FAL_IMAGE_MODELS;
+      falModelsCache = { at: Date.now(), models: merged };
+      return merged;
+    } catch {
+      return STATIC_FAL_IMAGE_MODELS;
     }
   }
 
@@ -1356,13 +1391,15 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/studio/image-providers', async (c) => {
     try {
       const mcpServers = listMcpServers(false);
-      const [veniceModels, abacusModels] = await Promise.all([
+      const [veniceModels, abacusModels, falModels] = await Promise.all([
         fetchVeniceImageModels(),
         Promise.resolve(getAbacusImageModels()),
+        fetchFalImageModels(),
       ]);
       const providers = STUDIO_IMAGE_PROVIDERS.map(meta => {
         const models = meta.modelsSource === 'abacus' ? abacusModels
           : meta.modelsSource === 'venice' ? veniceModels
+          : meta.modelsSource === 'fal' ? falModels
           : meta.models;
         const healthy = isStudioProviderHealthy(meta, mcpServers);
         const degraded = meta.degraded || (meta.requiresSession && !healthy);

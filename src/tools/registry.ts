@@ -19,6 +19,7 @@ import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { resolveImageInput } from './image-input';
 import {
   searchMemoryTool,
   writeVaultNoteTool, saveSessionSummaryTool, compactContextTool,
@@ -1220,6 +1221,72 @@ Requires VENICE_API_KEY in .env.`,
     },
   },
   {
+    name:        'venice_image_edit',
+    description: `Edit (inpaint/modify) an existing image using the Venice AI API and display the result inline in chat.
+
+Separate endpoint from generate_image_venice — Venice's /image/edit takes an input_image plus a short instruction (e.g. "change the sky to a sunrise", "remove the tree") and returns the modified image. Default model is Venice's built-in default edit model (currently qwen-edit) unless overridden. Venice returns raw image bytes which are saved to /uploads/chat/ and posted inline — the image appears in the chat bubble AND is delivered to Discord automatically.
+
+Requires VENICE_API_KEY in .env.`,
+    schema: S.veniceImageEditSchema,
+    shape:  S.veniceImageEditShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!args.input_image?.trim()) return { ok: false, error: 'input_image is required (an https URL or base64-encoded string).' };
+
+      if (!config.venice.enabled) {
+        return { ok: false, error: 'VENICE_API_KEY is not configured. Set it in .env to use Venice image editing.' };
+      }
+
+      // Resolved server-side: local uploads/paths are read+encoded here so the
+      // bytes never round-trip through the agent's own context. Venice's edit
+      // endpoint wants a bare base64 string or a URL — not a data: URI.
+      const resolved = await resolveImageInput(args.input_image, ctx, 'bare-base64');
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      const image = resolved.value;
+
+      const reqBody: Record<string, unknown> = { prompt, image, safe_mode: false };
+      if (args.model?.trim())         reqBody.model = args.model.trim();
+      if (args.aspect_ratio)          reqBody.aspect_ratio = args.aspect_ratio;
+      if (args.resolution?.trim())    reqBody.resolution = args.resolution.trim();
+      if (args.output_format)         reqBody.output_format = args.output_format;
+      if (args.quality)               reqBody.quality = args.quality;
+
+      let imageB64: string;
+      let mime = 'image/png';
+      try {
+        const resp = await fetch('https://api.venice.ai/api/v1/image/edit', {
+          method:  'POST',
+          headers: {
+            'Authorization': `Bearer ${config.venice.apiKey}`,
+            'Content-Type':  'application/json',
+          },
+          body: JSON.stringify(reqBody),
+        });
+        if (!resp.ok) {
+          const errText = await resp.text().catch(() => '');
+          return { ok: false, error: `Venice edit API error ${resp.status}: ${errText.slice(0, 200)}` };
+        }
+        // Response is the raw image file (image/png|jpeg|webp), not JSON.
+        const contentType = resp.headers.get('content-type');
+        if (contentType && contentType.startsWith('image/')) mime = contentType;
+        const buf = Buffer.from(await resp.arrayBuffer());
+        if (buf.length === 0) return { ok: false, error: 'Venice edit API returned an empty response.' };
+        imageB64 = buf.toString('base64');
+      } catch (err) {
+        const msg = (err as Error).message ?? String(err);
+        return { ok: false, error: `Venice edit fetch failed: ${msg.slice(0, 200)}` };
+      }
+
+      return deliverAndArchive({
+        base64:    imageB64,
+        mime_type: mime,
+        alt:       args.alt ?? prompt,
+        caption:   args.caption,
+      }, ctx, { source: 'venice_image_edit', prompt });
+    },
+  },
+  {
     name:        'gemini_web_generate_image',
     description: `Generate an image using Gemini Web (Imagen 3 / Nano Banana) and display it inline in chat.
 
@@ -1365,6 +1432,12 @@ Requires ABACUS_API_KEY in .env.`,
       if ((operation === 'edit' || operation === 'upscale') && !args.input_image?.trim()) {
         return { ok: false, error: `operation "${operation}" requires input_image (an https URL or base64 data URL).` };
       }
+      let inputImage: string | undefined;
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        inputImage = resolved.value;
+      }
       const defaults: Record<string, string> = { generate: 'flux_pro', edit: 'flux_kontext_edit', upscale: 'flux_kontext_edit' };
       const model = (args.model ?? defaults[operation]).trim();
 
@@ -1378,7 +1451,7 @@ Requires ABACUS_API_KEY in .env.`,
         media = await generateAbacusMedia({
           model, prompt, modalities: ['image'],
           imageConfig,
-          inputImage: args.input_image?.trim() || undefined,
+          inputImage,
         });
       } catch (err) {
         return { ok: false, error: (err as Error).message };
@@ -1427,13 +1500,19 @@ Requires VOIDAI_API_KEY in .env.`,
       if (operation === 'edit' && !args.input_image?.trim()) {
         return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
       }
+      let inputImage: string | undefined;
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        inputImage = resolved.value;
+      }
 
       let result: Awaited<ReturnType<typeof generateVoidaiImage>>;
       try {
         result = await generateVoidaiImage({
           operation,
           prompt,
-          inputImage:  args.input_image?.trim() || undefined,
+          inputImage,
           aspectRatio: args.aspect_ratio?.trim() || undefined,
           resolution:  args.resolution,
           model:       args.model?.trim() || undefined,
@@ -1473,9 +1552,9 @@ Requires VOIDAI_API_KEY in .env.`,
   },
   {
     name:        'kie_image',
-    description: `Generate an image via KIE AI's async media job API (default model google/nano-banana) and display it inline in chat.
+    description: `Generate or edit an image via KIE AI's async media job API (default models google/nano-banana / google/nano-banana-edit) and display it inline in chat.
 
-Submits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). Params: aspect_ratio (default "1:1"), output_format (png/jpeg), model (KIE media model id — e.g. "google/nano-banana-pro", "bytedance/seedream-v5"). Access to KIE's premium model catalog at 30-80% below official APIs.
+Submits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt — REQUIRES input_image as a public https URL). Params: aspect_ratio (default "1:1"), output_format (png/jpeg), model (KIE media model id — e.g. "google/nano-banana-pro", "flux2/pro-image-to-image"). Access to KIE's premium model catalog at 30-80% below official APIs.
 
 Requires SHARED_KIE_API_KEY in the broker.`,
     schema: S.kieImageSchema,
@@ -1485,12 +1564,24 @@ Requires SHARED_KIE_API_KEY in the broker.`,
       if (!prompt) return { ok: false, error: 'prompt is required' };
       if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
 
-      const model = args.model?.trim() || config.kie.imageModel;
+      const operation = args.operation ?? 'generate';
+      if (operation === 'edit' && !args.input_image?.trim()) {
+        return { ok: false, error: 'operation "edit" requires input_image (a public https URL).' };
+      }
+      let editImageUrl: string | undefined;
+      if (operation === 'edit') {
+        const resolved = await resolveImageInput(args.input_image!, ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        editImageUrl = resolved.value;
+      }
+
+      const model = args.model?.trim() || (operation === 'edit' ? 'google/nano-banana-edit' : config.kie.imageModel);
       const input: Record<string, unknown> = {
         prompt,
         aspect_ratio:  args.aspect_ratio?.trim() || '1:1',
         output_format: args.output_format || 'png',
       };
+      if (operation === 'edit') input.image_urls = [editImageUrl];
 
       let result: Awaited<ReturnType<typeof runMediaJob>>;
       try {
@@ -1518,11 +1609,12 @@ Requires SHARED_KIE_API_KEY in the broker.`,
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
-      logHive('tool_result', `kie_image ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      logHive('tool_result', `kie_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
       if (delivered.length === 0) return { ok: false, error: 'KIE produced image(s) but delivery failed.' };
       return {
         ok: true,
         model: result.model,
+        operation,
         urls: delivered,
         instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
       };
@@ -1530,9 +1622,9 @@ Requires SHARED_KIE_API_KEY in the broker.`,
   },
   {
     name:        'fal_image',
-    description: `Generate an image via fal.ai's async media queue (default model fal-ai/flux/schnell) and display it inline in chat.
+    description: `Generate or edit an image via fal.ai's async media queue (default models fal-ai/flux/schnell / fal-ai/nano-banana/edit) and display it inline in chat.
 
-Submits a queue job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). Params: image_size (e.g. "square_hd", "landscape_16_9"), num_images (default 1), model (fal model id — e.g. "fal-ai/flux/dev", "fal-ai/nano-banana-2"). Fast, cheap FLUX/Nano-Banana generation.
+Submits a queue job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt — REQUIRES input_image as a public https URL). Params: image_size (e.g. "square_hd", "landscape_16_9", generate only), num_images (default 1), model (fal model id — e.g. "fal-ai/flux/dev", "fal-ai/nano-banana-2", "fal-ai/flux-pro/kontext"), safety_tolerance (Nano-Banana + Pro-FLUX only). Fast, cheap FLUX/Nano-Banana generation and editing.
 
 Requires SHARED_FAL_API_KEY in the broker.`,
     schema: S.falImageSchema,
@@ -1542,9 +1634,25 @@ Requires SHARED_FAL_API_KEY in the broker.`,
       if (!prompt) return { ok: false, error: 'prompt is required' };
       if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
 
-      const model = args.model?.trim() || config.fal.imageModel;
+      const operation = args.operation ?? 'generate';
+      if (operation === 'edit' && !args.input_image?.trim()) {
+        return { ok: false, error: 'operation "edit" requires input_image (a public https URL).' };
+      }
+
+      const model = args.model?.trim() || (operation === 'edit' ? 'fal-ai/nano-banana/edit' : config.fal.imageModel);
       const input: Record<string, unknown> = { prompt, num_images: args.num_images ?? 1 };
-      if (args.image_size?.trim()) input.image_size = args.image_size.trim();
+      if (args.image_size?.trim() && operation === 'generate') input.image_size = args.image_size.trim();
+      if (args.safety_tolerance) input.safety_tolerance = args.safety_tolerance;
+      if (operation === 'edit') {
+        const resolved = await resolveImageInput(args.input_image!, ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        // Field name is model-dependent: kontext-family models take a single
+        // `image_url`; nano-banana/seedream/flux-2/gpt-image-1 edit models take
+        // an `image_urls` array. Default to the array form (majority pattern).
+        const singularField = /kontext|qwen-image-edit/i.test(model);
+        if (singularField) input.image_url = resolved.value;
+        else input.image_urls = [resolved.value];
+      }
 
       let result: Awaited<ReturnType<typeof runMediaJob>>;
       try {
@@ -1572,11 +1680,12 @@ Requires SHARED_FAL_API_KEY in the broker.`,
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
-      logHive('tool_result', `fal_image ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      logHive('tool_result', `fal_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
       if (delivered.length === 0) return { ok: false, error: 'fal produced image(s) but delivery failed.' };
       return {
         ok: true,
         model: result.model,
+        operation,
         urls: delivered,
         instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
       };
@@ -1602,14 +1711,26 @@ Requires VOIDAI_API_KEY in .env.`,
       if (operation === 'edit' && !args.input_image?.trim()) {
         return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
       }
+      let inputImage: string | undefined;
+      let mask: string | undefined;
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        inputImage = resolved.value;
+      }
+      if (args.mask?.trim()) {
+        const resolvedMask = await resolveImageInput(args.mask, ctx, 'data-url');
+        if (!resolvedMask.ok) return { ok: false, error: resolvedMask.error };
+        mask = resolvedMask.value;
+      }
 
       let result: Awaited<ReturnType<typeof generateVoidaiGptImage>>;
       try {
         result = await generateVoidaiGptImage({
           operation,
           prompt,
-          inputImage: args.input_image?.trim() || undefined,
-          mask:       args.mask?.trim() || undefined,
+          inputImage,
+          mask,
           size:       args.size,
           model:      args.model?.trim() || undefined,
         });
@@ -1665,13 +1786,19 @@ Requires VOIDAI_API_KEY in .env.`,
       if (operation === 'edit' && !args.input_image?.trim()) {
         return { ok: false, error: 'operation "edit" requires input_image (an https URL or base64 data URL).' };
       }
+      let inputImage: string | undefined;
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        inputImage = resolved.value;
+      }
 
       let result: Awaited<ReturnType<typeof generateVoidaiImage>>;
       try {
         result = await generateVoidaiImage({
           operation,
           prompt,
-          inputImage:  args.input_image?.trim() || undefined,
+          inputImage,
           aspectRatio: args.aspect_ratio?.trim() || undefined,
           resolution:  args.resolution,
           model:       'gemini-3-pro-image',

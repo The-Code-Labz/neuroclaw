@@ -710,6 +710,20 @@ export const generateImageVeniceShape = {
 };
 export const generateImageVeniceSchema = z.object(generateImageVeniceShape);
 
+// ── Venice AI image EDIT (aka inpaint) — separate endpoint, separate model list ──
+export const veniceImageEditShape = {
+  prompt:        z.string().describe('Text directions for the edit (e.g. "change the sky to a sunrise", "remove the tree"). Short, descriptive prompts work best.'),
+  input_image:   z.string().describe('Required. The image to edit. Accepts: an https URL; a session upload id (from list_uploads); a local file path (absolute, or relative to your workspace, ending in .png/.jpg/.jpeg/.webp/.gif/.bmp); a base64 string; or a "data:image/...;base64," URI. PREFER the upload id or file path for local images — the server reads the file directly, so the bytes never have to be inlined into your own context (which is slow and can be rejected for large images).'),
+  model:         z.string().optional().describe('Venice edit model id. Omit to use Venice\'s built-in default. Options: firered-image-edit, qwen-edit-uncensored, grok-imagine-edit, grok-imagine-quality-edit, qwen-image-2-edit, qwen-image-2-pro-edit, wan-2-7-pro-edit, flux-2-max-edit, gpt-image-2-edit, gpt-image-1-5-edit, nano-banana-2-edit, nano-banana-pro-edit, nano-banana-2-lite-edit, luma-uni-1-edit, luma-uni-1-max-edit, seedream-v5-lite-edit, seedream-v5-pro-edit, seedream-v4-edit.'),
+  aspect_ratio:  z.enum(['auto', '1:1', '3:2', '16:9', '21:9', '9:16', '2:3', '3:4', '4:5']).optional().describe('Output aspect ratio. "auto" (or omit) infers the closest supported ratio from the input image; set explicitly when exact output dimensions are required.'),
+  resolution:    z.string().optional().describe('Resolution tier, e.g. "1K", "2K", "4K". Supported values vary by model. Default "1K".'),
+  output_format: z.enum(['jpeg', 'jpg', 'png', 'webp']).optional().describe('Output format. When omitted, inferred from resolution: PNG for 1K, JPEG for 2K/4K.'),
+  quality:       z.enum(['low', 'medium', 'high']).optional().describe('Quality tier — currently only honored by gpt-image-2-edit (default "high" for that model). Ignored by other models.'),
+  alt:           z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:       z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const veniceImageEditSchema = z.object(veniceImageEditShape);
+
 export const generateSpeechShape = {
   text:  z.string().describe('Text to synthesize into speech.'),
   voice: z.string().optional().describe('xAI voice id override. Omit to use the default configured voice.'),
@@ -720,7 +734,7 @@ export const generateSpeechSchema = z.object(generateSpeechShape);
 export const abacusImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit/upscale instruction.'),
   operation:    z.enum(['generate', 'edit', 'upscale']).optional().describe("Default 'generate'. 'edit' transforms input_image per the prompt; 'upscale' increases its resolution. edit/upscale REQUIRE input_image."),
-  input_image:  z.string().optional().describe('For edit/upscale: the source image as an https URL or base64 data URL.'),
+  input_image:  z.string().optional().describe('For edit/upscale: the source image. Accepts an https URL, a session upload id (from list_uploads), a local file path, a base64 string, or a "data:image/...;base64," URI. PREFER the upload id or file path for local images — read server-side, never inlined into your context.'),
   model:        z.string().optional().describe('Abacus image model id (free-form string — pass any id below). Defaults per operation: generate→flux_pro, edit→flux_kontext_edit, upscale→magnific. AVAILABLE MODELS — generate: flux_pro, flux_pro_ultra, flux2, flux2_pro, flux_kontext, flux_pro_canny, flux_pro_depth, gpt_image15, gpt_image2, imagen, nano_banana, nano_banana2, nano_banana_lite, nano_banana_pro, ideogram, ideogram_character, midjourney, seedream, recraft, recraft_svg, dreamina, hunyuan_image, imagine_art, grok_imagine_image, grok_imagine_image_quality. edit (need input_image): flux_kontext_edit, gpt_image_edit, gpt_image2_edit, qwen_image_edit, recraft_vectorize. upscale (need input_image): magnific. Known-UNSUPPORTED (will fail, do not use): dalle, wan27. Live list: /api/models?provider=abacus (media_type=image).'),
   num_images:   z.number().int().min(1).max(4).optional().describe('How many images to generate (1-4, generate only). Default 1.'),
   aspect_ratio: z.string().optional().describe('e.g. "1:1", "16:9", "2:3" — varies by model.'),
@@ -734,7 +748,7 @@ export const abacusImageSchema = z.object(abacusImageShape);
 export const voidaiImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
   operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
-  input_image:  z.string().optional().describe('For edit: the source image as an https URL or a base64 data URL. Ignored for generate.'),
+  input_image:  z.string().optional().describe('For edit: the source image. Accepts an https URL, a session upload id (from list_uploads), a local file path, a base64 string, or a "data:image/...;base64," URI. PREFER the upload id or file path for local images — read server-side, never inlined into your context. Ignored for generate.'),
   aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "2:3", "3:4". Default "1:1".'),
   resolution:   z.enum(['STANDARD', '2K', '4K']).optional().describe('Output resolution. STANDARD≈1K (default), plus 2K and 4K.'),
   model:        z.string().optional().describe('VoidAI image model id. Default "gemini-3.1-flash-image" (Nano-Banana). Other Gemini image ids like "gemini-3-pro-image" also work.'),
@@ -745,10 +759,12 @@ export const voidaiImageSchema = z.object(voidaiImageShape);
 
 // ── KIE AI media-job image tool (async: submit→poll→download bytes) ──────────
 export const kieImageShape = {
-  prompt:       z.string().describe('Text describing the image to generate.'),
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
+  input_image:  z.string().optional().describe('For edit: the source image. KIE\'s job queue REQUIRES a public https URL — pass one directly, or pass a session upload id (from list_uploads), a local file path, or a base64/data: URI and the server will stage it to a public URL automatically. PREFER the upload id or file path for local images — read server-side, never inlined into your context. Ignored for generate.'),
   aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "3:4". Default "1:1".'),
   output_format:z.enum(['png', 'jpeg']).optional().describe('Output format. Default "png".'),
-  model:        z.string().optional().describe('KIE media model id. Default "google/nano-banana". Others: "bytedance/seedream-v5", "google/nano-banana-pro", etc.'),
+  model:        z.string().optional().describe('KIE media model id. Default per operation: generate→"google/nano-banana", edit→"google/nano-banana-edit". AVAILABLE MODELS — generate: google/nano-banana, google/nano-banana-pro, google/nano-banana-2, google/nano-banana-2-lite, google/imagen4, google/imagen4-fast, google/imagen4-ultra, bytedance/seedream-v5, bytedance/seedream-v4.5, flux2/pro-text-to-image, flux2/text-to-image, grok-imagine/text-to-image, gpt/gpt-image-1.5-text-to-image, gpt/gpt-image-2-text-to-image, qwen/text-to-image, ideogram/v3-text-to-image, wan/2.7-image. edit (need input_image): google/nano-banana-edit, google/nano-banana-pro-image-to-image (Nano Banana Pro), flux2/pro-image-to-image, flux2/image-to-image, grok-imagine/image-to-image, gpt/gpt-image-1.5-image-to-image, gpt/gpt-image-2-image-to-image, qwen/image-edit, qwen2/image-edit, ideogram/v3-edit, ideogram/character-edit, bytedance/seedream-v5-pro-image-to-image, bytedance/seedream-v5-lite-image-to-image.'),
   alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
   caption:      z.string().optional().describe('Optional caption shown below the image.'),
 };
@@ -756,10 +772,13 @@ export const kieImageSchema = z.object(kieImageShape);
 
 // ── fal media-queue image tool (async: submit→poll→download bytes) ───────────
 export const falImageShape = {
-  prompt:      z.string().describe('Text describing the image to generate.'),
-  image_size:  z.string().optional().describe('fal image_size, e.g. "square_hd", "landscape_16_9", "portrait_4_3". Model-dependent.'),
+  prompt:      z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:   z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
+  input_image: z.string().optional().describe('For edit: the source image. fal\'s queue REQUIRES a public https URL — pass one directly, or pass a session upload id (from list_uploads), a local file path, or a base64/data: URI and the server will stage it to a public URL automatically. PREFER the upload id or file path for local images — read server-side, never inlined into your context. Ignored for generate.'),
+  image_size:  z.string().optional().describe('fal image_size, e.g. "square_hd", "landscape_16_9", "portrait_4_3". Model-dependent. Generate only — edit models use aspect_ratio (baked into the prompt/model default) instead.'),
   num_images:  z.number().int().optional().describe('How many images to generate. Default 1.'),
-  model:       z.string().optional().describe('fal model id. Default "fal-ai/flux/schnell". Others: "fal-ai/flux/dev", "fal-ai/nano-banana-2", etc.'),
+  model:       z.string().optional().describe('fal model id. Default per operation: generate→"fal-ai/flux/schnell", edit→"fal-ai/nano-banana/edit". Others (generate): fal-ai/flux/dev, fal-ai/nano-banana-2, fal-ai/nano-banana-pro, fal-ai/flux-pro/v1.1, fal-ai/flux-2, fal-ai/seedream/v4, fal-ai/ideogram/v3, fal-ai/recraft/v3, fal-ai/qwen-image, gpt-image-1. Others (edit): fal-ai/nano-banana-pro/edit, fal-ai/flux-pro/kontext, fal-ai/flux-pro/kontext/max, fal-ai/flux-2/edit, fal-ai/bytedance/seedream/v4/edit, fal-ai/qwen-image-edit, fal-ai/gpt-image-1/edit-image.'),
+  safety_tolerance: z.enum(['1', '2', '3', '4', '5', '6']).optional().describe('Content filter strictness (strictest→most permissive). Only honored by the Nano-Banana family (default "4") and Pro-tier FLUX models like flux-pro/v1.1*, flux-2-pro/-max/-flex (default "2"). Silently ignored by models that don\'t expose it (flux/schnell, flux/dev, flux-2 base, gpt-image-*, seedream, ideogram, recraft, qwen-image, grok-imagine-image).'),
   alt:         z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
   caption:     z.string().optional().describe('Optional caption shown below the image.'),
 };
@@ -769,7 +788,7 @@ export const falImageSchema = z.object(falImageShape);
 export const voidaiGptImageShape = {
   prompt:      z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
   operation:   z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
-  input_image: z.string().optional().describe('For edit: the source image as an https URL or a base64 data URL. Ignored for generate.'),
+  input_image: z.string().optional().describe('For edit: the source image. Accepts an https URL, a session upload id (from list_uploads), a local file path, a base64 string, or a "data:image/...;base64," URI. PREFER the upload id or file path for local images — read server-side, never inlined into your context. Ignored for generate.'),
   mask:        z.string().optional().describe('For edit: optional mask (https URL or base64 data URL). Transparent areas of the mask mark the region to change (inpaint). Ignored for generate.'),
   size:        z.enum(['1024x1024', '1024x1536', '1536x1024', '512x512']).optional().describe('Output size. Default "1024x1024"; 1024x1536 (portrait) and 1536x1024 (landscape) also supported.'),
   model:       z.string().optional().describe('VoidAI gpt-image model id. Default "gpt-image-2". Others: "gpt-image-1.5", "gpt-image-1".'),
@@ -785,7 +804,7 @@ export const voidaiGptImageSchema = z.object(voidaiGptImageShape);
 export const voidaiGeminiProImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
   operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image). 'edit' transforms input_image per the prompt and REQUIRES input_image."),
-  input_image:  z.string().optional().describe('For edit: the source image as an https URL or a base64 data URL. Ignored for generate.'),
+  input_image:  z.string().optional().describe('For edit: the source image. Accepts an https URL, a session upload id (from list_uploads), a local file path, a base64 string, or a "data:image/...;base64," URI. PREFER the upload id or file path for local images — read server-side, never inlined into your context. Ignored for generate.'),
   aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "1:1", "16:9", "2:3", "3:4". Default "1:1".'),
   resolution:   z.enum(['STANDARD', '2K', '4K']).optional().describe('Output resolution. STANDARD≈1K (default), plus 2K and 4K. Gemini Pro is the right model for 2K/4K.'),
   alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
