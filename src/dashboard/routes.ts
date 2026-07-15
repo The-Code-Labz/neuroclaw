@@ -1460,7 +1460,8 @@ export function registerApiRoutes(app: Hono<any>): void {
       const merged = ids.length ? [...ids, ...STATIC_VENICE_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_VENICE_IMAGE_MODELS;
       veniceModelsCache = { at: Date.now(), models: merged };
       return merged;
-    } catch {
+    } catch (err) {
+      logger.warn('studio: venice model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: STATIC_VENICE_IMAGE_MODELS.length });
       return STATIC_VENICE_IMAGE_MODELS;
     }
   }
@@ -1486,7 +1487,8 @@ export function registerApiRoutes(app: Hono<any>): void {
       const merged = ids.length ? [...ids, ...STATIC_FAL_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_FAL_IMAGE_MODELS;
       falModelsCache = { at: Date.now(), models: merged };
       return merged;
-    } catch {
+    } catch (err) {
+      logger.warn('studio: fal image model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: STATIC_FAL_IMAGE_MODELS.length });
       return STATIC_FAL_IMAGE_MODELS;
     }
   }
@@ -1514,7 +1516,8 @@ export function registerApiRoutes(app: Hono<any>): void {
       const merged = ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
       falEditModelsCache = { at: Date.now(), models: merged };
       return merged;
-    } catch {
+    } catch (err) {
+      logger.warn('studio: fal edit model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: fallback.length });
       return fallback;
     }
   }
@@ -1543,6 +1546,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       case 'generate_image':
         return !!(process.env.XAI_API_KEY?.trim()) || fs.existsSync(path.join(homedir(), '.hermes', 'auth.json'));
       case 'generate_image_venice':
+      case 'venice_image_edit':
         return config.venice.enabled;
       case 'voidai_image':
       case 'voidai_gpt_image':
@@ -1835,6 +1839,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     // the live-verified prompt-editable subset (2026-07-14).
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal-edit', models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-2/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/flux-2-pro/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/bytedance/seedream/v4.5/edit', 'bytedance/seedream/v5/pro/edit', 'openai/gpt-image-2/edit', 'fal-ai/gpt-image-1.5/edit', 'xai/grok-imagine-image/edit'], requiresSession: false, supportsSafety: true },
     { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
+    // Venice /image/edit — dedicated edit endpoint (peer of generate_image_venice).
+    // Model catalog mirrors veniceImageEditShape (schemas.ts). Omit model → Venice
+    // built-in default (qwen-edit). NOTE: the edit tool takes NO `operation` field.
+    { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, models: ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-quality-edit', 'qwen-image-2-edit', 'qwen-image-2-pro-edit', 'wan-2-7-pro-edit', 'flux-2-max-edit', 'gpt-image-2-edit', 'gpt-image-1-5-edit', 'nano-banana-2-edit', 'nano-banana-pro-edit', 'nano-banana-2-lite-edit', 'luma-uni-1-edit', 'luma-uni-1-max-edit', 'seedream-v5-lite-edit', 'seedream-v5-pro-edit', 'seedream-v4-edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
     { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
   ];
@@ -1954,6 +1962,9 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, output_format: 'png' };
       } else if (provider === 'fal_image') {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(FAL_SAFETY_LEVELS.includes(safety) ? { safety_tolerance: safety } : {}) };
+      } else if (provider === 'venice_image_edit') {
+        // Venice's edit tool is a dedicated endpoint — NO `operation` field.
+        toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };
       } else if (provider === 'grok_image_edit') {
         const p = await stageImageToTemp(inputImage); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };
