@@ -1349,12 +1349,14 @@ export function registerApiRoutes(app: Hono<any>): void {
   const FAL_MODELS_TTL_MS = 60_000;
   let falModelsCache: { at: number; models: string[] } | null = null;
 
-  // OpenArt models (MCP) — all six support BOTH text2image and image2image, so
+  // OpenArt models (MCP) — all seven support BOTH text2image and image2image, so
   // the same list drives Generate and Edit. Default (first) = the verified,
-  // cheapest nano-banana-2-lite.
+  // cheapest nano-banana-2-lite. Full set confirmed live via openart_model_list
+  // 2026-07-14 (7 image-capable of 14 total; the other 7 are video-only).
   const STATIC_OPENART_IMAGE_MODELS = [
     'nano-banana-2-lite', 'nano-banana-2', 'nano-banana-pro',
     'gpt-image-2', 'byte-plus-seedream-4-5', 'byte-plus-seedream-5-lite',
+    'kling-3-omni',
   ];
 
   type StudioProviderMode = 'generate' | 'edit';
