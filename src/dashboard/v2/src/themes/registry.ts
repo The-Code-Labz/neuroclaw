@@ -82,12 +82,10 @@ const NEON_GRID: ThemeDef = {
     // accent; Odyssey's lighter accent needs the opposite (near-black), which
     // is exactly why this is its own token rather than reusing --text.
     '--icon-on-accent': '#fff',
-    // NOTE: v2's .app shell grid is hardcoded (240px sidebar / 56px topbar /
-    // 32px footer — not var-driven), so --chat-h must match that fixed
-    // layout for BOTH themes. Do not swap this per-theme or the chat page
-    // height will drift from the real rendered topbar/footer height.
-    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
-    '--chat-min-h': '580px',
+    // Shell dimensions (--shell-*) and chat height (--chat-h/--chat-min-h) are
+    // NO LONGER defined per color-theme. They are owned exclusively by the
+    // LAYOUTS registry below (data-layout axis) — a color theme sets palette,
+    // a layout sets structure. Single source of truth = no drift.
   },
 };
 
@@ -177,21 +175,7 @@ const ODYSSEY: ThemeDef = {
     '--radius-lg': '18px',
     '--radius-xl': '24px',
     '--radius-full': '999px',
-    // Shell dimensions (unused by v2's fixed-layout shell today — kept for
-    // fidelity with v4.css and for the day v2's shell adopts them).
-    '--shell-sidebar-width': '264px',
-    '--shell-sidebar-rail': '80px',
-    '--shell-topbar-height': '68px',
-    '--shell-footer-height': '44px',
-    '--shell-pad': '18px',
-    '--shell-gap': '18px',
-    // NOTE: deliberately NOT ported verbatim from v4.css. v2's .app shell grid
-    // is hardcoded to 56px topbar / 32px footer regardless of theme (see
-    // NEON_GRID's comment above) — reusing v4's --shell-topbar-height (68px)
-    // here would desync --chat-h from the real rendered layout and shrink/grow
-    // the chat pane by ~24px under Odyssey. Match the real v2 layout instead.
-    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
-    '--chat-min-h': '580px',
+    // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
 
@@ -284,16 +268,7 @@ const SANCTUARY: ThemeDef = {
     '--radius-lg': '18px',
     '--radius-xl': '24px',
     '--radius-full': '999px',
-    // Shell dimensions
-    '--shell-sidebar-width': '264px',
-    '--shell-sidebar-rail': '80px',
-    '--shell-topbar-height': '68px',
-    '--shell-footer-height': '44px',
-    '--shell-pad': '18px',
-    '--shell-gap': '18px',
-    // See NEON_GRID/ODYSSEY notes: v2's shell grid is hardcoded regardless of theme.
-    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
-    '--chat-min-h': '580px',
+    // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
 
@@ -386,15 +361,7 @@ const PHOSPHOR: ThemeDef = {
     '--radius-lg': '18px',
     '--radius-xl': '24px',
     '--radius-full': '999px',
-    // Shell dimensions
-    '--shell-sidebar-width': '264px',
-    '--shell-sidebar-rail': '80px',
-    '--shell-topbar-height': '68px',
-    '--shell-footer-height': '44px',
-    '--shell-pad': '18px',
-    '--shell-gap': '18px',
-    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
-    '--chat-min-h': '580px',
+    // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
 
@@ -486,15 +453,7 @@ const GLACIER: ThemeDef = {
     '--radius-lg': '18px',
     '--radius-xl': '24px',
     '--radius-full': '999px',
-    // Shell dimensions
-    '--shell-sidebar-width': '264px',
-    '--shell-sidebar-rail': '80px',
-    '--shell-topbar-height': '68px',
-    '--shell-footer-height': '44px',
-    '--shell-pad': '18px',
-    '--shell-gap': '18px',
-    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
-    '--chat-min-h': '580px',
+    // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
 
@@ -518,4 +477,94 @@ function ruleFor(theme: ThemeDef): string {
 
 export function generateThemeCss(themes: ThemeDef[] = THEMES): string {
   return themes.map(ruleFor).join('\n\n') + '\n';
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// LAYOUT AXIS — structure/density, orthogonal to the color axis above.
+//
+// A "layout" is the SINGLE OWNER of the shell's structural tokens:
+//   --shell-sidebar-width / --shell-sidebar-rail / --shell-topbar-height /
+//   --shell-footer-height / --shell-pad / --shell-gap
+// plus --chat-h / --chat-min-h (which DERIVE from the shell dims above).
+//
+// The `.app` CSS grid in index.html consumes these via var(--shell-*). Any
+// color theme (data-theme) pairs with any layout (data-layout) — VS-Code-style
+// two-axis theming. Adding a layout is exactly: push one LayoutDef onto LAYOUTS.
+//
+// IMPORTANT (mobile safety): layout presets only reshape the DESKTOP base grid.
+// index.html freezes grid-template-rows to the compact literals at the <=1024px
+// breakpoint so a roomy layout's taller topbar/footer never reaches tablet/mobile
+// (where hardcoded magic-numbers like the session-drawer top/bottom assume 56/32).
+// ════════════════════════════════════════════════════════════════════════════
+
+export interface LayoutDef {
+  id: string;
+  label: string;
+  description: string;
+  /** Structural CSS custom properties. --chat-h may reference the --shell-*
+   *  tokens in the same rule (emitted into one CSS block, so it resolves). */
+  tokens: Record<string, string>;
+}
+
+export const DEFAULT_LAYOUT_ID = 'compact';
+
+// Chat pane height derived from the shell dims — mirrors v4.css's own formula.
+// (topbar + footer + 32px page padding subtracted from the viewport.)
+const CHAT_H = 'calc(100vh - var(--shell-topbar-height) - var(--shell-footer-height) - 32px)';
+
+// ── Compact — the current live v2 look ("v3"). DEFAULT (zero visual change). ──
+const COMPACT: LayoutDef = {
+  id: 'compact',
+  label: 'Compact',
+  description: 'Dense, information-first. The classic NeuroClaw layout.',
+  tokens: {
+    '--shell-sidebar-width': '240px',
+    '--shell-sidebar-rail': '64px',
+    '--shell-topbar-height': '56px',
+    '--shell-footer-height': '32px',
+    '--shell-pad': '12px',
+    '--shell-gap': '12px',
+    '--chat-h': CHAT_H,
+    '--chat-min-h': '580px',
+  },
+};
+
+// ── Comfortable — the v4 redesign dimensions. Roomier, calmer. ───────────────
+const COMFORTABLE: LayoutDef = {
+  id: 'comfortable',
+  label: 'Comfortable',
+  description: 'Roomier spacing and a wider sidebar. The v4 layout.',
+  tokens: {
+    '--shell-sidebar-width': '264px',
+    '--shell-sidebar-rail': '80px',
+    '--shell-topbar-height': '68px',
+    '--shell-footer-height': '44px',
+    '--shell-pad': '18px',
+    '--shell-gap': '18px',
+    '--chat-h': CHAT_H,
+    '--chat-min-h': '580px',
+  },
+};
+
+export const LAYOUTS: LayoutDef[] = [COMPACT, COMFORTABLE];
+
+export function findLayout(id: string | null | undefined): LayoutDef {
+  return LAYOUTS.find(l => l.id === id) ?? LAYOUTS.find(l => l.id === DEFAULT_LAYOUT_ID) ?? LAYOUTS[0];
+}
+
+/** Emits the CSS rule(s) for a single layout: root scope + a non-root scope
+ *  (parity with themes) + a bare :root default for the default layout so
+ *  first-visit / no-JS / pre-hydration paints get real shell dimensions
+ *  instead of collapsing the grid to `auto` (ASAGI blocker #1). */
+function layoutRuleFor(layout: LayoutDef): string {
+  const decls = Object.entries(layout.tokens)
+    .map(([k, v]) => `  ${k}: ${v};`)
+    .join('\n');
+  const selectors = [`:root[data-layout="${layout.id}"]`, `[data-layout="${layout.id}"]`];
+  if (layout.id === DEFAULT_LAYOUT_ID) selectors.push(':root:not([data-layout])');
+  return `${selectors.join(',\n')} {\n${decls}\n}`;
+}
+
+export function generateLayoutCss(layouts: LayoutDef[] = LAYOUTS): string {
+  return layouts.map(layoutRuleFor).join('\n\n') + '\n';
 }

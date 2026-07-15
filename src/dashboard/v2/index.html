@@ -23,7 +23,12 @@
   try {
     var t = localStorage.getItem('nc_dashboard_theme');
     if (t) document.documentElement.setAttribute('data-theme', t);
-  } catch (e) { /* localStorage unavailable (private mode, etc.) — default theme renders */ }
+    // Layout axis (data-layout) — applied here, pre-paint, so a roomy layout
+    // does not cause a visible shell reflow after React mounts. If unset, the
+    // generated layout CSS ':root:not([data-layout])' default (compact) paints.
+    var l = localStorage.getItem('nc_dashboard_layout');
+    if (l) document.documentElement.setAttribute('data-layout', l);
+  } catch (e) { /* localStorage unavailable (private mode, etc.) — default theme + layout render */ }
 })();
 </script>
 <!-- Production build entry — all JS served by Vite bundle, no Babel transpilation -->
@@ -370,23 +375,31 @@
   /* App layout */
   .app {
     display: grid;
-    grid-template-columns: 240px 1fr;
-    grid-template-rows: 56px 1fr 32px;
+    /* Shell dimensions are driven by the active layout (data-layout) via the
+       LAYOUTS registry (themes/registry.ts). Fallbacks = the compact defaults
+       so a missing token never collapses the grid to `auto`. */
+    grid-template-columns: var(--shell-sidebar-width, 240px) 1fr;
+    grid-template-rows: var(--shell-topbar-height, 56px) 1fr var(--shell-footer-height, 32px);
     height: 100vh;
     height: 100dvh; /* Dynamic viewport height for mobile */
     width: 100vw;
     position: relative;
     z-index: 3;
   }
-  .app.collapsed { grid-template-columns: 64px 1fr; }
+  .app.collapsed { grid-template-columns: var(--shell-sidebar-rail, 64px) 1fr; }
   .app .topbar { grid-column: 1 / 3; grid-row: 1; }
   .app .sidebar { grid-column: 1; grid-row: 2 / 4; }
   .app .main    { grid-column: 2; grid-row: 2; overflow: auto; -webkit-overflow-scrolling: touch; }
   .app .footer  { grid-column: 2; grid-row: 3; }
 
-  /* Large tablet / small desktop: auto-collapse sidebar */
+  /* Large tablet / small desktop: auto-collapse sidebar.
+     Also FREEZE topbar/footer rows to the compact literals here so a roomy
+     layout (data-layout=comfortable) never applies its taller 68/44 rows below
+     desktop — sub-desktop magic-numbers (e.g. the .chat-sessions.mob-open
+     top:56/bottom:32 drawer offsets) assume the compact 56/32 shell. This is
+     the desktop-only guarantee for layout presets (ASAGI blocker #2). */
   @media (max-width: 1024px) {
-    .app { grid-template-columns: 64px 1fr; }
+    .app { grid-template-columns: 64px 1fr; grid-template-rows: 56px 1fr 32px; }
     .app.collapsed { grid-template-columns: 64px 1fr; }
   }
   

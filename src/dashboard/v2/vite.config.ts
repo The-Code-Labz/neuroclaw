@@ -31,7 +31,14 @@ function themeTokensPlugin(): Plugin {
     const mod = { exports: {} as Record<string, any> };
     // eslint-disable-next-line no-new-func
     new Function('module', 'exports', 'require', code)(mod, mod.exports, require);
-    return mod.exports.generateThemeCss(mod.exports.THEMES);
+    // Emit BOTH axes into the same virtual module: color themes first, then
+    // layout presets. Single stylesheet + single import in entry.jsx = one
+    // deterministic order, no cross-stylesheet cascade race (ASAGI blocker #5).
+    // No conflict: --shell-*/--chat-* live ONLY in layouts now (stripped from
+    // color themes), so the two blocks never define the same property.
+    const themeCss = mod.exports.generateThemeCss(mod.exports.THEMES);
+    const layoutCss = mod.exports.generateLayoutCss(mod.exports.LAYOUTS);
+    return themeCss + '\n' + layoutCss;
   }
 
   return {
