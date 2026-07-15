@@ -1125,6 +1125,18 @@ export const config = {
       maxSessionMs:   parseInt(process.env.CLAUDE_INTERACTIVE_MAX_SESSION_MS   ?? '3600000', 10),
     };
   },
+  get update() {
+    // GitHub self-update (spec 2026-07-15-github-self-update). Ships DORMANT:
+    // UPDATE_ENABLED defaults false. remote/branch are trust-pinned from env —
+    // request bodies can never redirect the update at an arbitrary repo (C8).
+    return {
+      enabled:           process.env.UPDATE_ENABLED === 'true',
+      remote:            process.env.UPDATE_REMOTE?.trim() || 'origin',
+      branch:            process.env.UPDATE_BRANCH?.trim() || 'main',
+      canaryMaxAttempts: parseInt(process.env.UPDATE_CANARY_MAX_ATTEMPTS ?? '2', 10),
+      rollbackKeep:      parseInt(process.env.UPDATE_ROLLBACK_KEEP ?? '5', 10),
+    };
+  },
   get studio() {
     // Studio Gen tab cost estimation + server-side spend circuit breaker.
     // Grayfia's thresholds (per-user burst 6 calls / 5 min, concurrency 2,
