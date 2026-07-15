@@ -1,6 +1,6 @@
 {
   "name": "neuroclaw-v1",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "NeuroClaw v1 — multi-agent registry, delegation, task assignment, and local dashboard",
   "type": "commonjs",
   "bin": {

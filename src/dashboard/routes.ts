@@ -98,7 +98,7 @@ import {
 import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage } from '../image/image-archive';
 import { registry } from '../tools/registry';
 import type { ToolContext } from '../tools/context';
-import { homedir } from 'os';
+import { homedir, tmpdir } from 'os';
 import {
   gateSpendBreaker,
   releaseSpendBreaker,
@@ -919,6 +919,64 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   app.get('/api/status', (c) => c.json(buildStatusPayload()));
 
+  // ── Version + update availability ─────────────────────────────────────────
+  // Surfaces the running version (from the VERSION file / package.json), the
+  // current commit, and — when ?remote=1 — the latest release tag available on
+  // the origin, so the dashboard can show an "update available" banner.
+  // Consumers apply updates with ./update.sh (see README › Updating).
+  const gitTry = (args: string[]): string | null => {
+    try { return execFileSync('git', args, { cwd: process.cwd(), timeout: 10_000 }).toString().trim() || null; }
+    catch { return null; }
+  };
+  app.get('/api/version', async (c) => {
+    let version = process.env.npm_package_version || '1.0.0';
+    try {
+      const vf = path.join(process.cwd(), 'VERSION');
+      if (fs.existsSync(vf)) version = fs.readFileSync(vf, 'utf-8').trim() || version;
+    } catch { /* fall back to package version */ }
+
+    const commit = gitTry(['rev-parse', '--short', 'HEAD']);
+    const describe = gitTry(['describe', '--tags', '--always']);
+    // Which stable tag this checkout is on, if any.
+    const currentTag = gitTry(['tag', '--points-at', 'HEAD']);
+
+    const payload: {
+      version: string;
+      commit: string | null;
+      describe: string | null;
+      currentTag: string | null;
+      latest: string | null;
+      updateAvailable: boolean | null;
+      channel: string;
+    } = {
+      version,
+      commit,
+      describe,
+      currentTag: currentTag ? currentTag.split('\n').find(t => /^v\d/.test(t)) || null : null,
+      latest: null,
+      updateAvailable: null,
+      channel: (process.env.CHANNEL || 'stable'),
+    };
+
+    // Optional remote check — network call, gated behind ?remote=1 so the
+    // default route stays fast and offline-safe.
+    if (c.req.query('remote') === '1') {
+      const remote = gitTry(['ls-remote', '--tags', '--refs', 'origin', 'v*']);
+      if (remote) {
+        const tags = remote.split('\n')
+          .map(l => l.split('/').pop() || '')
+          .filter(t => /^v\d+\.\d+\.\d+$/.test(t))
+          .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+        const latest = tags[tags.length - 1] || null;
+        payload.latest = latest;
+        if (latest) {
+          payload.updateAvailable = latest !== payload.currentTag;
+        }
+      }
+    }
+    return c.json(payload);
+  });
+
   app.get('/api/core/status', async (c) => {
     try {
       return c.json(await getCachedCoreStatus());
@@ -1265,19 +1323,28 @@ export function registerApiRoutes(app: Hono<any>): void {
     'imagine_art', 'grok_imagine_image', 'grok_imagine_image_quality',
   ];
   const STATIC_VENICE_IMAGE_MODELS = ['flux-2-pro', 'flux-2-dev', 'flux-dev', 'stable-diffusion-3-5'];
+  // KIE unified-jobs (createTask) generate models — live-verified 2026-07-14 by
+  // probing createTask (HTTP 422 = "model name not supported"; 200 = accepted).
+  // The prior list carried 7 names KIE rejects (nano-banana-2/-2-lite/-pro,
+  // seedream-v5/-v4.5, flux2/*, gpt/*, wan/2.7-image) — all 422. gpt-image & flux
+  // are NOT on KIE's unified job API (covered by voidai_gpt_image / fal instead).
   const STATIC_KIE_IMAGE_MODELS = [
-    'google/nano-banana', 'google/nano-banana-pro', 'google/nano-banana-2', 'google/nano-banana-2-lite',
-    'google/imagen4', 'google/imagen4-fast', 'google/imagen4-ultra',
-    'bytedance/seedream-v5', 'bytedance/seedream-v4.5',
-    'flux2/pro-text-to-image', 'flux2/text-to-image',
+    'google/nano-banana', 'google/imagen4', 'google/imagen4-fast', 'google/imagen4-ultra',
+    'bytedance/seedream', 'bytedance/seedream-v4-text-to-image',
+    'ideogram/v3-text-to-image', 'qwen/text-to-image', 'qwen2/text-to-image',
     'grok-imagine/text-to-image',
-    'gpt/gpt-image-1.5-text-to-image', 'gpt/gpt-image-2-text-to-image',
-    'qwen/text-to-image', 'ideogram/v3-text-to-image', 'wan/2.7-image',
   ];
+  // fal text-to-image models — real endpoint_ids from fal's v1/models catalog
+  // (live 2026-07-14). Prior list had stale names (fal-ai/seedream/v4,
+  // fal-ai/qwen-image, gpt-image-1) no longer served. The dynamic fetch above
+  // supersedes this when a fal key is present; this is the offline fallback.
   const STATIC_FAL_IMAGE_MODELS = [
-    'fal-ai/flux/schnell', 'fal-ai/flux/dev', 'fal-ai/nano-banana-2', 'fal-ai/nano-banana-pro',
-    'fal-ai/flux-pro/v1.1', 'fal-ai/flux-2', 'fal-ai/seedream/v4', 'fal-ai/ideogram/v3',
-    'fal-ai/recraft/v3', 'fal-ai/qwen-image', 'gpt-image-1',
+    'fal-ai/flux/schnell', 'fal-ai/flux/dev', 'fal-ai/flux-pro/v1.1', 'fal-ai/flux-pro/v1.1-ultra',
+    'fal-ai/flux-2', 'fal-ai/flux-2-pro', 'fal-ai/nano-banana', 'fal-ai/nano-banana-2',
+    'fal-ai/nano-banana-pro', 'fal-ai/bytedance/seedream/v4/text-to-image',
+    'fal-ai/bytedance/seedream/v4.5/text-to-image', 'bytedance/seedream/v5/pro/text-to-image',
+    'fal-ai/ideogram/v3', 'fal-ai/recraft/v3/text-to-image', 'fal-ai/z-image/turbo',
+    'openai/gpt-image-2', 'xai/grok-imagine-image',
   ];
   const FAL_MODELS_TTL_MS = 60_000;
   let falModelsCache: { at: number; models: string[] } | null = null;
@@ -1295,17 +1362,25 @@ export function registerApiRoutes(app: Hono<any>): void {
     note?:           string;
     argHint?:        string;
     qualityMap?:     Record<string, 'standard' | 'hd'>;
+    // ── Capability metadata (drives which extra controls the UI shows) ──
+    resolutions?:    string[];   // resolution tiers this provider honors (generate)
+    supportsSafety?: boolean;    // fal-style content-filter tolerance (1..6)
+    supportsNegative?: boolean;  // negative prompt (Venice)
+    supportsCount?:  boolean;    // multi-image count (Abacus)
   }
 
+  // Safety-tolerance choices exposed for fal.ai (strictest → most permissive).
+  const FAL_SAFETY_LEVELS = ['1', '2', '3', '4', '5', '6'];
+
   const STUDIO_IMAGE_PROVIDERS: StudioProviderMeta[] = [
-    { id: 'abacus_image', label: 'Abacus AI', tier: 1, modelsSource: 'abacus', models: ABACUS_IMAGE_MODELS, requiresSession: false, argHint: 'up to 4 images' },
+    { id: 'abacus_image', label: 'Abacus AI', tier: 1, modelsSource: 'abacus', models: ABACUS_IMAGE_MODELS, requiresSession: false, argHint: 'up to 4 images', supportsCount: true, resolutions: ['1K', '2K', '4K'] },
     { id: 'generate_image', label: 'xAI · Grok Imagine', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality'], requiresSession: false, argHint: '1 image per prompt', qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd' } },
-    { id: 'generate_image_venice', label: 'Venice', tier: 1, modelsSource: 'venice', models: STATIC_VENICE_IMAGE_MODELS, requiresSession: false, argHint: 'supports width/height/negative prompt' },
-    { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, degraded: true, note: 'VoidAI image is experiencing a temporary upstream outage — try again later.', argHint: '1 image per prompt' },
+    { id: 'generate_image_venice', label: 'Venice', tier: 1, modelsSource: 'venice', models: STATIC_VENICE_IMAGE_MODELS, requiresSession: false, argHint: 'supports width/height/negative prompt', supportsNegative: true },
+    { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, degraded: true, note: 'VoidAI image is experiencing a temporary upstream outage — try again later.', argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
-    { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt' },
+    { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
-    { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt' },
+    { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt', supportsSafety: true },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1351,13 +1426,20 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (!config.fal.apiKey) return STATIC_FAL_IMAGE_MODELS;
     if (falModelsCache && Date.now() - falModelsCache.at < FAL_MODELS_TTL_MS) return falModelsCache.models;
     try {
-      const resp = await fetch('https://api.fal.ai/v1/models?category=text-to-image&per_page=100', {
+      const resp = await fetch('https://api.fal.ai/v1/models?per_page=100', {
         headers: { Authorization: `Key ${config.fal.apiKey}` },
         signal: AbortSignal.timeout(8_000),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = await resp.json() as { items?: Array<{ id: string }>; models?: Array<{ id: string }> };
-      const ids = (json.items ?? json.models ?? []).map(m => m.id).filter(Boolean);
+      // fal's v1/models returns { models: [{ endpoint_id, metadata:{category} }] }.
+      // The catalog key is `endpoint_id`, NOT `id` — reading `id` silently yields
+      // nothing and collapses the picker to the static fallback. Filter to
+      // text-to-image client-side (the Generate tab is generation-only).
+      const json = await resp.json() as { models?: Array<{ endpoint_id?: string; metadata?: { category?: string } }> };
+      const ids = (json.models ?? [])
+        .filter(m => (m.metadata?.category ?? '') === 'text-to-image')
+        .map(m => m.endpoint_id)
+        .filter((id): id is string => !!id);
       const merged = ids.length ? [...ids, ...STATIC_FAL_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_FAL_IMAGE_MODELS;
       falModelsCache = { at: Date.now(), models: merged };
       return merged;
@@ -1441,6 +1523,11 @@ export function registerApiRoutes(app: Hono<any>): void {
           healthy,
           degraded,
           note,
+          resolutions: meta.resolutions ?? [],
+          supportsSafety: !!meta.supportsSafety,
+          supportsNegative: !!meta.supportsNegative,
+          supportsCount: !!meta.supportsCount,
+          safetyLevels: meta.supportsSafety ? FAL_SAFETY_LEVELS : [],
         };
       });
       return c.json({ ok: true, providers, defaultProvider: 'abacus_image' });
@@ -1562,7 +1649,11 @@ export function registerApiRoutes(app: Hono<any>): void {
           '1:1': 'square_hd', '9:16': 'portrait_16_9', '16:9': 'landscape_16_9',
           '3:4': 'portrait_4_3', '4:3': 'landscape_4_3',
         };
-        toolArgs = { prompt, model, image_size: falSizeMap[aspectRatio] || 'square_hd', num_images: 1 };
+        const safety = String(body.safety_tolerance ?? '').trim();
+        toolArgs = {
+          prompt, model, image_size: falSizeMap[aspectRatio] || 'square_hd', num_images: 1,
+          ...(FAL_SAFETY_LEVELS.includes(safety) ? { safety_tolerance: safety } : {}),
+        };
       }
 
       const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
@@ -1629,6 +1720,201 @@ export function registerApiRoutes(app: Hono<any>): void {
       finish(0);
       logger.warn('studio/gen failed', { provider, model, sessionId, error: (err as Error).message });
       return c.json({ ok: false, error: (err as Error).message }, 502);
+    }
+  });
+
+  // ── Studio Edit — prompt-based image editing via provider edit APIs ─────────
+  // Reuses the same registered image tools as Generate, but dispatches with
+  // operation:'edit' + an input_image. The reliable path is the direct-API
+  // editors (VoidAI / Abacus / KIE / fal); Grok edit/compose are session-gated
+  // and stage the source image to a temp file before the MCP call.
+  interface StudioEditProviderMeta {
+    id:              string;   // registry tool name
+    label:           string;
+    tier:            number;
+    models:          string[]; // edit-capable model ids
+    requiresSession: boolean;
+    supportsMask?:   boolean;  // gpt-image inpaint
+    supportsSafety?: boolean;  // fal content-filter tolerance
+    supportsCompose?: boolean; // Grok blend (2 images)
+    resolutions?:    string[];
+    note?:           string;
+  }
+
+  const STUDIO_EDIT_PROVIDERS: StudioEditProviderMeta[] = [
+    { id: 'voidai_image', label: 'VoidAI · Nano-Banana', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
+    { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
+    { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, supportsMask: true },
+    { id: 'abacus_image', label: 'Abacus AI', tier: 1, models: ['flux_kontext_edit', 'gpt_image_edit', 'gpt_image2_edit', 'qwen_image_edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
+    { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana-edit', 'google/nano-banana-pro-image-to-image', 'flux2/pro-image-to-image', 'flux2/image-to-image', 'grok-imagine/image-to-image', 'gpt/gpt-image-1.5-image-to-image', 'gpt/gpt-image-2-image-to-image', 'qwen/image-edit', 'qwen2/image-edit', 'ideogram/v3-edit', 'ideogram/character-edit', 'bytedance/seedream-v5-pro-image-to-image', 'bytedance/seedream-v5-lite-image-to-image'], requiresSession: false },
+    { id: 'fal_image', label: 'fal.ai', tier: 1, models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/qwen-image-edit', 'fal-ai/gpt-image-1/edit-image'], requiresSession: false, supportsSafety: true },
+    { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
+    { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
+  ];
+  const STUDIO_EDIT_PROVIDER_IDS = new Set(STUDIO_EDIT_PROVIDERS.map(p => p.id));
+
+  function studioProviderHealthyById(id: string, mcpServers: ReturnType<typeof listMcpServers>): boolean {
+    return isStudioProviderHealthy({ id } as StudioProviderMeta, mcpServers);
+  }
+
+  // Materialize an https URL or data: URI to a local temp PNG for MCP editors.
+  async function stageImageToTemp(src: string): Promise<string> {
+    const dest = path.join(tmpdir(), `nc-studio-edit-${Date.now()}-${Math.random().toString(36).slice(2)}.png`);
+    if (src.startsWith('data:')) {
+      const b64 = src.split(',')[1] ?? '';
+      if (!b64) throw new Error('empty data URI');
+      fs.writeFileSync(dest, Buffer.from(b64, 'base64'));
+    } else {
+      const resp = await fetch(src, { signal: AbortSignal.timeout(20_000) });
+      if (!resp.ok) throw new Error(`fetch source image failed: HTTP ${resp.status}`);
+      fs.writeFileSync(dest, Buffer.from(await resp.arrayBuffer()));
+    }
+    return dest;
+  }
+
+  app.get('/api/studio/edit-providers', async (c) => {
+    try {
+      const mcpServers = listMcpServers(false);
+      const providers = STUDIO_EDIT_PROVIDERS.map(meta => {
+        const healthy = studioProviderHealthyById(meta.id, mcpServers);
+        const degraded = meta.requiresSession && !healthy;
+        const note = meta.note
+          || (healthy ? 'Ready.' : 'Provider is not configured.');
+        return {
+          id: meta.id,
+          label: meta.label,
+          tier: meta.tier,
+          models: meta.models,
+          requiresSession: meta.requiresSession,
+          healthy,
+          degraded,
+          note,
+          supportsMask: !!meta.supportsMask,
+          supportsSafety: !!meta.supportsSafety,
+          supportsCompose: !!meta.supportsCompose,
+          resolutions: meta.resolutions ?? [],
+          safetyLevels: meta.supportsSafety ? FAL_SAFETY_LEVELS : [],
+        };
+      });
+      return c.json({ ok: true, providers, defaultProvider: 'voidai_gpt_image' });
+    } catch (err) {
+      logger.warn('studio/edit-providers failed', { error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message, providers: [] }, 500);
+    }
+  });
+
+  app.post('/api/studio/edit', async (c) => {
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) return c.json({ ok: false, error: 'edit prompt is required' }, 400);
+    const inputImage = String(body.input_image ?? body.imageUrl ?? body.image_url ?? '').trim();
+    if (!inputImage) return c.json({ ok: false, error: 'input_image is required' }, 400);
+
+    const provider = String(body.provider ?? '').toLowerCase();
+    const meta = STUDIO_EDIT_PROVIDERS.find(p => p.id === provider);
+    if (!meta || !STUDIO_EDIT_PROVIDER_IDS.has(provider)) {
+      return c.json({ ok: false, error: `unsupported edit provider: ${provider}` }, 400);
+    }
+
+    const tool = registry.find(t => t.name === provider);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+
+    const sessionId    = String(body.sessionId ?? '').trim() || 'default';
+    const model        = String(body.model ?? '').trim() || undefined;
+    const resolution   = String(body.resolution ?? '').trim() || undefined;
+    const aspectRatio  = String(body.aspect_ratio ?? body.aspectRatio ?? '1:1').trim();
+    const safety       = String(body.safety_tolerance ?? '').trim();
+    const mask         = String(body.mask ?? '').trim() || undefined;
+    const secondImage  = String(body.second_image ?? body.compose_image ?? '').trim();
+
+    const estUsd = estimateCost(provider, model);
+    const gate = gateSpendBreaker({ userId: sessionId, tool: provider, model, operation: 'edit', estUsd });
+    if (!gate.ok) {
+      const quota = getQuota(sessionId);
+      const warning = checkOrgSpendWarning();
+      return c.json({
+        ...gate.body,
+        rateLimited: true,
+        quota: {
+          used: quota.usedCalls, limit: quota.limitCalls,
+          usedUsd: quota.usedUsd, limitUsd: quota.limitUsd,
+          orgUsedUsd: quota.orgUsedUsd, orgLimitUsd: quota.orgLimitUsd,
+          resetAt: quota.resetAt, warning: warning.warning,
+        },
+      }, gate.status);
+    }
+    const inFlightId = gate.inFlightId;
+    const released = { done: false };
+    const finish = (actualUsd?: number) => { if (!released.done) { released.done = true; releaseSpendBreaker(inFlightId, actualUsd); } };
+    const tempFiles: string[] = [];
+
+    try {
+      let toolArgs: Record<string, unknown>;
+      if (provider === 'voidai_image' || provider === 'voidai_gemini_pro_image') {
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(resolution ? { resolution } : {}) };
+      } else if (provider === 'voidai_gpt_image') {
+        const sizeMap: Record<string, string> = { '1:1': '1024x1024', '9:16': '1024x1536', '16:9': '1536x1024', '3:4': '1024x1536', '4:3': '1536x1024' };
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, size: sizeMap[aspectRatio] || '1024x1024', ...(mask ? { mask } : {}) };
+      } else if (provider === 'abacus_image') {
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(resolution ? { resolution } : {}) };
+      } else if (provider === 'kie_image') {
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, output_format: 'png' };
+      } else if (provider === 'fal_image') {
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(FAL_SAFETY_LEVELS.includes(safety) ? { safety_tolerance: safety } : {}) };
+      } else if (provider === 'grok_image_edit') {
+        const p = await stageImageToTemp(inputImage); tempFiles.push(p);
+        toolArgs = { image_path: p, prompt };
+      } else if (provider === 'grok_image_compose') {
+        const p1 = await stageImageToTemp(inputImage); tempFiles.push(p1);
+        if (!secondImage) throw new Error('grok compose requires a second image (second_image).');
+        const p2 = await stageImageToTemp(secondImage); tempFiles.push(p2);
+        toolArgs = { image_paths: [p1, p2], prompt };
+      } else {
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model };
+      }
+
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      if (tool.gate) {
+        const gateRes = tool.gate(ctx);
+        if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
+      }
+
+      const rawResult = await tool.handler(toolArgs as never, ctx);
+      if (!rawResult || typeof rawResult !== 'object' || (rawResult as { ok?: boolean }).ok === false) {
+        throw new Error((rawResult as { error?: string })?.error || `${provider} returned no image.`);
+      }
+      const result = rawResult as { url?: string; urls?: string[]; images?: Array<{ url?: string }>; path?: string };
+      const urls: string[] = [];
+      if (Array.isArray(result.urls)) urls.push(...result.urls);
+      else if (typeof result.url === 'string') urls.push(result.url);
+      else if (Array.isArray(result.images)) urls.push(...result.images.map(i => i.url).filter((u): u is string => typeof u === 'string'));
+      else if (typeof result.path === 'string') urls.push(result.path);
+      if (urls.length === 0) throw new Error(`${provider} returned a successful response but no image URLs.`);
+
+      const images = urls.map(u => ({ url: u, mime: inferImageMime(u) }));
+      try {
+        logSpend({ provider, model_id: model || provider, input_tokens: 0, output_tokens: 0, cost_usd: estUsd, session_id: sessionId });
+      } catch (spendErr) {
+        logger.warn('studio/edit: model_spend logging failed', { error: (spendErr as Error).message, sessionId });
+      }
+      finish(estUsd);
+      const q = getQuota(sessionId);
+      const w = checkOrgSpendWarning();
+      return c.json({
+        ok: true, images, provider, model: model || 'default', prompt,
+        quota: {
+          used: q.usedCalls, limit: q.limitCalls, usedUsd: q.usedUsd, limitUsd: q.limitUsd,
+          orgUsedUsd: q.orgUsedUsd, orgLimitUsd: q.orgLimitUsd, resetAt: q.resetAt, warning: w.warning,
+        },
+      });
+    } catch (err) {
+      finish(0);
+      logger.warn('studio/edit failed', { provider, model, sessionId, error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message }, 502);
+    } finally {
+      for (const f of tempFiles) { try { fs.unlinkSync(f); } catch { /* best-effort cleanup */ } }
     }
   });
 

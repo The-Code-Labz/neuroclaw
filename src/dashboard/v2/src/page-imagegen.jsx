@@ -301,6 +301,8 @@ const ImageGen = () => {
   const [size, setSize] = React.useState('square');
   const [count, setCount] = React.useState(1);
   const [negative, setNegative] = React.useState('');
+  const [resolution, setResolution] = React.useState('');
+  const [safety, setSafety] = React.useState('');
   const [advanced, setAdvanced] = React.useState(false);
 
   const [status, setStatus] = React.useState('idle'); // idle | loading | success | error | rate-limited
@@ -381,8 +383,19 @@ const ImageGen = () => {
   }, [loadQuota]);
 
   const currentProvider = providers.find(p => p.id === provider);
-  const supportsCount = provider === 'abacus_image';
-  const supportsNegative = provider === 'generate_image_venice';
+  const resolutions = currentProvider?.resolutions || [];
+  const safetyLevels = currentProvider?.safetyLevels || [];
+  const supportsCount = currentProvider?.supportsCount ?? (provider === 'abacus_image');
+  const supportsNegative = currentProvider?.supportsNegative ?? (provider === 'generate_image_venice');
+  const supportsResolution = resolutions.length > 0;
+  const supportsSafety = currentProvider?.supportsSafety ?? false;
+
+  // Keep resolution/safety valid for the selected provider.
+  React.useEffect(() => {
+    setResolution(prev => (resolutions.includes(prev) ? prev : (resolutions[0] || '')));
+    setSafety(prev => (safetyLevels.includes(prev) ? prev : (safetyLevels.length ? '4' : '')));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [provider, providers]);
 
   const onGenerate = React.useCallback(async () => {
     const clean = prompt.trim();
@@ -425,6 +438,8 @@ const ImageGen = () => {
       const styleMap = { 'dall-e-3': 'auto', vivid: 'vivid', natural: 'natural' };
       body.style = styleMap[model] || 'auto';
     }
+    if (supportsResolution && resolution) body.resolution = resolution;
+    if (supportsSafety && safety) body.safety_tolerance = safety;
 
     const r = await studioApi('gen', 'POST', body);
 
@@ -449,7 +464,7 @@ const ImageGen = () => {
       if (r.data?.reason) setRateLimitReason(r.data.reason);
       if (r.data?.quota) setQuota(r.data.quota);
     }
-  }, [prompt, provider, model, size, count, negative, status, sessionId, selectedRatio, currentProvider, supportsCount]);
+  }, [prompt, provider, model, size, count, negative, resolution, safety, supportsResolution, supportsSafety, status, sessionId, selectedRatio, currentProvider, supportsCount]);
 
   const isDegraded = currentProvider?.degraded;
   const canGenerate = prompt.trim().length > 0 && status !== 'loading' && status !== 'rate-limited' && !isDegraded;
@@ -465,7 +480,7 @@ const ImageGen = () => {
     try {
       window.__ncStudioEditorImage = { url, prompt: imgPrompt, provider: imgProvider, createdAt: Date.now() };
       window.dispatchEvent(new CustomEvent('nc-studio-send-to-editor', { detail: { imageUrl: url, prompt: imgPrompt, provider: imgProvider } }));
-      location.hash = 'studio/photopea';
+      location.hash = 'studio/editor';
     } catch {
       // Non-fatal: the image stays in the gallery regardless.
     }
@@ -550,6 +565,20 @@ const ImageGen = () => {
             {SIZES.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
           </select>
 
+          {supportsResolution && (
+            <select
+              className="nc-input mono"
+              value={resolution}
+              onChange={(e) => setResolution(e.target.value)}
+              disabled={status === 'loading'}
+              style={{ fontSize: 11, padding: '6px 8px', minWidth: 90 }}
+              aria-label="Resolution"
+              title="Output resolution"
+            >
+              {resolutions.map(r => <option key={r} value={r}>{r}</option>)}
+            </select>
+          )}
+
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
             <button
               className="nc-btn ghost"
@@ -608,6 +637,25 @@ const ImageGen = () => {
               disabled={status === 'loading' || !supportsNegative}
               style={{ fontSize: 11, resize: 'vertical', minHeight: 44 }}
             />
+            {supportsSafety && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8 }}>
+                <span className="mono muted" style={{ fontSize: 10 }}>fal safety tolerance</span>
+                <select
+                  className="nc-input mono"
+                  value={safety}
+                  onChange={(e) => setSafety(e.target.value)}
+                  disabled={status === 'loading'}
+                  style={{ fontSize: 11, padding: '6px 8px', minWidth: 90 }}
+                  aria-label="Safety tolerance"
+                  title="Content-filter strictness — 1 strictest, 6 most permissive. Honored by Nano-Banana + Pro-FLUX."
+                >
+                  {safetyLevels.map(s => (
+                    <option key={s} value={s}>{s}{s === '1' ? ' (strict)' : s === '6' ? ' (permissive)' : ''}</option>
+                  ))}
+                </select>
+                <span className="mono muted" style={{ fontSize: 9 }}>1 strict → 6 permissive · Nano-Banana / Pro-FLUX only</span>
+              </div>
+            )}
           </div>
         )}
       </div>

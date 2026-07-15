@@ -1649,7 +1649,7 @@ Requires VOIDAI_API_KEY in .env.`,
     name:        'kie_image',
     description: `Generate or edit an image via KIE AI's async media job API (default models google/nano-banana / google/nano-banana-edit) and display it inline in chat.
 
-Submits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt — REQUIRES input_image as a public https URL). Params: aspect_ratio (default "1:1"), output_format (png/jpeg), model (KIE media model id — e.g. "google/nano-banana-pro", "flux2/pro-image-to-image"). Access to KIE's premium model catalog at 30-80% below official APIs.
+Submits an async job, polls to completion, downloads the result, and posts it inline (chat bubble + Discord). operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt — REQUIRES input_image as a public https URL). Params: aspect_ratio (default "1:1"), output_format (png/jpeg), model (KIE media model id — e.g. "google/imagen4-ultra", "bytedance/seedream-v4-text-to-image", or for edit "bytedance/seedream-v4-edit"). Access to KIE's premium model catalog at 30-80% below official APIs.
 
 Requires SHARED_KIE_API_KEY in the broker.`,
     schema: S.kieImageSchema,

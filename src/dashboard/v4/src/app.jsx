@@ -31,6 +31,53 @@ const ChunkFail = ({ name }) => (
   <div className="mono muted" style={{ padding: 32 }}>{name} module failed to load — refresh the page.</div>
 );
 
+// ── Update-available banner ─────────────────────────────────────────────────
+// Polls /api/version?remote=1 once on mount. When the origin has a newer stable
+// tag than this checkout, shows a dismissible banner telling the operator to run
+// ./update.sh (see README › Updating). Dismissal is remembered per-version so it
+// stops nagging until the *next* release. Fails silent/offline — never blocks UI.
+const UpdateBanner = () => {
+  const [info, setInfo] = React.useState(null);
+  const [dismissed, setDismissed] = React.useState(false);
+  React.useEffect(() => {
+    let alive = true;
+    (async () => {
+      try {
+        const d = await window.NC_API.get('/api/version?remote=1');
+        if (!alive || !d || !d.updateAvailable || !d.latest) return;
+        if (localStorage.getItem('nc_update_dismissed') === d.latest) setDismissed(true);
+        setInfo(d);
+      } catch { /* offline / no remote — stay quiet */ }
+    })();
+    return () => { alive = false; };
+  }, []);
+  if (!info || dismissed) return null;
+  const dismiss = () => {
+    try { localStorage.setItem('nc_update_dismissed', info.latest); } catch { /* ignore */ }
+    setDismissed(true);
+  };
+  return (
+    <div className="update-banner" role="status" style={{
+      display: 'flex', alignItems: 'center', gap: 12,
+      padding: '10px 14px', marginBottom: 16, borderRadius: 8,
+      background: 'rgba(0, 200, 120, 0.10)',
+      border: '1px solid rgba(0, 200, 120, 0.35)', fontSize: 13,
+    }}>
+      <Icon name="refresh" size={18} />
+      <div style={{ flex: 1 }}>
+        <strong>Update available — {info.latest}</strong>
+        <span className="muted" style={{ marginLeft: 8 }}>
+          you're on {info.currentTag || info.version}. Run <code>./update.sh</code> to upgrade.
+        </span>
+      </div>
+      <button onClick={dismiss} title="Dismiss until next release"
+        style={{ background: 'none', border: 'none', cursor: 'pointer', opacity: 0.7, color: 'inherit', fontSize: 18, lineHeight: 1 }}>
+        ×
+      </button>
+    </div>
+  );
+};
+
 const lazyPage = (loader, globalName) =>
   React.lazy(async () => {
     const guard = 'nc_chunk_reload_' + globalName;
@@ -262,6 +309,7 @@ const App = () => {
         <Sidebar active={active} setActive={setActive} collapsed={collapsed} setCollapsed={setCollapsed}/>
         <TopBar activeLabel={label} onCmd={() => setCmd(true)}/>
         <main className="main" style={{ padding: tweaks.density === 'compact' ? 16 : 24 }}>
+          <UpdateBanner/>
           <PageErrorBoundary key={active}>
             <React.Suspense fallback={<div className="mono muted" style={{ padding: 32, opacity: 0.6 }}>loading…</div>}>
               <Page/>

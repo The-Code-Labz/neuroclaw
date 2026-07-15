@@ -765,7 +765,7 @@
         "maximum": 9007199254740991
       },
       "model": {
-        "description": "fal model id. Default per operation: generate→\"fal-ai/flux/schnell\", edit→\"fal-ai/nano-banana/edit\". Others (generate): fal-ai/flux/dev, fal-ai/nano-banana-2, fal-ai/nano-banana-pro, fal-ai/flux-pro/v1.1, fal-ai/flux-2, fal-ai/seedream/v4, fal-ai/ideogram/v3, fal-ai/recraft/v3, fal-ai/qwen-image, gpt-image-1. Others (edit): fal-ai/nano-banana-pro/edit, fal-ai/flux-pro/kontext, fal-ai/flux-pro/kontext/max, fal-ai/flux-2/edit, fal-ai/bytedance/seedream/v4/edit, fal-ai/qwen-image-edit, fal-ai/gpt-image-1/edit-image.",
+        "description": "fal model id (endpoint_id from fal's v1/models catalog). Default per operation: generate→\"fal-ai/flux/schnell\", edit→\"fal-ai/nano-banana/edit\". Others (generate, live-verified 2026-07-14): fal-ai/flux/dev, fal-ai/flux-pro/v1.1, fal-ai/flux-pro/v1.1-ultra, fal-ai/flux-2, fal-ai/flux-2-pro, fal-ai/nano-banana, fal-ai/nano-banana-2, fal-ai/nano-banana-pro, fal-ai/bytedance/seedream/v4/text-to-image, fal-ai/bytedance/seedream/v4.5/text-to-image, bytedance/seedream/v5/pro/text-to-image, fal-ai/ideogram/v3, fal-ai/recraft/v3/text-to-image, fal-ai/z-image/turbo, openai/gpt-image-2, xai/grok-imagine-image. Others (edit): fal-ai/nano-banana-2/edit, fal-ai/nano-banana-pro/edit, fal-ai/flux-pro/kontext, fal-ai/flux-pro/kontext/max, fal-ai/flux-2/edit, fal-ai/flux-2-pro/edit, fal-ai/bytedance/seedream/v4/edit, fal-ai/bytedance/seedream/v4.5/edit, bytedance/seedream/v5/pro/edit, fal-ai/gemini-25-flash-image/edit, fal-ai/gemini-3-pro-image-preview/edit, fal-ai/gpt-image-1.5/edit, openai/gpt-image-2/edit, xai/grok-imagine-image/edit.",
         "type": "string"
       },
       "safety_tolerance": {
@@ -1424,6 +1424,28 @@
     ],
     "additionalProperties": false
   },
+  "grok_web_generate_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "What to generate."
+      },
+      "quality": {
+        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard.",
+        "type": "string",
+        "enum": [
+          "standard",
+          "hd"
+        ]
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
   "index_content": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1480,7 +1502,7 @@
         ]
       },
       "model": {
-        "description": "KIE media model id. Default per operation: generate→\"google/nano-banana\", edit→\"google/nano-banana-edit\". AVAILABLE MODELS — generate: google/nano-banana, google/nano-banana-pro, google/nano-banana-2, google/nano-banana-2-lite, google/imagen4, google/imagen4-fast, google/imagen4-ultra, bytedance/seedream-v5, bytedance/seedream-v4.5, flux2/pro-text-to-image, flux2/text-to-image, grok-imagine/text-to-image, gpt/gpt-image-1.5-text-to-image, gpt/gpt-image-2-text-to-image, qwen/text-to-image, ideogram/v3-text-to-image, wan/2.7-image. edit (need input_image): google/nano-banana-edit, google/nano-banana-pro-image-to-image (Nano Banana Pro), flux2/pro-image-to-image, flux2/image-to-image, grok-imagine/image-to-image, gpt/gpt-image-1.5-image-to-image, gpt/gpt-image-2-image-to-image, qwen/image-edit, qwen2/image-edit, ideogram/v3-edit, ideogram/character-edit, bytedance/seedream-v5-pro-image-to-image, bytedance/seedream-v5-lite-image-to-image.",
+        "description": "KIE media model id (unified createTask API). Default per operation: generate→\"google/nano-banana\", edit→\"google/nano-banana-edit\". AVAILABLE MODELS (live-verified 2026-07-14) — generate: google/nano-banana, google/imagen4, google/imagen4-fast, google/imagen4-ultra, bytedance/seedream, bytedance/seedream-v4-text-to-image, ideogram/v3-text-to-image, qwen/text-to-image, qwen2/text-to-image, grok-imagine/text-to-image. edit (need input_image): google/nano-banana-edit, bytedance/seedream-v4-edit, seedream/4.5-edit, seedream/5-lite-image-to-image, seedream/5-pro-image-to-image, ideogram/v3-edit, ideogram/v3-remix, ideogram/character-edit, qwen/image-edit, qwen/image-to-image, qwen2/image-edit, grok-imagine/image-to-image. NOTE: gpt-image and flux are NOT on KIE's unified API — use voidai_gpt_image / fal_image for those.",
         "type": "string"
       },
       "alt": {

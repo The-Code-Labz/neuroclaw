@@ -9,6 +9,7 @@ import '../../v2/src/page-terminal.jsx';
 import '../../v2/src/page-neuroroom.jsx';
 import '../../v2/src/page-interactive.jsx';
 import '../../v2/src/page-imagegen.jsx';
+import '../../v2/src/page-editor.jsx';
 import '../../v2/src/page-gallery.jsx';
 import '../../v2/src/page-media.jsx';
 
@@ -20,6 +21,7 @@ const Studio = () => (
     { id: 'neuroroom',   label: 'Neuro Room',  render: () => <NeuroRoom/> },
     { id: 'interactive', label: 'Interactive', render: () => <Interactive/> },
     { id: 'imagegen',    label: 'Generate',    render: () => <ImageGen/> },
+    { id: 'editor',      label: 'Editor',      render: () => <ImageEditor/> },
     { id: 'gallery',     label: 'Gallery',     render: () => <Gallery/> },
     { id: 'media',       label: 'Media',       render: () => <Media/> },
   ]}/>

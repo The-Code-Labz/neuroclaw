@@ -1500,6 +1500,42 @@ function runMigrations(database: Database.Database): void {
     logger.warn('optimize_directives seed skipped', { err: String(err) });
   }
 
+  // Token-optimization directive seed v2 (2026-07-14). ADDITIVE fill for the
+  // infra/backend agents the v1 seed missed — RAG/memory, network/DNS, identity
+  // and static-publishing engineers whose output is config/migrations/records,
+  // not conversation. Separate marker so it runs ONCE and never re-stomps a user
+  // who toggles a flag off afterward; the `AND optimize_lean_code = 0` guard is a
+  // second belt so we only flip agents still at the default.
+  //   - Only `lean_code` is added here (safe/additive: minimum-code / YAGNI).
+  //   - `terse` is deliberately NOT widened — it reshapes an agent's output
+  //     voice, so it stays scoped to the pure code-emitting agents from v1
+  //     (Jarvis / A.S.A.G.I / F.R.I.D.A.Y).
+  //   - Tool-output compression (lite / headroom / rtk) needs no per-agent seed:
+  //     it is ON globally (config.optimize.engines) and every agent inherits it
+  //     via a NULL compress_* column, with retrieval/memory/KB/vision hard-exempt.
+  try {
+    const markerV2 = database
+      .prepare("SELECT value FROM config_items WHERE key = 'seed:optimize_directives_v2'")
+      .get() as { value: string } | undefined;
+    if (!markerV2) {
+      database.exec(`
+        UPDATE agents
+           SET optimize_lean_code = 1
+         WHERE name IN (
+           'Jibril','Rei Miyamoto','Nonaka Yuki','Mio Naruse'
+         )
+           AND optimize_lean_code = 0
+      `);
+      database
+        .prepare("INSERT OR REPLACE INTO config_items (key, value, description) VALUES (?, ?, ?)")
+        .run('seed:optimize_directives_v2', new Date().toISOString(),
+             'One-time token-optimization directive seed v2 (infra/backend lean_code fill). Do not delete — its presence blocks re-seeding.');
+      logger.info('token-opt: seeded v2 lean_code directives for infra/backend agents');
+    }
+  } catch (err) {
+    logger.warn('optimize_directives v2 seed skipped', { err: String(err) });
+  }
+
   // Backfill the FTS5 index for memory_index rows that pre-date v1.7. The
   // triggers keep new writes in sync; this catches everything that was in
   // the DB before the FTS table existed. Idempotent — INSERT-OR-IGNORE on
