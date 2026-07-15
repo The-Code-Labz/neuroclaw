@@ -2231,6 +2231,83 @@
     ],
     "additionalProperties": false
   },
+  "openart_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the image to generate, or the edit instruction to apply to input_image."
+      },
+      "operation": {
+        "description": "Default 'generate' (text→image, mode text2image). 'edit' (mode image2image) transforms input_image per the prompt and REQUIRES input_image.",
+        "type": "string",
+        "enum": [
+          "generate",
+          "edit"
+        ]
+      },
+      "input_image": {
+        "description": "For edit: the source/reference image. Pass a session upload id (from list_uploads), a local file path, a base64/data: URI, or a public https URL — the server reads the bytes and uploads them to OpenArt via a presigned PUT. PREFER an upload id or file path for local images (read server-side, never inlined into your context). Ignored for generate.",
+        "type": "string"
+      },
+      "model": {
+        "description": "OpenArt model id (NOT displayName). One of: nano-banana-2, nano-banana-pro, nano-banana-2-lite (default), gpt-image-2, byte-plus-seedream-4-5, byte-plus-seedream-5-lite. All support both generate and edit.",
+        "type": "string"
+      },
+      "aspect_ratio": {
+        "description": "Aspect ratio: one of 21:9, 16:9, 3:2, 4:3, 5:4, 1:1 (default), 4:5, 3:4, 2:3, 9:16.",
+        "type": "string"
+      },
+      "alt": {
+        "description": "Alt text for the displayed image. Defaults to the prompt.",
+        "type": "string"
+      },
+      "caption": {
+        "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "openmontage_exec": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "python_code": {
+        "description": "Python source to run via \"$HOME/openmontage/.venv/bin/python -c\" (base64-wrapped server-side, so no shell-quoting risk). cwd is $HOME/openmontage, so `from lib...`/`from tools...` imports resolve. Provide this OR command, not both.",
+        "type": "string"
+      },
+      "command": {
+        "description": "Raw shell command to run instead of python_code (e.g. a direct ffmpeg/npx call). cwd is $HOME/openmontage. Provide this OR python_code, not both.",
+        "type": "string"
+      },
+      "secrets": {
+        "description": "Provider secret NAMES to inject into the remote process env for this call (values never reach the agent). Allowlisted to OpenMontage provider shims only.",
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "SHARED_VOIDAI_BG_KEY",
+            "SHARED_VOID_API_FREE_KEY",
+            "SHARED_KOKORO_API_KEY",
+            "SHARED_FAL_API_KEY",
+            "SHARED_KIE_API_KEY"
+          ]
+        }
+      },
+      "timeout_seconds": {
+        "description": "Execution ceiling in seconds (default 300, max 540 — SSH exec hard cap is 600s).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 540
+      }
+    },
+    "additionalProperties": false
+  },
   "pin_archive_item": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

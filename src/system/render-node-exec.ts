@@ -32,13 +32,17 @@ import { tmpdir } from 'os';
 import path from 'path';
 import { agentStore, broker } from '../broker';
 import { sshRunCommand, sshUpload } from './ssh-connect';
+import { runDetachedOnRenderNode, type DetachedRunResult } from './render-node-detached';
 import { logger } from '../utils/logger';
 import { Semaphore, envConcurrency } from '../utils/semaphore';
 
 const MACHINE = () => (process.env['RENDER_NODE_MACHINE'] || 'render-node').trim();
 const EXEC_ROOT = '.nc-exec'; // under $HOME on the node
 const DEFAULT_TIMEOUT_MS = 5 * 60_000;
-const MAX_TIMEOUT_MS = 9 * 60_000; // SSH exec ceiling is 10m; stay under it
+// Synchronous (channel-held) path only. Anything that must run LONGER than the
+// render node's ~10m sshd exec ceiling MUST use the detached path (opts.detached)
+// instead of raising this — the ceiling lives in the remote sshd, not here.
+const MAX_TIMEOUT_MS = 9 * 60_000; // SSH exec ceiling is 10m; stay under it for sync calls
 
 /** Default concurrency caps per render-node operation group. */
 const DEFAULT_GROUP_LIMITS: Record<string, number> = {
@@ -68,6 +72,15 @@ export interface RemoteExecOpts {
   /** Remote working directory (cd'd into before the command). Optional. */
   cwd?: string;
   timeoutMs?: number;
+  /**
+   * Run DETACHED (launch-and-poll) instead of holding the SSH channel for the
+   * whole command. REQUIRED for anything that legitimately runs longer than the
+   * render node's ~10m sshd exec ceiling — otherwise the channel is SIGKILLed
+   * mid-run. When set, timeoutMs is ignored in favour of maxWaitMs.
+   */
+  detached?: boolean;
+  /** Detached only: overall wall-clock budget (ms). Default RENDER_NODE_MAX_WAIT_MS / 45m. */
+  maxWaitMs?: number;
   // caller identity (threaded from the tool handler)
   agentId?: string | null;
   agentName: string;
@@ -130,6 +143,37 @@ async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<Rem
   const timeoutMs = Math.max(1_000, Math.min(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS));
   const secretNames = (opts.secretNames ?? []).filter(Boolean);
   const cdPrefix = opts.cwd ? `cd ${sq(opts.cwd)} && ` : '';
+
+  // ── detached path: launch-and-poll, NOT bound by the sshd exec ceiling ──────
+  if (opts.detached) {
+    const runDetached = (envVars?: Record<string, string>): Promise<DetachedRunResult> =>
+      runDetachedOnRenderNode({
+        machineRef: machine, command: opts.command, cwd: opts.cwd, envVars,
+        maxWaitMs: opts.maxWaitMs, label: opts.command.slice(0, 60),
+        agentId: opts.agentId ?? null, agentName: opts.agentName,
+        sessionId: opts.sessionId ?? null, runId: opts.runId ?? null,
+      });
+
+    let res: DetachedRunResult;
+    if (secretNames.length === 0) {
+      res = await runDetached();
+    } else {
+      // Resolve provider secrets, then hand VALUES to the detached runner, which
+      // writes them to a mode-600 env file the wrapper sources and shreds on exit.
+      res = await agentStore.run(
+        { agentName: opts.agentName, sessionId: opts.sessionId ?? 'render-node-exec' },
+        () => broker.withSecrets(secretNames, async (env) => {
+          const envVars: Record<string, string> = {};
+          for (const n of secretNames) envVars[n] = env[n] ?? '';
+          return runDetached(envVars);
+        }),
+      );
+    }
+    return {
+      ok: res.ok, machine, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr,
+      error: res.error, injectedSecrets: secretNames.length ? secretNames : [],
+    };
+  }
 
   // ── no secrets: plain passthrough ──────────────────────────────────────────
   if (secretNames.length === 0) {

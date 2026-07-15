@@ -28,6 +28,7 @@ import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { sshRunCommand, sshUpload, sshDownload } from './ssh-connect';
+import { runDetachedOnRenderNode } from './render-node-detached';
 import { registerLocalMedia } from './media-store';
 import { logger } from '../utils/logger';
 
@@ -69,7 +70,11 @@ export interface RenderRemoteResult {
 const MACHINE = () => (process.env['RENDER_NODE_MACHINE'] || 'render-node').trim();
 const HF_FORGE = '$HOME/render-forge';        // persistent puppeteer install
 const REMOTION_FORGE = '$HOME/remotion-forge'; // persistent remotion install (reference only)
-const RENDER_TIMEOUT_MS = 9 * 60_000;          // per-render ceiling (SSH exec cap is 10m)
+// The render itself is dispatched DETACHED (launch-and-poll) so it is NOT bound
+// by the render node's ~10m sshd exec ceiling — a long HyperFrames capture +
+// NVENC encode ("Last Page" needs >9m of GPU time) would otherwise be SIGKILLed
+// mid-capture, surfacing as a phantom "Chromium connection drop". Wall-clock
+// budget is governed by RENDER_NODE_MAX_WAIT_MS (default 45m) in the runner.
 
 /**
  * The per-job HyperFrames driver. Loads the composition, drives the GSAP
@@ -250,13 +255,27 @@ export async function renderRemote(opts: RenderRemoteOpts): Promise<RenderRemote
         `npx --yes remotion render${entry} ${q(comp)} ${remoteOut} --codec=h264 --log=error`;
     }
 
-    const render = await ssh(renderCmd, opts, RENDER_TIMEOUT_MS);
+    // DETACHED dispatch: fire the render on the node, release the SSH channel,
+    // and poll for the exit-code marker. Individual SSH calls stay well under the
+    // sshd exec ceiling; total render time is bounded only by the wall-clock
+    // budget in the runner. Durable stdout/stderr are read back from files, so a
+    // torn streaming pipe can no longer be mistaken for a render failure.
+    const render = await runDetachedOnRenderNode({
+      machineRef: machine,
+      command: renderCmd,
+      label: `render:${opts.engine}`,
+      agentId: opts.agentId ?? null, agentName: opts.agentName,
+      sessionId: opts.sessionId ?? null, runId: opts.runId ?? null,
+    });
     const renderMs = Date.now() - started;
     if (!render.ok) {
       await ssh(`rm -rf ${jobDir}`, opts, 30_000).catch(() => undefined);
       await cleanupLocal();
       const tail = (render.stderr || render.stdout || render.error || '').slice(-800);
-      return { ...base, renderMs, error: `render failed on ${machine}`, stdoutTail: tail };
+      const reason = render.timedOut
+        ? `render exceeded the wall-clock budget on ${machine} (raise RENDER_NODE_MAX_WAIT_MS if this is legitimate)`
+        : `render failed on ${machine}`;
+      return { ...base, renderMs, error: reason, stdoutTail: tail };
     }
     const framesM = /FRAMES=(\d+)/.exec(render.stdout);
     const frames = framesM ? parseInt(framesM[1], 10) : undefined;
