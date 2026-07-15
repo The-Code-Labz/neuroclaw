@@ -829,22 +829,13 @@ export function registerApiRoutes(app: Hono<any>): void {
   // (Infisical, etc.) can reach /webhooks/broker/* without a dashboard token.
   registerBrokerPublicRoutes(app);
 
-  // ── Canva OAuth callback — must be registered BEFORE the /api/* auth
-  // middleware. Canva's redirect carries no dashboard token (it doesn't know
-  // one); the `state` param IS the auth — it's a single-use, 10-minute-TTL
-  // nonce minted by /api/oauth/canva/start (which IS dashboard-token gated).
-  // See mcp/canva-oauth.ts.
-  app.get('/api/oauth/canva/callback', async (c) => {
-    const { completeAuthorize } = await import('../mcp/canva-oauth');
-    const code  = c.req.query('code');
-    const state = c.req.query('state');
-    const err   = c.req.query('error');
-    if (err) return c.html(`<h1>Canva authorization failed</h1><p>${escapeHtmlText(err)}</p>`, 400);
-    if (!code || !state) return c.html('<h1>Canva authorization failed</h1><p>Missing code or state.</p>', 400);
-    const result = await completeAuthorize(code, state);
-    if (!result.ok) return c.html(`<h1>Canva authorization failed</h1><p>${escapeHtmlText(result.error)}</p>`, 400);
-    return c.html('<h1>Canva connected</h1><p>You can close this tab and return to NeuroClaw.</p>');
-  });
+  // NOTE: the old GET /api/oauth/canva/callback (public-HTTPS server-side
+  // callback) was removed 2026-07-15 — Canva's /authorize rejects non-loopback
+  // redirect_uri hosts outright (HTTP 400), so that route could never be hit
+  // by a real redirect. Replaced by Path A: a fixed http://127.0.0.1/callback
+  // redirect_uri (nothing listens there) + the dashboard-token-gated
+  // POST /api/oauth/canva/exchange route below, which the operator submits
+  // manually after pasting the failed-redirect URL. See mcp/canva-oauth.ts.
 
   // ── Cookie Sync CORS — must be registered BEFORE the auth middleware ────
   // The Chrome extension origin (chrome-extension://<id>) must be allowed.
@@ -5185,15 +5176,19 @@ except Exception as e:
 
   app.post('/api/oauth/canva/register-dcr', async (c) => {
     // One-time convenience: self-register a DCR client against Canva's own
-    // /register endpoint using OUR real public callback URL. registerDcrClient
-    // persists the returned client_id/secret to the broker AND live
-    // process.env itself (single authoritative write path — see
-    // mcp/canva-oauth.ts) so config.canva.configured flips true before this
-    // response even returns; no separate frontend persist step, no restart.
-    const { registerDcrClient } = await import('../mcp/canva-oauth');
-    const redirectUri = `${config.dashboard.publicUrl}/api/oauth/canva/callback`;
+    // /register endpoint using the fixed loopback redirect_uri (Path A — see
+    // mcp/canva-oauth.ts module header; Canva's /authorize rejects any
+    // non-loopback host with HTTP 400, so this can never point at our public
+    // domain). registerDcrClient persists the returned client_id/secret to
+    // the broker AND live process.env itself (single authoritative write
+    // path) so config.canva.configured flips true before this response even
+    // returns; no separate frontend persist step, no restart.
+    const { registerDcrClient, CANVA_LOOPBACK_REDIRECT_URI } = await import('../mcp/canva-oauth');
+    const redirectUri = CANVA_LOOPBACK_REDIRECT_URI;
     // This route (dashboard-token gated) returns a fresh client_secret in the
-    // response body — refuse to do that over a non-loopback plaintext origin.
+    // response body — refuse to do that over a non-loopback plaintext origin
+    // for the *dashboard's own* connection to the operator's browser (this is
+    // independent of Canva's redirect_uri, which is loopback unconditionally).
     const isLoopback = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(config.dashboard.publicUrl);
     if (!config.dashboard.publicUrl.startsWith('https://') && !isLoopback) {
       logger.warn('Canva DCR registration refused: publicUrl is not https and not loopback', { publicUrl: config.dashboard.publicUrl });
@@ -5209,6 +5204,36 @@ except Exception as e:
     const start = startAuthorize();
     if (!start) return c.json({ ok: false, error: 'canva_oauth_not_configured — set CANVA_CLIENT_ID/CANVA_CLIENT_SECRET via the broker first' }, 400);
     return c.redirect(start.url, 302);
+  });
+
+  // ── Path A code exchange (dashboard-token gated) ────────────────────────
+  // Canva's redirect after consent lands on our loopback redirect_uri, which
+  // nothing listens on — the operator's browser shows a "can't connect" page
+  // but the address bar still carries ?code=&state=. The operator pastes that
+  // URL (or its bare query string) here; we parse it ourselves rather than
+  // trusting the client to pre-split it, since it's untrusted input either
+  // way. `pasted` is never logged and never echoed back in the response.
+  app.post('/api/oauth/canva/exchange', async (c) => {
+    const { completeAuthorize } = await import('../mcp/canva-oauth');
+    let body: unknown;
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid_json_body' }, 400); }
+    const pasted = typeof (body as any)?.pasted === 'string' ? (body as any).pasted.trim() : '';
+    if (!pasted) return c.json({ ok: false, error: 'missing_pasted_value' }, 400);
+
+    // Accept either a full redirected URL or a bare `code=...&state=...`
+    // query string. Never interpolated into HTML — only parsed as data.
+    const qIdx = pasted.indexOf('?');
+    const qs = qIdx >= 0 ? pasted.slice(qIdx + 1) : pasted;
+    const params = new URLSearchParams(qs);
+    const code  = params.get('code')?.trim()  || '';
+    const state = params.get('state')?.trim() || '';
+    if (!code || !state) {
+      return c.json({ ok: false, error: 'could_not_parse_code_and_state — paste the full URL from your browser address bar (the one that failed to load), or its code=...&state=... query string' }, 400);
+    }
+
+    const result = await completeAuthorize(code, state);
+    if (!result.ok) return c.json({ ok: false, error: result.error }, 400);
+    return c.json({ ok: true });
   });
 
   app.get('/api/mcp/servers/:id/tools', async (c) => {
