@@ -1365,6 +1365,27 @@ function runMigrations(database: Database.Database): void {
   // of session/run ids that produced a verify_pass, so trusted-fix promotion
   // requires corroboration from multiple autonomous runs, not one flapping run.
   `ALTER TABLE self_heal_memory ADD COLUMN verify_sessions TEXT NOT NULL DEFAULT '[]'`,
+
+  // ── Mission-Control Wave 2 ────────────────────────────────────────────────
+  // Item D — first-class task dependency edges (blocked_by DAG). Join table,
+  // not a JSON column: indexable both directions (cycle checks + "what does X
+  // block" cascades), no read-modify-write races. Empty table = today's
+  // behavior exactly (the claim/transition gate never fires), so fully
+  // backward-compatible with no backfill.
+  `CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id       TEXT NOT NULL,   -- the dependent (blocked) task
+    depends_on_id TEXT NOT NULL,   -- the blocker (must be 'done' first)
+    created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
+    PRIMARY KEY (task_id, depends_on_id)
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_task_deps_task    ON task_dependencies(task_id)',
+  'CREATE INDEX IF NOT EXISTS idx_task_deps_blocker ON task_dependencies(depends_on_id)',
+
+  // Item E — routine coalescing key. Set ONLY on tasks a cron 'create_task'
+  // routine spawns (NULL for everything else). Lets a routine keep at most one
+  // outstanding open instance per key instead of stampeding the board.
+  'ALTER TABLE tasks ADD COLUMN routine_key TEXT',
+  'CREATE INDEX IF NOT EXISTS idx_tasks_routine_key ON tasks(routine_key)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -5267,6 +5288,14 @@ export function claimNextTaskForAgent(
       'archived = 0',
       "task_source = 'dashboard'",
       '(agent_id IS NULL OR agent_id = @agentId)',
+      // Wave-2 Item D: never claim a task with an unmet blocker. A blocker is
+      // "unmet" unless it is 'done' (a cancelled blocker still blocks — releasing
+      // downstream work requires an explicit dependency-edge cleanup).
+      `NOT EXISTS (
+        SELECT 1 FROM task_dependencies d
+        JOIN tasks bt ON bt.id = d.depends_on_id
+        WHERE d.task_id = tasks.id AND bt.status NOT IN ('done')
+      )`,
     ];
     if (opts?.projectId) filters.push('project_id = @projectId');
     if (opts?.feature)   filters.push('feature = @feature');
@@ -5292,6 +5321,83 @@ export function claimNextTaskForAgent(
     claimed = db.prepare('SELECT * FROM tasks WHERE id = ?').get(next.id) as Record<string, unknown>;
   }).immediate();
   return claimed;
+}
+
+// ── Task dependency edges (Wave-2 Item D) ───────────────────────────────────
+
+/** Count of a task's blockers that are not yet 'done'. 0 = clear to run.
+ *  Drives both the claim/transition gate and the "⛔ blocked by N" badge. */
+export function unmetBlockerCount(taskId: string): number {
+  return (getDb().prepare(
+    `SELECT COUNT(*) AS n FROM task_dependencies d
+     JOIN tasks bt ON bt.id = d.depends_on_id
+     WHERE d.task_id = ? AND bt.status NOT IN ('done')`,
+  ).get(taskId) as { n: number }).n;
+}
+
+/** Blocker task ids this task depends on. */
+export function getTaskDependencies(taskId: string): string[] {
+  return (getDb().prepare(
+    'SELECT depends_on_id FROM task_dependencies WHERE task_id = ? ORDER BY created_at ASC',
+  ).all(taskId) as { depends_on_id: string }[]).map(r => r.depends_on_id);
+}
+
+/** Dependent task ids that this task blocks (reverse edge). */
+export function getTaskDependents(dependsOnId: string): string[] {
+  return (getDb().prepare(
+    'SELECT task_id FROM task_dependencies WHERE depends_on_id = ? ORDER BY created_at ASC',
+  ).all(dependsOnId) as { task_id: string }[]).map(r => r.task_id);
+}
+
+/** Would adding edge (taskId depends_on dependsOnId) create a cycle? DFS from
+ *  dependsOnId over existing edges; if it reaches taskId, the edge closes a loop. */
+function edgeWouldCycle(db: Database.Database, taskId: string, dependsOnId: string): boolean {
+  const stack = [dependsOnId];
+  const seen = new Set<string>();
+  const stmt = db.prepare('SELECT depends_on_id FROM task_dependencies WHERE task_id = ?');
+  while (stack.length) {
+    const cur = stack.pop()!;
+    if (cur === taskId) return true;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    for (const r of stmt.all(cur) as { depends_on_id: string }[]) stack.push(r.depends_on_id);
+  }
+  return false;
+}
+
+/** Add a blocker edge: taskId is blocked until dependsOnId is 'done'. Rejects
+ *  self-edges, cycles, and unknown/archived tasks. Wrapped in an IMMEDIATE
+ *  transaction so two concurrent adds can't jointly form a cycle. */
+export function addTaskDependency(taskId: string, dependsOnId: string): { ok: boolean; error?: string } {
+  if (taskId === dependsOnId) return { ok: false, error: 'a task cannot depend on itself' };
+  const db = getDb();
+  let result: { ok: boolean; error?: string } = { ok: true };
+  db.transaction(() => {
+    const t = db.prepare('SELECT id FROM tasks WHERE id = ? AND archived = 0').get(taskId);
+    const b = db.prepare('SELECT id FROM tasks WHERE id = ? AND archived = 0').get(dependsOnId);
+    if (!t) { result = { ok: false, error: `task "${taskId}" not found` }; return; }
+    if (!b) { result = { ok: false, error: `blocker "${dependsOnId}" not found` }; return; }
+    if (edgeWouldCycle(db, taskId, dependsOnId)) {
+      result = { ok: false, error: 'dependency would create a cycle' }; return;
+    }
+    db.prepare(
+      'INSERT OR IGNORE INTO task_dependencies (task_id, depends_on_id) VALUES (?, ?)',
+    ).run(taskId, dependsOnId);
+  }).immediate();
+  return result;
+}
+
+/** Remove a single blocker edge. */
+export function removeTaskDependency(taskId: string, dependsOnId: string): void {
+  getDb().prepare(
+    'DELETE FROM task_dependencies WHERE task_id = ? AND depends_on_id = ?',
+  ).run(taskId, dependsOnId);
+}
+
+/** Drop ALL blocker edges for a task (the intentional "release downstream after
+ *  cancelling an upstream blocker" path — see D2 cancelled-blocker note). */
+export function clearTaskDependencies(taskId: string): void {
+  getDb().prepare('DELETE FROM task_dependencies WHERE task_id = ?').run(taskId);
 }
 
 export function completeJob(id: string, result: string): void {

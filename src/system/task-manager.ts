@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto';
-import { getDb, logAudit, getAllAgents, getDefaultProject, bumpFailureCount, getAgentById, deactivateAgent, enqueueJob } from '../db';
+import { getDb, logAudit, getAllAgents, getDefaultProject, bumpFailureCount, getAgentById, deactivateAgent, enqueueJob, unmetBlockerCount, addTaskDependency } from '../db';
 import { classifyRoute } from './router';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
@@ -80,6 +80,8 @@ export interface CreateTaskOptions {
   archon_task_id?:  string;            // cross-reference to Archon/Supabase task ID
   verification_mode?: TaskVerificationMode; // dispatcher-only: 'reconcile' asserts main moved, 'review' bypasses
   status?:          TaskStatus;        // initial status (defaults to 'todo')
+  dependsOn?:       string[];          // Wave-2 Item D: blocker task ids (must be 'done' before this can be claimed)
+  routine_key?:     string;            // Wave-2 Item E: routine coalescing key (routine-spawned tasks only)
 }
 
 function priorityLevelFor(score: number, override?: PriorityLevel): PriorityLevel {
@@ -123,9 +125,9 @@ export async function createTask(
       id, title, description, session_id, agent_id, priority,
       project_id, parent_task_id, assignee, task_order, feature,
       sources, code_examples, priority_level, status, task_source, archon_task_id,
-      verification_mode
+      verification_mode, routine_key
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     title,
@@ -145,7 +147,16 @@ export async function createTask(
     opts.task_source ?? 'dashboard',
     opts.archon_task_id ?? null,
     opts.verification_mode ?? null,
+    opts.routine_key ?? null,
   );
+  // Wave-2 Item D: register blocker edges. addTaskDependency guards self-edges,
+  // cycles, and unknown ids — a bad blocker id is logged-and-skipped, not fatal.
+  if (opts.dependsOn?.length) {
+    for (const blockerId of opts.dependsOn) {
+      const r = addTaskDependency(id, blockerId);
+      if (!r.ok) logger.warn('task-mgr: dependency edge skipped on create', { taskId: id, blockerId, error: r.error });
+    }
+  }
   logAudit('task_created', 'task', id, { title, agentId: resolvedAgentId, projectId });
   if (!opts.agentId && resolvedAgentId) {
     logHive('task_created', `task-mgr: Task "${title}" created and auto-assigned`, resolvedAgentId, { taskId: id });
@@ -180,6 +191,20 @@ export function updateTask(
     archon_task_id?:     string | null;
   },
 ): void {
+  // Wave-2 Item D (ASAGI FATAL fix): the claim-SQL gate alone is NOT airtight —
+  // manage_task(update, status='doing') calls here directly, bypassing the claim
+  // path. So the SAME unmet-blocker check MUST gate the transition-to-'doing'
+  // here too, or Item D is decorative. Strip only the illegal status flip; keep
+  // any other field edits in the same call.
+  if (fields.status === 'doing') {
+    const unmet = unmetBlockerCount(id);
+    if (unmet > 0) {
+      logger.warn('task-mgr: refused doing-transition — task has unmet blockers', { taskId: id, unmetBlockers: unmet });
+      logAudit('task_doing_blocked_by_deps', 'task', id, { unmetBlockers: unmet });
+      fields = { ...fields, status: undefined };
+    }
+  }
+
   const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
   const params: unknown[] = [];
 

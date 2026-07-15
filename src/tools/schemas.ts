@@ -456,6 +456,7 @@ export const manageTaskShape = {
   sources:       z.unknown().optional().describe('JSON array of citations. Each entry typically {url, title, relevance}. Hooks NeuroVault retrievals onto the task.'),
   code_examples: z.unknown().optional().describe('JSON array of code snippet references. Each entry typically {file, line, summary}.'),
   verification_mode: z.enum(['reconcile', 'review']).optional().describe("Dispatcher-only discriminator for the deterministic reconcile gate. 'reconcile' asserts main HEAD moved during the task; 'review' bypasses that assertion because a review is supposed to leave main untouched. Ignored on update — a task cannot mutate its own mode."),
+  dependsOn:     z.array(z.string()).optional().describe('Blocker task ids this task depends on. The task will NOT be claimable (or transitionable to "doing") until EVERY blocker is "done". Cycles and self-edges are rejected. On update this REPLACES the existing blocker set; pass [] to clear all blockers.'),
   hard:          z.boolean().optional().describe('On delete: when true, permanently remove. Default false (archive).'),
 };
 export const manageTaskSchema = z.object(manageTaskShape);
@@ -572,8 +573,8 @@ export const browserlessRunJsSchema = z.object(browserlessRunJsShape);
 export const scheduleJobShape = {
   name:                    z.string().describe('Human-readable job name'),
   schedule:                z.string().optional().describe('Cron expression e.g. "0 9 * * *". Omit for inbound-webhook-only jobs.'),
-  job_type:                z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow', 'kestra_flow']).describe('Type of job to run'),
-  config:                  z.string().describe('JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}. kestra_flow: {namespace,flowId,inputs?,baseUrl?,apiKey?}'),
+  job_type:                z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow', 'kestra_flow', 'create_task']).describe('Type of job to run'),
+  config:                  z.string().describe('JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}. kestra_flow: {namespace,flowId,inputs?,baseUrl?,apiKey?}. create_task: {title,description?,agentId?,projectId?,priority?,dependsOn?,coalesceKey?} — lands a tracked task on the Mission Control board (claim→doing→review→done) instead of firing an ephemeral chat; by default coalesces to one open instance per routine.'),
   description:             z.string().optional().describe('Optional human-readable description'),
   on_complete_webhook_url: z.string().optional().describe('URL to POST to after each successful run'),
   enable_inbound:          z.boolean().optional().describe('Generate an inbound webhook slug so external services can trigger this job'),
@@ -581,7 +582,7 @@ export const scheduleJobShape = {
 export const scheduleJobSchema = z.object(scheduleJobShape);
 
 export const listJobsShape = {
-  type:    z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow', 'kestra_flow']).optional().describe('Filter by job type'),
+  type:    z.enum(['agent_message', 'outbound_webhook', 'shell_command', 'n8n_workflow', 'kestra_flow', 'create_task']).optional().describe('Filter by job type'),
   enabled: z.boolean().optional().describe('Filter by enabled status'),
 };
 export const listJobsSchema = z.object(listJobsShape);

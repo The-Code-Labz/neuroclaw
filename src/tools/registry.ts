@@ -40,6 +40,7 @@ import {
   listProjects, getProject, getDefaultProject,
   createProject, updateProject, archiveProject, deleteProjectHard,
   enqueueJob,
+  addTaskDependency, clearTaskDependencies, unmetBlockerCount, getTaskDependencies,
   type AgentRecord, type DiscordBotRow, type ProjectRecord, type AgentTaskPayload,
 } from '../db';
 import { listVoidAIVoices, listElevenLabsVoices, listKokoroVoices } from '../audio/voices';
@@ -3034,6 +3035,7 @@ Requires ABACUS_API_KEY in .env.`,
           sources:           args.sources,
           code_examples:     args.code_examples,
           verification_mode: args.verification_mode,
+          dependsOn:         args.dependsOn,
         });
         if (args.status && args.status !== 'todo') {
           updateTask(t.id, { status: args.status });
@@ -3061,6 +3063,20 @@ Requires ABACUS_API_KEY in .env.`,
             isAssignee: isSelf,
             attempted: args.verification_mode,
           });
+        }
+        // Wave-2 Item D: dependsOn REPLACES the blocker set on update ([] clears).
+        if (args.dependsOn !== undefined) {
+          clearTaskDependencies(existing.id);
+          for (const blockerId of args.dependsOn) {
+            const r = addTaskDependency(existing.id, blockerId);
+            if (!r.ok) return { ok: false, error: `dependency "${blockerId}": ${r.error}` };
+          }
+        }
+        // Clean feedback for an illegal doing-transition (updateTask also backstops
+        // this — see task-manager.ts — but pre-checking gives the agent a reason).
+        if (args.status === 'doing') {
+          const unmet = unmetBlockerCount(existing.id);
+          if (unmet > 0) return { ok: false, error: `cannot move to "doing": ${unmet} blocker(s) not yet done` };
         }
         updateTask(existing.id, {
           title:          args.title,
@@ -4583,6 +4599,9 @@ function serializeTask(t: AppTask): Record<string, unknown> {
     session_id:     t.session_id,
     agent_id:       t.agent_id,
     verification_mode: t.verification_mode,
+    // Wave-2 Item D: dependency surface for the board's "⛔ blocked by N" badge.
+    depends_on:     getTaskDependencies(t.id),
+    blocked_by:     unmetBlockerCount(t.id),
     created_at:     t.created_at,
     updated_at:     t.updated_at,
   };
