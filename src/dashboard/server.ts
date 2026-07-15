@@ -19,6 +19,7 @@ import { syncSkillExports } from '../skills/exporters';
 import { startDiscordNotifier } from '../system/discord-notifier';
 import { startDiscordBotManager } from '../integrations/discord-bot';
 import { startConfigWatcher } from '../system/config-watcher';
+import { markBootHealthy, isBootUnproven } from '../system/self-update';
 import { startCleanupScheduler } from '../system/cleanup';
 import { startSessionCleanupScheduler, startAnalyticsRetentionCleanup } from '../system/session-cleanup';
 import { startBackupScheduler } from '../system/db-backup';
@@ -138,6 +139,15 @@ process.on('SIGTERM', () => {
 process.on('uncaughtException', (err) => {
   logger.error('dashboard: uncaughtException — server kept alive', { message: err.message, stack: err.stack?.slice(0, 800) });
   try { logAnalytics('server_error', { type: 'uncaughtException', message: err.message, stack: err.stack?.slice(0, 500) }); } catch { /* ignore */ }
+  // Self-update canary Layer B: while a post-update boot is unproven, a startup
+  // throw must actually CRASH (not limp along half-initialized) so the CJS
+  // ExecStartPre pre-check can count the failed attempt and auto-revert.
+  try {
+    if (isBootUnproven()) {
+      logger.error('dashboard: uncaughtException during unproven post-update boot — exiting to trigger canary revert');
+      process.exit(1);
+    }
+  } catch { /* never let the guard itself keep us from the normal keep-alive */ }
 });
 process.on('unhandledRejection', (reason) => {
   logger.error('dashboard: unhandledRejection — server kept alive', { reason: String(reason).slice(0, 400) });
@@ -630,7 +640,12 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     platform: process.platform,
     pid: process.pid,
   });
-  
+
+  // Self-update canary: HTTP is listening AND migrations have run (via the
+  // getDb() in logAnalytics above) — this boot is healthy. Clear any pending
+  // update marker so the next boot won't auto-revert. Best-effort, non-gating.
+  try { markBootHealthy(); } catch { /* ignore */ }
+
   attachTerminalWs(httpServer as unknown as import('http').Server);
   logger.info(`dashboard: MCP HTTP  → http://localhost:${info.port}/mcp`);
   // Resolve broker-managed API keys (background VoidAI key, Venice key) BEFORE

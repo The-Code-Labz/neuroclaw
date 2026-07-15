@@ -25,6 +25,7 @@ import {
 } from '../db';
 import { listManagedSessions, capturePane, isAlive as tmuxIsAlive } from '../system/claude-tmux';
 import { approvalEvents } from '../system/approval-events';
+import { checkForUpdate, runSelfUpdate, readMarker, issueNonce, consumeNonce } from '../system/self-update';
 import { notificationEvents } from '../system/notification-events';
 import { config } from '../config';
 import { getCompressionTelemetry } from '../tools/compression-telemetry';
@@ -7447,5 +7448,45 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     logger.info('dashboard: restart requested via dashboard');
     setTimeout(() => process.exit(0), 300);
     return c.json({ ok: true });
+  });
+
+  // --- GitHub self-update (spec 2026-07-15) ------------------------------
+  // GET /api/system/update/check — fetch + report the gap. Issues a single-use
+  // nonce that /update must echo (C7 — binds a check to its apply, blocks blind POSTs).
+  app.get('/api/system/update/check', async (c) => {
+    const chk = await checkForUpdate();
+    const nonce = chk.ok && !chk.upToDate ? issueNonce() : undefined;
+    return c.json({ ...chk, nonce });
+  });
+
+  // GET /api/system/update/status — last/in-flight marker (survives the restart).
+  app.get('/api/system/update/status', (c) => c.json({ ok: true, marker: readMarker() }));
+
+  // POST /api/system/update — apply + restart. Streams phase progress over SSE.
+  app.post('/api/system/update', async (c) => {
+    if (!config.update.enabled) return c.json({ ok: false, error: 'self-update disabled (UPDATE_ENABLED=false)' }, 403);
+    let body: any = {};
+    try { body = await c.req.json(); } catch { /* empty body */ }
+    if (!consumeNonce(String(body?.nonce ?? ''))) {
+      return c.json({ ok: false, error: 'missing/expired nonce — call /api/system/update/check first' }, 409);
+    }
+    const stash = body?.stash === true;
+    logger.info('dashboard: self-update requested', { remote: config.update.remote, branch: config.update.branch, stash });
+    return streamSSE(c, async (stream) => {
+      const send = (phase: string, message: string, data?: any) =>
+        stream.writeSSE({ event: 'progress', data: JSON.stringify({ phase, message, ...(data ? { data } : {}) }) });
+      let result;
+      try {
+        result = await runSelfUpdate({ stash }, (phase, message, data) => { void send(phase, message, data); });
+      } catch (e: any) {
+        await stream.writeSSE({ event: 'error', data: JSON.stringify({ message: String(e?.message ?? e) }) });
+        return;
+      }
+      await stream.writeSSE({ event: 'result', data: JSON.stringify(result) });
+      if (result.status === 'ready_to_restart') {
+        await stream.writeSSE({ event: 'restarting', data: JSON.stringify({ toSha: result.toSha }) });
+        setTimeout(() => process.exit(0), 500);
+      }
+    });
   });
 }
