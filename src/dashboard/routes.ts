@@ -32,6 +32,7 @@ import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageS
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, logger, type ParsedLogLine } from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
+import { escapeHtmlText } from '../skills/canvas/srcdoc';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import { getMemoryStore } from '../memory/memory-store';
 import {
@@ -837,10 +838,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     const code  = c.req.query('code');
     const state = c.req.query('state');
     const err   = c.req.query('error');
-    if (err) return c.html(`<h1>Canva authorization failed</h1><p>${err}</p>`, 400);
+    if (err) return c.html(`<h1>Canva authorization failed</h1><p>${escapeHtmlText(err)}</p>`, 400);
     if (!code || !state) return c.html('<h1>Canva authorization failed</h1><p>Missing code or state.</p>', 400);
     const result = await completeAuthorize(code, state);
-    if (!result.ok) return c.html(`<h1>Canva authorization failed</h1><p>${result.error}</p>`, 400);
+    if (!result.ok) return c.html(`<h1>Canva authorization failed</h1><p>${escapeHtmlText(result.error)}</p>`, 400);
     return c.html('<h1>Canva connected</h1><p>You can close this tab and return to NeuroClaw.</p>');
   });
 
@@ -4793,6 +4794,13 @@ except Exception as e:
     // returns the credentials for the operator to store deliberately.
     const { registerDcrClient } = await import('../mcp/canva-oauth');
     const redirectUri = `${config.dashboard.publicUrl}/api/oauth/canva/callback`;
+    // This route (dashboard-token gated) returns a fresh client_secret in the
+    // response body — refuse to do that over a non-loopback plaintext origin.
+    const isLoopback = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(config.dashboard.publicUrl);
+    if (!config.dashboard.publicUrl.startsWith('https://') && !isLoopback) {
+      logger.warn('Canva DCR registration refused: publicUrl is not https and not loopback', { publicUrl: config.dashboard.publicUrl });
+      return c.json({ ok: false, error: 'insecure_public_url — DASHBOARD_PUBLIC_URL must be https:// in production before registering a DCR client (client_secret would transit in the clear)' }, 400);
+    }
     const result = await registerDcrClient(redirectUri);
     if (!result) return c.json({ ok: false, error: 'dcr_registration_failed' }, 502);
     return c.json({ ok: true, redirectUri, ...result });

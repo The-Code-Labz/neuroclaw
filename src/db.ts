@@ -2327,21 +2327,18 @@ When delegating to other agents use ask_alfred or spawn_agent. When searching me
     ).get() as { id: string } | undefined;
 
     const headers = config.canva.hasToken
-      ? JSON.stringify({ Authorization: `Bearer ${process.env.CANVA_ACCESS_TOKEN}` })
-      : '{}';
+      ? { Authorization: `Bearer ${process.env.CANVA_ACCESS_TOKEN}` }
+      : null;
 
     if (!existingCanvaServer) {
-      const canvaServerId = randomUUID();
-      database.prepare(
-        `INSERT INTO mcp_servers (id, name, url, transport, headers, enabled, status)
-         VALUES (?, ?, ?, ?, ?, 1, 'unknown')`
-      ).run(canvaServerId, 'canva', config.canva.mcpUrl, 'http', headers);
+      // Use the audited helper (not a raw INSERT) so this seed emits the same
+      // 'mcp_server_created' audit trail as an operator-created server.
+      createMcpServer({ name: 'canva', url: config.canva.mcpUrl, transport: 'http', headers, enabled: true });
       logger.info('Seeded canva MCP server', { hasToken: config.canva.hasToken });
     } else if (config.canva.hasToken) {
       // Only overwrite headers on boot if we actually have a token cached in
       // env — never clobber an operator-set header with an empty one.
-      database.prepare('UPDATE mcp_servers SET url = ?, headers = ? WHERE id = ?')
-        .run(config.canva.mcpUrl, headers, existingCanvaServer.id);
+      updateMcpServer(existingCanvaServer.id, { url: config.canva.mcpUrl, headers });
     }
   }
 }
