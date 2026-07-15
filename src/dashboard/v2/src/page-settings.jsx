@@ -1,5 +1,5 @@
 /* Settings */
-import { THEMES, DEFAULT_THEME_ID } from './themes/registry.ts';
+import { THEMES, DEFAULT_THEME_ID, LAYOUTS, DEFAULT_LAYOUT_ID } from './themes/registry.ts';
 
 const SettingRow = ({ label, hint, children }) => (
   <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 16, padding: '12px 0', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)', alignItems: 'center' }}>
@@ -474,7 +474,31 @@ const EnvEditorTab = () => {
 // theme's accent back to cyan on mount/revisit. applyTheme below now clears
 // any stale inline override + the legacy key defensively.
 const THEME_STORAGE_KEY = 'nc_dashboard_theme';
+const LAYOUT_STORAGE_KEY = 'nc_dashboard_layout';
 const LEGACY_ACCENT_KEY = 'nc_dashboard_accent';
+
+// Miniature shell preview for a layout — proportional sidebar/topbar/footer
+// blocks so the density difference reads at a glance without full dimensions.
+const LayoutSwatch = ({ layout }) => {
+  const sidebar = parseInt(layout.tokens['--shell-sidebar-width']) || 240;
+  const topbar = parseInt(layout.tokens['--shell-topbar-height']) || 56;
+  // Map real px onto a 56x40 chip (same footprint as ThemeSwatch).
+  const sbW = Math.round((sidebar / 264) * 20);
+  const tbH = Math.round((topbar / 68) * 9);
+  return (
+    <div style={{
+      width: 56, height: 40, borderRadius: 8, flexShrink: 0, overflow: 'hidden',
+      border: '1px solid var(--line, var(--border-default))',
+      background: 'var(--bg-0, var(--bg-canvas))',
+      display: 'grid', gridTemplateColumns: `${sbW}px 1fr`, gridTemplateRows: `${tbH}px 1fr`,
+      gap: 2, padding: 3,
+    }}>
+      <div style={{ gridColumn: '1 / 3', background: 'var(--panel, var(--surface-1))', borderRadius: 2 }} />
+      <div style={{ background: 'var(--accent)', opacity: 0.5, borderRadius: 2 }} />
+      <div style={{ background: 'var(--panel, var(--surface-1))', borderRadius: 2 }} />
+    </div>
+  );
+};
 
 const ThemeSwatch = ({ theme }) => (
   <div
@@ -498,6 +522,12 @@ const ThemesTab = () => {
     } catch { return DEFAULT_THEME_ID; }
   });
 
+  const [layoutId, setLayoutId] = React.useState(() => {
+    try {
+      return document.documentElement.dataset.layout || localStorage.getItem(LAYOUT_STORAGE_KEY) || DEFAULT_LAYOUT_ID;
+    } catch { return DEFAULT_LAYOUT_ID; }
+  });
+
   const applyTheme = (id) => {
     document.documentElement.dataset.theme = id;
     // Defensively clear any stale inline --accent/--accent-2 override (e.g.
@@ -510,6 +540,14 @@ const ThemesTab = () => {
       localStorage.removeItem(LEGACY_ACCENT_KEY);
     } catch {}
     setThemeId(id);
+  };
+
+  const applyLayout = (id) => {
+    // Sets data-layout on <html>; the registry's :root[data-layout] rule
+    // re-drives the .app grid's --shell-* tokens live (no reload).
+    document.documentElement.dataset.layout = id;
+    try { localStorage.setItem(LAYOUT_STORAGE_KEY, id); } catch {}
+    setLayoutId(id);
   };
 
   // One-time cleanup: strip any inline override left by the old accent
@@ -563,6 +601,40 @@ const ThemesTab = () => {
         ))}
         <div className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>
           // applies instantly · stored in localStorage · more palettes drop into themes/registry.ts
+        </div>
+      </div>
+
+      <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
+        <div className="label-tiny neonc" style={{ marginBottom: 4 }}>Layout</div>
+        <div className="mono muted" style={{ fontSize: 10, marginBottom: 12 }}>
+          Density &amp; structure — independent of color. Pair any palette with any layout.
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {LAYOUTS.map(l => {
+            const active = layoutId === l.id;
+            return (
+              <button
+                key={l.id}
+                onClick={() => applyLayout(l.id)}
+                className="nc-btn"
+                title={l.description}
+                style={{
+                  alignItems: 'center', gap: 12, padding: 10, minHeight: 0,
+                  borderColor: active ? 'var(--accent)' : 'var(--line)',
+                  background: active ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : undefined,
+                }}
+              >
+                <LayoutSwatch layout={l} />
+                <div style={{ textAlign: 'left' }}>
+                  <div style={{ color: active ? 'var(--text)' : 'var(--text-soft)', fontWeight: 600 }}>{l.label}{active ? ' ✓' : ''}</div>
+                  <div className="mono muted" style={{ fontSize: 10, maxWidth: 220 }}>{l.description}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+        <div className="mono muted" style={{ fontSize: 10, marginTop: 10 }}>
+          // reshapes the shell live · desktop layout only (mobile stays compact) · add presets in themes/registry.ts
         </div>
       </div>
     </>
