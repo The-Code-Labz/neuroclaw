@@ -5,20 +5,31 @@
 #
 # Usage: sanitize.sh <private_checkout_dir> <output_dir>
 #
+# DEFENSE MODEL (revised after the 2026-07-15 real-tree audit):
+#   1. PRIMARY  = ALLOWLIST gate (fail-closed): only explicitly-reviewed top-level
+#                 entries survive. Anything else is stripped (default) or hard-fails
+#                 the run (STRICT_ALLOWLIST=1). This is what stops the class of bug
+#                 the real-tree dry-run caught 4x: a new/unknown private dir
+#                 (pydantic-agents/, packages/pi-pack/, .gemini/) leaking because a
+#                 denylist never anticipated it.
+#   2. SECONDARY = denylist.txt strip INSIDE allowlisted dirs (stray .pem in src/, etc.)
+#   3. RECONCILE = never regress a public-only security fix (reconcile-markers.txt)
+#
 # Config files (same directory as this script):
-#   denylist.txt          — paths/globs that must never reach the public tree
+#   allowlist.txt         — top-level paths permitted into public (one per line)
+#   denylist.txt          — secondary strip patterns, applied inside allowlisted dirs
 #   reconcile-markers.txt — public security fixes that must never be regressed
 #
 # Env:
-#   PUBLIC_REF_DIR — optional path to a checkout of the public repo's current
-#                    main, used for the reconciliation guard. If unset, the
-#                    reconciliation check is skipped (with a warning) — CI
-#                    should always set this.
+#   STRICT_ALLOWLIST — if "1", hard-fail (exit 4) on any non-allowlisted top-level
+#                      entry instead of silently stripping it. Recommended for CI.
+#   PUBLIC_REF_DIR   — checkout of public main for the reconciliation guard.
 set -euo pipefail
 
 SRC="${1:?private checkout dir required}"
 OUT="${2:?output dir required}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ALLOWLIST_FILE="${SCRIPT_DIR}/allowlist.txt"
 DENYLIST_FILE="${SCRIPT_DIR}/denylist.txt"
 MARKERS_FILE="${SCRIPT_DIR}/reconcile-markers.txt"
 
@@ -31,25 +42,71 @@ mkdir -p "${OUT}"
 #    files — this alone drops most accidental local .env/secret files).
 ( cd "${SRC}" && git ls-files -z ) | rsync -a0 --files-from=- "${SRC}/" "${OUT}/"
 
-# 2. Strip denylisted paths, read from external config (see denylist.txt).
+# 2. PRIMARY DEFENSE — allowlist gate (fail-closed on unreviewed top-level paths).
+if [[ ! -f "${ALLOWLIST_FILE}" ]]; then
+  echo "!! ERROR: allowlist file not found at ${ALLOWLIST_FILE}. Refusing to publish" \
+       "without an explicit allowlist — fail closed." >&2
+  exit 2
+fi
+
+# Load allowlist into an associative set (skip comments/blanks).
+declare -A ALLOWED=()
+while IFS= read -r entry; do
+  [[ -z "${entry}" || "${entry}" == \#* ]] && continue
+  ALLOWED["${entry}"]=1
+done < "${ALLOWLIST_FILE}"
+
+STRIPPED=()
+# Iterate top-level entries (including dotfiles), strip anything not allowlisted.
+shopt -s dotglob nullglob
+for path in "${OUT}"/*; do
+  name="$(basename "${path}")"
+  [[ "${name}" == ".git" ]] && continue
+  if [[ -z "${ALLOWED[${name}]:-}" ]]; then
+    STRIPPED+=("${name}")
+    if [[ "${STRICT_ALLOWLIST:-0}" == "1" ]]; then
+      echo "!! STRICT ALLOWLIST FAIL: top-level '${name}' is not reviewed/allowlisted." \
+           "Refusing to publish. Add it to allowlist.txt (public) or leave it stripped." >&2
+      exit 4
+    fi
+    rm -rf "${path}"
+  fi
+done
+shopt -u dotglob nullglob
+
+if [[ "${#STRIPPED[@]}" -gt 0 ]]; then
+  echo "-- ALLOWLIST: stripped ${#STRIPPED[@]} non-allowlisted top-level entries (review these):"
+  printf '     - %s\n' "${STRIPPED[@]}"
+fi
+
+# 3. SECONDARY — denylist strip INSIDE the surviving allowlisted tree.
 if [[ ! -f "${DENYLIST_FILE}" ]]; then
-  echo "!! ERROR: denylist file not found at ${DENYLIST_FILE}. Refusing to publish" \
-       "without an explicit denylist — this is not something to default silently." >&2
+  echo "!! ERROR: denylist file not found at ${DENYLIST_FILE}." >&2
   exit 2
 fi
 
 while IFS= read -r pattern; do
-  [[ -z "${pattern}" || "${pattern}" == \#* ]] && continue
-  target="${OUT}/${pattern}"
-  find "${OUT}" -path "${target}" -prune -exec rm -rf {} + 2>/dev/null || true
-  rm -rf "${target%/}" 2>/dev/null || true
+  [[ -z "${pattern}" || "${pattern}" == \#* || "${pattern}" == \!* ]] && continue
+  case "${pattern}" in
+    # bare filename/glob (no slash) -> recursive -name match (fixes the ** bug:
+    # find -path never matched **, so key/cert rules were dead)
+    */) # explicit dir path
+        rm -rf "${OUT}/${pattern%/}" 2>/dev/null || true ;;
+    */*) # nested path
+        rm -rf "${OUT}/${pattern}" 2>/dev/null || true ;;
+    .env|.env.*|.env)
+        # env files, but PRESERVE the .example/.sample templates public needs
+        find "${OUT}" -type f \( -name '.env' -o -name '.env.*' \) \
+          ! -name '.env.example' ! -name '.env.sample' -print -delete 2>/dev/null || true ;;
+    *) # bare glob like *.pem, *.key, *_ed25519 -> recursive by NAME
+        find "${OUT}" -type f -name "${pattern}" -print -delete 2>/dev/null || true ;;
+  esac
 done < "${DENYLIST_FILE}"
 
-echo "-- denylist applied. Remaining tree: --"
+echo "-- allowlist + denylist applied. Surviving tree: --"
 find "${OUT}" -type f | sort
 
-# 3. Reconciliation guard: never regress a public-only security fix, read from
-#    external config (see reconcile-markers.txt).
+# 4. Reconciliation guard: never regress a public-only security fix.
 RECONCILE_FAILED=0
 if [[ -n "${PUBLIC_REF_DIR:-}" && -d "${PUBLIC_REF_DIR}" ]]; then
   echo "-- reconciliation check against public baseline: ${PUBLIC_REF_DIR} --"

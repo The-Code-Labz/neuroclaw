@@ -1,17 +1,42 @@
-# denylist.txt — paths that must NEVER appear in the public snapshot.
+# denylist.txt — SECOND-LAYER strip, applied INSIDE allowlisted dirs.
+# NOTE: as of the 2026-07-15 real-tree audit, the PRIMARY defense is now an
+# ALLOWLIST gate in sanitize.sh (fail-closed on any unreviewed top-level path).
+# This denylist is defense-in-depth: it catches secret/key material that slips
+# into an otherwise-allowlisted directory (e.g. a stray .pem committed to src/).
 # One path/glob per line, relative to repo root. Lines starting with # are comments.
-# Edit this file when private-only packages are added — do not bury the list in YAML or bash.
 
-packages/pydantic-agents
-packages/private-internal
+# --- confirmed-private top-level dirs (belt-and-suspenders; the allowlist
+#     already excludes anything not explicitly reviewed, but list the known
+#     private ones explicitly so intent is documented) ---
+pydantic-agents/
+packages/pi-pack/
+.gemini/
+huashu-design/
+infra/
+integrations/
+skills/
+secrets/
+credentials/
+
+# --- secret/env patterns (recursive; KEEP the .env.example template) ---
 .env
 .env.local
 .env.*
-secrets/
-credentials/
-infra/private-only/
-**/*.pem
-**/*.key
-**/*_rsa
-**/*_ed25519
-.claude/skills/private/
+!.env.example
+!.env.sample
+
+# --- key/cert material (recursive; glob-bug fixed in sanitize.sh: uses
+#     `find -name`, NOT `find -path`, because find treats ** literally) ---
+*.pem
+*.key
+*_rsa
+*_ecdsa
+*_ed25519
+*.p12
+*.pfx
+
+# --- REMOVED legacy entries (were silent no-ops) ---
+# packages/pydantic-agents   -> WRONG PATH: real dir is pydantic-agents/ at root
+# packages/private-internal  -> never existed
+# infra/private-only/        -> never existed (whole infra/ now stripped above)
+# **/*.key etc.              -> find -path can't match **, replaced with -name globs

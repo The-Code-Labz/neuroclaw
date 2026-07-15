@@ -1,7 +1,11 @@
 # Sanitized Public-Release Pipeline — Design + Dry-Run Report
 
-Status: **DESIGN ONLY. Not activated. Nothing has been pushed to real origin.**
-Awaiting Asagi's review of the sanitization surface before any live wiring.
+Status: **DESIGN + REAL-TREE AUDIT DONE (2026-07-15). Not activated. Nothing pushed to real origin.**
+The 2026-07-15 audit (see §4b) ran the gates against the ACTUAL private tree,
+caught 4 real leaks the synthetic dry-run missed, and REDESIGNED the primary
+defense from denylist → allowlist (fail-closed). Remaining before activation:
+de-fang 6 triaged fixture false-positives + per-path human review of the
+17 stripped top-level entries. Asagi review: COMPLETE (verdict = flip to allowlist).
 
 ## 1. Objective
 
@@ -87,6 +91,44 @@ remediated, passed. Public `main` was never rewritten — the sanitized
 commit is only ever added on a bot branch, on top of whatever the public
 tip currently is.
 
+## 4b. REAL-TREE AUDIT (2026-07-15) — the proof the synthetic run couldn't give
+
+The synthetic dry-run (§4) validated the *mechanism* but reported "all pass."
+Running the SAME gates against the ACTUAL private tree (gitleaks 8.21.2 installed,
+`sanitize.sh` over the live 1362-tracked-file working tree, read-only on source)
+told a very different story:
+
+| Check | Synthetic said | Real tree said |
+|---|---|---|
+| `pydantic-agents/` (root) | n/a | 🔴 **LEAKED** — denylist path was `packages/pydantic-agents` (wrong); real dir is at ROOT → silent no-op. Entire private sidecar stack (gemini_web_agent, grok_image_agent, github_agent, image_agent…) present in output |
+| `packages/pi-pack/` | n/a | 🔴 **LEAKED** — not in denylist; the listed `packages/private-internal` never existed |
+| `.gemini/skills/` | n/a | 🔴 **LEAKED** — 288 files; denylist only covered `.claude/skills/private/` |
+| root `.env.example` | n/a | 🔴 **OVER-STRIPPED** — `.env.*` glob deleted the template public users need |
+| `**/*.key` / `**/*.pem` globs | "worked" | 🔴 **DEAD** — `find -path` treats `**` literally → matched nothing |
+| gitleaks gate | 0 findings | **6 findings, exit 1** (gate correctly BLOCKS) |
+
+**Asagi's verdict: flip to allowlist.** Every leak was a *new/unknown* top-level
+dir the denylist never anticipated — that failure mode repeats forever. The
+primary defense is now an **ALLOWLIST gate in sanitize.sh** (`allowlist.txt`):
+only explicitly human-reviewed top-level entries survive; everything else is
+stripped (default) or hard-fails with `STRICT_ALLOWLIST=1`. The denylist remains
+as a *second layer* inside allowlisted dirs (stray `.pem` in `src/`), with the
+glob bug fixed (`find -name`, not `-path`) and `.env.example`/`.env.sample`
+explicitly preserved.
+
+**Re-run proof (allowlist gate):** all 4 confirmed leaks stripped, `.env.example`
+preserved, **17 unreviewed top-level entries fail-closed** with a review notice,
+tree reduced 1362 → 900 reviewed files. Fail-closed confirmed.
+
+**Gitleaks triage — 0 live secrets.** All 6 findings are placeholders/fixtures:
+`Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==` (RFC 6455 "the sample nonce"),
+`x-dashboard-token: change-me`, two localhost curl examples, `Bearer wrong-token`
+(an explicit auth-rejection test), and an HMAC **test vector** in
+`tests/broker/run-all.ts:400`. The gate can't tell a fixture from a live key by
+entropy, so it correctly blocks — remediation is to de-fang each (obvious
+placeholder value or an inline `# gitleaks:allow` with justification), NOT to
+blanket-ignore `docs/`/`tests/`.
+
 ## 5. Files in this design
 
 - `github-files/workflows/publish-sanitized.yml` — the Action, lives in the
@@ -107,9 +149,13 @@ tip currently is.
 
 ## 6. Open items before this goes live
 
-1. **Asagi's review of the sanitization surface** — specifically, whether
-   `denylist.txt` is complete against the real private tree (this design
-   only validated the mechanism against synthetic stand-ins).
+1. ~~**Asagi's review of the sanitization surface**~~ ✅ **DONE 2026-07-15** —
+   verdict: flip denylist → allowlist (fail-closed). Real-tree audit run,
+   4 leaks + glob bug + over-strip caught and fixed. See §4b. NEW remaining
+   sub-items: (a) de-fang the 6 fixture false-positives so the gitleaks gate
+   goes green legitimately; (b) per-path human review of the 17 stripped
+   top-level entries (bin, scripts, sql, supabase, .planning, CLAUDE.md, the
+   root *.sh scripts) to promote the truly-public ones into `allowlist.txt`.
 2. **Real reconciliation audit** — confirm whether the 7 public-ahead
    commits should be cherry-picked into private now (recommended: keeps
    private from silently drifting further from public security posture),
