@@ -501,18 +501,26 @@ export const config = {
     };
   },
   get canva() {
-    const clientId     = process.env.CANVA_CLIENT_ID?.trim()     || '';
-    const clientSecret = process.env.CANVA_CLIENT_SECRET?.trim() || '';
+    const clientId       = process.env.CANVA_CLIENT_ID?.trim()          || '';
+    const clientSecret   = process.env.CANVA_CLIENT_SECRET?.trim()      || '';
+    const loopbackClient = process.env.CANVA_LOOPBACK_CLIENT_ID?.trim() || '';
     return {
       // Official Canva MCP (remote, Streamable HTTP) — see canva.dev/docs/mcp.
       // Not env-overridable: Canva publishes exactly one production endpoint.
       mcpUrl: 'https://mcp.canva.com/mcp',
       clientId,
       clientSecret,
-      // A client_id/client_secret pair means the operator ran DCR registration
-      // (or the OAuth /start flow) at least once. It does NOT mean a user has
-      // completed consent yet — that's accessToken presence, checked separately.
+      // A client_id/client_secret pair means SOME DCR client is configured —
+      // does NOT guarantee it was registered against our loopback
+      // redirect_uri (a stale public-host client can sit here from an
+      // earlier attempt). Use loopbackReady to gate the /authorize step.
       configured: !!(clientId && clientSecret),
+      // True only when clientId is the exact client that mcp/canva-oauth.ts
+      // registerDcrClient() registered against CANVA_LOOPBACK_REDIRECT_URI.
+      // Authorize URLs must never be built when this is false — Canva's
+      // /authorize 500s on a client paired with a redirect_uri it never
+      // registered. See mcp/canva-oauth.ts isLoopbackClientRegistered().
+      loopbackReady: !!(clientId && loopbackClient && clientId === loopbackClient),
       hasToken: !!(process.env.CANVA_ACCESS_TOKEN?.trim()),
     };
   },
