@@ -18,6 +18,18 @@ skills/
 secrets/
 credentials/
 
+# --- internal-only docs subdirs (2026-07-15 gate audit: 6/7 gitleaks findings
+#     lived here — these are INTERNAL planning/design docs, not public product
+#     docs. They also carry internal architecture detail beyond the placeholder
+#     fixtures, incl. this pipeline's own design describing the private repo
+#     layout. `docs/` is allowlisted wholesale (top-level), so exclude the
+#     internal subtrees here. KEEP docs/wiki (user docs), docs/api (typedoc),
+#     docs/ops (public update runbook). ---
+docs/design/
+docs/superpowers/
+docs/reports/
+docs/specs/
+
 # --- secret/env patterns (recursive; KEEP the .env.example template) ---
 .env
 .env.local

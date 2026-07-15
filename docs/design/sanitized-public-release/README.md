@@ -1,11 +1,13 @@
 # Sanitized Public-Release Pipeline — Design + Dry-Run Report
 
-Status: **DESIGN + REAL-TREE AUDIT DONE (2026-07-15). Not activated. Nothing pushed to real origin.**
+Status: **DESIGN + REAL-TREE AUDIT DONE, GATE GREEN (2026-07-15). Not activated. Nothing pushed to real origin.**
 The 2026-07-15 audit (see §4b) ran the gates against the ACTUAL private tree,
 caught 4 real leaks the synthetic dry-run missed, and REDESIGNED the primary
-defense from denylist → allowlist (fail-closed). Remaining before activation:
-de-fang 6 triaged fixture false-positives + per-path human review of the
-17 stripped top-level entries. Asagi review: COMPLETE (verdict = flip to allowlist).
+defense from denylist → allowlist (fail-closed). Follow-up (§4c): gitleaks gate
+is now **GREEN (0 findings, proven)** and the 17 stripped top-level entries have
+been reviewed (tiered recommendation in §4c). Remaining before activation:
+human confirm of the per-path promotions + items 2-5 in §6 (reconcile audit,
+push-token scope, branch protection, first dry_run). Asagi review: COMPLETE.
 
 ## 1. Objective
 
@@ -120,6 +122,41 @@ explicitly preserved.
 preserved, **17 unreviewed top-level entries fail-closed** with a review notice,
 tree reduced 1362 → 900 reviewed files. Fail-closed confirmed.
 
+## 4c. GATE GREEN + per-path review (2026-07-15, follow-up)
+
+Re-ran the full pipeline (gitleaks 8.21.2) against the current tree — **7 findings
+this pass** (tree moved: Venice/theme merges landed). The distribution was the real
+finding: **6 of 7 lived in `docs/design/` + `docs/superpowers/`** — INTERNAL
+planning/design docs, not public product docs (one is literally *this* pipeline's
+own design, which describes the private repo layout). De-fanging placeholder
+fixtures inside docs that shouldn't ship was the wrong fix.
+
+**Resolution — two changes, gate now GREEN (0 findings, proven):**
+1. `denylist.txt` now excludes internal docs subtrees `docs/design/`,
+   `docs/superpowers/`, `docs/reports/`, `docs/specs/` (keeps `docs/wiki` user
+   docs, `docs/api` typedoc, `docs/ops` public runbook). This auto-resolved 6/7.
+   Output 901 → 771 files; surviving `docs/` subdirs = api, ops, wiki only.
+2. `tests/broker/run-all.ts:400` — the deterministic HMAC test vector (needs a
+   fixed value for a stable signature assertion) got an inline
+   `// gitleaks:allow` with justification (the sanctioned mechanism per
+   gitleaks.toml — the value CAN'T be placeholdered without breaking the test).
+
+**Per-path review of the 17 stripped top-level entries.** All candidate-public
+entries were gate-scanned (gitleaks) and grepped for internal-host refs
+(NetBird 100.x, private domains, render-node) — **0 secrets, 0 host refs**. So the
+call is content-appropriateness, not secrets:
+
+| Recommendation | Entries | Rationale |
+|---|---|---|
+| **PROMOTE (include)** | `setup.sh`, `update.sh`, `docker-start-all.sh`, `sql`, `supabase`, `bin` | product-essential; the install/update scripts are exactly what public end-users need (update.sh pairs with the self-update feature); clean of secrets + host refs |
+| **KEEP STRIPPED (exclude)** | `.gemini`, `pydantic-agents`, `packages`, `huashu-design`, `infra`, `.planning`, `skills`, `skills-lock.json` | private sidecar stacks / internal infra / internal specs |
+| **EXCLUDE (license)** | `integrations` | vendors AGPLv3 OpenMontage tree — bundling into the public MIT/product repo creates copyleft obligations; keep out |
+| **USER DECISION** | `CLAUDE.md`, `scripts` (48 files) | CLAUDE.md = internal agent operating instructions (leans exclude); `scripts/` is a mixed bag of dev-helpers + ops — needs a sub-file pass before wholesale include |
+
+Promotion into `allowlist.txt` is deliberately NOT auto-applied — per design, a
+human confirms each path. The recommendation above is the reviewed input to that
+decision.
+
 **Gitleaks triage — 0 live secrets.** All 6 findings are placeholders/fixtures:
 `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==` (RFC 6455 "the sample nonce"),
 `x-dashboard-token: change-me`, two localhost curl examples, `Bearer wrong-token`
@@ -151,11 +188,15 @@ blanket-ignore `docs/`/`tests/`.
 
 1. ~~**Asagi's review of the sanitization surface**~~ ✅ **DONE 2026-07-15** —
    verdict: flip denylist → allowlist (fail-closed). Real-tree audit run,
-   4 leaks + glob bug + over-strip caught and fixed. See §4b. NEW remaining
-   sub-items: (a) de-fang the 6 fixture false-positives so the gitleaks gate
-   goes green legitimately; (b) per-path human review of the 17 stripped
-   top-level entries (bin, scripts, sql, supabase, .planning, CLAUDE.md, the
-   root *.sh scripts) to promote the truly-public ones into `allowlist.txt`.
+   4 leaks + glob bug + over-strip caught and fixed. See §4b.
+   (a) ✅ **DONE 2026-07-15** — gate now GREEN (0 findings, proven). 6/7 findings
+       resolved by excluding internal docs subtrees; the 1 genuinely-public
+       finding (test HMAC vector) de-fanged with inline gitleaks:allow. See §4c.
+   (b) ✅ **REVIEWED 2026-07-15** — all 17 gate-scanned + host-ref-grepped
+       (0 secrets). Tiered recommendation in §4c: promote 6 product-essential
+       entries, keep 8 private stripped, exclude `integrations` (AGPL), and
+       `CLAUDE.md`/`scripts` are user decisions. Promotion NOT auto-applied —
+       awaiting human confirm per design.
 2. **Real reconciliation audit** — confirm whether the 7 public-ahead
    commits should be cherry-picked into private now (recommended: keeps
    private from silently drifting further from public security posture),

@@ -397,7 +397,7 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
     // the whole Hono stack. The internal helper isn't exported, so we
     // re-implement the contract here and assert it's stable.
     const crypto2 = await import('node:crypto');
-    const secret = 'cf2b9e9a311054ace6642d455edada3c667d500a4b0ecf79b70e9061808e1c66';
+    const secret = 'cf2b9e9a311054ace6642d455edada3c667d500a4b0ecf79b70e9061808e1c66'; // gitleaks:allow — deterministic HMAC test vector (not a live credential); required fixed for a stable signature assertion
     const body = '{"event":"test","timestamp":1778874948494}';
     const hex = crypto2.createHmac('sha256', secret).update(body).digest('hex');
 
