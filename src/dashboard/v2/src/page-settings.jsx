@@ -1017,6 +1017,112 @@ const CanvaConnectCard = () => {
 };
 
 /* ── MCP Tab ────────────────────────────────────────────────────────────── */
+const SystemUpdateCard = () => {
+  const [chk, setChk] = React.useState(null);
+  const [busy, setBusy] = React.useState(null);
+  const [log, setLog] = React.useState([]);
+  const [err, setErr] = React.useState(null);
+
+  const check = async () => {
+    setBusy('check'); setErr(null); setLog([]);
+    try {
+      const res = await window.NC_API.get('/api/system/update/check');
+      setChk(res);
+      if (res.error) setErr(res.error);
+    } catch (e) { setErr(e.message); } finally { setBusy(null); }
+  };
+
+  const doUpdate = async () => {
+    if (!chk?.nonce) return;
+    if (!window.confirm(`Update ${(chk.current || '').slice(0, 8)} → latest (${chk.behind} commit${chk.behind === 1 ? '' : 's'}) and restart the server?`)) return;
+    setBusy('update'); setErr(null); setLog([]);
+    const tok = window.NC_API.token;
+    const url = tok ? `/api/system/update?token=${encodeURIComponent(tok)}` : '/api/system/update';
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: `Bearer ${tok}` } : {}) },
+        body: JSON.stringify({ nonce: chk.nonce }),
+      });
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n'); buf = parts.pop();
+        for (const p of parts) {
+          const ev = (/event:\s*(\S+)/.exec(p) || [])[1];
+          const dm = (/data:\s*([\s\S]+)/.exec(p) || [])[1];
+          let d = {}; try { d = JSON.parse(dm); } catch { /* keep {} */ }
+          if (ev === 'progress') setLog(x => [...x, `${d.phase}: ${d.message}`].slice(-14));
+          else if (ev === 'result') setLog(x => [...x, `→ ${d.status}: ${d.message}`]);
+          else if (ev === 'restarting') setLog(x => [...x, '↻ restarting…']);
+          else if (ev === 'error') setErr(d.message);
+        }
+      }
+    } catch {
+      // The server exits mid-stream on a successful update — a dropped
+      // connection here is expected, not a failure.
+      setLog(x => [...x, '↻ server restarting (connection closed)']);
+    } finally {
+      setBusy(null);
+      setTimeout(check, 10000); // re-check once it's back up
+    }
+  };
+
+  const disabled = chk && chk.enabled === false;
+  const upToDate = chk && chk.ok && chk.upToDate;
+  const available = chk && chk.ok && !chk.upToDate && chk.behind > 0;
+
+  return (
+    <div className="nc-panel" style={{ padding: 16, marginBottom: 20, border: '1px solid var(--line-soft)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
+            System Update
+            {disabled && <span className="tag" style={{ fontSize: 8, color: 'var(--muted)' }}>DISABLED</span>}
+            {upToDate && <span className="tag" style={{ fontSize: 8, color: 'var(--accent-2)', borderColor: 'var(--accent-2)' }}>UP TO DATE</span>}
+            {available && <span className="tag amber" style={{ fontSize: 8 }}>{chk.behind} BEHIND</span>}
+          </div>
+          <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>
+            {disabled
+              ? 'Self-update is disabled — set UPDATE_ENABLED=true in .env and restart to enable.'
+              : chk
+                ? `${chk.remote}/${chk.branch} · current ${(chk.current || '').slice(0, 8)}${chk.dirty ? ' · ⚠ uncommitted tracked changes' : ''}`
+                : 'Pull the latest release from GitHub, rebuild, and restart — with automatic rollback.'}
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <button className="nc-btn" disabled={!!busy} onClick={check}>
+            {busy === 'check' ? 'Checking…' : 'Check for updates'}
+          </button>
+          {available && (
+            <button className="nc-btn" style={{ borderColor: 'var(--accent)', color: 'var(--accent)' }} disabled={!!busy} onClick={doUpdate}>
+              {busy === 'update' ? 'Updating…' : 'Update & restart'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {available && chk.commits?.length > 0 && (
+        <div className="mono" style={{ fontSize: 10, marginTop: 10, maxHeight: 120, overflow: 'auto', opacity: 0.85 }}>
+          {chk.commits.slice(0, 12).map((c, i) => (
+            <div key={i}><span style={{ color: 'var(--accent)' }}>{c.sha}</span> {c.subject}</div>
+          ))}
+        </div>
+      )}
+      {log.length > 0 && (
+        <div className="mono" style={{ fontSize: 10, marginTop: 10, maxHeight: 160, overflow: 'auto', color: 'var(--accent-2)' }}>
+          {log.map((l, i) => <div key={i}>{l}</div>)}
+        </div>
+      )}
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginTop: 8 }}>// {err}</div>}
+    </div>
+  );
+};
+
 const McpTab = () => {
   const KEYS = ['NEUROVAULT_MCP_URL','NEUROVAULT_DEFAULT_VAULT','RESEARCHLM_MCP_URL','RESEARCHLM_SEARCH_TOOL','INSIGHTSLM_MCP_URL','INSIGHTSLM_SEARCH_TOOL'];
   const { values, set, dirty, save, saving, saved, err, loading } = useEnvConfig(KEYS);
@@ -1044,6 +1150,7 @@ const McpTab = () => {
 
   return (
     <>
+      <SystemUpdateCard/>
       <CanvaConnectCard/>
       {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
       <SecretRow envKey="NEUROVAULT_MCP_URL" label="NeuroVault URL" hint="NEUROVAULT_MCP_URL — WebSocket URL of the vault server"/>
