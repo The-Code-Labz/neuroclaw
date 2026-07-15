@@ -941,25 +941,35 @@ const ProvidersTab = () => {
 /* ── Canva Connect Card (Settings → MCP tab) ─────────────────────────────
  * Drives the existing Canva OAuth 2.1 + PKCE backend (mcp/canva-oauth.ts +
  * routes.ts /api/oauth/canva/*) — presentation + wiring only, no OAuth/PKCE/
- * token-storage logic lives here. register-dcr persists the DCR client
- * creds to the broker AND live process.env itself (single authoritative
- * write path — see mcp/canva-oauth.ts), so this card just re-polls status
- * after registering; it never writes secrets directly. That also means
- * config.canva.configured flips true in the same request — no restart step
- * between Register and Connect. pendingRestart only appears as a fallback
- * for creds landed out-of-band (e.g. via the Live .env tab).
+ * token-storage logic lives here.
  *
- * Connect/Reconnect are real <a href> elements pointing at
- * /api/oauth/canva/start rather than a window.open() popup — popup blockers
- * can silently eat window.open, but a genuine anchor click is a same-tab
- * user-gesture navigation they can't intercept. The status card polls on
- * window focus, so a same-tab consent round trip + browser Back returns
- * cleanly to "Connected". */
+ * PATH A (loopback + manual code paste), reworked 2026-07-15: Canva's
+ * /authorize step rejects any non-loopback redirect_uri host outright, so
+ * there is no way for Canva to ever redirect back to a real dashboard route.
+ * Instead the redirect_uri is a fixed http://127.0.0.1/callback that nothing
+ * listens on — after the operator signs in + consents, their browser tries
+ * to load it and fails ("can't connect"), but the address bar still holds
+ * ?code=&state=. The operator copies that URL and pastes it into the field
+ * below; onExchange() POSTs it to /api/oauth/canva/exchange, which parses,
+ * validates state, and exchanges it server-side. No polling/focus-listener
+ * needed anymore (that was for the old same-tab-return flow) — status only
+ * changes in response to an explicit action here, so we just re-fetch it
+ * after each one. The authorize link opens in a NEW TAB (not window.open()
+ * — a genuine <a target="_blank"> click is a user gesture, popup blockers
+ * don't touch it) so the Settings tab stays put for the paste step.
+ *
+ * register-dcr persists the DCR client creds to the broker AND live
+ * process.env itself (single authoritative write path — see
+ * mcp/canva-oauth.ts), so this card just re-polls status after registering;
+ * it never writes secrets directly. config.canva.configured flips true in
+ * the same request — no restart step between Register and Connect.
+ * pendingRestart only appears as a fallback for creds landed out-of-band
+ * (e.g. via the Live .env tab). */
 const CanvaConnectCard = () => {
   const [status, setStatus]   = React.useState(null); // { configured, hasToken, pendingRestart, serverStatus, toolsCount }
   const [loading, setLoading] = React.useState(true);
-  const [busy, setBusy]       = React.useState(null);  // 'register' | 'restart' | null
-  const [pending, setPending] = React.useState(false); // waiting for consent to complete
+  const [busy, setBusy]       = React.useState(null);  // 'register' | 'restart' | 'exchange' | null
+  const [pasted, setPasted]   = React.useState('');
   const [err, setErr]         = React.useState(null);
 
   const refreshStatus = React.useCallback(async () => {
@@ -967,30 +977,12 @@ const CanvaConnectCard = () => {
       const res = await window.NC_API.get('/api/oauth/canva/status');
       if (res?.error) throw new Error(res.error);
       setStatus(res);
-      if (res?.hasToken) setPending(false);
       return res;
     } catch (e) { setErr(e.message); return null; }
     finally { setLoading(false); }
   }, []);
 
   React.useEffect(() => { refreshStatus(); }, [refreshStatus]);
-
-  // While waiting for the operator to finish Canva's consent screen, poll +
-  // re-check on window focus (and on bfcache/back-forward restores) so this
-  // card flips to "Connected" without a manual reload. Bounded to 5 minutes.
-  React.useEffect(() => {
-    if (!pending) return;
-    const iv = setInterval(refreshStatus, 3000);
-    const onFocus = () => refreshStatus();
-    window.addEventListener('focus', onFocus);
-    window.addEventListener('pageshow', onFocus);
-    const stop = setTimeout(() => setPending(false), 5 * 60_000);
-    return () => {
-      clearInterval(iv); clearTimeout(stop);
-      window.removeEventListener('focus', onFocus);
-      window.removeEventListener('pageshow', onFocus);
-    };
-  }, [pending, refreshStatus]);
 
   const authorizeHref = React.useMemo(() => {
     const path = '/api/oauth/canva/start';
@@ -1016,11 +1008,25 @@ const CanvaConnectCard = () => {
     finally { setBusy(null); }
   };
 
+  const exchange = async () => {
+    const value = pasted.trim();
+    if (!value) { setErr('Paste the redirected URL (or its code=...&state=... query string) first.'); return; }
+    setBusy('exchange'); setErr(null);
+    try {
+      const res = await window.NC_API.post('/api/oauth/canva/exchange', { pasted: value });
+      if (!res?.ok) throw new Error(res?.error || 'Exchange failed');
+      setPasted('');
+      await refreshStatus();
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(null); }
+  };
+
   if (loading) return <div className="mono muted" style={{ fontSize: 11, marginBottom: 20 }}>// checking Canva connection…</div>;
 
   const connected = !!status?.hasToken;
   const configured = !!status?.configured;
   const pendingRestart = !!status?.pendingRestart;
+  const awaitingPaste = configured && !pendingRestart && !connected;
 
   return (
     <div className="nc-panel" style={{ padding: 16, marginBottom: 20, border: '1px solid var(--line-soft)' }}>
@@ -1042,7 +1048,7 @@ const CanvaConnectCard = () => {
               : pendingRestart
                 ? 'DCR client saved out-of-band — restart the server to load it before connecting'
                 : configured
-                  ? 'App registered — click Connect to grant per-user consent'
+                  ? 'App registered — sign in on Canva, then paste the redirected URL back here'
                   : 'One-time DCR self-registration required before the consent screen can be shown'}
           </div>
         </div>
@@ -1059,15 +1065,17 @@ const CanvaConnectCard = () => {
               {busy === 'restart' ? 'restarting…' : 'Restart Server to Apply'}
             </button>
           )}
-          {configured && !pendingRestart && !connected && (
-            <a className="nc-btn primary" href={authorizeHref} onClick={() => { setErr(null); setPending(true); }}>
-              {pending ? 'Waiting for consent…' : 'Connect Canva'}
+          {awaitingPaste && (
+            <a className="nc-btn primary" href={authorizeHref} target="_blank" rel="noopener noreferrer"
+              onClick={() => setErr(null)}>
+              1. Sign in on Canva ↗
             </a>
           )}
           {connected && (
-            <a className="nc-btn ghost" href={authorizeHref} onClick={() => { setErr(null); setPending(true); }}
+            <a className="nc-btn ghost" href={authorizeHref} target="_blank" rel="noopener noreferrer"
+              onClick={() => setErr(null)}
               title="Re-run consent, e.g. after a scope change">
-              Reconnect
+              Reconnect ↗
             </a>
           )}
           <button className="nc-btn ghost" style={{ padding: 6 }} onClick={refreshStatus} title="Refresh status">
@@ -1076,12 +1084,31 @@ const CanvaConnectCard = () => {
         </div>
       </div>
 
-      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 10, marginTop: 10 }}>// {err}</div>}
-      {pending && !connected && (
-        <div className="mono muted" style={{ fontSize: 10, marginTop: 10 }}>
-          // complete the consent screen, then return here (back button) — this updates automatically once it's done
+      {awaitingPaste && (
+        <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--line-soft)' }}>
+          <div className="mono muted" style={{ fontSize: 10, marginBottom: 6 }}>
+            // "Sign in on Canva" opens a new tab — approve the consent screen there. It'll then try to
+            // load a 127.0.0.1 address and fail to connect; that's expected. Copy the FULL url from
+            // that tab's address bar and paste it below.
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              type="text"
+              className="nc-input mono"
+              style={{ flex: '1 1 320px', fontSize: 11 }}
+              placeholder="http://127.0.0.1:.../callback?code=...&state=..."
+              value={pasted}
+              onChange={(e) => setPasted(e.target.value)}
+              disabled={busy === 'exchange'}
+            />
+            <button className="nc-btn primary" disabled={busy === 'exchange' || !pasted.trim()} onClick={exchange}>
+              {busy === 'exchange' ? 'connecting…' : '2. Complete Connection'}
+            </button>
+          </div>
         </div>
       )}
+
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 10, marginTop: 10 }}>// {err}</div>}
     </div>
   );
 };

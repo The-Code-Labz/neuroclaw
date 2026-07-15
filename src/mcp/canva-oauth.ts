@@ -15,6 +15,28 @@
  *                 but we register confidential (client_secret_basic) via DCR
  *                 and still layer PKCE for defense in depth).
  *
+ * REDIRECT URI — Path A (loopback + manual code paste), confirmed 2026-07-15:
+ * Canva's /authorize step REJECTS any non-loopback redirect_uri host with
+ * HTTP 400 "Invalid redirect URI. It must be from an allowed host." — this is
+ * RFC-8252 native-app behavior (DCR is open registration, so Canva restricts
+ * it to loopback/localhost to prevent open-redirect abuse). Verified live:
+ * an https://<our-public-domain>/... redirect_uri → 400 at /authorize; a
+ * http://127.0.0.1:<port>/callback redirect_uri → 302 straight through to
+ * Canva login. Port MISMATCH between the registered redirect_uri and the one
+ * sent at /authorize was tolerated in testing (RFC-8252 loopback semantics —
+ * Canva appears to match host+path, not port) but we always send the exact
+ * same CANVA_LOOPBACK_REDIRECT_URI both at DCR-register time and at
+ * /authorize time to stay on the documented-safe path regardless.
+ *
+ * Nothing actually listens on that loopback port — Path A does not run a
+ * local HTTP server. The operator's OWN browser is redirected there after
+ * consent, fails to connect (expected — there's nothing to connect to), and
+ * the operator copies the failed URL (which still carries ?code=&state= in
+ * the address bar) and pastes it into the Connect card. See
+ * completeAuthorize() below, invoked from the new
+ * POST /api/oauth/canva/exchange route (routes.ts) instead of a server-side
+ * GET callback.
+ *
  * Credential handling: client_id/client_secret and the live access/refresh
  * tokens are broker secrets (see broker/bootstrap.ts SECRET_REGISTRY:
  * CANVA_CLIENT_ID, CANVA_CLIENT_SECRET, CANVA_ACCESS_TOKEN, CANVA_REFRESH_TOKEN,
@@ -23,7 +45,6 @@
  * broker stays the source of truth across restarts.
  */
 import crypto from 'crypto';
-import { config } from '../config';
 import { getStorage } from '../broker/storage';
 import { logger } from '../utils/logger';
 import { getMcpServerByName, updateMcpServer, createMcpServer } from '../db';
@@ -34,6 +55,12 @@ export const CANVA_MCP_URL      = `${CANVA_AUTH_BASE}/mcp`;
 export const CANVA_AUTHORIZE_URL = `${CANVA_AUTH_BASE}/authorize`;
 export const CANVA_TOKEN_URL     = `${CANVA_AUTH_BASE}/token`;
 export const CANVA_REGISTER_URL  = `${CANVA_AUTH_BASE}/register`;
+
+// Fixed loopback redirect_uri for Path A — see module header. Not derived
+// from config.dashboard.publicUrl anymore (that was the rejected public-HTTPS
+// strategy). Port is arbitrary (nothing listens on it) but held constant so
+// the DCR-registered URI and the /authorize URI always match exactly.
+export const CANVA_LOOPBACK_REDIRECT_URI = 'http://127.0.0.1:51820/callback';
 
 // Scopes needed for the generative surface this integration targets:
 // create-design (design:content:write), search-brand-templates + apply
@@ -82,7 +109,7 @@ export function getCanvaOAuthConfig(): CanvaOAuthConfig | null {
   return {
     clientId,
     clientSecret,
-    redirectUri: `${config.dashboard.publicUrl}/api/oauth/canva/callback`,
+    redirectUri: CANVA_LOOPBACK_REDIRECT_URI,
   };
 }
 
@@ -215,7 +242,12 @@ async function syncMcpServerRow(accessToken: string): Promise<void> {
 }
 
 /** Exchange an authorization code for tokens, validating `state` against the
- *  in-memory PKCE record from startAuthorize(). Called by the callback route. */
+ *  in-memory PKCE record from startAuthorize(). Called from the operator-
+ *  facing POST /api/oauth/canva/exchange route (routes.ts) with the code and
+ *  state the operator pasted in from the failed loopback redirect — see
+ *  module header (Path A). `state` is deleted from `pending` on lookup
+ *  whether or not the exchange below succeeds, so a stale/replayed state can
+ *  never be reused. */
 export async function completeAuthorize(code: string, state: string): Promise<{ ok: true } | { ok: false; error: string }> {
   sweepPending();
   const oauth = getCanvaOAuthConfig();
