@@ -32,11 +32,18 @@ typedoc.json
 # --- CI the public repo needs (review workflows for internal hosts first) ---
 .github
 
+# --- install / update / deploy scripts end-users need (reviewed 2026-07-15:
+#     gate-scanned 0 secrets, grepped 0 internal-host/NetBird refs) ---
+setup.sh
+update.sh
+docker-start-all.sh
+bin
+
+# --- database schema the product needs (gate-scanned 0 secrets 2026-07-15) ---
+sql
+supabase
+
 # --- NOT YET ALLOWLISTED (excluded until reviewed) ---
-# bin            -> review for hardcoded internal paths
-# scripts        -> deploy/ops scripts often hardcode internal hosts
-# sql            -> check for seed data / real values
-# supabase       -> migrations ok, seed/config may leak prod table names
 # .planning      -> internal specs, may carry internal detail
-# CLAUDE.md      -> internal agent operating instructions (decide public vs not)
-# setup.sh update.sh docker-start-all.sh -> review for internal hosts
+# CLAUDE.md      -> internal agent operating instructions (HELD: user decision pending)
+# scripts        -> 48-file dev/ops mix; needs per-file pass before wholesale include

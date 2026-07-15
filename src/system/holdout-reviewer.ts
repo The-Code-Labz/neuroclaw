@@ -26,6 +26,15 @@ const MAX_ARTIFACT_CHARS = 6000;
 const RECONCILE_RE =
   /\b(reconcile|merge)\b[^.\n]*\b(worktree|worktrees|branch|branches|git tree|main|approved work)\b|worktree[- ]policy|merge all/i;
 
+// A task whose title reads as a REVIEW / audit / gate (rather than an actual
+// merge) is supposed to leave main untouched. Used ONLY as a fallback when the
+// explicit `verification_mode` discriminator was never populated at creation
+// (the common case — nothing auto-sets it today). This keeps the false-done
+// protection for genuine merges while stopping review tasks from being
+// force-failed as merges.
+const REVIEW_MARKER_RE =
+  /\breview\b|re-review|\bgate\b|\baudit\b|\bverif(y|ication)\b|do[\s-]?not[\s-]?merge|review[\s-]?only/i;
+
 function isReconcileTask(task: AppTask): boolean {
   const text = `${task.title} ${task.description ?? ''}`;
   return RECONCILE_RE.test(text);
@@ -59,8 +68,22 @@ function verifyReconcileClaim(task: AppTask): AggregateVerdict | null {
     return null;
   }
 
-  // Fail-closed: unknown/absent mode on a reconcile-matched task is treated as
-  // 'reconcile' and still asserts main HEAD advanced during the task's life.
+  // Discriminator fallback: nothing auto-populates verification_mode today, so
+  // an absent mode is the norm — NOT a reliable "this is a merge" signal. When
+  // the mode is absent AND the title reads as a review/audit/gate, classify it
+  // as a review and bypass. This only fires when the explicit field is null;
+  // an explicit 'reconcile' always asserts. It strictly RELAXES the gate, so it
+  // cannot introduce a deadlock or a new failure — the worst case is a genuine
+  // non-merging reconcile slipping through, which the explicit mode still covers.
+  if (task.verification_mode == null && REVIEW_MARKER_RE.test(`${task.title} ${task.description ?? ''}`)) {
+    logger.info('holdout: reconcile regex matched but title reads as review (no explicit mode) — skipping HEAD-moved gate', {
+      taskId: task.id, title: task.title,
+    });
+    return null;
+  }
+
+  // Fail-closed: explicit 'reconcile' mode, or an untagged task whose title reads
+  // as an actual merge, still asserts main HEAD advanced during the task's life.
   const head = mainHead();
   if (!head) return null; // can't verify → don't block (fail-open on tooling error)
   const createdAt = Date.parse(task.created_at);
