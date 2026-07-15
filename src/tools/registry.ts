@@ -1741,10 +1741,11 @@ Requires SHARED_FAL_API_KEY in the broker.`,
       if (operation === 'edit') {
         const resolved = await resolveImageInput(args.input_image!, ctx, 'public-url');
         if (!resolved.ok) return { ok: false, error: resolved.error };
-        // Field name is model-dependent: kontext-family models take a single
-        // `image_url`; nano-banana/seedream/flux-2/gpt-image-1 edit models take
-        // an `image_urls` array. Default to the array form (majority pattern).
-        const singularField = /kontext|qwen-image-edit/i.test(model);
+        // Field name is model-dependent: kontext-family, flux fill, and the
+        // legacy flux/dev image-to-image endpoints take a single `image_url`;
+        // nano-banana/seedream/flux-2/gpt-image edit models take an `image_urls`
+        // array. Default to the array form (majority pattern).
+        const singularField = /kontext|qwen-image-edit|\/v1\/fill|dev\/image-to-image/i.test(model);
         if (singularField) input.image_url = resolved.value;
         else input.image_urls = [resolved.value];
       }
