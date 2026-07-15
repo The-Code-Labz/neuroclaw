@@ -86,9 +86,16 @@ export function getCanvaOAuthConfig(): CanvaOAuthConfig | null {
   };
 }
 
-/** DCR self-registration against Canva's /register endpoint. Confirmed live
- *  2026-07-14 — no waitlist approval required for this path (that waitlist
- *  gates something else, likely public-directory listing / CIMD featuring).
+/** DCR self-registration against Canva's /register endpoint, followed by an
+ *  immediate persist of the returned client_id/secret to the broker AND the
+ *  live process.env — this is the single authoritative write path (the
+ *  Settings card no longer POSTs the creds separately via the generic broker
+ *  admin endpoints). Mirrors persistTokens()'s "broker is source of truth,
+ *  process.env is the hot cache" pattern below, so config.canva.configured
+ *  flips true within this same request and the operator goes straight from
+ *  Register to Connect with no restart. Confirmed live 2026-07-14 — no
+ *  waitlist approval required for this path (that waitlist gates something
+ *  else, likely public-directory listing / CIMD featuring).
  *  Returns null on failure; caller decides whether to surface to the operator. */
 export async function registerDcrClient(redirectUri: string, clientName = 'NeuroClaw'): Promise<{ clientId: string; clientSecret: string } | null> {
   try {
@@ -106,7 +113,17 @@ export async function registerDcrClient(redirectUri: string, clientName = 'Neuro
       return null;
     }
     const data = await res.json() as { client_id: string; client_secret: string };
-    return { clientId: data.client_id, clientSecret: data.client_secret };
+    const clientId = data.client_id;
+    const clientSecret = data.client_secret;
+
+    const storage = getStorage();
+    await writeSecret(storage, 'CANVA_CLIENT_ID', clientId);
+    await writeSecret(storage, 'CANVA_CLIENT_SECRET', clientSecret);
+    process.env.CANVA_CLIENT_ID = clientId;
+    process.env.CANVA_CLIENT_SECRET = clientSecret;
+    logger.info('canva-oauth: DCR client registered and persisted to broker');
+
+    return { clientId, clientSecret };
   } catch (err) {
     logger.warn('canva-oauth: DCR registration errored', { err: (err as Error).message });
     return null;

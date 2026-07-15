@@ -5138,13 +5138,16 @@ except Exception as e:
   // can kick off a consent flow). See mcp/canva-oauth.ts for the full flow. ─
   app.get('/api/oauth/canva/status', async (c) => {
     // Additive read-only enrichment for the Settings "Connect Canva" button —
-    // surfaces the registered tool count once the mcp_servers row exists, and
-    // whether register-dcr already persisted client creds to the broker but
-    // process.env hasn't picked them up yet (env is only re-hydrated from the
-    // broker at boot — see broker/bootstrap.ts resolveAllSecretsFromBroker),
-    // so the UI can tell the operator a restart is needed instead of just
-    // silently failing the next /start call. Does not touch OAuth/PKCE/token
-    // exchange logic — read-only.
+    // surfaces the registered tool count once the mcp_servers row exists.
+    // register-dcr now injects CANVA_CLIENT_ID/SECRET into process.env the
+    // moment it persists them to the broker (see mcp/canva-oauth.ts), so
+    // config.canva.configured flips true immediately and pendingRestart
+    // should stay false on that path. It's kept as a fallback ONLY for
+    // creds landed out-of-band (e.g. pasted directly into the Live .env /
+    // Secrets tab, which does not hot-inject process.env) — env is otherwise
+    // only re-hydrated from the broker at boot (broker/bootstrap.ts
+    // resolveAllSecretsFromBroker). Does not touch OAuth/PKCE/token exchange
+    // logic — read-only.
     const { getMcpServerByName, parseMcpToolsCache } = await import('../db');
     const { getStorage } = await import('../broker/storage');
     const row = getMcpServerByName('canva');
@@ -5171,11 +5174,11 @@ except Exception as e:
 
   app.post('/api/oauth/canva/register-dcr', async (c) => {
     // One-time convenience: self-register a DCR client against Canva's own
-    // /register endpoint using OUR real public callback URL, then the
-    // operator still has to persist the returned client_id/secret to the
-    // broker (CANVA_CLIENT_ID / CANVA_CLIENT_SECRET) — this route does NOT
-    // write secrets itself, it only performs the registration call and
-    // returns the credentials for the operator to store deliberately.
+    // /register endpoint using OUR real public callback URL. registerDcrClient
+    // persists the returned client_id/secret to the broker AND live
+    // process.env itself (single authoritative write path — see
+    // mcp/canva-oauth.ts) so config.canva.configured flips true before this
+    // response even returns; no separate frontend persist step, no restart.
     const { registerDcrClient } = await import('../mcp/canva-oauth');
     const redirectUri = `${config.dashboard.publicUrl}/api/oauth/canva/callback`;
     // This route (dashboard-token gated) returns a fresh client_secret in the
