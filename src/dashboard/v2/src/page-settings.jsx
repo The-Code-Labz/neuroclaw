@@ -866,6 +866,156 @@ const ProvidersTab = () => {
   );
 };
 
+/* ── Canva Connect Card (Settings → MCP tab) ─────────────────────────────
+ * Drives the existing Canva OAuth 2.1 + PKCE backend (mcp/canva-oauth.ts +
+ * routes.ts /api/oauth/canva/*) — presentation + wiring only, no OAuth/PKCE/
+ * token-storage logic lives here. register-dcr doesn't persist client creds
+ * itself (by design — see routes.ts comment), so this card persists the
+ * returned client_id/secret via the existing generic broker admin endpoints
+ * (/api/broker/admin/create|update), same as the Live .env tab would. */
+const CanvaConnectCard = () => {
+  const [status, setStatus]   = React.useState(null); // { configured, hasToken, pendingRestart, serverStatus, toolsCount }
+  const [loading, setLoading] = React.useState(true);
+  const [busy, setBusy]       = React.useState(null);  // 'register' | 'restart' | null
+  const [pending, setPending] = React.useState(false); // waiting for consent tab to complete
+  const [err, setErr]         = React.useState(null);
+
+  const refreshStatus = React.useCallback(async () => {
+    try {
+      const res = await window.NC_API.get('/api/oauth/canva/status');
+      if (res?.error) throw new Error(res.error);
+      setStatus(res);
+      if (res?.hasToken) setPending(false);
+      return res;
+    } catch (e) { setErr(e.message); return null; }
+    finally { setLoading(false); }
+  }, []);
+
+  React.useEffect(() => { refreshStatus(); }, [refreshStatus]);
+
+  // While waiting for the operator to finish Canva's consent screen in the
+  // other tab, poll + re-check on window focus so this card flips to
+  // "Connected" without a manual reload. Bounded to 5 minutes.
+  React.useEffect(() => {
+    if (!pending) return;
+    const iv = setInterval(refreshStatus, 3000);
+    const onFocus = () => refreshStatus();
+    window.addEventListener('focus', onFocus);
+    const stop = setTimeout(() => setPending(false), 5 * 60_000);
+    return () => { clearInterval(iv); clearTimeout(stop); window.removeEventListener('focus', onFocus); };
+  }, [pending, refreshStatus]);
+
+  const openTab = (path) => {
+    const url = window.NC_API.token ? `${path}?token=${encodeURIComponent(window.NC_API.token)}` : path;
+    window.open(url, '_blank', 'noopener');
+  };
+
+  // Idempotent secret write — create, fall back to update if it already exists.
+  const upsertSecret = async (name, value) => {
+    try {
+      await window.NC_API.post('/api/broker/admin/create', {
+        name, value, tags: ['canva', 'oauth'],
+        notes: 'Canva MCP DCR client — saved via Settings → MCP → Connect Canva.',
+      });
+    } catch (e) {
+      if (/already_exists|409/i.test(e.message)) {
+        await window.NC_API.post('/api/broker/admin/update', { name, value });
+      } else throw e;
+    }
+  };
+
+  const register = async () => {
+    setBusy('register'); setErr(null);
+    try {
+      const res = await window.NC_API.post('/api/oauth/canva/register-dcr', {});
+      if (!res?.ok) throw new Error(res?.error || 'DCR registration failed');
+      await upsertSecret('CANVA_CLIENT_ID', res.clientId);
+      await upsertSecret('CANVA_CLIENT_SECRET', res.clientSecret);
+      await refreshStatus();
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(null); }
+  };
+
+  const restart = async () => {
+    setBusy('restart'); setErr(null);
+    try {
+      await window.NC_API.post('/api/system/restart', {});
+      setTimeout(refreshStatus, 8000); // give the process manager time to bring it back up
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(null); }
+  };
+
+  const connect = () => { setErr(null); openTab('/api/oauth/canva/start'); setPending(true); };
+
+  if (loading) return <div className="mono muted" style={{ fontSize: 11, marginBottom: 20 }}>// checking Canva connection…</div>;
+
+  const connected = !!status?.hasToken;
+  const configured = !!status?.configured;
+  const pendingRestart = !!status?.pendingRestart;
+
+  return (
+    <div className="nc-panel" style={{ padding: 16, marginBottom: 20, border: '1px solid var(--line-soft)' }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
+            Canva
+            {connected ? (
+              <span className="tag" style={{ fontSize: 8, color: 'var(--accent-2)', borderColor: 'var(--accent-2)' }}>CONNECTED</span>
+            ) : pendingRestart ? (
+              <span className="tag amber" style={{ fontSize: 8 }}>RESTART REQUIRED</span>
+            ) : (
+              <span className="tag" style={{ fontSize: 8, color: 'var(--muted)' }}>NOT CONNECTED</span>
+            )}
+          </div>
+          <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>
+            {connected
+              ? `Official Canva MCP (mcp.canva.com) · ${status.toolsCount} tool${status.toolsCount === 1 ? '' : 's'} registered${status.serverStatus ? ` · ${status.serverStatus}` : ''}`
+              : pendingRestart
+                ? 'DCR client saved to broker — restart the server to load it before connecting'
+                : configured
+                  ? 'App registered — click Connect to grant per-user consent (opens Canva in a new tab)'
+                  : 'One-time DCR self-registration required before the consent screen can be shown'}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {!configured && !pendingRestart && (
+            <button className="nc-btn primary" disabled={busy === 'register'} onClick={register}>
+              {busy === 'register' ? 'registering…' : 'Register Canva App'}
+            </button>
+          )}
+          {pendingRestart && (
+            <button className="nc-btn" disabled={busy === 'restart'}
+              style={{ color: 'var(--amber)', borderColor: 'var(--amber)' }} onClick={restart}>
+              {busy === 'restart' ? 'restarting…' : 'Restart Server to Apply'}
+            </button>
+          )}
+          {configured && !pendingRestart && !connected && (
+            <button className="nc-btn primary" onClick={connect}>
+              {pending ? 'Waiting for consent…' : 'Connect Canva'}
+            </button>
+          )}
+          {connected && (
+            <button className="nc-btn ghost" onClick={connect} title="Re-run consent, e.g. after a scope change">
+              Reconnect
+            </button>
+          )}
+          <button className="nc-btn ghost" style={{ padding: 6 }} onClick={refreshStatus} title="Refresh status">
+            <Icon name="refresh" size={12}/>
+          </button>
+        </div>
+      </div>
+
+      {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 10, marginTop: 10 }}>// {err}</div>}
+      {pending && !connected && (
+        <div className="mono muted" style={{ fontSize: 10, marginTop: 10 }}>
+          // complete the consent screen in the new tab — this updates automatically once it's done
+        </div>
+      )}
+    </div>
+  );
+};
+
 /* ── MCP Tab ────────────────────────────────────────────────────────────── */
 const McpTab = () => {
   const KEYS = ['NEUROVAULT_MCP_URL','NEUROVAULT_DEFAULT_VAULT','RESEARCHLM_MCP_URL','RESEARCHLM_SEARCH_TOOL','INSIGHTSLM_MCP_URL','INSIGHTSLM_SEARCH_TOOL'];
@@ -894,6 +1044,7 @@ const McpTab = () => {
 
   return (
     <>
+      <CanvaConnectCard/>
       {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
       <SecretRow envKey="NEUROVAULT_MCP_URL" label="NeuroVault URL" hint="NEUROVAULT_MCP_URL — WebSocket URL of the vault server"/>
       <SettingRow label="Default vault" hint="NEUROVAULT_DEFAULT_VAULT — vault name for uncategorized writes">

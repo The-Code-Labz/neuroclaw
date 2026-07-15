@@ -5080,10 +5080,35 @@ except Exception as e:
   // ── Canva OAuth (dashboard-token gated — only an authenticated operator
   // can kick off a consent flow). See mcp/canva-oauth.ts for the full flow. ─
   app.get('/api/oauth/canva/status', async (c) => {
+    // Additive read-only enrichment for the Settings "Connect Canva" button —
+    // surfaces the registered tool count once the mcp_servers row exists, and
+    // whether register-dcr already persisted client creds to the broker but
+    // process.env hasn't picked them up yet (env is only re-hydrated from the
+    // broker at boot — see broker/bootstrap.ts resolveAllSecretsFromBroker),
+    // so the UI can tell the operator a restart is needed instead of just
+    // silently failing the next /start call. Does not touch OAuth/PKCE/token
+    // exchange logic — read-only.
+    const { getMcpServerByName, parseMcpToolsCache } = await import('../db');
+    const { getStorage } = await import('../broker/storage');
+    const row = getMcpServerByName('canva');
+    let brokerConfigured = false;
+    if (!config.canva.configured) {
+      try {
+        const storage = getStorage();
+        const [id, secret] = await Promise.all([
+          storage.getValue('CANVA_CLIENT_ID'),
+          storage.getValue('CANVA_CLIENT_SECRET'),
+        ]);
+        brokerConfigured = !!(id?.trim() && secret?.trim());
+      } catch { /* broker unreachable — treat as not configured */ }
+    }
     return c.json({
       ok: true,
-      configured: config.canva.configured, // DCR client_id/secret present
-      hasToken:   config.canva.hasToken,    // a user has completed consent
+      configured:    config.canva.configured, // DCR client_id/secret present in process.env
+      hasToken:      config.canva.hasToken,    // a user has completed consent
+      pendingRestart: brokerConfigured && !config.canva.configured, // saved to broker, awaiting boot re-hydrate
+      serverStatus:  row?.status ?? null,
+      toolsCount:    row ? parseMcpToolsCache(row.tools_cached).length : 0,
     });
   });
 
