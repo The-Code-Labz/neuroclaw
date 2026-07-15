@@ -109,8 +109,8 @@ const Photopea = () => {
 
   const btn = {
     padding: '5px 12px', fontFamily: 'var(--mono)', fontSize: 11, cursor: 'pointer',
-    color: 'var(--accent)', border: '1px solid rgba(0,183,255,0.3)', borderRadius: 3,
-    background: 'rgba(0,183,255,0.08)', whiteSpace: 'nowrap',
+    color: 'var(--accent)', border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)', borderRadius: 3,
+    background: 'color-mix(in srgb, var(--accent) 8%, transparent)', whiteSpace: 'nowrap',
   };
 
   return (

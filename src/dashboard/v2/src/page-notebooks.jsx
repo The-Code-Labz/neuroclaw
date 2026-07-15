@@ -135,9 +135,9 @@ const Notebooks = () => {
           {notebooks.map(n => (
             <div key={n.id} className="nc-panel glow tilt" onClick={() => setActive(n.id)}
               style={{ padding: 12, cursor: 'pointer', position: 'relative',
-                boxShadow: active === n.id ? '0 0 0 1px var(--accent), 0 0 18px rgba(0,183,255,0.22)' : undefined }}>
+                boxShadow: active === n.id ? '0 0 0 1px var(--accent), 0 0 18px color-mix(in srgb, var(--accent) 22%, transparent)' : undefined }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
-                <div className="mono" style={{ fontSize: 13, color: '#fff', wordBreak: 'break-word' }}>{n.title}</div>
+                <div className="mono" style={{ fontSize: 13, color: 'var(--text)', wordBreak: 'break-word' }}>{n.title}</div>
                 <button className="nc-btn ghost" onClick={e => { e.stopPropagation(); del(n.id, n.title); }} style={{ fontSize: 9, padding: '1px 7px', color: 'var(--danger)' }}>✕</button>
               </div>
               {n.description && <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 4, lineHeight: 1.5 }}>{n.description}</div>}
@@ -158,7 +158,7 @@ const Notebooks = () => {
             <>
               <div className="nc-panel glow" style={{ padding: 12, marginBottom: 12 }}>
                 <div className="label-tiny neonc" style={{ marginBottom: 6 }}>NOTEBOOK</div>
-                <div className="mono" style={{ fontSize: 14, color: '#fff' }}>{activeNb.title}</div>
+                <div className="mono" style={{ fontSize: 14, color: 'var(--text)' }}>{activeNb.title}</div>
                 <div className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{sources.length} source{sources.length === 1 ? '' : 's'} · ask questions across all of them</div>
               </div>
 

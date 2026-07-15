@@ -65,6 +65,7 @@ service-account*.json
 *.db-journal
 *.sqlite
 *.sqlite3
+compression-telemetry.json
 backups/
 cache/
 hyperframes/

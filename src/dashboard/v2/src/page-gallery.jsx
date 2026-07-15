@@ -76,7 +76,7 @@ const Lightbox = ({ item, onClose, onPrev, onNext, hasPrev, hasNext }) => {
           <img
             src={item.url}
             alt={item.alt || item.prompt}
-            style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 3, boxShadow: '0 0 30px rgba(0,183,255,0.15)' }}
+            style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 3, boxShadow: '0 0 30px color-mix(in srgb, var(--accent) 15%, transparent)' }}
           />
         ) : (
           <div className="mono muted" style={{ fontSize: 12 }}>// signed URL unavailable</div>
