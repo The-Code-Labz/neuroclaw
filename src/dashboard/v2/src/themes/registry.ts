@@ -200,6 +200,8 @@ const ODYSSEY: ThemeDef = {
 // docs/design/theme-palettes/dashboard-theme-palettes-v1.md §1). Body text
 // 13.4:1 / 14.2:1 (AAA); accent/status colors verified AA or AA-large — see
 // that doc's contrast table. Mapped 1:1 onto the Odyssey token surface below.
+// --text-tertiary corrected 2026-07-14 (A.S.A.G.I gate + Asia ruling):
+// original #8A7E68 on #F4EFE6 = 3.48:1, fails AA. #6A5F4D = 4.74:1.
 const SANCTUARY: ThemeDef = {
   id: 'sanctuary',
   label: 'Sanctuary',
@@ -216,7 +218,7 @@ const SANCTUARY: ThemeDef = {
     // Text
     '--text-primary': '#2C2418',
     '--text-secondary': '#5A4F3D',
-    '--text-tertiary': '#8A7E68',
+    '--text-tertiary': '#6A5F4D',
     '--text-disabled': '#A99C86',
     '--text-inverted': '#FBF8F1',
     // Borders
@@ -296,11 +298,12 @@ const SANCTUARY: ThemeDef = {
 };
 
 // ── Phosphor — green terminal/matrix on near-black ──────────────────────────
-// NOTE: Asia's task-0b97b164 deliverable reconstructed "Phosphor" as an
-// amber/copper warm-dark palette, which diverges from the brief this branch
-// was scoped against (green terminal/matrix). Built fresh here to match the
-// brief; WCAG ratios computed and verified below. FLAG FOR ASIA: reconcile
-// naming/hue before this is treated as canonical — see task notes.
+// RESOLVED 2026-07-14 (A.S.A.G.I gate): Asia's task-0b97b164 deliverable
+// predates this registry and used an earlier brief's amber/copper naming for
+// "Phosphor" (that palette wasn't discarded — it just needs a different
+// name). Asia has ruled this branch's on-tree green-matrix definition is
+// canonical for "Phosphor" going forward. WCAG ratios computed and verified
+// below.
 const PHOSPHOR: ThemeDef = {
   id: 'phosphor',
   label: 'Phosphor',
@@ -396,10 +399,11 @@ const PHOSPHOR: ThemeDef = {
 };
 
 // ── Glacier — cool nordic slate, calm professional dark ─────────────────────
-// NOTE: same reconciliation flag as Phosphor above — Asia's task-0b97b164
-// deliverable reconstructed "Glacier" as a cool-LIGHT palette, which diverges
-// from the brief (cool nordic slate, professional DARK). Built fresh here to
-// match the brief. WCAG ratios computed and verified below.
+// RESOLVED 2026-07-14 (A.S.A.G.I gate): same reconciliation as Phosphor
+// above — Asia's earlier-brief deliverable used "Glacier" for a cool-light
+// palette; Asia has ruled this branch's on-tree cool-nordic-slate DARK
+// definition is canonical going forward. WCAG ratios computed and verified
+// below.
 const GLACIER: ThemeDef = {
   id: 'glacier',
   label: 'Glacier',

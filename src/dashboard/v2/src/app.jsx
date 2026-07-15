@@ -81,9 +81,6 @@ const PAGES = {
 };
 
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
-  "accent": "#00b7ff",
-  "accent2": "#00f5d4",
-  "violet": "#a78bfa",
   "scanlines": false,
   "gridOverlay": false,
   "density": "comfy",
@@ -302,14 +299,6 @@ const App = () => {
     }
   }, [serverConfig]);
 
-  React.useEffect(() => {
-    const r = document.documentElement;
-    // Write the new token names (canonical) plus legacy aliases for unmigrated styles.
-    r.style.setProperty('--accent', tweaks.accent);
-    r.style.setProperty('--accent-2', tweaks.accent2);
-    r.style.setProperty('--violet', tweaks.violet);
-  }, [tweaks.accent, tweaks.accent2, tweaks.violet]);
-
   const Page = PAGES[active]?.cmp || PAGES.overview.cmp;
   const label = PAGES[active]?.label || 'Overview';
 
@@ -343,11 +332,9 @@ const App = () => {
       <MobileBottomNav active={active} setActive={setActive} />
 
       <window.TweaksPanel title="NEUROCLAW · TWEAKS">
-        <window.TweakSection title="Theme">
-          <window.TweakColor label="Primary neon" value={tweaks.accent} onChange={v => setTweak('accent', v)}/>
-          <window.TweakColor label="Secondary neon" value={tweaks.accent2} onChange={v => setTweak('accent2', v)}/>
-          <window.TweakColor label="Violet" value={tweaks.violet} onChange={v => setTweak('violet', v)}/>
-        </window.TweakSection>
+        {/* Theme/accent controls removed — superseded by themes/registry.ts
+            (page-settings.jsx ThemesTab). Inline-style overrides here used to
+            stomp the registry's :root[data-theme] rules on every App mount. */}
         <window.TweakSection title="FX">
           <window.TweakToggle label="Scanlines" value={tweaks.scanlines} onChange={v => setTweak('scanlines', v)}/>
           <window.TweakToggle label="Grid overlay" value={tweaks.gridOverlay} onChange={v => setTweak('gridOverlay', v)}/>

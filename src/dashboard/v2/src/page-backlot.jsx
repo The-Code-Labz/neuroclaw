@@ -15,10 +15,10 @@
 const MVP_STAGES = ['research', 'proposal', 'script', 'scene_plan', 'assets', 'edit', 'compose', 'publish'];
 
 const STAGE_COLOR = {
-  completed:      { bg: 'color-mix(in srgb, var(--accent-2) 16%, transparent)', fg: '#00f5d4', label: 'done' },
+  completed:      { bg: 'color-mix(in srgb, var(--accent-2) 16%, transparent)', fg: 'var(--accent-2)', label: 'done' },
   awaiting_human: { bg: 'rgba(255,193,7,0.18)',  fg: '#ffc107', label: 'gate' },
-  in_progress:    { bg: 'color-mix(in srgb, var(--accent) 16%, transparent)',  fg: '#00b7ff', label: 'running' },
-  rejected:       { bg: 'rgba(255,64,96,0.16)',  fg: '#ff4060', label: 'rejected' },
+  in_progress:    { bg: 'color-mix(in srgb, var(--accent) 16%, transparent)',  fg: 'var(--accent)', label: 'running' },
+  rejected:       { bg: 'rgba(255,64,96,0.16)',  fg: 'var(--danger)', label: 'rejected' },
   pending:        { bg: 'rgba(255,255,255,0.05)', fg: '#8892a0', label: '—' },
 };
 

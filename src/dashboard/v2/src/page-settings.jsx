@@ -466,15 +466,15 @@ const EnvEditorTab = () => {
   );
 };
 
-/* ── Themes Tab (live theme picker + accent) ─────────────────────────────── */
+/* ── Themes Tab (live theme picker) ──────────────────────────────────────── */
+// NOTE: the legacy per-browser "Accent Color" override (ACCENTS swatches +
+// nc_dashboard_accent localStorage key) was removed — it wrote --accent/
+// --accent-2 as an inline style on <html>, which always wins over the
+// registry's :root[data-theme] rules and silently reset every non-Neon-Grid
+// theme's accent back to cyan on mount/revisit. applyTheme below now clears
+// any stale inline override + the legacy key defensively.
 const THEME_STORAGE_KEY = 'nc_dashboard_theme';
-
-const ACCENTS = [
-  { id: 'cyan',  name: 'Cyan',  accent: '#00b7ff', accent2: '#00f5d4' },
-  { id: 'violet', name: 'Violet', accent: '#a78bfa', accent2: '#c4b5fd' },
-  { id: 'amber', name: 'Amber', accent: '#e8b341', accent2: '#fbd38d' },
-  { id: 'green', name: 'Emerald', accent: '#2dd4a7', accent2: '#6ee7b7' },
-];
+const LEGACY_ACCENT_KEY = 'nc_dashboard_accent';
 
 const ThemeSwatch = ({ theme }) => (
   <div
@@ -500,36 +500,31 @@ const ThemesTab = () => {
 
   const applyTheme = (id) => {
     document.documentElement.dataset.theme = id;
-    try { localStorage.setItem(THEME_STORAGE_KEY, id); } catch {}
+    // Defensively clear any stale inline --accent/--accent-2 override (e.g.
+    // from the removed legacy accent picker in an already-open tab) so the
+    // registry's :root[data-theme] rule always wins.
+    document.documentElement.style.removeProperty('--accent');
+    document.documentElement.style.removeProperty('--accent-2');
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, id);
+      localStorage.removeItem(LEGACY_ACCENT_KEY);
+    } catch {}
     setThemeId(id);
   };
+
+  // One-time cleanup: strip any inline override left by the old accent
+  // picker (or a stale TWEAK_DEFAULTS write) so the current theme's registry
+  // accent renders on mount.
+  React.useEffect(() => {
+    document.documentElement.style.removeProperty('--accent');
+    document.documentElement.style.removeProperty('--accent-2');
+    try { localStorage.removeItem(LEGACY_ACCENT_KEY); } catch {}
+  }, []);
 
   const groups = [
     { mode: 'dark', label: 'Dark' },
     { mode: 'light', label: 'Light' },
   ].map(g => ({ ...g, themes: THEMES.filter(t => t.mode === g.mode) })).filter(g => g.themes.length);
-
-  const [accent, setAccent] = React.useState(() => {
-    try { return localStorage.getItem('nc_dashboard_accent') || 'cyan'; } catch { return 'cyan'; }
-  });
-
-  const applyAccent = (id) => {
-    const cfg = ACCENTS.find(a => a.id === id) || ACCENTS[0];
-    try {
-      document.documentElement.style.setProperty('--accent', cfg.accent);
-      document.documentElement.style.setProperty('--accent-2', cfg.accent2);
-      localStorage.setItem('nc_dashboard_accent', id);
-    } catch {}
-    setAccent(id);
-  };
-
-  React.useEffect(() => {
-    const saved = ACCENTS.find(a => a.id === accent);
-    if (saved) {
-      document.documentElement.style.setProperty('--accent', saved.accent);
-      document.documentElement.style.setProperty('--accent-2', saved.accent2);
-    }
-  }, []);
 
   return (
     <>
@@ -568,30 +563,6 @@ const ThemesTab = () => {
         ))}
         <div className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>
           // applies instantly · stored in localStorage · more palettes drop into themes/registry.ts
-        </div>
-      </div>
-
-      <div className="nc-panel glow" style={{ padding: 18 }}>
-        <div className="label-tiny neonc" style={{ marginBottom: 12 }}>Accent Color</div>
-        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-          {ACCENTS.map(a => (
-            <button
-              key={a.id}
-              onClick={() => applyAccent(a.id)}
-              className="nc-btn"
-              style={{
-                borderColor: accent === a.id ? a.accent : 'var(--line)',
-                background: accent === a.id ? `${a.accent}22` : undefined,
-                color: accent === a.id ? 'var(--text)' : 'var(--text-soft)',
-              }}
-            >
-              <span style={{ width: 12, height: 12, borderRadius: '50%', background: a.accent, display: 'inline-block' }} />
-              {a.name}
-            </button>
-          ))}
-        </div>
-        <div className="mono muted" style={{ fontSize: 10, marginTop: 12 }}>
-          // overrides the current theme's accent for this browser only · stored in localStorage
         </div>
       </div>
     </>

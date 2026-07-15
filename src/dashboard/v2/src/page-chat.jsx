@@ -1220,7 +1220,7 @@ const Chat = () => {
                   {(m.agentFiles || []).map((f, i) => (
                     <div key={i} style={{ display: 'flex', flexDirection: 'column', marginTop: '6px', maxWidth: '340px' }}>
                       {f.caption && (
-                        <div style={{ fontSize: '12px', color: '#bbb', marginBottom: '4px' }}>
+                        <div style={{ fontSize: '12px', color: 'var(--text-soft)', marginBottom: '4px' }}>
                           {f.caption}
                         </div>
                       )}
@@ -1234,12 +1234,12 @@ const Chat = () => {
                         <span style={{ fontSize: '22px', flexShrink: 0 }}>{agentFileIcon(f.mime)}</span>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{
-                            color: '#e0e0e0', fontSize: '12px', fontWeight: 600,
+                            color: 'var(--text)', fontSize: '12px', fontWeight: 600,
                             whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis',
                           }}>
                             {f.filename}
                           </div>
-                          <div style={{ color: '#666', fontSize: '10px', marginTop: '2px' }}>
+                          <div style={{ color: 'var(--muted)', fontSize: '10px', marginTop: '2px' }}>
                             {agentFileMimeLabel(f.mime)} · {agentFileFormatBytes(f.size)}
                           </div>
                         </div>
