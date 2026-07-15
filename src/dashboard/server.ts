@@ -717,7 +717,16 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   probeMcpServers(true).catch((err: unknown) => logger.warn('dashboard: mcp registry initial probe failed', { err: (err as Error).message }));
     if (!mcpProbeTimer) {
       mcpProbeTimer = setInterval(() => {
-        probeMcpServers(false).catch((err: unknown) => logger.warn('dashboard: mcp registry probe tick failed', { err: (err as Error).message }));
+        // Refresh Canva's OAuth token before the tools/list probe — a stale
+        // bearer would otherwise flip the row to status='error' every ~1h
+        // (Canva's typical access-token lifetime) until someone notices.
+        // No-op when unconfigured or the token is still fresh (5min skew).
+        import('../mcp/canva-oauth')
+          .then((m) => m.ensureFreshCanvaToken())
+          .catch((err: unknown) => logger.warn('dashboard: canva token refresh tick failed', { err: (err as Error).message }))
+          .finally(() => {
+            probeMcpServers(false).catch((err: unknown) => logger.warn('dashboard: mcp registry probe tick failed', { err: (err as Error).message }));
+          });
       }, 60_000);
     }
   });

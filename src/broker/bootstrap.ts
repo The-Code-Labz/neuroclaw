@@ -215,6 +215,20 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   // fal balance (usage panel) is ADMIN-key gated — a SEPARATE key from the queue
   // key above. Optional; when present the fal.ai usage panel lights up.
   { brokerNames: ['FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_KEY'], envVar: 'FAL_ADMIN_API_KEY' },
+
+  // ── Canva MCP (official, per-user OAuth 2.1 + PKCE — see mcp/canva-oauth.ts).
+  // CLIENT_ID/SECRET are static (from DCR self-registration against
+  // https://mcp.canva.com/register, one-time, done by an operator). The
+  // ACCESS/REFRESH/EXPIRES entries are LIVE credentials written back to the
+  // broker by canva-oauth.ts after the operator completes the browser
+  // consent flow (and on every subsequent refresh) — the broker stays the
+  // source of truth across restarts, same contract as every other secret
+  // here, just with a non-human writer.
+  { brokerNames: ['CANVA_CLIENT_ID',        'SHARED_CANVA_CLIENT_ID'],        envVar: 'CANVA_CLIENT_ID' },
+  { brokerNames: ['CANVA_CLIENT_SECRET',    'SHARED_CANVA_CLIENT_SECRET'],    envVar: 'CANVA_CLIENT_SECRET' },
+  { brokerNames: ['CANVA_ACCESS_TOKEN',     'SHARED_CANVA_ACCESS_TOKEN'],     envVar: 'CANVA_ACCESS_TOKEN' },
+  { brokerNames: ['CANVA_REFRESH_TOKEN',    'SHARED_CANVA_REFRESH_TOKEN'],    envVar: 'CANVA_REFRESH_TOKEN' },
+  { brokerNames: ['CANVA_TOKEN_EXPIRES_AT', 'SHARED_CANVA_TOKEN_EXPIRES_AT'], envVar: 'CANVA_TOKEN_EXPIRES_AT' },
 ];
 
 /**

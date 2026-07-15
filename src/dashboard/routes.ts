@@ -827,6 +827,23 @@ export function registerApiRoutes(app: Hono<any>): void {
   // (Infisical, etc.) can reach /webhooks/broker/* without a dashboard token.
   registerBrokerPublicRoutes(app);
 
+  // ── Canva OAuth callback — must be registered BEFORE the /api/* auth
+  // middleware. Canva's redirect carries no dashboard token (it doesn't know
+  // one); the `state` param IS the auth — it's a single-use, 10-minute-TTL
+  // nonce minted by /api/oauth/canva/start (which IS dashboard-token gated).
+  // See mcp/canva-oauth.ts.
+  app.get('/api/oauth/canva/callback', async (c) => {
+    const { completeAuthorize } = await import('../mcp/canva-oauth');
+    const code  = c.req.query('code');
+    const state = c.req.query('state');
+    const err   = c.req.query('error');
+    if (err) return c.html(`<h1>Canva authorization failed</h1><p>${err}</p>`, 400);
+    if (!code || !state) return c.html('<h1>Canva authorization failed</h1><p>Missing code or state.</p>', 400);
+    const result = await completeAuthorize(code, state);
+    if (!result.ok) return c.html(`<h1>Canva authorization failed</h1><p>${result.error}</p>`, 400);
+    return c.html('<h1>Canva connected</h1><p>You can close this tab and return to NeuroClaw.</p>');
+  });
+
   // ── Cookie Sync CORS — must be registered BEFORE the auth middleware ────
   // The Chrome extension origin (chrome-extension://<id>) must be allowed.
   // This middleware also handles OPTIONS preflight so the extension never hits
@@ -4755,6 +4772,37 @@ except Exception as e:
       server:  row,
       tools:   row ? parseMcpToolsCache(row.tools_cached) : [],
     });
+  });
+
+  // ── Canva OAuth (dashboard-token gated — only an authenticated operator
+  // can kick off a consent flow). See mcp/canva-oauth.ts for the full flow. ─
+  app.get('/api/oauth/canva/status', async (c) => {
+    return c.json({
+      ok: true,
+      configured: config.canva.configured, // DCR client_id/secret present
+      hasToken:   config.canva.hasToken,    // a user has completed consent
+    });
+  });
+
+  app.post('/api/oauth/canva/register-dcr', async (c) => {
+    // One-time convenience: self-register a DCR client against Canva's own
+    // /register endpoint using OUR real public callback URL, then the
+    // operator still has to persist the returned client_id/secret to the
+    // broker (CANVA_CLIENT_ID / CANVA_CLIENT_SECRET) — this route does NOT
+    // write secrets itself, it only performs the registration call and
+    // returns the credentials for the operator to store deliberately.
+    const { registerDcrClient } = await import('../mcp/canva-oauth');
+    const redirectUri = `${config.dashboard.publicUrl}/api/oauth/canva/callback`;
+    const result = await registerDcrClient(redirectUri);
+    if (!result) return c.json({ ok: false, error: 'dcr_registration_failed' }, 502);
+    return c.json({ ok: true, redirectUri, ...result });
+  });
+
+  app.get('/api/oauth/canva/start', async (c) => {
+    const { startAuthorize } = await import('../mcp/canva-oauth');
+    const start = startAuthorize();
+    if (!start) return c.json({ ok: false, error: 'canva_oauth_not_configured — set CANVA_CLIENT_ID/CANVA_CLIENT_SECRET via the broker first' }, 400);
+    return c.redirect(start.url, 302);
   });
 
   app.get('/api/mcp/servers/:id/tools', async (c) => {

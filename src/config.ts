@@ -483,6 +483,22 @@ export const config = {
       enabled: !!(process.env.VENICE_SESSION_TOKEN?.trim()),
     };
   },
+  get canva() {
+    const clientId     = process.env.CANVA_CLIENT_ID?.trim()     || '';
+    const clientSecret = process.env.CANVA_CLIENT_SECRET?.trim() || '';
+    return {
+      // Official Canva MCP (remote, Streamable HTTP) — see canva.dev/docs/mcp.
+      // Not env-overridable: Canva publishes exactly one production endpoint.
+      mcpUrl: 'https://mcp.canva.com/mcp',
+      clientId,
+      clientSecret,
+      // A client_id/client_secret pair means the operator ran DCR registration
+      // (or the OAuth /start flow) at least once. It does NOT mean a user has
+      // completed consent yet — that's accessToken presence, checked separately.
+      configured: !!(clientId && clientSecret),
+      hasToken: !!(process.env.CANVA_ACCESS_TOKEN?.trim()),
+    };
+  },
   get sonarSmart() {
     return {
       mcpUrl:  process.env.SONAR_SMART_MCP_URL?.trim() || 'http://127.0.0.1:7207/mcp',
