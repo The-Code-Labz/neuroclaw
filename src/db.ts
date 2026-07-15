@@ -2346,6 +2346,37 @@ When delegating to other agents use ask_alfred or spawn_agent. When searching me
       logger.info('Seeded VeniceImage agent (Venice-backed)');
     }
   }
+
+  // Canva — official Canva MCP (remote, per-user OAuth). Seeded once DCR
+  // client credentials exist (config.canva.configured); the row is HONEST
+  // about auth state — it will sit at status='error'/0 cached tools until an
+  // operator completes the browser consent flow via GET /api/oauth/canva/start,
+  // at which point canva-oauth.ts writes a fresh bearer header and re-probes.
+  // No dedicated persona agent seeded here: the generic MCP-registry adapter
+  // (tools/adapters/mcp-registry-adapter.ts) already merges every cached
+  // remote tool as mcp__canva__<tool> into ALL agents' toolsets once the
+  // server has tools_count > 0 — that's the intended exposure surface for a
+  // ~25-tool server, not a single wrapper persona.
+  if (config.canva.configured) {
+    const existingCanvaServer = database.prepare(
+      "SELECT id FROM mcp_servers WHERE name = 'canva'"
+    ).get() as { id: string } | undefined;
+
+    const headers = config.canva.hasToken
+      ? { Authorization: `Bearer ${process.env.CANVA_ACCESS_TOKEN}` }
+      : null;
+
+    if (!existingCanvaServer) {
+      // Use the audited helper (not a raw INSERT) so this seed emits the same
+      // 'mcp_server_created' audit trail as an operator-created server.
+      createMcpServer({ name: 'canva', url: config.canva.mcpUrl, transport: 'http', headers, enabled: true });
+      logger.info('Seeded canva MCP server', { hasToken: config.canva.hasToken });
+    } else if (config.canva.hasToken) {
+      // Only overwrite headers on boot if we actually have a token cached in
+      // env — never clobber an operator-set header with an empty one.
+      updateMcpServer(existingCanvaServer.id, { url: config.canva.mcpUrl, headers });
+    }
+  }
 }
 
 // ── Agent CRUD ───────────────────────────────────────────────────────────────
