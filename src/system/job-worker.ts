@@ -12,6 +12,7 @@ import {
 } from '../db';
 import { completeBackgroundTask, failBackgroundTask, getTask } from './background-tasks';
 import { registerRunOwner, clearRunOwner } from './run-ownership';
+import { registerStream, clearStream } from './stream-control';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { translateClaudeError, isTimeoutAbort } from '../utils/claudeErrorLabel';
@@ -297,6 +298,11 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
   // Track this run so a tool-dispatch ownership check can stop it executing tools
   // if it gets reassigned or force-failed mid-run. Cleared in finally.
   registerRunOwner(sessionId, payload.taskId, payload.agentId);
+  // Register an abort handle for THIS run so Sentinel's runaway pass (Wave-2
+  // Item C) can call stopStream(sessionId) to interrupt a live-but-runaway turn.
+  // Threaded into chatStream below; cleared in the finally to avoid leaks across
+  // retries. No-op behaviorally until something actually aborts it.
+  const runawaySignal = registerStream(sessionId);
 
   const stillOwner = (): boolean => {
     const row = getDb().prepare('SELECT agent_id FROM tasks WHERE id = ?').get(payload.taskId) as { agent_id: string | null } | undefined;
@@ -321,6 +327,11 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
       (chunk) => { response += chunk; },
       agent.system_prompt ?? '',
       payload.agentId,
+      undefined,      // onMeta
+      undefined,      // attachments
+      undefined,      // extraSystemContext
+      undefined,      // runId
+      runawaySignal,  // Wave-2 Item C: external abort handle
     );
     // Some provider planes (e.g. codex, kimi) persist the assistant turn to the
     // session but don't feed this streamed accumulator, leaving `response` empty.
@@ -402,6 +413,7 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     throw err;
   } finally {
     clearRunOwner(sessionId);
+    clearStream(sessionId);   // Wave-2 Item C: release the abort handle
   }
   return response;
 }

@@ -1386,6 +1386,12 @@ function runMigrations(database: Database.Database): void {
   // outstanding open instance per key instead of stampeding the board.
   'ALTER TABLE tasks ADD COLUMN routine_key TEXT',
   'CREATE INDEX IF NOT EXISTS idx_tasks_routine_key ON tasks(routine_key)',
+
+  // Item C4 — immutable todo→doing start stamp (epoch ms). Distinct from
+  // last_heartbeat_at (moves every 20s → useless for elapsed) and updated_at.
+  // Set on the todo→doing edge, cleared on any exit from doing. Feeds Sentinel's
+  // runaway pass (a task can't be "runaway" without a stable start time).
+  'ALTER TABLE tasks ADD COLUMN doing_since INTEGER',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -5314,9 +5320,9 @@ export function claimNextTaskForAgent(
     const res = db.prepare(
       `UPDATE tasks
        SET status = 'doing', agent_id = ?, session_id = COALESCE(?, session_id), last_heartbeat_at = ?,
-           updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+           doing_since = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
        WHERE id = ? AND status = 'todo'`,
-    ).run(agentId, opts?.sessionId ?? null, Date.now(), next.id);
+    ).run(agentId, opts?.sessionId ?? null, Date.now(), Date.now(), next.id);
     if (res.changes === 0) return; // someone else claimed it first
     claimed = db.prepare('SELECT * FROM tasks WHERE id = ?').get(next.id) as Record<string, unknown>;
   }).immediate();

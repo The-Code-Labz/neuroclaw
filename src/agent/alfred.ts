@@ -632,6 +632,7 @@ async function chatStreamOpenAI(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -787,6 +788,7 @@ async function chatStreamOpenAI(
         agentName:     agentRecord.name,
         onChunk,
         onMeta,
+        signal,
       });
       if (result.ok) {
         // Input-token estimate from the request copy BEFORE appending the reply
@@ -1922,6 +1924,7 @@ async function chatStreamPlainOpenAI(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({ origin: 'chat', sessionId, initiatingAgentId: agentId, userMessage });
@@ -1997,6 +2000,7 @@ async function chatStreamPlainOpenAI(
         agentName:    agentRecord?.name ?? 'Assistant',
         onChunk,
         onMeta,
+        signal,
       });
     } catch (err) {
       lastErr = (err as Error).message;
@@ -2220,7 +2224,7 @@ export async function chatStream(
       } else {
         // OpenAI-compatible providers AND CLI providers (codex/antigravity/
         // claude-interactive — mapped to an equivalent API model inside).
-        return chatStreamPlainOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage);
+        return chatStreamPlainOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage, signal);
       }
     }
   }
@@ -2263,7 +2267,7 @@ export async function chatStream(
     // local system prompt; their behavior is fully owned by the remote process.
     return chatStreamMcp(userMessage, sessionId, onChunk, agentRecord, onMeta, runId, signal);
   }
-  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage);
+  return chatStreamOpenAI(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, attachments, extraSystemContext, runId, suppressUserMessage, signal);
 }
 
 // ── Parallel step execution helpers ──────────────────────────────────────────
