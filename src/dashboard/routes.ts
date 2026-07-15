@@ -1257,6 +1257,19 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/openart/usage', async (c) => {
+    try {
+      // OpenArt subscription credit balance via the OAuth-gated MCP
+      // (openart_account_get → { plan, credits }). No REST key exists — the MCP
+      // is the only authenticated surface. Capless balance → high-water-mark
+      // gauge, same as KIE. See src/infra/openart-usage.ts.
+      const { fetchOpenArtUsage } = await import('../infra/openart-usage');
+      return c.json(await fetchOpenArtUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'openart', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {
@@ -1349,7 +1362,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   const STATIC_KIE_IMAGE_MODELS = [
     'google/nano-banana', 'google/imagen4', 'google/imagen4-fast', 'google/imagen4-ultra',
     'bytedance/seedream', 'bytedance/seedream-v4-text-to-image',
-    'ideogram/v3-text-to-image', 'qwen/text-to-image', 'qwen2/text-to-image',
+    'ideogram/v3-text-to-image', 'ideogram/character', 'qwen/text-to-image', 'qwen2/text-to-image',
     'grok-imagine/text-to-image',
   ];
   // fal text-to-image models — real endpoint_ids from fal's v1/models catalog
@@ -1474,6 +1487,34 @@ export function registerApiRoutes(app: Hono<any>): void {
       return merged;
     } catch {
       return STATIC_FAL_IMAGE_MODELS;
+    }
+  }
+
+  // fal EDIT models — pulled from the image-to-image category, filtered to the
+  // prompt-editable models (exclude pure utilities: upscalers, background
+  // removal, segmentation). The Edit tab drives prompt-based editing, so an
+  // upscaler with no prompt would just confuse the picker.
+  const FAL_EDIT_EXCLUDE = /aura-sr|birefnet|background\/remove|clarity-upscaler|esrgan|rembg|sam-\d|seedvr\/upscale|topaz\/upscale/i;
+  let falEditModelsCache: { at: number; models: string[] } | null = null;
+  async function fetchFalEditModels(fallback: string[]): Promise<string[]> {
+    if (!config.fal.apiKey) return fallback;
+    if (falEditModelsCache && Date.now() - falEditModelsCache.at < FAL_MODELS_TTL_MS) return falEditModelsCache.models;
+    try {
+      const resp = await fetch('https://api.fal.ai/v1/models?per_page=200', {
+        headers: { Authorization: `Key ${config.fal.apiKey}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = await resp.json() as { models?: Array<{ endpoint_id?: string; metadata?: { category?: string } }> };
+      const ids = (json.models ?? [])
+        .filter(m => (m.metadata?.category ?? '') === 'image-to-image')
+        .map(m => m.endpoint_id)
+        .filter((id): id is string => !!id && !FAL_EDIT_EXCLUDE.test(id));
+      const merged = ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
+      falEditModelsCache = { at: Date.now(), models: merged };
+      return merged;
+    } catch {
+      return fallback;
     }
   }
 
@@ -1765,7 +1806,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     id:              string;   // registry tool name
     label:           string;
     tier:            number;
-    models:          string[]; // edit-capable model ids
+    models:          string[]; // edit-capable model ids (offline fallback if modelsSource set)
+    modelsSource?:   'fal-edit'; // fetch the live catalog when a key is present
     requiresSession: boolean;
     supportsMask?:   boolean;  // gpt-image inpaint
     supportsSafety?: boolean;  // fal content-filter tolerance
@@ -1779,8 +1821,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, supportsMask: true },
     { id: 'abacus_image', label: 'Abacus AI', tier: 1, models: ['flux_kontext_edit', 'gpt_image_edit', 'gpt_image2_edit', 'qwen_image_edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
-    { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana-edit', 'google/nano-banana-pro-image-to-image', 'flux2/pro-image-to-image', 'flux2/image-to-image', 'grok-imagine/image-to-image', 'gpt/gpt-image-1.5-image-to-image', 'gpt/gpt-image-2-image-to-image', 'qwen/image-edit', 'qwen2/image-edit', 'ideogram/v3-edit', 'ideogram/character-edit', 'bytedance/seedream-v5-pro-image-to-image', 'bytedance/seedream-v5-lite-image-to-image'], requiresSession: false },
-    { id: 'fal_image', label: 'fal.ai', tier: 1, models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/qwen-image-edit', 'fal-ai/gpt-image-1/edit-image'], requiresSession: false, supportsSafety: true },
+    // Edit catalog live-verified 2026-07-14 (zero-credit probe: createTask with
+    // empty input → 422 "model name not supported" = invalid). The prior list
+    // carried 7 names KIE rejects (nano-banana-pro-image-to-image, flux2/*,
+    // gpt/*, seedream-v5-*) — flux2/gpt-image/seedream-v5 are NOT on KIE's
+    // unified jobs API. These 9 are the accepted image-to-image models.
+    { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana-edit', 'bytedance/seedream-v4-edit', 'grok-imagine/image-to-image', 'qwen/image-edit', 'qwen2/image-edit', 'ideogram/v3-edit', 'ideogram/v3-remix', 'ideogram/character-edit', 'ideogram/character-remix'], requiresSession: false },
+    // fal edit models are fetched live from the image-to-image catalog (see
+    // fetchFalEditModels) — the dynamic list supersedes this offline fallback.
+    // The prior static list carried invalid names (fal-ai/qwen-image-edit,
+    // fal-ai/gpt-image-1/edit-image) that fal no longer serves. This fallback is
+    // the live-verified prompt-editable subset (2026-07-14).
+    { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal-edit', models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-2/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/flux-2-pro/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/bytedance/seedream/v4.5/edit', 'bytedance/seedream/v5/pro/edit', 'openai/gpt-image-2/edit', 'fal-ai/gpt-image-1.5/edit', 'xai/grok-imagine-image/edit'], requiresSession: false, supportsSafety: true },
     { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
     { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
@@ -1809,16 +1861,20 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/studio/edit-providers', async (c) => {
     try {
       const mcpServers = listMcpServers(false);
+      const falEditModels = await fetchFalEditModels(
+        STUDIO_EDIT_PROVIDERS.find(p => p.id === 'fal_image')?.models ?? [],
+      );
       const providers = STUDIO_EDIT_PROVIDERS.map(meta => {
         const healthy = studioProviderHealthyById(meta.id, mcpServers);
         const degraded = meta.requiresSession && !healthy;
         const note = meta.note
           || (healthy ? 'Ready.' : 'Provider is not configured.');
+        const models = meta.modelsSource === 'fal-edit' ? falEditModels : meta.models;
         return {
           id: meta.id,
           label: meta.label,
           tier: meta.tier,
-          models: meta.models,
+          models,
           requiresSession: meta.requiresSession,
           healthy,
           degraded,

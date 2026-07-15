@@ -122,6 +122,26 @@ export const renderRemoteShape = {
 };
 export const renderRemoteSchema = z.object(renderRemoteShape);
 
+// ── OpenMontage stage-driver exec (agent-driven pipeline, no code orchestrator) ──
+// OpenMontage has no single-shot "render" call like hyperframes/remotion — the
+// driving agent (e.g. Sachi Komine) IS the orchestrator: it reads project.json /
+// checkpoint_<stage>.json via get_next_stage() and calls ToolRegistry tools stage
+// by stage. This tool is that primitive: run Python or a shell command inside the
+// vendored ~/openmontage venv on the render node, with provider secrets injected
+// server-side (never exposed to the agent). Same operator-scoped SSH transport
+// render_remote and the Backlot dashboard already use — no render-node SSH needed.
+export const OM_ALLOWED_SECRETS = [
+  'SHARED_VOIDAI_BG_KEY', 'SHARED_VOID_API_FREE_KEY', 'SHARED_KOKORO_API_KEY',
+  'SHARED_FAL_API_KEY', 'SHARED_KIE_API_KEY',
+] as const;
+export const openmontageExecShape = {
+  python_code: z.string().optional().describe('Python source to run via "$HOME/openmontage/.venv/bin/python -c" (base64-wrapped server-side, so no shell-quoting risk). cwd is $HOME/openmontage, so `from lib...`/`from tools...` imports resolve. Provide this OR command, not both.'),
+  command:     z.string().optional().describe('Raw shell command to run instead of python_code (e.g. a direct ffmpeg/npx call). cwd is $HOME/openmontage. Provide this OR python_code, not both.'),
+  secrets:     z.array(z.enum(OM_ALLOWED_SECRETS)).optional().describe('Provider secret NAMES to inject into the remote process env for this call (values never reach the agent). Allowlisted to OpenMontage provider shims only.'),
+  timeout_seconds: z.number().int().min(1).max(3600).optional().describe('Execution ceiling in seconds (default 300). Calls over 480s automatically run DETACHED (launch-and-poll) so they are NOT bound by the ~10m sshd exec ceiling — use this for long multi-stage renders (up to 3600s / 60m).'),
+};
+export const openmontageExecSchema = z.object(openmontageExecShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),

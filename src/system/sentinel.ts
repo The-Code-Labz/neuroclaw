@@ -20,11 +20,15 @@ import { logger } from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { sendAlert } from './alert-dispatcher';
 import { isTaskLive } from './task-liveness';
+import { classifyFailure } from './failure-classifier';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
 const INTERVAL_MS    = parseInt(process.env.SENTINEL_INTERVAL_SEC  ?? '60',  10) * 1000;
 const STALE_MINUTES  = parseInt(process.env.SENTINEL_STALE_MINUTES ?? '15',  10);
+// Archon-inspired: route stale-task escalation on the failure CAUSE, not just
+// the clock. Off → today's uniform ladder for every task.
+const CLASSIFY_FAILURES = process.env.SENTINEL_FAILURE_CLASSIFY !== 'false';
 const SENTINEL_MODEL = process.env.SENTINEL_MODEL?.trim()
   || process.env.HEARTBEAT_MODEL?.trim()
   || 'gpt-4o-mini';
@@ -167,6 +171,8 @@ interface StaleTask {
   session_id:        string | null;
   updated_at:        string;
   last_heartbeat_at: number | null;
+  last_error:        string | null;
+  failure_count:     number;
 }
 
 function findStaleTasks(): StaleTask[] {
@@ -174,7 +180,8 @@ function findStaleTasks(): StaleTask[] {
   // 'dashboard' tasks are ever monitored; 'subtask', 'background', and any
   // future source are excluded by construction.
   const rows = getDb().prepare(`
-    SELECT id, title, description, agent_id, session_id, updated_at, last_heartbeat_at FROM tasks
+    SELECT id, title, description, agent_id, session_id, updated_at, last_heartbeat_at,
+           last_error, failure_count FROM tasks
     WHERE status = 'doing'
       AND datetime(updated_at) < datetime('now', ?)
       AND task_source = 'dashboard'
@@ -428,10 +435,11 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
 }
 
-async function markBlocked(task: StaleTask, state: SentinelTaskState): Promise<void> {
+async function markBlocked(task: StaleTask, state: SentinelTaskState, reasonOverride?: string): Promise<void> {
   const sentinelAgent = getSentinelAgent();
   const alfred = getAlfredAgent();
-  const reason = `Task stalled through check-in and reassignment. Agent response: "${(state.agent_response ?? 'none').slice(0, 300)}"`;
+  const reason = reasonOverride
+    ?? `Task stalled through check-in and reassignment. Agent response: "${(state.agent_response ?? 'none').slice(0, 300)}"`;
 
   const freshState = getState(task.id);
   if (!freshState || freshState.escalation_level !== state.escalation_level) {
@@ -495,6 +503,23 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
       dedupKey: `sentinel_abandoned_${task.id}`,
     }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
     return false;
+  }
+
+  // Failure classification (Archon): route on CAUSE, not just the clock. A
+  // provider-agnostic FATAL error (bad model, missing secret, unknown tool, or a
+  // failure that has already repeated FATAL_REPEAT_THRESHOLD times) will fail
+  // identically on same-agent retry AND cross-agent reassign — so skip the ladder
+  // and block immediately rather than burning two ≥cooldown escalation windows.
+  // transient/unknown fall through to the normal recoverable ladder unchanged.
+  if (CLASSIFY_FAILURES) {
+    const klass = classifyFailure(task.last_error, task.failure_count);
+    if (klass === 'fatal') {
+      const snippet = (task.last_error ?? `${task.failure_count}× repeated failure`).slice(0, 200);
+      await markBlocked(task, state, `fatal (${task.failure_count}× fails): ${snippet}`);
+      if (USE_LIVENESS) markEscalated(task.id);
+      logger.warn('sentinel: fatal failure — skipping ladder, blocking immediately', { taskId: task.id, failureCount: task.failure_count });
+      return true;
+    }
   }
 
   if (state.escalation_level === 0) {

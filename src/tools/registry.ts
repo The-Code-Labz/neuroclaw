@@ -93,6 +93,7 @@ import {
   deleteArchiveItem,
 } from '../system/archive-store';
 import { renderRemote } from '../system/render-forge';
+import { execRemoteWithSecrets } from '../system/render-node-exec';
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
 import { generateImage } from '../image/image-service';
@@ -791,6 +792,53 @@ export const registry: ToolDef[] = [
         runId:           ctx.runId ?? null,
       });
       return res;
+    },
+  },
+  {
+    name:        'openmontage_exec',
+    description: 'Run Python or a shell command inside the vendored OpenMontage venv ($HOME/openmontage) on the render-node, with provider secrets injected server-side. OpenMontage has NO single-shot "render" call like render_remote — it is an agent-driven, stage-gated pipeline (assets → edit → compose → publish); the driving agent IS the orchestrator, calling `get_next_stage()`/checkpoint APIs and ToolRegistry tools stage by stage (see lib/checkpoint.py, lib/paths.py). Use this to read/advance a project\'s pipeline state, run a provider tool for a stage, or drive it to the next `awaiting_human` gate — then use the OpenMontage Backlot dashboard (or a future gate tool) for human approval. Same operator-scoped SSH transport as render_remote; no render-node SSH grant needed. Returns stdout/stderr/exitCode (tails truncated).',
+    schema:  S.openmontageExecSchema,
+    shape:   S.openmontageExecShape,
+    gate:    gateRender,
+    handler: async (args, ctx) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      if (!args.python_code && !args.command) return { ok: false, error: 'provide python_code or command' };
+      if (args.python_code && args.command) return { ok: false, error: 'provide exactly one of python_code or command, not both' };
+
+      const OM_DIR = 'openmontage';
+      let command: string;
+      if (args.python_code) {
+        const b64 = Buffer.from(args.python_code, 'utf8').toString('base64');
+        command = `cd "$HOME/${OM_DIR}" && .venv/bin/python -c "import base64;exec(base64.b64decode('${b64}').decode())"`;
+      } else {
+        command = `cd "$HOME/${OM_DIR}" && ${args.command}`;
+      }
+
+      // Anything that legitimately runs longer than the render node's ~10m sshd
+      // exec ceiling MUST go DETACHED (launch-and-poll) — holding the channel
+      // would get SIGKILLed at ~540s. Short calls keep the cheaper sync path.
+      const timeoutSec = args.timeout_seconds ?? 300;
+      const detached = timeoutSec > 480;
+      const res = await execRemoteWithSecrets({
+        command,
+        secretNames: args.secrets ?? [],
+        concurrencyGroup: 'openmontage',
+        detached,
+        timeoutMs: detached ? undefined : Math.max(1_000, timeoutSec * 1000),
+        maxWaitMs: detached ? timeoutSec * 1000 : undefined,
+        agentId: ctx.agentId ?? null,
+        agentName: agent?.name ?? 'agent',
+        sessionId: ctx.sessionId ?? null,
+        runId: ctx.runId ?? null,
+      });
+      return {
+        ok: res.ok,
+        exitCode: res.exitCode,
+        stdout: res.stdout.slice(-6000),
+        stderr: res.stderr.slice(-3000),
+        error: res.error,
+        injectedSecrets: res.injectedSecrets,
+      };
     },
   },
 
@@ -1741,10 +1789,11 @@ Requires SHARED_FAL_API_KEY in the broker.`,
       if (operation === 'edit') {
         const resolved = await resolveImageInput(args.input_image!, ctx, 'public-url');
         if (!resolved.ok) return { ok: false, error: resolved.error };
-        // Field name is model-dependent: kontext-family models take a single
-        // `image_url`; nano-banana/seedream/flux-2/gpt-image-1 edit models take
-        // an `image_urls` array. Default to the array form (majority pattern).
-        const singularField = /kontext|qwen-image-edit/i.test(model);
+        // Field name is model-dependent: kontext-family, flux fill, and the
+        // legacy flux/dev image-to-image endpoints take a single `image_url`;
+        // nano-banana/seedream/flux-2/gpt-image edit models take an `image_urls`
+        // array. Default to the array form (majority pattern).
+        const singularField = /kontext|qwen-image-edit|\/v1\/fill|dev\/image-to-image/i.test(model);
         if (singularField) input.image_url = resolved.value;
         else input.image_urls = [resolved.value];
       }

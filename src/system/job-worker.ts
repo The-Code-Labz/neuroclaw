@@ -269,7 +269,7 @@ async function _runBackgroundAgent(payload: BackgroundAgentPayload): Promise<str
 
 async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAttempts: number): Promise<string> {
   const { chatStream } = await import('../agent/alfred');
-  const { updateTask } = await import('../system/task-manager');
+  const { updateTask, buildTaskAncestry } = await import('../system/task-manager');
 
   const agent = getAgentById(payload.agentId);
   if (!agent) throw new Error(`agent_task: agent ${payload.agentId} not found`);
@@ -303,9 +303,15 @@ async function _runAgentTask(payload: AgentTaskPayload, attempts: number, maxAtt
     return !!row && row.agent_id === payload.agentId;
   };
 
-  const userMessage = payload.taskDescription
+  const base = payload.taskDescription
     ? `${payload.taskTitle}\n\n${payload.taskDescription}`
     : payload.taskTitle;
+  // Prepend goal ancestry (owning project + parent chain) so the agent works the
+  // INTENT, not just the literal title. Rides the volatile user message — never
+  // the stable system prefix — so the prompt-cache stable-prefix split (WS1) is
+  // untouched. Empty for flat tasks → byte-identical to before.
+  const ancestry = buildTaskAncestry(payload.taskId);
+  const userMessage = ancestry ? `${ancestry}\n\n${base}` : base;
 
   let response = '';
   try {
