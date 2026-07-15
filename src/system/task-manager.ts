@@ -412,4 +412,67 @@ export function getTaskByArchonId(archonId: string): AppTask | null {
   return (getDb().prepare('SELECT * FROM tasks WHERE archon_task_id = ? AND archived = 0').get(archonId) as AppTask) ?? null;
 }
 
+/**
+ * Build a compact goal-ancestry block for a task so the working agent sees the
+ * *why* (Paperclip: "every task traces back to the mission"), not just a flat
+ * title. Walks parent_task_id upward (hard depth cap 5 + cycle guard) and
+ * resolves the owning project's title/description.
+ *
+ * Returns '' when the task has neither a parent nor a project — so flat tasks
+ * add ZERO prompt noise and the dispatched user message stays byte-identical to
+ * before. The caller places this on the volatile user message (never the stable
+ * system prefix), so the prompt-cache stable-prefix split (WS1) is untouched.
+ * Kill-switch: TASK_ANCESTRY_ENABLED=false.
+ */
+export function buildTaskAncestry(taskId: string): string {
+  if (process.env.TASK_ANCESTRY_ENABLED === 'false') return '';
+  const db = getDb();
+  const trunc = (s: string): string => (s.length > 120 ? s.slice(0, 117) + '…' : s);
+
+  const self = db.prepare('SELECT id, title, parent_task_id, project_id FROM tasks WHERE id = ?')
+    .get(taskId) as { id: string; title: string; parent_task_id: string | null; project_id: string | null } | undefined;
+  if (!self) return '';
+
+  // Walk parent chain upward → [root … parent, self], depth-capped + cycle-guarded.
+  const chain: string[] = [trunc(self.title)];
+  const seen = new Set<string>([self.id]);
+  let cursor = self.parent_task_id;
+  let depth = 0;
+  while (cursor && depth < 5) {
+    if (seen.has(cursor)) break;               // cycle guard
+    seen.add(cursor);
+    const row = db.prepare('SELECT title, parent_task_id FROM tasks WHERE id = ?')
+      .get(cursor) as { title: string; parent_task_id: string | null } | undefined;
+    if (!row) break;
+    chain.unshift(trunc(row.title));           // prepend → root ends up first
+    cursor = row.parent_task_id;
+    depth++;
+  }
+
+  // Owning project: title = name line, description = goal line (projects has NO
+  // name/goal columns — confirmed schema uses title/description).
+  // CRITICAL [ASAGI]: exclude the seeded default/catch-all project. Every task
+  // without an explicit project is auto-assigned getDefaultProject() (the
+  // "NeuroClaw" row, which HAS a description), so without this guard a genuinely
+  // flat task would emit "Project: NeuroClaw — Default project…" — anti-signal
+  // boilerplate on every dispatch. Only surface a REAL user-created project.
+  let projectLine = '';
+  if (self.project_id && self.project_id !== getDefaultProject().id) {
+    const proj = db.prepare('SELECT title, description FROM projects WHERE id = ?')
+      .get(self.project_id) as { title: string | null; description: string | null } | undefined;
+    if (proj?.title) {
+      projectLine = `Project: ${trunc(proj.title)}${proj.description ? ` — ${trunc(proj.description)}` : ''}`;
+    }
+  }
+
+  const hasParent = chain.length > 1;
+  if (!hasParent && !projectLine) return '';   // flat task → no ancestry, no noise
+
+  const lines = ['<goal-context>'];
+  if (projectLine) lines.push(projectLine);
+  if (hasParent) lines.push(`Goal chain: ${chain.join(' → ')}`);
+  lines.push('</goal-context>');
+  return lines.join('\n');
+}
+
 // TODO [task queue workers]: When status → 'doing', push to BullMQ/Redis for async execution
