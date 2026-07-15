@@ -170,9 +170,13 @@ function truncateContext(text: string): string {
 function insertSubAgentTask(taskId: string, opts: RunSubAgentOptions, provider: string, model: string): void {
   const db = getDb();
   db.prepare(
+    // Wave-2 Item C4 (ASAGI MAJOR): subtasks start life in 'doing' via this raw
+    // INSERT — stamp doing_since or the entire subtask class is permanently
+    // invisible to Sentinel's runaway pass (which requires doing_since NOT NULL).
+    // Subtasks are the unattended, LLM-driven category most like the Canvas wedge.
     `INSERT OR IGNORE INTO tasks
-      (id, title, description, status, notify_policy, agent_id, session_id, task_source, created_at, updated_at)
-     VALUES (?, ?, ?, 'doing', ?, ?, ?, 'subtask', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`,
+      (id, title, description, status, notify_policy, agent_id, session_id, task_source, doing_since, created_at, updated_at)
+     VALUES (?, ?, ?, 'doing', ?, ?, ?, 'subtask', ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))`,
   ).run(
     taskId,
     opts.task.slice(0, 120),
@@ -180,6 +184,7 @@ function insertSubAgentTask(taskId: string, opts: RunSubAgentOptions, provider: 
     opts.notifyPolicy ?? 'done_only',
     opts.parentAgentId ?? null,
     opts.parentSessionId ?? null,
+    Date.now(),
   );
 }
 

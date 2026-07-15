@@ -54,14 +54,20 @@ export function stopJobWorker(): void {
   if (workerTimer) { clearInterval(workerTimer); workerTimer = null; }
 }
 
-// Immortal-live backstop. A wedged agent_task/background_agent run keeps its
-// claim + task heartbeat fresh forever (the 20s timer fires regardless of token
-// progress), so neither Sentinel nor the watchdog will touch it and the per-job
-// stale sweep (claimed_at, heartbeat-refreshed) never fires. This cap uses the
-// IMMUTABLE first_claimed_at (never refreshed): any claimed task-bearing job
-// past it has run longer than every plane's hard timeout (~15min) → the plane
-// abort failed to fire → force-fail the job + task so it stops being immortal.
-const WEDGED_JOB_CAP_MS = 25 * 60 * 1000;
+// Immortal-live backstop — the BLUNT last resort. A wedged agent_task/
+// background_agent run keeps its claim + task heartbeat fresh forever (the 20s
+// timer fires regardless of token progress), so the per-job stale sweep
+// (claimed_at, heartbeat-refreshed) never fires. This cap uses the IMMUTABLE
+// first_claimed_at (never refreshed): any claimed task-bearing job past it has
+// run longer than the backbone's own absolute ceiling AND Sentinel's targeted
+// runaway interrupt → both graceful paths failed → force-fail the job + task.
+//
+// Wave-2 Item C (ASAGI FATAL): must sit ABOVE both graceful ceilings so it is
+// genuinely the LAST line, not the first. Ordering (see config.ts absoluteMaxMs):
+//   absoluteMaxMs (20m) < RUNAWAY_BUDGET_MS (25m) < WEDGED_JOB_CAP_MS (30m).
+// The old 25m value sat BELOW the (old 45m) absoluteMaxMs, making the backbone's
+// graceful bail dead code for 25–45m runs — raised to 30m to restore ordering.
+const WEDGED_JOB_CAP_MS = 30 * 60 * 1000;
 
 async function _recoverWedgedJobs(): Promise<void> {
   const cutoff = new Date(Date.now() - WEDGED_JOB_CAP_MS).toISOString();

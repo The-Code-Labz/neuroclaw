@@ -125,9 +125,9 @@ export async function createTask(
       id, title, description, session_id, agent_id, priority,
       project_id, parent_task_id, assignee, task_order, feature,
       sources, code_examples, priority_level, status, task_source, archon_task_id,
-      verification_mode, routine_key
+      verification_mode, routine_key, doing_since
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     title,
@@ -148,6 +148,11 @@ export async function createTask(
     opts.archon_task_id ?? null,
     opts.verification_mode ?? null,
     opts.routine_key ?? null,
+    // Wave-2 Item C4 (ASAGI MAJOR): a task that starts life already in 'doing'
+    // (e.g. background_agent createTask) must carry a start-stamp or it is
+    // permanently invisible to Sentinel's runaway pass (which requires
+    // doing_since IS NOT NULL). Stamp on the doing edge only.
+    (opts.status ?? 'todo') === 'doing' ? Date.now() : null,
   );
   // Wave-2 Item D: register blocker edges. addTaskDependency guards self-edges,
   // cycles, and unknown ids — a bad blocker id is logged-and-skipped, not fatal.
@@ -237,6 +242,18 @@ export function updateTask(
   // watchdog stuck-event on the same row starts from a clean count (M1).
   if (fields.status === 'done' && fields.failure_count === undefined) {
     sets.push('failure_count = ?'); params.push(0);
+  }
+  // Wave-2 Item C4: maintain the runaway start-stamp on status transitions.
+  //   → 'doing': stamp ONLY on the null→value edge (COALESCE keeps an existing
+  //     start time, so a re-entrant update while already 'doing' can NOT reset
+  //     the clock and let a runaway escape).
+  //   → any other status: clear it, so a later retry re-stamps fresh.
+  // (The claim path stamps unconditionally; this covers the manage_task
+  //  update(status='doing') path and every exit transition.)
+  if (fields.status === 'doing') {
+    sets.push('doing_since = COALESCE(doing_since, ?)'); params.push(Date.now());
+  } else if (fields.status !== undefined) {
+    sets.push('doing_since = ?'); params.push(null);
   }
 
   if (sets.length === 1) return;

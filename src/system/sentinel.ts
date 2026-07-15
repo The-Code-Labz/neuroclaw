@@ -11,7 +11,7 @@
 import { randomUUID } from 'crypto';
 import {
   getDb, getAllAgents, getAgentById,
-  getAlfredAgent, getSentinelAgent, enqueueJob,
+  getAlfredAgent, getSentinelAgent, enqueueJob, bumpFailureCount,
   type AgentRecord,
 } from '../db';
 import { logHive } from './hive-mind';
@@ -21,6 +21,7 @@ import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { sendAlert } from './alert-dispatcher';
 import { isTaskLive } from './task-liveness';
 import { classifyFailure } from './failure-classifier';
+import { stopStream } from './stream-control';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -51,6 +52,39 @@ const USE_LIVENESS = process.env.SENTINEL_USE_LIVENESS_READ !== 'false';
 const ESCALATION_COOLDOWN_MS = parseInt(
   process.env.SENTINEL_ESCALATION_COOLDOWN_MS ?? String(15 * 60_000), 10,
 );
+
+// ── Wave-2 Item C3 · runaway hard-stop ──────────────────────────────────────────
+// The stale pass catches DEAD tasks (!isTaskLive). The runaway pass is its strict
+// complement: a task that is ALIVE (heartbeating) but has been in 'doing' past a
+// wall-clock budget — the "heartbeating-but-wedged" case the stale pass can't see
+// (the Canvas-470s hang: the 20s job heartbeat fires regardless of LLM progress,
+// so a wedged single generation stays 'live' forever). It interrupts the live run
+// via stopStream(session_id) — which chains into the backbone's abort controller
+// (Item C1) — then parks the row at 'blocked' with agent_id=null so the zombie
+// run's success path can't overwrite it (stillOwner()=false in job-worker).
+//
+// DEFAULT OFF. Ships inert until (a) one real interrupt is verified in-server and
+// (b) the constant ordering (absoluteMaxMs<budget<WEDGED_JOB_CAP_MS) is confirmed.
+const RUNAWAY_ENABLED = process.env.SENTINEL_RUNAWAY_ENABLED === 'true';
+// Budget must sit between absoluteMaxMs (20m, backbone graceful bail) and
+// WEDGED_JOB_CAP_MS (30m, blunt force-fail) — Sentinel gets the middle slot.
+const RUNAWAY_BUDGET_MS = parseInt(
+  process.env.SENTINEL_RUNAWAY_BUDGET_MS ?? String(25 * 60_000), 10,
+);
+
+// Per-agent override AGENT_RUNAWAY_BUDGET_<NAME> (ms), mirroring the Wave-1
+// token-budget resolver. Name is upper-cased with non-alphanumerics → '_'.
+function resolveRunawayBudget(agentName: string | null): number {
+  if (agentName) {
+    const key = 'AGENT_RUNAWAY_BUDGET_' + agentName.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+    const raw = process.env[key];
+    if (raw && raw.trim()) {
+      const n = parseInt(raw, 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return RUNAWAY_BUDGET_MS;
+}
 
 // ── DB helpers ────────────────────────────────────────────────────────────────
 
@@ -190,6 +224,73 @@ function findStaleTasks(): StaleTask[] {
   if (!USE_LIVENESS) return rows; // kill-switch: legacy behavior
   // Drop any task that is actually being worked on right now.
   return rows.filter(t => !isTaskLive({ id: t.id, agent_id: t.agent_id, session_id: t.session_id, last_heartbeat_at: t.last_heartbeat_at }));
+}
+
+// ── Runaway task finder (Wave-2 Item C3) ────────────────────────────────────────
+
+interface RunawayTask {
+  id:                string;
+  title:             string;
+  agent_id:          string | null;
+  session_id:        string | null;
+  doing_since:       number | null;
+  last_heartbeat_at: number | null;
+  failure_count:     number;
+}
+
+// Strictly complementary to findStaleTasks: LIVE tasks (heartbeat fresh) that
+// have been in 'doing' past their wall-clock budget. NO task_source allowlist —
+// unlike the stale pass, this deliberately covers subtask/background work too,
+// since those unattended LLM runs are the categories most prone to wedging.
+function findRunawayTasks(): RunawayTask[] {
+  const rows = getDb().prepare(`
+    SELECT id, title, agent_id, session_id, doing_since, last_heartbeat_at, failure_count
+    FROM tasks
+    WHERE status = 'doing' AND doing_since IS NOT NULL
+  `).all() as RunawayTask[];
+  const now = Date.now();
+  return rows.filter(t => {
+    // Only LIVE tasks — a dead task is the stale pass's job (no double-processing).
+    if (!isTaskLive({ id: t.id, agent_id: t.agent_id, session_id: t.session_id, last_heartbeat_at: t.last_heartbeat_at })) return false;
+    const budget = resolveRunawayBudget(t.agent_id ? getAgentById(t.agent_id)?.name ?? null : null);
+    return (now - (t.doing_since ?? now)) > budget;
+  });
+}
+
+async function processRunawayTask(task: RunawayTask): Promise<boolean> {
+  // Reuse the escalation cooldown map so one runaway can't spam across scans.
+  if (inCooldown(task.id)) return false;
+
+  const agent      = task.agent_id ? getAgentById(task.agent_id) : null;
+  const budgetMs   = resolveRunawayBudget(agent?.name ?? null);
+  const elapsedMin = Math.round((Date.now() - (task.doing_since ?? Date.now())) / 60_000);
+  const budgetMin  = Math.round(budgetMs / 60_000);
+
+  // 1. Interrupt the live run. stopStream chains into the backbone abort (C1),
+  //    killing a wedged single generation at the HTTP layer. Returns false if no
+  //    stream was registered (a plane that doesn't wire it) — the row-park below
+  //    still protects the task's status either way.
+  const interrupted = task.session_id ? stopStream(task.session_id) : false;
+
+  // 2. Park the row: blocked + agent_id=null. Nulling the owner makes
+  //    stillOwner()=false in job-worker._runAgentTask, so when the zombie run
+  //    finally resolves it can NOT overwrite this 'blocked' back to review/done.
+  const reason = `runaway: exceeded ${budgetMin}m runtime budget (ran ~${elapsedMin}m), interrupted by Sentinel`;
+  updateTask(task.id, { status: 'blocked', agent_id: null, last_error: reason });
+
+  // 3. Telemetry + cooldown.
+  bumpFailureCount(task.id);
+  markEscalated(task.id);
+  logHive('sentinel_runaway', `sentinel: interrupted runaway task "${task.title}" (~${elapsedMin}m > ${budgetMin}m budget)`, getSentinelAgent()?.id, { taskId: task.id, elapsedMin, budgetMin, interrupted });
+  logger.warn('sentinel: runaway task interrupted + blocked', { taskId: task.id, elapsedMin, budgetMin, interrupted, agentName: agent?.name ?? null });
+  sendAlert({
+    severity: 'warn',
+    source:   'sentinel',
+    title:    `Sentinel interrupted runaway task "${task.title}"`,
+    body:     `Task ran ~${elapsedMin}m (budget ${budgetMin}m) while still live — interrupted and parked at 'blocked'. Reply to continue from where it stopped.`,
+    dedupKey: `sentinel_runaway_${task.id}`,
+  }).catch(err => logger.warn('sentinel: sendAlert failed', { error: (err as Error).message }));
+  return true;
 }
 
 // ── Escalation steps ──────────────────────────────────────────────────────────
@@ -614,6 +715,26 @@ export async function runSentinelScan(): Promise<{ checked: number; actedOn: num
         if (await processStaleTask(task)) actedOn++;
       } catch (err) {
         logger.warn('sentinel: error processing stale task', { taskId: task.id, error: (err as Error).message });
+      }
+    }
+
+    // Wave-2 Item C3: runaway pass (default OFF via SENTINEL_RUNAWAY_ENABLED).
+    // Complementary to the stale pass — handles LIVE-but-wedged tasks that have
+    // blown their wall-clock budget. Own try/catch per task so one failure never
+    // aborts the scan.
+    if (RUNAWAY_ENABLED) {
+      try {
+        const runawayTasks = findRunawayTasks();
+        checked += runawayTasks.length;
+        for (const task of runawayTasks) {
+          try {
+            if (await processRunawayTask(task)) actedOn++;
+          } catch (err) {
+            logger.warn('sentinel: error processing runaway task', { taskId: task.id, error: (err as Error).message });
+          }
+        }
+      } catch (err) {
+        logger.warn('sentinel: runaway pass failed', { error: (err as Error).message });
       }
     }
   } catch (err) {

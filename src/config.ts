@@ -574,9 +574,17 @@ export const config = {
       // claude plane's timeoutMs. The streamIdleMs watchdog above only catches
       // SILENCE — a runaway loop that keeps streaming tokens or firing fast tools
       // never goes idle and (with maxTurns high) could run unbounded. This fires
-      // REGARDLESS of activity at a generous wall-clock ceiling, so it never cuts
-      // legit long work — only a genuinely immortal turn. 0 disables.
-      absoluteMaxMs: parseInt(process.env.OPENAI_AGENTS_ABSOLUTE_MAX_MS ?? '2700000', 10),
+      // REGARDLESS of activity at a wall-clock ceiling, so it never cuts legit
+      // long work — only a genuinely immortal turn. 0 disables.
+      //
+      // Wave-2 Item C (ASAGI FATAL): the old default was 45 min (2700000), which
+      // sat ABOVE job-worker's 25-min WEDGED_JOB_CAP_MS — so this graceful ceiling
+      // was DEAD CODE for any 25–45 min run (the blunt force-fail always won
+      // first). Re-derived so the ordering is now correct end-to-end:
+      //   absoluteMaxMs (20m) < RUNAWAY_BUDGET_MS (25m) < WEDGED_JOB_CAP_MS (30m)
+      // i.e. the backbone's own graceful bail gets first crack, THEN Sentinel's
+      // targeted runaway interrupt, THEN the blunt job-worker backstop last.
+      absoluteMaxMs: parseInt(process.env.OPENAI_AGENTS_ABSOLUTE_MAX_MS ?? '1200000', 10),
     };
   },
   get queue() {

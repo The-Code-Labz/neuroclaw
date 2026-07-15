@@ -104,6 +104,7 @@ export type HiveAction =
   | 'sentinel_reassign'
   | 'sentinel_same_agent_retry'
   | 'sentinel_blocked'
+  | 'sentinel_runaway'
   | 'archivist_extracted'
   | 'agent_thought'
   | 'tool_result'
