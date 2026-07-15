@@ -1349,6 +1349,14 @@ export function registerApiRoutes(app: Hono<any>): void {
   const FAL_MODELS_TTL_MS = 60_000;
   let falModelsCache: { at: number; models: string[] } | null = null;
 
+  // OpenArt models (MCP) — all six support BOTH text2image and image2image, so
+  // the same list drives Generate and Edit. Default (first) = the verified,
+  // cheapest nano-banana-2-lite.
+  const STATIC_OPENART_IMAGE_MODELS = [
+    'nano-banana-2-lite', 'nano-banana-2', 'nano-banana-pro',
+    'gpt-image-2', 'byte-plus-seedream-4-5', 'byte-plus-seedream-5-lite',
+  ];
+
   type StudioProviderMode = 'generate' | 'edit';
   interface StudioProviderMeta {
     id:              string;
@@ -1381,6 +1389,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt', supportsSafety: true },
+    { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt' },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1481,6 +1490,8 @@ export function registerApiRoutes(app: Hono<any>): void {
         return config.kie.enabled;
       case 'fal_image':
         return config.fal.enabled;
+      case 'openart_image':
+        return config.openart.enabled;
       case 'gpt_image_generate':
         return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
       case 'gemini_image_generate':
@@ -1644,6 +1655,8 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { prompt };
       } else if (provider === 'kie_image') {
         toolArgs = { prompt, model, aspect_ratio: aspectRatio, output_format: 'png' };
+      } else if (provider === 'openart_image') {
+        toolArgs = { operation: 'generate', model, prompt, aspect_ratio: aspectRatio };
       } else if (provider === 'fal_image') {
         const falSizeMap: Record<string, string> = {
           '1:1': 'square_hd', '9:16': 'portrait_16_9', '16:9': 'landscape_16_9',
@@ -1748,6 +1761,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'abacus_image', label: 'Abacus AI', tier: 1, models: ['flux_kontext_edit', 'gpt_image_edit', 'gpt_image2_edit', 'qwen_image_edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: ['google/nano-banana-edit', 'google/nano-banana-pro-image-to-image', 'flux2/pro-image-to-image', 'flux2/image-to-image', 'grok-imagine/image-to-image', 'gpt/gpt-image-1.5-image-to-image', 'gpt/gpt-image-2-image-to-image', 'qwen/image-edit', 'qwen2/image-edit', 'ideogram/v3-edit', 'ideogram/character-edit', 'bytedance/seedream-v5-pro-image-to-image', 'bytedance/seedream-v5-lite-image-to-image'], requiresSession: false },
     { id: 'fal_image', label: 'fal.ai', tier: 1, models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/qwen-image-edit', 'fal-ai/gpt-image-1/edit-image'], requiresSession: false, supportsSafety: true },
+    { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
     { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
   ];

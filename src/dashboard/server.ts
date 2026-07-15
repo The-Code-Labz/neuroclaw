@@ -646,6 +646,10 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
       // process.env. The Inngest client snapshotted env at construction (before
       // this resolved), so re-sync it now — otherwise inngest.send() has no key.
       void import('../system/inngest-client').then(({ refreshInngestEnv }) => refreshInngestEnv());
+      // OpenArt: prime the "configured" flag from the LIVE broker RT presence
+      // (never snapshotted into process.env — the RT rotates). config.openart.enabled
+      // and the Studio health check delegate to openartConfigured().
+      void import('../infra/openart-auth').then(({ primeOpenArtConfigured }) => primeOpenArtConfigured());
     })
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
     .finally(() => startCatalogRefresh());

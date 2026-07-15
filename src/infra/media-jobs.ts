@@ -85,7 +85,7 @@ async function fetchJson(url: string, init: RequestInit): Promise<{ ok: boolean;
 }
 
 // Download a (soon-to-expire) result URL and return base64 bytes + mime.
-async function downloadBytes(url: string, kind: MediaKind): Promise<MediaJobResultItem> {
+export async function downloadBytes(url: string, kind: MediaKind): Promise<MediaJobResultItem> {
   const res = await fetch(url);
   if (!res.ok) throw new Error(`result download failed (${res.status}) for ${url.slice(0, 120)}`);
   const buf = Buffer.from(await res.arrayBuffer());

@@ -784,6 +784,18 @@ export const falImageShape = {
 };
 export const falImageSchema = z.object(falImageShape);
 
+// ── OpenArt MCP image tool (async: submit→wait→download bytes; gallery-routed) ─
+export const openartImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  operation:    z.enum(['generate', 'edit']).optional().describe("Default 'generate' (text→image, mode text2image). 'edit' (mode image2image) transforms input_image per the prompt and REQUIRES input_image."),
+  input_image:  z.string().optional().describe('For edit: the source/reference image. Pass a session upload id (from list_uploads), a local file path, a base64/data: URI, or a public https URL — the server reads the bytes and uploads them to OpenArt via a presigned PUT. PREFER an upload id or file path for local images (read server-side, never inlined into your context). Ignored for generate.'),
+  model:        z.string().optional().describe('OpenArt model id (NOT displayName). One of: nano-banana-2, nano-banana-pro, nano-banana-2-lite (default), gpt-image-2, byte-plus-seedream-4-5, byte-plus-seedream-5-lite. All support both generate and edit.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio: one of 21:9, 16:9, 3:2, 4:3, 5:4, 1:1 (default), 4:5, 3:4, 2:3, 9:16.'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const openartImageSchema = z.object(openartImageShape);
+
 // ── VoidAI gpt-image (OpenAI Images API) image tool ─────────────────────────
 export const voidaiGptImageShape = {
   prompt:      z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),

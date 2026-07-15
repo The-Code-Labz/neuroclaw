@@ -1787,6 +1787,83 @@ Requires SHARED_FAL_API_KEY in the broker.`,
     },
   },
   {
+    name:        'openart_image',
+    description: `Generate or edit an image via OpenArt (MCP, OAuth) and display it inline in chat.
+
+operation: "generate" (default, text→image) or "edit" (image2image — transform/reference input_image per the prompt; REQUIRES input_image). Models (all support both): nano-banana-2, nano-banana-pro, nano-banana-2-lite (default), gpt-image-2, byte-plus-seedream-4-5, byte-plus-seedream-5-lite. Params: aspect_ratio (1:1 default). Subscription-credit provider (no per-call USD). Images are posted inline and archived to the gallery.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
+    schema: S.openartImageSchema,
+    shape:  S.openartImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+
+      const operation = args.operation ?? 'generate';
+      const mode: 'text2image' | 'image2image' = operation === 'edit' ? 'image2image' : 'text2image';
+      const model = args.model?.trim() || config.openart.imageModel;
+
+      let referenceBytes: { buf: Buffer; mime: string } | undefined;
+      if (operation === 'edit') {
+        if (!args.input_image?.trim()) return { ok: false, error: 'operation "edit" requires input_image.' };
+        // resolveImageInput('data-url') yields a data: URI for upload-ids/paths/base64,
+        // but passes an https URL THROUGH UNCHANGED — so branch on the result (ASAGI #1).
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        try {
+          if (resolved.value.startsWith('data:')) {
+            const m = resolved.value.match(/^data:([^;]+);base64,(.*)$/);
+            if (!m) return { ok: false, error: 'could not parse resolved data URI for edit input' };
+            referenceBytes = { buf: Buffer.from(m[2], 'base64'), mime: m[1] };
+          } else {
+            const r = await fetch(resolved.value, { signal: AbortSignal.timeout(20_000) });
+            if (!r.ok) return { ok: false, error: `fetch edit input failed: HTTP ${r.status}` };
+            referenceBytes = { buf: Buffer.from(await r.arrayBuffer()), mime: r.headers.get('content-type') || 'image/png' };
+          }
+        } catch (err) {
+          return { ok: false, error: `could not read edit input: ${(err as Error).message}` };
+        }
+      }
+
+      const { runOpenArtImage } = await import('../infra/openart-client');
+      let items: Array<{ base64: string; mime: string }>;
+      try {
+        items = await runOpenArtImage({ prompt, model, mode, aspectRatio: args.aspect_ratio, referenceBytes });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const allowedMimes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const normalizeMime = (m: string): string => {
+        const lower = (m || '').toLowerCase();
+        if (lower === 'image/jpg') return 'image/jpeg';
+        return allowedMimes.has(lower) ? lower : 'image/png';
+      };
+
+      // 🔒 bytes-only → deliverAndArchive → gallery (identical to kie/fal).
+      const delivered: string[] = [];
+      for (const item of items) {
+        const res = await deliverAndArchive(
+          { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'openart_image', prompt },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `openart_image[${operation}] ${model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'OpenArt produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model,
+        operation,
+        urls: delivered,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
     name:        'voidai_gpt_image',
     description: `Generate or edit an image via VoidAI's direct API using OpenAI's gpt-image models (default gpt-image-2) and display it inline in chat.
 

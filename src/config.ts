@@ -452,6 +452,23 @@ export const config = {
       enabled:     !!(process.env.FAL_API_KEY?.trim()),
     };
   },
+  // OpenArt — MCP-only media provider (generate + edit), OAuth 2.1 Bearer.
+  // ⚠️ Auth is a ROTATING refresh token read LIVE from the broker by the token
+  // manager (src/infra/openart-auth.ts) — it MUST NOT be snapshotted into
+  // process.env or added to SECRET_REGISTRY, or a stale RT would nuke the token
+  // family. `enabled` delegates to openartConfigured() (single source of truth,
+  // primed async at boot via primeOpenArtConfigured()).
+  get openart() {
+    // Lazy import avoids a config↔auth module cycle at load time.
+    let enabled = false;
+    try { enabled = require('./infra/openart-auth').openartConfigured(); } catch { enabled = false; }
+    return {
+      clientId: process.env.OPENART_CLIENT_ID?.trim() || '5wUuGDLn4m9MMNwh4FJU',
+      mcpUrl:   process.env.OPENART_MCP_URL?.trim()   || 'https://mcp.openart.ai/mcp',
+      imageModel: process.env.OPENART_IMAGE_MODEL?.trim() || 'nano-banana-2-lite',
+      enabled,
+    };
+  },
   get omniroute() {
     // Self-hosted OpenAI-compatible gateway (200+ upstream providers, auto-fallback,
     // RTK/Caveman compression). Local service like Ollama: key is OPTIONAL (the
@@ -1109,6 +1126,9 @@ export const config = {
       'abacus_image/flux_pro_ultra':         0.06,
       // Pollinations is free-tier / ad-supported; nominal cost for cap math.
       'pollinations':                        0.00,
+      // OpenArt is subscription-credit (no per-call USD); rough flat estimate so
+      // the org/session USD ledger + call-count throttle still engage.
+      'openart_image':                       0.02,
     };
     // Allow operator overrides as JSON: STUDIO_COST_MAP='{"voidai_image":0.04}'
     try {
