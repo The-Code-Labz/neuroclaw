@@ -21,8 +21,10 @@ function authHeader(token: string): Record<string, string> {
 }
 
 /** Call an OpenArt MCP tool with a Bearer token, retrying ONCE on a 401 with a
- *  force-refreshed token (and evicting the stale Bearer-keyed connection). */
-async function openartCall(tool: string, input: Record<string, unknown>): Promise<unknown> {
+ *  force-refreshed token (and evicting the stale Bearer-keyed connection).
+ *  Exported so peers (e.g. openart-usage) reuse the exact token/retry dance
+ *  instead of re-implementing the fragile rotating-RT flow. */
+export async function openartCall(tool: string, input: Record<string, unknown>): Promise<unknown> {
   let token = await getOpenArtAccessToken();
   try {
     return await callTool(OPENART_MCP_URL, tool, input, authHeader(token), 'http');
@@ -42,6 +44,28 @@ async function openartCall(tool: string, input: Record<string, unknown>): Promis
 function normalizeAspect(ratio: string | undefined): string {
   const r = (ratio || '1:1').trim();
   return ASPECT_ENUM.includes(r) ? r : '1:1';
+}
+
+/** Cache of a model+mode's accepted param keys (from openart_model_form_get).
+ *  Models declare `additionalProperties:false`, so a retry must only add params
+ *  the form actually allows — else the server rejects the whole submit. */
+const formKeysCache = new Map<string, Set<string>>();
+
+async function getFormParamKeys(model: string, mode: string): Promise<Set<string>> {
+  const key = `${model}:${mode}`;
+  const hit = formKeysCache.get(key);
+  if (hit) return hit;
+  let keys = new Set<string>();
+  try {
+    const raw = await openartCall('openart_model_form_get', { model, mode });
+    const obj = extractStatus(raw) as unknown as { jsonSchema?: { allOf?: Array<{ properties?: Record<string, unknown> }> } };
+    const props = obj?.jsonSchema?.allOf?.[0]?.properties;
+    if (props) keys = new Set(Object.keys(props));
+  } catch (err) {
+    logger.warn('openart: model_form_get failed (retry-enrichment skipped)', { model, mode, error: (err as Error).message });
+  }
+  formKeysCache.set(key, keys);
+  return keys;
 }
 
 interface OpenArtResource { url?: string; mediaType?: string; metadata?: { format?: string } }
@@ -104,6 +128,27 @@ export interface OpenArtRunInput {
   referenceBytes?: { buf: Buffer; mime: string };
 }
 
+/** Submit one generation and poll to a terminal state. Returns the resources on
+ *  COMPLETED, or a `{ failed }` reason (e.g. Gemini's NO_IMAGE) so the caller can
+ *  decide whether to retry. Throws only on hard/unexpected errors. */
+async function submitAndWait(
+  model: string, mode: string, params: Record<string, unknown>,
+): Promise<{ resources?: OpenArtResource[]; failed?: string }> {
+  const submitRaw = await openartCall('openart_generate_image', { model, mode, params });
+  const submit = extractStatus(submitRaw);
+  const historyId = submit.historyId;
+  if (!historyId) throw new Error(`OpenArt submit returned no historyId: ${JSON.stringify(submitRaw).slice(0, 200)}`);
+
+  for (let i = 0; i < WAIT_MAX_ITERS; i++) {
+    const w = extractStatus(await openartCall('openart_creation_wait', { historyId, timeoutSeconds: WAIT_SECONDS }));
+    if (w.status === 'COMPLETED') return { resources: w.resources };
+    if (w.status === 'FAILED')    return { failed: w.error || 'unknown error' };
+    if (w.status === 'CANCELLED') throw new Error('OpenArt generation was cancelled');
+    logger.info('openart: still running, re-waiting', { historyId, iter: i + 1 });
+  }
+  throw new Error('OpenArt generation is still running after the wait budget — try again shortly.');
+}
+
 /** Run one OpenArt image generation/edit end-to-end and return DOWNLOADED bytes
  *  (base64), ready for deliverAndArchive → gallery. Never returns an OpenArt URL. */
 export async function runOpenArtImage(input: OpenArtRunInput): Promise<Array<{ base64: string; mime: string }>> {
@@ -118,23 +163,27 @@ export async function runOpenArtImage(input: OpenArtRunInput): Promise<Array<{ b
     params.visualReferences = [ref];
   }
 
-  const submitRaw = await openartCall('openart_generate_image', { model: input.model, mode: input.mode, params });
-  const submit = extractStatus(submitRaw);
-  const historyId = submit.historyId;
-  if (!historyId) throw new Error(`OpenArt submit returned no historyId: ${JSON.stringify(submitRaw).slice(0, 200)}`);
+  let res = await submitAndWait(input.model, input.mode, params);
 
-  let resources: OpenArtResource[] | undefined;
-  for (let i = 0; i < WAIT_MAX_ITERS; i++) {
-    const waitRaw = await openartCall('openart_creation_wait', { historyId, timeoutSeconds: WAIT_SECONDS });
-    const w = extractStatus(waitRaw);
-    if (w.status === 'COMPLETED') { resources = w.resources; break; }
-    if (w.status === 'FAILED')    throw new Error(`OpenArt generation failed: ${w.error || 'unknown error'}`);
-    if (w.status === 'CANCELLED') throw new Error('OpenArt generation was cancelled');
-    // STILL_RUNNING → loop again.
-    logger.info('openart: still running, re-waiting', { historyId, iter: i + 1 });
+  // NO_IMAGE recovery: Gemini-backed models (nano-banana = gemini-3.1-flash-image)
+  // intermittently refuse a prompt with reason NO_IMAGE. Retry ONCE — enabling
+  // autoEnhancePrompt when the model's form allows it (it rewrites a weak prompt
+  // into a proper image description, which is exactly what NO_IMAGE needs). Only
+  // add the param if the form permits it (models declare additionalProperties:false).
+  if (res.failed) {
+    logger.warn('openart: generation FAILED, attempting one retry', { model: input.model, mode: input.mode, reason: res.failed });
+    const allowed = await getFormParamKeys(input.model, input.mode);
+    const retryParams = { ...params };
+    if (allowed.has('autoEnhancePrompt')) retryParams.autoEnhancePrompt = true;
+    res = await submitAndWait(input.model, input.mode, retryParams);
+    if (res.failed) {
+      throw new Error(`OpenArt generation failed after retry (${res.failed}). ${input.model} declined this prompt — try rephrasing or a different model.`);
+    }
   }
+
+  const resources = res.resources;
   if (!resources || resources.length === 0) {
-    throw new Error('OpenArt generation is still running after the wait budget — try again shortly.');
+    throw new Error('OpenArt completed but returned no image resources.');
   }
 
   const imageUrls = resources
