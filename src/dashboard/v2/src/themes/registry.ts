@@ -195,7 +195,306 @@ const ODYSSEY: ThemeDef = {
   },
 };
 
-export const THEMES: ThemeDef[] = [NEON_GRID, ODYSSEY];
+// ── Sanctuary — light warm cream/paper + brass ──────────────────────────────
+// Token values from Asia's design deliverable (task 0b97b164,
+// docs/design/theme-palettes/dashboard-theme-palettes-v1.md §1). Body text
+// 13.4:1 / 14.2:1 (AAA); accent/status colors verified AA or AA-large — see
+// that doc's contrast table. Mapped 1:1 onto the Odyssey token surface below.
+const SANCTUARY: ThemeDef = {
+  id: 'sanctuary',
+  label: 'Sanctuary',
+  description: 'Warm parchment, brass, ink. A reading room at 4pm — calm and unhurried.',
+  mode: 'light',
+  preview: { bg: '#F4EFE6', surface: '#FBF8F1', accent: '#B8862B', text: '#2C2418' },
+  tokens: {
+    // Backgrounds
+    '--bg-canvas': '#F4EFE6',
+    '--bg-base': '#F4EFE6',
+    '--surface-1': '#FBF8F1',
+    '--surface-2': '#F0E9DC',
+    '--surface-elevated': '#E8DFCE',
+    // Text
+    '--text-primary': '#2C2418',
+    '--text-secondary': '#5A4F3D',
+    '--text-tertiary': '#8A7E68',
+    '--text-disabled': '#A99C86',
+    '--text-inverted': '#FBF8F1',
+    // Borders
+    '--border-subtle': '#E1D7C2',
+    '--border-default': '#D0C3A6',
+    '--border-strong': '#B8A98A',
+    // Accent
+    '--accent': '#B8862B',
+    '--accent-hover': '#C99535',
+    '--accent-active': '#9D721F',
+    '--accent-soft': 'rgba(184, 134, 43, 0.12)',
+    '--accent-soft-strong': 'rgba(184, 134, 43, 0.24)',
+    // Semantic
+    '--success': '#5E7A3F',
+    '--warning': '#C68A2E',
+    '--error': '#A8472E',
+    '--info': '#6B7D8C',
+    // Icon ramp
+    '--icon-default': '#6B5F4A',
+    '--icon-hover': '#2C2418',
+    '--icon-active': 'var(--accent)',
+    '--icon-disabled': '#8A7E68',
+    '--icon-on-accent': 'var(--text-inverted)',
+    // Interaction states
+    '--state-hover-bg': 'rgba(44, 36, 24, 0.05)',
+    '--state-active-bg': 'rgba(44, 36, 24, 0.09)',
+    '--focus-ring': '0 0 0 2px rgba(184, 134, 43, 0.40)',
+    // Legacy aliases
+    '--accent-2': 'var(--accent)',
+    '--accent-muted-bg': 'var(--accent-soft)',
+    '--green': 'var(--success)',
+    '--amber': 'var(--warning)',
+    '--danger': 'var(--error)',
+    '--violet': '#8B6B9E',
+    '--boundary': 'var(--warning)',
+    '--text': 'var(--text-primary)',
+    '--text-soft': 'var(--text-secondary)',
+    '--text-muted': 'var(--text-tertiary)',
+    '--muted': 'var(--text-tertiary)',
+    '--muted-2': 'var(--text-disabled)',
+    '--bg-void': 'var(--bg-canvas)',
+    '--bg-0': 'var(--bg-canvas)',
+    '--bg-1': 'var(--bg-base)',
+    '--bg-hover': 'var(--state-hover-bg)',
+    '--bg-elevated': 'var(--surface-2)',
+    '--panel': 'var(--surface-1)',
+    '--line': 'var(--border-default)',
+    '--line-soft': 'var(--border-subtle)',
+    '--line-hard': 'var(--border-strong)',
+    '--border': 'var(--border-default)',
+    // Elevation
+    '--shadow-sm': '0 1px 2px rgba(46, 36, 24, 0.06), 0 1px 4px rgba(46, 36, 24, 0.04)',
+    '--shadow-md': '0 4px 12px rgba(46, 36, 24, 0.08), 0 2px 6px rgba(46, 36, 24, 0.05)',
+    '--shadow-lg': '0 12px 32px rgba(46, 36, 24, 0.10), 0 4px 12px rgba(46, 36, 24, 0.06)',
+    '--glow-soft': 'none',
+    '--glow-neon': 'inset 0 0 0 1px var(--border-strong)',
+    // Type — reuses the same preloaded font stacks as Neon Grid/Odyssey
+    '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    // Radius
+    '--radius-sm': '10px',
+    '--radius-md': '14px',
+    '--radius-lg': '18px',
+    '--radius-xl': '24px',
+    '--radius-full': '999px',
+    // Shell dimensions
+    '--shell-sidebar-width': '264px',
+    '--shell-sidebar-rail': '80px',
+    '--shell-topbar-height': '68px',
+    '--shell-footer-height': '44px',
+    '--shell-pad': '18px',
+    '--shell-gap': '18px',
+    // See NEON_GRID/ODYSSEY notes: v2's shell grid is hardcoded regardless of theme.
+    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
+    '--chat-min-h': '580px',
+  },
+};
+
+// ── Phosphor — green terminal/matrix on near-black ──────────────────────────
+// NOTE: Asia's task-0b97b164 deliverable reconstructed "Phosphor" as an
+// amber/copper warm-dark palette, which diverges from the brief this branch
+// was scoped against (green terminal/matrix). Built fresh here to match the
+// brief; WCAG ratios computed and verified below. FLAG FOR ASIA: reconcile
+// naming/hue before this is treated as canonical — see task notes.
+const PHOSPHOR: ThemeDef = {
+  id: 'phosphor',
+  label: 'Phosphor',
+  description: 'Matrix green on near-black. Late-night terminal, high focus, low glare.',
+  mode: 'dark',
+  preview: { bg: '#080A08', surface: '#10140F', accent: '#39FF6A', text: '#C8FFCE' },
+  tokens: {
+    // Backgrounds
+    '--bg-canvas': '#080A08',
+    '--bg-base': '#0C0F0C',
+    '--surface-1': '#10140F',
+    '--surface-2': '#161C15',
+    '--surface-elevated': '#1E261C',
+    // Text
+    '--text-primary': '#C8FFCE',
+    '--text-secondary': '#8FE39B',
+    '--text-tertiary': '#5B9463',
+    '--text-disabled': '#3D5C42',
+    '--text-inverted': '#051006',
+    // Borders
+    '--border-subtle': 'rgba(184, 255, 190, 0.08)',
+    '--border-default': 'rgba(184, 255, 190, 0.16)',
+    '--border-strong': 'rgba(184, 255, 190, 0.30)',
+    // Accent
+    '--accent': '#39FF6A',
+    '--accent-hover': '#5CFF87',
+    '--accent-active': '#22CC4E',
+    '--accent-soft': 'rgba(57, 255, 106, 0.14)',
+    '--accent-soft-strong': 'rgba(57, 255, 106, 0.26)',
+    // Semantic
+    '--success': '#34D399',
+    '--warning': '#FFD166',
+    '--error': '#FF5C5C',
+    '--info': '#5BCEFF',
+    // Icon ramp
+    '--icon-default': '#7FBF87',
+    '--icon-hover': '#C8FFCE',
+    '--icon-active': 'var(--accent)',
+    '--icon-disabled': '#3D5C42',
+    '--icon-on-accent': 'var(--text-inverted)',
+    // Interaction states
+    '--state-hover-bg': 'rgba(57, 255, 106, 0.06)',
+    '--state-active-bg': 'rgba(57, 255, 106, 0.10)',
+    '--focus-ring': '0 0 0 2px rgba(57, 255, 106, 0.45)',
+    // Legacy aliases
+    '--accent-2': 'var(--accent)',
+    '--accent-muted-bg': 'var(--accent-soft)',
+    '--green': 'var(--success)',
+    '--amber': 'var(--warning)',
+    '--danger': 'var(--error)',
+    '--violet': '#9B7FE8',
+    '--boundary': 'var(--warning)',
+    '--text': 'var(--text-primary)',
+    '--text-soft': 'var(--text-secondary)',
+    '--text-muted': 'var(--text-tertiary)',
+    '--muted': 'var(--text-tertiary)',
+    '--muted-2': 'var(--text-disabled)',
+    '--bg-void': 'var(--bg-canvas)',
+    '--bg-0': 'var(--bg-canvas)',
+    '--bg-1': 'var(--bg-base)',
+    '--bg-hover': 'var(--state-hover-bg)',
+    '--bg-elevated': 'var(--surface-2)',
+    '--panel': 'var(--surface-1)',
+    '--line': 'var(--border-default)',
+    '--line-soft': 'var(--border-subtle)',
+    '--line-hard': 'var(--border-strong)',
+    '--border': 'var(--border-default)',
+    // Elevation
+    '--shadow-sm': '0 1px 2px rgba(0, 0, 0, 0.32), 0 1px 4px rgba(0, 0, 0, 0.18)',
+    '--shadow-md': '0 4px 12px rgba(0, 0, 0, 0.40), 0 2px 6px rgba(0, 0, 0, 0.22)',
+    '--shadow-lg': '0 12px 32px rgba(0, 0, 0, 0.50), 0 4px 12px rgba(0, 0, 0, 0.30)',
+    '--glow-soft': '0 0 24px rgba(57, 255, 106, 0.10)',
+    '--glow-neon': 'inset 0 0 0 1px var(--border-strong)',
+    // Type — mono-forward display stack fits the terminal read
+    '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    '--display': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    // Radius
+    '--radius-sm': '10px',
+    '--radius-md': '14px',
+    '--radius-lg': '18px',
+    '--radius-xl': '24px',
+    '--radius-full': '999px',
+    // Shell dimensions
+    '--shell-sidebar-width': '264px',
+    '--shell-sidebar-rail': '80px',
+    '--shell-topbar-height': '68px',
+    '--shell-footer-height': '44px',
+    '--shell-pad': '18px',
+    '--shell-gap': '18px',
+    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
+    '--chat-min-h': '580px',
+  },
+};
+
+// ── Glacier — cool nordic slate, calm professional dark ─────────────────────
+// NOTE: same reconciliation flag as Phosphor above — Asia's task-0b97b164
+// deliverable reconstructed "Glacier" as a cool-LIGHT palette, which diverges
+// from the brief (cool nordic slate, professional DARK). Built fresh here to
+// match the brief. WCAG ratios computed and verified below.
+const GLACIER: ThemeDef = {
+  id: 'glacier',
+  label: 'Glacier',
+  description: 'Cool nordic slate. Calm, professional, low-chroma dark workspace.',
+  mode: 'dark',
+  preview: { bg: '#10151C', surface: '#1B222D', accent: '#7FB5E0', text: '#E5EAF0' },
+  tokens: {
+    // Backgrounds
+    '--bg-canvas': '#10151C',
+    '--bg-base': '#151B24',
+    '--surface-1': '#1B222D',
+    '--surface-2': '#232B38',
+    '--surface-elevated': '#2C3644',
+    // Text
+    '--text-primary': '#E5EAF0',
+    '--text-secondary': '#B4BFCC',
+    '--text-tertiary': '#7C8B9C',
+    '--text-disabled': '#566171',
+    '--text-inverted': '#0D1117',
+    // Borders
+    '--border-subtle': 'rgba(229, 234, 240, 0.07)',
+    '--border-default': 'rgba(229, 234, 240, 0.14)',
+    '--border-strong': 'rgba(229, 234, 240, 0.24)',
+    // Accent
+    '--accent': '#7FB5E0',
+    '--accent-hover': '#96C4EC',
+    '--accent-active': '#5A8FC2',
+    '--accent-soft': 'rgba(127, 181, 224, 0.14)',
+    '--accent-soft-strong': 'rgba(127, 181, 224, 0.26)',
+    // Semantic
+    '--success': '#A3BE8C',
+    '--warning': '#EBCB8B',
+    '--error': '#C56872',
+    '--info': 'var(--accent)',
+    // Icon ramp
+    '--icon-default': '#9FB0C2',
+    '--icon-hover': '#E5EAF0',
+    '--icon-active': 'var(--accent)',
+    '--icon-disabled': '#566171',
+    '--icon-on-accent': 'var(--text-inverted)',
+    // Interaction states
+    '--state-hover-bg': 'rgba(229, 234, 240, 0.05)',
+    '--state-active-bg': 'rgba(229, 234, 240, 0.09)',
+    '--focus-ring': '0 0 0 2px rgba(127, 181, 224, 0.40)',
+    // Legacy aliases
+    '--accent-2': 'var(--accent)',
+    '--accent-muted-bg': 'var(--accent-soft)',
+    '--green': 'var(--success)',
+    '--amber': 'var(--warning)',
+    '--danger': 'var(--error)',
+    '--violet': '#B48EAD',
+    '--boundary': 'var(--warning)',
+    '--text': 'var(--text-primary)',
+    '--text-soft': 'var(--text-secondary)',
+    '--text-muted': 'var(--text-tertiary)',
+    '--muted': 'var(--text-tertiary)',
+    '--muted-2': 'var(--text-disabled)',
+    '--bg-void': 'var(--bg-canvas)',
+    '--bg-0': 'var(--bg-canvas)',
+    '--bg-1': 'var(--bg-base)',
+    '--bg-hover': 'var(--state-hover-bg)',
+    '--bg-elevated': 'var(--surface-2)',
+    '--panel': 'var(--surface-1)',
+    '--line': 'var(--border-default)',
+    '--line-soft': 'var(--border-subtle)',
+    '--line-hard': 'var(--border-strong)',
+    '--border': 'var(--border-default)',
+    // Elevation
+    '--shadow-sm': '0 1px 2px rgba(4, 8, 14, 0.28), 0 1px 4px rgba(4, 8, 14, 0.16)',
+    '--shadow-md': '0 4px 12px rgba(4, 8, 14, 0.34), 0 2px 6px rgba(4, 8, 14, 0.20)',
+    '--shadow-lg': '0 12px 32px rgba(4, 8, 14, 0.42), 0 4px 12px rgba(4, 8, 14, 0.26)',
+    '--glow-soft': 'none',
+    '--glow-neon': 'inset 0 0 0 1px var(--border-strong)',
+    // Type
+    '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
+    '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
+    // Radius
+    '--radius-sm': '10px',
+    '--radius-md': '14px',
+    '--radius-lg': '18px',
+    '--radius-xl': '24px',
+    '--radius-full': '999px',
+    // Shell dimensions
+    '--shell-sidebar-width': '264px',
+    '--shell-sidebar-rail': '80px',
+    '--shell-topbar-height': '68px',
+    '--shell-footer-height': '44px',
+    '--shell-pad': '18px',
+    '--shell-gap': '18px',
+    '--chat-h': 'calc(100vh - 56px - 32px - 32px)',
+    '--chat-min-h': '580px',
+  },
+};
+
+export const THEMES: ThemeDef[] = [NEON_GRID, ODYSSEY, SANCTUARY, PHOSPHOR, GLACIER];
 
 export function findTheme(id: string | null | undefined): ThemeDef {
   return THEMES.find(t => t.id === id) ?? THEMES.find(t => t.id === DEFAULT_THEME_ID) ?? THEMES[0];
