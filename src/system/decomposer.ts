@@ -69,8 +69,8 @@ async function retryComplexityCheck(userMessage: string): Promise<boolean> {
     max_tokens:  retryMaxTokens,
     stream:      false as const,
   };
-  // VoidAI (haiku) first, OpenRouter (callArgs.model) on any error/timeout.
-  const response = await bgChatCompletion(callArgs, { label: 'decomposer:complexity' });
+  // Native MiniMax-M3 lane — off VoidAI's flaky proxy path.
+  const response = await bgChatCompletion(callArgs, { preferMinimax: true, label: 'decomposer:complexity' });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const answer = ((response as any).choices[0]?.message?.content ?? '').trim().toLowerCase();
   logger.info('decomposer: second-chance complexity check', { answer });
@@ -171,7 +171,7 @@ export async function decomposeTask(
     const attemptDecompose = async (maxTokens: number): Promise<{ raw: string; parsed: DecompositionResult | null }> => {
       const response = await bgChatCompletion({
         model, messages, temperature: 0, max_tokens: maxTokens, stream: false,
-      }, { label: 'decomposer:decompose' });
+      }, { preferMinimax: true, label: 'decomposer:decompose' });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const rawText = (response as any).choices[0]?.message?.content?.trim() ?? '';
       const clean   = rawText.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '').trim();
@@ -285,7 +285,7 @@ export async function mergeResults(
       messages,
       stream:     false,
       max_tokens: 8000,
-    }, { label: 'decomposer:merge' });
+    }, { preferMinimax: true, label: 'decomposer:merge' });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const merged = (response as any).choices[0]?.message?.content?.trim() || stepResults.map(s => s.result).join('\n\n---\n\n');

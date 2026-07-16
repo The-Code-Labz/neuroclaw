@@ -235,8 +235,10 @@ export const config = {
 
       // In-process tiered review service (pre-gate → Tier-1 → Tier-2).
       enabled:            (process.env.REVIEW_ENABLED ?? 'true').toLowerCase() !== 'false',
-      tier1CodeModel:     process.env.REVIEW_T1_CODE_MODEL?.trim()  || 'gpt-4.1-mini',
-      tier1NonCodeModel:  process.env.REVIEW_T1_PROSE_MODEL?.trim() || 'gpt-4.1-nano',
+      // Default to MiniMax-M3 (native lane, off the flaky VoidAI proxy path) — override
+      // back to a VoidAI model id via env if needed; runTier1 detects the lane by prefix.
+      tier1CodeModel:     process.env.REVIEW_T1_CODE_MODEL?.trim()  || 'MiniMax-M3',
+      tier1NonCodeModel:  process.env.REVIEW_T1_PROSE_MODEL?.trim() || 'MiniMax-M3',
       // Primary rides the OpenRouter lane (preferGemini) → needs the provider-prefixed
       // slug (bare 'claude-sonnet-4-6' 400s there). Fallback rides the VoidAI lane →
       // needs a VoidAI-valid id ('kimi-for-coding' 404s there). Both are Sonnet 4.6 on
