@@ -115,29 +115,52 @@ jobs:
             exit "${GITLEAKS_EXIT}"
           fi
 
-      # Defense-in-depth. `trufflehog` with a bare `path:` (no base/head refs)
-      # runs in filesystem mode — it does NOT require or use git history, so
-      # this one was never subject to the same git-mode bug as gitleaks-action.
-      # We still add an explicit files-scanned guard below: this action doesn't
-      # surface a scanned-byte count the way the CLI does, so we verify the
-      # scan target actually had files in it independently of the action's own
-      # pass/fail signal.
-      - name: Secondary secret-scan (trufflehog filesystem mode, defense in depth)
-        id: trufflehog
-        uses: trufflesecurity/trufflehog@main
-        with:
-          path: ${{ github.workspace }}/sanitized-out
-          extra_args: --only-verified --fail --no-update
-
-      - name: Trufflehog files-scanned guard
+      # CORRECTION (found during the re-dry-run that validated the gitleaks fix
+      # above): `trufflesecurity/trufflehog@main` is ALSO git-mode-only — it runs
+      # `git status` as a precondition, then `docker run ... git file:///tmp/
+      # --since-commit --branch` no matter what `path:` you pass. Pointed at
+      # sanitized-out/ (deliberately .git-stripped) it hit "fatal: not a git
+      # repository" and failed the job — same root cause as the gitleaks-action
+      # bug, just failing loud instead of failing open. Replaced with the
+      # trufflehog CLI's own `filesystem` subcommand via its official image —
+      # no git involved, actually walks the snapshot's files.
+      #
+      # Independent, deterministic proof the scan target isn't empty — computed
+      # by us, not parsed from either tool's internal log format, so it can't
+      # drift silently if a future trufflehog/gitleaks release changes its
+      # output. This is the guard that would have caught the original bug even
+      # if the tool's own exit code had (wrongly) reported success.
+      - name: Prove the scan target is non-empty before scanning
+        id: scan-target-check
         shell: bash
         run: |
           set -euo pipefail
           FILE_COUNT="$(find "${GITHUB_WORKSPACE}/sanitized-out" -type f | wc -l)"
-          echo "trufflehog scan target contained ${FILE_COUNT} files."
+          echo "sanitized-out contains ${FILE_COUNT} files."
           if [[ "${FILE_COUNT}" -eq 0 ]]; then
-            echo "::error::sanitized-out is empty — trufflehog could not have scanned anything meaningful. Treating as a GATE FAILURE."
+            echo "::error::sanitized-out is empty — no filesystem scanner could scan anything meaningful. Treating as a GATE FAILURE, not a pass."
             exit 1
+          fi
+          echo "file-count-guard-satisfied (${FILE_COUNT} files) — proceeding to trufflehog."
+
+      - name: Secondary secret-scan (trufflehog CLI, filesystem mode, defense in depth)
+        id: trufflehog
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOG_FILE="${GITHUB_WORKSPACE}/trufflehog-scan.log"
+          set +e
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/sanitized-out:/scan:ro" \
+            ghcr.io/trufflesecurity/trufflehog:latest \
+            filesystem /scan \
+            --only-verified --fail --no-update 2>&1 | tee "${LOG_FILE}"
+          TH_EXIT="${PIPESTATUS[0]}"
+          set -e
+          echo "trufflehog CLI exit code: ${TH_EXIT} (0 = no verified findings, 183 = --fail triggered by a verified finding)"
+          if [[ "${TH_EXIT}" -ne 0 ]]; then
+            echo "::error::trufflehog reported verified findings or failed to run (exit ${TH_EXIT}). See trufflehog-scan.log in the uploaded artifact."
+            exit "${TH_EXIT}"
           fi
 
       - name: Squash into single commit on top of public/main
@@ -193,5 +216,6 @@ jobs:
           path: |
             gitleaks-report.sarif
             gitleaks-scan.log
+            trufflehog-scan.log
           retention-days: 90
           if-no-files-found: warn
