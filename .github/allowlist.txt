@@ -5,8 +5,15 @@
 #
 # Reviewed 2026-07-15 against the real private tree. Entries NOT listed here
 # (pydantic-agents, packages, .gemini, huashu-design, infra, integrations,
-# scripts, sql, supabase, skills, .planning) are intentionally EXCLUDED pending
-# per-path human review — see docs/design/sanitized-public-release/README.md.
+# scripts, skills, .planning) are intentionally EXCLUDED pending per-path
+# human review — see docs/design/sanitized-public-release/README.md.
+# (sql/supabase were promoted to allowlisted below on 2026-07-15 after
+# review — this note updated 2026-07-16 to stop saying otherwise.)
+#
+# HARD BACKSTOP: .gemini, scripts, pydantic-agents, packages, huashu-design,
+# infra, integrations, skills, secrets, credentials, .planning can never
+# leak via a mis-edit here alone — see .github/never-allow.txt, which
+# sanitize.sh enforces unconditionally after this file is read.
 
 # --- product source (the point of the open-source release) ---
 src
