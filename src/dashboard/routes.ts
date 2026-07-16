@@ -5171,6 +5171,11 @@ except Exception as e:
     return c.json({
       ok: true,
       configured:    config.canva.configured, // DCR client_id/secret present in process.env
+      // loopbackReady: the configured client_id was actually registered via
+      // loopback DCR (not a stale public-host client left over from an
+      // earlier attempt). The card must gate the authorize link on THIS,
+      // not on `configured` — see mcp/canva-oauth.ts isLoopbackClientRegistered().
+      loopbackReady: config.canva.loopbackReady,
       hasToken:      config.canva.hasToken,    // a user has completed consent
       pendingRestart: brokerConfigured && !config.canva.configured, // saved to broker, awaiting boot re-hydrate
       serverStatus:  row?.status ?? null,
@@ -5204,7 +5209,16 @@ except Exception as e:
   });
 
   app.get('/api/oauth/canva/start', async (c) => {
-    const { startAuthorize } = await import('../mcp/canva-oauth');
+    const { startAuthorize, isLoopbackClientRegistered } = await import('../mcp/canva-oauth');
+    // Hard gate: never build an authorize URL against a client that wasn't
+    // registered via THIS module's loopback DCR step (register-dcr above).
+    // Without this, a stale non-loopback client left in .env/broker from an
+    // earlier attempt pairs with the loopback redirect_uri at /authorize and
+    // Canva returns HTTP 500 (proven live 2026-07-15). configured:true is
+    // not sufficient — see mcp/canva-oauth.ts isLoopbackClientRegistered().
+    if (!isLoopbackClientRegistered()) {
+      return c.json({ ok: false, error: 'register a loopback client first — click "Register Canva App" before connecting' }, 400);
+    }
     const start = startAuthorize();
     if (!start) return c.json({ ok: false, error: 'canva_oauth_not_configured — set CANVA_CLIENT_ID/CANVA_CLIENT_SECRET via the broker first' }, 400);
     return c.redirect(start.url, 302);
