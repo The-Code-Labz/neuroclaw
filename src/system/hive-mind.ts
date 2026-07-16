@@ -106,6 +106,7 @@ export type HiveAction =
   | 'sentinel_same_agent_retry'
   | 'sentinel_blocked'
   | 'sentinel_runaway'
+  | 'agent_budget'
   | 'archivist_extracted'
   | 'agent_thought'
   | 'tool_result'

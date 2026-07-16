@@ -12,6 +12,7 @@ import { Tui, installGlobalHandlers } from './cli/tui';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from './broker/bootstrap';
 import { initAntigravityModel } from './providers/antigravity';
 import { startCleanupScheduler } from './system/cleanup';
+import { checkStandardsFreshness } from './standards/freshness';
 
 async function main(): Promise<void> {
   setCliMode(true);
@@ -43,6 +44,7 @@ async function main(): Promise<void> {
   initAntigravityModel();
   startLogAnalyzer();
   startCleanupScheduler();
+  checkStandardsFreshness();
 
   // ── TUI init ─────────────────────────────────────────────────────────────
   const tui = new Tui(process.stdin, process.stdout);

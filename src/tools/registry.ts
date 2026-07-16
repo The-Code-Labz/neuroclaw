@@ -846,6 +846,67 @@ export const registry: ToolDef[] = [
       };
     },
   },
+  {
+    name:        'run_montage',
+    description: 'Start (or resume) an OpenMontage video project and hand it to Sachi Komine — the orchestrator agent who drives the stage-gated pipeline (assets → edit → compose → publish) to its next human-approval gate. This inits the project on the render node, persists the brief, and enqueues a task to Sachi. It does NOT render inline — Sachi loops the stages via openmontage_exec and parks at each awaiting_human gate; approve/reject in the Studio › Backlot tab (approval auto-re-triggers Sachi to advance). Returns the project_id (surfaced in Backlot) and the assigned task id.',
+    schema:  S.runMontageSchema,
+    shape:   S.runMontageShape,
+    gate:    gateRender,
+    handler: async (args, ctx) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      const pipeline = (args.pipeline_type ?? 'mvp_zero_key').trim();
+      const brief = (args.brief ?? '').trim();
+      if (!brief) return { ok: false, error: 'brief is required' };
+
+      let pid = args.project_id?.trim();
+      if (pid && !/^[a-zA-Z0-9._-]{1,64}$/.test(pid)) return { ok: false, error: 'invalid project_id (must match ^[a-zA-Z0-9._-]{1,64}$)' };
+      if (!pid) pid = `nc-montage-${Date.now()}`;
+      const title = `Montage: ${brief.slice(0, 60)}`;
+
+      // Init (or reuse) the project on the render node and persist the brief so
+      // post-gate resumes can re-read it (each openmontage_exec is a fresh process).
+      // JSON.stringify produces valid Python string literals — safe interpolation.
+      const py = [
+        'import sys, json',
+        "sys.path.insert(0, '.')",
+        'from lib import checkpoint as cp',
+        'from lib.paths import PROJECTS_DIR',
+        `pid=${JSON.stringify(pid)}; pt=${JSON.stringify(pipeline)}; brief=${JSON.stringify(brief)}; title=${JSON.stringify(title)}`,
+        'pdir = PROJECTS_DIR / pid',
+        'created=False',
+        'if not pdir.exists():',
+        '    cp.init_project(pid, title=title, pipeline_type=pt); created=True',
+        "(pdir / 'brief.txt').write_text(brief, encoding='utf-8')",
+        'print("RESULT="+json.dumps({"ok":True,"project_id":pid,"pipeline_type":pt,"created":created,"next":cp.get_next_stage(PROJECTS_DIR, pid, pt)}))',
+      ].join('\n');
+      const b64 = Buffer.from(py, 'utf8').toString('base64');
+      const command = `cd "$HOME/openmontage" && .venv/bin/python -c "import base64;exec(base64.b64decode('${b64}').decode())"`;
+      const res = await execRemoteWithSecrets({
+        command, secretNames: [], concurrencyGroup: 'openmontage', timeoutMs: 60_000,
+        agentId: ctx.agentId ?? null, agentName: agent?.name ?? 'agent',
+        sessionId: ctx.sessionId ?? null, runId: ctx.runId ?? null,
+      });
+      if (!res.ok) return { ok: false, error: res.error || 'init_project exec failed', stderr: (res.stderr || '').slice(-800) };
+      const m = /RESULT=(\{.*\})/.exec(res.stdout || '');
+      let parsed: { ok?: boolean; next?: string } = {};
+      try { parsed = JSON.parse(m?.[1] ?? '{}'); } catch { /* keep empty */ }
+      if (!parsed.ok) return { ok: false, error: 'init_project failed on node', stdout: (res.stdout || '').slice(-800) };
+
+      const sachi = getAgentByName('Sachi Komine');
+      if (!sachi || sachi.status !== 'active') return { ok: false, error: 'Sachi Komine agent not found or inactive — cannot assign the montage.' };
+
+      const taskTitle = `Advance montage ${pid} to next gate`;
+      const taskDesc = `Drive OpenMontage project "${pid}" (pipeline ${pipeline}) to its next awaiting_human gate using the openmontage-sachi-stage-loop-procedure skill. END YOUR TURN at any awaiting_human gate — do NOT self-approve.\n\nBrief: ${brief}`;
+      const task = await createTask(taskTitle, taskDesc, ctx.sessionId ?? undefined, sachi.id, args.priority ?? 55);
+      enqueueJob('agent_task', {
+        taskId: task.id, agentId: sachi.id, agentName: sachi.name,
+        taskTitle, taskDescription: taskDesc,
+      } satisfies AgentTaskPayload);
+      logHive('agent_task_assigned', `run_montage: assigned "${taskTitle}" to Sachi Komine`, sachi.id, { taskId: task.id, projectId: pid, pipeline });
+
+      return { ok: true, project_id: pid, pipeline_type: pipeline, next_stage: parsed.next, task_id: task.id, assigned_to: sachi.name };
+    },
+  },
 
   // ── NeuroArchive (MinIO long-term reusable asset store) ────────────────────
   // Distinct from the Media gallery: these are durable, deliberately reusable
@@ -1646,7 +1707,8 @@ Requires ABACUS_API_KEY in .env.`,
           inputImage,
         });
       } catch (err) {
-        return { ok: false, error: (err as Error).message };
+        const retriedInternally = (err as { retriedInternally?: boolean })?.retriedInternally === true;
+        return { ok: false, error: (err as Error).message, retriedInternally };
       }
 
       // Meter the compute points Abacus actually consumed (ground truth from
@@ -1991,6 +2053,104 @@ Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠�
         model: result.model,
         media: saved,
         instructions: `Video saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
+    name:        'fal_audio',
+    description: `Generate music/audio via fal.ai's async media queue (default fal-ai/ace-step) and save it to Studio › Media.
+
+Submits a queue job, polls to completion, downloads the audio (mp3/wav), and registers it in the gallery (Studio › Media) — it does NOT post inline (audio is played in the gallery). Text→music by default; pass lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Params: model (fal audio endpoint id), duration (seconds), lyrics. Music renders take ~15-90s.
+
+Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
+    schema: S.falAudioSchema,
+    shape:  S.falAudioShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated audio has nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.fal.audioModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.lyrics && String(args.lyrics).trim()) input.lyrics = String(args.lyrics).trim();
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(falAdapter, model, input, { apiKey: config.fal.apiKey, kind: 'audio', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'audio', mimeType: item.mime || 'audio/mpeg', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'fal_audio', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `audio generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `fal_audio ${result.model}: ${saved.length} audio`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'fal produced no audio.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Music saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
+    name:        'kie_audio',
+    description: `Generate music/song via KIE's unified async job API (default suno/v5) and save it to Studio › Media.
+
+Submits createTask, polls to completion, downloads the audio, and registers it in the gallery (Studio › Media) — it does NOT post inline. Text→music by default; pass lyrics for Suno-style song generation. Params: model (KIE music model id), duration (seconds), lyrics. Music renders take ~30-120s.
+
+Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠️ KIE music model IDs are pending live verification — override the default if it fails.`,
+    schema: S.kieAudioSchema,
+    shape:  S.kieAudioShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated audio has nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.kie.audioModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.lyrics && String(args.lyrics).trim()) input.lyrics = String(args.lyrics).trim();
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(kieAdapter, model, input, { apiKey: config.kie.apiKey, kind: 'audio', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'audio', mimeType: item.mime || 'audio/mpeg', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'kie_audio', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `audio generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `kie_audio ${result.model}: ${saved.length} audio`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'KIE produced no audio.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Music saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
       };
     },
   },
@@ -3420,7 +3580,28 @@ Requires ABACUS_API_KEY in .env.`,
     shape:       S.claimNextTaskShape,
     handler: async (args, ctx) => {
       if (!ctx.agentId) return { ok: false, error: 'claim_next_task requires an agent context' };
-      const { claimNextTaskForAgent } = await import('../db');
+      const { claimNextTaskForAgent, getAgentById } = await import('../db');
+      // Wave-3 Item F: per-agent cumulative spend gate (default OFF / exempt).
+      // Sits BEFORE the claim so an over-budget agent simply picks up no NEW
+      // work — never interrupts running work. Self-resets as spend ages out of
+      // the rolling window. checkAgentBudget returns enabled=false when the
+      // master flag is off OR the agent is exempt, so this is inert by default.
+      try {
+        const { checkAgentBudget } = await import('../system/model-spend');
+        const agentName = getAgentById(ctx.agentId)?.name ?? null;
+        const b = checkAgentBudget(ctx.agentId, agentName);
+        if (b.enabled && b.over) {
+          logHive('agent_budget', `agent paused: over spend budget (${b.spent.toLocaleString()}/${b.budget.toLocaleString()} tok in window) — skipping claim`, ctx.agentId, { spent: b.spent, budget: b.budget, pct: b.pct, windowMs: b.windowMs });
+          logger.warn('[AGENT BUDGET] claim paused — over budget', { agentId: ctx.agentId, agentName, spent: b.spent, budget: b.budget, pct: b.pct });
+          return { ok: true, claimed: false, reason: 'budget_exceeded', spent: b.spent, budget: b.budget, pct: b.pct };
+        }
+        if (b.enabled && b.warn) {
+          logHive('agent_budget', `agent approaching spend budget (${b.pct}% — ${b.spent.toLocaleString()}/${b.budget.toLocaleString()} tok)`, ctx.agentId, { spent: b.spent, budget: b.budget, pct: b.pct, windowMs: b.windowMs });
+          logger.warn('[AGENT BUDGET] approaching budget', { agentId: ctx.agentId, agentName, spent: b.spent, budget: b.budget, pct: b.pct });
+        }
+      } catch (err) {
+        logger.warn('[AGENT BUDGET] gate check failed (fail-open)', { error: (err as Error).message });
+      }
       const row = claimNextTaskForAgent(ctx.agentId, {
         projectId: args.project_id,
         feature:   args.feature,

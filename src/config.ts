@@ -29,6 +29,11 @@ export const config = {
       : `http://localhost:${port}`;
     return {
       port,
+      // Bind address for the HTTP listener. Defaults to loopback-only
+      // (127.0.0.1) for security. Set DASHBOARD_HOST to a NetBird/VPN IP
+      // (e.g. 100.x.x.x) to reach the dashboard from another device over the
+      // VPN. NEVER bind 0.0.0.0 — that exposes the admin UI on the public IP.
+      host: process.env.DASHBOARD_HOST?.trim() || '127.0.0.1',
       token: process.env.DASHBOARD_TOKEN ?? 'change-me',
       publicUrl,
       // Heartbeat staleness threshold for the stale-run sweeper. Runs whose
@@ -235,8 +240,10 @@ export const config = {
 
       // In-process tiered review service (pre-gate → Tier-1 → Tier-2).
       enabled:            (process.env.REVIEW_ENABLED ?? 'true').toLowerCase() !== 'false',
-      tier1CodeModel:     process.env.REVIEW_T1_CODE_MODEL?.trim()  || 'gpt-4.1-mini',
-      tier1NonCodeModel:  process.env.REVIEW_T1_PROSE_MODEL?.trim() || 'gpt-4.1-nano',
+      // Default to MiniMax-M3 (native lane, off the flaky VoidAI proxy path) — override
+      // back to a VoidAI model id via env if needed; runTier1 detects the lane by prefix.
+      tier1CodeModel:     process.env.REVIEW_T1_CODE_MODEL?.trim()  || 'MiniMax-M3',
+      tier1NonCodeModel:  process.env.REVIEW_T1_PROSE_MODEL?.trim() || 'MiniMax-M3',
       // Primary rides the OpenRouter lane (preferGemini) → needs the provider-prefixed
       // slug (bare 'claude-sonnet-4-6' 400s there). Fallback rides the VoidAI lane →
       // needs a VoidAI-valid id ('kimi-for-coding' 404s there). Both are Sonnet 4.6 on
@@ -281,6 +288,14 @@ export const config = {
       // Per-task bounded repair attempts before escalate. Matches task max_retries intent.
       maxRepairAttempts: parseInt(process.env.SELF_HEAL_MAX_REPAIR ?? '2', 10),
       stormThreshold:    parseInt(process.env.SELF_HEAL_STORM_THRESHOLD ?? '3', 10),
+      // rate_limited is a windowed transient the tool boundary already spaced-
+      // retried (Retry-After aware). Gate it behind a HIGHER count than the
+      // permanent-blocker threshold so a busy-upstream burst doesn't trip the
+      // systemic-blocker suppression. Never below stormThreshold.
+      rateLimitStormThreshold: Math.max(
+        parseInt(process.env.SELF_HEAL_STORM_THRESHOLD ?? '3', 10),
+        parseInt(process.env.SELF_HEAL_RATE_LIMIT_STORM_THRESHOLD ?? '8', 10),
+      ),
       // Confidence gate: a stored fix is blind-trusted only at/above this hit-count
       // with a clean verify record AND with verify passes from at least this many
       // distinct sessions. Below the bar the fix is fed as a PRIOR, not injected.
@@ -445,6 +460,7 @@ export const config = {
       baseURL:     process.env.KIE_BASE_URL?.trim() || 'https://api.kie.ai/api/v1',
       imageModel:  process.env.KIE_IMAGE_MODEL?.trim() || 'google/nano-banana',
       videoModel:  process.env.KIE_VIDEO_MODEL?.trim() || 'veo3_fast',
+      audioModel:  process.env.KIE_AUDIO_MODEL?.trim() || 'suno/v5',
       enabled:     !!(process.env.KIE_API_KEY?.trim()),
     };
   },
@@ -456,6 +472,7 @@ export const config = {
       baseURL:     process.env.FAL_BASE_URL?.trim() || 'https://queue.fal.run',
       imageModel:  process.env.FAL_IMAGE_MODEL?.trim() || 'fal-ai/flux/schnell',
       videoModel:  process.env.FAL_VIDEO_MODEL?.trim() || 'fal-ai/wan/v2.2-5b/text-to-video',
+      audioModel:  process.env.FAL_AUDIO_MODEL?.trim() || 'cassetteai/music-generator',
       enabled:     !!(process.env.FAL_API_KEY?.trim()),
     };
   },

@@ -142,6 +142,18 @@ export const openmontageExecShape = {
 };
 export const openmontageExecSchema = z.object(openmontageExecShape);
 
+// run_montage — one-shot trigger that inits (or reuses) an OpenMontage project
+// on the render node and hands it to Sachi (the orchestrator agent) to drive to
+// its next awaiting_human gate. This is the ENTRY POINT for the agent-driven
+// pipeline; Sachi then loops stages via openmontage_exec per the stage-loop skill.
+export const runMontageShape = {
+  brief:         z.string().min(1).describe('The creative brief for the montage — what the video should be about. Sachi reasons over this to author each stage. Persisted on the node so gate-resumes can re-read it.'),
+  pipeline_type: z.string().optional().describe('OpenMontage pipeline manifest id (default "mvp_zero_key"). mvp_zero_key = 4 tool-exec stages (assets→edit→compose→publish). explainer/cinematic/animation add reasoning stages (verify vendored first).'),
+  project_id:    z.string().optional().describe('Reuse an existing project id, or omit to auto-generate (nc-montage-<ts>). Must match ^[a-zA-Z0-9._-]{1,64}$.'),
+  priority:      z.number().int().min(1).max(100).optional().describe('Task priority for the Sachi assignment (default 55).'),
+};
+export const runMontageSchema = z.object(runMontageShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),
@@ -824,6 +836,23 @@ export const kieVideoShape = {
   aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "16:9", "9:16" (model-dependent).'),
 };
 export const kieVideoSchema = z.object(kieVideoShape);
+
+// ── Music / audio generation (async job queue → Studio › Media gallery) ───
+export const falAudioShape = {
+  prompt:   z.string().describe('Text describing the music/audio to generate — genre, mood, instruments, tempo, style.'),
+  model:    z.string().optional().describe('fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/minimax-music (song w/ lyrics), fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (uses tags not prompt).'),
+  duration: z.union([z.number(), z.string()]).optional().describe('Duration in seconds (model-dependent).'),
+  lyrics:   z.string().optional().describe('Optional lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Ignored by instrumental models.'),
+};
+export const falAudioSchema = z.object(falAudioShape);
+
+export const kieAudioShape = {
+  prompt:   z.string().describe('Text describing the music/song to generate — genre, mood, instruments, style.'),
+  model:    z.string().optional().describe('KIE music model id (unified createTask API). Default suno/v5. ⚠️ Model IDs pending live verification — override if a default fails.'),
+  duration: z.union([z.number(), z.string()]).optional().describe('Duration in seconds (model-dependent).'),
+  lyrics:   z.string().optional().describe('Optional lyrics for song generation (Suno-style models).'),
+};
+export const kieAudioSchema = z.object(kieAudioShape);
 
 // ── OpenArt MCP image tool (async: submit→wait→download bytes; gallery-routed) ─
 export const openartImageShape = {

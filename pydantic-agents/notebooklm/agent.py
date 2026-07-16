@@ -21,17 +21,39 @@ from fastmcp import FastMCP
 load_dotenv()
 
 PORT = int(os.getenv("PYDANTIC_NOTEBOOKLM_PORT", "7103"))
-NLM_BIN = os.getenv("NOTEBOOKLM_BIN", "/root/bin/notebooklm")
+
+# We invoke the CLI as `python3 -m notebooklm.notebooklm_cli` instead of the
+# venv's `bin/notebooklm` wrapper script, because that script's shebang is
+# hardcoded to the HOST venv path (/root/.notebooklm-venv/bin/python3), which
+# doesn't exist inside this container (the venv is bind-mounted at a
+# different path here). Using `-m` sidesteps the shebang entirely.
+#
+# Gotcha: the base image sets PYTHONPATH=/app and WORKDIR=/app, and /app
+# happens to contain this agent's OWN package dir (/app/notebooklm/, with
+# agent.py etc.) — same name as the real pip package. If we inherited that
+# PYTHONPATH/cwd, `import notebooklm` would resolve to the wrong package and
+# fail with "No module named notebooklm.notebooklm_cli". So we run the
+# subprocess with an isolated PYTHONPATH (venv site-packages only) and a cwd
+# outside /app.
+NLM_PYTHON = os.getenv("NOTEBOOKLM_PYTHON", "python3")
+NLM_SITE_PACKAGES = os.getenv(
+    "NOTEBOOKLM_SITE_PACKAGES", "/opt/notebooklm/lib/python3.12/site-packages"
+)
+NLM_CWD = os.getenv("NOTEBOOKLM_CWD", "/tmp")
 
 mcp = FastMCP("notebooklm")
 
 
 def _run(*args: str, timeout: int = 120) -> str:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = NLM_SITE_PACKAGES
     result = subprocess.run(
-        [NLM_BIN, *args],
+        [NLM_PYTHON, "-m", "notebooklm.notebooklm_cli", *args],
         capture_output=True,
         text=True,
         timeout=timeout,
+        cwd=NLM_CWD,
+        env=env,
     )
     out = result.stdout.strip()
     err = result.stderr.strip()

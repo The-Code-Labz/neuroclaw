@@ -439,6 +439,12 @@ function initSchema(database: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_model_spend_session ON model_spend(session_id);
     CREATE INDEX IF NOT EXISTS idx_model_spend_recent  ON model_spend(created_at DESC);
+    -- Wave-3 Item F: per-agent rolling-window spend guard (spendForAgentWindow).
+    -- MANDATORY: without this the WHERE agent_id=? AND created_at>? query
+    -- range-scans the created_at index and residual-filters agent_id across
+    -- every agent's rows — a real per-claim cost the moment AGENT_BUDGET_ENABLED
+    -- flips. Ships regardless of budget value; "default OFF" doesn't cover it.
+    CREATE INDEX IF NOT EXISTS idx_model_spend_agent_window ON model_spend(agent_id, created_at);
 
     -- v1.5: PARA areas. Used by the dashboard's PARA Map page to organize
     -- agents into themed rooms (Lifestyle, Finance, Health, Work, Learning).

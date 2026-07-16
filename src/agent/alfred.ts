@@ -1429,6 +1429,7 @@ async function chatStreamCodexCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1514,6 +1515,7 @@ async function chatStreamCodexCli(
       agentId,
       sessionId,
       history:      useCodexAppServer ? history : undefined,
+      signal,
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
@@ -1585,6 +1587,7 @@ async function chatStreamOpencodeCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1648,6 +1651,7 @@ async function chatStreamOpencodeCli(
       agentId,
       sessionId,
       runId:        activeRunId,
+      signal,
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
@@ -1709,6 +1713,7 @@ async function chatStreamAntigravityCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1829,6 +1834,7 @@ async function chatStreamAntigravityCli(
         model,
         agentId,
         sessionId,
+        signal,
       })) {
         await onChunk(chunk);
         textAccum += chunk;
@@ -2253,19 +2259,19 @@ export async function chatStream(
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on codex path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+    return chatStreamCodexCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage, signal);
   }
   if (agentRecord?.provider === 'antigravity') {
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on antigravity path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamAntigravityCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+    return chatStreamAntigravityCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage, signal);
   }
   if (agentRecord?.provider === 'opencode') {
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on opencode path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamOpencodeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+    return chatStreamOpencodeCli(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage, signal);
   }
   if (agentRecord?.provider === 'mcp') {
     if (attachments && attachments.length > 0) {

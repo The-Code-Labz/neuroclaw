@@ -674,6 +674,9 @@ export interface CodexAppServerOptions {
    * already hold their native history and ignore this field.
    */
   history?:      Anthropic.Messages.MessageParam[];
+  /** External abort (runaway/stop). Accepted for signature parity with the
+   *  codex-cli backend; wired to turn/interrupt in Item I3. [Item I] */
+  signal?:       AbortSignal;
 }
 
 export async function* streamCodexAppServerChat(
