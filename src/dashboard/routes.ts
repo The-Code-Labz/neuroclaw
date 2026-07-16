@@ -1266,6 +1266,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/higgsfield/usage', async (c) => {
+    try {
+      // Higgsfield subscription credit balance via the OAuth-gated MCP
+      // (balance → { credits, subscription_plan_type }). Capless → high-water-mark
+      // gauge, same as OpenArt/KIE. See src/infra/higgsfield-usage.ts.
+      const { fetchHiggsfieldUsage } = await import('../infra/higgsfield-usage');
+      return c.json(await fetchHiggsfieldUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'higgsfield', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {

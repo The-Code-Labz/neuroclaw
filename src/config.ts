@@ -474,6 +474,18 @@ export const config = {
       enabled,
     };
   },
+  get higgsfield() {
+    // Lazy import avoids a config↔auth module cycle at load time.
+    let enabled = false;
+    try { enabled = require('./infra/higgsfield-auth').higgsfieldConfigured(); } catch { enabled = false; }
+    return {
+      clientId:   process.env.HIGGSFIELD_CLIENT_ID?.trim() || 'SmaNEDl8PtPUH4Cf',
+      mcpUrl:     process.env.HIGGSFIELD_MCP_URL?.trim()   || 'https://mcp.higgsfield.ai/mcp',
+      imageModel: process.env.HIGGSFIELD_IMAGE_MODEL?.trim() || 'nano_banana_2',
+      videoModel: process.env.HIGGSFIELD_VIDEO_MODEL?.trim() || 'cinematic_studio_3_0',
+      enabled,
+    };
+  },
   get omniroute() {
     // Self-hosted OpenAI-compatible gateway (200+ upstream providers, auto-fallback,
     // RTK/Caveman compression). Local service like Ollama: key is OPTIONAL (the

@@ -1913,6 +1913,141 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
     },
   },
   {
+    name:        'higgsfield_image',
+    description: `Generate an image via Higgsfield (MCP, OAuth) and display it inline in chat.
+
+Text→image via the Higgsfield creative platform. Default model nano_banana_2 (Google, fast high-quality). Params: aspect_ratio (1:1 default; 16:9/9:16/etc), resolution (1k default / 2k / 4k), count (1-4). Subscription-credit provider (no per-call USD). Images are posted inline and archived to the gallery. Use higgsfield_models to discover other models.
+
+Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
+    schema: S.higgsfieldImageSchema,
+    shape:  S.higgsfieldImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
+
+      const model = args.model?.trim() || config.higgsfield.imageModel;
+      const extraParams: Record<string, unknown> = {};
+      if (args.resolution?.trim()) extraParams.resolution = args.resolution.trim();
+
+      const { runHiggsfield } = await import('../infra/higgsfield-client');
+      let items: Array<{ url: string; mime: string; type: string; jobId: string }>;
+      try {
+        items = await runHiggsfield({ type: 'image', prompt, model, aspectRatio: args.aspect_ratio, count: args.count, extraParams });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const delivered: string[] = [];
+      for (const item of items) {
+        const res = await deliverAndArchive(
+          { url: item.url, alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'higgsfield_image', prompt, model },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `higgsfield_image ${model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'Higgsfield produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model,
+        urls: delivered,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'higgsfield_video',
+    description: `Generate a video via Higgsfield (MCP, OAuth) — cinematic text→video — and store it in the Studio › Media gallery.
+
+Default model cinematic_studio_3_0 (Higgsfield cinema-grade). Params: aspect_ratio ('9:16' for TikTok/Reels/Shorts, '16:9' landscape), resolution (480p / 720p default / 1080p / 4k). Subscription-credit provider (no per-call USD). Video generation takes ~60-180s. The finished MP4 lands in Studio › Media automatically. Use higgsfield_models to discover other video models.
+
+Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker AND R2 media storage configured.`,
+    schema: S.higgsfieldVideoSchema,
+    shape:  S.higgsfieldVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — higgsfield_video needs the Media gallery to store output.' };
+
+      const model = args.model?.trim() || config.higgsfield.videoModel;
+      const extraParams: Record<string, unknown> = {};
+      if (args.resolution?.trim()) extraParams.resolution = args.resolution.trim();
+
+      const { runHiggsfield } = await import('../infra/higgsfield-client');
+      let items: Array<{ url: string; mime: string; type: string; jobId: string }>;
+      try {
+        items = await runHiggsfield({ type: 'video', prompt, model, aspectRatio: args.aspect_ratio, extraParams });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const stored: Array<{ id: string; url: string }> = [];
+      for (const item of items) {
+        try {
+          const media = await registerMediaFromUrl(item.url, {
+            kind:       'video',
+            title:      args.alt ?? prompt,
+            prompt,
+            mimeType:   item.mime,
+            sourceTool: 'higgsfield_video',
+            author:     agent?.name ?? 'agent',
+            agentId:    ctx.agentId ?? null,
+            sessionId:  ctx.sessionId ?? null,
+          });
+          stored.push({ id: media.id, url: item.url });
+        } catch (err) {
+          logger.warn('higgsfield_video: media register failed', { error: (err as Error).message });
+        }
+      }
+      logHive('tool_result', `higgsfield_video ${model}: ${stored.length} vid`, ctx.agentId ?? undefined, { model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (stored.length === 0) return { ok: false, error: 'Higgsfield produced video(s) but storing to the Media gallery failed.' };
+      return {
+        ok: true,
+        model,
+        media: stored,
+        instructions: 'Video(s) generated and stored in Studio › Media. Tell the user the video is available in the Media gallery.',
+      };
+    },
+  },
+  {
+    name:        'higgsfield_models',
+    description: 'Discover Higgsfield generation models (image / video / audio / 3d) — returns model ids, names, and capabilities. Use before higgsfield_image/higgsfield_video to pick a non-default model.',
+    schema: S.higgsfieldModelsSchema,
+    shape:  S.higgsfieldModelsShape,
+    handler: async (args) => {
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
+      const { higgsfieldCall } = await import('../infra/higgsfield-client');
+      const action = args.query?.trim() ? 'recommend' : 'list';
+      const input: Record<string, unknown> = { action, limit: args.limit ?? 20 };
+      if (args.type) input.type = args.type;
+      if (args.query?.trim()) input.query = args.query.trim();
+      let raw: unknown;
+      try {
+        raw = await higgsfieldCall('models_explore', input);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      const obj = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+      const items = (obj.items ?? obj.models ?? obj.results ?? raw) as unknown;
+      const list = Array.isArray(items) ? items : [];
+      return {
+        ok: true,
+        count: list.length,
+        models: list.map((m) => {
+          const mm = m as Record<string, unknown>;
+          return { id: mm.id ?? mm.model_id, name: mm.name, type: mm.output_type, provider: mm.provider_name, description: mm.description };
+        }),
+      };
+    },
+  },
+  {
     name:        'voidai_gpt_image',
     description: `Generate or edit an image via VoidAI's direct API using OpenAI's gpt-image models (default gpt-image-2) and display it inline in chat.
 

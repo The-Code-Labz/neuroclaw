@@ -817,6 +817,36 @@ export const openartImageShape = {
 };
 export const openartImageSchema = z.object(openartImageShape);
 
+// ── Higgsfield MCP image tool (async: submit→poll→URL; gallery-routed) ───────
+export const higgsfieldImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate.'),
+  model:        z.string().optional().describe('Higgsfield image model id (default nano_banana_2). Others: use higgsfield_models to discover.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. 1:1 (default), 16:9, 9:16, 3:2, 2:3, 4:3, 3:4, 4:5, 5:4, 21:9.'),
+  resolution:   z.string().optional().describe('Output resolution: 1k (default), 2k, or 4k (higher = more credits).'),
+  count:        z.number().int().min(1).max(4).optional().describe('Number of images to generate (1-4, default 1).'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const higgsfieldImageSchema = z.object(higgsfieldImageShape);
+
+// ── Higgsfield MCP video tool (async: submit→poll→URL; Studio › Media) ───────
+export const higgsfieldVideoShape = {
+  prompt:       z.string().describe('Text describing the video to generate.'),
+  model:        z.string().optional().describe('Higgsfield video model id (default cinematic_studio_3_0). Others: use higgsfield_models to discover.'),
+  aspect_ratio: z.string().optional().describe("Output aspect ratio. Use '9:16' for TikTok/Reels/Shorts (vertical) and '16:9' for landscape (default varies by model)."),
+  resolution:   z.string().optional().describe('Output resolution: 480p, 720p (default), 1080p, or 4k (higher = more credits).'),
+  alt:          z.string().optional().describe('Title/alt text for the video in the Media gallery. Defaults to the prompt.'),
+};
+export const higgsfieldVideoSchema = z.object(higgsfieldVideoShape);
+
+// ── Higgsfield model discovery ──────────────────────────────────────────────
+export const higgsfieldModelsShape = {
+  type:   z.enum(['image', 'video', 'audio', '3d']).optional().describe('Filter models by output type (omit for all).'),
+  query:  z.string().optional().describe('Optional use-case query for recommendations (e.g. "image-to-video, cinematic").'),
+  limit:  z.number().int().min(1).max(50).optional().describe('Max models to return (default 20).'),
+};
+export const higgsfieldModelsSchema = z.object(higgsfieldModelsShape);
+
 // ── VoidAI gpt-image (OpenAI Images API) image tool ─────────────────────────
 export const voidaiGptImageShape = {
   prompt:      z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),

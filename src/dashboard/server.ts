@@ -665,6 +665,8 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
       // (never snapshotted into process.env — the RT rotates). config.openart.enabled
       // and the Studio health check delegate to openartConfigured().
       void import('../infra/openart-auth').then(({ primeOpenArtConfigured }) => primeOpenArtConfigured());
+      // Higgsfield: same live-RT prime (rotating refresh token, never snapshotted).
+      void import('../infra/higgsfield-auth').then(({ primeHiggsfieldConfigured }) => primeHiggsfieldConfigured());
     })
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
     .finally(() => startCatalogRefresh());
