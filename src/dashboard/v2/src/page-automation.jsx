@@ -140,7 +140,7 @@ function JobModal({ job, agents, onSave, onClose }) {
 
   return (
     <div className="modal-back" onClick={onClose}>
-      <div className="nc-panel glow" onClick={e => e.stopPropagation()}
+      <div className="nc-panel glow modal-fixed-width" onClick={e => e.stopPropagation()}
            style={{ width: 560, maxHeight: '88vh', overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
         <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <span className="mono" style={{ fontSize: 13, color: 'var(--accent)' }}>{isEdit ? 'EDIT JOB' : 'NEW JOB'}</span>

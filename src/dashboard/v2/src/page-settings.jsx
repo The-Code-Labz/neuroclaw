@@ -2,7 +2,7 @@
 import { THEMES, DEFAULT_THEME_ID, LAYOUTS, DEFAULT_LAYOUT_ID } from './themes/registry.ts';
 
 const SettingRow = ({ label, hint, children }) => (
-  <div style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 16, padding: '12px 0', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)', alignItems: 'center' }}>
+  <div className="setting-row" style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 16, padding: '12px 0', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)', alignItems: 'center' }}>
     <div>
       <div className="mono" style={{ fontSize: 12, color: 'var(--text)' }}>{label}</div>
       {hint && <div className="mono muted" style={{ fontSize: 10, marginTop: 2 }}>{hint}</div>}
@@ -379,10 +379,10 @@ const EnvEditorTab = () => {
             const showValue = !isSecret || showSecrets[v.key];
 
             return (
-              <div key={v.key} style={{ 
-                display: 'grid', 
-                gridTemplateColumns: '200px 1fr auto', 
-                gap: 12, 
+              <div key={v.key} className="setting-row" style={{
+                display: 'grid',
+                gridTemplateColumns: '200px 1fr auto',
+                gap: 12,
                 padding: '10px 0', 
                 borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)',
                 alignItems: 'center',
