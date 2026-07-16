@@ -26,6 +26,8 @@ import { logger } from '../../utils/logger';
 import { logHive } from '../hive-mind';
 import { buildFailureEvent, FailureEvent } from './failure-event';
 import { recordObservation, recordVerify, getFix } from './failure-memory';
+import type { ToolOutcome } from '../../tools/tool-result-class';
+
 
 export interface ReviewFailureDecision {
   signature:   string;
@@ -45,12 +47,22 @@ export interface ReviewFailureDecision {
 // leak across runs. In-process only, which is correct: a restart ends the run.
 const stormCounts = new Map<string, Map<string, number>>();
 
+// Stopgap for clearRun having zero call sites: bound the ambient bucket so a
+// long-running process outside an autonomous run cannot grow this map forever.
+const AMBIENT_BUCKET_MAX = 64;
+
 function bumpStorm(runId: string | undefined, signature: string): number {
   const key = runId ?? '_ambient';
   let m = stormCounts.get(key);
   if (!m) { m = new Map(); stormCounts.set(key, m); }
   const n = (m.get(signature) ?? 0) + 1;
   m.set(signature, n);
+
+  // Size-bound stopgap for the ambient bucket (F2).
+  if (key === '_ambient' && m.size > AMBIENT_BUCKET_MAX) {
+    const firstKey = m.keys().next().value as string | undefined;
+    if (firstKey !== undefined) m.delete(firstKey);
+  }
   return n;
 }
 
@@ -113,6 +125,63 @@ export function onReviewFailed(opts: {
   } catch (err) {
     // Self-heal must NEVER break the review loop — fail-open to no-op.
     logger.warn('self-heal: onReviewFailed error (ignored)', { error: (err as Error).message });
+    return noop;
+  }
+}
+
+// ── OBSERVE + STORM on a tool failure ───────────────────────────────────────
+// Called from invokeTool() only for permanent/rate_limited outcomes or for a
+// transient that exhausted its retry budget — never for a single transient.
+export function onToolFailed(opts: {
+  toolName: string;
+  error:    string;
+  outcome:  ToolOutcome;
+  runId?:   string;
+}): ReviewFailureDecision {
+  const shadow = config.selfHeal.shadowMode;
+  const noop: ReviewFailureDecision = {
+    signature: '', suppress: false, stormCount: 0, injectFix: null, fixKind: 'none', shadow,
+  };
+  if (!config.selfHeal.enabled) return noop;
+
+  try {
+    const rawError = `${opts.toolName}: ${opts.outcome} — ${opts.error}`;
+    const ev: FailureEvent = buildFailureEvent({
+      phase:       'tool',
+      rawError,
+      artifactRef: opts.toolName,
+      runId:       opts.runId,
+    });
+
+    recordObservation(ev);
+    const stormCount = bumpStorm(opts.runId, ev.signature);
+    const storm      = stormCount >= config.selfHeal.stormThreshold;
+    const fix        = getFix(ev);
+
+    const decision: ReviewFailureDecision = {
+      signature:  ev.signature,
+      suppress:   storm && config.selfHeal.stormBreakerActive,
+      stormCount,
+      injectFix:  (config.selfHeal.fixInjectionActive && fix.kind === 'trusted') ? fix.fix : null,
+      fixKind:    fix.kind,
+      shadow,
+    };
+
+    if (storm) {
+      logHive('self_heal_storm',
+        `Self-heal${shadow ? ' [shadow]' : ''}: tool signature ${ev.signature} failed ${stormCount}× this run — systemic blocker${shadow ? ' (would suppress)' : ' — SUPPRESSED'}`,
+        undefined,
+        { signature: ev.signature, stormCount, phase: ev.phase, module: ev.moduleIdent, severity: 'high' },
+        opts.runId);
+    }
+    logger.info(`self-heal: tool failure observed${shadow ? ' [shadow]' : ''}`, {
+      toolName: opts.toolName, signature: ev.signature, errorClass: ev.errorClass,
+      module: ev.moduleIdent, stormCount, fixKind: fix.kind, outcome: opts.outcome,
+      wouldSuppress: storm,
+    });
+    return decision;
+  } catch (err) {
+    logger.warn('self-heal: onToolFailed error (ignored)', { error: (err as Error).message });
     return noop;
   }
 }

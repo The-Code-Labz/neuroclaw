@@ -1429,6 +1429,7 @@ async function chatStreamCodexCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1514,6 +1515,7 @@ async function chatStreamCodexCli(
       agentId,
       sessionId,
       history:      useCodexAppServer ? history : undefined,
+      signal,
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
@@ -1585,6 +1587,7 @@ async function chatStreamOpencodeCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1648,6 +1651,7 @@ async function chatStreamOpencodeCli(
       agentId,
       sessionId,
       runId:        activeRunId,
+      signal,
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
@@ -1709,6 +1713,7 @@ async function chatStreamAntigravityCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1829,6 +1834,7 @@ async function chatStreamAntigravityCli(
         model,
         agentId,
         sessionId,
+        signal,
       })) {
         await onChunk(chunk);
         textAccum += chunk;

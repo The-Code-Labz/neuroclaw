@@ -1707,7 +1707,8 @@ Requires ABACUS_API_KEY in .env.`,
           inputImage,
         });
       } catch (err) {
-        return { ok: false, error: (err as Error).message };
+        const retriedInternally = (err as { retriedInternally?: boolean })?.retriedInternally === true;
+        return { ok: false, error: (err as Error).message, retriedInternally };
       }
 
       // Meter the compute points Abacus actually consumed (ground truth from
