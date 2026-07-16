@@ -5,19 +5,29 @@
 #
 # Usage: sanitize.sh <private_checkout_dir> <output_dir>
 #
-# DEFENSE MODEL (revised after the 2026-07-15 real-tree audit):
-#   1. PRIMARY  = ALLOWLIST gate (fail-closed): only explicitly-reviewed top-level
-#                 entries survive. Anything else is stripped (default) or hard-fails
-#                 the run (STRICT_ALLOWLIST=1). This is what stops the class of bug
-#                 the real-tree dry-run caught 4x: a new/unknown private dir
-#                 (pydantic-agents/, packages/pi-pack/, .gemini/) leaking because a
-#                 denylist never anticipated it.
+# DEFENSE MODEL (revised after the 2026-07-15 real-tree audit; NEVER-ALLOW gate
+# added 2026-07-16 as a hardening follow-up — see never-allow.txt header):
+#   1. PRIMARY   = ALLOWLIST gate (fail-closed): only explicitly-reviewed top-level
+#                  entries survive. Anything else is stripped (default) or hard-fails
+#                  the run (STRICT_ALLOWLIST=1). This is what stops the class of bug
+#                  the real-tree dry-run caught 4x: a new/unknown private dir
+#                  (pydantic-agents/, packages/pi-pack/, .gemini/) leaking because a
+#                  denylist never anticipated it.
+#   1b. NEVER-ALLOW = unconditional, always-on hard-fail (exit 5) if any of a small,
+#                  independently-maintained set of known-sensitive top-level names
+#                  (never-allow.txt) survives the allowlist gate. Runs regardless of
+#                  STRICT_ALLOWLIST. This is NOT configurable per-run — it exists so
+#                  a single bad edit to allowlist.txt (fat-finger, bad merge) can
+#                  never alone leak one of these paths; a human would have to edit
+#                  BOTH files.
 #   2. SECONDARY = denylist.txt strip INSIDE allowlisted dirs (stray .pem in src/, etc.)
 #   3. RECONCILE = never regress a public-only security fix (reconcile-markers.txt)
 #
 # Config files (in the PARENT dir of this script, i.e. .github/ — sits beside
 # gitleaks.toml, one level up from .github/scripts/):
 #   allowlist.txt         — top-level paths permitted into public (one per line)
+#   never-allow.txt       — top-level names that must NEVER survive, no matter what
+#                            allowlist.txt says (one per line)
 #   denylist.txt          — secondary strip patterns, applied inside allowlisted dirs
 #   reconcile-markers.txt — public security fixes that must never be regressed
 #
@@ -31,6 +41,7 @@ SRC="${1:?private checkout dir required}"
 OUT="${2:?output dir required}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ALLOWLIST_FILE="$(dirname "${SCRIPT_DIR}")/allowlist.txt"
+NEVER_ALLOW_FILE="$(dirname "${SCRIPT_DIR}")/never-allow.txt"
 DENYLIST_FILE="$(dirname "${SCRIPT_DIR}")/denylist.txt"
 MARKERS_FILE="$(dirname "${SCRIPT_DIR}")/reconcile-markers.txt"
 
@@ -79,6 +90,30 @@ if [[ "${#STRIPPED[@]}" -gt 0 ]]; then
   echo "-- ALLOWLIST: stripped ${#STRIPPED[@]} non-allowlisted top-level entries (review these):"
   printf '     - %s\n' "${STRIPPED[@]}"
 fi
+
+# 1b. NEVER-ALLOW gate — unconditional, independent of allowlist.txt/STRICT_ALLOWLIST.
+if [[ ! -f "${NEVER_ALLOW_FILE}" ]]; then
+  echo "!! ERROR: never-allow file not found at ${NEVER_ALLOW_FILE}. Refusing to publish" \
+       "without it — fail closed." >&2
+  exit 2
+fi
+
+NEVER_ALLOW_HITS=()
+while IFS= read -r entry; do
+  [[ -z "${entry}" || "${entry}" == \#* ]] && continue
+  if [[ -e "${OUT}/${entry}" ]]; then
+    NEVER_ALLOW_HITS+=("${entry}")
+  fi
+done < "${NEVER_ALLOW_FILE}"
+
+if [[ "${#NEVER_ALLOW_HITS[@]}" -gt 0 ]]; then
+  echo "!! NEVER-ALLOW FAIL: the following top-level entries survived the allowlist gate" \
+       "but are on the unconditional never-allow list — this should be impossible unless" \
+       "allowlist.txt was edited to include one of them. Refusing to publish:" >&2
+  printf '     - %s\n' "${NEVER_ALLOW_HITS[@]}" >&2
+  exit 5
+fi
+echo "-- NEVER-ALLOW: confirmed none of the $(grep -vcE '^(#|$)' "${NEVER_ALLOW_FILE}") never-allow entries survived."
 
 # 3. SECONDARY — denylist strip INSIDE the surviving allowlisted tree.
 if [[ ! -f "${DENYLIST_FILE}" ]]; then
