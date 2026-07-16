@@ -1,4 +1,5 @@
-"""Grok web agent — generates images via grok.com (Aurora model), exposed as FastMCP.
+"""Grok web agent — generates images via grok.com (Aurora model) and answers
+live-web/X-grounded search queries, exposed as FastMCP.
 
 Drives grok.com with Playwright so image generation uses the web-tier quota (no
 xAI API rate limits) instead of the token-based native API.
@@ -6,11 +7,14 @@ xAI API rate limits) instead of the token-based native API.
 Tools:
   grok_web_setup()                         — open visible browser for first-time X login
   grok_web_setup_complete()                — close setup browser, save session profile
-  grok_web_generate_image(prompt)          — text → image file via grok.com Aurora
   grok_web_import_cookies(cookies_path)    — import Cookie-Editor JSON export (VPS setup)
+  grok_web_load_storage_state(path)        — import cookies from a Playwright storage_state.json
+  grok_web_generate_image(prompt)          — text → image file via grok.com Aurora
+  grok_web_search(query)                   — live web/X-grounded search → answer + cited sources
 
-Return format (generate_image):
-  "path: /abs/path/image.png\\ndescription: <prompt>"
+Return format:
+  generate_image: "path: /abs/path/image.png\\ndescription: <prompt>"
+  search:         "answer: <text>\\nsources:\\n- [title](url)\\n..."
   "Error: <reason>"
 """
 
@@ -42,7 +46,8 @@ OUTPUT_DIR  = os.getenv("GROK_WEB_OUTPUT_DIR")  or os.path.join(_AGENT_DIR, "out
 os.makedirs(PROFILE_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR,  exist_ok=True)
 
-_GROK_URL = "https://grok.com/imagine"
+_GROK_URL      = "https://grok.com/imagine"
+_GROK_CHAT_URL = "https://grok.com/"
 
 # ── DOM selectors (tried in order, most-specific first) ───────────────────────
 
@@ -188,8 +193,8 @@ async def _find_input(page: Page):
     raise RuntimeError("Could not find Grok chat input")
 
 
-async def _ensure_grok_ready(page: Page) -> None:
-    """Navigate to grok.com if needed and confirm the chat input is present.
+async def _ensure_grok_ready(page: Page, url: str = _GROK_URL) -> None:
+    """Navigate to `url` (grok.com) if needed and confirm the chat input is present.
     Raises RuntimeError('session_expired') if an X login wall is detected."""
     current = page.url
     on_grok = (
@@ -205,7 +210,7 @@ async def _ensure_grok_ready(page: Page) -> None:
             return
         except Exception:
             pass
-    await page.goto(_GROK_URL, wait_until="domcontentloaded")
+    await page.goto(url, wait_until="domcontentloaded")
     # Detect auth redirect
     if any(x in page.url for x in (
         "x.com/i/oauth2", "twitter.com/login", "x.com/login", "accounts.x.com"
@@ -510,6 +515,83 @@ async def _wait_for_and_save_image(page: Page) -> str:
     return os.path.abspath(path)
 
 
+# ── Text/search response capture ───────────────────────────────────────────────
+
+_REFUSAL_PHRASES = (
+    "i can't", "i'm unable", "i cannot", "i'm not able",
+)
+
+# Container for one turn's rendered answer on the main grok.com chat surface
+# (verified against the live DOM — distinct from /imagine). Both the user's
+# own prompt and Grok's reply render as `.response-content-markdown`, in DOM
+# order, so the LAST match is always the assistant's latest turn.
+_RESPONSE_TEXT_SELECTOR = ".response-content-markdown"
+_RESPONSE_LINK_SELECTOR = ".response-content-markdown a[href^=\"http\"]"
+
+
+async def _wait_for_stop_button_gone(page: Page, timeout: float = 5.0) -> None:
+    """Wait briefly for the stop-generation button to appear, then for it to vanish."""
+    for sel in _STOP_SELECTORS:
+        try:
+            await page.wait_for_selector(sel, timeout=int(timeout * 1000))
+            await page.wait_for_selector(sel, state="hidden", timeout=300_000)
+            return
+        except Exception:
+            pass
+
+
+async def _wait_for_text_response(page: Page) -> str:
+    """Wait for Grok to produce a complete text response and extract it.
+
+    Returns formatted 'answer: <text>\\nsources:\\n- [title](url)' string.
+    Returns 'REFUSAL:<text>' if refusal phrases are detected.
+    Raises asyncio.TimeoutError after 60s."""
+    await _wait_for_stop_button_gone(page, timeout=5.0)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 60
+    prev_text = ""
+    current_text = ""
+    while loop.time() < deadline:
+        try:
+            els = await page.query_selector_all(_RESPONSE_TEXT_SELECTOR)
+            current_text = (await els[-1].inner_text()).strip() if els else ""
+        except Exception:
+            current_text = ""
+
+        if current_text and current_text == prev_text:
+            break
+        prev_text = current_text
+        await asyncio.sleep(1)
+    else:
+        raise asyncio.TimeoutError()
+
+    if not current_text:
+        raise asyncio.TimeoutError()
+
+    if any(phrase in current_text.lower() for phrase in _REFUSAL_PHRASES):
+        return f"REFUSAL:{current_text}"
+
+    sources: list[str] = []
+    try:
+        link_els = await page.query_selector_all(_RESPONSE_LINK_SELECTOR)
+        seen: set[str] = set()
+        for link_el in link_els:
+            href = await link_el.get_attribute("href") or ""
+            if not href or href in seen:
+                continue
+            seen.add(href)
+            title = (await link_el.inner_text()).strip() or href
+            sources.append(f"- [{title}]({href})")
+    except Exception:
+        pass
+
+    result = f"answer: {current_text}"
+    if sources:
+        result += "\nsources:\n" + "\n".join(sources)
+    return result
+
+
 # ── MCP Tools ──────────────────────────────────────────────────────────────────
 
 @mcp.tool()
@@ -678,6 +760,52 @@ async def grok_web_generate_image(prompt: str) -> str:
 
             return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
 
+        except FileNotFoundError:
+            return "Error: Playwright Chromium not installed — run: playwright install chromium"
+        except Exception as exc:
+            await _reset_gen_context()
+            return f"Error: {exc}"
+
+
+@mcp.tool()
+async def grok_web_search(query: str) -> str:
+    """Search the web via Grok's live web/X-grounded AI on grok.com.
+
+    Requires a saved session: call grok_web_setup or grok_web_import_cookies first.
+    Returns: 'answer: <text>\\nsources:\\n- [title](url)\\n...'
+    On refusal: 'REFUSAL:<text>'  On timeout: 'Error: search timed out after 60s'"""
+    if not _profile_exists():
+        return (
+            "Error: no session profile found — "
+            "run grok_web_setup or grok_web_import_cookies first"
+        )
+
+    async with _gen_lock:
+        try:
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+            # Always navigate to a fresh chat so this search starts a new
+            # conversation instead of continuing a prior generate/search call
+            # in the same persistent context (avoids context bleed).
+            await page.goto(_GROK_CHAT_URL, wait_until="domcontentloaded")
+            try:
+                await _ensure_grok_ready(page, url=_GROK_CHAT_URL)
+            except RuntimeError as e:
+                if "session_expired" in str(e):
+                    return "Error: session expired — run grok_web_setup or grok_web_import_cookies"
+                raise
+
+            await _submit_prompt(page, query)
+
+            try:
+                result = await _wait_for_text_response(page)
+            except asyncio.TimeoutError:
+                await _reset_gen_context()
+                return "Error: search timed out after 60s"
+
+            if result.startswith("REFUSAL:"):
+                return result[8:]
+            return result
         except FileNotFoundError:
             return "Error: Playwright Chromium not installed — run: playwright install chromium"
         except Exception as exc:
