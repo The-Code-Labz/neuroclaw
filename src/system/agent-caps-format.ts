@@ -17,15 +17,27 @@
  * A negation tag is any capability whose (trimmed) value starts with `not-` or
  * `not_` (case-insensitive).
  */
+/** True if a capability tag is a negation ("anti-capability") — `not-*` / `not_*`. */
+export function isNegationTag(tag: string): boolean {
+  return /^not[-_]/i.test(tag.trim());
+}
+
+/**
+ * Strip negation tags from a parsed capability array, returning the positive
+ * remainder (trimmed, empties dropped). Shared by the read-time formatter AND
+ * the boot cleanup migration so the two can never drift.
+ */
+export function stripNegationTags(caps: string[]): string[] {
+  return caps
+    .filter((c): c is string => typeof c === 'string')
+    .map(c => c.trim())
+    .filter(c => c.length > 0 && !isNegationTag(c));
+}
+
 export function formatAgentCapabilities(capabilitiesJson: string | null | undefined): string {
   let caps: unknown;
   try { caps = JSON.parse(capabilitiesJson || '[]'); } catch { caps = []; }
   if (!Array.isArray(caps)) return 'general';
 
-  const positive = caps
-    .filter((c): c is string => typeof c === 'string')
-    .map(c => c.trim())
-    .filter(c => c.length > 0 && !/^not[-_]/i.test(c));
-
-  return positive.join(', ') || 'general';
+  return stripNegationTags(caps as string[]).join(', ') || 'general';
 }

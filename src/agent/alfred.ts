@@ -2368,6 +2368,47 @@ export async function orchestrateMultiAgent(
       return sessionId;
     }
 
+    // Lever 3b (spec 2026-07-15 durable-fix): same-agent collapse. If the
+    // decomposer produced a ≥2-step "plan" whose steps ALL resolve to ONE agent,
+    // it over-split that agent's job — collapse to a SINGLE call to that agent.
+    // CRITICAL: route to the RESOLVED agent's persona, NOT the hardcoded-Alfred
+    // single-agent branch above — collapsing e.g. 3 Asia steps into Alfred's voice
+    // would be a silent misrouting bug. The original rawMessage is passed intact
+    // (not the fragmented per-step task strings, which exist to hand context
+    // between DIFFERENT agents). mergeResults is skipped — one voice needs no
+    // synthesis. Monotonic: only ever reduces fan-out, never invents a target.
+    {
+      const resolvedStepAgents = decomp.steps.map(s => getAgentByName(s.agent) ?? alfred);
+      const distinctAgentIds = [...new Set(resolvedStepAgents.map(a => a.id))];
+      if (distinctAgentIds.length === 1) {
+        const target = resolvedStepAgents[0];
+        logHive(
+          'task_decompose_collapsed',
+          `Collapsed ${decomp.steps.length} same-agent steps → single ${target.name} call`,
+          alfredId,
+          { agent: target.name, steps: decomp.steps.length },
+          runId,
+        );
+        let finalText = '';
+        await chatStream(
+          rawMessage,
+          sessionId,
+          async (chunk) => { finalText += chunk; await onChunk(chunk); },
+          target.system_prompt ?? '',
+          target.id,
+          onMeta,
+          attachments,
+          extraSystemContext,
+          runId,
+          signal,
+          suppressUserMessage,
+        );
+        onBeforeEndRun?.();
+        endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });
+        return sessionId;
+      }
+    }
+
     // Multi-agent path
     await onMeta?.({
       type:  'plan',
