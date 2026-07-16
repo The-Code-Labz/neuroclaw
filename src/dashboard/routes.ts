@@ -857,7 +857,11 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.use('/api/*', async (c, next) => {
     const cookie = c.req.header('cookie') ?? '';
     const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
-    const token = c.req.query('token') ?? c.req.header('x-dashboard-token') ?? cookieToken ?? '';
+    // `||` (not `??`): an EMPTY-string `?token=` (from a standalone PWA whose
+    // client token resolved to '' — URL token gone + HttpOnly cookie unreadable
+    // by JS) must fall through to the HttpOnly cookie, the intended single source
+    // of truth. With `??`, an empty '' shadows the cookie and forces a spurious 401.
+    const token = c.req.query('token') || c.req.header('x-dashboard-token') || cookieToken || '';
     if (!tokenMatches(token, config.dashboard.token)) return c.json({ error: 'Unauthorized' }, 401);
     await next();
   });
