@@ -413,7 +413,7 @@ async function runAgentTurn(
 async function deliverMcpImage(
   raw: unknown,
   ctx: ToolContext,
-  meta: { source: string; alt: string; label: string },
+  meta: { source: string; alt: string; label: string; model?: string | null },
 ): Promise<unknown | null> {
   const arr: Array<{ type?: string; data?: string; mimeType?: string }> | null =
     Array.isArray(raw)
@@ -429,7 +429,7 @@ async function deliverMcpImage(
     const res = await deliverAndArchive(
       { base64: img.data, mime_type: typeof img.mimeType === 'string' ? img.mimeType : 'image/png', alt: meta.alt },
       ctx,
-      { source: meta.source, prompt: meta.alt },
+      { source: meta.source, prompt: meta.alt, model: meta.model ?? null },
     );
     if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
       logHive('tool_result', `${meta.label}: delivered inline (image block)`, ctx.agentId ?? undefined,
@@ -454,6 +454,7 @@ async function proxyMcpImageTool(
   input: Record<string, unknown>,
   ctx: ToolContext,
   alt: string,
+  model?: string | null,
 ): Promise<unknown> {
   let raw: unknown;
   try {
@@ -463,7 +464,7 @@ async function proxyMcpImageTool(
   }
 
   // Preferred path: native MCP image content block (new containers).
-  const viaBlock = await deliverMcpImage(raw, ctx, { source: `mcp:${remoteTool}`, alt, label: `${server}/${remoteTool}` });
+  const viaBlock = await deliverMcpImage(raw, ctx, { source: `mcp:${remoteTool}`, alt, label: `${server}/${remoteTool}`, model });
   if (viaBlock) return viaBlock;
 
   // Flatten the MCP content array to text (raw may be the array itself when
@@ -502,7 +503,7 @@ async function proxyMcpImageTool(
         const res = await deliverAndArchive(
           { base64: buf.toString('base64'), mime_type: mime, alt },
           ctx,
-          { source: `mcp:${remoteTool}`, prompt: alt },
+          { source: `mcp:${remoteTool}`, prompt: alt, model: model ?? null },
         );
         if ((res as { ok?: boolean }).ok) {
           logHive('tool_result', `${server}/${remoteTool}: delivered inline`, ctx.agentId ?? undefined, { server, remoteTool }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
@@ -528,7 +529,7 @@ async function proxyMcpImageTool(
 async function deliverAndArchive(
   payload: Record<string, unknown>,
   ctx:     ToolContext,
-  meta:    { source: string; prompt: string },
+  meta:    { source: string; prompt: string; model?: string | null },
 ): Promise<unknown> {
   const sendTool = registry.find(t => t.name === 'send_image_to_user');
   if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
@@ -547,6 +548,7 @@ async function deliverAndArchive(
       agentName,
       sessionId: ctx.sessionId ?? null,
       runId:     ctx.runId ?? null,
+      model:     meta.model ?? null,
     }).catch(() => { /* archive is best-effort; never affects delivery */ });
   }
   return res;
@@ -1251,7 +1253,8 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
       }
 
       // Delegate display to send_image_to_user, forwarding ctx for SSE delivery and message persistence.
-      return deliverAndArchive({ url: result.url, alt: prompt }, ctx, { source: 'generate_image', prompt });
+      const model = args.quality === 'hd' ? 'grok-imagine-image-quality' : 'grok-imagine-image';
+      return deliverAndArchive({ url: result.url, alt: prompt }, ctx, { source: 'generate_image', prompt, model });
     },
   },
   {
@@ -1314,7 +1317,7 @@ Requires VENICE_API_KEY in .env.`,
         mime_type: 'image/png',
         alt:       args.alt ?? prompt,
         caption:   args.caption,
-      }, ctx, { source: 'generate_image_venice', prompt });
+      }, ctx, { source: 'generate_image_venice', prompt, model });
     },
   },
   {
@@ -1380,7 +1383,7 @@ Requires VENICE_API_KEY in .env.`,
         mime_type: mime,
         alt:       args.alt ?? prompt,
         caption:   args.caption,
-      }, ctx, { source: 'venice_image_edit', prompt });
+      }, ctx, { source: 'venice_image_edit', prompt, model: args.model?.trim() || 'qwen-edit' });
     },
   },
   {
@@ -1433,7 +1436,7 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
         const content = payload?.result?.content;
         // Preferred path: native MCP image content block (rebuilt container).
         const viaBlock = await deliverMcpImage(content, ctx, {
-          source: 'gemini_web_generate_image', alt: prompt, label: 'gemini_web/gemini_generate_image',
+          source: 'gemini_web_generate_image', alt: prompt, label: 'gemini_web/gemini_generate_image', model: 'nano-banana',
         });
         if (viaBlock) return viaBlock;
         rawText = Array.isArray(content)
@@ -1466,7 +1469,7 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
       }
 
       // 5. Delegate display to send_image_to_user (SSE + persistence)
-      return deliverAndArchive({ base64, mime_type: mime, alt: prompt }, ctx, { source: 'gemini_web_generate_image', prompt });
+      return deliverAndArchive({ base64, mime_type: mime, alt: prompt }, ctx, { source: 'gemini_web_generate_image', prompt, model: 'nano-banana' });
     },
   },
   {
@@ -1489,7 +1492,7 @@ quality "standard" (default, ~30-45s). Returns the image inline in the current c
 
       // Preferred path: native MCP image content block (rebuilt container).
       const viaBlock = await deliverMcpImage(raw, ctx, {
-        source: 'grok_web_generate_image', alt: prompt, label: 'grok_web/grok_web_generate_image',
+        source: 'grok_web_generate_image', alt: prompt, label: 'grok_web/grok_web_generate_image', model: 'aurora',
       });
       if (viaBlock) return viaBlock;
 
@@ -1608,7 +1611,7 @@ Requires ABACUS_API_KEY in .env.`,
             ? { base64: item.base64, mime_type: item.mime, alt: args.alt ?? prompt, caption: args.caption }
             : { url: item.url, mime_type: item.mime, alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'abacus_image', prompt },
+          { source: 'abacus_image', prompt, model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -1678,7 +1681,7 @@ Requires VOIDAI_API_KEY in .env.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'voidai_image', prompt },
+          { source: 'voidai_image', prompt, model: result.model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -1747,9 +1750,7 @@ Requires SHARED_KIE_API_KEY in the broker.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          // NOTE: model-tagging in the gallery deferred until the archive-model-tracking
-          // feature (image-archive.ts `model` field) lands on main. Re-add `model: result.model` then.
-          { source: 'kie_image', prompt },
+          { source: 'kie_image', prompt, model: result.model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -1819,9 +1820,7 @@ Requires SHARED_FAL_API_KEY in the broker.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          // NOTE: model-tagging in the gallery deferred until the archive-model-tracking
-          // feature (image-archive.ts `model` field) lands on main. Re-add `model: result.model` then.
-          { source: 'fal_image', prompt },
+          { source: 'fal_image', prompt, model: result.model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -1898,7 +1897,7 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'openart_image', prompt },
+          { source: 'openart_image', prompt, model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -1972,7 +1971,7 @@ Requires VOIDAI_API_KEY in .env.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'voidai_gpt_image', prompt },
+          { source: 'voidai_gpt_image', prompt, model: result.model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -2041,7 +2040,7 @@ Requires VOIDAI_API_KEY in .env.`,
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
-          { source: 'voidai_gemini_pro_image', prompt },
+          { source: 'voidai_gemini_pro_image', prompt, model: result.model },
         );
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
@@ -2072,7 +2071,7 @@ Requires VOIDAI_API_KEY in .env.`,
     shape:       S.gptImageGenerateShape,
     handler: async (args, ctx) =>
       proxyMcpImageTool('gpt_image', 'chatgpt_image_generate',
-        { prompt: args.prompt, ...(args.style ? { style: args.style } : {}) }, ctx, args.prompt),
+        { prompt: args.prompt, ...(args.style ? { style: args.style } : {}) }, ctx, args.prompt, 'gpt-image'),
   },
   {
     name:        'gpt_image_edit',
@@ -2081,7 +2080,7 @@ Requires VOIDAI_API_KEY in .env.`,
     shape:       S.gptImageEditShape,
     handler: async (args, ctx) =>
       proxyMcpImageTool('gpt_image', 'chatgpt_image_edit',
-        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt),
+        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt, 'gpt-image'),
   },
   {
     name:        'grok_image_edit',
@@ -2108,7 +2107,7 @@ Requires VOIDAI_API_KEY in .env.`,
     shape:       S.geminiImageGenerateShape,
     handler: async (args, ctx) =>
       proxyMcpImageTool('gemini_web', 'gemini_generate_image',
-        { prompt: args.prompt }, ctx, args.prompt),
+        { prompt: args.prompt }, ctx, args.prompt, 'nano-banana'),
   },
   {
     name:        'gemini_image_edit',
@@ -2117,7 +2116,7 @@ Requires VOIDAI_API_KEY in .env.`,
     shape:       S.geminiImageEditShape,
     handler: async (args, ctx) =>
       proxyMcpImageTool('gemini_web', 'gemini_edit_image',
-        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt),
+        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt, 'nano-banana'),
   },
   // NOTE: abacus_video was removed — Abacus's RouteLLM API only supports
   // text/image/audio modalities via /v1/chat/completions. Video model ids

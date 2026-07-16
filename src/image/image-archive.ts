@@ -43,6 +43,7 @@ export interface ArchiveInput {
   agentName:  string;
   sessionId:  string | null;
   runId:      string | null;
+  model?:     string | null;   // the actual model used to generate the image, when known
 }
 
 /** Fire-and-forget: push bytes to Supabase + index metadata. Never throws. */
@@ -90,6 +91,7 @@ export async function archiveGeneratedImage(input: ArchiveInput): Promise<void> 
       session_id:  input.sessionId,
       run_id:      input.runId,
       mime, bytes: buf.length,
+      model:       input.model ?? null,
     });
     logger.info('image-archive: stored', { source: input.source, agent: input.agentName, storagePath, bytes: buf.length });
   } catch (err) {
@@ -145,6 +147,7 @@ export async function archiveUploadedImage(input: UploadInput): Promise<{ ok: bo
       session_id:  input.sessionId,
       run_id:      null,
       mime, bytes: buf.length,
+      model:       null,
     });
     return { ok: true, id };
   } catch (err) {
@@ -219,6 +222,7 @@ export interface GalleryItem {
   mime:        string;
   bytes:       number;
   created_at:  number;          // epoch ms
+  model:       string | null;
 }
 
 /** Read the gallery index and attach fresh signed URLs. */
@@ -240,6 +244,7 @@ export async function getGallery(opts?: {
     mime:        r.mime,
     bytes:       r.bytes,
     created_at:  r.created_at,
+    model:       r.model,
   })));
   return { total, items };
 }

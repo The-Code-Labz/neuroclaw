@@ -102,6 +102,10 @@ const Lightbox = ({ item, onClose, onPrev, onNext, hasPrev, hasNext }) => {
           <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginTop: 4 }}>{item.source_tool}</div>
         </div>
         <div>
+          <div className="label-tiny" style={{ fontSize: 9 }}>MODEL</div>
+          <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginTop: 4 }}>{item.model || '—'}</div>
+        </div>
+        <div>
           <div className="label-tiny" style={{ fontSize: 9 }}>META</div>
           <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>{formatBytes(item.bytes)} · {formatDate(item.created_at)}</div>
         </div>
@@ -376,7 +380,10 @@ const Gallery = () => {
                   <span>@{it.agent_name || '—'}</span>
                   <span>{formatBytes(it.bytes)}</span>
                 </div>
-                <div className="mono muted" style={{ fontSize: 9, marginTop: 2 }}>{formatDate(it.created_at)}</div>
+                <div className="mono muted" style={{ fontSize: 9, marginTop: 2, display: 'flex', justifyContent: 'space-between', gap: 6 }}>
+                  <span style={{ color: 'var(--accent-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.model || '—'}</span>
+                  <span style={{ flexShrink: 0 }}>{formatDate(it.created_at)}</span>
+                </div>
               </div>
             </div>
           ))}

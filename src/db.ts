@@ -613,7 +613,8 @@ function initSchema(database: Database.Database): void {
       run_id       TEXT,
       mime         TEXT NOT NULL DEFAULT 'image/png',
       bytes        INTEGER NOT NULL DEFAULT 0,
-      created_at   INTEGER NOT NULL
+      created_at   INTEGER NOT NULL,
+      model        TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_agent_images_created ON agent_images(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_images_agent   ON agent_images(agent_id);
@@ -1392,6 +1393,12 @@ function runMigrations(database: Database.Database): void {
   // Set on the todo→doing edge, cleared on any exit from doing. Feeds Sentinel's
   // runaway pass (a task can't be "runaway" without a stable start time).
   'ALTER TABLE tasks ADD COLUMN doing_since INTEGER',
+
+  // spec: gallery-model-capture-display — the model actually used to generate
+  // an archived image (e.g. 'flux-2-pro', 'gemini-3.1-flash-image'). NULL means
+  // "never captured" (pre-migration rows / uploads), distinct from the string
+  // 'unknown' the backfill script uses when it can't confidently correlate one.
+  'ALTER TABLE agent_images ADD COLUMN model TEXT',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -6139,16 +6146,17 @@ export interface AgentImageRecord {
   mime:         string;
   bytes:        number;
   created_at:   number;
+  model:        string | null;
 }
 
-export function recordAgentImage(rec: Omit<AgentImageRecord, 'created_at'> & { created_at?: number }): void {
+export function recordAgentImage(rec: Omit<AgentImageRecord, 'created_at' | 'model'> & { created_at?: number; model?: string | null }): void {
   getDb().prepare(`
     INSERT INTO agent_images
       (id, bucket, storage_path, prompt, alt, caption, source_tool,
-       agent_id, agent_name, session_id, run_id, mime, bytes, created_at)
+       agent_id, agent_name, session_id, run_id, mime, bytes, created_at, model)
     VALUES
       (@id, @bucket, @storage_path, @prompt, @alt, @caption, @source_tool,
-       @agent_id, @agent_name, @session_id, @run_id, @mime, @bytes, @created_at)
+       @agent_id, @agent_name, @session_id, @run_id, @mime, @bytes, @created_at, @model)
   `).run({
     ...rec,
     caption:    rec.caption ?? null,
@@ -6156,6 +6164,7 @@ export function recordAgentImage(rec: Omit<AgentImageRecord, 'created_at'> & { c
     session_id: rec.session_id ?? null,
     run_id:     rec.run_id ?? null,
     created_at: rec.created_at ?? Date.now(),
+    model:      rec.model ?? null,
   });
 }
 
