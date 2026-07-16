@@ -401,7 +401,7 @@ app.get('/login', (c) => {
 app.use('/chat-mode', async (c, next) => {
   const cookie = c.req.header('cookie') ?? '';
   const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
-  const token = c.req.query('token') ?? cookieToken ?? '';
+  const token = c.req.query('token') || cookieToken || '';
   if (!tokenMatches(token, config.dashboard.token)) {
     return c.redirect('/login?next=' + encodeURIComponent('/chat-mode'));
   }
@@ -432,7 +432,7 @@ app.get('/chat-mode', (c) => {
 app.use('/dashboard', async (c, next) => {
   const cookie = c.req.header('cookie') ?? '';
   const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
-  const token = c.req.query('token') ?? cookieToken ?? '';
+  const token = c.req.query('token') || cookieToken || '';
   if (!tokenMatches(token, config.dashboard.token)) {
     return c.redirect('/login?next=' + encodeURIComponent('/dashboard'));
   }
@@ -513,7 +513,7 @@ app.get('/dashboard-v2/*', (c) => {
 app.use('/dashboard-v4', async (c, next) => {
   const cookie = c.req.header('cookie') ?? '';
   const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
-  const token = c.req.query('token') ?? cookieToken ?? '';
+  const token = c.req.query('token') || cookieToken || '';
   if (!tokenMatches(token, config.dashboard.token)) {
     return c.redirect('/login?next=' + encodeURIComponent('/dashboard-v4'));
   }
@@ -665,6 +665,8 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
       // (never snapshotted into process.env — the RT rotates). config.openart.enabled
       // and the Studio health check delegate to openartConfigured().
       void import('../infra/openart-auth').then(({ primeOpenArtConfigured }) => primeOpenArtConfigured());
+      // Higgsfield: same live-RT prime (rotating refresh token, never snapshotted).
+      void import('../infra/higgsfield-auth').then(({ primeHiggsfieldConfigured }) => primeHiggsfieldConfigured());
     })
     .catch((err: unknown) => logger.warn('broker: startup key resolution failed', { err: (err as Error).message }))
     .finally(() => startCatalogRefresh());

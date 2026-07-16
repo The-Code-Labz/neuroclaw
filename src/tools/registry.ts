@@ -26,6 +26,8 @@ import {
 } from '../memory/memory-tools';
 import { searchKnowledgeBase, searchCodeExamples, listSources } from '../kb/kb-search';
 import { crawlAndIndex, ingestKbContent } from '../kb/kb-ingest';
+import { glossaryLookup, glossaryUpsert, glossaryList } from '../kb/kb-glossary';
+import { estimateTextFit } from './text-fit';
 import {
   getAllAgents, getAgentByName, getAgentById, getDb, logAudit,
   createSession, saveMessage,
@@ -1005,6 +1007,54 @@ export const registry: ToolDef[] = [
     }),
   },
 
+  // ── translation glossary (kb_glossary — spec: furina-hardening) ──────────
+  {
+    name:        'glossary_lookup',
+    category:    'retrieval',
+    description: 'Look up the approved translation for a source term in a target locale from the KB glossary (deterministic exact match, case/whitespace-insensitive). Call this BEFORE finalizing a translation for any recurring term (brand names, UI labels, product terms) so the same term always resolves to the same approved wording.',
+    schema:      S.glossaryLookupSchema,
+    shape:       S.glossaryLookupShape,
+    gate:        gateKb,
+    handler: async (args) => glossaryLookup({
+      sourceTerm: args.sourceTerm, targetLocale: args.targetLocale,
+      sourceLocale: args.sourceLocale, includeDeprecated: args.includeDeprecated,
+    }),
+  },
+  {
+    name:        'glossary_upsert',
+    category:    'retrieval',
+    description: 'Approve (or update) a source term → target locale translation in the KB glossary. Call this once a translation is finalized so future runs reuse it via glossary_lookup instead of re-deriving it.',
+    schema:      S.glossaryUpsertSchema,
+    shape:       S.glossaryUpsertShape,
+    gate:        gateKbWrite,
+    handler: async (args, ctx) => glossaryUpsert({
+      sourceTerm: args.sourceTerm, targetLocale: args.targetLocale, translation: args.translation,
+      sourceLocale: args.sourceLocale, notes: args.notes, status: args.status,
+      updatedBy: ctx.agentId ?? null,
+    }),
+  },
+  {
+    name:        'glossary_list',
+    category:    'retrieval',
+    description: 'Browse/audit the KB glossary, optionally filtered by target locale or a source-term substring.',
+    schema:      S.glossaryListSchema,
+    shape:       S.glossaryListShape,
+    gate:        gateKb,
+    handler: async (args) => glossaryList({
+      targetLocale: args.targetLocale, sourceTermContains: args.sourceTermContains, limit: args.limit,
+    }),
+  },
+
+  // ── text-fit estimator (pure/stateless — spec: furina-hardening) ─────────
+  {
+    name:        'estimate_text_fit',
+    category:    'retrieval',
+    description: 'Stateless pre-lock check: does this candidate/translated text fit a fixed text box at a given font size? Estimates wrapped line count from charCount × per-script width multiplier (CJK ≈0.55x, Latin/EN ≈1.0x, FR ≈1.15x, DE ≈1.20x) vs. box pixel dimensions. Call this before finalizing any translation destined for a fixed-size layout (Canva, slide decks, UI labels) to flag overflow before rendering.',
+    schema:      S.estimateTextFitSchema,
+    shape:       S.estimateTextFitShape,
+    handler: async (args) => estimateTextFit(args),
+  },
+
   // ── agent comms / orchestration ──────────────────────────────────────────
   {
     name:        'message_agent',
@@ -1836,6 +1886,115 @@ Requires SHARED_FAL_API_KEY in the broker.`,
     },
   },
   {
+    name:        'fal_video',
+    description: `Generate a video via fal.ai's async media queue (default fal-ai/wan/v2.2-5b/text-to-video) and save it to Studio › Media.
+
+Submits a queue job, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline (videos are viewed in the gallery). Text→video by default; set input_image to do image-to-video (first-frame → motion) with an image-to-video model. Params: model (fal video endpoint id), duration (seconds), aspect_ratio, resolution. Video renders take ~1-4 min.
+
+Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
+    schema: S.falVideoSchema,
+    shape:  S.falVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated videos have nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.fal.videoModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.aspect_ratio && String(args.aspect_ratio).trim()) input.aspect_ratio = String(args.aspect_ratio).trim();
+      if (args.resolution && String(args.resolution).trim()) input.resolution = String(args.resolution).trim();
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image.trim(), ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        input.image_url = resolved.value;
+      }
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(falAdapter, model, input, { apiKey: config.fal.apiKey, kind: 'video', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'video', mimeType: item.mime || 'video/mp4', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'fal_video', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `video generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `fal_video ${result.model}: ${saved.length} video`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'fal produced no video.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Video saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
+    name:        'kie_video',
+    description: `Generate a video via KIE's unified async job API (default veo3_fast) and save it to Studio › Media.
+
+Submits createTask, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline. Text→video by default; set input_image for image-to-video. Params: model (KIE video model id), duration (seconds), aspect_ratio. Video renders take ~1-4 min.
+
+Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠️ KIE video model IDs are pending live verification — override the default if it fails.`,
+    schema: S.kieVideoSchema,
+    shape:  S.kieVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated videos have nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.kie.videoModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.aspect_ratio && String(args.aspect_ratio).trim()) input.aspect_ratio = String(args.aspect_ratio).trim();
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image.trim(), ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        input.image_url = resolved.value;
+      }
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(kieAdapter, model, input, { apiKey: config.kie.apiKey, kind: 'video', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'video', mimeType: item.mime || 'video/mp4', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'kie_video', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `video generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `kie_video ${result.model}: ${saved.length} video`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'KIE produced no video.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Video saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
     name:        'openart_image',
     description: `Generate or edit an image via OpenArt (MCP, OAuth) and display it inline in chat.
 
@@ -1909,6 +2068,155 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
         operation,
         urls: delivered,
         instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'higgsfield_image',
+    description: `Generate an image via Higgsfield (MCP, OAuth) and display it inline in chat.
+
+Text→image via the Higgsfield creative platform. Default model nano_banana_2 (Google, fast high-quality). Params: aspect_ratio (1:1 default; 16:9/9:16/etc), resolution (1k default / 2k / 4k), count (1-4). Subscription-credit provider (no per-call USD). Images are posted inline and archived to the gallery. Use higgsfield_models to discover other models.
+
+Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
+    schema: S.higgsfieldImageSchema,
+    shape:  S.higgsfieldImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
+
+      const inputImage = args.input_image?.trim();
+      // Edit (image-to-image) uses an image-to-image-capable default; generate uses the fast default.
+      const model = args.model?.trim() || (inputImage ? 'nano_banana_2' : config.higgsfield.imageModel);
+      const extraParams: Record<string, unknown> = {};
+      if (args.resolution?.trim()) extraParams.resolution = args.resolution.trim();
+
+      const { runHiggsfield, higgsfieldImportMedia } = await import('../infra/higgsfield-client');
+      // For editing, import the source image → media_id (Higgsfield's `medias`
+      // param requires a media reference, not a raw URL).
+      let medias: Array<{ value: string; role: string }> | undefined;
+      if (inputImage) {
+        try {
+          const mediaId = await higgsfieldImportMedia(inputImage);
+          medias = [{ value: mediaId, role: 'image' }];
+        } catch (err) {
+          return { ok: false, error: `Higgsfield edit: failed to import source image — ${(err as Error).message}` };
+        }
+      }
+
+      let items: Array<{ url: string; mime: string; type: string; jobId: string }>;
+      try {
+        items = await runHiggsfield({ type: 'image', prompt, model, aspectRatio: args.aspect_ratio, count: args.count, medias, extraParams });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const delivered: string[] = [];
+      for (const item of items) {
+        const res = await deliverAndArchive(
+          { url: item.url, alt: args.alt ?? prompt, caption: args.caption },
+          ctx,
+          { source: 'higgsfield_image', prompt, model },
+        );
+        if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
+      }
+      logHive('tool_result', `higgsfield_image ${model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (delivered.length === 0) return { ok: false, error: 'Higgsfield produced image(s) but delivery failed.' };
+      return {
+        ok: true,
+        model,
+        urls: delivered,
+        instructions: 'Image(s) already delivered inline. Reference them in your reply; the markdown was returned by send_image_to_user.',
+      };
+    },
+  },
+  {
+    name:        'higgsfield_video',
+    description: `Generate a video via Higgsfield (MCP, OAuth) — cinematic text→video — and store it in the Studio › Media gallery.
+
+Default model cinematic_studio_3_0 (Higgsfield cinema-grade). Params: aspect_ratio ('9:16' for TikTok/Reels/Shorts, '16:9' landscape), resolution (480p / 720p default / 1080p / 4k). Subscription-credit provider (no per-call USD). Video generation takes ~60-180s. The finished MP4 lands in Studio › Media automatically. Use higgsfield_models to discover other video models.
+
+Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker AND R2 media storage configured.`,
+    schema: S.higgsfieldVideoSchema,
+    shape:  S.higgsfieldVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — higgsfield_video needs the Media gallery to store output.' };
+
+      const model = args.model?.trim() || config.higgsfield.videoModel;
+      const extraParams: Record<string, unknown> = {};
+      if (args.resolution?.trim()) extraParams.resolution = args.resolution.trim();
+
+      const { runHiggsfield } = await import('../infra/higgsfield-client');
+      let items: Array<{ url: string; mime: string; type: string; jobId: string }>;
+      try {
+        items = await runHiggsfield({ type: 'video', prompt, model, aspectRatio: args.aspect_ratio, extraParams });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
+      const stored: Array<{ id: string; url: string }> = [];
+      for (const item of items) {
+        try {
+          const media = await registerMediaFromUrl(item.url, {
+            kind:       'video',
+            title:      args.alt ?? prompt,
+            prompt,
+            mimeType:   item.mime,
+            sourceTool: 'higgsfield_video',
+            author:     agent?.name ?? 'agent',
+            agentId:    ctx.agentId ?? null,
+            sessionId:  ctx.sessionId ?? null,
+          });
+          stored.push({ id: media.id, url: item.url });
+        } catch (err) {
+          logger.warn('higgsfield_video: media register failed', { error: (err as Error).message });
+        }
+      }
+      logHive('tool_result', `higgsfield_video ${model}: ${stored.length} vid`, ctx.agentId ?? undefined, { model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (stored.length === 0) return { ok: false, error: 'Higgsfield produced video(s) but storing to the Media gallery failed.' };
+      return {
+        ok: true,
+        model,
+        media: stored,
+        instructions: 'Video(s) generated and stored in Studio › Media. Tell the user the video is available in the Media gallery.',
+      };
+    },
+  },
+  {
+    name:        'higgsfield_models',
+    description: 'Discover Higgsfield generation models (image / video / audio / 3d) — returns model ids, names, and capabilities. Use before higgsfield_image/higgsfield_video to pick a non-default model.',
+    schema: S.higgsfieldModelsSchema,
+    shape:  S.higgsfieldModelsShape,
+    handler: async (args) => {
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
+      const { higgsfieldCall } = await import('../infra/higgsfield-client');
+      const action = args.query?.trim() ? 'recommend' : 'list';
+      const input: Record<string, unknown> = { action, limit: args.limit ?? 20 };
+      if (args.type) input.type = args.type;
+      if (args.query?.trim()) input.query = args.query.trim();
+      let raw: unknown;
+      try {
+        raw = await higgsfieldCall('models_explore', input);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      const obj = (raw && typeof raw === 'object') ? raw as Record<string, unknown> : {};
+      const items = (obj.items ?? obj.models ?? obj.results ?? raw) as unknown;
+      const list = Array.isArray(items) ? items : [];
+      return {
+        ok: true,
+        count: list.length,
+        models: list.map((m) => {
+          const mm = m as Record<string, unknown>;
+          return { id: mm.id ?? mm.model_id, name: mm.name, type: mm.output_type, provider: mm.provider_name, description: mm.description };
+        }),
       };
     },
   },

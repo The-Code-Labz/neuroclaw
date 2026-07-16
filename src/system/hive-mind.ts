@@ -41,6 +41,7 @@ export type HiveAction =
   | 'agent_activated'
   | 'agent_deactivated'
   | 'task_decomposed'
+  | 'task_decompose_collapsed'
   | 'multi_agent_step'
   | 'result_merged'
   | 'spawn_evaluated'

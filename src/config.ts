@@ -444,6 +444,7 @@ export const config = {
       apiKey:      process.env.KIE_API_KEY?.trim() ?? '',
       baseURL:     process.env.KIE_BASE_URL?.trim() || 'https://api.kie.ai/api/v1',
       imageModel:  process.env.KIE_IMAGE_MODEL?.trim() || 'google/nano-banana',
+      videoModel:  process.env.KIE_VIDEO_MODEL?.trim() || 'veo3_fast',
       enabled:     !!(process.env.KIE_API_KEY?.trim()),
     };
   },
@@ -454,6 +455,7 @@ export const config = {
       apiKey:      process.env.FAL_API_KEY?.trim() ?? '',
       baseURL:     process.env.FAL_BASE_URL?.trim() || 'https://queue.fal.run',
       imageModel:  process.env.FAL_IMAGE_MODEL?.trim() || 'fal-ai/flux/schnell',
+      videoModel:  process.env.FAL_VIDEO_MODEL?.trim() || 'fal-ai/wan/v2.2-5b/text-to-video',
       enabled:     !!(process.env.FAL_API_KEY?.trim()),
     };
   },
@@ -471,6 +473,18 @@ export const config = {
       clientId: process.env.OPENART_CLIENT_ID?.trim() || '5wUuGDLn4m9MMNwh4FJU',
       mcpUrl:   process.env.OPENART_MCP_URL?.trim()   || 'https://mcp.openart.ai/mcp',
       imageModel: process.env.OPENART_IMAGE_MODEL?.trim() || 'nano-banana-2-lite',
+      enabled,
+    };
+  },
+  get higgsfield() {
+    // Lazy import avoids a config↔auth module cycle at load time.
+    let enabled = false;
+    try { enabled = require('./infra/higgsfield-auth').higgsfieldConfigured(); } catch { enabled = false; }
+    return {
+      clientId:   process.env.HIGGSFIELD_CLIENT_ID?.trim() || 'SmaNEDl8PtPUH4Cf',
+      mcpUrl:     process.env.HIGGSFIELD_MCP_URL?.trim()   || 'https://mcp.higgsfield.ai/mcp',
+      imageModel: process.env.HIGGSFIELD_IMAGE_MODEL?.trim() || 'nano_banana_2',
+      videoModel: process.env.HIGGSFIELD_VIDEO_MODEL?.trim() || 'cinematic_studio_3_0',
       enabled,
     };
   },
@@ -506,18 +520,26 @@ export const config = {
     };
   },
   get canva() {
-    const clientId     = process.env.CANVA_CLIENT_ID?.trim()     || '';
-    const clientSecret = process.env.CANVA_CLIENT_SECRET?.trim() || '';
+    const clientId       = process.env.CANVA_CLIENT_ID?.trim()          || '';
+    const clientSecret   = process.env.CANVA_CLIENT_SECRET?.trim()      || '';
+    const loopbackClient = process.env.CANVA_LOOPBACK_CLIENT_ID?.trim() || '';
     return {
       // Official Canva MCP (remote, Streamable HTTP) — see canva.dev/docs/mcp.
       // Not env-overridable: Canva publishes exactly one production endpoint.
       mcpUrl: 'https://mcp.canva.com/mcp',
       clientId,
       clientSecret,
-      // A client_id/client_secret pair means the operator ran DCR registration
-      // (or the OAuth /start flow) at least once. It does NOT mean a user has
-      // completed consent yet — that's accessToken presence, checked separately.
+      // A client_id/client_secret pair means SOME DCR client is configured —
+      // does NOT guarantee it was registered against our loopback
+      // redirect_uri (a stale public-host client can sit here from an
+      // earlier attempt). Use loopbackReady to gate the /authorize step.
       configured: !!(clientId && clientSecret),
+      // True only when clientId is the exact client that mcp/canva-oauth.ts
+      // registerDcrClient() registered against CANVA_LOOPBACK_REDIRECT_URI.
+      // Authorize URLs must never be built when this is false — Canva's
+      // /authorize 500s on a client paired with a redirect_uri it never
+      // registered. See mcp/canva-oauth.ts isLoopbackClientRegistered().
+      loopbackReady: !!(clientId && loopbackClient && clientId === loopbackClient),
       hasToken: !!(process.env.CANVA_ACCESS_TOKEN?.trim()),
     };
   },

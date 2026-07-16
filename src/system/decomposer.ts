@@ -2,6 +2,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
+import { formatAgentCapabilities } from './agent-caps-format';
 import { getLangfuse, estimateTokens } from './langfuse';
 
 // ── Metric stub ────────────────────────────────────────────────────────────
@@ -126,8 +127,7 @@ export async function decomposeTask(
   }
 
   const agentList = eligible.map(a => {
-    const caps = (() => { try { return JSON.parse(a.capabilities || '[]') as string[]; } catch { return []; } })();
-    return `- ${a.name}: ${a.description ?? 'General assistant'} [${caps.join(', ') || 'general'}]`;
+    return `- ${a.name}: ${a.description ?? 'General assistant'} [${formatAgentCapabilities(a.capabilities)}]`;
   }).join('\n');
 
   const systemPrompt =
@@ -135,7 +135,11 @@ export async function decomposeTask(
     'Analyze the user message and decide if it requires multiple specialized agents working in sequence.\n\n' +
     'RULES:\n' +
     '- Simple, single-domain requests → isComplex: false, empty steps array\n' +
-    '- Requests clearly needing 2+ distinct specializations in sequence → isComplex: true\n' +
+    '- A single-domain request is ONE agent\'s job even when it is large or multi-part\n' +
+    '  (e.g. "write a long report", "debug this whole module"). Do NOT split one\n' +
+    '  specialist\'s work into artificial steps — that is over-decomposition.\n' +
+    '- Requests clearly needing 2+ DISTINCT specializations in sequence → isComplex: true.\n' +
+    '  If every step would go to the same agent, it is NOT multi-step → isComplex: false.\n' +
     '- Maximum 4 steps. Fewer is better. Prefer delegation over decomposition.\n' +
     '- Only assign agents that exist exactly in the list.\n' +
     '- parallel: true only for fully independent steps (not depending on each other\'s output)\n\n' +
@@ -317,8 +321,7 @@ export async function evaluateSpawn(
   const agentList = existingAgents
     .filter(a => a.status === 'active' && !a.temporary)
     .map(a => {
-      const caps = (() => { try { return JSON.parse(a.capabilities || '[]') as string[]; } catch { return []; } })();
-      return `- ${a.name}: ${a.description ?? 'General'} [${caps.join(', ') || 'general'}]`;
+      return `- ${a.name}: ${a.description ?? 'General'} [${formatAgentCapabilities(a.capabilities)}]`;
     }).join('\n');
 
   const systemPrompt =

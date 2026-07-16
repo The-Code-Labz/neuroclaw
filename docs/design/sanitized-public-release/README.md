@@ -1,13 +1,20 @@
 # Sanitized Public-Release Pipeline — Design + Dry-Run Report
 
-Status: **DESIGN + REAL-TREE AUDIT DONE, GATE GREEN (2026-07-15). Not activated. Nothing pushed to real origin.**
+Status: **DESIGN + REAL-TREE AUDIT DONE, GATE MECHANISM FIXED + PROVEN GREEN (2026-07-16). Not activated. Nothing pushed to real origin.**
 The 2026-07-15 audit (see §4b) ran the gates against the ACTUAL private tree,
 caught 4 real leaks the synthetic dry-run missed, and REDESIGNED the primary
 defense from denylist → allowlist (fail-closed). Follow-up (§4c): gitleaks gate
 is now **GREEN (0 findings, proven)** and the 17 stripped top-level entries have
-been reviewed (tiered recommendation in §4c). Remaining before activation:
-human confirm of the per-path promotions + items 2-5 in §6 (reconcile audit,
-push-token scope, branch protection, first dry_run). Asagi review: COMPLETE.
+been reviewed (tiered recommendation in §4c). The first live `dry_run:true`
+dispatch (2026-07-15) reported green for the wrong reason — both gitleaks-action@v2
+and trufflehog@main turned out to be git-history-only and silently scanned 0
+bytes of the (deliberately .git-less) snapshot. **Fixed and re-proven on
+branch `fix/gitleaks-filesystem-gate`** (§4d): both gates now run true
+filesystem scans and were verified scanning 6.03 MB / 7.6 MB of real content
+respectively, 0 findings. Remaining before activation: human confirm of the
+per-path promotions + merge `fix/gitleaks-filesystem-gate` to private main +
+items 2-5 in §6 (reconcile audit, push-token scope, branch protection, first
+REAL (non-dry) dispatch). Asagi review: COMPLETE.
 
 ## 1. Objective
 
@@ -148,7 +155,8 @@ call is content-appropriateness, not secrets:
 
 | Recommendation | Entries | Rationale |
 |---|---|---|
-| **PROMOTE (include)** | `setup.sh`, `update.sh`, `docker-start-all.sh`, `sql`, `supabase`, `bin` | product-essential; the install/update scripts are exactly what public end-users need (update.sh pairs with the self-update feature); clean of secrets + host refs |
+| **PROMOTE (include)** | `setup.sh`, `update.sh`, `sql`, `supabase`, `bin` | product-essential; the install/update scripts are exactly what public end-users need (update.sh pairs with the self-update feature); clean of secrets + host refs |
+| **REVERSED 2026-07-16** | `docker-start-all.sh` | was PROMOTE here on "0 secrets, 0 host refs"; deeper content review found it hardcodes this deployment's private topology (absolute path, port map, container naming) — see §4d |
 | **KEEP STRIPPED (exclude)** | `.gemini`, `pydantic-agents`, `packages`, `huashu-design`, `infra`, `.planning`, `skills`, `skills-lock.json` | private sidecar stacks / internal infra / internal specs |
 | **EXCLUDE (license)** | `integrations` | vendors AGPLv3 OpenMontage tree — bundling into the public MIT/product repo creates copyleft obligations; keep out |
 | **USER DECISION** | `CLAUDE.md`, `scripts` (48 files) | CLAUDE.md = internal agent operating instructions (leans exclude); `scripts/` is a mixed bag of dev-helpers + ops — needs a sub-file pass before wholesale include |
@@ -165,6 +173,56 @@ decision.
 entropy, so it correctly blocks — remediation is to de-fang each (obvious
 placeholder value or an inline `# gitleaks:allow` with justification), NOT to
 blanket-ignore `docs/`/`tests/`.
+
+## 4d. GATE MECHANISM FIX (2026-07-16) — both scanners were git-history-only
+
+The first live `dry_run:true` dispatch on the installed Action (run `29468670164`)
+came back green, but for the wrong reason: `gitleaks/gitleaks-action@v2` has no
+`path` input (a `path:` we passed was silently ignored — the log showed
+`Unexpected input(s) 'path'`) and always runs `gitleaks detect` in git-history
+mode. Pointed at `sanitized-out/` (`.git` deliberately stripped by design —
+see §1), it hit `fatal: not a git repository`, scanned **~0 bytes**, and
+reported a false PASS. A gate that never inspects the content it's supposed to
+gate is not a passed gate.
+
+**Fix, verified over two re-dry-runs on `fix/gitleaks-filesystem-gate`:**
+
+1. Replaced the gitleaks marketplace action with a pinned + checksum-verified
+   gitleaks CLI (8.24.3) run in true filesystem mode (`gitleaks dir`, no git
+   involved) — run [`29469107400`](https://github.com/The-Code-Labz/neuroclaw-private-backup/actions/runs/29469107400).
+2. That same re-run then surfaced a **second instance of the identical bug
+   class**: `trufflesecurity/trufflehog@main` also runs `git status` as a
+   precondition and always scans via `git file:///... --since-commit --branch`
+   — same "not a git repository" failure against the snapshot. Replaced with
+   the trufflehog CLI's own `filesystem` subcommand via its official
+   `ghcr.io` image (no git required) — verified in run
+   [`29469209160`](https://github.com/The-Code-Labz/neuroclaw-private-backup/actions/runs/29469209160), which passed **both** gates cleanly:
+   - gitleaks: **scanned 6,026,676 bytes** (6.03 MB) of the sanitized snapshot, 0 findings.
+   - trufflehog: **1,185 chunks / 7,617,028 bytes** scanned, 0 verified secrets, 0 unverified secrets.
+   - Pre-scan file-count guard: **783 files** present in `sanitized-out/` before either scanner ran.
+3. Added a **hard bytes-scanned guard** on the gitleaks step (parses `scanned ~N bytes`
+   from the CLI's own log and hard-fails if `N` is missing or zero) and a
+   **deterministic pre-scan file-count guard** ahead of trufflehog, computed by
+   `find`, independent of either tool's internal log format — so an empty scan
+   target can never again be silently mistaken for a clean pass, even if a
+   future release of either tool changes what it prints.
+4. Fixed the audit-trail artifact upload, which still referenced the old
+   `results.sarif`/`gitleaks-report.json` filenames from the marketplace
+   action; it now uploads `gitleaks-report.sarif`, `gitleaks-scan.log`, and
+   `trufflehog-scan.log`.
+
+Both fixes live on branch `fix/gitleaks-filesystem-gate` in the private repo
+(not yet merged to private `main`). Only `dry_run:true` dispatches were run —
+no push/PR step executed, zero public exposure.
+
+**Also reversed while re-reviewing the 3 flagged root-file allowlist calls**
+(`.npmrc`, `docker-start-all.sh`, `bin/`):
+
+| Path | Verdict | Why |
+|---|---|---|
+| `.npmrc` | **unchanged, keep allowlisted** | 8 lines, one comment + `legacy-peer-deps=true`. No token/secret content to strip — the earlier "strip token lines" concern doesn't apply to the actual file. |
+| `bin/nc-broker`, `bin/with-secrets` | **unchanged, keep allowlisted** | Reviewed line-by-line: only reference env-var *names* (`DASHBOARD_TOKEN`, `NC_BROKER_*`) and `127.0.0.1` localhost defaults. No hardcoded credentials or internal hosts. |
+| `docker-start-all.sh` | **REVERSED: moved allowlist → denylist** | Carries no credentials, but hardcodes this deployment's private topology verbatim: absolute host path (`/home/pydantic-compose/...`), the exact port map (7100-7113, 7107, 7205-7207), and the `pa-`/`nc-` container-naming convention. The public repo has also previously and deliberately not shipped this file. Not a secrets finding — an operational-topology one. See `allowlist.txt`/`denylist.txt` for the recorded rationale. |
 
 ## 5. Files in this design
 

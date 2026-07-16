@@ -36,7 +36,6 @@ typedoc.json
 #     gate-scanned 0 secrets, grepped 0 internal-host/NetBird refs) ---
 setup.sh
 update.sh
-docker-start-all.sh
 bin
 
 # --- database schema the product needs (gate-scanned 0 secrets 2026-07-15) ---
@@ -44,6 +43,12 @@ sql
 supabase
 
 # --- NOT YET ALLOWLISTED (excluded until reviewed) ---
-# .planning      -> internal specs, may carry internal detail
-# CLAUDE.md      -> internal agent operating instructions (HELD: user decision pending)
-# scripts        -> 48-file dev/ops mix; needs per-file pass before wholesale include
+# .planning            -> internal specs, may carry internal detail
+# CLAUDE.md            -> internal agent operating instructions (HELD: user decision pending)
+# scripts              -> 48-file dev/ops mix; needs per-file pass before wholesale include
+# docker-start-all.sh  -> REVERSED 2026-07-15: was PROMOTE (0 secrets, 0 host-ref
+#     grep hits), but content review shows it hardcodes THIS deployment's
+#     topology (/home/pydantic-compose absolute path, exact port map 7100-7113/
+#     7107/7205-7207, pa-/nc- container naming) — operationally private even
+#     though not a credential. Also: the public repo has previously and
+#     deliberately not carried this file. Denylisted explicitly; see denylist.txt.
