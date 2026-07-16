@@ -146,13 +146,18 @@ jobs:
       - name: Secondary secret-scan (trufflehog CLI, filesystem mode, defense in depth)
         id: trufflehog
         shell: bash
+        env:
+          # Pinned to trufflehog v3.95.9 by immutable digest — never :latest.
+          # Bump deliberately: resolve the new release's digest with
+          # `docker pull ghcr.io/trufflesecurity/trufflehog:<version> && docker inspect --format='{{index .RepoDigests 0}}' ...`
+          TRUFFLEHOG_IMAGE: ghcr.io/trufflesecurity/trufflehog@sha256:59b244249d1a1aef4baa24fe73d3c931616264482580d806d77f6c74d26b3e42
         run: |
           set -euo pipefail
           LOG_FILE="${GITHUB_WORKSPACE}/trufflehog-scan.log"
           set +e
           docker run --rm \
             -v "${GITHUB_WORKSPACE}/sanitized-out:/scan:ro" \
-            ghcr.io/trufflesecurity/trufflehog:latest \
+            "${TRUFFLEHOG_IMAGE}" \
             filesystem /scan \
             --only-verified --fail --no-update 2>&1 | tee "${LOG_FILE}"
           TH_EXIT="${PIPESTATUS[0]}"
