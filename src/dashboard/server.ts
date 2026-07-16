@@ -22,6 +22,7 @@ import { startConfigWatcher } from '../system/config-watcher';
 import { markBootHealthy, isBootUnproven } from '../system/self-update';
 import { startCleanupScheduler } from '../system/cleanup';
 import { checkStandardsFreshness } from '../standards/freshness';
+import { initStandardsHookRegistration } from '../standards/hook-registration';
 import { startSessionCleanupScheduler, startAnalyticsRetentionCleanup } from '../system/session-cleanup';
 import { startBackupScheduler } from '../system/db-backup';
 import { startCatalogRefresh } from '../system/model-catalog';
@@ -730,6 +731,8 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   // Write the configured antigravity model to settings.json once at startup
   // so all agy spawns use the right model without per-call writes or races.
   initAntigravityModel();
+  // Idempotently register the indexed-standards hook in Claude Code settings.
+  initStandardsHookRegistration();
   // Multi-bot Discord manager — reads `discord_bots` table, spawns one
   // gateway client per enabled row, polls every 30s for adds/removes.
   startDiscordBotManager()

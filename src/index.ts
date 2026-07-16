@@ -13,6 +13,7 @@ import { initBrokerStorage, resolveAllSecretsFromBroker } from './broker/bootstr
 import { initAntigravityModel } from './providers/antigravity';
 import { startCleanupScheduler } from './system/cleanup';
 import { checkStandardsFreshness } from './standards/freshness';
+import { initStandardsHookRegistration } from './standards/hook-registration';
 
 async function main(): Promise<void> {
   setCliMode(true);
@@ -42,6 +43,7 @@ async function main(): Promise<void> {
   syncSkillExports({ refresh: true })
     .catch((err: unknown) => logger.warn('skill export sync failed on CLI startup', { err: (err as Error).message }));
   initAntigravityModel();
+  initStandardsHookRegistration();
   startLogAnalyzer();
   startCleanupScheduler();
   checkStandardsFreshness();
