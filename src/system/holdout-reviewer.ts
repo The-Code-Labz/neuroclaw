@@ -11,6 +11,7 @@ import { AggregateVerdict } from './review-types';
 import { reviewInput } from './review-service';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
+import { RECONCILE_RE, textReadsAsReview } from './task-classification';
 
 const MAX_ARTIFACT_CHARS = 6000;
 
@@ -23,17 +24,9 @@ const MAX_ARTIFACT_CHARS = 6000;
 // The whole review pipeline is fail-OPEN; this single gate is deliberately the
 // exception — it is a cheaply, deterministically verifiable claim, so it is
 // fail-CLOSED on a positive detection and fail-OPEN only on tooling error.
-const RECONCILE_RE =
-  /\b(reconcile|merge)\b[^.\n]*\b(worktree|worktrees|branch|branches|git tree|main|approved work)\b|worktree[- ]policy|merge all/i;
-
-// A task whose title reads as a REVIEW / audit / gate (rather than an actual
-// merge) is supposed to leave main untouched. Used ONLY as a fallback when the
-// explicit `verification_mode` discriminator was never populated at creation
-// (the common case — nothing auto-sets it today). This keeps the false-done
-// protection for genuine merges while stopping review tasks from being
-// force-failed as merges.
-const REVIEW_MARKER_RE =
-  /\breview\b|re-review|\bgate\b|\baudit\b|\bverif(y|ication)\b|do[\s-]?not[\s-]?merge|review[\s-]?only/i;
+// The RECONCILE_RE / review-marker regexes live in ./task-classification — the
+// SINGLE source of truth shared with task-manager.createTask (which now stores
+// verification_mode at creation), so the two paths can never drift.
 
 function isReconcileTask(task: AppTask): boolean {
   const text = `${task.title} ${task.description ?? ''}`;
@@ -68,16 +61,17 @@ function verifyReconcileClaim(task: AppTask): AggregateVerdict | null {
     return null;
   }
 
-  // Discriminator fallback: nothing auto-populates verification_mode today, so
-  // an absent mode is the norm — NOT a reliable "this is a merge" signal. When
-  // the mode is absent AND the title reads as a review/audit/gate, classify it
-  // as a review and bypass. This only fires when the explicit field is null;
-  // an explicit 'reconcile' always asserts. It strictly RELAXES the gate, so it
-  // cannot introduce a deadlock or a new failure — the worst case is a genuine
-  // non-merging reconcile slipping through, which the explicit mode still covers.
-  if (task.verification_mode == null && REVIEW_MARKER_RE.test(`${task.title} ${task.description ?? ''}`)) {
-    logger.info('holdout: reconcile regex matched but title reads as review (no explicit mode) — skipping HEAD-moved gate', {
-      taskId: task.id, title: task.title,
+  // Current-text authority (ASAGI v2): if the task's CURRENT title/description
+  // reads as a review/audit/gate, bypass — regardless of the stored mode. A task
+  // auto-classified 'reconcile' at creation but later retitled to review-only
+  // must still be honored as a review (the stored mode is a stale creation-time
+  // guess; the current reading wins). This restores full parity with the pre-
+  // populate hotfix and keeps the design strictly monotonic — it can only RELAX
+  // the gate, never deadlock. An explicit dispatcher 'reconcile' whose text does
+  // NOT read as review still fail-closes below.
+  if (textReadsAsReview(task.title, task.description)) {
+    logger.info('holdout: reconcile regex matched but current text reads as review — skipping HEAD-moved gate', {
+      taskId: task.id, title: task.title, storedMode: task.verification_mode ?? null,
     });
     return null;
   }

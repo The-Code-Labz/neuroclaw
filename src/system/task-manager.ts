@@ -5,6 +5,7 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { runHoldoutReview } from './holdout-reviewer';
 import { onReviewFailed, onReviewPassed } from './self-heal/heal-loop';
+import { classifyVerificationMode } from './task-classification';
 
 export type TaskStatus    = 'todo' | 'doing' | 'review' | 'done' | 'failed' | 'blocked' | 'cancelled';
 /** Canonical task status set — mirrors the tasks.status CHECK constraint in db.ts.
@@ -118,6 +119,16 @@ export async function createTask(
   const resolvedAssignee = explicitAssignee
     || (resolvedAgentId ? (getAgentById(resolvedAgentId)?.name ?? 'User') : 'User');
 
+  // Durable reconcile-gate discriminator. Precedence:
+  //   1. explicit dispatcher-provided verification_mode wins
+  //   2. else auto-classify from title+description (shared classifier — identical
+  //      logic to the review-time path, so the two can never drift)
+  //   3. classifier returns null for non-gate tasks → stored as null (unchanged)
+  // This makes verification_mode a real, populated, auditable column instead of a
+  // field nothing ever wrote. Frozen at creation (the update path strips it).
+  const resolvedVerificationMode =
+    opts.verification_mode ?? classifyVerificationMode(title, opts.description);
+
   const id = randomUUID();
   const db = getDb();
   db.prepare(`
@@ -146,7 +157,7 @@ export async function createTask(
     opts.status ?? 'todo',
     opts.task_source ?? 'dashboard',
     opts.archon_task_id ?? null,
-    opts.verification_mode ?? null,
+    resolvedVerificationMode,
     opts.routine_key ?? null,
     // Wave-2 Item C4 (ASAGI MAJOR): a task that starts life already in 'doing'
     // (e.g. background_agent createTask) must carry a start-stamp or it is
@@ -163,6 +174,11 @@ export async function createTask(
     }
   }
   logAudit('task_created', 'task', id, { title, agentId: resolvedAgentId, projectId });
+  // Traceability: record when the gate discriminator was auto-derived (vs. an
+  // explicit dispatcher override or a non-gate null).
+  if (opts.verification_mode == null && resolvedVerificationMode != null) {
+    logAudit('task_verification_mode_autoset', 'task', id, { title, mode: resolvedVerificationMode });
+  }
   if (!opts.agentId && resolvedAgentId) {
     logHive('task_created', `task-mgr: Task "${title}" created and auto-assigned`, resolvedAgentId, { taskId: id });
   }
