@@ -23,8 +23,9 @@ toplevel=$(git rev-parse --show-toplevel 2>/dev/null || echo "")
 # that's the whole point of them.
 if [ "$toplevel" = "$REPO_ROOT" ] && [ "$branch" = "main" ]; then
   # Allow an explicit, deliberate override (e.g. Shorekeeper doing repo
-  # maintenance, or a genuinely intentional main-only change).
-  if [ "${ALLOW_MAIN_COMMIT:-}" = "1" ]; then
+  # maintenance, or a genuinely intentional main-only change). NC_GIT_UNSAFE
+  # is the unified override; ALLOW_MAIN_COMMIT is kept as a back-compat alias.
+  if [ "${NC_GIT_UNSAFE:-}" = "1" ] || [ "${ALLOW_MAIN_COMMIT:-}" = "1" ]; then
     exit 0
   fi
   cat >&2 <<'EOF'
@@ -38,10 +39,13 @@ if [ "$toplevel" = "$REPO_ROOT" ] && [ "$branch" = "main" ]; then
      cd /home/nclaw-worktrees/<task-name>
      # ... implement, commit on agent/<task-name> ...
 
-   If this really is intentional (repo maintenance, a hotfix meant to land on
-   main directly), re-run with:
+   For sanctioned main-only maintenance, use the serialized wrapper:
 
-     ALLOW_MAIN_COMMIT=1 git commit ...
+     scripts/nc-git.sh commit ...
+
+   Emergency bypass (audited):
+
+     NC_GIT_UNSAFE=1 git commit ...
 
    This is a WARNING ONLY — the commit is proceeding. See CLAUDE.md.
 

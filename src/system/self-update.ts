@@ -29,6 +29,8 @@ const execFileAsync = promisify(execFile);
 // --- paths ---------------------------------------------------------------
 
 const REPO_ROOT = process.cwd();
+const NC_GIT_PATH = path.join(REPO_ROOT, 'scripts', 'nc-git.sh');
+
 /** Marker file read by BOTH the tsx server (in-process canary) and the CJS
  *  ExecStartPre pre-check (out-of-module-graph canary). Repo root = systemd
  *  WorkingDirectory, so an absolute join is stable across both readers. */
@@ -61,8 +63,8 @@ function scrub(s: string, token?: string): string {
   return out;
 }
 
-/** Run git in the repo. `token` (if given) is injected as an Authorization
- *  header via -c http.extraHeader — never placed in a URL or written to config. */
+/** Run git through the serialized nc-git wrapper so that all writes to the
+ *  shared main checkout hold the checkout lock and carry a valid token. */
 async function git(args: string[], token?: string): Promise<GitResult> {
   const preArgs: string[] = [];
   if (token) {
@@ -71,10 +73,10 @@ async function git(args: string[], token?: string): Promise<GitResult> {
     preArgs.push('-c', `http.extraHeader=Authorization: Bearer ${token}`);
   }
   try {
-    const { stdout, stderr } = await execFileAsync('git', [...preArgs, ...args], {
+    const { stdout, stderr } = await execFileAsync('bash', [NC_GIT_PATH, ...preArgs, ...args], {
       cwd: REPO_ROOT,
       maxBuffer: 32 * 1024 * 1024,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', NC_GIT_SELF_UPDATE: '1' },
     });
     return { code: 0, stdout: scrub(stdout, token), stderr: scrub(stderr, token) };
   } catch (e: any) {
