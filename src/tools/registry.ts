@@ -3420,7 +3420,28 @@ Requires ABACUS_API_KEY in .env.`,
     shape:       S.claimNextTaskShape,
     handler: async (args, ctx) => {
       if (!ctx.agentId) return { ok: false, error: 'claim_next_task requires an agent context' };
-      const { claimNextTaskForAgent } = await import('../db');
+      const { claimNextTaskForAgent, getAgentById } = await import('../db');
+      // Wave-3 Item F: per-agent cumulative spend gate (default OFF / exempt).
+      // Sits BEFORE the claim so an over-budget agent simply picks up no NEW
+      // work — never interrupts running work. Self-resets as spend ages out of
+      // the rolling window. checkAgentBudget returns enabled=false when the
+      // master flag is off OR the agent is exempt, so this is inert by default.
+      try {
+        const { checkAgentBudget } = await import('../system/model-spend');
+        const agentName = getAgentById(ctx.agentId)?.name ?? null;
+        const b = checkAgentBudget(ctx.agentId, agentName);
+        if (b.enabled && b.over) {
+          logHive('agent_budget', `agent paused: over spend budget (${b.spent.toLocaleString()}/${b.budget.toLocaleString()} tok in window) — skipping claim`, ctx.agentId, { spent: b.spent, budget: b.budget, pct: b.pct, windowMs: b.windowMs });
+          logger.warn('[AGENT BUDGET] claim paused — over budget', { agentId: ctx.agentId, agentName, spent: b.spent, budget: b.budget, pct: b.pct });
+          return { ok: true, claimed: false, reason: 'budget_exceeded', spent: b.spent, budget: b.budget, pct: b.pct };
+        }
+        if (b.enabled && b.warn) {
+          logHive('agent_budget', `agent approaching spend budget (${b.pct}% — ${b.spent.toLocaleString()}/${b.budget.toLocaleString()} tok)`, ctx.agentId, { spent: b.spent, budget: b.budget, pct: b.pct, windowMs: b.windowMs });
+          logger.warn('[AGENT BUDGET] approaching budget', { agentId: ctx.agentId, agentName, spent: b.spent, budget: b.budget, pct: b.pct });
+        }
+      } catch (err) {
+        logger.warn('[AGENT BUDGET] gate check failed (fail-open)', { error: (err as Error).message });
+      }
       const row = claimNextTaskForAgent(ctx.agentId, {
         projectId: args.project_id,
         feature:   args.feature,
