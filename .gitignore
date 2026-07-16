@@ -116,3 +116,6 @@ src/dashboard/v4/dist/
 
 # one-time image backfill ledger
 scripts/.backfill-images-state.json
+
+# Runtime forensic/agent export artifacts (workspace-exempt bucket, never commit)
+_shared/
