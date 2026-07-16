@@ -1836,6 +1836,115 @@ Requires SHARED_FAL_API_KEY in the broker.`,
     },
   },
   {
+    name:        'fal_video',
+    description: `Generate a video via fal.ai's async media queue (default fal-ai/wan/v2.2-5b/text-to-video) and save it to Studio › Media.
+
+Submits a queue job, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline (videos are viewed in the gallery). Text→video by default; set input_image to do image-to-video (first-frame → motion) with an image-to-video model. Params: model (fal video endpoint id), duration (seconds), aspect_ratio, resolution. Video renders take ~1-4 min.
+
+Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
+    schema: S.falVideoSchema,
+    shape:  S.falVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated videos have nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.fal.videoModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.aspect_ratio && String(args.aspect_ratio).trim()) input.aspect_ratio = String(args.aspect_ratio).trim();
+      if (args.resolution && String(args.resolution).trim()) input.resolution = String(args.resolution).trim();
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image.trim(), ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        input.image_url = resolved.value;
+      }
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(falAdapter, model, input, { apiKey: config.fal.apiKey, kind: 'video', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'video', mimeType: item.mime || 'video/mp4', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'fal_video', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `video generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `fal_video ${result.model}: ${saved.length} video`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'fal produced no video.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Video saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
+    name:        'kie_video',
+    description: `Generate a video via KIE's unified async job API (default veo3_fast) and save it to Studio › Media.
+
+Submits createTask, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline. Text→video by default; set input_image for image-to-video. Params: model (KIE video model id), duration (seconds), aspect_ratio. Video renders take ~1-4 min.
+
+Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠️ KIE video model IDs are pending live verification — override the default if it fails.`,
+    schema: S.kieVideoSchema,
+    shape:  S.kieVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated videos have nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.kie.videoModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.aspect_ratio && String(args.aspect_ratio).trim()) input.aspect_ratio = String(args.aspect_ratio).trim();
+      if (args.input_image?.trim()) {
+        const resolved = await resolveImageInput(args.input_image.trim(), ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        input.image_url = resolved.value;
+      }
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(kieAdapter, model, input, { apiKey: config.kie.apiKey, kind: 'video', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'video', mimeType: item.mime || 'video/mp4', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'kie_video', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `video generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `kie_video ${result.model}: ${saved.length} video`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'KIE produced no video.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Video saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
     name:        'openart_image',
     description: `Generate or edit an image via OpenArt (MCP, OAuth) and display it inline in chat.
 
