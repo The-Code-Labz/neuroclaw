@@ -2,6 +2,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
+import { formatAgentCapabilities } from './agent-caps-format';
 import { getLangfuse, estimateTokens } from './langfuse';
 
 // ── Metric stub ────────────────────────────────────────────────────────────
@@ -126,8 +127,7 @@ export async function decomposeTask(
   }
 
   const agentList = eligible.map(a => {
-    const caps = (() => { try { return JSON.parse(a.capabilities || '[]') as string[]; } catch { return []; } })();
-    return `- ${a.name}: ${a.description ?? 'General assistant'} [${caps.join(', ') || 'general'}]`;
+    return `- ${a.name}: ${a.description ?? 'General assistant'} [${formatAgentCapabilities(a.capabilities)}]`;
   }).join('\n');
 
   const systemPrompt =
@@ -317,8 +317,7 @@ export async function evaluateSpawn(
   const agentList = existingAgents
     .filter(a => a.status === 'active' && !a.temporary)
     .map(a => {
-      const caps = (() => { try { return JSON.parse(a.capabilities || '[]') as string[]; } catch { return []; } })();
-      return `- ${a.name}: ${a.description ?? 'General'} [${caps.join(', ') || 'general'}]`;
+      return `- ${a.name}: ${a.description ?? 'General'} [${formatAgentCapabilities(a.capabilities)}]`;
     }).join('\n');
 
   const systemPrompt =
