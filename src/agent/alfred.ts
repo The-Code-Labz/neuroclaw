@@ -1790,6 +1790,7 @@ async function chatStreamAntigravityCli(
         model,
         memoryBlock:  memoryBlock ?? undefined,
         timeoutMs:    config.antigravity.timeoutMs,
+        signal,
       });
     } catch (err) {
       const errMsg = (err as Error).message ?? '';
