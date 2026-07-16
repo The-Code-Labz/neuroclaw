@@ -237,8 +237,13 @@ export const config = {
       enabled:            (process.env.REVIEW_ENABLED ?? 'true').toLowerCase() !== 'false',
       tier1CodeModel:     process.env.REVIEW_T1_CODE_MODEL?.trim()  || 'gpt-4.1-mini',
       tier1NonCodeModel:  process.env.REVIEW_T1_PROSE_MODEL?.trim() || 'gpt-4.1-nano',
-      tier2Model:         process.env.REVIEW_T2_MODEL?.trim()       || 'claude-sonnet-4-6',
-      tier2Fallback:      process.env.REVIEW_T2_FALLBACK?.trim()    || 'kimi-for-coding',
+      // Primary rides the OpenRouter lane (preferGemini) → needs the provider-prefixed
+      // slug (bare 'claude-sonnet-4-6' 400s there). Fallback rides the VoidAI lane →
+      // needs a VoidAI-valid id ('kimi-for-coding' 404s there). Both are Sonnet 4.6 on
+      // uncorrelated windows (OpenRouter vs VoidAI flat plan); neither is a reasoning
+      // model, so temperature:0.1 is accepted.
+      tier2Model:         process.env.REVIEW_T2_MODEL?.trim()       || 'anthropic/claude-sonnet-4.6',
+      tier2Fallback:      process.env.REVIEW_T2_FALLBACK?.trim()    || 'claude-sonnet-4-6',
       tier2MaxConcurrent: parseInt(process.env.REVIEW_T2_MAX_CONCURRENT ?? '2', 10),
       tier1MaxDiffLines:  parseInt(process.env.REVIEW_T1_MAX_DIFF_LINES ?? '400', 10),
       tierTimeoutMs:      parseInt(process.env.REVIEW_TIER_TIMEOUT_MS ?? '45000', 10),

@@ -440,6 +440,22 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       ...tools,
     ];
     const allowedTools = allowedToolPatterns.length > 0 ? allowedToolPatterns : undefined;
+    // Force browser/sidecar IMAGE-generation tools through the archiving backend
+    // wrappers (mcp__neuroclaw__{gpt_image_generate,grok_image_edit,gemini_image,…})
+    // rather than the raw sidecar tools. The raw tools return the image inline to the
+    // model but BYPASS deliverMcpImage → they never archive to the Gallery, and their
+    // local_url/path delivery channels 404 (the uploads dir isn't mounted into the
+    // sidecar container). Blocking them only affects what the MODEL may call directly;
+    // the wrappers reach the same sidecars via internal callTool, which is untouched.
+    const disallowedTools = [
+      'mcp__gpt_image__chatgpt_image_generate',
+      'mcp__gpt_image__chatgpt_image_edit',
+      'mcp__grok_web__grok_web_generate_image',
+      'mcp__gemini_web__gemini_generate_image',
+      'mcp__gemini_web__gemini_edit_image',
+      'mcp__grok_image_edit__grok_image_edit',
+      'mcp__grok_image_edit__grok_image_compose',
+    ];
     // Inject the agent's full scoped broker secret set into the Claude Agent
     // SDK child env, and prepare a scrubber for the streamed deltas.
     const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
@@ -465,6 +481,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
         settingSources:            [],
         ...(hasMcpServers ? { mcpServers } : {}),
         ...(allowedTools ? { allowedTools } : {}),
+        ...(disallowedTools.length > 0 ? { disallowedTools } : {}),
         ...(cliPath ? { pathToClaudeCodeExecutable: cliPath } : {}),
       },
     });
