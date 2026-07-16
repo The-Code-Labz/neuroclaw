@@ -1,6 +1,6 @@
 # Spec: Sachi Orchestration Loop (OpenMontage agent-driven pipeline)
 
-**Status:** DRAFT — awaiting ASAGI review
+**Status:** REVIEWED (ASAGI, v2 — 5 binding corrections folded in) — build-ready
 **Author:** Oracle
 **Date:** 2026-07-16
 **Owners (impl):** Sachi Komine (orchestrator agent), Charlotte (YouTube ops consumer)
@@ -58,18 +58,47 @@ render node:
 `mvp_zero_key` = **4 tool-exec stages only** (assets→edit→compose→publish) — no reasoning
 stages. `explainer`/`cinematic`/`animation` = full 7 stages incl. reasoning.
 
-### 3.2 Execution model — **per-stage, checkpoint-resumed** (the P3 fix)
-`agent_task` has a ~15–25 min soft cap. A full multi-stage render (esp. research =
-15–25 web searches per the OM design) will not fit one task. So:
+### 3.2 Execution model — **per-gate-segment, checkpoint-resumed** (ASAGI-corrected)
+The unit of Sachi work is **one gate segment** — everything between two `awaiting_human`
+writes — NOT "one stage" and NOT "one session".
 
-- **One stage = one unit of Sachi work.** After each stage she `write_checkpoint`s and
-  advances via `get_next_stage()`.
-- Resume across stages is **native**: `get_next_stage()` reads existing checkpoints, so a
-  fresh Sachi invocation always resumes at the correct next stage. Crash/timeout mid-run
-  → next invocation picks up cleanly (checkpoint-resume idempotency already proven, P3.1).
-- **Gate stages** (`awaiting_human`): Sachi writes `awaiting_human` and **stops the run**.
-  The Backlot **approve** button (existing `POST /overrides`-adjacent route) flips the
-  checkpoint to `completed`/`human_approved` and **re-triggers Sachi** for the next stage.
+**`mvp_zero_key` has `human_approval_default: true` on BOTH `assets` AND `publish`**
+(verified in the manifest). And `lib/checkpoint.py::write_checkpoint` (~line 452)
+**hard-blocks** writing `status="completed"` on a gated stage unless `human_approved=True`
+is passed, with a protocol baked into the exception: *"write awaiting_human, present the
+summary, END YOUR TURN, and only after the user approves re-write completed."* The old
+script **cheats** this — it self-approves assets inline in the same process. A real agent
+**cannot**: she must end her turn at the assets gate.
+
+→ **Phase A is therefore 2 Sachi invocations minimum**, not 1:
+  1. Segment 1: `assets` → author manifest → write `awaiting_human` → **END TURN**.
+  2. (Backlot **approve** → re-triggers Sachi.)
+  3. Segment 2: `edit` → `compose` → `publish` `awaiting_human` → **END TURN** (parked).
+
+- Resume across segments is **native**: `get_next_stage()` re-derives from existing
+  checkpoints, so each fresh invocation resumes at the correct stage (P3.1 proved this).
+- **No hard `agent_task` timeout exists** (ASAGI corrected my "15-25min cap" premise).
+  What exists is `SENTINEL_STALE_MINUTES` (15, `sentinel.ts:30`) — a **stall-detection
+  heuristic** gated by `isTaskLive()` (heartbeat-based; busy≠dead). A long stage with
+  active tool calls won't be killed, only risks a false-stall ping if heartbeating is
+  thin. So the reason to split Phase C into per-stage tasks is **fault-isolation +
+  Backlot observability**, NOT a termination cap.
+
+### 3.2a ⚠️ NO cross-call process state (the seam the draft missed)
+Every `openmontage_exec` call is a **fresh `python -c` process** (`registry.ts:803-847`).
+The proven script works only because it's **ONE Python process** for all 4 stages —
+`edit_decisions`, clip paths, the `ToolRegistry` instance, `narr` are all in-memory
+variables shared across the heredoc. **Sachi has none of that continuity.**
+
+Therefore **every stage's `python_code` MUST be self-contained**:
+- Re-import + `ToolRegistry().discover("tools")` every call.
+- Re-derive ALL paths/dicts from `cp.read_checkpoint()` of prior stages — e.g. `compose`
+  reads `checkpoint_edit.json`'s `artifacts.edit_decisions` and `checkpoint_assets.json`'s
+  `asset_manifest` for the narration/clip paths. Never assume a variable from a previous
+  call survives (it doesn't).
+- **Re-pass secrets every call** — `args.secrets` is per-call (`registry.ts:829`), so
+  `SHARED_KOKORO_API_KEY` (and any provider key) must be passed on *every* exec that needs
+  it, not once.
 
 ### 3.3 Invocation — `run_montage` trigger tool
 New registry tool `run_montage({ pipeline_type, brief, project_id? })`:
@@ -106,31 +135,51 @@ node just stores/renders (matches the "assistant IS the orchestrator" model).
 - **Phase B — override E2E.** Set an override in Backlot (kie/fal/voice), run Phase A,
   confirm `provider_override_honored=true` and the chosen voice in the asset manifest.
 - **Phase C — full 7-stage pipeline** (explainer): adds research/script/scene_plan
-  reasoning stages. This is where the agent_task cap + web-search volume actually bite.
+  reasoning stages, split per-stage for fault-isolation + Backlot observability (§3.2).
+  ⚠️ **Verify the manifest exists on the render node first** — only `mvp_zero_key.yaml` is
+  in the local mirror; `explainer.yaml` etc. are NOT confirmed vendored. Don't scope Phase C
+  against a manifest that hasn't shipped.
 
-## 5. OPEN DECISIONS (for ASAGI)
-1. **One-long-session vs per-stage-agent_task.** §3.2 proposes per-stage
-   (checkpoint-resumed) because research blows the cap. But per-stage adds
-   re-invocation + task-board round-trips. Is per-stage right, or should Phase A (4
-   short tool-exec stages, no research) run as ONE Sachi session and only Phase C split?
-   → *My lean: single-session for Phase A (fits the cap easily), per-stage for Phase C.*
-2. **Gate-resume mechanism.** Approve-in-Backlot must re-trigger Sachi. Reuse
-   `assign_task_to_agent` from the approve route, or a dedicated re-enqueue? Confirm the
-   approve route can create a task without a live user session.
-3. **`run_montage` vs task-board pickup.** Explicit trigger tool (clean, testable) vs
-   Sachi claiming montage tasks off the board. → *My lean: explicit `run_montage` tool.*
-4. **Idempotency of a re-run stage.** If Sachi re-executes an already-`completed` stage
-   (double-trigger), does `write_checkpoint` overwrite safely, and does `get_next_stage`
-   still advance? (P3.1 proved resume; confirm the *double-write* case.)
+## 5. DECISIONS (RESOLVED by ASAGI review)
+1. ✅ **RESOLVED → per-gate-segment** (see §3.2). Not "single vs per-stage" — the manifest
+   gates `assets` too, so Phase A is 2 segments regardless. Phase C splits further for
+   fault-isolation/observability (not a cap).
+2. ✅ **RESOLVED → gate-resume works with NO live session.** Reuse the
+   `assign_task_to_agent` non-`execute_now` pattern (`registry.ts:2547-2554`):
+   `createTask(title, desc, undefined, agentId, prio)` + `enqueueJob('agent_task', {...})`.
+   `createTask`'s sessionId is optional; `_runAgentTask` mints its own session (exactly how
+   `autonomous-loop` runs unattended). **BUT** the Backlot `/gate` route (`routes.ts:2432`)
+   today ONLY flips the checkpoint — zero task-board awareness. → real unwritten work in §6.
+3. ✅ **RESOLVED → explicit `run_montage` tool** (no new gating needed — `gateRender`
+   has no per-agent ACL, `registry.ts:236`).
+4. ✅ **RESOLVED → storage-safe, side-effect-UNSAFE.** `write_checkpoint` archives→replaces
+   safely and `get_next_stage` still advances after a re-write. The real risk is re-running
+   **side-effecting tool calls** (kokoro/compose/image = real cost; `decision_log` dedupes
+   only by `decision_id`; `events.jsonl` has NO dedup → doubled ticker). Bites only on
+   **concurrent** double-triggers (approve double-click racing two invocations before either
+   checkpoints). → §6 approve route needs an **idempotency guard** (stage-not-already-
+   resolved check before enqueuing) + Sachi must use **deterministic `decision_id`s**.
 
 ## 6. Build order (Phase A)
-1. `run_montage` trigger tool (init_project + assign Sachi task) — `registry.ts` + schema.
-2. Sachi persona/skill: the stage-loop procedure (read next stage → author artifact →
-   `openmontage_exec` tool/checkpoint → advance → stop at gate). Lift the exact
-   sequence from `_run_mvp_stage_loop.ts` but as agent instructions, not hardcoded JSON.
-3. Backlot approve route → re-trigger Sachi for next stage (Open Decision #2).
-4. E2E: `run_montage(mvp_zero_key, brief)` → Sachi drives to publish gate → Backlot shows
-   the agent-authored project. Verify checkpoints/history/events/render all present.
+1. **`run_montage` trigger tool** — `registry.ts` + schema. `openmontage_exec` →
+   `cp.init_project`, then `createTask`+`enqueueJob('agent_task',...)` assigning Sachi
+   (mirror `registry.ts:2547-2554`). No new gating (§5#3).
+2. **Sachi stage-loop SKILL** — a new `.claude/skills/openmontage-sachi-stage-loop-
+   procedure/SKILL.md` (NOT a persona edit — Sachi has no FS persona file; matches the
+   existing `.claude/skills/openmontage-*` convention). Must encode: read `get_next_stage`
+   → author artifact (VoidAI reasoning) → **self-contained** `openmontage_exec` python_code
+   (re-import ToolRegistry, re-derive all paths/dicts from `cp.read_checkpoint()` of prior
+   stages, re-pass secrets — §3.2a) → checkpoint → advance → **END TURN at any
+   `awaiting_human` gate**. Read+apply `project.overrides` at assets (§3.4). Use
+   **deterministic `decision_id`s** (§5#4).
+3. **Backlot `/gate` approve route re-trigger** (`routes.ts:2432`) — REAL unwritten code:
+   add direct `createTask`+`enqueueJob('agent_task',...)` imports (NOT the MCP tool wrapper
+   — the Hono route has no `ToolContext`/`agentId`), firing only `if (action==='approve')`,
+   **guarded** by a stage-not-already-resolved check (§5#4 idempotency) before enqueuing.
+4. **E2E:** `run_montage(mvp_zero_key, brief)` → Sachi authors assets → parks at assets
+   gate → **approve in Backlot** → Sachi resumes edit→compose→publish → parks at publish
+   gate. Verify checkpoints/history/events/render present AND that it took the real 2-segment
+   gated path (not an inline self-approve).
 
 ## 7. Risks / gotchas (banked)
 - **`publish_log.status`** must be `pending_review` (not `pending`) — enum guard.
@@ -143,6 +192,13 @@ node just stores/renders (matches the "assistant IS the orchestrator" model).
   two montages won't collide, but a long stage blocks the group — acceptable for now.
 - **VoidAI image still upstream-blocked** — Phase A must fall back to synthetic visuals
   and RECORD it in `decision_log.json` (don't fake real stills).
+- **Deterministic `decision_id`s** — `_merge_decision_log` dedupes only by `decision_id`
+  (`checkpoint.py:386`); a re-run with fresh IDs silently duplicates decisions.
+- **`events.jsonl` has NO dedup** (append-only, read tails last 60) — a double-trigger
+  permanently doubles the Backlot ticker; the approve-route idempotency guard (§6.3) is the
+  real defense.
+- **No cross-call process state** — see §3.2a; this is the top composition risk, not a
+  footnote. Every exec is a fresh process.
 
 ## 8. Non-goals
 - Remotion render path (node reports `remotion:false`; ffmpeg-locked for MVP).
