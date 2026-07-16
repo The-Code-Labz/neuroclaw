@@ -1,0 +1,49 @@
+# allowlist.txt — the ONLY top-level entries permitted into the public snapshot.
+# PRIMARY defense (fail-closed): sanitize.sh strips anything not listed here.
+# Add an entry ONLY after a human has reviewed that path for private content.
+# One entry per line (top-level name, exactly as it appears at repo root).
+#
+# Reviewed 2026-07-15 against the real private tree. Entries NOT listed here
+# (pydantic-agents, packages, .gemini, huashu-design, infra, integrations,
+# scripts, sql, supabase, skills, .planning) are intentionally EXCLUDED pending
+# per-path human review — see docs/design/sanitized-public-release/README.md.
+
+# --- product source (the point of the open-source release) ---
+src
+
+# --- docs & tests (scrub pass still required before first publish) ---
+docs
+tests
+
+# --- top-level product/config files safe for public ---
+README.md
+CHANGELOG.md
+CONTRIBUTING.md
+LICENSE
+VERSION
+package.json
+package-lock.json
+tsconfig.json
+typedoc.json
+.gitignore
+.npmrc
+.env.example
+
+# --- CI the public repo needs (review workflows for internal hosts first) ---
+.github
+
+# --- install / update / deploy scripts end-users need (reviewed 2026-07-15:
+#     gate-scanned 0 secrets, grepped 0 internal-host/NetBird refs) ---
+setup.sh
+update.sh
+docker-start-all.sh
+bin
+
+# --- database schema the product needs (gate-scanned 0 secrets 2026-07-15) ---
+sql
+supabase
+
+# --- NOT YET ALLOWLISTED (excluded until reviewed) ---
+# .planning      -> internal specs, may carry internal detail
+# CLAUDE.md      -> internal agent operating instructions (HELD: user decision pending)
+# scripts        -> 48-file dev/ops mix; needs per-file pass before wholesale include

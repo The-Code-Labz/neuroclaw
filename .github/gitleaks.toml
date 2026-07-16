@@ -1,0 +1,36 @@
+# gitleaks.toml — hard secret-scan gate config for the sanitized publish pipeline.
+# This is a GATE, not a suggestion: any finding aborts the workflow before any
+# push occurs. Do not add path-based ignores here to "make CI green" — if a
+# false positive appears, fix the fixture/example so it doesn't look like a
+# real secret, or use an inline `# gitleaks:allow` comment on that exact line
+# with a reviewed justification. Never blanket-ignore a directory.
+
+title = "NeuroClaw public-publish secret gate"
+
+[extend]
+# Start from gitleaks' default ruleset (AWS keys, Slack tokens/webhooks,
+# private keys, generic high-entropy secrets, GitHub/GitLab tokens, etc.)
+useDefault = true
+
+# Project-specific rules, in addition to the defaults.
+[[rules]]
+id = "nanobanana-live-key"
+description = "NanoBanana API key pattern (nb_*) — must always be templated, never literal"
+regex = '''nb_[A-Za-z0-9_]{10,}'''
+tags = ["key", "neuroclaw"]
+
+[[rules]]
+id = "voidai-key"
+description = "VoidAI-style key pattern"
+regex = '''(?i)voidai[_-]?(api[_-]?key)?["'\s:=]+[A-Za-z0-9_\-]{20,}'''
+tags = ["key", "neuroclaw"]
+
+# Allowlist is intentionally narrow: only the sanitized template placeholders
+# that are SUPPOSED to appear in the public repo (env-var references, not
+# literal secrets). Every entry here must be a documented, reviewed exception.
+[allowlist]
+description = "Known-safe template placeholders in the public tree"
+regexes = [
+  '''\$\{[A-Z_]+\}''',                # ${SOME_ENV_VAR} style placeholders
+  '''<[A-Z_]+_HERE>''',               # <YOUR_KEY_HERE> style placeholders
+]
