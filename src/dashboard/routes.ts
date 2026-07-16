@@ -1266,6 +1266,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/higgsfield/usage', async (c) => {
+    try {
+      // Higgsfield subscription credit balance via the OAuth-gated MCP
+      // (balance → { credits, subscription_plan_type }). Capless → high-water-mark
+      // gauge, same as OpenArt/KIE. See src/infra/higgsfield-usage.ts.
+      const { fetchHiggsfieldUsage } = await import('../infra/higgsfield-usage');
+      return c.json(await fetchHiggsfieldUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'higgsfield', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   // ── Provider health (WS2 cooldown layer) ──────────────────────────────────
   app.get('/api/providers/health', async (c) => {
     try {
@@ -1386,6 +1398,29 @@ export function registerApiRoutes(app: Hono<any>): void {
     'kling-3-omni',
   ];
 
+  // Higgsfield model catalogs — live-verified 2026-07-16 via models_explore.
+  // IMAGE: text-to-image generation set (utilities excluded). EDIT: the models
+  // tagged image-to-image by the API. VIDEO: text-to-video generation set (kept
+  // here for the forthcoming Video Studio tab; utilities/upscalers excluded).
+  const HIGGSFIELD_IMAGE_MODELS = [
+    'nano_banana_2', 'nano_banana_pro', 'soul_2', 'soul_cinematic', 'gpt_image_2',
+    'cinematic_studio_2_5', 'marketing_studio_image', 'ms_image', 'image_auto',
+    'autosprite', 'soul_cast', 'soul_location', 'soul_v2', 'z_image', 'nano_banana',
+    'nano_banana_2_shots', 'nano_banana_2_lite', 'seedream_v4_5', 'flux_2',
+    'flux_kontext', 'kling_omni_image', 'openai_hazel', 'seedream_v5_lite',
+    'seedream_v5_pro', 'grok_image', 'recraft_v4_1',
+  ];
+  const HIGGSFIELD_EDIT_MODELS = [
+    'nano_banana_2', 'nano_banana_pro', 'nano_banana', 'nano_banana_2_lite',
+  ];
+  const HIGGSFIELD_VIDEO_MODELS = [
+    'cinematic_studio_3_0', 'cinematic_studio_video', 'cinematic_studio_video_v2',
+    'marketing_studio_video', 'clipify', 'higgsfield_preset', 'grok_video_v15',
+    'minimax_hailuo', 'wan2_6', 'seedance1_5', 'seedance_2_0', 'seedance_2_0_mini',
+    'kling2_6', 'kling3_0', 'kling3_0_turbo', 'grok_video', 'gemini_omni', 'wan2_7',
+    'veo3', 'veo3_1', 'veo3_1_lite',
+  ];
+
   type StudioProviderMode = 'generate' | 'edit';
   interface StudioProviderMeta {
     id:              string;
@@ -1419,6 +1454,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt', supportsSafety: true },
     { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt' },
+    // Higgsfield (MCP · OAuth · subscription credits). Model catalog live-verified
+    // 2026-07-16 via models_explore (text-to-image set; utilities like upscalers /
+    // background-removers / outpaint excluded — those are edit-tab / phase-2). The
+    // higgsfield_image tool delivers+archives internally (same pattern as openart_image).
+    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt', resolutions: ['1k', '2k', '4k'] },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1427,6 +1467,48 @@ export function registerApiRoutes(app: Hono<any>): void {
   ];
 
   const STUDIO_IMAGE_PROVIDER_IDS = new Set(STUDIO_IMAGE_PROVIDERS.map(p => p.id));
+
+  // ── Studio › Video — text/image → video generation providers ────────────────
+  // Parallel manifest to STUDIO_IMAGE_PROVIDERS, consumed by the Video Studio tab.
+  // Each provider maps to a registered video tool (fal_video / kie_video /
+  // higgsfield_video). All three deliver to Studio › Media internally, so the
+  // /api/studio/video-gen route just dispatches the tool and returns the media.
+  // Curated fal/kie catalogs (schema-derived); Higgsfield live-verified 2026-07-16.
+  const STATIC_FAL_VIDEO_MODELS = [
+    'fal-ai/wan/v2.2-5b/text-to-video',
+    'fal-ai/minimax/hailuo-02/standard/text-to-video',
+    'fal-ai/kling-video/v2/master/text-to-video',
+    'fal-ai/ltx-video-13b-098/text-to-video',
+  ];
+  const STATIC_KIE_VIDEO_MODELS = [
+    'veo3_fast', 'veo3', 'sora-2-text-to-video', 'runway/gen4-turbo', 'kling/v2-1-master',
+  ];
+
+  interface StudioVideoProviderMeta {
+    id:              string;   // registered tool name
+    label:           string;
+    models:          string[];
+    defaultModel:    string;
+    requiresSession: boolean;  // false — all three are key/token backed
+    healthKey:       'fal' | 'kie' | 'higgsfield';
+    note:            string;
+    supportsImageInit: boolean; // image-to-video (first-frame → motion)
+  }
+
+  const STUDIO_VIDEO_PROVIDERS: StudioVideoProviderMeta[] = [
+    { id: 'fal_video', label: 'fal.ai', models: STATIC_FAL_VIDEO_MODELS, defaultModel: config.fal.videoModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→video + image→video · ~1-4 min.', supportsImageInit: true },
+    { id: 'kie_video', label: 'KIE AI', models: STATIC_KIE_VIDEO_MODELS, defaultModel: config.kie.videoModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · veo3/sora/runway/kling · ~1-4 min. Model ids pending live verification.', supportsImageInit: true },
+    { id: 'higgsfield_video', label: 'Higgsfield', models: HIGGSFIELD_VIDEO_MODELS, defaultModel: config.higgsfield.videoModel, requiresSession: false, healthKey: 'higgsfield', note: 'MCP · subscription credits · cinematic text→video · ~1-4 min.', supportsImageInit: false },
+  ];
+  const STUDIO_VIDEO_PROVIDER_IDS = new Set(STUDIO_VIDEO_PROVIDERS.map(p => p.id));
+
+  function isVideoProviderHealthy(healthKey: 'fal' | 'kie' | 'higgsfield'): boolean {
+    if (!mediaEnabled()) return false; // videos need R2 to land
+    if (healthKey === 'fal') return !!config.fal.apiKey;
+    if (healthKey === 'kie') return !!config.kie.apiKey;
+    if (healthKey === 'higgsfield') return !!config.higgsfield.enabled;
+    return false;
+  }
 
   function getAbacusImageModels(): string[] {
     try {
@@ -1553,6 +1635,8 @@ export function registerApiRoutes(app: Hono<any>): void {
         return config.fal.enabled;
       case 'openart_image':
         return config.openart.enabled;
+      case 'higgsfield_image':
+        return config.higgsfield.enabled;
       case 'gpt_image_generate':
         return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
       case 'gemini_image_generate':
@@ -1718,6 +1802,9 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { prompt, model, aspect_ratio: aspectRatio, output_format: 'png' };
       } else if (provider === 'openart_image') {
         toolArgs = { operation: 'generate', model, prompt, aspect_ratio: aspectRatio };
+      } else if (provider === 'higgsfield_image') {
+        // higgsfield_image reads aspect_ratio/resolution/count and delivers+archives internally.
+        toolArgs = { prompt, model, aspect_ratio: aspectRatio, count: 1, ...(resolution ? { resolution } : {}) };
       } else if (provider === 'fal_image') {
         const falSizeMap: Record<string, string> = {
           '1:1': 'square_hd', '9:16': 'portrait_16_9', '16:9': 'landscape_16_9',
@@ -1797,6 +1884,101 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // ── Studio › Video — text/image → video generation ──────────────────────────
+  app.get('/api/studio/video-providers', async (c) => {
+    try {
+      const providers = STUDIO_VIDEO_PROVIDERS.map(meta => {
+        const healthy = isVideoProviderHealthy(meta.healthKey);
+        return {
+          id: meta.id,
+          label: meta.label,
+          models: meta.models,
+          defaultModel: meta.defaultModel,
+          requiresSession: meta.requiresSession,
+          healthy,
+          degraded: !healthy,
+          supportsImageInit: meta.supportsImageInit,
+          note: healthy ? meta.note
+            : !mediaEnabled() ? 'Media storage (R2) not configured — videos have nowhere to land.'
+            : `${meta.label} is not configured (missing API key/token). Provision and restart.`,
+        };
+      });
+      const firstHealthy = providers.find(p => p.healthy)?.id || providers[0]?.id || 'fal_video';
+      return c.json({ ok: true, providers, defaultProvider: firstHealthy });
+    } catch (err) {
+      logger.warn('studio/video-providers failed', { error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message, providers: [] }, 500);
+    }
+  });
+
+  app.post('/api/studio/video-gen', async (c) => {
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) return c.json({ ok: false, error: 'prompt is required' }, 400);
+
+    const provider = String(body.provider ?? 'fal_video').toLowerCase();
+    if (!STUDIO_VIDEO_PROVIDER_IDS.has(provider)) {
+      return c.json({ ok: false, error: `unsupported video provider: ${provider}` }, 400);
+    }
+    const meta = STUDIO_VIDEO_PROVIDERS.find(p => p.id === provider)!;
+    if (!isVideoProviderHealthy(meta.healthKey)) {
+      return c.json({ ok: false, error: `${meta.label} is not configured or media storage is unavailable.` }, 503);
+    }
+
+    const tool = registry.find(t => t.name === provider);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+
+    const sessionId = String(body.sessionId ?? '').trim() || 'default';
+    const model = String(body.model ?? '').trim() || undefined;
+    const aspectRatio = String(body.aspect_ratio ?? body.aspectRatio ?? '16:9').trim();
+    const duration = String(body.duration ?? '').trim() || undefined;
+    const inputImage = meta.supportsImageInit ? (String(body.input_image ?? '').trim() || undefined) : undefined;
+
+    const estUsd = estimateCost(provider, model);
+    const gate = gateSpendBreaker({ userId: sessionId, tool: provider, model, operation: 'generate', estUsd });
+    if (!gate.ok) {
+      return c.json({ ...gate.body, rateLimited: true }, gate.status);
+    }
+    const inFlightId = gate.inFlightId;
+    const released = { done: false };
+    const finish = (actualUsd?: number) => { if (!released.done) { released.done = true; releaseSpendBreaker(inFlightId, actualUsd); } };
+
+    try {
+      const toolArgs: Record<string, unknown> = { prompt, model, aspect_ratio: aspectRatio };
+      if (duration) toolArgs.duration = duration;
+      if (inputImage) toolArgs.input_image = inputImage;
+
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      if (tool.gate) {
+        const gateRes = tool.gate(ctx);
+        if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
+      }
+
+      const rawResult = await tool.handler(toolArgs as never, ctx);
+      if (!rawResult || typeof rawResult !== 'object' || (rawResult as { ok?: boolean }).ok === false) {
+        throw new Error((rawResult as { error?: string })?.error || `${provider} returned no video.`);
+      }
+      const result = rawResult as { media?: Array<{ id: string; url: string }>; model?: string };
+      const media = Array.isArray(result.media) ? result.media : [];
+      if (media.length === 0) throw new Error(`${provider} succeeded but returned no video.`);
+
+      try {
+        logSpend({ provider, model_id: model || provider, input_tokens: 0, output_tokens: 0, cost_usd: estUsd, session_id: sessionId });
+      } catch (spendErr) {
+        logger.warn('studio/video-gen: model_spend logging failed', { error: (spendErr as Error).message, sessionId });
+      }
+
+      finish(estUsd);
+      return c.json({ ok: true, media, provider, model: result.model || model || 'default', prompt });
+    } catch (err) {
+      finish(0);
+      logger.warn('studio/video-gen failed', { provider, model, sessionId, error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message }, 502);
+    }
+  });
+
   // ── Studio Edit — prompt-based image editing via provider edit APIs ─────────
   // Reuses the same registered image tools as Generate, but dispatches with
   // operation:'edit' + an input_image. The reliable path is the direct-API
@@ -1834,6 +2016,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     // the live-verified prompt-editable subset (2026-07-14).
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal-edit', models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-2/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/flux-2-pro/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/bytedance/seedream/v4.5/edit', 'bytedance/seedream/v5/pro/edit', 'openai/gpt-image-2/edit', 'fal-ai/gpt-image-1.5/edit', 'xai/grok-imagine-image/edit'], requiresSession: false, supportsSafety: true },
     { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
+    // Higgsfield image-to-image. The source image is imported (media_import_url →
+    // media_id) then passed to generate_image as a media ref. Only the API-tagged
+    // image-to-image models are offered here (verified 2026-07-16).
+    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_EDIT_MODELS, requiresSession: false, resolutions: ['1k', '2k', '4k'], note: 'MCP · image2image · subscription credits.' },
     // Venice /image/edit — dedicated edit endpoint (peer of generate_image_venice).
     // Model catalog mirrors veniceImageEditShape (schemas.ts). Omit model → Venice
     // built-in default (qwen-edit). NOTE: the edit tool takes NO `operation` field.
@@ -1957,6 +2143,10 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, output_format: 'png' };
       } else if (provider === 'fal_image') {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(FAL_SAFETY_LEVELS.includes(safety) ? { safety_tolerance: safety } : {}) };
+      } else if (provider === 'higgsfield_image') {
+        // higgsfield_image is dual-mode: passing input_image switches it to
+        // image-to-image (imports the source → media_id internally). NO `operation` field.
+        toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };
       } else if (provider === 'venice_image_edit') {
         // Venice's edit tool is a dedicated endpoint — NO `operation` field.
         toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };

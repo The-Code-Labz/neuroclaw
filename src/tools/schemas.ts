@@ -805,6 +805,26 @@ export const falImageShape = {
 };
 export const falImageSchema = z.object(falImageShape);
 
+// ── Async video generation (fal + KIE media queue → Studio › Media gallery) ───
+export const falVideoShape = {
+  prompt:       z.string().describe('Text describing the video to generate. For image-to-video, describes the motion/action applied to input_image.'),
+  model:        z.string().optional().describe('fal video model id (endpoint_id). Default fal-ai/wan/v2.2-5b/text-to-video. Known text-to-video: fal-ai/wan/v2.2-5b/text-to-video, fal-ai/minimax/hailuo-02/standard/text-to-video, fal-ai/kling-video/v2/master/text-to-video, fal-ai/veo3, fal-ai/veo3/fast, fal-ai/ltx-video-13b-distilled. Image-to-video (set input_image): fal-ai/kling-video/v2/master/image-to-video, fal-ai/minimax/hailuo-02/standard/image-to-video, fal-ai/wan/v2.2-5b/image-to-video.'),
+  input_image:  z.string().optional().describe('For image-to-video: the source/first-frame image. Pass a session upload id (from list_uploads), a local file path, a base64/data: URI, or a public https URL — the server stages it to a public URL. When set, use an image-to-video model.'),
+  duration:     z.union([z.number(), z.string()]).optional().describe('Clip duration in seconds (model-dependent, e.g. 5 or 10). Omit for the model default.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "16:9", "9:16", "1:1" (model-dependent).'),
+  resolution:   z.string().optional().describe('Output resolution, e.g. "480p", "720p", "1080p" (model-dependent).'),
+};
+export const falVideoSchema = z.object(falVideoShape);
+
+export const kieVideoShape = {
+  prompt:       z.string().describe('Text describing the video to generate. For image-to-video, describes the motion applied to input_image.'),
+  model:        z.string().optional().describe('KIE video model id (unified createTask API). Default veo3_fast. Known video models: veo3, veo3_fast, sora-2-text-to-video, runway/gen4-turbo, kling/v2-1-master. ⚠️ Model IDs pending live verification — override if a default fails.'),
+  input_image:  z.string().optional().describe('For image-to-video: source image (session upload id, local path, base64/data: URI, or public https URL).'),
+  duration:     z.union([z.number(), z.string()]).optional().describe('Clip duration in seconds (model-dependent).'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "16:9", "9:16" (model-dependent).'),
+};
+export const kieVideoSchema = z.object(kieVideoShape);
+
 // ── OpenArt MCP image tool (async: submit→wait→download bytes; gallery-routed) ─
 export const openartImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
@@ -816,6 +836,37 @@ export const openartImageShape = {
   caption:      z.string().optional().describe('Optional caption shown below the image.'),
 };
 export const openartImageSchema = z.object(openartImageShape);
+
+// ── Higgsfield MCP image tool (async: submit→poll→URL; gallery-routed) ───────
+export const higgsfieldImageShape = {
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  model:        z.string().optional().describe('Higgsfield image model id (default nano_banana_2). For edit (input_image set) use an image-to-image model: nano_banana_2, nano_banana_pro, nano_banana, nano_banana_2_lite. Others: use higgsfield_models to discover.'),
+  input_image:  z.string().optional().describe('For image-to-image editing: the source image as an https URL. When set, the image is imported to Higgsfield and the prompt is applied as an edit instruction. Omit for text→image generation.'),
+  aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. 1:1 (default), 16:9, 9:16, 3:2, 2:3, 4:3, 3:4, 4:5, 5:4, 21:9.'),
+  resolution:   z.string().optional().describe('Output resolution: 1k (default), 2k, or 4k (higher = more credits).'),
+  count:        z.number().int().min(1).max(4).optional().describe('Number of images to generate (1-4, default 1).'),
+  alt:          z.string().optional().describe('Alt text for the displayed image. Defaults to the prompt.'),
+  caption:      z.string().optional().describe('Optional caption shown below the image.'),
+};
+export const higgsfieldImageSchema = z.object(higgsfieldImageShape);
+
+// ── Higgsfield MCP video tool (async: submit→poll→URL; Studio › Media) ───────
+export const higgsfieldVideoShape = {
+  prompt:       z.string().describe('Text describing the video to generate.'),
+  model:        z.string().optional().describe('Higgsfield video model id (default cinematic_studio_3_0). Others: use higgsfield_models to discover.'),
+  aspect_ratio: z.string().optional().describe("Output aspect ratio. Use '9:16' for TikTok/Reels/Shorts (vertical) and '16:9' for landscape (default varies by model)."),
+  resolution:   z.string().optional().describe('Output resolution: 480p, 720p (default), 1080p, or 4k (higher = more credits).'),
+  alt:          z.string().optional().describe('Title/alt text for the video in the Media gallery. Defaults to the prompt.'),
+};
+export const higgsfieldVideoSchema = z.object(higgsfieldVideoShape);
+
+// ── Higgsfield model discovery ──────────────────────────────────────────────
+export const higgsfieldModelsShape = {
+  type:   z.enum(['image', 'video', 'audio', '3d']).optional().describe('Filter models by output type (omit for all).'),
+  query:  z.string().optional().describe('Optional use-case query for recommendations (e.g. "image-to-video, cinematic").'),
+  limit:  z.number().int().min(1).max(50).optional().describe('Max models to return (default 20).'),
+};
+export const higgsfieldModelsSchema = z.object(higgsfieldModelsShape);
 
 // ── VoidAI gpt-image (OpenAI Images API) image tool ─────────────────────────
 export const voidaiGptImageShape = {
