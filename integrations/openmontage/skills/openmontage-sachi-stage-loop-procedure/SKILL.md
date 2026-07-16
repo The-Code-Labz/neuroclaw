@@ -67,8 +67,9 @@ fall back to synthetic ffmpeg placeholders and RECORD that honestly in decision_
 (do NOT fake real stills). Apply overrides: pass `preferred_provider`/`model` to the
 image tool and `voice`/`voice_id` to `kokoro_tts` when set.
 
-Send this as `openmontage_exec` with `secrets:["SHARED_KOKORO_API_KEY"]` (plus the
-image provider key if you generate real stills):
+Send this as `openmontage_exec` with ALL provider keys so the image chain can run:
+`secrets:["SHARED_KOKORO_API_KEY","SHARED_KIE_API_KEY","SHARED_FAL_API_KEY","SHARED_VOIDAI_BG_KEY"]`
+(KIE is primary, fal the fallback, VoidAI the last resort — each shim reads its own key):
 
 ```python
 import sys, os, json, subprocess, datetime
@@ -96,20 +97,60 @@ if ov.get("tts_voice"): kargs["voice"] = ov["tts_voice"]
 kres = kt.execute(kargs)
 assert kres.success and os.path.exists(narr), "kokoro failed: %s" % (kres.error or "")
 
-# --- visuals: try real stills, fall back to synthetic (record the decision honestly) ---
-visual_source = "voidai_stills"
-try:
-    isel = reg.get("image_selector")   # honors preferred_provider/model
-    # ... author real still generation here if VoidAI/kie/fal is up ...
-    raise RuntimeError("author real-still path or fall through")
-except Exception:
-    visual_source = "ffmpeg_synthetic"
+# --- visuals: real stills via KIE (primary) -> fal (fallback) -> VoidAI (last resort) ---
+# The manifest tools_available order IS the chain. kie_image/fal_image/voidai_image
+# each write a STILL PNG to output_path; compose needs VIDEO clips, so every real
+# still is ffmpeg-converted to a 4s Ken-Burns clip. Synthetic testsrc is ONLY the
+# last resort when every provider fails — that is a failure signal, not a default.
+still_a, still_b = P("assets","img","still_a.png"), P("assets","img","still_b.png")
+Path(still_a).parent.mkdir(parents=True, exist_ok=True)
+prompts = {"still_a":"<SCENE 1 STILL PROMPT authored from the brief>",
+           "still_b":"<SCENE 2 STILL PROMPT authored from the brief>"}
+
+# Default chain KIE->fal->VoidAI; an image_provider override pins its tool first.
+chain = ["kie_image","fal_image","voidai_image"]
+if ov.get("image_provider"):
+    ptool = ov["image_provider"] if ov["image_provider"].endswith("_image") else ov["image_provider"]+"_image"
+    chain = [ptool] + [c for c in chain if c != ptool]
+
+def _available(t):
+    return t is not None and not str(getattr(t, "status", "")).upper().endswith("UNAVAILABLE")
+
+def gen_still(prompt, out_png):
+    """Try each provider in chain order; return the tool name that wrote a real still, else None."""
+    for tname in chain:
+        tool = reg.get(tname)
+        if not _available(tool): continue
+        args = {"prompt":prompt, "output_path":out_png, "aspect_ratio":"16:9"}
+        if ov.get("image_model"): args["model"] = ov["image_model"]
+        try:
+            r = tool.execute(args)
+            if r.success and os.path.exists(out_png) and os.path.getsize(out_png) > 0:
+                return tname
+        except Exception:
+            continue
+    return None
+
+def still_to_clip(still_png, clip_mp4):
+    subprocess.run(["ffmpeg","-y","-loop","1","-i",still_png,"-t","4","-r","30",
+      "-vf","scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,"
+            "zoompan=z='min(zoom+0.0008,1.15)':d=120:s=1280x720:fps=30",
+      "-pix_fmt","yuv420p","-c:v","libx264",clip_mp4,"-loglevel","error"], check=True)
+
+prov_a = gen_still(prompts["still_a"], still_a)
+prov_b = gen_still(prompts["still_b"], still_b)
+if prov_a and prov_b:
+    still_to_clip(still_a, clip_a); still_to_clip(still_b, clip_b)
+    src_a = prov_a.replace("_image",""); src_b = prov_b.replace("_image","")
+    visual_source = src_a if src_a == src_b else src_a + "+" + src_b
+else:
+    src_a = src_b = "ffmpeg"; visual_source = "ffmpeg_synthetic"
     subprocess.run(["ffmpeg","-y","-f","lavfi","-i","testsrc=size=1280x720:duration=4:rate=30","-pix_fmt","yuv420p","-c:v","libx264",clip_a,"-loglevel","error"], check=True)
     subprocess.run(["ffmpeg","-y","-f","lavfi","-i","smptebars=size=1280x720:duration=4:rate=30","-pix_fmt","yuv420p","-c:v","libx264",clip_b,"-loglevel","error"], check=True)
 
 asset_manifest = {"version":"1.0","assets":[
-  {"id":"clip_a","type":"video","path":rel(clip_a),"source_tool":"ffmpeg" if visual_source=="ffmpeg_synthetic" else ov.get("image_provider","voidai"),"scene_id":"s1","format":"mp4","duration_seconds":4.0,"resolution":"1280x720"},
-  {"id":"clip_b","type":"video","path":rel(clip_b),"source_tool":"ffmpeg" if visual_source=="ffmpeg_synthetic" else ov.get("image_provider","voidai"),"scene_id":"s2","format":"mp4","duration_seconds":4.0,"resolution":"1280x720"},
+  {"id":"clip_a","type":"video","path":rel(clip_a),"source_tool":src_a,"scene_id":"s1","format":"mp4","duration_seconds":4.0,"resolution":"1280x720"},
+  {"id":"clip_b","type":"video","path":rel(clip_b),"source_tool":src_b,"scene_id":"s2","format":"mp4","duration_seconds":4.0,"resolution":"1280x720"},
   {"id":"narration","type":"narration","path":rel(narr),"source_tool":"kokoro_tts","scene_id":"s1","format":"mp3","model":"kokoro","provider":"kokoro","voice":ov.get("tts_voice","default")},
 ], "total_cost_usd":0.0, "metadata":{"visual_source":visual_source,"overrides_applied":ov}}
 
@@ -117,7 +158,7 @@ asset_manifest = {"version":"1.0","assets":[
 dl = {"version":"1.0","project_id":pid,"decisions":[{
   "decision_id":"d-assets-visual-source","stage":"assets","category":"fallback_decision",
   "subject":"Visual asset source","selected":visual_source,
-  "reason":"Used %s. VoidAI stills preferred; synthetic fallback recorded honestly when upstream-blocked." % visual_source,
+  "reason":"Used %s. Provider chain KIE(primary)->fal->VoidAI(last resort); synthetic ffmpeg placeholders ONLY when every provider failed (recorded honestly as a failure signal)." % visual_source,
   "user_visible":True,"confidence":0.8}]}
 
 # Write awaiting_human (Backlot shows an approve button here) — then END YOUR TURN.

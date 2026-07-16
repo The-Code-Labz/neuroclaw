@@ -44,13 +44,18 @@ stages:
     produces:
       - asset_manifest
     tools_available:
-      - voidai_image     # proven provider — image_generation (P1)
+      - kie_image         # PRIMARY — stable submit→poll, dedicated KIE credit pool
+      - fal_image         # FALLBACK #1 — proven node shim
+      - voidai_image      # FALLBACK #2 — free lane, upstream-flaky (was default; demoted 2026-07-16)
       - kokoro_tts        # proven provider — tts (P1, ffprobe-verified 2026-07-10)
     checkpoint_required: true
     human_approval_default: true
     review_focus:
       - Every referenced asset file actually exists on disk
-      - No paid-tier provider was silently substituted
+      - Real stills were generated via the KIE→fal→VoidAI chain; synthetic ffmpeg
+        placeholders are a LAST-RESORT failure signal, NOT an acceptable default.
+        If visual_source == "ffmpeg_synthetic", every provider in the chain failed —
+        investigate provider keys/credits before approving.
     success_criteria:
       - Schema-valid asset_manifest artifact
       - All referenced asset files exist on disk
