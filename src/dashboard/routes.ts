@@ -1420,7 +1420,6 @@ export function registerApiRoutes(app: Hono<any>): void {
     'kling2_6', 'kling3_0', 'kling3_0_turbo', 'grok_video', 'gemini_omni', 'wan2_7',
     'veo3', 'veo3_1', 'veo3_1_lite',
   ];
-  void HIGGSFIELD_VIDEO_MODELS; // consumed by the Video Studio tab (phase B)
 
   type StudioProviderMode = 'generate' | 'edit';
   interface StudioProviderMeta {
@@ -1468,6 +1467,48 @@ export function registerApiRoutes(app: Hono<any>): void {
   ];
 
   const STUDIO_IMAGE_PROVIDER_IDS = new Set(STUDIO_IMAGE_PROVIDERS.map(p => p.id));
+
+  // ── Studio › Video — text/image → video generation providers ────────────────
+  // Parallel manifest to STUDIO_IMAGE_PROVIDERS, consumed by the Video Studio tab.
+  // Each provider maps to a registered video tool (fal_video / kie_video /
+  // higgsfield_video). All three deliver to Studio › Media internally, so the
+  // /api/studio/video-gen route just dispatches the tool and returns the media.
+  // Curated fal/kie catalogs (schema-derived); Higgsfield live-verified 2026-07-16.
+  const STATIC_FAL_VIDEO_MODELS = [
+    'fal-ai/wan/v2.2-5b/text-to-video',
+    'fal-ai/minimax/hailuo-02/standard/text-to-video',
+    'fal-ai/kling-video/v2/master/text-to-video',
+    'fal-ai/ltx-video-13b-098/text-to-video',
+  ];
+  const STATIC_KIE_VIDEO_MODELS = [
+    'veo3_fast', 'veo3', 'sora-2-text-to-video', 'runway/gen4-turbo', 'kling/v2-1-master',
+  ];
+
+  interface StudioVideoProviderMeta {
+    id:              string;   // registered tool name
+    label:           string;
+    models:          string[];
+    defaultModel:    string;
+    requiresSession: boolean;  // false — all three are key/token backed
+    healthKey:       'fal' | 'kie' | 'higgsfield';
+    note:            string;
+    supportsImageInit: boolean; // image-to-video (first-frame → motion)
+  }
+
+  const STUDIO_VIDEO_PROVIDERS: StudioVideoProviderMeta[] = [
+    { id: 'fal_video', label: 'fal.ai', models: STATIC_FAL_VIDEO_MODELS, defaultModel: config.fal.videoModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→video + image→video · ~1-4 min.', supportsImageInit: true },
+    { id: 'kie_video', label: 'KIE AI', models: STATIC_KIE_VIDEO_MODELS, defaultModel: config.kie.videoModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · veo3/sora/runway/kling · ~1-4 min. Model ids pending live verification.', supportsImageInit: true },
+    { id: 'higgsfield_video', label: 'Higgsfield', models: HIGGSFIELD_VIDEO_MODELS, defaultModel: config.higgsfield.videoModel, requiresSession: false, healthKey: 'higgsfield', note: 'MCP · subscription credits · cinematic text→video · ~1-4 min.', supportsImageInit: false },
+  ];
+  const STUDIO_VIDEO_PROVIDER_IDS = new Set(STUDIO_VIDEO_PROVIDERS.map(p => p.id));
+
+  function isVideoProviderHealthy(healthKey: 'fal' | 'kie' | 'higgsfield'): boolean {
+    if (!mediaEnabled()) return false; // videos need R2 to land
+    if (healthKey === 'fal') return !!config.fal.apiKey;
+    if (healthKey === 'kie') return !!config.kie.apiKey;
+    if (healthKey === 'higgsfield') return !!config.higgsfield.enabled;
+    return false;
+  }
 
   function getAbacusImageModels(): string[] {
     try {
@@ -1839,6 +1880,101 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       finish(0);
       logger.warn('studio/gen failed', { provider, model, sessionId, error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message }, 502);
+    }
+  });
+
+  // ── Studio › Video — text/image → video generation ──────────────────────────
+  app.get('/api/studio/video-providers', async (c) => {
+    try {
+      const providers = STUDIO_VIDEO_PROVIDERS.map(meta => {
+        const healthy = isVideoProviderHealthy(meta.healthKey);
+        return {
+          id: meta.id,
+          label: meta.label,
+          models: meta.models,
+          defaultModel: meta.defaultModel,
+          requiresSession: meta.requiresSession,
+          healthy,
+          degraded: !healthy,
+          supportsImageInit: meta.supportsImageInit,
+          note: healthy ? meta.note
+            : !mediaEnabled() ? 'Media storage (R2) not configured — videos have nowhere to land.'
+            : `${meta.label} is not configured (missing API key/token). Provision and restart.`,
+        };
+      });
+      const firstHealthy = providers.find(p => p.healthy)?.id || providers[0]?.id || 'fal_video';
+      return c.json({ ok: true, providers, defaultProvider: firstHealthy });
+    } catch (err) {
+      logger.warn('studio/video-providers failed', { error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message, providers: [] }, 500);
+    }
+  });
+
+  app.post('/api/studio/video-gen', async (c) => {
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) return c.json({ ok: false, error: 'prompt is required' }, 400);
+
+    const provider = String(body.provider ?? 'fal_video').toLowerCase();
+    if (!STUDIO_VIDEO_PROVIDER_IDS.has(provider)) {
+      return c.json({ ok: false, error: `unsupported video provider: ${provider}` }, 400);
+    }
+    const meta = STUDIO_VIDEO_PROVIDERS.find(p => p.id === provider)!;
+    if (!isVideoProviderHealthy(meta.healthKey)) {
+      return c.json({ ok: false, error: `${meta.label} is not configured or media storage is unavailable.` }, 503);
+    }
+
+    const tool = registry.find(t => t.name === provider);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+
+    const sessionId = String(body.sessionId ?? '').trim() || 'default';
+    const model = String(body.model ?? '').trim() || undefined;
+    const aspectRatio = String(body.aspect_ratio ?? body.aspectRatio ?? '16:9').trim();
+    const duration = String(body.duration ?? '').trim() || undefined;
+    const inputImage = meta.supportsImageInit ? (String(body.input_image ?? '').trim() || undefined) : undefined;
+
+    const estUsd = estimateCost(provider, model);
+    const gate = gateSpendBreaker({ userId: sessionId, tool: provider, model, operation: 'generate', estUsd });
+    if (!gate.ok) {
+      return c.json({ ...gate.body, rateLimited: true }, gate.status);
+    }
+    const inFlightId = gate.inFlightId;
+    const released = { done: false };
+    const finish = (actualUsd?: number) => { if (!released.done) { released.done = true; releaseSpendBreaker(inFlightId, actualUsd); } };
+
+    try {
+      const toolArgs: Record<string, unknown> = { prompt, model, aspect_ratio: aspectRatio };
+      if (duration) toolArgs.duration = duration;
+      if (inputImage) toolArgs.input_image = inputImage;
+
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      if (tool.gate) {
+        const gateRes = tool.gate(ctx);
+        if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
+      }
+
+      const rawResult = await tool.handler(toolArgs as never, ctx);
+      if (!rawResult || typeof rawResult !== 'object' || (rawResult as { ok?: boolean }).ok === false) {
+        throw new Error((rawResult as { error?: string })?.error || `${provider} returned no video.`);
+      }
+      const result = rawResult as { media?: Array<{ id: string; url: string }>; model?: string };
+      const media = Array.isArray(result.media) ? result.media : [];
+      if (media.length === 0) throw new Error(`${provider} succeeded but returned no video.`);
+
+      try {
+        logSpend({ provider, model_id: model || provider, input_tokens: 0, output_tokens: 0, cost_usd: estUsd, session_id: sessionId });
+      } catch (spendErr) {
+        logger.warn('studio/video-gen: model_spend logging failed', { error: (spendErr as Error).message, sessionId });
+      }
+
+      finish(estUsd);
+      return c.json({ ok: true, media, provider, model: result.model || model || 'default', prompt });
+    } catch (err) {
+      finish(0);
+      logger.warn('studio/video-gen failed', { provider, model, sessionId, error: (err as Error).message });
       return c.json({ ok: false, error: (err as Error).message }, 502);
     }
   });
