@@ -954,13 +954,14 @@ async function chatStreamAnthropic(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   // The direct Anthropic SDK chat backend is retired. The Claude Agent SDK
   // (claude-cli) is the sole Anthropic backbone; subscription OAuth tokens are
   // throttled on the raw API anyway. Always delegate.
   return chatStreamClaudeCli(
     userMessage, sessionId, onChunk, systemPrompt, agentId,
-    onMeta, extraSystemContext, runId, suppressUserMessage,
+    onMeta, extraSystemContext, runId, suppressUserMessage, signal,
   );
 }
 
@@ -1153,6 +1154,7 @@ async function chatStreamClaudeCli(
   extraSystemContext?: string,
   runId?: string,
   suppressUserMessage?: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
   const ownsRun = !runId;
   const activeRunId = runId ?? startRun({
@@ -1252,6 +1254,11 @@ async function chatStreamClaudeCli(
     if (!config.claudeInteractive.enabled) {
       await onChunk('*(The `claude-interactive` provider is disabled — set CLAUDE_INTERACTIVE_ENABLED=true.)*');
     } else {
+      // NOTE (Item C signal coverage): the `signal` param is intentionally NOT
+      // wired here. The interactive tmux-PTY REPL has no AbortSignal support —
+      // an external stop/runaway interrupt does NOT reach this path. Tracked as
+      // Item I (tmux-SIGINT interrupt); claude-interactive agents are an EXPLICIT
+      // exclusion from Wave-3 interrupt coverage. Do not assume they're covered.
       const { streamClaudeInteractiveChat } = await import('../providers/claude-interactive');
       for await (const chunk of streamClaudeInteractiveChat({
         prompt:       userMessage,
@@ -1277,6 +1284,7 @@ async function chatStreamClaudeCli(
         model,
         agentId,
         runId:        activeRunId,
+        signal,       // external stop/runaway interrupt (Item C — gateway/anthropic plane)
         gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
         execEnabled:  !!agentRecord?.exec_enabled,
         maxTurns:     null,   // unlimited — null/undefined both mean no cap
@@ -2239,7 +2247,7 @@ export async function chatStream(
     if (attachments && attachments.length > 0) {
       logger.warn('chatStream: native attachments dropped on anthropic path; agent\'s vision_mode should resolve to preprocess', { agentId, count: attachments.length });
     }
-    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage);
+    return chatStreamAnthropic(userMessage, sessionId, onChunk, systemPrompt, agentId, onMeta, extraSystemContext, runId, suppressUserMessage, signal);
   }
   if (agentRecord?.provider === 'codex') {
     if (attachments && attachments.length > 0) {
