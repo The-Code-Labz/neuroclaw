@@ -825,6 +825,23 @@ export const kieVideoShape = {
 };
 export const kieVideoSchema = z.object(kieVideoShape);
 
+// ── Music / audio generation (async job queue → Studio › Media gallery) ───
+export const falAudioShape = {
+  prompt:   z.string().describe('Text describing the music/audio to generate — genre, mood, instruments, tempo, style.'),
+  model:    z.string().optional().describe('fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/minimax-music (song w/ lyrics), fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (uses tags not prompt).'),
+  duration: z.union([z.number(), z.string()]).optional().describe('Duration in seconds (model-dependent).'),
+  lyrics:   z.string().optional().describe('Optional lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Ignored by instrumental models.'),
+};
+export const falAudioSchema = z.object(falAudioShape);
+
+export const kieAudioShape = {
+  prompt:   z.string().describe('Text describing the music/song to generate — genre, mood, instruments, style.'),
+  model:    z.string().optional().describe('KIE music model id (unified createTask API). Default suno/v5. ⚠️ Model IDs pending live verification — override if a default fails.'),
+  duration: z.union([z.number(), z.string()]).optional().describe('Duration in seconds (model-dependent).'),
+  lyrics:   z.string().optional().describe('Optional lyrics for song generation (Suno-style models).'),
+};
+export const kieAudioSchema = z.object(kieAudioShape);
+
 // ── OpenArt MCP image tool (async: submit→wait→download bytes; gallery-routed) ─
 export const openartImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),

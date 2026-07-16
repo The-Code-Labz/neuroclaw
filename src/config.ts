@@ -445,6 +445,7 @@ export const config = {
       baseURL:     process.env.KIE_BASE_URL?.trim() || 'https://api.kie.ai/api/v1',
       imageModel:  process.env.KIE_IMAGE_MODEL?.trim() || 'google/nano-banana',
       videoModel:  process.env.KIE_VIDEO_MODEL?.trim() || 'veo3_fast',
+      audioModel:  process.env.KIE_AUDIO_MODEL?.trim() || 'suno/v5',
       enabled:     !!(process.env.KIE_API_KEY?.trim()),
     };
   },
@@ -456,6 +457,7 @@ export const config = {
       baseURL:     process.env.FAL_BASE_URL?.trim() || 'https://queue.fal.run',
       imageModel:  process.env.FAL_IMAGE_MODEL?.trim() || 'fal-ai/flux/schnell',
       videoModel:  process.env.FAL_VIDEO_MODEL?.trim() || 'fal-ai/wan/v2.2-5b/text-to-video',
+      audioModel:  process.env.FAL_AUDIO_MODEL?.trim() || 'cassetteai/music-generator',
       enabled:     !!(process.env.FAL_API_KEY?.trim()),
     };
   },

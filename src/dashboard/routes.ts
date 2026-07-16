@@ -1510,6 +1510,42 @@ export function registerApiRoutes(app: Hono<any>): void {
     return false;
   }
 
+  // ── Studio Music/Audio generation ──────────────────────────────────────────
+  const STATIC_FAL_AUDIO_MODELS = [
+    'cassetteai/music-generator',
+    'fal-ai/minimax-music',
+    'fal-ai/stable-audio-25/text-to-audio',
+    'fal-ai/lyria2',
+    'fal-ai/diffrhythm',
+    'fal-ai/ace-step',
+  ];
+  const STATIC_KIE_AUDIO_MODELS = [
+    'suno/v5',
+    'suno/v4-5',
+    'music-u',
+  ];
+  interface StudioAudioProviderMeta {
+    id:              string;   // registered tool name
+    label:           string;
+    models:          string[];
+    defaultModel:    string;
+    requiresSession: boolean;  // false — key/token backed
+    healthKey:       'fal' | 'kie';
+    note:            string;
+    supportsLyrics:  boolean;
+  }
+  const STUDIO_AUDIO_PROVIDERS: StudioAudioProviderMeta[] = [
+    { id: 'fal_audio', label: 'fal.ai', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/minimax-music/diffrhythm) · ~15-90s.', supportsLyrics: true },
+    { id: 'kie_audio', label: 'KIE AI', models: STATIC_KIE_AUDIO_MODELS, defaultModel: config.kie.audioModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · Suno-style songs · ~30-120s. Model ids pending live verification.', supportsLyrics: true },
+  ];
+  const STUDIO_AUDIO_PROVIDER_IDS = new Set(STUDIO_AUDIO_PROVIDERS.map(p => p.id));
+  function isAudioProviderHealthy(healthKey: 'fal' | 'kie'): boolean {
+    if (!mediaEnabled()) return false; // audio needs R2 to land
+    if (healthKey === 'fal') return !!config.fal.apiKey;
+    if (healthKey === 'kie') return !!config.kie.apiKey;
+    return false;
+  }
+
   function getAbacusImageModels(): string[] {
     try {
       const rows = listCatalog({ provider: 'abacus', mediaType: 'image', includeUnavailable: false });
@@ -1975,6 +2011,100 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       finish(0);
       logger.warn('studio/video-gen failed', { provider, model, sessionId, error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message }, 502);
+    }
+  });
+
+  // ── Studio Music providers manifest ───────────────────────────────────────
+  app.get('/api/studio/audio-providers', async (c) => {
+    try {
+      const providers = STUDIO_AUDIO_PROVIDERS.map(meta => {
+        const healthy = isAudioProviderHealthy(meta.healthKey);
+        return {
+          id: meta.id,
+          label: meta.label,
+          models: meta.models,
+          defaultModel: meta.defaultModel,
+          requiresSession: meta.requiresSession,
+          healthy,
+          degraded: !healthy,
+          supportsLyrics: meta.supportsLyrics,
+          note: healthy ? meta.note
+            : !mediaEnabled() ? 'Media storage (R2) not configured — audio has nowhere to land.'
+            : `${meta.label} is not configured (missing API key/token). Provision and restart.`,
+        };
+      });
+      const firstHealthy = providers.find(p => p.healthy)?.id || providers[0]?.id || 'fal_audio';
+      return c.json({ ok: true, providers, defaultProvider: firstHealthy });
+    } catch (err) {
+      logger.warn('studio/audio-providers failed', { error: (err as Error).message });
+      return c.json({ ok: false, error: (err as Error).message, providers: [] }, 500);
+    }
+  });
+
+  app.post('/api/studio/audio-gen', async (c) => {
+    let body: Record<string, unknown> = {};
+    try { body = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+
+    const prompt = String(body.prompt ?? '').trim();
+    if (!prompt) return c.json({ ok: false, error: 'prompt is required' }, 400);
+
+    const provider = String(body.provider ?? 'fal_audio').toLowerCase();
+    if (!STUDIO_AUDIO_PROVIDER_IDS.has(provider)) {
+      return c.json({ ok: false, error: `unsupported audio provider: ${provider}` }, 400);
+    }
+    const meta = STUDIO_AUDIO_PROVIDERS.find(p => p.id === provider)!;
+    if (!isAudioProviderHealthy(meta.healthKey)) {
+      return c.json({ ok: false, error: `${meta.label} is not configured or media storage is unavailable.` }, 503);
+    }
+
+    const tool = registry.find(t => t.name === provider);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+
+    const sessionId = String(body.sessionId ?? '').trim() || 'default';
+    const model = String(body.model ?? '').trim() || undefined;
+    const duration = String(body.duration ?? '').trim() || undefined;
+    const lyrics = meta.supportsLyrics ? (String(body.lyrics ?? '').trim() || undefined) : undefined;
+
+    const estUsd = estimateCost(provider, model);
+    const gate = gateSpendBreaker({ userId: sessionId, tool: provider, model, operation: 'generate', estUsd });
+    if (!gate.ok) {
+      return c.json({ ...gate.body, rateLimited: true }, gate.status);
+    }
+    const inFlightId = gate.inFlightId;
+    const released = { done: false };
+    const finish = (actualUsd?: number) => { if (!released.done) { released.done = true; releaseSpendBreaker(inFlightId, actualUsd); } };
+
+    try {
+      const toolArgs: Record<string, unknown> = { prompt, model };
+      if (duration) toolArgs.duration = duration;
+      if (lyrics) toolArgs.lyrics = lyrics;
+
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      if (tool.gate) {
+        const gateRes = tool.gate(ctx);
+        if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
+      }
+
+      const rawResult = await tool.handler(toolArgs as never, ctx);
+      if (!rawResult || typeof rawResult !== 'object' || (rawResult as { ok?: boolean }).ok === false) {
+        throw new Error((rawResult as { error?: string })?.error || `${provider} returned no audio.`);
+      }
+      const result = rawResult as { media?: Array<{ id: string; url: string }>; model?: string };
+      const media = Array.isArray(result.media) ? result.media : [];
+      if (media.length === 0) throw new Error(`${provider} succeeded but returned no audio.`);
+
+      try {
+        logSpend({ provider, model_id: model || provider, input_tokens: 0, output_tokens: 0, cost_usd: estUsd, session_id: sessionId });
+      } catch (spendErr) {
+        logger.warn('studio/audio-gen: model_spend logging failed', { error: (spendErr as Error).message, sessionId });
+      }
+
+      finish(estUsd);
+      return c.json({ ok: true, media, provider, model: result.model || model || 'default', prompt });
+    } catch (err) {
+      finish(0);
+      logger.warn('studio/audio-gen failed', { provider, model, sessionId, error: (err as Error).message });
       return c.json({ ok: false, error: (err as Error).message }, 502);
     }
   });
