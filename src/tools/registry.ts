@@ -26,6 +26,8 @@ import {
 } from '../memory/memory-tools';
 import { searchKnowledgeBase, searchCodeExamples, listSources } from '../kb/kb-search';
 import { crawlAndIndex, ingestKbContent } from '../kb/kb-ingest';
+import { glossaryLookup, glossaryUpsert, glossaryList } from '../kb/kb-glossary';
+import { estimateTextFit } from './text-fit';
 import {
   getAllAgents, getAgentByName, getAgentById, getDb, logAudit,
   createSession, saveMessage,
@@ -1003,6 +1005,54 @@ export const registry: ToolDef[] = [
       text: args.text, sourceId: args.label, url: args.url ?? `manual://${args.label}`,
       title: args.label, callerAgentId: ctx.agentId ?? null, kind: 'page',
     }),
+  },
+
+  // ── translation glossary (kb_glossary — spec: furina-hardening) ──────────
+  {
+    name:        'glossary_lookup',
+    category:    'retrieval',
+    description: 'Look up the approved translation for a source term in a target locale from the KB glossary (deterministic exact match, case/whitespace-insensitive). Call this BEFORE finalizing a translation for any recurring term (brand names, UI labels, product terms) so the same term always resolves to the same approved wording.',
+    schema:      S.glossaryLookupSchema,
+    shape:       S.glossaryLookupShape,
+    gate:        gateKb,
+    handler: async (args) => glossaryLookup({
+      sourceTerm: args.sourceTerm, targetLocale: args.targetLocale,
+      sourceLocale: args.sourceLocale, includeDeprecated: args.includeDeprecated,
+    }),
+  },
+  {
+    name:        'glossary_upsert',
+    category:    'retrieval',
+    description: 'Approve (or update) a source term → target locale translation in the KB glossary. Call this once a translation is finalized so future runs reuse it via glossary_lookup instead of re-deriving it.',
+    schema:      S.glossaryUpsertSchema,
+    shape:       S.glossaryUpsertShape,
+    gate:        gateKbWrite,
+    handler: async (args, ctx) => glossaryUpsert({
+      sourceTerm: args.sourceTerm, targetLocale: args.targetLocale, translation: args.translation,
+      sourceLocale: args.sourceLocale, notes: args.notes, status: args.status,
+      updatedBy: ctx.agentId ?? null,
+    }),
+  },
+  {
+    name:        'glossary_list',
+    category:    'retrieval',
+    description: 'Browse/audit the KB glossary, optionally filtered by target locale or a source-term substring.',
+    schema:      S.glossaryListSchema,
+    shape:       S.glossaryListShape,
+    gate:        gateKb,
+    handler: async (args) => glossaryList({
+      targetLocale: args.targetLocale, sourceTermContains: args.sourceTermContains, limit: args.limit,
+    }),
+  },
+
+  // ── text-fit estimator (pure/stateless — spec: furina-hardening) ─────────
+  {
+    name:        'estimate_text_fit',
+    category:    'retrieval',
+    description: 'Stateless pre-lock check: does this candidate/translated text fit a fixed text box at a given font size? Estimates wrapped line count from charCount × per-script width multiplier (CJK ≈0.55x, Latin/EN ≈1.0x, FR ≈1.15x, DE ≈1.20x) vs. box pixel dimensions. Call this before finalizing any translation destined for a fixed-size layout (Canva, slide decks, UI labels) to flag overflow before rendering.',
+    schema:      S.estimateTextFitSchema,
+    shape:       S.estimateTextFitShape,
+    handler: async (args) => estimateTextFit(args),
   },
 
   // ── agent comms / orchestration ──────────────────────────────────────────

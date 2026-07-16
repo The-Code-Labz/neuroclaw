@@ -734,6 +734,53 @@
     ],
     "additionalProperties": false
   },
+  "estimate_text_fit": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "text": {
+        "type": "string",
+        "description": "The candidate/translated text to check."
+      },
+      "locale": {
+        "type": "string",
+        "description": "Locale/language code of the text, e.g. \"fr\", \"de\", \"ja\", \"en\"."
+      },
+      "boxWidthPx": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "description": "Text box width in pixels."
+      },
+      "boxHeightPx": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "description": "Text box height in pixels."
+      },
+      "fontSizePx": {
+        "type": "number",
+        "exclusiveMinimum": 0,
+        "description": "Font size in pixels."
+      },
+      "lineHeightMultiplier": {
+        "description": "Line height as a multiple of font size. Default 1.2.",
+        "type": "number",
+        "exclusiveMinimum": 0
+      },
+      "charWidthEm": {
+        "description": "Average glyph advance width as a fraction of em. Default 0.55.",
+        "type": "number",
+        "exclusiveMinimum": 0
+      }
+    },
+    "required": [
+      "text",
+      "locale",
+      "boxWidthPx",
+      "boxHeightPx",
+      "fontSizePx"
+    ],
+    "additionalProperties": false
+  },
   "fal_image": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1325,6 +1372,95 @@
     ],
     "additionalProperties": false
   },
+  "glossary_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "targetLocale": {
+        "description": "Filter to a single target locale.",
+        "type": "string"
+      },
+      "sourceTermContains": {
+        "description": "Filter to source terms containing this substring.",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Max entries to return (default 50).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 200
+      }
+    },
+    "additionalProperties": false
+  },
+  "glossary_lookup": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "sourceTerm": {
+        "type": "string",
+        "description": "The source-language term/phrase to look up."
+      },
+      "targetLocale": {
+        "type": "string",
+        "description": "Target locale/language code, e.g. \"fr\", \"de\", \"ja\"."
+      },
+      "sourceLocale": {
+        "description": "Source locale code. Default \"en\".",
+        "type": "string"
+      },
+      "includeDeprecated": {
+        "description": "Include deprecated entries in the lookup. Default false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "sourceTerm",
+      "targetLocale"
+    ],
+    "additionalProperties": false
+  },
+  "glossary_upsert": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "sourceTerm": {
+        "type": "string",
+        "description": "The source-language term/phrase."
+      },
+      "targetLocale": {
+        "type": "string",
+        "description": "Target locale/language code, e.g. \"fr\", \"de\", \"ja\"."
+      },
+      "translation": {
+        "type": "string",
+        "description": "The approved translation for this term in the target locale."
+      },
+      "sourceLocale": {
+        "description": "Source locale code. Default \"en\".",
+        "type": "string"
+      },
+      "notes": {
+        "description": "Optional context/usage notes (e.g. tone, brand rule).",
+        "type": "string"
+      },
+      "status": {
+        "description": "Entry status. Default \"approved\".",
+        "type": "string",
+        "enum": [
+          "approved",
+          "draft",
+          "deprecated"
+        ]
+      }
+    },
+    "required": [
+      "sourceTerm",
+      "targetLocale",
+      "translation"
+    ],
+    "additionalProperties": false
+  },
   "gpt_image_edit": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1588,7 +1724,8 @@
           "outbound_webhook",
           "shell_command",
           "n8n_workflow",
-          "kestra_flow"
+          "kestra_flow",
+          "create_task"
         ]
       },
       "enabled": {
@@ -1926,6 +2063,13 @@
           "reconcile",
           "review"
         ]
+      },
+      "dependsOn": {
+        "description": "Blocker task ids this task depends on. The task will NOT be claimable (or transitionable to \"doing\") until EVERY blocker is \"done\". Cycles and self-edges are rejected. On update this REPLACES the existing blocker set; pass [] to clear all blockers.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       },
       "hard": {
         "description": "On delete: when true, permanently remove. Default false (archive).",
@@ -2300,10 +2444,10 @@
         }
       },
       "timeout_seconds": {
-        "description": "Execution ceiling in seconds (default 300, max 540 — SSH exec hard cap is 600s).",
+        "description": "Execution ceiling in seconds (default 300). Calls over 480s automatically run DETACHED (launch-and-poll) so they are NOT bound by the ~10m sshd exec ceiling — use this for long multi-stage renders (up to 3600s / 60m).",
         "type": "integer",
         "minimum": 1,
-        "maximum": 540
+        "maximum": 3600
       }
     },
     "additionalProperties": false
@@ -2695,13 +2839,14 @@
           "outbound_webhook",
           "shell_command",
           "n8n_workflow",
-          "kestra_flow"
+          "kestra_flow",
+          "create_task"
         ],
         "description": "Type of job to run"
       },
       "config": {
         "type": "string",
-        "description": "JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}. kestra_flow: {namespace,flowId,inputs?,baseUrl?,apiKey?}"
+        "description": "JSON string with type-specific config. agent_message: {agentId,message,sessionId?}. outbound_webhook: {url,method?,headers?,body?}. shell_command: {command,timeout?}. n8n_workflow: {baseUrl,apiKey,workflowId,payload?}. kestra_flow: {namespace,flowId,inputs?,baseUrl?,apiKey?}. create_task: {title,description?,agentId?,projectId?,priority?,dependsOn?,coalesceKey?} — lands a tracked task on the Mission Control board (claim→doing→review→done) instead of firing an ephemeral chat; by default coalesces to one open instance per routine."
       },
       "description": {
         "description": "Optional human-readable description",

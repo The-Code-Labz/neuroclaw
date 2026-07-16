@@ -886,6 +886,44 @@ export const kbIndexContentSchema = z.object(kbIndexContentShape);
 export const kbListSourcesShape = {} as const;
 export const kbListSourcesSchema = z.object(kbListSourcesShape);
 
+// ── Translation glossary (kb_glossary) ───────────────────────────────────────
+export const glossaryLookupShape = {
+  sourceTerm:        z.string().describe('The source-language term/phrase to look up.'),
+  targetLocale:      z.string().describe('Target locale/language code, e.g. "fr", "de", "ja".'),
+  sourceLocale:      z.string().optional().describe('Source locale code. Default "en".'),
+  includeDeprecated: z.boolean().optional().describe('Include deprecated entries in the lookup. Default false.'),
+};
+export const glossaryLookupSchema = z.object(glossaryLookupShape);
+
+export const glossaryUpsertShape = {
+  sourceTerm:   z.string().describe('The source-language term/phrase.'),
+  targetLocale: z.string().describe('Target locale/language code, e.g. "fr", "de", "ja".'),
+  translation:  z.string().describe('The approved translation for this term in the target locale.'),
+  sourceLocale: z.string().optional().describe('Source locale code. Default "en".'),
+  notes:        z.string().optional().describe('Optional context/usage notes (e.g. tone, brand rule).'),
+  status:       z.enum(['approved', 'draft', 'deprecated']).optional().describe('Entry status. Default "approved".'),
+};
+export const glossaryUpsertSchema = z.object(glossaryUpsertShape);
+
+export const glossaryListShape = {
+  targetLocale:       z.string().optional().describe('Filter to a single target locale.'),
+  sourceTermContains: z.string().optional().describe('Filter to source terms containing this substring.'),
+  limit:              z.number().int().min(1).max(200).optional().describe('Max entries to return (default 50).'),
+};
+export const glossaryListSchema = z.object(glossaryListShape);
+
+// ── Text-fit estimator (pure, stateless) ─────────────────────────────────────
+export const estimateTextFitShape = {
+  text:                 z.string().describe('The candidate/translated text to check.'),
+  locale:               z.string().describe('Locale/language code of the text, e.g. "fr", "de", "ja", "en".'),
+  boxWidthPx:           z.number().positive().describe('Text box width in pixels.'),
+  boxHeightPx:          z.number().positive().describe('Text box height in pixels.'),
+  fontSizePx:           z.number().positive().describe('Font size in pixels.'),
+  lineHeightMultiplier: z.number().positive().optional().describe('Line height as a multiple of font size. Default 1.2.'),
+  charWidthEm:          z.number().positive().optional().describe('Average glyph advance width as a fraction of em. Default 0.55.'),
+};
+export const estimateTextFitSchema = z.object(estimateTextFitShape);
+
 // ── Curated image-generation/edit wrappers (proxy to MCP image servers) ──────
 // See docs/specs/per-agent-image-tools-spec.md (Fix 2, Option B). Schema + shape
 // are defined coupled (schema = z.object(shape)) so validateRegistryShapes()
