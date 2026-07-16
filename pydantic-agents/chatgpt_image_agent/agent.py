@@ -1,12 +1,18 @@
-"""ChatGPT image agent — generates and edits images via ChatGPT's web UI, exposed as FastMCP.
+"""ChatGPT image agent — generates and edits images, and answers web-grounded
+search queries, via ChatGPT's web UI, exposed as FastMCP.
 
 Tools:
   chatgpt_setup()                          — open visible browser for first-time login
   chatgpt_setup_complete()                 — close setup browser, save session profile
+  chatgpt_import_cookies(cookies_path)     — import Cookie-Editor JSON export (VPS setup)
+  chatgpt_load_storage_state(path)         — import cookies from a Playwright storage_state.json
   chatgpt_image_generate(prompt, style)    — text → image file
   chatgpt_image_edit(prompt, image_path)   — image + prompt → edited image file
+  chatgpt_search(query)                    — web-grounded search → answer + cited sources
 
-Returns: "path: /abs/path/image.png\ndescription: <prompt>"
+Returns:
+  image_generate/edit: "path: /abs/path/image.png\ndescription: <prompt>"
+  search:              "answer: <text>\nsources:\n- [title](url)\n..."
 """
 
 from __future__ import annotations
@@ -359,6 +365,84 @@ async def _wait_for_and_save_image(page: Page) -> str:
     return os.path.abspath(path)
 
 
+# ── Text/search response capture ───────────────────────────────────────────────
+
+_STOP_SELECTORS = (
+    'button[data-testid="stop-button"]',
+    'button[aria-label*="Stop"]',
+)
+# ChatGPT's assistant turns no longer reliably carry data-message-author-role
+# (see comment on _IMG_SELECTORS above) — match the rendered markdown body
+# instead, which is stable across the redesigns seen so far.
+_RESPONSE_TEXT_SELECTOR = '[data-testid^="conversation-turn"] .markdown, .markdown'
+_RESPONSE_LINK_SELECTOR = '[data-testid^="conversation-turn"] .markdown a[href^="http"], .markdown a[href^="http"]'
+
+
+async def _wait_for_stop_button_gone(page: Page, timeout: float = 5.0) -> None:
+    """Wait briefly for the stop-generation button to appear, then for it to vanish."""
+    for sel in _STOP_SELECTORS:
+        try:
+            await page.wait_for_selector(sel, timeout=int(timeout * 1000))
+            await page.wait_for_selector(sel, state="hidden", timeout=300_000)
+            return
+        except Exception:
+            pass
+
+
+async def _wait_for_text_response(page: Page) -> str:
+    """Wait for ChatGPT to produce a complete text response and extract it.
+
+    Returns formatted 'answer: <text>\\nsources:\\n- [title](url)' string.
+    Returns 'REFUSAL:<text>' if refusal phrases are detected.
+    Raises asyncio.TimeoutError after 60s."""
+    await _wait_for_stop_button_gone(page, timeout=5.0)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 60
+    prev_text = ""
+    current_text = ""
+    while loop.time() < deadline:
+        try:
+            els = await page.query_selector_all(_RESPONSE_TEXT_SELECTOR)
+            parts = [t for t in (await el.inner_text() for el in els) if t]
+            current_text = "\n".join(parts).strip()
+        except Exception:
+            current_text = ""
+
+        if current_text and current_text == prev_text:
+            break
+        prev_text = current_text
+        await asyncio.sleep(1)
+    else:
+        raise asyncio.TimeoutError()
+
+    if not current_text:
+        raise asyncio.TimeoutError()
+
+    low = current_text.lower()
+    if any(phrase in low for phrase in _REFUSAL_PHRASES):
+        return f"REFUSAL:{current_text}"
+
+    sources: list[str] = []
+    try:
+        link_els = await page.query_selector_all(_RESPONSE_LINK_SELECTOR)
+        seen: set[str] = set()
+        for link_el in link_els:
+            href = await link_el.get_attribute("href") or ""
+            if not href or href in seen:
+                continue
+            seen.add(href)
+            title = (await link_el.inner_text()).strip() or href
+            sources.append(f"- [{title}]({href})")
+    except Exception:
+        pass
+
+    result = f"answer: {current_text}"
+    if sources:
+        result += "\nsources:\n" + "\n".join(sources)
+    return result
+
+
 # ── Tools ─────────────────────────────────────────────────────────────────────
 
 @mcp.tool()
@@ -489,6 +573,43 @@ async def chatgpt_image_edit(prompt: str, image_path: str) -> str:
                 lines.append(f"public_url: {delivery.public_url}")
             lines.append(f"description: {prompt}")
             return image_tool_result(result, "\n".join(lines))
+        except FileNotFoundError:
+            return "Error: run playwright install chromium"
+        except Exception as exc:
+            return f"Error: {exc}"
+
+
+@mcp.tool()
+async def chatgpt_search(query: str) -> str:
+    """Search the web via ChatGPT's web-grounded browsing.
+    Requires a saved session (run chatgpt_setup or chatgpt_import_cookies first).
+    Returns: 'answer: <text>\\nsources:\\n- [title](url)\\n...'
+    On refusal: 'REFUSAL:<text>'  On timeout: 'Error: search timed out after 60s'"""
+    if not _profile_exists():
+        return "Error: run chatgpt_setup first"
+
+    async with _gen_lock:
+        try:
+            _, ctx = await _get_gen_context()
+            await _refresh_cookies(ctx)
+            page = await _get_or_open_page(ctx)
+            try:
+                await _ensure_chatgpt_ready(page)
+            except RuntimeError as e:
+                if "session_expired" in str(e):
+                    return "Error: session expired — run chatgpt_setup"
+                raise
+
+            await _submit_prompt(page, query)
+
+            try:
+                result = await _wait_for_text_response(page)
+            except asyncio.TimeoutError:
+                return "Error: search timed out after 60s"
+
+            if result.startswith("REFUSAL:"):
+                return result[8:]
+            return result
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
