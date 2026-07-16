@@ -521,11 +521,12 @@ _REFUSAL_PHRASES = (
     "i can't", "i'm unable", "i cannot", "i'm not able",
 )
 
-# Paragraph-level selectors for assistant response text on the main grok.com
-# chat surface (distinct DOM from /imagine — no dedicated "message bubble"
-# class is guaranteed, so these are intentionally broad, tried in order).
-_RESPONSE_TEXT_SELECTORS = '[class*="message"] p, [class*="response"] p, article p'
-_RESPONSE_LINK_SELECTORS = '[class*="message"] a[href^="http"], [class*="response"] a[href^="http"], article a[href^="http"]'
+# Container for one turn's rendered answer on the main grok.com chat surface
+# (verified against the live DOM — distinct from /imagine). Both the user's
+# own prompt and Grok's reply render as `.response-content-markdown`, in DOM
+# order, so the LAST match is always the assistant's latest turn.
+_RESPONSE_TEXT_SELECTOR = ".response-content-markdown"
+_RESPONSE_LINK_SELECTOR = ".response-content-markdown a[href^=\"http\"]"
 
 
 async def _wait_for_stop_button_gone(page: Page, timeout: float = 5.0) -> None:
@@ -553,9 +554,8 @@ async def _wait_for_text_response(page: Page) -> str:
     current_text = ""
     while loop.time() < deadline:
         try:
-            els = await page.query_selector_all(_RESPONSE_TEXT_SELECTORS)
-            parts = [t for t in (await el.inner_text() for el in els) if t]
-            current_text = "\n".join(parts).strip()
+            els = await page.query_selector_all(_RESPONSE_TEXT_SELECTOR)
+            current_text = (await els[-1].inner_text()).strip() if els else ""
         except Exception:
             current_text = ""
 
@@ -574,7 +574,7 @@ async def _wait_for_text_response(page: Page) -> str:
 
     sources: list[str] = []
     try:
-        link_els = await page.query_selector_all(_RESPONSE_LINK_SELECTORS)
+        link_els = await page.query_selector_all(_RESPONSE_LINK_SELECTOR)
         seen: set[str] = set()
         for link_el in link_els:
             href = await link_el.get_attribute("href") or ""
@@ -784,6 +784,10 @@ async def grok_web_search(query: str) -> str:
         try:
             _, ctx = await _get_gen_context()
             page = await _get_or_open_page(ctx)
+            # Always navigate to a fresh chat so this search starts a new
+            # conversation instead of continuing a prior generate/search call
+            # in the same persistent context (avoids context bleed).
+            await page.goto(_GROK_CHAT_URL, wait_until="domcontentloaded")
             try:
                 await _ensure_grok_ready(page, url=_GROK_CHAT_URL)
             except RuntimeError as e:

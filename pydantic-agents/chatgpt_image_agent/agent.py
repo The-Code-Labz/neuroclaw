@@ -371,11 +371,12 @@ _STOP_SELECTORS = (
     'button[data-testid="stop-button"]',
     'button[aria-label*="Stop"]',
 )
-# ChatGPT's assistant turns no longer reliably carry data-message-author-role
-# (see comment on _IMG_SELECTORS above) — match the rendered markdown body
-# instead, which is stable across the redesigns seen so far.
-_RESPONSE_TEXT_SELECTOR = '[data-testid^="conversation-turn"] .markdown, .markdown'
-_RESPONSE_LINK_SELECTOR = '[data-testid^="conversation-turn"] .markdown a[href^="http"], .markdown a[href^="http"]'
+# Verified against the live DOM: assistant turns carry data-message-author-role
+# (tried first, most precise); .markdown is a defensive fallback in case a
+# future redesign drops that attribute (see the image-selector comment above
+# for prior history of that attribute disappearing).
+_RESPONSE_TEXT_SELECTORS = ('[data-message-author-role="assistant"]', '.markdown')
+_RESPONSE_LINK_SELECTOR = '[data-message-author-role="assistant"] a[href^="http"], .markdown a[href^="http"]'
 
 
 async def _wait_for_stop_button_gone(page: Page, timeout: float = 5.0) -> None:
@@ -402,12 +403,15 @@ async def _wait_for_text_response(page: Page) -> str:
     prev_text = ""
     current_text = ""
     while loop.time() < deadline:
-        try:
-            els = await page.query_selector_all(_RESPONSE_TEXT_SELECTOR)
-            parts = [t for t in (await el.inner_text() for el in els) if t]
-            current_text = "\n".join(parts).strip()
-        except Exception:
-            current_text = ""
+        current_text = ""
+        for sel in _RESPONSE_TEXT_SELECTORS:
+            try:
+                els = await page.query_selector_all(sel)
+                if els:
+                    current_text = (await els[-1].inner_text()).strip()
+                    break
+            except Exception:
+                continue
 
         if current_text and current_text == prev_text:
             break
