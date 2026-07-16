@@ -781,6 +781,39 @@
     ],
     "additionalProperties": false
   },
+  "fal_audio": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the music/audio to generate — genre, mood, instruments, tempo, style."
+      },
+      "model": {
+        "description": "fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/minimax-music (song w/ lyrics), fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (uses tags not prompt).",
+        "type": "string"
+      },
+      "duration": {
+        "description": "Duration in seconds (model-dependent).",
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "lyrics": {
+        "description": "Optional lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Ignored by instrumental models.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
   "fal_image": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1744,6 +1777,39 @@
     "required": [
       "text",
       "label"
+    ],
+    "additionalProperties": false
+  },
+  "kie_audio": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the music/song to generate — genre, mood, instruments, style."
+      },
+      "model": {
+        "description": "KIE music model id (unified createTask API). Default suno/v5. ⚠️ Model IDs pending live verification — override if a default fails.",
+        "type": "string"
+      },
+      "duration": {
+        "description": "Duration in seconds (model-dependent).",
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "lyrics": {
+        "description": "Optional lyrics for song generation (Suno-style models).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
     ],
     "additionalProperties": false
   },

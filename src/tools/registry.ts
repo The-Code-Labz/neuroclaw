@@ -1995,6 +1995,104 @@ Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠�
     },
   },
   {
+    name:        'fal_audio',
+    description: `Generate music/audio via fal.ai's async media queue (default fal-ai/ace-step) and save it to Studio › Media.
+
+Submits a queue job, polls to completion, downloads the audio (mp3/wav), and registers it in the gallery (Studio › Media) — it does NOT post inline (audio is played in the gallery). Text→music by default; pass lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Params: model (fal audio endpoint id), duration (seconds), lyrics. Music renders take ~15-90s.
+
+Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
+    schema: S.falAudioSchema,
+    shape:  S.falAudioShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated audio has nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.fal.audioModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.lyrics && String(args.lyrics).trim()) input.lyrics = String(args.lyrics).trim();
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(falAdapter, model, input, { apiKey: config.fal.apiKey, kind: 'audio', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'audio', mimeType: item.mime || 'audio/mpeg', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'fal_audio', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `audio generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `fal_audio ${result.model}: ${saved.length} audio`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'fal produced no audio.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Music saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
+    name:        'kie_audio',
+    description: `Generate music/song via KIE's unified async job API (default suno/v5) and save it to Studio › Media.
+
+Submits createTask, polls to completion, downloads the audio, and registers it in the gallery (Studio › Media) — it does NOT post inline. Text→music by default; pass lyrics for Suno-style song generation. Params: model (KIE music model id), duration (seconds), lyrics. Music renders take ~30-120s.
+
+Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠️ KIE music model IDs are pending live verification — override the default if it fails.`,
+    schema: S.kieAudioSchema,
+    shape:  S.kieAudioShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      if (!config.kie.apiKey) return { ok: false, error: 'KIE_API_KEY is not configured (broker SHARED_KIE_API_KEY not resolved). Restart after provisioning.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated audio has nowhere to land. Set R2 creds and restart.' };
+
+      const model = args.model?.trim() || config.kie.audioModel;
+      const input: Record<string, unknown> = { prompt };
+      if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
+      if (args.lyrics && String(args.lyrics).trim()) input.lyrics = String(args.lyrics).trim();
+
+      let result: Awaited<ReturnType<typeof runMediaJob>>;
+      try {
+        result = await runMediaJob(kieAdapter, model, input, { apiKey: config.kie.apiKey, kind: 'audio', timeoutMs: 300_000 });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of result.items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'audio', mimeType: item.mime || 'audio/mpeg', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'kie_audio', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `audio generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `kie_audio ${result.model}: ${saved.length} audio`, ctx.agentId ?? undefined, { model: result.model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'KIE produced no audio.' };
+      return {
+        ok: true,
+        model: result.model,
+        media: saved,
+        instructions: `Music saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
     name:        'openart_image',
     description: `Generate or edit an image via OpenArt (MCP, OAuth) and display it inline in chat.
 
