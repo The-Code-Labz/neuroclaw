@@ -383,3 +383,32 @@ Tracked in-repo: `providers/{kie_image,fal_image,kokoro_tts}.py` +
 REMAINING (backend/UI layer): overrides route POST /api/openmontage/projects/:id/
 overrides (OM_OVERRIDE_PY); Backlot dropdowns (image provider+model, kokoro voice);
 directive skills wired into the 3 asset-directors; E2E both axes.
+
+## Phase A — Sachi orchestration loop (agent-driven pipeline) — CODE COMPLETE 2026-07-16
+
+Replaced the hardcoded `_run_mvp_stage_loop.ts` script with **Sachi (agent) driving
+the pipeline**. Spec: `.planning/specs/2026-07-16-sachi-orchestration-loop.md` (v2,
+ASAGI-reviewed). All on main.
+
+Pieces:
+- `run_montage` tool + `runMontageShape/Schema` (registry.ts/schemas.ts, via 6622d360)
+  — inits/reuses a project on the node, persists `brief.txt`, assigns Sachi an
+  `agent_task` ("Advance montage <pid> to next gate"). Entry point for the loop.
+- Backlot `/gate` approve **re-trigger** (routes.ts) — on a genuine first approval
+  (OM_GATE_PY returns status=completed, its natural awaiting_human idempotency guard),
+  enqueues a follow-on Sachi task to resume to the next gate. Reject holds; no advance.
+- `openmontage-sachi-stage-loop-procedure` SKILL — live in `.claude/skills` + tracked
+  mirror `integrations/openmontage/skills/` (16db96a3). Encodes: read state → author
+  stage → SELF-CONTAINED per-stage python (re-import ToolRegistry, re-derive paths from
+  cp.read_checkpoint of prior stages, re-pass secrets) → checkpoint → END TURN at any
+  awaiting_human gate. Applies project.overrides at assets. Deterministic decision_ids.
+
+Node contract LIVE-VERIFIED (throwaway probe, cleaned up): init_project → next=assets,
+brief.txt persist+re-read (the resume mechanism), get_project_overrides ok, stages
+resolve to [assets,edit,compose,publish]. tsc clean.
+
+OPEN (activates post-restart): full agent-driven E2E — the loop needs the run_montage
+tool loaded in the running server + Sachi actually executing (real kokoro/compose cost
++ the human approve round-trip in Backlot). Phase A = the 2-segment gated path (assets
+gate → approve → edit/compose/publish gate). Phase B = override E2E. Phase C = 7-stage
+(verify explainer.yaml vendored first).
