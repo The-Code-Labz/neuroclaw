@@ -1398,6 +1398,30 @@ export function registerApiRoutes(app: Hono<any>): void {
     'kling-3-omni',
   ];
 
+  // Higgsfield model catalogs — live-verified 2026-07-16 via models_explore.
+  // IMAGE: text-to-image generation set (utilities excluded). EDIT: the models
+  // tagged image-to-image by the API. VIDEO: text-to-video generation set (kept
+  // here for the forthcoming Video Studio tab; utilities/upscalers excluded).
+  const HIGGSFIELD_IMAGE_MODELS = [
+    'nano_banana_2', 'nano_banana_pro', 'soul_2', 'soul_cinematic', 'gpt_image_2',
+    'cinematic_studio_2_5', 'marketing_studio_image', 'ms_image', 'image_auto',
+    'autosprite', 'soul_cast', 'soul_location', 'soul_v2', 'z_image', 'nano_banana',
+    'nano_banana_2_shots', 'nano_banana_2_lite', 'seedream_v4_5', 'flux_2',
+    'flux_kontext', 'kling_omni_image', 'openai_hazel', 'seedream_v5_lite',
+    'seedream_v5_pro', 'grok_image', 'recraft_v4_1',
+  ];
+  const HIGGSFIELD_EDIT_MODELS = [
+    'nano_banana_2', 'nano_banana_pro', 'nano_banana', 'nano_banana_2_lite',
+  ];
+  const HIGGSFIELD_VIDEO_MODELS = [
+    'cinematic_studio_3_0', 'cinematic_studio_video', 'cinematic_studio_video_v2',
+    'marketing_studio_video', 'clipify', 'higgsfield_preset', 'grok_video_v15',
+    'minimax_hailuo', 'wan2_6', 'seedance1_5', 'seedance_2_0', 'seedance_2_0_mini',
+    'kling2_6', 'kling3_0', 'kling3_0_turbo', 'grok_video', 'gemini_omni', 'wan2_7',
+    'veo3', 'veo3_1', 'veo3_1_lite',
+  ];
+  void HIGGSFIELD_VIDEO_MODELS; // consumed by the Video Studio tab (phase B)
+
   type StudioProviderMode = 'generate' | 'edit';
   interface StudioProviderMeta {
     id:              string;
@@ -1431,6 +1455,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt', supportsSafety: true },
     { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt' },
+    // Higgsfield (MCP · OAuth · subscription credits). Model catalog live-verified
+    // 2026-07-16 via models_explore (text-to-image set; utilities like upscalers /
+    // background-removers / outpaint excluded — those are edit-tab / phase-2). The
+    // higgsfield_image tool delivers+archives internally (same pattern as openart_image).
+    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt', resolutions: ['1k', '2k', '4k'] },
     { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
@@ -1565,6 +1594,8 @@ export function registerApiRoutes(app: Hono<any>): void {
         return config.fal.enabled;
       case 'openart_image':
         return config.openart.enabled;
+      case 'higgsfield_image':
+        return config.higgsfield.enabled;
       case 'gpt_image_generate':
         return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
       case 'gemini_image_generate':
@@ -1730,6 +1761,9 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { prompt, model, aspect_ratio: aspectRatio, output_format: 'png' };
       } else if (provider === 'openart_image') {
         toolArgs = { operation: 'generate', model, prompt, aspect_ratio: aspectRatio };
+      } else if (provider === 'higgsfield_image') {
+        // higgsfield_image reads aspect_ratio/resolution/count and delivers+archives internally.
+        toolArgs = { prompt, model, aspect_ratio: aspectRatio, count: 1, ...(resolution ? { resolution } : {}) };
       } else if (provider === 'fal_image') {
         const falSizeMap: Record<string, string> = {
           '1:1': 'square_hd', '9:16': 'portrait_16_9', '16:9': 'landscape_16_9',
@@ -1846,6 +1880,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     // the live-verified prompt-editable subset (2026-07-14).
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal-edit', models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-2/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/flux-2-pro/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/bytedance/seedream/v4.5/edit', 'bytedance/seedream/v5/pro/edit', 'openai/gpt-image-2/edit', 'fal-ai/gpt-image-1.5/edit', 'xai/grok-imagine-image/edit'], requiresSession: false, supportsSafety: true },
     { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
+    // Higgsfield image-to-image. The source image is imported (media_import_url →
+    // media_id) then passed to generate_image as a media ref. Only the API-tagged
+    // image-to-image models are offered here (verified 2026-07-16).
+    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_EDIT_MODELS, requiresSession: false, resolutions: ['1k', '2k', '4k'], note: 'MCP · image2image · subscription credits.' },
     // Venice /image/edit — dedicated edit endpoint (peer of generate_image_venice).
     // Model catalog mirrors veniceImageEditShape (schemas.ts). Omit model → Venice
     // built-in default (qwen-edit). NOTE: the edit tool takes NO `operation` field.
@@ -1969,6 +2007,10 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, output_format: 'png' };
       } else if (provider === 'fal_image') {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(FAL_SAFETY_LEVELS.includes(safety) ? { safety_tolerance: safety } : {}) };
+      } else if (provider === 'higgsfield_image') {
+        // higgsfield_image is dual-mode: passing input_image switches it to
+        // image-to-image (imports the source → media_id internally). NO `operation` field.
+        toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };
       } else if (provider === 'venice_image_edit') {
         // Venice's edit tool is a dedicated endpoint — NO `operation` field.
         toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };

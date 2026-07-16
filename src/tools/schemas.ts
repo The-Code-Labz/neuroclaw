@@ -819,8 +819,9 @@ export const openartImageSchema = z.object(openartImageShape);
 
 // ── Higgsfield MCP image tool (async: submit→poll→URL; gallery-routed) ───────
 export const higgsfieldImageShape = {
-  prompt:       z.string().describe('Text describing the image to generate.'),
-  model:        z.string().optional().describe('Higgsfield image model id (default nano_banana_2). Others: use higgsfield_models to discover.'),
+  prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),
+  model:        z.string().optional().describe('Higgsfield image model id (default nano_banana_2). For edit (input_image set) use an image-to-image model: nano_banana_2, nano_banana_pro, nano_banana, nano_banana_2_lite. Others: use higgsfield_models to discover.'),
+  input_image:  z.string().optional().describe('For image-to-image editing: the source image as an https URL. When set, the image is imported to Higgsfield and the prompt is applied as an edit instruction. Omit for text→image generation.'),
   aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. 1:1 (default), 16:9, 9:16, 3:2, 2:3, 4:3, 3:4, 4:5, 5:4, 21:9.'),
   resolution:   z.string().optional().describe('Output resolution: 1k (default), 2k, or 4k (higher = more credits).'),
   count:        z.number().int().min(1).max(4).optional().describe('Number of images to generate (1-4, default 1).'),

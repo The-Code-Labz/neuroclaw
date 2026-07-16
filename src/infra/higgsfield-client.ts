@@ -232,6 +232,17 @@ export async function runHiggsfield(input: HiggsfieldRunInput): Promise<Higgsfie
   return out;
 }
 
+/** Import an https image URL into Higgsfield, returning its media_id — the
+ *  reference form required by image-to-image (edit) generations. Higgsfield's
+ *  `medias` param does NOT accept raw URLs; the source must be imported first.
+ *  Verified live 2026-07-16: media_import_url({url}) → { media_id, type, ... }. */
+export async function higgsfieldImportMedia(url: string): Promise<string> {
+  const r = asObject(await higgsfieldCall('media_import_url', { url }));
+  const mediaId = String(r.media_id ?? r.id ?? '');
+  if (!mediaId) throw new Error(`Higgsfield media import returned no media_id: ${JSON.stringify(r).slice(0, 160)}`);
+  return mediaId;
+}
+
 /** Preflight the credit cost of a generation without submitting (get_cost:true). */
 export async function higgsfieldCost(type: string, model: string, prompt: string, extra?: Record<string, unknown>): Promise<number | null> {
   try {

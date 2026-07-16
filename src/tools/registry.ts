@@ -1927,14 +1927,28 @@ Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker (one-time OAuth sign-in).
       const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
       if (!higgsfieldConfigured()) return { ok: false, error: 'Higgsfield is not configured (broker SHARED_HIGGSFIELD_REFRESH_TOKEN missing). Run the one-time Higgsfield sign-in.' };
 
-      const model = args.model?.trim() || config.higgsfield.imageModel;
+      const inputImage = args.input_image?.trim();
+      // Edit (image-to-image) uses an image-to-image-capable default; generate uses the fast default.
+      const model = args.model?.trim() || (inputImage ? 'nano_banana_2' : config.higgsfield.imageModel);
       const extraParams: Record<string, unknown> = {};
       if (args.resolution?.trim()) extraParams.resolution = args.resolution.trim();
 
-      const { runHiggsfield } = await import('../infra/higgsfield-client');
+      const { runHiggsfield, higgsfieldImportMedia } = await import('../infra/higgsfield-client');
+      // For editing, import the source image → media_id (Higgsfield's `medias`
+      // param requires a media reference, not a raw URL).
+      let medias: Array<{ value: string; role: string }> | undefined;
+      if (inputImage) {
+        try {
+          const mediaId = await higgsfieldImportMedia(inputImage);
+          medias = [{ value: mediaId, role: 'image' }];
+        } catch (err) {
+          return { ok: false, error: `Higgsfield edit: failed to import source image — ${(err as Error).message}` };
+        }
+      }
+
       let items: Array<{ url: string; mime: string; type: string; jobId: string }>;
       try {
-        items = await runHiggsfield({ type: 'image', prompt, model, aspectRatio: args.aspect_ratio, count: args.count, extraParams });
+        items = await runHiggsfield({ type: 'image', prompt, model, aspectRatio: args.aspect_ratio, count: args.count, medias, extraParams });
       } catch (err) {
         return { ok: false, error: (err as Error).message };
       }
