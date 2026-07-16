@@ -42,27 +42,54 @@ export interface ReviewFailureDecision {
   shadow:      boolean;
 }
 
-// ── run-level storm breaker (in-memory, per autonomous run) ────────────────
-// runId → signature → count. Cleared when a run ends (clearRun) so counts do not
-// leak across runs. In-process only, which is correct: a restart ends the run.
+// ── run-level storm breaker (in-memory) ────────────────────────────────────
+// runId → signature → count. In-process only, which is correct: a restart ends
+// every run.
+//
+// TEARDOWN (F2) — why this is a bounded LRU, not just a clearRun() at run-end:
+// the runId that keys a *tool*-phase failure is the per-turn `activeRunId`
+// minted deep inside chatStream (job-worker dispatches with runId=undefined and
+// never gets the minted id back). Review-phase failures key on task.session_id;
+// autonomous-loop.finish() only knows its own `state.runId`. Those three
+// id-spaces don't coincide, so an eager clearRun() can reclaim at most one of
+// them and the tool buckets would otherwise leak one entry per turn forever.
+// This bounded LRU is therefore the AUTHORITATIVE leak guard (not a stopgap):
+// the outer map can never exceed STORM_MAX_RUNS live buckets, and no bucket can
+// exceed STORM_MAX_SIGNATURES signatures — regardless of which id-space keyed
+// it. clearRun() stays wired for eager reclaim where a caller DOES hold the
+// matching id (autonomous-loop.finish()); it is now a fast-path, not the
+// correctness boundary.
 const stormCounts = new Map<string, Map<string, number>>();
 
-// Stopgap for clearRun having zero call sites: bound the ambient bucket so a
-// long-running process outside an autonomous run cannot grow this map forever.
-const AMBIENT_BUCKET_MAX = 64;
+const STORM_MAX_RUNS       = Math.max(16, parseInt(process.env.SELF_HEAL_STORM_MAX_RUNS ?? '256', 10));
+const STORM_MAX_SIGNATURES = Math.max(16, parseInt(process.env.SELF_HEAL_STORM_MAX_SIGNATURES ?? '64', 10));
+
+// Map iteration is insertion-order, so we model LRU by re-inserting a touched
+// bucket at the most-recently-used end and evicting from the oldest end.
+function touchAndBoundRuns(key: string, m: Map<string, number>): void {
+  stormCounts.delete(key);
+  stormCounts.set(key, m); // re-insert at the MRU end
+  while (stormCounts.size > STORM_MAX_RUNS) {
+    const oldest = stormCounts.keys().next().value as string | undefined;
+    if (oldest === undefined || oldest === key) break; // never evict what we just touched
+    stormCounts.delete(oldest);
+  }
+}
 
 function bumpStorm(runId: string | undefined, signature: string): number {
   const key = runId ?? '_ambient';
-  let m = stormCounts.get(key);
-  if (!m) { m = new Map(); stormCounts.set(key, m); }
+  const m = stormCounts.get(key) ?? new Map<string, number>();
   const n = (m.get(signature) ?? 0) + 1;
   m.set(signature, n);
 
-  // Size-bound stopgap for the ambient bucket (F2).
-  if (key === '_ambient' && m.size > AMBIENT_BUCKET_MAX) {
-    const firstKey = m.keys().next().value as string | undefined;
-    if (firstKey !== undefined) m.delete(firstKey);
+  // Bound per-bucket signature diversity (evict the oldest signature). Applies
+  // to EVERY bucket now, not just the ambient one.
+  if (m.size > STORM_MAX_SIGNATURES) {
+    const firstSig = m.keys().next().value as string | undefined;
+    if (firstSig !== undefined) m.delete(firstSig);
   }
+
+  touchAndBoundRuns(key, m);
   return n;
 }
 
@@ -155,7 +182,17 @@ export function onToolFailed(opts: {
 
     recordObservation(ev);
     const stormCount = bumpStorm(opts.runId, ev.signature);
-    const storm      = stormCount >= config.selfHeal.stormThreshold;
+    // rate_limited is a WINDOWED transient the tool boundary already spaced-
+    // retried (honoring Retry-After). A burst of rate-limits is not a systemic
+    // blocker the way a repeating `permanent` failure is — gate it behind a
+    // higher count so a busy-upstream window doesn't trip the permanent-blocker
+    // suppression at the normal threshold and hand back a hard error instead of
+    // letting the next call space-and-retry. (permanent / retry-exhausted
+    // transient keep the normal threshold.)
+    const threshold  = opts.outcome === 'rate_limited'
+      ? config.selfHeal.rateLimitStormThreshold
+      : config.selfHeal.stormThreshold;
+    const storm      = stormCount >= threshold;
     const fix        = getFix(ev);
 
     const decision: ReviewFailureDecision = {
@@ -169,14 +206,14 @@ export function onToolFailed(opts: {
 
     if (storm) {
       logHive('self_heal_storm',
-        `Self-heal${shadow ? ' [shadow]' : ''}: tool signature ${ev.signature} failed ${stormCount}× this run — systemic blocker${shadow ? ' (would suppress)' : ' — SUPPRESSED'}`,
+        `Self-heal${shadow ? ' [shadow]' : ''}: tool signature ${ev.signature} failed ${stormCount}×/${threshold} (${opts.outcome}) this run — systemic blocker${shadow ? ' (would suppress)' : ' — SUPPRESSED'}`,
         undefined,
-        { signature: ev.signature, stormCount, phase: ev.phase, module: ev.moduleIdent, severity: 'high' },
+        { signature: ev.signature, stormCount, threshold, outcome: opts.outcome, phase: ev.phase, module: ev.moduleIdent, severity: 'high' },
         opts.runId);
     }
     logger.info(`self-heal: tool failure observed${shadow ? ' [shadow]' : ''}`, {
       toolName: opts.toolName, signature: ev.signature, errorClass: ev.errorClass,
-      module: ev.moduleIdent, stormCount, fixKind: fix.kind, outcome: opts.outcome,
+      module: ev.moduleIdent, stormCount, threshold, fixKind: fix.kind, outcome: opts.outcome,
       wouldSuppress: storm,
     });
     return decision;

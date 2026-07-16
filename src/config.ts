@@ -288,6 +288,14 @@ export const config = {
       // Per-task bounded repair attempts before escalate. Matches task max_retries intent.
       maxRepairAttempts: parseInt(process.env.SELF_HEAL_MAX_REPAIR ?? '2', 10),
       stormThreshold:    parseInt(process.env.SELF_HEAL_STORM_THRESHOLD ?? '3', 10),
+      // rate_limited is a windowed transient the tool boundary already spaced-
+      // retried (Retry-After aware). Gate it behind a HIGHER count than the
+      // permanent-blocker threshold so a busy-upstream burst doesn't trip the
+      // systemic-blocker suppression. Never below stormThreshold.
+      rateLimitStormThreshold: Math.max(
+        parseInt(process.env.SELF_HEAL_STORM_THRESHOLD ?? '3', 10),
+        parseInt(process.env.SELF_HEAL_RATE_LIMIT_STORM_THRESHOLD ?? '8', 10),
+      ),
       // Confidence gate: a stored fix is blind-trusted only at/above this hit-count
       // with a clean verify record AND with verify passes from at least this many
       // distinct sessions. Below the bar the fix is fed as a PRIOR, not injected.
