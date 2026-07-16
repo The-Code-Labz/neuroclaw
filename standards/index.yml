@@ -1,0 +1,79 @@
+version: 1
+standards:
+  - id: core-worktree
+    title: Multi-Agent Worktree Discipline
+    path: standards/core-worktree.md
+    always_on: true
+    tags: []
+
+  - id: core-tasks
+    title: Task Management — Native Board
+    path: standards/core-tasks.md
+    always_on: true
+    tags: []
+
+  - id: commands
+    title: Commands
+    path: standards/commands.md
+    always_on: false
+    tags: [npm, build, dev, dashboard, tsc, typescript, compile, run, script, command, start]
+
+  - id: architecture
+    title: Architecture
+    path: standards/architecture.md
+    always_on: false
+    tags: [architecture, routing, agent, delegation, spawn, subagent, orchestration, mcp, pydantic, hive, cleanup, config, classifier, decomposer]
+
+  - id: constraints
+    title: Key Constraints
+    path: standards/constraints.md
+    always_on: false
+    tags: [constraints, lazy, client, voidai, dashboard, token, migration, sqlite, history, classifier, spawn, dynamic]
+
+  - id: environment-variables
+    title: Environment Variables
+    path: standards/environment-variables.md
+    always_on: false
+    tags: [env, environment, variable, dotenv, config, voidai, venice, abacus, dashboard, langfuse, curator, cleanup]
+
+  - id: schema
+    title: SQLite Schema
+    path: standards/schema.md
+    always_on: false
+    tags: [schema, sqlite, database, table, column, migration, agents, hive, task]
+
+  - id: key-files
+    title: Key Files
+    path: standards/key-files.md
+    always_on: false
+    tags: [files, source, alfred, decomposer, router, spawner, dashboard, db, config, system]
+
+  - id: api-endpoints
+    title: API Endpoints
+    path: standards/api-endpoints.md
+    always_on: false
+    tags: [api, endpoint, route, dashboard, http, sse, status, agents, tasks, hive, chat]
+
+  - id: hive-actions
+    title: Hive Mind Actions
+    path: standards/hive-actions.md
+    always_on: false
+    tags: [hive, action, event, log, mind]
+
+  - id: dashboard-html
+    title: Dashboard HTML
+    path: standards/dashboard-html.md
+    always_on: false
+    tags: [dashboard, html, ui, frontend, filter, spawn, sse, onclick]
+
+  - id: pydantic-agents
+    title: Pydantic AI agents
+    path: standards/pydantic-agents.md
+    always_on: false
+    tags: [pydantic, mcp, python, agent, server, fastmcp]
+
+  - id: wiki
+    title: Wiki
+    path: standards/wiki.md
+    always_on: false
+    tags: [wiki, docs, documentation, page, sidebar, article]

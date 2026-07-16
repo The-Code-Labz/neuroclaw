@@ -21,6 +21,7 @@ import { startDiscordBotManager } from '../integrations/discord-bot';
 import { startConfigWatcher } from '../system/config-watcher';
 import { markBootHealthy, isBootUnproven } from '../system/self-update';
 import { startCleanupScheduler } from '../system/cleanup';
+import { checkStandardsFreshness } from '../standards/freshness';
 import { startSessionCleanupScheduler, startAnalyticsRetentionCleanup } from '../system/session-cleanup';
 import { startBackupScheduler } from '../system/db-backup';
 import { startCatalogRefresh } from '../system/model-catalog';
@@ -681,6 +682,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startGrokUsageWarmer(); // keep Grok CLI usage cache hot (cold PTY drive > panel's 10s fetch timeout)
   startConfigWatcher();
   startCleanupScheduler();
+  checkStandardsFreshness();
   startSessionCleanupScheduler();
   startAnalyticsRetentionCleanup(); // Prune old analytics/spend data (90/180 days)
   startBackupScheduler(); // Auto-backup database daily, keep last 7

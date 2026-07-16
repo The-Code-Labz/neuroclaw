@@ -2572,7 +2572,26 @@ except Exception as e:
     try {
       const r = await runNodePython(OM_GATE_PY, [id, stage, action, reason], 40_000);
       if (!r.ok) return c.json({ ok: false, error: r.error || 'gate exec failed' });
-      return c.json(parseLastJson(r.stdout));
+      const result = parseLastJson(r.stdout);
+      // Re-trigger Sachi to advance to the next gate — ONLY on a genuine first
+      // approval. OM_GATE_PY rejects a non-awaiting_human stage (status!=completed),
+      // so a double-click's second call returns ok:false and never re-enqueues —
+      // that IS the idempotency guard (spec §5#4). Reject holds the gate; no advance.
+      if (action === 'approve' && result?.ok === true && result?.status === 'completed') {
+        try {
+          const sachi = getAgentByName('Sachi Komine');
+          if (sachi && sachi.status === 'active') {
+            const taskTitle = `Advance montage ${id} to next gate`;
+            const taskDesc = `Stage "${stage}" was approved in Backlot. Resume OpenMontage project "${id}" and drive it to its next awaiting_human gate using the openmontage-sachi-stage-loop-procedure skill. END YOUR TURN at any awaiting_human gate — do NOT self-approve.`;
+            const task = await createTask(taskTitle, taskDesc, undefined, sachi.id, 55);
+            enqueueJob('agent_task', {
+              taskId: task.id, agentId: sachi.id, agentName: sachi.name,
+              taskTitle, taskDescription: taskDesc,
+            });
+          }
+        } catch { /* re-trigger is best-effort; the gate flip itself already succeeded */ }
+      }
+      return c.json(result);
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message });
     }

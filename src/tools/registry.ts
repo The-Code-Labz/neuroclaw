@@ -846,6 +846,67 @@ export const registry: ToolDef[] = [
       };
     },
   },
+  {
+    name:        'run_montage',
+    description: 'Start (or resume) an OpenMontage video project and hand it to Sachi Komine — the orchestrator agent who drives the stage-gated pipeline (assets → edit → compose → publish) to its next human-approval gate. This inits the project on the render node, persists the brief, and enqueues a task to Sachi. It does NOT render inline — Sachi loops the stages via openmontage_exec and parks at each awaiting_human gate; approve/reject in the Studio › Backlot tab (approval auto-re-triggers Sachi to advance). Returns the project_id (surfaced in Backlot) and the assigned task id.',
+    schema:  S.runMontageSchema,
+    shape:   S.runMontageShape,
+    gate:    gateRender,
+    handler: async (args, ctx) => {
+      const agent = ctx.agentId ? getAgentById(ctx.agentId) : null;
+      const pipeline = (args.pipeline_type ?? 'mvp_zero_key').trim();
+      const brief = (args.brief ?? '').trim();
+      if (!brief) return { ok: false, error: 'brief is required' };
+
+      let pid = args.project_id?.trim();
+      if (pid && !/^[a-zA-Z0-9._-]{1,64}$/.test(pid)) return { ok: false, error: 'invalid project_id (must match ^[a-zA-Z0-9._-]{1,64}$)' };
+      if (!pid) pid = `nc-montage-${Date.now()}`;
+      const title = `Montage: ${brief.slice(0, 60)}`;
+
+      // Init (or reuse) the project on the render node and persist the brief so
+      // post-gate resumes can re-read it (each openmontage_exec is a fresh process).
+      // JSON.stringify produces valid Python string literals — safe interpolation.
+      const py = [
+        'import sys, json',
+        "sys.path.insert(0, '.')",
+        'from lib import checkpoint as cp',
+        'from lib.paths import PROJECTS_DIR',
+        `pid=${JSON.stringify(pid)}; pt=${JSON.stringify(pipeline)}; brief=${JSON.stringify(brief)}; title=${JSON.stringify(title)}`,
+        'pdir = PROJECTS_DIR / pid',
+        'created=False',
+        'if not pdir.exists():',
+        '    cp.init_project(pid, title=title, pipeline_type=pt); created=True',
+        "(pdir / 'brief.txt').write_text(brief, encoding='utf-8')",
+        'print("RESULT="+json.dumps({"ok":True,"project_id":pid,"pipeline_type":pt,"created":created,"next":cp.get_next_stage(PROJECTS_DIR, pid, pt)}))',
+      ].join('\n');
+      const b64 = Buffer.from(py, 'utf8').toString('base64');
+      const command = `cd "$HOME/openmontage" && .venv/bin/python -c "import base64;exec(base64.b64decode('${b64}').decode())"`;
+      const res = await execRemoteWithSecrets({
+        command, secretNames: [], concurrencyGroup: 'openmontage', timeoutMs: 60_000,
+        agentId: ctx.agentId ?? null, agentName: agent?.name ?? 'agent',
+        sessionId: ctx.sessionId ?? null, runId: ctx.runId ?? null,
+      });
+      if (!res.ok) return { ok: false, error: res.error || 'init_project exec failed', stderr: (res.stderr || '').slice(-800) };
+      const m = /RESULT=(\{.*\})/.exec(res.stdout || '');
+      let parsed: { ok?: boolean; next?: string } = {};
+      try { parsed = JSON.parse(m?.[1] ?? '{}'); } catch { /* keep empty */ }
+      if (!parsed.ok) return { ok: false, error: 'init_project failed on node', stdout: (res.stdout || '').slice(-800) };
+
+      const sachi = getAgentByName('Sachi Komine');
+      if (!sachi || sachi.status !== 'active') return { ok: false, error: 'Sachi Komine agent not found or inactive — cannot assign the montage.' };
+
+      const taskTitle = `Advance montage ${pid} to next gate`;
+      const taskDesc = `Drive OpenMontage project "${pid}" (pipeline ${pipeline}) to its next awaiting_human gate using the openmontage-sachi-stage-loop-procedure skill. END YOUR TURN at any awaiting_human gate — do NOT self-approve.\n\nBrief: ${brief}`;
+      const task = await createTask(taskTitle, taskDesc, ctx.sessionId ?? undefined, sachi.id, args.priority ?? 55);
+      enqueueJob('agent_task', {
+        taskId: task.id, agentId: sachi.id, agentName: sachi.name,
+        taskTitle, taskDescription: taskDesc,
+      } satisfies AgentTaskPayload);
+      logHive('agent_task_assigned', `run_montage: assigned "${taskTitle}" to Sachi Komine`, sachi.id, { taskId: task.id, projectId: pid, pipeline });
+
+      return { ok: true, project_id: pid, pipeline_type: pipeline, next_stage: parsed.next, task_id: task.id, assigned_to: sachi.name };
+    },
+  },
 
   // ── NeuroArchive (MinIO long-term reusable asset store) ────────────────────
   // Distinct from the Media gallery: these are durable, deliberately reusable

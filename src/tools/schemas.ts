@@ -142,6 +142,18 @@ export const openmontageExecShape = {
 };
 export const openmontageExecSchema = z.object(openmontageExecShape);
 
+// run_montage — one-shot trigger that inits (or reuses) an OpenMontage project
+// on the render node and hands it to Sachi (the orchestrator agent) to drive to
+// its next awaiting_human gate. This is the ENTRY POINT for the agent-driven
+// pipeline; Sachi then loops stages via openmontage_exec per the stage-loop skill.
+export const runMontageShape = {
+  brief:         z.string().min(1).describe('The creative brief for the montage — what the video should be about. Sachi reasons over this to author each stage. Persisted on the node so gate-resumes can re-read it.'),
+  pipeline_type: z.string().optional().describe('OpenMontage pipeline manifest id (default "mvp_zero_key"). mvp_zero_key = 4 tool-exec stages (assets→edit→compose→publish). explainer/cinematic/animation add reasoning stages (verify vendored first).'),
+  project_id:    z.string().optional().describe('Reuse an existing project id, or omit to auto-generate (nc-montage-<ts>). Must match ^[a-zA-Z0-9._-]{1,64}$.'),
+  priority:      z.number().int().min(1).max(100).optional().describe('Task priority for the Sachi assignment (default 55).'),
+};
+export const runMontageSchema = z.object(runMontageShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),
