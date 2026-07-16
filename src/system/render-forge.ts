@@ -91,6 +91,7 @@ const puppeteer = require('puppeteer');
 const { execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 (async () => {
   const htmlPath = process.argv[2];
@@ -111,18 +112,55 @@ const path = require('path');
     const page = await browser.newPage();
     await page.setViewport({ width: W, height: H, deviceScaleFactor: 1 });
     await page.goto('file://' + path.resolve(htmlPath), { waitUntil: 'networkidle0' });
-    // Pause any autoplaying GSAP so our per-frame seek is authoritative.
-    await page.evaluate(() => { if (window.gsap) { window.gsap.globalTimeline.pause(); } });
+    // Resolve which timeline instance actually drives this composition. The
+    // HyperFrames authoring convention (see hyperframes-cut/AGENTS.md) registers
+    // the master GSAP timeline as window.__timelines[<data-composition-id>], NOT
+    // window.__TL — that stale key never matched anything, so every render fell
+    // through to seeking window.gsap.globalTimeline, which does NOT propagate
+    // into a *paused* child timeline. Net effect: the composition was frozen at
+    // t=0 (scene 1) for the entire capture. Pause the actual composition
+    // timeline explicitly and seek THAT instance.
+    await page.evaluate(() => {
+      const root = document.getElementById('root');
+      const compId = root && root.getAttribute('data-composition-id');
+      const map = window.__timelines || {};
+      const tl = (compId && map[compId]) || window.__TL || map['main'] || Object.values(map)[0];
+      if (tl && typeof tl.pause === 'function') { tl.pause(); }
+      else if (window.gsap) { window.gsap.globalTimeline.pause(); }
+    });
     for (let f = 0; f < total; f++) {
       const t = f / fps;
       // seek returns the timeline (chainable) — swallow it, return nothing.
       await page.evaluate((tt) => {
-        if (window.__TL && typeof window.__TL.seek === 'function') { window.__TL.pause(); window.__TL.seek(tt); }
+        const root = document.getElementById('root');
+        const compId = root && root.getAttribute('data-composition-id');
+        const map = window.__timelines || {};
+        const tl = (compId && map[compId]) || window.__TL || map['main'] || Object.values(map)[0];
+        if (tl && typeof tl.seek === 'function') { tl.seek(tt); }
         else if (window.gsap) { window.gsap.globalTimeline.seek(tt); }
       }, t);
       await page.screenshot({ path: path.join(framesDir, 'frame' + String(f).padStart(5, '0') + '.png') });
     }
     await browser.close();
+    // HARD-FAIL frame-diff check: a silently-frozen composition (e.g. seek()
+    // resolving to the wrong/paused timeline instance) still produces exactly
+    // \`total\` identical screenshots, so frame COUNT alone can never catch it —
+    // this is how a static-frame render with audio slid through as "done"
+    // before. Hash first/mid/last frames; if capture never advanced, fail loud
+    // here instead of letting ffmpeg happily encode a frozen video that later
+    // gets auto-registered into the gallery as a finished render.
+    if (total >= 2) {
+      const hash = (f) => crypto.createHash('sha256')
+        .update(fs.readFileSync(path.join(framesDir, f))).digest('hex');
+      const first = 'frame' + String(0).padStart(5, '0') + '.png';
+      const mid = 'frame' + String(Math.floor(total / 2)).padStart(5, '0') + '.png';
+      const last = 'frame' + String(total - 1).padStart(5, '0') + '.png';
+      const hFirst = hash(first), hMid = hash(mid), hLast = hash(last);
+      if (hFirst === hMid && hFirst === hLast) {
+        fs.rmSync(framesDir, { recursive: true, force: true });
+        throw new Error('FROZEN_CAPTURE: first/mid/last frames are byte-identical — timeline did not advance during capture (composition is likely stuck at t=0)');
+      }
+    }
     // NVENC encode (h264_nvenc on the GTX 1060). Even-dimension safety via scale.
     execFileSync('ffmpeg', [
       '-y', '-framerate', String(fps),
