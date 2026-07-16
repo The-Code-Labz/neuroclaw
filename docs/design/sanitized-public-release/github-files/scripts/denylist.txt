@@ -18,6 +18,14 @@ skills/
 secrets/
 credentials/
 
+# --- REVERSED 2026-07-15 (gitleaks-gate review): promoted to allowlist earlier
+#     the same day on "0 secrets, 0 host refs" grounds, but it hardcodes THIS
+#     deployment's private topology (/home/pydantic-compose absolute path,
+#     exact port map, pa-/nc- container naming) and the public repo has
+#     previously and deliberately not shipped it. Not a credential leak, but an
+#     operational-topology one — exclude. ---
+docker-start-all.sh
+
 # --- SELF-EXPOSURE GUARD (2026-07-15): .github/ is allowlisted wholesale so
 #     the product's real CI (release.yml, ci.yml) reaches public. But the
 #     publish pipeline's OWN machinery now also lives under .github/ in the

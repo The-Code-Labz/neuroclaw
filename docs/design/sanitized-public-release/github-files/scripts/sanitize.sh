@@ -15,7 +15,8 @@
 #   2. SECONDARY = denylist.txt strip INSIDE allowlisted dirs (stray .pem in src/, etc.)
 #   3. RECONCILE = never regress a public-only security fix (reconcile-markers.txt)
 #
-# Config files (same directory as this script):
+# Config files (in the PARENT dir of this script, i.e. .github/ — sits beside
+# gitleaks.toml, one level up from .github/scripts/):
 #   allowlist.txt         — top-level paths permitted into public (one per line)
 #   denylist.txt          — secondary strip patterns, applied inside allowlisted dirs
 #   reconcile-markers.txt — public security fixes that must never be regressed
@@ -29,9 +30,9 @@ set -euo pipefail
 SRC="${1:?private checkout dir required}"
 OUT="${2:?output dir required}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ALLOWLIST_FILE="${SCRIPT_DIR}/allowlist.txt"
-DENYLIST_FILE="${SCRIPT_DIR}/denylist.txt"
-MARKERS_FILE="${SCRIPT_DIR}/reconcile-markers.txt"
+ALLOWLIST_FILE="$(dirname "${SCRIPT_DIR}")/allowlist.txt"
+DENYLIST_FILE="$(dirname "${SCRIPT_DIR}")/denylist.txt"
+MARKERS_FILE="$(dirname "${SCRIPT_DIR}")/reconcile-markers.txt"
 
 echo "== sanitize.sh: ${SRC} -> ${OUT} =="
 
