@@ -66,10 +66,10 @@ const ESCALATION_COOLDOWN_MS = parseInt(
 // DEFAULT OFF. Ships inert until (a) one real interrupt is verified in-server and
 // (b) the constant ordering (absoluteMaxMs<budget<WEDGED_JOB_CAP_MS) is confirmed.
 const RUNAWAY_ENABLED = process.env.SENTINEL_RUNAWAY_ENABLED === 'true';
-// Budget must sit between absoluteMaxMs (20m, backbone graceful bail) and
-// WEDGED_JOB_CAP_MS (30m, blunt force-fail) — Sentinel gets the middle slot.
+// Budget must sit between absoluteMaxMs (25m, backbone graceful bail) and
+// WEDGED_JOB_CAP_MS (35m, blunt force-fail) — Sentinel gets the middle slot.
 const RUNAWAY_BUDGET_MS = parseInt(
-  process.env.SENTINEL_RUNAWAY_BUDGET_MS ?? String(25 * 60_000), 10,
+  process.env.SENTINEL_RUNAWAY_BUDGET_MS ?? String(30 * 60_000), 10,
 );
 
 // Per-agent override AGENT_RUNAWAY_BUDGET_<NAME> (ms), mirroring the Wave-1

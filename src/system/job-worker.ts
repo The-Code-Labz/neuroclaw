@@ -64,10 +64,10 @@ export function stopJobWorker(): void {
 //
 // Wave-2 Item C (ASAGI FATAL): must sit ABOVE both graceful ceilings so it is
 // genuinely the LAST line, not the first. Ordering (see config.ts absoluteMaxMs):
-//   absoluteMaxMs (20m) < RUNAWAY_BUDGET_MS (25m) < WEDGED_JOB_CAP_MS (30m).
+//   absoluteMaxMs (25m) < RUNAWAY_BUDGET_MS (30m) < WEDGED_JOB_CAP_MS (35m).
 // The old 25m value sat BELOW the (old 45m) absoluteMaxMs, making the backbone's
-// graceful bail dead code for 25–45m runs — raised to 30m to restore ordering.
-const WEDGED_JOB_CAP_MS = 30 * 60 * 1000;
+// graceful bail dead code for 25–45m runs — raised to 35m to restore ordering.
+const WEDGED_JOB_CAP_MS = 35 * 60 * 1000;
 
 async function _recoverWedgedJobs(): Promise<void> {
   const cutoff = new Date(Date.now() - WEDGED_JOB_CAP_MS).toISOString();

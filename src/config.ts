@@ -586,10 +586,13 @@ export const config = {
       // sat ABOVE job-worker's 25-min WEDGED_JOB_CAP_MS — so this graceful ceiling
       // was DEAD CODE for any 25–45 min run (the blunt force-fail always won
       // first). Re-derived so the ordering is now correct end-to-end:
-      //   absoluteMaxMs (20m) < RUNAWAY_BUDGET_MS (25m) < WEDGED_JOB_CAP_MS (30m)
+      //   absoluteMaxMs (25m) < RUNAWAY_BUDGET_MS (30m) < WEDGED_JOB_CAP_MS (35m)
       // i.e. the backbone's own graceful bail gets first crack, THEN Sentinel's
       // targeted runaway interrupt, THEN the blunt job-worker backstop last.
-      absoluteMaxMs: parseInt(process.env.OPENAI_AGENTS_ABSOLUTE_MAX_MS ?? '1200000', 10),
+      // 25m is ASAGI-verified against 746 real backbone turns: the sole legit
+      // near-miss was an 18.5m Rossweisse run (33 tool calls / 1.3M input tokens);
+      // 25m gives 6.5m headroom while still killing the 88m Akeno-class wedge.
+      absoluteMaxMs: parseInt(process.env.OPENAI_AGENTS_ABSOLUTE_MAX_MS ?? '1500000', 10),
     };
   },
   get queue() {
