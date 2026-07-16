@@ -626,9 +626,12 @@ app.all('/mcp', handleMcpRequest);
 // login page, never the token.
 app.get('/', (c) => c.redirect('/dashboard'));
 
-const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: '127.0.0.1' }, (info) => {
+const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostname: config.dashboard.host }, (info) => {
   if (!process.env.DASHBOARD_TOKEN || config.dashboard.token === 'change-me' || config.dashboard.token.length < 16) {
     logger.warn('⚠️  dashboard: DASHBOARD_TOKEN is unset, default ("change-me"), or weak (<16 chars). Set a strong token in .env BEFORE exposing this server behind a reverse proxy.');
+  }
+  if (config.dashboard.host !== '127.0.0.1' && config.dashboard.host !== 'localhost') {
+    logger.warn(`⚠️  dashboard: bound to non-loopback host ${config.dashboard.host} — reachable beyond this machine. Ensure this is a VPN/NetBird IP, NOT 0.0.0.0. Login token still required.`);
   }
   // Never echo the token. Sign in via the login page using your DASHBOARD_TOKEN.
   logger.info(`dashboard: listening → http://localhost:${info.port}/  (sign in with your DASHBOARD_TOKEN)`);

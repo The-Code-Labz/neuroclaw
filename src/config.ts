@@ -29,6 +29,11 @@ export const config = {
       : `http://localhost:${port}`;
     return {
       port,
+      // Bind address for the HTTP listener. Defaults to loopback-only
+      // (127.0.0.1) for security. Set DASHBOARD_HOST to a NetBird/VPN IP
+      // (e.g. 100.x.x.x) to reach the dashboard from another device over the
+      // VPN. NEVER bind 0.0.0.0 — that exposes the admin UI on the public IP.
+      host: process.env.DASHBOARD_HOST?.trim() || '127.0.0.1',
       token: process.env.DASHBOARD_TOKEN ?? 'change-me',
       publicUrl,
       // Heartbeat staleness threshold for the stale-run sweeper. Runs whose
