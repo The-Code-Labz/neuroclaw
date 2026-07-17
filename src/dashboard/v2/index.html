@@ -28,7 +28,13 @@
     // generated layout CSS ':root:not([data-layout])' default (compact) paints.
     var l = localStorage.getItem('nc_dashboard_layout');
     if (l) document.documentElement.setAttribute('data-layout', l);
-  } catch (e) { /* localStorage unavailable (private mode, etc.) — default theme + layout render */ }
+    // Design axis (data-design) — shape/component personality (corner radius +
+    // button typography). Applied pre-paint for the same reason as theme/layout
+    // above. If unset, the generated design CSS ':root:not([data-design])'
+    // default (terminal — today's exact look) paints.
+    var d = localStorage.getItem('nc_dashboard_design');
+    if (d) document.documentElement.setAttribute('data-design', d);
+  } catch (e) { /* localStorage unavailable (private mode, etc.) — default theme + layout + design render */ }
 })();
 </script>
 <!-- Production build entry — all JS served by Vite bundle, no Babel transpilation -->
@@ -124,7 +130,7 @@
   .nc-panel {
     background: var(--panel);
     border: 1px solid var(--line);
-    border-radius: 6px;
+    border-radius: var(--radius-panel, 6px);
     position: relative;
   }
   .nc-panel.glow { box-shadow: var(--glow-soft); }
@@ -155,8 +161,8 @@
   .nc-md h1 { font-size: 15px; } .nc-md h2 { font-size: 14px; } .nc-md h3 { font-size: 13px; }
   .nc-md ul, .nc-md ol { padding-left: 18px; margin: 4px 0; }
   .nc-md li { margin: 2px 0; }
-  .nc-md code { background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent); border-radius: 3px; padding: 1px 5px; font-family: var(--mono); font-size: 11px; color: var(--accent); }
-  .nc-md pre { background: rgba(0,0,0,0.5); border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; margin: 8px 0; overflow-x: auto; }
+  .nc-md code { background: color-mix(in srgb, var(--accent) 8%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent); border-radius: var(--radius-inline, 3px); padding: 1px 5px; font-family: var(--mono); font-size: 11px; color: var(--accent); }
+  .nc-md pre { background: rgba(0,0,0,0.5); border: 1px solid var(--line); border-radius: var(--radius-panel, 6px); padding: 10px 12px; margin: 8px 0; overflow-x: auto; }
   .nc-md pre code { background: none; border: none; padding: 0; color: var(--text-soft); font-size: 12px; }
   .nc-md strong { color: var(--accent); font-weight: 600; }
   .nc-md em { font-style: italic; color: var(--text-soft); }
@@ -165,7 +171,7 @@
   .nc-md table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 12px; }
   .nc-md th, .nc-md td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
   .nc-md th { background: color-mix(in srgb, var(--accent) 8%, transparent); color: var(--accent); }
-  .nc-md img { max-width: 100%; max-height: 480px; border-radius: 6px; border: 1px solid var(--line); display: block; margin: 6px 0; }
+  .nc-md img { max-width: 100%; max-height: 480px; border-radius: var(--radius-panel, 6px); border: 1px solid var(--line); display: block; margin: 6px 0; }
 
   .mono { font-family: var(--mono); }
   .pixel { font-family: var(--mono); letter-spacing: 0.08em; }
@@ -225,13 +231,13 @@
     border: 1px solid var(--line);
     color: var(--text);
     padding: 7px 12px;
-    font-family: var(--mono);
+    font-family: var(--btn-font, var(--mono));
     font-size: 11px;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+    letter-spacing: var(--btn-tracking, 0.12em);
+    text-transform: var(--btn-case, uppercase);
     cursor: pointer;
-    transition: all .15s ease;
-    border-radius: 2px;
+    transition: all .15s ease, border-radius .2s ease;
+    border-radius: var(--radius-control, 2px);
     display: inline-flex; align-items: center; gap: 8px;
   }
   .nc-btn:hover { background: color-mix(in srgb, var(--accent) 12%, transparent); border-color: var(--line-hard); box-shadow: var(--glow-soft); color: var(--text); }
@@ -290,7 +296,7 @@
     display: inline-flex; align-items: center; gap: 6px;
     padding: 3px 8px;
     border: 1px solid var(--line);
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 999px);
     font-family: var(--mono);
     font-size: 10px;
     letter-spacing: 0.1em;
@@ -316,7 +322,7 @@
     padding: 9px 12px;
     font-family: var(--mono);
     font-size: 12px;
-    border-radius: 2px;
+    border-radius: var(--radius-control, 2px);
     outline: none;
   }
   .nc-input:focus, .nc-select:focus, .nc-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
@@ -330,7 +336,7 @@
     text-decoration: none;
     font-family: var(--mono);
     font-size: 12px;
-    border-radius: 2px;
+    border-radius: var(--radius-control, 2px);
     cursor: pointer;
     position: relative;
     border-left: 2px solid transparent;
@@ -595,7 +601,7 @@
     padding: 4px 8px;
     background: rgba(2,6,23,0.7);
     border: 1px solid var(--line);
-    border-radius: 999px;
+    border-radius: var(--radius-pill, 999px);
     font-family: var(--mono); font-size: 10px;
     color: var(--text-soft);
     letter-spacing: 0.06em;
@@ -613,8 +619,8 @@
   .nc-prose ul, .nc-prose ol { margin: 0 0 12px 20px; padding: 0; }
   .nc-prose li { margin: 4px 0; }
   .nc-prose a  { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-  .nc-prose code { background: color-mix(in srgb, var(--accent) 10%, transparent); padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 12px; }
-  .nc-prose pre { background: var(--panel); padding: 12px 14px; border-radius: 6px; border: 1px solid var(--line-soft); overflow-x: auto; }
+  .nc-prose code { background: color-mix(in srgb, var(--accent) 10%, transparent); padding: 1px 6px; border-radius: var(--radius-inline, 4px); font-family: var(--mono); font-size: 12px; }
+  .nc-prose pre { background: var(--panel); padding: 12px 14px; border-radius: var(--radius-panel, 6px); border: 1px solid var(--line-soft); overflow-x: auto; }
   .nc-prose pre code { background: transparent; padding: 0; font-size: 12px; }
   .nc-prose blockquote { border-left: 3px solid var(--accent); padding: 6px 14px; color: var(--text-soft); background: color-mix(in srgb, var(--accent) 5%, transparent); margin: 0 0 12px; }
   .nc-prose table { border-collapse: collapse; margin: 0 0 12px; font-size: 13px; }

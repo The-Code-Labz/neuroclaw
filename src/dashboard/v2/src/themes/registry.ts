@@ -169,12 +169,6 @@ const ODYSSEY: ThemeDef = {
     // Type
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    // Radius
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
     // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
@@ -262,12 +256,6 @@ const SANCTUARY: ThemeDef = {
     // Type — reuses the same preloaded font stacks as Neon Grid/Odyssey
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    // Radius
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
     // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
@@ -355,12 +343,6 @@ const PHOSPHOR: ThemeDef = {
     // Type — mono-forward display stack fits the terminal read
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-    // Radius
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
     // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
@@ -447,12 +429,6 @@ const GLACIER: ThemeDef = {
     // Type
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    // Radius
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
     // Shell dimensions + chat height now owned by the LAYOUTS registry (see below).
   },
 };
@@ -539,12 +515,6 @@ const AIOS: ThemeDef = {
     // Type
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    // Radius — Odyssey verbatim
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
   },
 };
 
@@ -629,12 +599,6 @@ const MONITOR: ThemeDef = {
     // Type — mono-forward display is intentional for the analytics-terminal read
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
-    // Radius — Odyssey verbatim
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
   },
 };
 
@@ -718,12 +682,6 @@ const AGENTIC: ThemeDef = {
     // Type
     '--mono': "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     '--display': "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    // Radius — Odyssey verbatim
-    '--radius-sm': '10px',
-    '--radius-md': '14px',
-    '--radius-lg': '18px',
-    '--radius-xl': '24px',
-    '--radius-full': '999px',
   },
 };
 
@@ -877,4 +835,197 @@ function layoutRuleFor(layout: LayoutDef): string {
 
 export function generateLayoutCss(layouts: LayoutDef[] = LAYOUTS): string {
   return layouts.map(layoutRuleFor).join('\n\n') + '\n';
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// DESIGN AXIS — shape/component personality, orthogonal to both COLOR
+// (data-theme) and STRUCTURE/density (data-layout).
+//
+// A "design" is the SINGLE OWNER of the component shape system:
+//   --radius-control (buttons/inputs/sidebar nav items)
+//   --radius-inline  (inline code chips)
+//   --radius-panel   (cards/panels/pre blocks/images)
+//   --radius-pill    (tags/badges — most designs keep this fully pill-shaped;
+//                     Codex is the one exception that squares it off)
+// plus a small button-typography treatment (--btn-font/--btn-tracking/
+// --btn-case) so each pack reads as a genuinely different "brand voice", not
+// just a corner-radius slider.
+//
+// This does NOT touch color (--accent/--bg-*/etc, theme-owned) or shell
+// dimensions (--shell-*/--chat-h, layout-owned) or elevation color (--shadow-*/
+// --glow-*, deliberately left theme-owned so shadows stay tinted to each
+// palette's ink instead of going flat/generic black). Any color theme pairs
+// with any layout pairs with any design — a fully independent 3-axis system.
+//
+// Radius values were previously (accidentally) duplicated verbatim across
+// every color theme in THEMES above (all identical: 10/14/18/24/999) AND were
+// never actually consumed by index.html's component CSS (0 usages of
+// var(--radius-*) prior to this axis shipping) — so centralizing them here
+// and wiring .nc-btn/.nc-panel/.nc-input/.nc-sidebar/.tag/.nc-md to consume
+// them is a genuine behavior change (the whole point), while DEFAULT_DESIGN_ID
+// ('terminal') reproduces today's exact hardcoded pixel values 1:1, so no
+// user sees any visual change until they opt into a different pack.
+//
+// Adding a new design pack is exactly: push one more `DesignDef` onto
+// `DESIGNS`. No other file needs to change.
+// ════════════════════════════════════════════════════════════════════════════
+
+export interface DesignPreview {
+  /** Corner radius used for the swatch's own outer chip (reads the pack's panel roundness). */
+  panelRadius: string;
+  /** Corner radius used for the swatch's inner "button" bar (reads the pack's control roundness). */
+  controlRadius: string;
+}
+
+export interface DesignDef {
+  id: string;
+  label: string;
+  description: string;
+  preview: DesignPreview;
+  tokens: Record<string, string>;
+}
+
+export const DEFAULT_DESIGN_ID = 'terminal';
+
+// ── Terminal — the current live shape system. DEFAULT (zero visual change). ──
+const TERMINAL: DesignDef = {
+  id: 'terminal',
+  label: 'Terminal',
+  description: 'Sharp, dense, HUD-like. The classic NeuroClaw shape language.',
+  preview: { panelRadius: '6px', controlRadius: '2px' },
+  tokens: {
+    '--radius-control': '2px',
+    '--radius-inline': '3px',
+    '--radius-panel': '6px',
+    '--radius-pill': '999px',
+    '--btn-font': 'var(--mono)',
+    '--btn-tracking': '0.12em',
+    '--btn-case': 'uppercase',
+  },
+};
+
+// ── Circular — v4 pushed to its most rounded, pill-heavy expression. ─────────
+const CIRCULAR: DesignDef = {
+  id: 'circular',
+  label: 'Circular (v4)',
+  description: 'Pill-shaped buttons and rounded-everything. The v4 redesign taken to its most circular extreme.',
+  preview: { panelRadius: '22px', controlRadius: '999px' },
+  tokens: {
+    '--radius-control': '999px',
+    '--radius-inline': '10px',
+    '--radius-panel': '22px',
+    '--radius-pill': '999px',
+    '--btn-font': 'var(--display)',
+    '--btn-tracking': '0.01em',
+    '--btn-case': 'none',
+  },
+};
+
+// ── Claude — Anthropic-inspired. Warm, restrained, calm. ─────────────────────
+const CLAUDE: DesignDef = {
+  id: 'claude',
+  label: 'Claude',
+  description: 'Anthropic-inspired. Warm, understated corners and calm sentence-case controls — a premium tool, not a HUD.',
+  preview: { panelRadius: '12px', controlRadius: '8px' },
+  tokens: {
+    '--radius-control': '8px',
+    '--radius-inline': '6px',
+    '--radius-panel': '12px',
+    '--radius-pill': '999px',
+    '--btn-font': 'var(--display)',
+    '--btn-tracking': '0em',
+    '--btn-case': 'none',
+  },
+};
+
+// ── Gemini — Google Material-inspired. Bold, friendly, deeply rounded. ───────
+const GEMINI: DesignDef = {
+  id: 'gemini',
+  label: 'Gemini',
+  description: 'Google Material-inspired. Bold, friendly "squircle" surfaces with generous, confident curvature.',
+  preview: { panelRadius: '24px', controlRadius: '18px' },
+  tokens: {
+    '--radius-control': '18px',
+    '--radius-inline': '10px',
+    '--radius-panel': '24px',
+    '--radius-pill': '999px',
+    '--btn-font': 'var(--display)',
+    '--btn-tracking': '0em',
+    '--btn-case': 'none',
+  },
+};
+
+// ── Codex — OpenAI-inspired. Flat, precise, almost no curvature. ─────────────
+// The one pack that squares off .tag (--radius-pill: 6px, not 999px) —
+// deliberately rejects pill shapes to read as engineer-built terminal tooling.
+const CODEX: DesignDef = {
+  id: 'codex',
+  label: 'Codex',
+  description: 'OpenAI-inspired. Flat, precise, almost no curvature — built by engineers, for engineers.',
+  preview: { panelRadius: '6px', controlRadius: '4px' },
+  tokens: {
+    '--radius-control': '4px',
+    '--radius-inline': '3px',
+    '--radius-panel': '6px',
+    '--radius-pill': '6px',
+    '--btn-font': 'var(--mono)',
+    '--btn-tracking': '0.04em',
+    '--btn-case': 'uppercase',
+  },
+};
+
+// ── OpenClaw — clean operating-system grammar. Structured, functional. ───────
+const OPENCLAW: DesignDef = {
+  id: 'openclaw',
+  label: 'OpenClaw',
+  description: 'OpenClaw-inspired. Clean operating-system grammar — structured, functional, quietly confident.',
+  preview: { panelRadius: '14px', controlRadius: '10px' },
+  tokens: {
+    '--radius-control': '10px',
+    '--radius-inline': '6px',
+    '--radius-panel': '14px',
+    '--radius-pill': '999px',
+    '--btn-font': 'var(--display)',
+    '--btn-tracking': '0.05em',
+    '--btn-case': 'uppercase',
+  },
+};
+
+// ── Odysseus — warm modern glow, soft and generous curvature. ────────────────
+const ODYSSEUS: DesignDef = {
+  id: 'odysseus',
+  label: 'Odysseus',
+  description: 'Odysseus-inspired. Warm modern glow with soft, generous curvature throughout.',
+  preview: { panelRadius: '18px', controlRadius: '12px' },
+  tokens: {
+    '--radius-control': '12px',
+    '--radius-inline': '8px',
+    '--radius-panel': '18px',
+    '--radius-pill': '999px',
+    '--btn-font': 'var(--display)',
+    '--btn-tracking': '0.01em',
+    '--btn-case': 'none',
+  },
+};
+
+export const DESIGNS: DesignDef[] = [TERMINAL, CIRCULAR, CLAUDE, GEMINI, CODEX, OPENCLAW, ODYSSEUS];
+
+export function findDesign(id: string | null | undefined): DesignDef {
+  return DESIGNS.find(d => d.id === id) ?? DESIGNS.find(d => d.id === DEFAULT_DESIGN_ID) ?? DESIGNS[0];
+}
+
+/** Emits the CSS rule(s) for a single design: root scope + a non-root scope
+ *  (parity with themes/layouts) + a bare :root default for the default design
+ *  so first-visit / no-JS / pre-hydration paints get real shape tokens. */
+function designRuleFor(design: DesignDef): string {
+  const decls = Object.entries(design.tokens)
+    .map(([k, v]) => `  ${k}: ${v};`)
+    .join('\n');
+  const selectors = [`:root[data-design="${design.id}"]`, `[data-design="${design.id}"]`];
+  if (design.id === DEFAULT_DESIGN_ID) selectors.push(':root:not([data-design])');
+  return `${selectors.join(',\n')} {\n${decls}\n}`;
+}
+
+export function generateDesignCss(designs: DesignDef[] = DESIGNS): string {
+  return designs.map(designRuleFor).join('\n\n') + '\n';
 }

@@ -1,5 +1,5 @@
 /* Settings */
-import { THEMES, DEFAULT_THEME_ID, LAYOUTS, DEFAULT_LAYOUT_ID } from './themes/registry.ts';
+import { THEMES, DEFAULT_THEME_ID, LAYOUTS, DEFAULT_LAYOUT_ID, DESIGNS, DEFAULT_DESIGN_ID } from './themes/registry.ts';
 
 const SettingRow = ({ label, hint, children }) => (
   <div className="setting-row" style={{ display: 'grid', gridTemplateColumns: '220px 1fr', gap: 16, padding: '12px 0', borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)', alignItems: 'center' }}>
@@ -475,6 +475,7 @@ const EnvEditorTab = () => {
 // any stale inline override + the legacy key defensively.
 const THEME_STORAGE_KEY = 'nc_dashboard_theme';
 const LAYOUT_STORAGE_KEY = 'nc_dashboard_layout';
+const DESIGN_STORAGE_KEY = 'nc_dashboard_design';
 const LEGACY_ACCENT_KEY = 'nc_dashboard_accent';
 
 // Miniature shell preview for a layout — proportional sidebar/topbar/footer
@@ -499,6 +500,33 @@ const LayoutSwatch = ({ layout }) => {
     </div>
   );
 };
+
+// Miniature shape preview for a design pack — a "panel" block and a "button"
+// pill rendered with the pack's own radii, so the shape personality (sharp vs
+// pill vs squircle) reads at a glance without full component fidelity.
+const DesignSwatch = ({ design }) => (
+  <div
+    data-design={design.id}
+    style={{
+      width: 56, height: 40, borderRadius: 8, flexShrink: 0, overflow: 'hidden',
+      border: '1px solid var(--line, var(--border-default))',
+      background: 'var(--bg-0, var(--bg-canvas))',
+      position: 'relative', padding: 6,
+      display: 'flex', flexDirection: 'column', gap: 6, justifyContent: 'center',
+    }}
+  >
+    <div style={{
+      height: 14, background: 'var(--panel, var(--surface-1))',
+      border: '1px solid var(--line, var(--border-default))',
+      borderRadius: 'var(--radius-panel)',
+    }} />
+    <div style={{
+      height: 8, width: '70%',
+      background: 'var(--accent)', opacity: 0.55,
+      borderRadius: 'var(--radius-control)',
+    }} />
+  </div>
+);
 
 const ThemeSwatch = ({ theme }) => (
   <div
@@ -528,6 +556,12 @@ const ThemesTab = () => {
     } catch { return DEFAULT_LAYOUT_ID; }
   });
 
+  const [designId, setDesignId] = React.useState(() => {
+    try {
+      return document.documentElement.dataset.design || localStorage.getItem(DESIGN_STORAGE_KEY) || DEFAULT_DESIGN_ID;
+    } catch { return DEFAULT_DESIGN_ID; }
+  });
+
   const applyTheme = (id) => {
     document.documentElement.dataset.theme = id;
     // Defensively clear any stale inline --accent/--accent-2 override (e.g.
@@ -548,6 +582,15 @@ const ThemesTab = () => {
     document.documentElement.dataset.layout = id;
     try { localStorage.setItem(LAYOUT_STORAGE_KEY, id); } catch {}
     setLayoutId(id);
+  };
+
+  const applyDesign = (id) => {
+    // Sets data-design on <html>; the registry's :root[data-design] rule
+    // re-drives --radius-*/--btn-* tokens live (no reload) — buttons, panels,
+    // inputs, sidebar items, and tags reshape instantly across every page.
+    document.documentElement.dataset.design = id;
+    try { localStorage.setItem(DESIGN_STORAGE_KEY, id); } catch {}
+    setDesignId(id);
   };
 
   // One-time cleanup: strip any inline override left by the old accent
@@ -635,6 +678,40 @@ const ThemesTab = () => {
         </div>
         <div className="mono muted" style={{ fontSize: 10, marginTop: 10 }}>
           // reshapes the shell live · desktop layout only (mobile stays compact) · add presets in themes/registry.ts
+        </div>
+      </div>
+
+      <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
+        <div className="label-tiny neonc" style={{ marginBottom: 4 }}>Design</div>
+        <div className="mono muted" style={{ fontSize: 10, marginBottom: 12 }}>
+          Component shape &amp; personality — corner radius and button typography. Independent of color and density; changes the entire dashboard's look.
+        </div>
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+          {DESIGNS.map(d => {
+            const active = designId === d.id;
+            return (
+              <button
+                key={d.id}
+                onClick={() => applyDesign(d.id)}
+                className="nc-btn"
+                title={d.description}
+                style={{
+                  alignItems: 'center', gap: 12, padding: 10, minHeight: 0,
+                  borderColor: active ? 'var(--accent)' : 'var(--line)',
+                  background: active ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : undefined,
+                }}
+              >
+                <DesignSwatch design={d} />
+                <div style={{ textAlign: 'left' }}>
+                  <div style={{ color: active ? 'var(--text)' : 'var(--text-soft)', fontWeight: 600 }}>{d.label}{active ? ' ✓' : ''}</div>
+                  <div className="mono muted" style={{ fontSize: 10, maxWidth: 220 }}>{d.description}</div>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+        <div className="mono muted" style={{ fontSize: 10, marginTop: 10 }}>
+          // reshapes buttons/panels/inputs/tags live everywhere · pair any design with any color theme and layout · add packs in themes/registry.ts
         </div>
       </div>
     </>
