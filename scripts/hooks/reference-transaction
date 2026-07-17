@@ -29,7 +29,13 @@ fi
 NC_AGENT="${NC_AGENT:-${AGENT:-}}"
 NC_SESSION="${NC_SESSION:-${SESSION:-}}"
 
-mkdir -p "$(dirname "$LOG_FILE")"
+# Git invokes this hook for both the "prepared" and "committed" phases of a ref
+# transaction. The gate decision only matters at "prepared" (where a non-zero
+# exit aborts the transaction); "committed" is purely advisory and duplicates
+# the same audit lines if allowed to run.
+[ "${1:-}" = "prepared" ] || exit 0
+
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
@@ -47,7 +53,7 @@ PY
 append_audit() {
   local line
   line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
-  printf '%s\n' "$line" >> "$LOG_FILE"
+  printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 pid_alive() { kill -0 "$1" 2>/dev/null; }

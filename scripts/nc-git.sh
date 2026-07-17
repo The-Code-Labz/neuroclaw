@@ -35,8 +35,9 @@ NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
 NC_AGENT="${NC_AGENT:-${AGENT:-}}"
 NC_SESSION="${NC_SESSION:-${SESSION:-}}"
 
-# Make sure the audit log directory exists.
-mkdir -p "$(dirname "$LOG_FILE")"
+# Make sure the audit log directory exists (best-effort: an unwritable log must
+# never abort a valid git operation).
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
 
 # --- helpers ---------------------------------------------------------------
 
@@ -57,7 +58,7 @@ PY
 append_audit() {
   local line
   line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
-  printf '%s\n' "$line" >> "$LOG_FILE"
+  printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
 }
 
 # Read the lock state file if it exists and looks like ours.

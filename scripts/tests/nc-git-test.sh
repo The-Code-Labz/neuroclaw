@@ -277,6 +277,38 @@ test_h_drift_restore() {
   fi
 }
 
+# (i) Audit-log write failure must never abort a valid operation.
+test_i_audit_log_unwritable() {
+  say "test (i) unwritable audit log degrades gracefully"
+  ensure_branch feat-i i-file
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  local readonly_dir
+  readonly_dir="$TMPDIR/readonly-logs"
+  mkdir -p "$readonly_dir"
+  chmod 000 "$readonly_dir"
+
+  # Valid wrapped merge in shadow mode must succeed despite unwritable log.
+  if LOG_FILE="$readonly_dir/git-audit.log" "$NC_GIT" merge --ff-only feat-i -q; then
+    ok "nc-git merge succeeded with unwritable audit log"
+  else
+    bad "nc-git merge failed due to unwritable audit log"
+  fi
+
+  # Direct merge in shadow mode must also degrade gracefully (never transaction-abort).
+  ensure_branch feat-i2 i2-file
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+  if LOG_FILE="$readonly_dir/git-audit.log" git -C "$MAIN" merge --ff-only feat-i2 -q; then
+    ok "shadow direct merge succeeded with unwritable audit log"
+  else
+    bad "shadow direct merge failed due to unwritable audit log"
+  fi
+
+  chmod 755 "$readonly_dir" || true
+}
+
 # Run all tests.
 test_a_worktree_unaffected
 test_b_direct_merge_shadow_and_enforce
@@ -286,6 +318,7 @@ test_e_stale_reclaim
 test_f_kill_switch
 test_g_self_update_detached
 test_h_drift_restore
+test_i_audit_log_unwritable
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then

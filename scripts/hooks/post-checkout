@@ -41,10 +41,10 @@ PY
 append_audit() {
   local line
   line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
-  printf '%s\n' "$line" >> "$LOG_FILE"
+  printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
 }
 
-mkdir -p "$(dirname "$LOG_FILE")"
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
 
 toplevel="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
 
@@ -109,8 +109,6 @@ if [ "$NC_GIT_ENFORCE" = "1" ]; then
      scripts/agent-worktree.sh new <task-name>
 
 EOF
-  # Set a sentinel so the restore checkout does not recursively trigger drift.
-  export NC_GIT_DRIFT_RESTORE=1
   git checkout -q main
 fi
 
