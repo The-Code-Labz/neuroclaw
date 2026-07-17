@@ -70,29 +70,6 @@ const connectionState = () => {
   return { tone: 'green', label: 'connected' };
 };
 
-const getDashboardToken = () => {
-  try {
-    return new URLSearchParams(location.search).get('token')
-      || document.cookie.match(/dashboard-token=([^;]+)/)?.[1]
-      || '';
-  } catch { return ''; }
-};
-
-const VersionSwitch = () => {
-  const token = getDashboardToken();
-  const isV4 = location.pathname.startsWith('/dashboard-v4');
-  const href = isV4
-    ? (token ? `/dashboard?token=${encodeURIComponent(token)}` : '/dashboard')
-    : (token ? `/dashboard-v4?token=${encodeURIComponent(token)}` : '/dashboard-v4');
-  const label = isV4 ? 'v4 → v3' : 'v3 → v4';
-  return (
-    <a href={href} className="nc-btn version-switch" title={`Switch to ${isV4 ? 'v3' : 'v4'} dashboard`}>
-      <Icon name={isV4 ? 'arrow-left' : 'arrow-right'} size={12} />
-      <span className="mono" style={{ fontSize: 10, fontWeight: 700 }}>{label}</span>
-    </a>
-  );
-};
-
 const RestartButton = ({ iconOnly = false }) => {
   const [state, setState] = React.useState('idle'); // idle | confirm | restarting
 
@@ -439,7 +416,6 @@ const TopBar = ({ activeLabel, onCmd }) => {
 
       <div className="hide-mobile" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         <SystemPopover chips={chips} />
-        <VersionSwitch />
       </div>
 
       <NotificationBell />
@@ -563,8 +539,8 @@ const PageHeader = ({ title, subtitle, right }) => (
   </div>
 );
 
-const Section = ({ title, right, children, padded = true }) => (
-  <div className="nc-panel glow" style={{ padding: padded ? 16 : 0, marginBottom: 16 }}>
+const Section = ({ title, right, children, padded = true, style }) => (
+  <div className="sec-panel" style={{ padding: padded ? 16 : 0, marginBottom: 16, ...style }}>
     {(title || right) && (
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: padded ? 14 : 0, padding: padded ? 0 : '12px 14px', borderBottom: padded ? 'none' : '1px solid var(--line-soft)' }}>
         <div className="label-tiny" style={{ color: 'var(--accent)' }}>{title}</div>
@@ -576,18 +552,15 @@ const Section = ({ title, right, children, padded = true }) => (
 );
 
 const StatCard = ({ label, value, sub, tone = 'cyan', icon }) => (
-  <div className="nc-panel glow tilt stat-card" style={{ padding: 14, position: 'relative', overflow: 'hidden' }}>
-    <div className="stripe-bg" style={{ position: 'absolute', inset: 0, opacity: 0.3, pointerEvents: 'none' }} />
-    <div style={{ position: 'relative' }}>
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <div className="label-tiny">{label}</div>
-        {icon && <Icon name={icon} size={14} className={tone === 'cyan' ? 'neonc' : tone === 'violet' ? 'violetc' : 'amberc'} />}
-      </div>
-      <div className="stat-value" style={{ fontFamily: 'var(--mono)', fontSize: 28, fontWeight: 600, marginTop: 6, color: 'var(--accent)' }}>
-        {value}
-      </div>
-      <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>{sub}</div>
+  <div className="sec-card stat-card" style={{ padding: 14 }}>
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div className="label-tiny">{label}</div>
+      {icon && <Icon name={icon} size={14} className={tone === 'cyan' ? 'neonc' : tone === 'violet' ? 'violetc' : 'amberc'} />}
     </div>
+    <div className="stat-value" style={{ fontFamily: 'var(--mono)', fontSize: 28, fontWeight: 600, marginTop: 6, color: 'var(--accent)' }}>
+      {value}
+    </div>
+    <div className="mono" style={{ fontSize: 10, color: 'var(--muted)', marginTop: 2 }}>{sub}</div>
   </div>
 );
 

@@ -98,7 +98,7 @@ const MCP = () => {
       {err && <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10 }}>// {err}</div>}
 
       {editing && (
-        <div className="nc-panel glow" style={{ padding: 16, marginBottom: 14 }}>
+        <div className="cn-panel" style={{ marginBottom: 14 }}>
           <div className="label-tiny neonc" style={{ marginBottom: 10 }}>{editing.id ? 'EDIT MCP SERVER' : 'NEW MCP SERVER'}</div>
           <div className="split-grid" style={{ display: 'grid', gridTemplateColumns: '1fr 2fr 1fr', gap: 10 }}>
             <div className="field">
@@ -164,7 +164,7 @@ const MCP = () => {
       )}
 
       {(MCP_SERVERS || []).map(s => (
-        <div key={s.id} className="nc-panel" style={{ marginBottom: 10, padding: 14 }}>
+        <div key={s.id} className={`cn-row${!s.enabled ? ' is-disabled' : ''}`}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

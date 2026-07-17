@@ -751,6 +751,8 @@ body {
   display: flex; flex-direction: column;
   min-height: 0;
 }
+.nt-mobile-tabs { display: none; gap: 6px; margin-bottom: 12px; }
+.nt-mobile-tabs button { flex: 1; }
 
 /* ── Notes — "Calm Instrument" card/panel vocabulary ───────────────────────── */
 .nt-card {
@@ -782,6 +784,39 @@ body {
 .nt-toolbar-btn:hover { background: color-mix(in srgb, var(--text-primary) 5%, transparent); color: var(--text-primary); border-color: var(--border-default); }
 .nt-toolbar-btn.is-danger:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border-subtle)); }
 .nt-toolbar-btn.is-active { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 45%, var(--border-subtle)); }
+
+/* ── Connect — "Calm Instrument" (Providers/MCP/Skills/Channels/Composio/Machines) ── */
+.cn-toolbar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 12px 16px; margin-bottom: 16px;
+  border: 1px solid var(--border-subtle); border-radius: var(--radius-md, 10px);
+}
+.cn-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-bottom: 16px; }
+.cn-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  padding: 14px;
+  background: var(--panel);
+  transition: background 160ms ease-out, border-color 160ms ease-out;
+}
+.cn-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--border-default); }
+.cn-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  padding: 16px;
+  background: var(--panel);
+}
+.cn-panel--flush { padding: 0; overflow: hidden; }
+.cn-row {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  padding: 14px;
+  margin-bottom: 10px;
+  background: var(--panel);
+  transition: background 160ms ease-out, border-color 160ms ease-out;
+}
+.cn-row:hover { background: color-mix(in srgb, var(--accent) 2%, transparent); }
+.cn-row.is-disabled { opacity: 0.55; }
 
 /* ── Canvas three-column workspace ─────────────────────────────────────────── */
 .canvas-grid {
@@ -881,6 +916,59 @@ body {
 .mc-rail-row .mc-rail-actions button:hover { color: var(--text); }
 .mc-pill { font-size: 9px; font-family: var(--mono); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-soft); background: transparent; color: var(--muted); cursor: pointer; text-transform: uppercase; letter-spacing: 0.08em; transition: all 140ms ease-out; }
 .mc-pill.is-active { border-color: color-mix(in srgb, var(--pill-accent, var(--accent)) 55%, transparent); color: var(--pill-accent, var(--accent)); background: color-mix(in srgb, var(--pill-accent, var(--accent)) 10%, transparent); }
+
+/* ── Studio hub — NeuroLab/Terminal/NeuroRoom/Interactive/Generate/Editor/
+   Gallery/Media/Backlot reuse v2's page-*.jsx directly, so they need the
+   same .st-* "Calm Instrument" classes as v2 index.html. Backfilled here —
+   a prior pass claimed these shipped to v4.css but they never actually did,
+   so Studio rendered unstyled on /dashboard-v4 until now. ── */
+.st-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 16px; border: 1px solid var(--line-soft); border-radius: var(--radius-md); transition: border-color 200ms ease-out, background 200ms ease-out; }
+.st-toolbar.is-live { border-color: color-mix(in srgb, var(--accent) 32%, var(--line-soft)); background: color-mix(in srgb, var(--accent) 4%, transparent); }
+.st-panel { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 16px; background: var(--surface-1, var(--panel)); }
+.st-panel--flush { padding: 0; overflow: hidden; }
+.st-panel-head { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--line-soft); }
+.st-panel-title { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.14em; color: var(--muted); }
+.st-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+@media (max-width: 640px) { .st-grid { grid-template-columns: 1fr; } }
+.st-card { border: 1px solid var(--line-soft); border-radius: var(--radius-md); overflow: hidden; background: var(--surface-1, var(--panel)); transition: background 160ms ease-out, border-color 160ms ease-out; }
+.st-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+.st-split { display: grid; grid-template-columns: 300px 1fr; gap: 20px; align-items: start; }
+@media (max-width: 900px) { .st-split { grid-template-columns: 1fr; } }
+.st-rail-row { padding: 10px 14px; cursor: pointer; position: relative; border-left: 2px solid transparent; transition: background 140ms ease-out, border-color 140ms ease-out; }
+.st-rail-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+.st-rail-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+
+/* ── Security hub — Sentinel/Approvals reuse v2's page-*.jsx directly, so
+   they need the same .sec-* classes as v2 index.html. Same backfill as
+   .st-* above — never actually shipped to v4.css despite a prior claim. ── */
+.sec-panel { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 16px; background: var(--surface-1, var(--panel)); }
+.sec-panel--flush { padding: 0; overflow: hidden; }
+.sec-card { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 14px; background: var(--surface-1, var(--panel)); transition: background 160ms ease-out, border-color 160ms ease-out; }
+.sec-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+.sec-row { padding: 14px 16px; border-bottom: 1px dashed color-mix(in srgb, var(--accent) 8%, transparent); transition: background 160ms ease-out; }
+.sec-row:last-child { border-bottom: none; }
+.sec-row:hover { background: color-mix(in srgb, var(--accent) 2%, transparent); }
+.sec-scope-header { padding: 10px 14px; border-bottom: 1px solid var(--line-soft); background: var(--surface-1, var(--panel)); display: flex; align-items: center; gap: 10px; }
+
+/* ── Observability hub — Analytics/Usage/Health/Artifacts/Logs/Compression
+   reuse v2's page-*.jsx directly via page-observability.jsx, so they need
+   the same .ob-* classes as v2 index.html. ── */
+.ob-console { border: 1px solid var(--line-soft); border-radius: var(--radius-md); overflow: hidden; background: var(--surface-1, var(--panel)); }
+.ob-console-head { padding: 10px 14px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; justify-content: space-between; }
+.ob-console-body { background: color-mix(in srgb, var(--bg-0) 45%, transparent); padding: 10px 14px; max-height: 560px; overflow: auto; }
+.ob-row { padding: 10px 8px; cursor: pointer; border-radius: 2px; transition: background 140ms ease-out; }
+.ob-row:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+.ob-sub-row { background: color-mix(in srgb, var(--text) 3%, transparent); }
+.ob-active-row { background: color-mix(in srgb, var(--accent) 5%, transparent); border-left: 2px solid var(--accent); }
+.ob-preview-box { background: color-mix(in srgb, var(--bg-0) 30%, transparent); border: 1px solid var(--line-soft); border-radius: 2px; }
+
+/* ── Settings hub — page-settings.jsx (v2/v3) is reused directly by the
+   Live .env / Routing / Spawn / Sub-Agents / Memory / Dream / Providers /
+   MCP / Exec / Dashboard tabs; v4's own page-settings.jsx (Themes tab) also
+   needs the same .se-* classes. ── */
+.se-panel { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 18px; background: var(--surface-1, var(--panel)); }
+.se-well { background: color-mix(in srgb, var(--bg-0) 45%, transparent); border-radius: 2px; }
+.se-banner-danger { background: color-mix(in srgb, var(--danger) 10%, transparent); border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent); border-radius: 4px; }
 
 /* ── Chat layout ───────────────────────────────────────────────────────────── */
 .chat-layout {
@@ -1448,6 +1536,12 @@ input.nc-input::placeholder { color: var(--text-tertiary); }
   .split-view { flex-direction: column; }
   .split-sidebar { width: 100%; max-width: none; max-height: 40vh; }
   .split-main { min-height: 50vh; }
+  /* Notes: below this width only one pane shows at a time (List/Note
+     toggle) instead of forcing a scroll past the whole list to reach
+     the viewer. Scoped to .notes-list/.notes-editor so Memory's shared
+     .split-view usage is unaffected. */
+  .nt-mobile-tabs { display: flex !important; }
+  .nt-mobile-hide { display: none !important; }
   .canvas-grid { grid-template-columns: 1fr; }
   .health-strip { flex-wrap: wrap; }
   .health-tile { flex: 1 1 40%; border-right: none; border-bottom: 1px solid var(--border-subtle); }

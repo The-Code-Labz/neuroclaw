@@ -124,9 +124,9 @@ const Providers = () => {
         <button className="nc-btn" onClick={() => window.NC_LIVE.refresh()}><Icon name="refresh" size={12}/> Refresh All</button>
       </>}/>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 12, marginBottom: 16 }}>
+      <div className="cn-grid">
         {displayProviders.map(p => (
-          <div key={p.id} className="nc-panel glow tilt" style={{ padding: 14, opacity: p.soon ? 0.55 : 1 }}>
+          <div key={p.id} className="cn-card" style={{ opacity: p.soon ? 0.55 : 1 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <span className={`dot ${p.status === 'online' ? 'green' : p.status === 'warn' ? 'amber' : 'muted'} ${p.status === 'online' ? 'pulse' : ''}`}/>

@@ -73,9 +73,8 @@ const Artifacts = () => {
               const active = sel && sel.session === e.session && sel.agent === e.agent;
               return (
                 <div key={`${e.session}/${e.agent}`} onClick={() => openWorkspace(e)}
-                     style={{ padding: '6px 8px', marginBottom: 4, cursor: 'pointer', borderRadius: 2,
-                              borderLeft: `2px solid ${active ? 'var(--accent)' : 'transparent'}`,
-                              background: active ? 'rgba(255,255,255,0.04)' : 'transparent' }}>
+                     className={active ? 'ob-row ob-active-row' : 'ob-row'}
+                     style={{ marginBottom: 2 }}>
                   <div className="mono" style={{ fontSize: 11, color: 'var(--text)' }}>{e.agent}</div>
                   <div className="mono muted" style={{ fontSize: 9 }}>
                     {prettySession(e.session)} · {e.fileCount} file{e.fileCount === 1 ? '' : 's'} · {ago(e.mtime)}
@@ -99,8 +98,8 @@ const Artifacts = () => {
                   const active = preview && preview.file.relPath === f.relPath;
                   return (
                     <div key={f.relPath} onClick={() => openFile(f)}
-                         style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 6px', cursor: 'pointer', borderRadius: 2,
-                                  background: active ? 'rgba(255,255,255,0.05)' : 'transparent', borderBottom: '1px solid var(--line-soft)' }}>
+                         className={active ? 'ob-row ob-active-row' : 'ob-row'}
+                         style={{ display: 'flex', alignItems: 'center', gap: 6, borderBottom: '1px solid var(--line-soft)' }}>
                       <span style={{ fontSize: 12 }}>{kindIcon(f.kind)}</span>
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.relPath}</div>
@@ -119,7 +118,7 @@ const Artifacts = () => {
                   </div>
                   {preview.file.kind === 'image' && (
                     <img src={rawUrl(preview.file)} alt={preview.file.name}
-                         style={{ maxWidth: '100%', border: '1px solid var(--line-soft)', borderRadius: 2, background: '#0008' }}/>
+                         className="ob-preview-box" style={{ maxWidth: '100%' }}/>
                   )}
                   {preview.file.kind === 'video' && (
                     <video src={rawUrl(preview.file)} controls style={{ maxWidth: '100%', borderRadius: 2 }}/>
@@ -135,7 +134,7 @@ const Artifacts = () => {
                       ? <div className="mono muted" style={{ fontSize: 11 }}>Loading…</div>
                       : <>
                           {preview.data.truncated && <div className="mono" style={{ fontSize: 9, color: 'var(--amber)', marginBottom: 4 }}>⚠ truncated to 1 MB</div>}
-                          <pre className="mono" style={{ fontSize: 11, whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 480, overflowY: 'auto', margin: 0, padding: 8, background: 'rgba(0,0,0,0.3)', border: '1px solid var(--line-soft)', borderRadius: 2 }}>{preview.data.content}</pre>
+                          <pre className="mono ob-preview-box" style={{ fontSize: 11, whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 480, overflowY: 'auto', margin: 0, padding: 8 }}>{preview.data.content}</pre>
                         </>
                   )}
                   {preview.file.kind === 'binary' && (

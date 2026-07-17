@@ -166,7 +166,7 @@ const SpawnTab = () => {
                 <span className="dot green" style={{ flexShrink: 0 }}/>
                 <span className="mono" style={{ fontSize: 12, color: 'var(--accent-2)', flex: 1 }}>{a.name}</span>
                 <span className="tag" style={{ fontSize: 9 }}>{a.role}</span>
-                <button className="nc-btn" style={{ fontSize: 10, padding: '3px 8px', color: 'var(--danger)', borderColor: 'rgba(251,59,95,0.4)' }}
+                <button className="nc-btn" style={{ fontSize: 10, padding: '3px 8px', color: 'var(--danger)', borderColor: 'color-mix(in srgb, var(--danger) 40%, transparent)' }}
                   onClick={() => toggleExempt(a, false)}>Remove</button>
               </div>
             ))}
@@ -336,7 +336,7 @@ const EnvEditorTab = () => {
   return (
     <>
       {err && (
-        <div className="mono" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10, padding: '8px 12px', background: 'rgba(251,59,95,0.1)', border: '1px solid rgba(251,59,95,0.3)', borderRadius: 4 }}>
+        <div className="mono se-banner-danger" style={{ color: 'var(--danger)', fontSize: 11, marginBottom: 10, padding: '8px 12px' }}>
           // error: {err}
         </div>
       )}
@@ -386,7 +386,7 @@ const EnvEditorTab = () => {
                 padding: '10px 0', 
                 borderBottom: '1px dashed color-mix(in srgb, var(--accent) 6%, transparent)',
                 alignItems: 'center',
-                background: isModified ? 'rgba(250,204,21,0.03)' : 'transparent'
+                background: isModified ? 'color-mix(in srgb, var(--amber) 4%, transparent)' : 'transparent'
               }}>
                 {/* Key + description */}
                 <div>
@@ -412,10 +412,9 @@ const EnvEditorTab = () => {
                     />
                   ) : (
                     <code 
-                      className="mono" 
+                      className="mono se-well" 
                       onClick={() => setEditingKey(v.key)}
                       style={{ 
-                        background: 'rgba(2,6,23,0.7)', 
                         border: `1px solid ${isModified ? 'var(--amber)' : 'var(--line)'}`, 
                         padding: '6px 10px', 
                         fontSize: 11, 
@@ -609,7 +608,7 @@ const ThemesTab = () => {
 
   return (
     <>
-      <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
+      <div className="se-panel" style={{ marginBottom: 16 }}>
         <div className="label-tiny neonc" style={{ marginBottom: 12 }}>Theme</div>
         {groups.map(g => (
           <div key={g.mode} style={{ marginBottom: 14 }}>
@@ -647,7 +646,7 @@ const ThemesTab = () => {
         </div>
       </div>
 
-      <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
+      <div className="se-panel" style={{ marginBottom: 16 }}>
         <div className="label-tiny neonc" style={{ marginBottom: 4 }}>Layout</div>
         <div className="mono muted" style={{ fontSize: 10, marginBottom: 12 }}>
           Density &amp; structure — independent of color. Pair any palette with any layout.
@@ -681,7 +680,7 @@ const ThemesTab = () => {
         </div>
       </div>
 
-      <div className="nc-panel glow" style={{ padding: 18, marginBottom: 16 }}>
+      <div className="se-panel" style={{ marginBottom: 16 }}>
         <div className="label-tiny neonc" style={{ marginBottom: 4 }}>Design</div>
         <div className="mono muted" style={{ fontSize: 10, marginBottom: 12 }}>
           Component shape &amp; personality — corner radius and button typography. Independent of color and density; changes the entire dashboard's look.
@@ -952,7 +951,7 @@ const SubAgentsTab = () => {
       ))}
 
       {!anyEnabled && (
-        <div className="mono" style={{ fontSize: 10, color: 'var(--danger)', marginTop: 14, padding: '8px 12px', background: 'rgba(251,59,95,0.1)', border: '1px solid rgba(251,59,95,0.3)', borderRadius: 4 }}>
+        <div className="mono se-banner-danger" style={{ fontSize: 10, color: 'var(--danger)', marginTop: 14, padding: '8px 12px' }}>
           ⚠ no sub-agent provider is enabled — every run_subtask call will fail. Enable at least one family above.
         </div>
       )}
@@ -1447,7 +1446,7 @@ const Settings = () => {
         ))}
       </div>
 
-      <div className="nc-panel glow" style={{ padding: 18 }}>
+      <div className="se-panel">
         {tab === 'Themes'     && <ThemesTab/>}
         {tab === 'Routing'    && <RoutingTab/>}
         {tab === 'Spawn'      && <SpawnTab/>}

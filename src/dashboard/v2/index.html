@@ -258,21 +258,6 @@
     color: var(--muted);
   }
 
-  /* Version switcher (v3 ↔ v4) — quiet dev affordance, not primary chrome */
-  .nc-btn.version-switch {
-    background: transparent;
-    border-color: transparent;
-    color: var(--muted);
-    text-decoration: none;
-    padding: 4px 6px;
-  }
-  .nc-btn.version-switch:hover {
-    background: color-mix(in srgb, var(--text) 5%, transparent);
-    color: var(--text-soft);
-    box-shadow: none;
-  }
-  .nc-btn.version-switch .mono { letter-spacing: 0.08em; }
-
   /* Holographic outline */
   .holo {
     position: relative;
@@ -1599,7 +1584,20 @@
      — active note gets a quiet accent border, pinned gets a left
      accent-2 rail. Detail pane is a flush panel, icon-only actions.
      ============================================================ */
+  /* Bug fix: .nt-split previously had NO rule at all — list/viewer stacked
+     as plain blocks at every width, forcing a scroll past the whole list
+     to reach the viewer. Give it the real 300px + 1fr split. */
+  .nt-split { display: grid; grid-template-columns: 300px 1fr; gap: 20px; align-items: start; }
   .nt-list { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); align-content: start; }
+  /* Below the collapse breakpoint, only one pane shows at a time — a
+     toggle switches between them instead of forcing a long scroll. */
+  @media (max-width: 900px) {
+    .nt-split { grid-template-columns: 1fr; }
+    .nt-mobile-tabs { display: flex !important; }
+    .nt-mobile-hide { display: none !important; }
+  }
+  .nt-mobile-tabs { display: none; gap: 6px; margin-bottom: 12px; }
+  .nt-mobile-tabs button { flex: 1; }
   .nt-card {
     border: 1px solid var(--line-soft);
     border-radius: var(--radius-panel, 6px);
@@ -1620,6 +1618,133 @@
   .nt-toolbar-btn:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); border-color: var(--line); }
   .nt-toolbar-btn.is-danger:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line-soft)); }
   .nt-toolbar-btn.is-active { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 45%, var(--line-soft)); }
+
+  /* ============================================================
+     CONNECT — "Calm Instrument"
+     Shared toolbar/card/panel/row vocabulary for Providers · MCP ·
+     Skills · Channels · Composio · Machines. No per-card glow/tilt —
+     matches Agents/Mission Control/Studio/Memory language.
+     ============================================================ */
+  .cn-toolbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; margin-bottom: 16px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+  }
+  .cn-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-bottom: 16px; }
+  .cn-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 14px;
+    background: var(--panel);
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .cn-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+  .cn-panel {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 16px;
+    background: var(--panel);
+  }
+  .cn-panel--flush { padding: 0; overflow: hidden; }
+  .cn-row {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 14px;
+    margin-bottom: 10px;
+    background: var(--panel);
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .cn-row:hover { background: color-mix(in srgb, var(--accent) 2%, transparent); }
+  .cn-row.is-disabled { opacity: 0.55; }
+
+  /* ============================================================
+     SECURITY — "Calm Instrument"
+     Shared panel/card/row vocabulary for Sentinel · Approvals ·
+     Secrets. No per-card glow/tilt — matches Agents/Mission Control/
+     Studio/Memory/Connect language.
+     ============================================================ */
+  .sec-panel {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 16px;
+    background: var(--panel);
+  }
+  .sec-panel--flush { padding: 0; overflow: hidden; }
+  .sec-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 14px;
+    background: var(--panel);
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .sec-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+  .sec-row {
+    padding: 14px 16px;
+    border-bottom: 1px dashed color-mix(in srgb, var(--accent) 8%, transparent);
+    transition: background 160ms ease-out;
+  }
+  .sec-row:last-child { border-bottom: none; }
+  .sec-row:hover { background: color-mix(in srgb, var(--accent) 2%, transparent); }
+  .sec-scope-header {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line-soft);
+    background: var(--panel);
+    display: flex; align-items: center; gap: 10px;
+  }
+
+  /* ============================================================
+     OBSERVABILITY — "Calm Instrument"
+     Shared panel/console/row vocabulary for Analytics · Usage ·
+     Health · Artifacts · Logs · Compression. Logs' terminal loses
+     its glow + scan-line (matches every other tab's console/table
+     surfaces); provider/error rows lose their JS onMouseOver hacks
+     and hardcoded rgba(0,0,0,...) backgrounds in favor of CSS hover
+     + theme tokens.
+     ============================================================ */
+  .ob-console {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    overflow: hidden;
+    background: var(--panel);
+  }
+  .ob-console-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .ob-console-body {
+    background: color-mix(in srgb, var(--bg-0) 45%, transparent);
+    padding: 10px 14px; max-height: 560px; overflow: auto;
+  }
+  .ob-row {
+    padding: 10px 8px; cursor: pointer; border-radius: 2px;
+    transition: background 140ms ease-out;
+  }
+  .ob-row:hover { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+  .ob-sub-row { background: color-mix(in srgb, var(--text) 3%, transparent); }
+  .ob-active-row { background: color-mix(in srgb, var(--accent) 5%, transparent); border-left: 2px solid var(--accent); }
+  .ob-preview-box {
+    background: color-mix(in srgb, var(--bg-0) 30%, transparent);
+    border: 1px solid var(--line-soft); border-radius: 2px;
+  }
+
+  /* ============================================================
+     SETTINGS — Calm Instrument pass
+     ============================================================ */
+  .se-panel {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 18px;
+    background: var(--panel);
+  }
+  .se-well {
+    background: color-mix(in srgb, var(--bg-0) 45%, transparent);
+    border-radius: 2px;
+  }
+  .se-banner-danger {
+    background: color-mix(in srgb, var(--danger) 10%, transparent);
+    border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+    border-radius: 4px;
+  }
 
   /* Stat card mobile scaling */
   .stat-card {
