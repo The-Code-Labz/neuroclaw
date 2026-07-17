@@ -11,6 +11,7 @@ import './page-imagegen.jsx';
 import './page-videogen.jsx';
 import './page-musicgen.jsx';
 import './page-gamestudio.jsx';
+import './page-webappstudio.jsx';
 import './page-editor.jsx';
 import './page-photopea.jsx';
 import './page-gallery.jsx';
@@ -28,6 +29,7 @@ const Studio = () => (
     { id: 'videogen',    label: 'Video',       render: () => <VideoGen/> },
     { id: 'musicgen',    label: 'Music',       render: () => <MusicGen/> },
     { id: 'gamestudio',  label: 'Games',       render: () => <GameStudio/> },
+    { id: 'webappstudio',label: 'WebApps',     render: () => <WebAppStudio/> },
     { id: 'editor',      label: 'Editor',      render: () => <ImageEditor/> },
     { id: 'photopea',    label: 'Photopea',    render: () => <Photopea/> },
     { id: 'gallery',     label: 'Gallery',     render: () => <Gallery/> },

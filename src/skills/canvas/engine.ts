@@ -37,28 +37,54 @@ import type {
  * Canvas is "Asia's design studio" but runs as a standalone engine (not an
  * agent), so it does not inherit Asia's model automatically — this bridges it.
  */
-function canvasModel(): string {
-  if (process.env.CANVAS_MODEL) return process.env.CANVAS_MODEL;
+/**
+ * Resolve the model, evaluated per-call. When `agentName` is given (WebApp
+ * Studio — the user picked a specific builder agent), that agent's model wins
+ * so the choice is authoritative. Otherwise: CANVAS_MODEL env > the 'Asia'
+ * design agent > VOIDAI_MODEL.
+ */
+function canvasModel(agentName?: string): string {
   try {
-    // Lazy require — db.ts participates in import cycles (see logger.ts).
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { getAgentByName } = require('../../db') as typeof import('../../db');
+    if (agentName) {
+      const picked = getAgentByName(agentName);
+      if (picked?.model) return picked.model;   // explicit per-call choice wins
+    }
+    if (process.env.CANVAS_MODEL) return process.env.CANVAS_MODEL;
     const asia = getAgentByName('Asia');
     if (asia?.model) return asia.model;
   } catch { /* DB not ready / unavailable — fall through to default */ }
+  if (process.env.CANVAS_MODEL) return process.env.CANVAS_MODEL;
   return config.voidai.model || 'gpt-4o-mini';
 }
 
-function canvasProvider(): string {
-  if (process.env.CANVAS_PROVIDER) return process.env.CANVAS_PROVIDER;
+function canvasProvider(agentName?: string): string {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { getAgentByName } = require('../../db') as typeof import('../../db');
+    if (agentName) {
+      const picked = getAgentByName(agentName);
+      if (picked?.provider) return picked.provider;   // explicit per-call choice wins
+    }
+    if (process.env.CANVAS_PROVIDER) return process.env.CANVAS_PROVIDER;
     const asia = getAgentByName('Asia');
     if (asia?.provider) return asia.provider;
   } catch { /* fall through */ }
+  if (process.env.CANVAS_PROVIDER) return process.env.CANVAS_PROVIDER;
   return 'voidai';
 }
+
+/**
+ * WebApp Studio default lane — a known-good NON-reasoning code/HTML model, used
+ * when the user hasn't picked a specific builder agent. Deliberately NOT the
+ * Asia design agent: MiniMax-M3 (Asia's model) is a general reasoning model that
+ * burns its budget on hidden reasoning and emits an empty stub for a full app.
+ * OpenRouter gemini-flash is fast, cheap, and reliably emits complete HTML.
+ * Override via WEBAPP_PROVIDER / WEBAPP_MODEL.
+ */
+function webappDefaultProvider(): string { return process.env.WEBAPP_PROVIDER || 'openrouter'; }
+function webappDefaultModel(): string    { return process.env.WEBAPP_MODEL    || 'google/gemini-2.5-flash-lite'; }
 
 /**
  * Provider-aware STREAMING text completion. Mirrors the resolveProviderClient()
@@ -69,10 +95,15 @@ function canvasProvider(): string {
  */
 async function* streamModelText(
   messages: Array<{ role: 'system' | 'user'; content: string }>,
-  opts: { temperature?: number; max_tokens?: number } = {},
+  opts: {
+    temperature?: number; max_tokens?: number; agentName?: string;
+    /** Explicit provider/model override — bypasses agent/Asia resolution.
+     *  Used by the WebApp default lane to force a known-good code model. */
+    provider?: string; model?: string;
+  } = {},
 ): AsyncIterable<string> {
-  const model    = canvasModel();
-  const provider = canvasProvider();
+  const model    = opts.model    ?? canvasModel(opts.agentName);
+  const provider = opts.provider ?? canvasProvider(opts.agentName);
 
   if (provider === 'antigravity' || model.startsWith('antigravity/')) {
     const systemMsg = messages.find(m => m.role === 'system')?.content;
@@ -103,9 +134,14 @@ async function* streamModelText(
     kimi:       getSubAgentKimiClient,
   };
   const client = (clientMap[provider] ?? getClient)();
+  // Reasoning models (Kimi kimi-for-coding, o-series, *-thinking) reject any
+  // sampling override — they ONLY accept temperature:1. WebApp Studio lets the
+  // user pick any agent, so a Kimi builder (e.g. Jarvis) would 400 on our 0.7.
+  // Force 1 for those so the picked agent works instead of hard-failing.
+  const isReasoning = provider === 'kimi' || /kimi-for-coding|thinking|reason|^o[0-9]/i.test(model);
   const stream = await client.chat.completions.create({
     model,
-    temperature: opts.temperature ?? 0.65,
+    temperature: isReasoning ? 1 : (opts.temperature ?? 0.65),
     max_tokens:  opts.max_tokens  ?? 16000,
     messages,
     stream: true,
@@ -199,6 +235,33 @@ function gameSystemPromptFor(brief: DesignBrief): string {
     '',
     `Game to build: ${brief.brief}`,
     'Build the complete, playable game now. Return only the HTML document.',
+  ].filter(Boolean).join('\n');
+}
+
+/**
+ * WebApp Studio system prompt — produces ONE self-contained, genuinely
+ * functional modern web app as a single HTML document (a "lovable/bolt"-style
+ * output). Tuned for the relaxed-CSP sandboxed preview (`/webapp/.../file`):
+ * external CDN scripts (React, Tailwind) and https `fetch` to PUBLIC APIs are
+ * allowed, but the iframe has NO same-origin — so no cookies, no localStorage,
+ * no parent access. State stays in memory.
+ */
+function webAppSystemPromptFor(brief: DesignBrief): string {
+  return [
+    'You are a senior full-stack product engineer. You build complete, polished, genuinely FUNCTIONAL modern web apps as a single self-contained HTML document.',
+    '',
+    'Constraints (non-negotiable):',
+    '- Output ONE complete HTML document. <!doctype html> through </html>. No surrounding markdown, no commentary, no code fences.',
+    '- Build a REAL interactive app, not a static mockup: real state, multiple views/routes (client-side), working forms, and meaningful interactivity.',
+    '- Use React 18 + Babel Standalone from a CDN for the UI, and Tailwind via the Play CDN for styling. Load them with <script src> from these EXACT hosts only: https://unpkg.com, https://cdn.jsdelivr.net, https://esm.sh, https://cdn.tailwindcss.com. Write your app code in a <script type="text/babel"> block. (Plain vanilla JS is also acceptable if simpler.)',
+    '- The app runs inside a sandboxed iframe with `sandbox="allow-scripts"` and NO same-origin. Therefore: NO cookies, NO localStorage/sessionStorage, NO parent-window calls. Keep ALL app state in React state / in-memory JS — session-only is fine. Seed realistic demo data in-memory so the app is immediately usable.',
+    '- Networking: you MAY fetch() from PUBLIC, keyless, CORS-enabled HTTPS APIs (e.g. open data APIs). Do NOT assume any private/authenticated backend exists — if the app needs data, seed it in memory. Never reference our own origin or any secret.',
+    '- Responsive and accessible: mobile-friendly layout, semantic HTML, WCAG AA contrast, keyboard-usable controls.',
+    '- Polished, production-quality UI: real spacing rhythm, cohesive palette, thoughtful empty/loading/error states. Make it feel shippable.',
+    '- Fully self-starting: the app mounts and is usable on load with no setup.',
+    '',
+    `App to build: ${brief.brief}`,
+    'Build the complete, working web app now. Return only the HTML document.',
   ].filter(Boolean).join('\n');
 }
 
@@ -349,6 +412,12 @@ export interface GenerateOpts {
   autoDirection?: boolean;
 }
 
+/** True for modes that produce a single self-contained artifact and skip the
+ *  design-critique pass (which scores brand-fit/emotion — meaningless here). */
+function skipsCritique(brief: DesignBrief): boolean {
+  return brief.kind === 'game' || brief.kind === 'webapp';
+}
+
 export async function* generate(
   brief: DesignBrief,
   opts: GenerateOpts = {},
@@ -382,7 +451,7 @@ export async function* generate(
 
   yield {
     type:    'tool.call',
-    payload: { name: 'llm.complete', args: { direction: direction.id, model: canvasModel() } },
+    payload: { name: 'llm.complete', args: { direction: direction.id, model: canvasModel(brief.agentName) } },
   };
 
   // Phase 4: actually generate — stream tokens so the UI shows live progress
@@ -390,17 +459,32 @@ export async function* generate(
   // event; the client renders a live char + elapsed meter from these.
   let html = '';
   const t0 = Date.now();
-  logger.info(`canvas/generate: llm.complete start — model=${canvasModel()}`);
-  const isGame = brief.kind === 'game';
+  const isGame   = brief.kind === 'game';
+  const isWebApp = brief.kind === 'webapp';
+  // WebApp with no agent picked → reliable default code model (not Asia).
+  const useWebAppDefault = isWebApp && !brief.agentName;
+  const effModel = useWebAppDefault ? webappDefaultModel() : canvasModel(brief.agentName);
+  logger.info(`canvas/generate: llm.complete start — model=${effModel}${isWebApp ? ` · agent=${brief.agentName || 'default'}` : ''}`);
   try {
-    const sys = isGame ? gameSystemPromptFor(brief) : systemPromptFor(brief, direction);
+    const sys = isWebApp ? webAppSystemPromptFor(brief)
+              : isGame   ? gameSystemPromptFor(brief)
+              :            systemPromptFor(brief, direction);
+    const userMsg = isWebApp ? 'Build the web app now. Return only the HTML document.'
+                  : isGame   ? 'Build the game now. Return only the HTML document.'
+                  :            'Design now. Return only the HTML document.';
     let raw = '';
     for await (const delta of streamModelText(
       [
         { role: 'system', content: sys },
-        { role: 'user',   content: isGame ? 'Build the game now. Return only the HTML document.' : 'Design now. Return only the HTML document.' },
+        { role: 'user',   content: userMsg },
       ],
-      { temperature: isGame ? 0.7 : 0.65, max_tokens: isGame ? 32000 : 16000 },
+      {
+        temperature: isGame || isWebApp ? 0.7 : 0.65,
+        max_tokens:  isGame || isWebApp ? 32000 : 16000,
+        agentName:   brief.agentName,
+        provider:    useWebAppDefault ? webappDefaultProvider() : undefined,
+        model:       useWebAppDefault ? webappDefaultModel()    : undefined,
+      },
     )) {
       raw += delta;
       yield { type: 'chunk', payload: { text: delta } };
@@ -416,8 +500,8 @@ export async function* generate(
   // Reject stub/empty output (the "blank page with ..." failure) — fail loudly
   // rather than persist a blank artifact the iframe renders as a white page.
   if (looksLikeStub(html)) {
-    logger.warn(`canvas/generate: stub artifact rejected — ${html.length} chars · model=${canvasModel()}`);
-    yield { type: 'error', payload: { message: `Model "${canvasModel()}" returned an empty/stub artifact (${html.length} chars). This usually means a reasoning model consumed its token budget — set CANVAS_MODEL to a non-reasoning HTML generator (e.g. google/gemini-3.5-flash).` } };
+    logger.warn(`canvas/generate: stub artifact rejected — ${html.length} chars · model=${effModel}`);
+    yield { type: 'error', payload: { message: `Model "${effModel}" returned an empty/stub artifact (${html.length} chars). This usually means a reasoning model (e.g. MiniMax-M3) consumed its token budget on hidden reasoning — pick a non-reasoning HTML/code generator agent, or leave "Built by" on the default.` } };
     return;
   }
 
@@ -456,9 +540,9 @@ export async function* generate(
 
   // Critique is a blocking (non-streamed) call — bracket it with tool.call
   // start/end markers so the activity log + stream meter show it's alive
-  // rather than a silent 5–15s gap. Games skip it: the design critique scores
-  // brand-fit/emotion, which is meaningless for a playable game.
-  if (!isGame) {
+  // rather than a silent 5–15s gap. Games & web apps skip it: the design
+  // critique scores brand-fit/emotion, which is meaningless for those.
+  if (!skipsCritique(brief)) {
     yield { type: 'tool.call', payload: { name: 'llm.critique', args: { persona: 'asia' } } };
     const tc = Date.now();
     try {
@@ -531,13 +615,18 @@ export async function* iterate(
   yield { type: 'tool.call',     payload: { name: 'llm.iterate', args: { instruction } } };
 
   const direction = p.direction || pickDefaultDirection(p.brief);
+  const base = p.brief.kind === 'webapp' ? webAppSystemPromptFor(p.brief)
+             : p.brief.kind === 'game'   ? gameSystemPromptFor(p.brief)
+             :                             systemPromptFor(p.brief, direction);
   const sys = [
-    systemPromptFor(p.brief, direction),
+    base,
     '',
     'You are iterating on an existing artifact. Modify only what the instruction requests; keep everything else identical. Return the FULL updated HTML document.',
   ].join('\n');
 
   const t0 = Date.now();
+  const iterWebAppDefault = p.brief.kind === 'webapp' && !p.brief.agentName;
+  const iterModel = iterWebAppDefault ? webappDefaultModel() : canvasModel(p.brief.agentName);
   let html = '';
   try {
     let raw = '';
@@ -546,7 +635,13 @@ export async function* iterate(
         { role: 'system', content: sys },
         { role: 'user',   content: `Existing artifact:\n${a.content}\n\nChange request:\n${instruction}\n\nReturn the full updated HTML.` },
       ],
-      { temperature: 0.55, max_tokens: 16000 },
+      {
+        temperature: 0.55,
+        max_tokens:  p.brief.kind === 'webapp' ? 32000 : 16000,
+        agentName:   p.brief.agentName,
+        provider:    iterWebAppDefault ? webappDefaultProvider() : undefined,
+        model:       iterWebAppDefault ? webappDefaultModel()    : undefined,
+      },
     )) {
       raw += delta;
       yield { type: 'chunk', payload: { text: delta } };
@@ -558,8 +653,8 @@ export async function* iterate(
   }
 
   if (looksLikeStub(html)) {
-    logger.warn(`canvas/iterate: stub artifact rejected — ${html.length} chars · model=${canvasModel()}`);
-    yield { type: 'error', payload: { message: `Model "${canvasModel()}" returned an empty/stub artifact (${html.length} chars) — set CANVAS_MODEL to a non-reasoning HTML generator (e.g. google/gemini-3.5-flash).` } };
+    logger.warn(`canvas/iterate: stub artifact rejected — ${html.length} chars · model=${iterModel}`);
+    yield { type: 'error', payload: { message: `Model "${iterModel}" returned an empty/stub artifact (${html.length} chars) — pick a non-reasoning HTML/code generator agent, or leave "Built by" on the default.` } };
     return;
   }
 
