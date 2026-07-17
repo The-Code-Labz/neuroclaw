@@ -1,4 +1,5 @@
-import { spawn } from 'child_process';
+import { spawn, execFile } from 'child_process';
+import { promisify } from 'util';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
@@ -39,6 +40,44 @@ function buildChildEnv(
   if (sessionId !== undefined) out.NC_SESSION = sessionId;
   if (extra) for (const [k, v] of Object.entries(extra)) out[k] = v;
   return out;
+}
+
+const execFileAsync = promisify(execFile);
+
+// ── Main-checkout coordination-lock shim (spec 2026-07-17-exec-path-ncgit-autoroute) ──
+
+const NC_GIT_SHIM_DIR = path.join(config.ncGit.repoRoot, 'scripts', 'git-shim');
+
+/** Return true only when cwd is inside the guarded main checkout. Fast-path the
+ *  exact repo root; for subdirectories use git rev-parse --show-toplevel and
+ *  compare EQUALITY (never substring) so worktrees at /home/nclaw-worktrees/*
+ *  stay exempt. */
+async function isMainCheckout(cwd: string): Promise<boolean> {
+  const repoRoot = config.ncGit.repoRoot;
+  if (path.resolve(cwd) === repoRoot) return true;
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
+      timeout: 5000,
+    });
+    return stdout.trim() === repoRoot;
+  } catch {
+    return false;
+  }
+}
+
+/** If cwd is the main checkout and the lock is not disabled, prepend the git
+ *  PATH shim so every `git` invocation in the child shell routes through
+ *  scripts/nc-git.sh with a lock token. The caller's process.env.PATH is never
+ *  mutated (M3): only the per-call child-env copy is touched. */
+function maybeInjectGitShim(
+  env: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const currentPath = env.PATH ?? process.env.PATH ?? '';
+  return {
+    ...env,
+    PATH: `${NC_GIT_SHIM_DIR}${path.delimiter}${currentPath}`,
+    NC_GIT_REAL_GIT: '/usr/bin/git',
+  };
 }
 
 // ── Workspace-scoped default paths ───────────────────────────────────────────
@@ -169,6 +208,19 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   if (sub.denied.length)  secretsMeta.secrets_denied  = sub.denied;
   if (sub.missing.length) secretsMeta.secrets_missing = sub.missing;
 
+  // Phase 1: route git writes through the coordination-lock wrapper when the
+  // shell's cwd is the shared main checkout. Worktrees and non-repo paths stay
+  // unwrapped. process.env.PATH is never mutated (M3).
+  //
+  // Phase 2 (follow-up spec, required before enforce flip): interactive CLI
+  // providers (claude-interactive, antigravity via claude-tmux.ts) construct
+  // their own child env and bypass bashRun; they need an equivalent shim
+  // injection path so their main-checkout git writes also carry a token.
+  let childEnv = sub.env;
+  if (!config.ncGit.lockDisabled && await isMainCheckout(cwd)) {
+    childEnv = maybeInjectGitShim(childEnv);
+  }
+
   const limit = config.exec.outputMaxBytes;
   // Process-group-safe runner: spawns detached, resolves on 'exit' (not 'close'),
   // and kills the whole group on timeout/cleanup — so a backgrounded grandchild
@@ -176,7 +228,7 @@ export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   const res = await spawnCollect({
     command,
     cwd,
-    env:            sub.env,
+    env:            childEnv,
     timeoutMs,
     outputCapBytes: limit,
     shellArgs:      ['-lc'],
