@@ -1,0 +1,13 @@
+# reconcile-markers.txt — public security fixes that must never be regressed.
+# Format: <path-relative-to-repo-root>|<required-substring>
+# When the public repo lands a NEW security fix, add a line here so the sanitize
+# gate keeps protecting it even if private hasn't caught up yet (it will abort
+# instead of silently reverting the fix).
+
+#
+# (empty — no real publish has happened yet, so there is no public-only fix to
+# protect. The two example entries formerly here (src/auth/login.ts,
+# src/skills/nanobanana-image.md) referenced files that never existed in this
+# tree and were removed as dead/misleading — the guard was silently no-op'ing
+# on both. Add real entries here the first time a genuine public-only security
+# fix needs to survive future sanitized publishes.)

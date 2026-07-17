@@ -1,0 +1,61 @@
+# allowlist.txt — the ONLY top-level entries permitted into the public snapshot.
+# PRIMARY defense (fail-closed): sanitize.sh strips anything not listed here.
+# Add an entry ONLY after a human has reviewed that path for private content.
+# One entry per line (top-level name, exactly as it appears at repo root).
+#
+# Reviewed 2026-07-15 against the real private tree. Entries NOT listed here
+# (pydantic-agents, packages, .gemini, huashu-design, infra, integrations,
+# scripts, skills, .planning) are intentionally EXCLUDED pending per-path
+# human review — see docs/design/sanitized-public-release/README.md.
+# (sql/supabase were promoted to allowlisted below on 2026-07-15 after
+# review — this note updated 2026-07-16 to stop saying otherwise.)
+#
+# HARD BACKSTOP: .gemini, scripts, pydantic-agents, packages, huashu-design,
+# infra, integrations, skills, secrets, credentials, .planning can never
+# leak via a mis-edit here alone — see .github/never-allow.txt, which
+# sanitize.sh enforces unconditionally after this file is read.
+
+# --- product source (the point of the open-source release) ---
+src
+
+# --- docs & tests (scrub pass still required before first publish) ---
+docs
+tests
+
+# --- top-level product/config files safe for public ---
+README.md
+CHANGELOG.md
+CONTRIBUTING.md
+LICENSE
+VERSION
+package.json
+package-lock.json
+tsconfig.json
+typedoc.json
+.gitignore
+.npmrc
+.env.example
+
+# --- CI the public repo needs (review workflows for internal hosts first) ---
+.github
+
+# --- install / update / deploy scripts end-users need (reviewed 2026-07-15:
+#     gate-scanned 0 secrets, grepped 0 internal-host/NetBird refs) ---
+setup.sh
+update.sh
+bin
+
+# --- database schema the product needs (gate-scanned 0 secrets 2026-07-15) ---
+sql
+supabase
+
+# --- NOT YET ALLOWLISTED (excluded until reviewed) ---
+# .planning            -> internal specs, may carry internal detail
+# CLAUDE.md            -> internal agent operating instructions (HELD: user decision pending)
+# scripts              -> 48-file dev/ops mix; needs per-file pass before wholesale include
+# docker-start-all.sh  -> REVERSED 2026-07-15: was PROMOTE (0 secrets, 0 host-ref
+#     grep hits), but content review shows it hardcodes THIS deployment's
+#     topology (/home/pydantic-compose absolute path, exact port map 7100-7113/
+#     7107/7205-7207, pa-/nc- container naming) — operationally private even
+#     though not a credential. Also: the public repo has previously and
+#     deliberately not carried this file. Denylisted explicitly; see denylist.txt.

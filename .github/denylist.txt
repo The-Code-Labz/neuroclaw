@@ -1,0 +1,76 @@
+# denylist.txt — SECOND-LAYER strip, applied INSIDE allowlisted dirs.
+# NOTE: as of the 2026-07-15 real-tree audit, the PRIMARY defense is now an
+# ALLOWLIST gate in sanitize.sh (fail-closed on any unreviewed top-level path).
+# This denylist is defense-in-depth: it catches secret/key material that slips
+# into an otherwise-allowlisted directory (e.g. a stray .pem committed to src/).
+# One path/glob per line, relative to repo root. Lines starting with # are comments.
+
+# --- confirmed-private top-level dirs (belt-and-suspenders; the allowlist
+#     already excludes anything not explicitly reviewed, but list the known
+#     private ones explicitly so intent is documented) ---
+pydantic-agents/
+packages/pi-pack/
+.gemini/
+huashu-design/
+infra/
+integrations/
+skills/
+secrets/
+credentials/
+
+# --- REVERSED 2026-07-15 (gitleaks-gate review): promoted to allowlist earlier
+#     the same day on "0 secrets, 0 host refs" grounds, but it hardcodes THIS
+#     deployment's private topology (/home/pydantic-compose absolute path,
+#     exact port map, pa-/nc- container naming) and the public repo has
+#     previously and deliberately not shipped it. Not a credential leak, but an
+#     operational-topology one — exclude. ---
+docker-start-all.sh
+
+# --- SELF-EXPOSURE GUARD (2026-07-15): .github/ is allowlisted wholesale so
+#     the product's real CI (release.yml, ci.yml) reaches public. But the
+#     publish pipeline's OWN machinery now also lives under .github/ in the
+#     private-backup repo — if it ever landed on private main and got swept
+#     into a sanitized snapshot, it would leak our publish plumbing AND the
+#     names of the two repo secrets it depends on into the public repo. These
+#     six exact paths must never survive sanitize.sh, no matter what. ---
+.github/workflows/publish-sanitized.yml
+.github/scripts/sanitize.sh
+.github/gitleaks.toml
+.github/allowlist.txt
+.github/denylist.txt
+.github/reconcile-markers.txt
+
+# --- internal-only docs subdirs (2026-07-15 gate audit: 6/7 gitleaks findings
+#     lived here — these are INTERNAL planning/design docs, not public product
+#     docs. They also carry internal architecture detail beyond the placeholder
+#     fixtures, incl. this pipeline's own design describing the private repo
+#     layout. `docs/` is allowlisted wholesale (top-level), so exclude the
+#     internal subtrees here. KEEP docs/wiki (user docs), docs/api (typedoc),
+#     docs/ops (public update runbook). ---
+docs/design/
+docs/superpowers/
+docs/reports/
+docs/specs/
+
+# --- secret/env patterns (recursive; KEEP the .env.example template) ---
+.env
+.env.local
+.env.*
+!.env.example
+!.env.sample
+
+# --- key/cert material (recursive; glob-bug fixed in sanitize.sh: uses
+#     `find -name`, NOT `find -path`, because find treats ** literally) ---
+*.pem
+*.key
+*_rsa
+*_ecdsa
+*_ed25519
+*.p12
+*.pfx
+
+# --- REMOVED legacy entries (were silent no-ops) ---
+# packages/pydantic-agents   -> WRONG PATH: real dir is pydantic-agents/ at root
+# packages/private-internal  -> never existed
+# infra/private-only/        -> never existed (whole infra/ now stripped above)
+# **/*.key etc.              -> find -path can't match **, replaced with -name globs

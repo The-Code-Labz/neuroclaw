@@ -4,5 +4,10 @@
 # gate keeps protecting it even if private hasn't caught up yet (it will abort
 # instead of silently reverting the fix).
 
-src/auth/login.ts|issueSessionCookie
-src/skills/nanobanana-image.md|NANOBANANA_API_KEY
+#
+# (empty — no real publish has happened yet, so there is no public-only fix to
+# protect. The two example entries formerly here (src/auth/login.ts,
+# src/skills/nanobanana-image.md) referenced files that never existed in this
+# tree and were removed as dead/misleading — the guard was silently no-op'ing
+# on both. Add real entries here the first time a genuine public-only security
+# fix needs to survive future sanitized publishes.)

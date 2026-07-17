@@ -1,0 +1,226 @@
+name: Publish Sanitized Snapshot (private → public)
+
+# DESIGN NOTE: this workflow lives in the PRIVATE repo
+# (The-Code-Labz/neuroclaw-private-backup). It never runs against the
+# public repo directly — it only ever pushes a bot branch + opens a PR
+# there. Nothing merges to public main without human review.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "If true, run the full gate but skip the final push/PR"
+        type: boolean
+        default: false
+  # Optional: uncomment to auto-run on a schedule instead of manual trigger
+  # schedule:
+  #   - cron: "0 6 * * 1"   # weekly, Monday 06:00 UTC
+
+permissions:
+  contents: read   # this job never needs write on the PRIVATE repo
+
+concurrency:
+  group: publish-sanitized
+  cancel-in-progress: false   # never cancel a gate mid-scan
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout private source (full depth not required — HEAD only)
+        uses: actions/checkout@v4
+        with:
+          repository: The-Code-Labz/neuroclaw-private-backup
+          token: ${{ secrets.PRIVATE_REPO_READ_TOKEN }}
+          path: private-src
+          fetch-depth: 1        # working tree only — history intentionally NOT fetched
+
+      - name: Checkout public baseline (for reconciliation reference)
+        uses: actions/checkout@v4
+        with:
+          repository: The-Code-Labz/neuroclaw
+          path: public-baseline
+          fetch-depth: 1
+          ref: main
+
+      - name: Run sanitize script
+        id: sanitize
+        run: |
+          chmod +x private-src/.github/scripts/sanitize.sh
+          export PUBLIC_REF_DIR="${GITHUB_WORKSPACE}/public-baseline"
+          private-src/.github/scripts/sanitize.sh \
+            "${GITHUB_WORKSPACE}/private-src" \
+            "${GITHUB_WORKSPACE}/sanitized-out"
+        # Non-zero exit here (denylist error or reconciliation failure) hard-fails the job.
+        # No later step runs; nothing is published. See sanitize.sh exit codes:
+        #   3 = reconciliation failure (would regress a public security fix)
+
+      - name: Install gitleaks CLI (pinned, checksum-verified)
+        id: install-gitleaks
+        env:
+          GITLEAKS_VERSION: "8.24.3"
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -sSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          sha256sum --ignore-missing -c "gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          tar -xzf "gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      # HARD GATE — replaces gitleaks/gitleaks-action@v2. That action only ever
+      # runs `gitleaks detect` in GIT-HISTORY mode; it has no `path` input (the
+      # `path:` we used to pass was silently ignored — see the 2026-07-15 dry-run
+      # failure log: "Unexpected input(s) 'path'"). Pointed at sanitized-out/,
+      # which has its .git deliberately stripped, it scanned ~0 bytes and reported
+      # a false PASS. `gitleaks dir` below is a true filesystem scan — no git
+      # required — and we additionally assert a non-zero bytes-scanned count so a
+      # misconfigured/empty scan can never masquerade as a clean gate again.
+      - name: Secret-scan gate (gitleaks — HARD GATE, filesystem scan)
+        id: gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          SCAN_DIR="${GITHUB_WORKSPACE}/sanitized-out"
+          LOG_FILE="${GITHUB_WORKSPACE}/gitleaks-scan.log"
+
+          set +e
+          gitleaks dir "${SCAN_DIR}" \
+            --config="${GITHUB_WORKSPACE}/private-src/.github/gitleaks.toml" \
+            --report-format=sarif \
+            --report-path="${GITHUB_WORKSPACE}/gitleaks-report.sarif" \
+            --exit-code=2 \
+            --redact -v 2>&1 | tee "${LOG_FILE}"
+          GITLEAKS_EXIT="${PIPESTATUS[0]}"
+          set -e
+
+          # --- HARD BYTES-SCANNED GUARD ---
+          # A gate that scanned 0 bytes did not gate anything. Fail closed
+          # rather than trust the exit code alone.
+          BYTES_SCANNED="$(grep -oP 'scanned ~\K[0-9]+' "${LOG_FILE}" | tail -1 || true)"
+          if [[ -z "${BYTES_SCANNED}" ]]; then
+            echo "::error::gitleaks never reported a bytes-scanned count — cannot confirm the gate inspected any content. Failing closed."
+            exit 1
+          fi
+          if [[ "${BYTES_SCANNED}" -eq 0 ]]; then
+            echo "::error::gitleaks scanned 0 bytes of ${SCAN_DIR} — gate misconfigured (empty/missing scan target). Treating as a GATE FAILURE, not a pass."
+            exit 1
+          fi
+          echo "gitleaks: scanned ${BYTES_SCANNED} bytes of ${SCAN_DIR} — bytes-scanned guard satisfied."
+
+          if [[ "${GITLEAKS_EXIT}" -ne 0 ]]; then
+            echo "::error::gitleaks reported findings (exit ${GITLEAKS_EXIT}). See gitleaks-report.sarif in the uploaded artifact."
+            exit "${GITLEAKS_EXIT}"
+          fi
+
+      # CORRECTION (found during the re-dry-run that validated the gitleaks fix
+      # above): `trufflesecurity/trufflehog@main` is ALSO git-mode-only — it runs
+      # `git status` as a precondition, then `docker run ... git file:///tmp/
+      # --since-commit --branch` no matter what `path:` you pass. Pointed at
+      # sanitized-out/ (deliberately .git-stripped) it hit "fatal: not a git
+      # repository" and failed the job — same root cause as the gitleaks-action
+      # bug, just failing loud instead of failing open. Replaced with the
+      # trufflehog CLI's own `filesystem` subcommand via its official image —
+      # no git involved, actually walks the snapshot's files.
+      #
+      # Independent, deterministic proof the scan target isn't empty — computed
+      # by us, not parsed from either tool's internal log format, so it can't
+      # drift silently if a future trufflehog/gitleaks release changes its
+      # output. This is the guard that would have caught the original bug even
+      # if the tool's own exit code had (wrongly) reported success.
+      - name: Prove the scan target is non-empty before scanning
+        id: scan-target-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE_COUNT="$(find "${GITHUB_WORKSPACE}/sanitized-out" -type f | wc -l)"
+          echo "sanitized-out contains ${FILE_COUNT} files."
+          if [[ "${FILE_COUNT}" -eq 0 ]]; then
+            echo "::error::sanitized-out is empty — no filesystem scanner could scan anything meaningful. Treating as a GATE FAILURE, not a pass."
+            exit 1
+          fi
+          echo "file-count-guard-satisfied (${FILE_COUNT} files) — proceeding to trufflehog."
+
+      - name: Secondary secret-scan (trufflehog CLI, filesystem mode, defense in depth)
+        id: trufflehog
+        shell: bash
+        env:
+          # Pinned to trufflehog v3.95.9 by immutable digest — never :latest.
+          # Bump deliberately: resolve the new release's digest with
+          # `docker pull ghcr.io/trufflesecurity/trufflehog:<version> && docker inspect --format='{{index .RepoDigests 0}}' ...`
+          TRUFFLEHOG_IMAGE: ghcr.io/trufflesecurity/trufflehog@sha256:59b244249d1a1aef4baa24fe73d3c931616264482580d806d77f6c74d26b3e42
+        run: |
+          set -euo pipefail
+          LOG_FILE="${GITHUB_WORKSPACE}/trufflehog-scan.log"
+          set +e
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}/sanitized-out:/scan:ro" \
+            "${TRUFFLEHOG_IMAGE}" \
+            filesystem /scan \
+            --only-verified --fail --no-update 2>&1 | tee "${LOG_FILE}"
+          TH_EXIT="${PIPESTATUS[0]}"
+          set -e
+          echo "trufflehog CLI exit code: ${TH_EXIT} (0 = no verified findings, 183 = --fail triggered by a verified finding)"
+          if [[ "${TH_EXIT}" -ne 0 ]]; then
+            echo "::error::trufflehog reported verified findings or failed to run (exit ${TH_EXIT}). See trufflehog-scan.log in the uploaded artifact."
+            exit "${TH_EXIT}"
+          fi
+
+      - name: Squash into single commit on top of public/main
+        if: ${{ inputs.dry_run != true }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          git clone --depth 1 \
+            https://x-access-token:${{ secrets.PUBLIC_REPO_PUSH_TOKEN }}@github.com/The-Code-Labz/neuroclaw.git \
+            publish-work
+          cd publish-work
+          BRANCH="automated/sync-$(date -u +%Y-%m-%d)"
+          git checkout -b "${BRANCH}"
+
+          # Wipe tree (keep .git) and drop in the sanitized snapshot
+          find . -mindepth 1 -maxdepth 1 ! -name '.git' -exec rm -rf {} +
+          cp -a "${GITHUB_WORKSPACE}/sanitized-out/." .
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish — skipping commit/push."
+            exit 0
+          fi
+
+          git -c user.name="neuroclaw-publish-bot" \
+              -c user.email="publish-bot@users.noreply.github.com" \
+              commit -m "sync: publish sanitized snapshot from private source ($(date -u +%Y-%m-%d))
+
+          Squashed single commit — private history is never included.
+          Passed reconciliation check + gitleaks + trufflehog gates.
+          Source: private main @ ${GITHUB_SHA}"
+
+          git push origin "${BRANCH}"
+          echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+        id: push
+
+      - name: Open PR against public main (never auto-merge)
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_REPO_PUSH_TOKEN }}
+        run: |
+          gh pr create \
+            --repo The-Code-Labz/neuroclaw \
+            --base main \
+            --head "${{ steps.push.outputs.branch }}" \
+            --title "Automated sync: sanitized snapshot ($(date -u +%Y-%m-%d))" \
+            --body "Automated publish from private source. Gitleaks + trufflehog: 0 findings. Reconciliation check: passed against current public/main tip. Requires manual review before merge — branch protection on main enforces this."
+
+      - name: Upload gate reports (audit trail)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitize-gate-reports
+          path: |
+            gitleaks-report.sarif
+            gitleaks-scan.log
+            trufflehog-scan.log
+          retention-days: 90
+          if-no-files-found: warn
