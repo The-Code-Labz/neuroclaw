@@ -19,7 +19,7 @@ const STAGE_COLOR = {
   awaiting_human: { bg: 'rgba(255,193,7,0.18)',  fg: '#ffc107', label: 'gate' },
   in_progress:    { bg: 'color-mix(in srgb, var(--accent) 16%, transparent)',  fg: 'var(--accent)', label: 'running' },
   rejected:       { bg: 'rgba(255,64,96,0.16)',  fg: 'var(--danger)', label: 'rejected' },
-  pending:        { bg: 'rgba(255,255,255,0.05)', fg: '#8892a0', label: '—' },
+  pending:        { bg: 'color-mix(in srgb, var(--text) 5%, transparent)', fg: '#8892a0', label: '—' },
 };
 
 function fmtWhen(ts) {
@@ -44,12 +44,12 @@ const ProjectRow = ({ p, active, onClick }) => {
       onClick={onClick}
       style={{
         display: 'block', width: '100%', textAlign: 'left', padding: '10px 12px',
-        border: '1px solid ' + (active ? 'var(--accent)' : 'rgba(255,255,255,0.07)'),
-        borderRadius: 8, marginBottom: 8, cursor: 'pointer',
-        background: active ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'rgba(255,255,255,0.02)',
+        border: '1px solid ' + (active ? 'var(--accent)' : 'var(--line-soft)'),
+        borderRadius: 8, marginBottom: 8, cursor: 'pointer', color: 'var(--text)',
+        background: active ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent',
       }}
     >
-      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--text)' }}>
         {projectTitle(p)}
       </div>
       <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -257,7 +257,7 @@ const ProjectDetail = ({ id }) => {
 
       {/* Human-approval gate */}
       {gateStage && (
-        <div className="nc-panel glow" style={{ padding: 14, marginBottom: 14, borderColor: STAGE_COLOR.awaiting_human.fg }}>
+        <div className="nc-panel" style={{ padding: 14, marginBottom: 14, borderLeft: `3px solid ${STAGE_COLOR.awaiting_human.fg}` }}>
           <div style={{ fontSize: 13, fontWeight: 600, color: STAGE_COLOR.awaiting_human.fg, marginBottom: 6 }}>
             ● {gateStage[0]} — awaiting your approval
           </div>
@@ -288,7 +288,7 @@ const ProjectDetail = ({ id }) => {
           <table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
             <tbody>
               {decisions.decisions.map((d, i) => (
-                <tr key={i} style={{ borderTop: '1px solid rgba(255,255,255,0.06)' }}>
+                <tr key={i} style={{ borderTop: '1px solid var(--line-soft)' }}>
                   <td className="mono" style={{ padding: '5px 6px', color: 'var(--accent)', whiteSpace: 'nowrap' }}>{d.stage || d.decision_point || '—'}</td>
                   <td style={{ padding: '5px 6px' }}>{d.chosen || d.selected || d.decision || ''}</td>
                   <td className="muted" style={{ padding: '5px 6px' }}>{d.rationale || d.reason || ''}</td>

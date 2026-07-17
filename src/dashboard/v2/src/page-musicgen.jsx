@@ -67,7 +67,7 @@ const TrackCard = ({ item, onDownload, staggerIndex, isNew }) => {
   ].filter(Boolean).join(', ');
   const provider = M_SOURCE_LABEL[item.source_tool] || item.source_tool || item.provider || 'audio';
   return (
-    <div className="nc-panel glow tilt" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, position: 'relative', overflow: 'hidden', animation: animations || undefined }}>
+    <div className="st-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10, position: 'relative', overflow: 'hidden', animation: animations || undefined }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
         <div style={{ width: 40, height: 40, borderRadius: 6, flex: '0 0 auto', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'color-mix(in srgb, var(--accent) 10%, rgba(0,4,12,0.6))', border: '1px solid var(--line-soft)' }}>
           <Icon name="music" size={20} className="neonc" style={{ opacity: 0.8 }}/>
@@ -96,7 +96,7 @@ const TrackCard = ({ item, onDownload, staggerIndex, isNew }) => {
 };
 
 const TrackSkeleton = ({ elapsed }) => (
-  <div className="nc-panel glow" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+  <div className="st-card" style={{ padding: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
     <div style={{
       height: 80, borderRadius: 6, position: 'relative', overflow: 'hidden',
       background: 'rgba(0,4,12,0.5)',
@@ -243,7 +243,7 @@ const MusicGen = () => {
       <PageHeader title="Music" subtitle="// text → music/audio · registered providers" />
 
       {/* Composer */}
-      <div className="nc-panel glow" style={{ padding: 14, marginBottom: 14 }}>
+      <div className="st-panel" style={{ padding: 14, marginBottom: 14 }}>
         <textarea
           className="nc-textarea"
           placeholder="Describe the music — genre, mood, instruments, tempo…"
@@ -316,7 +316,7 @@ const MusicGen = () => {
 
       {/* Empty state */}
       {!showGrid && history.length === 0 && (
-        <div className="nc-panel glow" style={{ padding: 40, textAlign: 'center' }}>
+        <div className="st-panel" style={{ padding: 40, textAlign: 'center' }}>
           <Icon name="music" size={48} className="neonc" style={{ opacity: 0.6 }}/>
           <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// no tracks yet</div>
           <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>pick a provider, describe a vibe, and hit Generate · tracks land in Studio › Media</div>
@@ -330,7 +330,7 @@ const MusicGen = () => {
 
       {/* Current run */}
       {showGrid && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12, alignContent: 'start' }}>
+        <div className="st-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', alignContent: 'start' }}>
           {status === 'loading' && <TrackSkeleton elapsed={elapsed} />}
           {currentRun.map((it, idx) => (
             <TrackCard key={it._fresh || it.id} item={it} onDownload={download} isNew={status === 'success' && idx === 0} staggerIndex={idx} />
@@ -346,7 +346,7 @@ const MusicGen = () => {
             From the gallery
             <span style={{ flex: 1, height: 1, background: 'var(--line-soft)' }}/>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 12, alignContent: 'start', opacity: 0.9 }}>
+          <div className="st-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', alignContent: 'start', opacity: 0.9 }}>
             {history.map((it, idx) => (
               <TrackCard key={it.id || idx} item={it} onDownload={download} isNew={false} staggerIndex={-1} />
             ))}

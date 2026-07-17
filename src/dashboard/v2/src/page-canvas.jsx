@@ -122,7 +122,7 @@ function activityLineFor(evt) {
 
 // ─── Brief / Discovery / Direction (left panel) ──────────────────────────
 const BriefPanel = ({ form, setForm, onSubmit, busy, agents, agentName, setAgent }) => (
-  <div className="nc-panel glow" style={{ padding: 14 }}>
+  <div className="st-panel" style={{ padding: 14 }}>
     <div className="label-tiny" style={{ color: 'var(--accent)' }}>// BRIEF</div>
     <textarea
       value={form.brief}
@@ -130,7 +130,7 @@ const BriefPanel = ({ form, setForm, onSubmit, busy, agents, agentName, setAgent
       placeholder='e.g. "design a magazine-style pitch deck for our seed round"'
       rows={4}
       style={{
-        width: '100%', marginTop: 8, background: 'rgba(2,6,23,0.6)',
+        width: '100%', marginTop: 8, background: 'color-mix(in srgb, var(--text) 4%, transparent)',
         color: 'var(--text)', border: '1px solid var(--line)',
         padding: 10, fontFamily: 'var(--mono)', fontSize: 12, resize: 'vertical',
         borderRadius: 3,
@@ -219,7 +219,7 @@ const DirectionPicker = ({ directions, active, onPick }) => (
           style={{
             textAlign: 'left',
             padding: '8px 10px',
-            background: active === d.id ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'rgba(2,6,23,0.55)',
+            background: active === d.id ? 'color-mix(in srgb, var(--accent) 12%, transparent)' : 'color-mix(in srgb, var(--text) 4%, transparent)',
             border: '1px solid ' + (active === d.id ? 'var(--accent)' : 'var(--line)'),
             borderRadius: 3, cursor: 'pointer', color: 'var(--text)',
           }}>
@@ -449,7 +449,7 @@ const IterateChat = ({ artifact, onIterate, busy, messages }) => {
           placeholder='e.g. "make the hero darker"'
           disabled={busy}
           style={{
-            flex: 1, padding: '6px 8px', background: 'rgba(2,6,23,0.6)',
+            flex: 1, padding: '6px 8px', background: 'color-mix(in srgb, var(--text) 4%, transparent)',
             color: 'var(--text)', border: '1px solid var(--line)',
             fontFamily: 'var(--mono)', fontSize: 11, borderRadius: 3,
           }}
@@ -546,7 +546,7 @@ const ActivityLog = ({ entries, open, onToggle }) => {
         <span className="mono muted" style={{ fontSize: 11 }}>{open ? '▾' : '▸'}</span>
       </div>
       {open && (
-        <div style={{ background: 'rgba(0,4,12,0.7)', padding: '8px 12px', maxHeight: 220, overflow: 'auto' }}>
+        <div style={{ background: 'color-mix(in srgb, var(--text) 3%, transparent)', padding: '8px 12px', maxHeight: 220, overflow: 'auto' }}>
           {entries.length === 0 && (
             <div className="mono muted" style={{ fontSize: 11 }}>// no activity yet</div>
           )}
@@ -888,7 +888,7 @@ const Canvas = () => {
           <div className="nc-panel" style={{ padding: 12 }}>
             <ProjectHistory projects={projects} activeId={project?.id} onPick={onPickProject} onDelete={onDeleteProject} />
           </div>
-          <div className="nc-panel glow" style={{ padding: 12 }}>
+          <div className="st-panel" style={{ padding: 12 }}>
             <IterateChat artifact={artifact} onIterate={onIterate} busy={iterBusy} messages={chatLog} />
           </div>
         </div>

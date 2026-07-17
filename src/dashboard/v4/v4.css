@@ -752,6 +752,37 @@ body {
   min-height: 0;
 }
 
+/* ── Notes — "Calm Instrument" card/panel vocabulary ───────────────────────── */
+.nt-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  padding: 12px; cursor: pointer; position: relative;
+  background: var(--panel);
+  transition: background 160ms ease-out, border-color 160ms ease-out;
+}
+.nt-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--border-default); }
+.nt-card.is-active { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-subtle)); background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.nt-card.is-pinned { border-left: 2px solid var(--accent-2); }
+.nt-card.is-archived { opacity: 0.55; }
+
+.nt-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  padding: 16px;
+  background: var(--panel);
+}
+.nt-panel--flush { padding: 0; overflow: hidden; }
+
+.nt-toolbar-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--border-subtle);
+  background: transparent; color: var(--icon-default); cursor: pointer;
+  transition: background 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+.nt-toolbar-btn:hover { background: color-mix(in srgb, var(--text-primary) 5%, transparent); color: var(--text-primary); border-color: var(--border-default); }
+.nt-toolbar-btn.is-danger:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--border-subtle)); }
+.nt-toolbar-btn.is-active { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 45%, var(--border-subtle)); }
+
 /* ── Canvas three-column workspace ─────────────────────────────────────────── */
 .canvas-grid {
   display: grid;
@@ -820,6 +851,36 @@ body {
 .ag-actions { display: flex; align-items: center; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
 .ag-actions .nc-btn.grow { flex: 1; }
 .ag-actions .nc-btn.icon-only { flex: none; width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; }
+
+/* ── Mission Control (parity with v2 index.html "Calm Instrument" pass) ──── */
+.mc-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 11px 16px; margin-bottom: 14px; border: 1px solid var(--line-soft); border-radius: var(--radius-md); transition: border-color 200ms ease-out, background 200ms ease-out; }
+.mc-bar.is-live { border-color: color-mix(in srgb, var(--accent) 32%, var(--line-soft)); background: color-mix(in srgb, var(--accent) 4%, transparent); }
+.mc-col { border: 1px solid var(--line-soft); border-radius: var(--radius-md); overflow: hidden; }
+.mc-col-head { padding: 10px 14px; border-bottom: 1px solid var(--line-soft); display: flex; justify-content: space-between; align-items: center; }
+.mc-card { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 11px; background: var(--surface-1, var(--panel)); cursor: grab; user-select: none; transition: background 160ms ease-out, border-color 160ms ease-out; }
+.mc-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+.mc-rail-row { padding: 10px 14px; cursor: pointer; position: relative; border-left: 2px solid transparent; transition: background 140ms ease-out, border-color 140ms ease-out; }
+.mc-rail-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+.mc-rail-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.mc-rail-row .mc-rail-actions { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; gap: 4px; opacity: 0; transition: opacity 140ms; }
+
+/* ── Memory hub — RAG Docs/Notebooks/Dream reuse v2's page-*.jsx directly,
+   so they need the same .mem-* "Calm Instrument" classes as v2 index.html. ── */
+.mem-panel { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 14px; background: var(--surface-1, var(--panel)); }
+.mem-rail { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 12px; }
+.mem-type-row { padding: 7px 10px; border-radius: 4px; cursor: pointer; margin-bottom: 2px; border-left: 2px solid transparent; transition: background 140ms ease-out, border-color 140ms ease-out; }
+.mem-type-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+.mem-type-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.mem-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+.mem-card { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 12px; background: var(--surface-1, var(--panel)); cursor: pointer; transition: background 160ms ease-out, border-color 160ms ease-out; }
+.mem-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+.mem-card.is-active { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-soft)); }
+.mem-card.is-high-salience { border-left: 2px solid var(--accent); }
+.mc-rail-row:hover .mc-rail-actions, .mc-rail-row.is-active .mc-rail-actions { opacity: 1; }
+.mc-rail-row .mc-rail-actions button { background: transparent; border: none; cursor: pointer; padding: 2px 4px; color: var(--muted); }
+.mc-rail-row .mc-rail-actions button:hover { color: var(--text); }
+.mc-pill { font-size: 9px; font-family: var(--mono); padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line-soft); background: transparent; color: var(--muted); cursor: pointer; text-transform: uppercase; letter-spacing: 0.08em; transition: all 140ms ease-out; }
+.mc-pill.is-active { border-color: color-mix(in srgb, var(--pill-accent, var(--accent)) 55%, transparent); color: var(--pill-accent, var(--accent)); background: color-mix(in srgb, var(--pill-accent, var(--accent)) 10%, transparent); }
 
 /* ── Chat layout ───────────────────────────────────────────────────────────── */
 .chat-layout {
@@ -1501,3 +1562,8 @@ input.nc-input::placeholder { color: var(--text-tertiary); }
 
 /* Native select popup contrast fix — see v2/index.html for full explanation. */
 select { color-scheme: dark; }
+
+/* Global button text-color reset — see v2/index.html for full explanation.
+   Browsers give unstyled <button> elements a default near-black text color
+   independent of the page theme; this makes them inherit instead. */
+button { color: inherit; }

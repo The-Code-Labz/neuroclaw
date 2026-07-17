@@ -1434,6 +1434,193 @@
   .ag-actions .nc-btn.grow { flex: 1; }
   .ag-actions .nc-btn.icon-only { flex: none; width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; }
 
+  /* ============================================================
+     MISSION CONTROL — "Calm Instrument"
+     Quiet toolbars, hairline kanban columns/cards, hairline rail
+     rows for Automation. No per-card glow/tilt/shadow-stack —
+     matches Overview/Agents language. `.mc-bar.is-live` is the
+     one deliberate exception (glow = something is actually running).
+     ============================================================ */
+  .mc-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 11px 16px; margin-bottom: 14px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+    transition: border-color 200ms ease-out, background 200ms ease-out;
+  }
+  .mc-bar.is-live {
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--line-soft));
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
+  }
+
+  .mc-col {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    overflow: hidden;
+  }
+  .mc-col-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+
+  .mc-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 11px;
+    background: var(--panel);
+    cursor: grab; user-select: none;
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .mc-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+
+  .mc-rail-row {
+    padding: 10px 14px; cursor: pointer; position: relative;
+    border-left: 2px solid transparent;
+    transition: background 140ms ease-out, border-color 140ms ease-out;
+  }
+  .mc-rail-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+  .mc-rail-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  .mc-rail-row .mc-rail-actions { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; gap: 4px; opacity: 0; transition: opacity 140ms; }
+  .mc-rail-row:hover .mc-rail-actions, .mc-rail-row.is-active .mc-rail-actions { opacity: 1; }
+  .mc-rail-row .mc-rail-actions button { background: transparent; border: none; cursor: pointer; padding: 2px 4px; color: var(--muted); }
+  .mc-rail-row .mc-rail-actions button:hover { color: var(--text); }
+
+  .mc-pill {
+    font-size: 9px; font-family: var(--mono); padding: 2px 8px; border-radius: var(--radius-pill, 999px);
+    border: 1px solid var(--line-soft); background: transparent; color: var(--muted);
+    cursor: pointer; text-transform: uppercase; letter-spacing: 0.08em; transition: all 140ms ease-out;
+  }
+  .mc-pill.is-active { border-color: color-mix(in srgb, var(--pill-accent, var(--accent)) 55%, transparent); color: var(--pill-accent, var(--accent)); background: color-mix(in srgb, var(--pill-accent, var(--accent)) 10%, transparent); }
+
+  /* ============================================================
+     STUDIO — "Calm Instrument"
+     Shared toolbar/panel/card/split vocabulary for all 15 Studio
+     sub-tabs (Canvas, NeuroLab, Terminal, Neuro Room, Interactive,
+     Generate, Video, Music, Games, WebApps, Editor, Photopea,
+     Gallery, Media, Backlot). No per-item glow/tilt/scan-line/
+     stripe-bg — matches Overview/Agents/Mission Control language.
+     `.st-toolbar.is-live` is the one deliberate glow exception
+     (something is actively generating/rendering/connected).
+     ============================================================ */
+  .st-toolbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; margin-bottom: 16px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+    transition: border-color 200ms ease-out, background 200ms ease-out;
+  }
+  .st-toolbar.is-live {
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--line-soft));
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
+  }
+  .st-panel {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 16px;
+    background: var(--panel);
+  }
+  .st-panel--flush { padding: 0; overflow: hidden; }
+  .st-panel-head {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 14px; border-bottom: 1px solid var(--line-soft);
+  }
+  .st-panel-title { font-family: var(--mono); font-size: 10px; text-transform: uppercase; letter-spacing: 0.14em; color: var(--muted); }
+
+  .st-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+  @media (max-width: 640px) { .st-grid { grid-template-columns: 1fr; } }
+
+  .st-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    overflow: hidden;
+    background: var(--panel);
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .st-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+
+  .st-split { display: grid; grid-template-columns: 300px 1fr; gap: 20px; align-items: start; }
+  @media (max-width: 900px) { .st-split { grid-template-columns: 1fr; } }
+
+  .st-rail-row {
+    padding: 10px 14px; cursor: pointer; position: relative;
+    border-left: 2px solid transparent;
+    transition: background 140ms ease-out, border-color 140ms ease-out;
+  }
+  .st-rail-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+  .st-rail-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+
+  /* ============================================================
+     MEMORY — "Calm Instrument"
+     Shared toolbar/panel/card/grid vocabulary for Memory, RAG Docs,
+     Notebooks and Dream Cycle. No per-card glow/tilt/shadow-stack —
+     high-salience memories get a quiet accent border, not a bloom.
+     ============================================================ */
+  .mem-toolbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; margin-bottom: 16px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+  }
+  .mem-panel {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 14px;
+    background: var(--panel);
+  }
+  .mem-rail {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 12px;
+  }
+  .mem-type-row {
+    padding: 7px 10px; border-radius: 4px; cursor: pointer; margin-bottom: 2px;
+    border-left: 2px solid transparent;
+    transition: background 140ms ease-out, border-color 140ms ease-out;
+  }
+  .mem-type-row:hover { background: color-mix(in srgb, var(--text) 3%, transparent); }
+  .mem-type-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+
+  .mem-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+  @media (max-width: 640px) { .mem-grid { grid-template-columns: 1fr; } }
+
+  .mem-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 12px;
+    background: var(--panel);
+    cursor: pointer;
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .mem-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+  .mem-card.is-active { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-soft)); }
+  .mem-card.is-high-salience { border-left: 2px solid var(--accent); }
+
+  /* ============================================================
+     NOTES — "Calm Instrument"
+     Reuses .st-split (300px rail + 1fr pane) and the .mem-card
+     vocabulary for the note list. No per-card glow/tilt/shadow-ring
+     — active note gets a quiet accent border, pinned gets a left
+     accent-2 rail. Detail pane is a flush panel, icon-only actions.
+     ============================================================ */
+  .nt-list { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .nt-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 12px; cursor: pointer; position: relative;
+    background: var(--panel);
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .nt-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+  .nt-card.is-active { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-soft)); background: color-mix(in srgb, var(--accent) 5%, transparent); }
+  .nt-card.is-pinned { border-left: 2px solid var(--accent-2); }
+  .nt-card.is-archived { opacity: 0.55; }
+  .nt-toolbar-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--line-soft);
+    background: transparent; color: var(--icon-default, var(--text-soft)); cursor: pointer;
+    transition: background 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+  }
+  .nt-toolbar-btn:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); border-color: var(--line); }
+  .nt-toolbar-btn.is-danger:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line-soft)); }
+  .nt-toolbar-btn.is-active { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 45%, var(--line-soft)); }
+
   /* Stat card mobile scaling */
   .stat-card {
     padding: 14px;
@@ -1713,6 +1900,13 @@
      (background + text) using its dark UI theme. Global safety net so this
      class of bug can't recur on any page. */
   select { color-scheme: dark; }
+
+  /* Global button text-color reset: browsers give unstyled <button> elements
+     a default "buttontext" color (near-black), independent of the page's
+     dark theme. Any button that doesn't set an explicit color (e.g. Backlot's
+     project-rail rows) silently renders near-invisible dark-on-dark text.
+     Safety net so this class of bug can't recur on any page. */
+  button { color: inherit; }
 
 </style>
 

@@ -79,7 +79,7 @@ const VideoCard = ({ item, ratio, onDownload, staggerIndex, isNew }) => {
   ].filter(Boolean).join(', ');
   const provider = V_SOURCE_LABEL[item.source_tool] || item.source_tool || item.provider || 'video';
   return (
-    <div className="nc-panel glow tilt" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 8, position: 'relative', overflow: 'hidden', animation: animations || undefined }}>
+    <div className="st-card" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 8, position: 'relative', overflow: 'hidden', animation: animations || undefined }}>
       <div style={{ aspectRatio: vRatioCss(ratio), background: 'rgba(0,4,12,0.6)', borderRadius: 3, overflow: 'hidden', border: '1px solid var(--line-soft)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
         <video
           src={item.url}
@@ -111,7 +111,7 @@ const VideoCard = ({ item, ratio, onDownload, staggerIndex, isNew }) => {
 };
 
 const VideoSkeleton = ({ ratio, elapsed }) => (
-  <div className="nc-panel glow" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
+  <div className="st-card" style={{ padding: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
     <div style={{
       aspectRatio: vRatioCss(ratio), borderRadius: 3, position: 'relative', overflow: 'hidden',
       background: 'rgba(0,4,12,0.5)',
@@ -264,7 +264,7 @@ const VideoGen = () => {
       <PageHeader title="Video" subtitle="// text/image → video · registered providers" />
 
       {/* Composer */}
-      <div className="nc-panel glow" style={{ padding: 14, marginBottom: 14 }}>
+      <div className="st-panel" style={{ padding: 14, marginBottom: 14 }}>
         <textarea
           className="nc-textarea"
           placeholder="Describe the shot — motion, camera, mood…"
@@ -340,7 +340,7 @@ const VideoGen = () => {
 
       {/* Empty state */}
       {!showGrid && history.length === 0 && (
-        <div className="nc-panel glow" style={{ padding: 40, textAlign: 'center' }}>
+        <div className="st-panel" style={{ padding: 40, textAlign: 'center' }}>
           <Icon name="video" size={48} className="neonc" style={{ opacity: 0.6 }}/>
           <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// no videos yet</div>
           <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>pick a provider, describe a shot, and hit Generate · clips land in Studio › Media</div>
@@ -354,7 +354,7 @@ const VideoGen = () => {
 
       {/* Current run */}
       {showGrid && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 12, alignContent: 'start' }}>
+        <div className="st-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', alignContent: 'start' }}>
           {status === 'loading' && <VideoSkeleton ratio={selectedRatio} elapsed={elapsed} />}
           {currentRun.map((it, idx) => (
             <VideoCard key={it._fresh || it.id} item={it} ratio={selectedRatio} onDownload={download} isNew={status === 'success' && idx === 0} staggerIndex={idx} />
@@ -370,7 +370,7 @@ const VideoGen = () => {
             From the gallery
             <span style={{ flex: 1, height: 1, background: 'var(--line-soft)' }}/>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: 12, alignContent: 'start', opacity: 0.9 }}>
+          <div className="st-grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', alignContent: 'start', opacity: 0.9 }}>
             {history.map((it, idx) => (
               <VideoCard key={it.id || idx} item={it} ratio={it.aspect_ratio || '16:9'} onDownload={download} isNew={false} staggerIndex={-1} />
             ))}
