@@ -7,6 +7,12 @@
 # with its own branch, sharing the same git object store. No collisions, full
 # history, and the shared main checkout stays the stable deploy tree.
 #
+# SANCTIONED MERGE FLOW: when your branch is ready, merge to main must use the
+# serialized wrapper from the main checkout:
+#     cd /home/neuroclaw-v1
+#     scripts/nc-git.sh merge --ff-only agent/<name>
+# See CLAUDE.md for the full coordination-lock rules.
+#
 # USAGE:
 #   scripts/agent-worktree.sh new <name> [base-branch]   # create isolated worktree (base default: main)
 #   scripts/agent-worktree.sh list                        # show all worktrees (path + branch + HEAD)

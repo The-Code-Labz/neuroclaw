@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# post-checkout — drift guard for the shared main checkout.
+#
+# WHY: incident #2 was the deploy tree left on a feature branch; a restart
+# would boot the wrong code. This hook detects any checkout/switch that leaves
+# the main checkout off `main` and (enforce) auto-restores it.
+#
+# Fires for branch checkouts AND detached-HEAD checkouts, with correct
+# per-worktree PWD/toplevel. We scope strictly to the main checkout so
+# worktrees are untouched.
+set -euo pipefail
+
+REPO_ROOT="${NC_GIT_REPO_ROOT:-/home/neuroclaw-v1}"
+LOG_FILE="$REPO_ROOT/logs/git-audit.log"
+NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-0}"
+NC_GIT_LOCK_DISABLED="${NC_GIT_LOCK_DISABLED:-0}"
+NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
+NC_GIT_SELF_UPDATE="${NC_GIT_SELF_UPDATE:-0}"
+
+# Back-compat alias.
+if [ "${ALLOW_MAIN_COMMIT:-}" = "1" ]; then
+  NC_GIT_UNSAFE=1
+fi
+
+NC_AGENT="${NC_AGENT:-${AGENT:-}}"
+NC_SESSION="${NC_SESSION:-${SESSION:-}}"
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+write_audit() {
+  python3 - "$@" <<'PY'
+import json, sys
+pairs = sys.argv[1:]
+obj = {}
+for i in range(0, len(pairs), 2):
+    obj[pairs[i]] = pairs[i+1] if i+1 < len(pairs) else ""
+print(json.dumps(obj, ensure_ascii=False))
+PY
+}
+
+append_audit() {
+  local line
+  line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
+  printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+
+toplevel="$(git rev-parse --show-toplevel 2>/dev/null || echo "")"
+
+# Strictly scope to the shared main checkout.
+[ "$toplevel" = "$REPO_ROOT" ] || exit 0
+
+# Detect current HEAD branch; detached HEAD is not an error here (M3).
+branch=""
+if ! branch="$(git symbolic-ref --short HEAD 2>/dev/null)"; then
+  branch="(detached)"
+fi
+
+# Sanctioned update path leaves detached HEAD at origin-main/tag/SHA — allow.
+if [ "$branch" = "(detached)" ] && [ "$NC_GIT_SELF_UPDATE" = "1" ]; then
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "post-checkout" \
+    args "detached-self-update" \
+    old_head "" \
+    new_head "$(git rev-parse HEAD 2>/dev/null || echo unknown)" \
+    lock_held "0" \
+    token_ok "0" \
+    mode "self-update-ok" \
+    result "0"
+  exit 0
+fi
+
+# Kill switch / unsafe bypass.
+if [ "$NC_GIT_LOCK_DISABLED" = "1" ] || [ "$NC_GIT_UNSAFE" = "1" ]; then
+  exit 0
+fi
+
+# Normal state: on main.
+[ "$branch" = "main" ] && exit 0
+
+# Drift detected.
+new_sha="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+
+append_audit \
+  ts "$(ts)" \
+  pid "$$" \
+  agent "$NC_AGENT" \
+  session "$NC_SESSION" \
+  op "post-checkout" \
+  args "drift:$branch" \
+  old_head "" \
+  new_head "$new_sha" \
+  lock_held "0" \
+  token_ok "0" \
+  mode "would-restore" \
+  result "${NC_GIT_ENFORCE}"
+
+if [ "$NC_GIT_ENFORCE" = "1" ]; then
+  cat >&2 <<EOF
+
+⚠️  Main checkout drift detected: HEAD is on '$branch' ($new_sha).
+   Auto-restoring to refs/heads/main. Use a worktree for feature work:
+
+     scripts/agent-worktree.sh new <task-name>
+
+EOF
+  git checkout -q main
+fi
+
+exit 0

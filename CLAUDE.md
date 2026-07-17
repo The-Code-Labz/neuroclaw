@@ -38,11 +38,37 @@ of a work session is cheap insurance. Rough guide:
   worktree — run it at the start of a session (or whenever the tree feels
   cluttered) and clear out anything it flags as fully-merged or stale.
 
-A `pre-commit` hook (installed via `scripts/install-git-hooks.sh`, tracked in
-`scripts/hooks/`) prints a warning — never a hard block — if you commit
-directly to `main` in the shared checkout. It's a nudge against the accident,
-not a gate; genuine main-only maintenance can proceed with
-`ALLOW_MAIN_COMMIT=1 git commit ...`.
+**Main-checkout coordination lock.** The shared `/home/neuroclaw-v1` tree is now
+a serialized, audited resource. Any write that moves `refs/heads/main`
+(commits, merges, resets, `update-ref`) must go through the wrapper:
+
+```bash
+scripts/nc-git.sh <git-command>
+```
+
+The system ships **shadow-first** (`NC_GIT_ENFORCE=0` by default): raw direct
+git operations are logged but not blocked until the audit log shows zero
+false-positives. Two hooks enforce this when enabled:
+
+- `reference-transaction` — blocks writes to `refs/heads/main` unless the
+  caller holds the wrapper's lock token.
+- `post-checkout` — detects branch drift in the main checkout and auto-restores
+  `main` in enforce mode.
+
+Worktrees are **unaffected**: they update `refs/heads/agent/*`, never
+`refs/heads/main`, so the gate never fires there. Emergency bypass (audited):
+
+```bash
+NC_GIT_UNSAFE=1 git <command>   # back-compat alias: ALLOW_MAIN_COMMIT=1
+```
+
+Kill switch if anything misbehaves:
+
+```bash
+NC_GIT_LOCK_DISABLED=1 git <command>
+```
+
+Install/update hooks with `scripts/install-git-hooks.sh`.
 
 # TASK MANAGEMENT — USE THE NATIVE BOARD (Mission Control)
 

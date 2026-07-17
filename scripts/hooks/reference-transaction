@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# reference-transaction — enforcement gate for writes to refs/heads/main.
+#
+# WHY: this is the one hook that fires on every ref update (commit, merge,
+# reset, branch create/delete, update-ref). When the updated ref is EXACTLY
+# refs/heads/main, we require the caller to be holding a valid lock token from
+# nc-git.sh. Worktree commits on refs/heads/agent/* never match, so worktrees
+# stay completely free.
+#
+# CRITICAL (M1): gate is ref-name-ONLY. Do NOT add toplevel/HEAD/cwd checks —
+# a worktree can run `git update-ref refs/heads/main ...` and report the
+# worktree's own toplevel, which would bypass the gate.
+#
+# Phase: this is the "prepared" phase; a non-zero exit aborts the transaction.
+set -euo pipefail
+
+REPO_ROOT="${NC_GIT_REPO_ROOT:-/home/neuroclaw-v1}"
+STATE_FILE="$REPO_ROOT/.git/nc-checkout.lock.state"
+LOG_FILE="$REPO_ROOT/logs/git-audit.log"
+NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-0}"
+NC_GIT_LOCK_DISABLED="${NC_GIT_LOCK_DISABLED:-0}"
+NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
+
+# Back-compat alias (M6).
+if [ "${ALLOW_MAIN_COMMIT:-}" = "1" ]; then
+  NC_GIT_UNSAFE=1
+fi
+
+NC_AGENT="${NC_AGENT:-${AGENT:-}}"
+NC_SESSION="${NC_SESSION:-${SESSION:-}}"
+
+# Git invokes this hook for both the "prepared" and "committed" phases of a ref
+# transaction. The gate decision only matters at "prepared" (where a non-zero
+# exit aborts the transaction); "committed" is purely advisory and duplicates
+# the same audit lines if allowed to run.
+[ "${1:-}" = "prepared" ] || exit 0
+
+mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+
+ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+write_audit() {
+  python3 - "$@" <<'PY'
+import json, sys
+pairs = sys.argv[1:]
+obj = {}
+for i in range(0, len(pairs), 2):
+    obj[pairs[i]] = pairs[i+1] if i+1 < len(pairs) else ""
+print(json.dumps(obj, ensure_ascii=False))
+PY
+}
+
+append_audit() {
+  local line
+  line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
+  printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+pid_alive() { kill -0 "$1" 2>/dev/null; }
+
+# Validate the inherited token against the live state file.
+token_ok() {
+  local token="${NC_GIT_LOCK_TOKEN:-}"
+  [ -n "$token" ] || return 1
+  [ -f "$STATE_FILE" ] || return 1
+  local state pid stated_token
+  state="$(cat "$STATE_FILE")"
+  pid="$(printf '%s' "$state" | awk '{print $1}')"
+  stated_token="$(printf '%s' "$state" | awk '{print $2}')"
+  [ "$stated_token" = "$token" ] || return 1
+  pid_alive "$pid"
+}
+
+# The hook receives lines: <old-value> <new-value> <ref-name> on stdin.
+stdin="$(cat)"
+[ -n "$stdin" ] || exit 0
+
+# Check each ref update; any write to refs/heads/main triggers the gate.
+main_hit=0
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  ref="$(printf '%s' "$line" | awk '{print $3}')"
+  if [ "$ref" = "refs/heads/main" ]; then
+    main_hit=1
+    oldval="$(printf '%s' "$line" | awk '{print $1}')"
+    newval="$(printf '%s' "$line" | awk '{print $2}')"
+  fi
+done <<<"$stdin"
+
+[ "$main_hit" = "1" ] || exit 0
+
+# Kill switch disables the gate entirely.
+if [ "$NC_GIT_LOCK_DISABLED" = "1" ]; then
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "reference-transaction" \
+    args "refs/heads/main" \
+    old_head "$oldval" \
+    new_head "$newval" \
+    lock_held "0" \
+    token_ok "0" \
+    mode "disabled" \
+    result "0"
+  exit 0
+fi
+
+# Emergency override is allowed but loudly audited (still serialized if used via
+# the wrapper; if used raw, it bypasses the token check).
+if [ "$NC_GIT_UNSAFE" = "1" ]; then
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "reference-transaction" \
+    args "refs/heads/main" \
+    old_head "$oldval" \
+    new_head "$newval" \
+    lock_held "0" \
+    token_ok "1" \
+    mode "unsafe" \
+    result "0"
+  exit 0
+fi
+
+if token_ok; then
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "reference-transaction" \
+    args "refs/heads/main" \
+    old_head "$oldval" \
+    new_head "$newval" \
+    lock_held "1" \
+    token_ok "1" \
+    mode "allowed" \
+    result "0"
+  exit 0
+fi
+
+# Would-block condition.
+append_audit \
+  ts "$(ts)" \
+  pid "$$" \
+  agent "$NC_AGENT" \
+  session "$NC_SESSION" \
+  op "reference-transaction" \
+  args "refs/heads/main" \
+  old_head "$oldval" \
+  new_head "$newval" \
+  lock_held "0" \
+  token_ok "0" \
+  mode "would-block" \
+  result "${NC_GIT_ENFORCE}"
+
+if [ "$NC_GIT_ENFORCE" = "1" ]; then
+  cat >&2 <<EOF
+
+✗ Blocked: write to refs/heads/main without the checkout lock.
+   Use the serialized wrapper:
+
+     scripts/nc-git.sh <git-command>
+
+   Emergency bypass (audited):
+
+     NC_GIT_UNSAFE=1 git <git-command>
+
+EOF
+  exit 1
+fi
+
+# Shadow mode: log and allow.
+exit 0
