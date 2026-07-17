@@ -157,7 +157,7 @@
 
   /* Markdown rendering for agent chat bubbles (page-chat.jsx .nc-md). */
   .nc-md p { margin: 4px 0; white-space: pre-wrap; }
-  .nc-md h1, .nc-md h2, .nc-md h3 { color: var(--accent-2); margin: 10px 0 4px; font-family: var(--mono); }
+  .nc-md h1, .nc-md h2, .nc-md h3 { color: var(--accent-2); margin: 10px 0 4px; font-family: var(--display); }
   .nc-md h1 { font-size: 15px; } .nc-md h2 { font-size: 14px; } .nc-md h3 { font-size: 13px; }
   .nc-md ul, .nc-md ol { padding-left: 18px; margin: 4px 0; }
   .nc-md li { margin: 2px 0; }
@@ -258,18 +258,18 @@
     color: var(--muted);
   }
 
-  /* Version switcher (v3 ↔ v4) */
+  /* Version switcher (v3 ↔ v4) — quiet dev affordance, not primary chrome */
   .nc-btn.version-switch {
-    background: color-mix(in srgb, var(--accent) 8%, transparent);
-    border-color: var(--line-hard);
-    color: var(--text-soft);
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
     text-decoration: none;
+    padding: 4px 6px;
   }
   .nc-btn.version-switch:hover {
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
-    border-color: var(--accent);
-    color: var(--text);
-    box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 25%, transparent);
+    background: color-mix(in srgb, var(--text) 5%, transparent);
+    color: var(--text-soft);
+    box-shadow: none;
   }
   .nc-btn.version-switch .mono { letter-spacing: 0.08em; }
 
@@ -327,33 +327,34 @@
   }
   .nc-input:focus, .nc-select:focus, .nc-textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent); }
 
-  /* Sidebar */
+  /* Sidebar — calm nav: quiet hover, single accent rail marks "this one" */
   .nc-sidebar a {
-    display: flex; align-items: center; gap: 10px;
+    display: flex; align-items: center; gap: 12px;
+    min-height: 36px;
     padding: 8px 14px;
     margin: 1px 8px;
     color: var(--text-soft);
     text-decoration: none;
-    font-family: var(--mono);
-    font-size: 12px;
-    border-radius: var(--radius-control, 2px);
+    font-family: var(--display);
+    font-size: 13.5px;
+    border-radius: 8px;
     cursor: pointer;
     position: relative;
-    border-left: 2px solid transparent;
-    transition: all .15s ease;
+    transition: background .15s ease, color .15s ease;
   }
-  .nc-sidebar a:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); color: var(--text); }
+  .nc-sidebar a:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
   .nc-sidebar a.active {
-    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 2%, transparent));
-    border-left-color: var(--accent);
+    background: var(--panel);
     color: var(--text);
-    box-shadow: inset 0 0 30px color-mix(in srgb, var(--accent) 6%, transparent);
+    font-weight: 500;
   }
-  .nc-sidebar a.active::after {
-    content: ''; position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
-    width: 6px; height: 6px; border-radius: 50%;
-    background: var(--accent); box-shadow: 0 0 8px var(--accent);
+  .nc-sidebar a.active::before {
+    content: ''; position: absolute; left: 0; top: 6px; bottom: 6px;
+    width: 3px; border-radius: 2px;
+    background: var(--accent);
   }
+  .nc-sidebar a.active { padding-left: 20px; }
+  .nc-sidebar a.active svg { color: var(--accent); }
   .nc-sidebar a.disabled { opacity: 0.45; cursor: not-allowed; }
 
   /* Util grid bg */
@@ -607,6 +608,44 @@
     letter-spacing: 0.06em;
   }
 
+  /* Footer — ambient row is calm; dev telemetry lives in a collapsible strip */
+  .footer-ambient {
+    height: 100%; display: flex; align-items: center; gap: 18px; padding: 0 14px;
+  }
+  .footer-dev-toggle {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: transparent; border: none; cursor: pointer;
+    color: var(--muted); font-family: var(--mono); font-size: 10px; letter-spacing: 0.06em;
+    padding: 2px 4px; transition: color .15s ease;
+  }
+  .footer-dev-toggle:hover { color: var(--text-soft); }
+  .footer-dev-toggle svg { transition: transform .18s ease; }
+  .footer-dev-toggle.open svg { transform: rotate(180deg); }
+  .footer-dev-strip {
+    height: 30px; display: flex; align-items: center; gap: 16px; padding: 0 14px;
+    border-top: 1px solid var(--line-soft); background: var(--bg-0);
+    font-family: var(--mono); font-size: 10px; color: var(--muted);
+    overflow-x: auto; white-space: nowrap;
+  }
+  .footer-dev-strip span b { color: var(--text-soft); font-weight: 500; }
+
+  /* System status pill (TopBar) — one calm entry point, details live in the popover */
+  .sys-pill {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: transparent; border: 1px solid var(--line); border-radius: 999px;
+    padding: 5px 12px; cursor: pointer; color: var(--text-soft);
+    font-family: var(--display); font-size: 12px; transition: border-color .15s ease, background .15s ease;
+  }
+  .sys-pill:hover { background: color-mix(in srgb, var(--text) 4%, transparent); border-color: var(--line-hard, var(--line)); }
+  .sys-pill .dot { width: 6px; height: 6px; }
+  .sys-popover-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 14px; font-family: var(--mono); font-size: 11px;
+  }
+  .sys-popover-row + .sys-popover-row { border-top: 1px dashed var(--line-soft); }
+  .sys-popover-row .k { color: var(--muted); letter-spacing: 0.06em; }
+  .sys-popover-row .v { color: var(--text); }
+
   /* SVG icons base */
   .ico { width: 16px; height: 16px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
@@ -829,24 +868,97 @@
     }
   }
 
-  /* Chat layout - 3 columns to stacked */
+  /* Chat layout — Calm Instrument: rail | thread, inspector opt-in 3rd col */
   .chat-layout {
     display: grid;
-    grid-template-columns: 260px 1fr 280px;
-    gap: 0;
+    grid-template-columns: 260px 1fr;
+    gap: 12px;
     height: 100%;
   }
+  .chat-layout.inspector-open { grid-template-columns: 260px 1fr 320px; }
+  .chat-sessions, .chat-inspector, .chat-thread { border-color: var(--line-soft); }
+  .chat-inspector { display: none; flex-direction: column; overflow: hidden; padding: 0; }
+  .chat-layout.inspector-open .chat-inspector { display: flex; }
+  .chat-inspector-toggle.is-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+  /* Sessions rail rows */
+  .chat-rail-row {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line-soft);
+    border-left: 2px solid transparent;
+    cursor: pointer;
+    transition: background .12s ease, border-color .12s ease;
+  }
+  .chat-rail-row:hover { background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  .chat-rail-row.active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 5%, transparent); }
+  .chat-rail-title { font-family: var(--display); font-size: 13px; font-weight: 500; color: var(--text-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-rail-row.active .chat-rail-title { color: var(--text); }
+  .chat-rail-meta { font-family: var(--display); font-size: 11px; color: var(--muted); }
+  .chat-rail-icon-btn {
+    background: transparent; border: none; color: var(--muted); cursor: pointer;
+    padding: 4px; border-radius: var(--radius-inline, 4px); display: inline-flex; align-items: center; justify-content: center;
+    transition: color .12s ease, background .12s ease;
+  }
+  .chat-rail-icon-btn:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .chat-rail-icon-btn.is-active { color: var(--accent); }
   /* Session-rail row actions: reveal on hover (touch devices always show). */
   .chat-sess-actions { opacity: 0; transition: opacity .12s ease; }
   .chat-sess-row:hover .chat-sess-actions { opacity: 1; }
   @media (hover: none) { .chat-sess-actions { opacity: 1; } }
+
+  /* Thread header — quiet pill controls, no mono title bar */
+  .chat-thread-header { padding: 14px 18px; border-bottom: 1px solid var(--line-soft); display: flex; align-items: center; gap: 12px; }
+  .chat-thread-name { font-family: var(--display); font-size: 15px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chat-thread-sub { font-family: var(--display); font-size: 11px; color: var(--muted); margin-top: 2px; display: flex; gap: 10px; align-items: center; }
+  .chat-pill-select, .chat-pill-btn {
+    border: 1px solid var(--line-soft); border-radius: var(--radius-pill, 999px);
+    background: transparent; color: var(--text-soft); font-family: var(--display); font-size: 12px;
+    padding: 6px 12px; cursor: pointer; transition: all .12s ease;
+  }
+  .chat-pill-btn:hover, .chat-pill-select:hover { border-color: var(--accent); color: var(--text); }
+  .chat-pill-btn.is-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+
+  /* Message bubbles — proportional prose, hairline surfaces (no gradients) */
+  .chat-bubble { border: 1px solid var(--line-soft); padding: 14px 16px; }
+  .chat-bubble-user { background: color-mix(in srgb, var(--accent) 8%, var(--panel)); border-color: color-mix(in srgb, var(--accent) 25%, var(--line-soft)); border-radius: var(--radius-panel, 6px) var(--radius-panel, 6px) 4px var(--radius-panel, 6px); }
+  .chat-bubble-agent { background: var(--panel); border-radius: var(--radius-panel, 6px) var(--radius-panel, 6px) var(--radius-panel, 6px) 4px; }
+  .chat-bubble-meta { font-family: var(--display); font-size: 11px; color: var(--muted); }
+  .chat-bubble-body { font-family: var(--display); font-size: 14.5px; line-height: 1.55; color: var(--text); }
+  .chat-bubble-body code, .chat-bubble-body pre, .chat-bubble-body pre code { font-family: var(--mono); }
+  .chat-cursor { display: inline-block; color: var(--accent); animation: chat-cursor-pulse 1.2s ease-in-out infinite; }
+  @keyframes chat-cursor-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.15; } }
+
+  /* Composer — stacked textarea + action row, circular icon buttons */
+  .chat-composer-shell { border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px); padding: 12px; background: var(--panel); }
+  .chat-composer-textarea {
+    width: 100%; background: transparent; border: 0; outline: 0;
+    color: var(--text); font-family: var(--display); font-size: 14px;
+    resize: none; line-height: 1.5; min-height: 24px; max-height: 160px; overflow-y: auto;
+  }
+  .chat-composer-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line-soft); }
+  .chat-icon-btn {
+    width: 30px; height: 30px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: 1px solid transparent; color: var(--muted); cursor: pointer; transition: all .12s ease; flex: none;
+  }
+  .chat-icon-btn:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .chat-icon-btn.is-active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, transparent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .chat-icon-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .chat-send-btn {
+    background: var(--accent); color: var(--icon-on-accent, #04141c); border: none; border-radius: var(--radius-pill, 999px);
+    padding: 8px 16px; font-family: var(--display); font-size: 12px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px; transition: opacity .12s ease; flex: none;
+  }
+  .chat-send-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .chat-kbd-hint { font-family: var(--display); font-size: 11px; color: var(--muted); margin-left: auto; white-space: nowrap; }
+
   @media (max-width: 1024px) {
-    .chat-layout { grid-template-columns: 200px 1fr; }
+    .chat-layout, .chat-layout.inspector-open { grid-template-columns: 200px 1fr !important; }
     /* !important beats the inline style={{display:'flex'}} on the panel */
-    .chat-layout .chat-inspector { display: none !important; }
+    .chat-layout .chat-inspector, .chat-layout.inspector-open .chat-inspector { display: none !important; }
+    .chat-inspector-toggle { display: none !important; }
   }
   @media (max-width: 768px) {
-    .chat-layout { grid-template-columns: 1fr !important; }
+    .chat-layout, .chat-layout.inspector-open { grid-template-columns: 1fr !important; }
     /* !important beats the inline style={{display:'flex'}} on the panel */
     .chat-layout .chat-sessions { display: none !important; }
     .chat-layout .chat-sessions.mob-open {
@@ -868,22 +980,18 @@
     }
   }
 
-  /* ── Mobile chat composer ────────────────────────────────────────────
-     On desktop the caret + textarea + action buttons sit on one row. On a
-     phone that squeezes the textarea to a few characters, so wrap: textarea
-     takes the full first line, action buttons flow onto the line below. */
+  /* ── Mobile chat header / composer ───────────────────────────────────
+     Composer is a vertical stack (textarea, then action row) at every
+     width already, so no wrap hack is needed there. On a phone, drop the
+     redundant thread name/sub line (topbar already reads "Chat") and let
+     the agent picker fill the row; give action-row icon buttons roomier
+     touch targets. */
   @media (max-width: 640px) {
-    .chat-composer-row { flex-wrap: wrap; row-gap: 8px; }
-    .chat-composer-row > .chat-prompt-caret { display: none; }
-    .chat-composer-input { flex: 1 1 100% !important; }
-    /* Action buttons: comfortable touch targets on their own row */
-    .chat-composer-row .nc-btn { min-height: 40px; }
-    .chat-composer-row .nc-btn.primary { flex: 1 1 auto; justify-content: center; }
-
-    /* Chat thread header: drop the redundant "New chat · msgs · live" text
-       (topbar already reads "Chat") and let the agent picker fill the row. */
-    .chat-thread-title { display: none !important; }
-    .chat-agent-select { flex: 1 1 auto; width: auto !important; min-width: 0; }
+    .chat-icon-btn { width: 36px; height: 36px; }
+    .chat-send-btn { min-height: 36px; }
+    .chat-kbd-hint { display: none; }
+    .chat-thread-name, .chat-thread-sub { display: none !important; }
+    .chat-pill-select { flex: 1 1 auto; width: auto !important; min-width: 0; }
   }
 
   /* Overview 3-column layout */
@@ -1279,7 +1387,53 @@
       grid-template-columns: 1fr;
     }
   }
-  
+
+  /* ============================================================
+     AGENTS — "Calm Instrument" roster
+     Hairline cards, quiet inline meta, icon-only actions. No
+     per-card glow/tilt/gradient — matches Overview's ov-block language.
+     ============================================================ */
+  .ag-toolbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; margin-bottom: 20px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+  }
+  .ag-toolbar-spacer { flex: 1; }
+
+  .ag-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+  @media (max-width: 640px) { .ag-grid { grid-template-columns: 1fr; } }
+
+  .ag-card {
+    border: 1px solid var(--line-soft);
+    border-radius: var(--radius-panel, 6px);
+    padding: 16px;
+    background: var(--panel);
+    transition: background 160ms ease-out, border-color 160ms ease-out;
+  }
+  .ag-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+  .ag-card.is-temp { border-color: color-mix(in srgb, var(--violet) 32%, var(--line-soft)); }
+  .ag-card.is-inactive { opacity: 0.5; }
+
+  .ag-head { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+  .ag-avatar {
+    width: 40px; height: 40px; flex: none; border-radius: var(--radius-control, 8px);
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+    font-family: var(--display); font-weight: 600; font-size: 15px;
+    background: color-mix(in srgb, var(--ag-accent, var(--accent)) 16%, transparent);
+    color: var(--ag-accent, var(--accent));
+    border: 1px solid color-mix(in srgb, var(--ag-accent, var(--accent)) 32%, transparent);
+  }
+  .ag-name { font-family: var(--display); font-size: 15px; font-weight: 600; letter-spacing: -0.005em; }
+  .ag-role { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+  .ag-desc { font-size: 12px; color: var(--text-soft); line-height: 1.5; margin-bottom: 12px; min-height: 18px; }
+  .ag-meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 3px 0; margin-bottom: 12px; }
+  .ag-meta b { color: var(--text-soft); font-weight: 500; }
+  .ag-meta .sep { margin: 0 7px; opacity: 0.5; }
+  .ag-caps { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 12px; min-height: 20px; }
+  .ag-actions { display: flex; align-items: center; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+  .ag-actions .nc-btn.grow { flex: 1; }
+  .ag-actions .nc-btn.icon-only { flex: none; width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; }
+
   /* Stat card mobile scaling */
   .stat-card {
     padding: 14px;

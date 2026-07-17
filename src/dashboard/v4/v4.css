@@ -799,6 +799,28 @@ body {
 .grid-responsive { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
 .kanban-grid { display: grid; gap: 14px; grid-template-columns: repeat(4, 1fr); }
 
+/* ── Agents roster (parity with v2 index.html "Calm Instrument" pass) ────── */
+.ag-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; margin-bottom: 20px; border: 1px solid var(--line-soft); border-radius: var(--radius-md); }
+.ag-toolbar-spacer { flex: 1; }
+.ag-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); }
+@media (max-width: 640px) { .ag-grid { grid-template-columns: 1fr; } }
+.ag-card { border: 1px solid var(--line-soft); border-radius: var(--radius-md); padding: 16px; background: var(--surface-1, var(--panel)); transition: background 160ms ease-out, border-color 160ms ease-out; }
+.ag-card:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+.ag-card.is-temp { border-color: color-mix(in srgb, var(--violet, var(--accent)) 32%, var(--line-soft)); }
+.ag-card.is-inactive { opacity: 0.5; }
+.ag-head { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
+.ag-avatar { width: 40px; height: 40px; flex: none; border-radius: var(--radius-sm); display: flex; align-items: center; justify-content: center; overflow: hidden; font-family: var(--display); font-weight: 600; font-size: 15px; background: color-mix(in srgb, var(--ag-accent, var(--accent)) 16%, transparent); color: var(--ag-accent, var(--accent)); border: 1px solid color-mix(in srgb, var(--ag-accent, var(--accent)) 32%, transparent); }
+.ag-name { font-family: var(--display); font-size: 15px; font-weight: 600; letter-spacing: -0.005em; }
+.ag-role { font-family: var(--mono); font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+.ag-desc { font-size: 12px; color: var(--text-soft); line-height: 1.5; margin-bottom: 12px; min-height: 18px; }
+.ag-meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 3px 0; margin-bottom: 12px; }
+.ag-meta b { color: var(--text-soft); font-weight: 500; }
+.ag-meta .sep { margin: 0 7px; opacity: 0.5; }
+.ag-caps { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 12px; min-height: 20px; }
+.ag-actions { display: flex; align-items: center; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line-soft); }
+.ag-actions .nc-btn.grow { flex: 1; }
+.ag-actions .nc-btn.icon-only { flex: none; width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; }
+
 /* ── Chat layout ───────────────────────────────────────────────────────────── */
 .chat-layout {
   display: grid; grid-template-columns: 260px 1fr 280px; gap: 0; height: 100%;

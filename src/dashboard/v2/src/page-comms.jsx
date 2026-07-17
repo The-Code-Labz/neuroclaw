@@ -622,7 +622,7 @@ const Comms = () => {
       />
 
       {/* ── Summary bar ── */}
-      <div className="nc-panel glow" style={{ display: 'flex', gap: 0, marginBottom: 14, padding: 0, overflow: 'hidden' }}>
+      <div className="nc-panel" style={{ display: 'flex', gap: 0, marginBottom: 14, padding: 0, overflow: 'hidden', borderColor: 'var(--line-soft)' }}>
         {[
           { label: 'TOTAL',     value: total,      cls: 'blue',   active: statusFilter === 'all',        onClick: () => setStatusFilter('all') },
           { label: 'PENDING',   value: pending,    cls: 'amber',  active: statusFilter === 'pending',    onClick: () => setStatusFilter(statusFilter === 'pending'   ? 'all' : 'pending') },

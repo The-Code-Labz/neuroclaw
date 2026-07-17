@@ -78,10 +78,11 @@ const NEON_GRID: ThemeDef = {
     '--mono': "'JetBrains Mono', ui-monospace, monospace",
     '--display': "'Space Grotesk', system-ui, sans-serif",
     // Text painted directly on a solid --accent/--accent-2 surface (buttons,
-    // avatar badges). White reads well against this theme's bright cyan-blue
-    // accent; Odyssey's lighter accent needs the opposite (near-black), which
-    // is exactly why this is its own token rather than reusing --text.
-    '--icon-on-accent': '#fff',
+    // avatar badges). Corrected 2026-07-16 (F.R.I.D.A.Y contrast pass): white
+    // on this theme's bright cyan-blue accent (#00b7ff) only measures 2.28:1
+    // — fails WCAG AA and reads as washed-out/illegible. Deep navy-black
+    // measures 8.22:1 (AAA) and stays crisp on both --accent and --accent-2.
+    '--icon-on-accent': '#04141c',
     // Shell dimensions (--shell-*) and chat height (--chat-h/--chat-min-h) are
     // NO LONGER defined per color-theme. They are owned exclusively by the
     // LAYOUTS registry below (data-layout axis) — a color theme sets palette,
@@ -185,7 +186,7 @@ const SANCTUARY: ThemeDef = {
   label: 'Sanctuary',
   description: 'Warm parchment, brass, ink. A reading room at 4pm — calm and unhurried.',
   mode: 'light',
-  preview: { bg: '#F4EFE6', surface: '#FBF8F1', accent: '#B8862B', text: '#2C2418' },
+  preview: { bg: '#F4EFE6', surface: '#FBF8F1', accent: '#886117', text: '#2C2418' },
   tokens: {
     // Backgrounds
     '--bg-canvas': '#F4EFE6',
@@ -203,15 +204,20 @@ const SANCTUARY: ThemeDef = {
     '--border-subtle': '#E1D7C2',
     '--border-default': '#D0C3A6',
     '--border-strong': '#B8A98A',
-    // Accent
-    '--accent': '#B8862B',
-    '--accent-hover': '#C99535',
-    '--accent-active': '#9D721F',
-    '--accent-soft': 'rgba(184, 134, 43, 0.12)',
-    '--accent-soft-strong': 'rgba(184, 134, 43, 0.24)',
-    // Semantic
+    // Accent — corrected 2026-07-16 (F.R.I.D.A.Y contrast pass): the original
+    // #B8862B only measured 2.83:1 as plain text on --bg-canvas (fails AA),
+    // which is exactly the "too bright, text unreadable" complaint — brass on
+    // parchment blended instead of standing out. Darkened to #886117, which
+    // hits 4.86:1 on bg / 5.25:1 on panel (AA) while keeping the same hue.
+    '--accent': '#886117',
+    '--accent-hover': '#A67722',
+    '--accent-active': '#6B4A11',
+    '--accent-soft': 'rgba(136, 97, 23, 0.12)',
+    '--accent-soft-strong': 'rgba(136, 97, 23, 0.24)',
+    // Semantic — warning darkened for the same reason (#C68A2E was 2.59:1 on
+    // bg; #8A5D13 is 5.02:1).
     '--success': '#5E7A3F',
-    '--warning': '#C68A2E',
+    '--warning': '#8A5D13',
     '--error': '#A8472E',
     '--info': '#6B7D8C',
     // Icon ramp
@@ -223,7 +229,7 @@ const SANCTUARY: ThemeDef = {
     // Interaction states
     '--state-hover-bg': 'rgba(44, 36, 24, 0.05)',
     '--state-active-bg': 'rgba(44, 36, 24, 0.09)',
-    '--focus-ring': '0 0 0 2px rgba(184, 134, 43, 0.40)',
+    '--focus-ring': '0 0 0 2px rgba(136, 97, 23, 0.40)',
     // Legacy aliases
     '--accent-2': 'var(--accent)',
     '--accent-muted-bg': 'var(--accent-soft)',
