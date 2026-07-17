@@ -154,6 +154,11 @@ export const runMontageShape = {
 };
 export const runMontageSchema = z.object(runMontageShape);
 
+export const gameBuildShape = {
+  brief: z.string().min(1).describe('A one-sentence description of the game to build, including controls/theme/goal for best results (e.g. "a fast 2-button endless runner with a high score"). The engine produces ONE self-contained, playable HTML5 canvas game that lands in Studio › Games.'),
+};
+export const gameBuildSchema = z.object(gameBuildShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),

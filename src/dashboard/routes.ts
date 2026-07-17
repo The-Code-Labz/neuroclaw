@@ -7650,6 +7650,49 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     });
   });
 
+  // ── Game Studio ──────────────────────────────────────────────────────────
+  // Games are Canvas projects tagged brief.kind='game'. They reuse the whole
+  // Canvas engine (generate → store → CSP-sandboxed /view) with a game-tuned
+  // prompt. Play via /api/canvas/artifact/:id/view; delete via the canvas route.
+  app.get('/api/game/projects', async (c) => {
+    const { listProjects } = await import('../skills/canvas');
+    const list = listProjects()
+      .filter(p => p.brief?.kind === 'game')
+      .map(p => ({
+        ...p,
+        artifacts: p.artifacts.map(a => ({ ...a, content: a.type === 'html' ? `[${a.content.length} bytes]` : a.content })),
+      }));
+    return c.json(list);
+  });
+
+  app.post('/api/game/generate', async (c) => {
+    const body = await c.req.json<{ brief: string; projectId?: string }>().catch(() => ({} as any));
+    if (!body.brief || typeof body.brief !== 'string') {
+      return c.json({ error: 'brief is required' }, 400);
+    }
+    const { generate } = await import('../skills/canvas');
+    return streamSSE(c, async (stream) => {
+      let clientGone = false;
+      c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
+      try {
+        for await (const evt of generate({ brief: body.brief, kind: 'game' }, { projectId: body.projectId })) {
+          if (clientGone) break;
+          try { await stream.writeSSE({ data: JSON.stringify(evt) }); }
+          catch { clientGone = true; break; }
+        }
+      } catch (err) {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) }); }
+        catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
+      }
+      try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
+    });
+  });
+
   app.post('/api/canvas/iterate', async (c) => {
     const body = await c.req.json<{ artifactId: string; instruction: string }>().catch(() => ({} as any));
     if (!body.artifactId || !body.instruction) {

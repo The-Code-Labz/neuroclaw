@@ -1108,6 +1108,21 @@
     ],
     "additionalProperties": false
   },
+  "game_build": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "brief": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A one-sentence description of the game to build, including controls/theme/goal for best results (e.g. \"a fast 2-button endless runner with a high score\"). The engine produces ONE self-contained, playable HTML5 canvas game that lands in Studio › Games."
+      }
+    },
+    "required": [
+      "brief"
+    ],
+    "additionalProperties": false
+  },
   "gemini_image_edit": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2904,6 +2919,35 @@
     },
     "required": [
       "content"
+    ],
+    "additionalProperties": false
+  },
+  "run_montage": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "brief": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The creative brief for the montage — what the video should be about. Sachi reasons over this to author each stage. Persisted on the node so gate-resumes can re-read it."
+      },
+      "pipeline_type": {
+        "description": "OpenMontage pipeline manifest id (default \"mvp_zero_key\"). mvp_zero_key = 4 tool-exec stages (assets→edit→compose→publish). explainer/cinematic/animation add reasoning stages (verify vendored first).",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Reuse an existing project id, or omit to auto-generate (nc-montage-<ts>). Must match ^[a-zA-Z0-9._-]{1,64}$.",
+        "type": "string"
+      },
+      "priority": {
+        "description": "Task priority for the Sachi assignment (default 55).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      }
+    },
+    "required": [
+      "brief"
     ],
     "additionalProperties": false
   },
