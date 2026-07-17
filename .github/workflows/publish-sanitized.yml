@@ -13,8 +13,8 @@ on:
         type: boolean
         default: false
   # Optional: uncomment to auto-run on a schedule instead of manual trigger
-  # schedule:
-  #   - cron: "0 6 * * 1"   # weekly, Monday 06:00 UTC
+  schedule:
+    - cron: "0 6 * * 1"   # weekly, Monday 06:00 UTC
 
 permissions:
   contents: read   # this job never needs write on the PRIVATE repo
