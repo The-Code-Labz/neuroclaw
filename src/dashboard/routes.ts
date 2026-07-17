@@ -117,6 +117,9 @@ import {
   createNote as createAgentNote, updateNote as updateAgentNote, deleteNote as deleteAgentNote,
 } from '../system/notes-store';
 import {
+  listWorkspaces, listWorkspaceFiles, readWorkspaceFile, resolveWorkspaceFile, fileKind as wsFileKind,
+} from '../system/workspace-browser';
+import {
   mediaEnabled, listMedia, getMediaItem, presignDownload as presignMediaDownload,
   setArchived as setMediaArchived, deleteMedia, registerMediaFromUrl, registerMediaFromBase64,
   type MediaKind,
@@ -2926,6 +2929,59 @@ except Exception as e:
   app.delete('/api/notes/:id', (c) => {
     const removed = deleteAgentNote(c.req.param('id'));
     return c.json(removed ? { ok: true } : { ok: false, error: 'not found' }, removed ? 200 : 404);
+  });
+
+  // ── Workspace artifacts (read-only introspection) ─────────────────────────
+  // Browse what agents actually wrote into the scoped file sandbox
+  // (`workspaces/<session>/<agent>/`), even when a mid-task error swallowed the
+  // chat reply. List → files → read/preview. Read-only; traversal-guarded.
+  app.get('/api/workspace-artifacts', async (c) => {
+    try {
+      return c.json({ ok: true, items: await listWorkspaces() });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err), items: [] }, 500);
+    }
+  });
+
+  app.get('/api/workspace-artifacts/:session/:agent/files', async (c) => {
+    const r = await listWorkspaceFiles(c.req.param('session'), c.req.param('agent'));
+    return r ? c.json({ ok: true, ...r }) : c.json({ ok: false, error: 'workspace not found' }, 404);
+  });
+
+  app.get('/api/workspace-artifacts/:session/:agent/file', async (c) => {
+    const rel = c.req.query('path');
+    if (!rel) return c.json({ ok: false, error: 'path required' }, 400);
+    const f = await readWorkspaceFile(c.req.param('session'), c.req.param('agent'), rel);
+    return f ? c.json({ ok: true, ...f }) : c.json({ ok: false, error: 'file not found' }, 404);
+  });
+
+  // Raw byte serve for inline preview (images / pdf / html). Traversal-guarded
+  // by resolveWorkspaceFile; served no-store and nosniff.
+  app.get('/api/workspace-artifacts/:session/:agent/raw', async (c) => {
+    const rel = c.req.query('path');
+    if (!rel) return c.json({ ok: false, error: 'path required' }, 400);
+    const abs = resolveWorkspaceFile(c.req.param('session'), c.req.param('agent'), rel);
+    if (!abs || !fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
+      return c.json({ ok: false, error: 'file not found' }, 404);
+    }
+    const MIME: Record<string, string> = {
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+      '.gif': 'image/gif', '.svg': 'image/svg+xml', '.avif': 'image/avif', '.pdf': 'application/pdf',
+      '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime',
+      '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg',
+    };
+    const ext = path.extname(abs).toLowerCase();
+    const kind = wsFileKind(abs);
+    const buf = fs.readFileSync(abs);
+    return new Response(new Uint8Array(buf), {
+      status: 200,
+      headers: {
+        'Content-Type': MIME[ext] || (kind === 'text' ? 'text/plain; charset=utf-8' : 'application/octet-stream'),
+        'Content-Length': String(buf.length),
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 
   // ── Media gallery (agent_media) ───────────────────────────────────────────
@@ -7587,6 +7643,49 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         try {
           await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) });
         } catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
+      }
+      try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
+    });
+  });
+
+  // ── Game Studio ──────────────────────────────────────────────────────────
+  // Games are Canvas projects tagged brief.kind='game'. They reuse the whole
+  // Canvas engine (generate → store → CSP-sandboxed /view) with a game-tuned
+  // prompt. Play via /api/canvas/artifact/:id/view; delete via the canvas route.
+  app.get('/api/game/projects', async (c) => {
+    const { listProjects } = await import('../skills/canvas');
+    const list = listProjects()
+      .filter(p => p.brief?.kind === 'game')
+      .map(p => ({
+        ...p,
+        artifacts: p.artifacts.map(a => ({ ...a, content: a.type === 'html' ? `[${a.content.length} bytes]` : a.content })),
+      }));
+    return c.json(list);
+  });
+
+  app.post('/api/game/generate', async (c) => {
+    const body = await c.req.json<{ brief: string; projectId?: string }>().catch(() => ({} as any));
+    if (!body.brief || typeof body.brief !== 'string') {
+      return c.json({ error: 'brief is required' }, 400);
+    }
+    const { generate } = await import('../skills/canvas');
+    return streamSSE(c, async (stream) => {
+      let clientGone = false;
+      c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
+      try {
+        for await (const evt of generate({ brief: body.brief, kind: 'game' }, { projectId: body.projectId })) {
+          if (clientGone) break;
+          try { await stream.writeSSE({ data: JSON.stringify(evt) }); }
+          catch { clientGone = true; break; }
+        }
+      } catch (err) {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) }); }
+        catch { /* client gone */ }
       } finally {
         clearInterval(keepalive);
       }

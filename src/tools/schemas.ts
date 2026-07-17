@@ -154,6 +154,11 @@ export const runMontageShape = {
 };
 export const runMontageSchema = z.object(runMontageShape);
 
+export const gameBuildShape = {
+  brief: z.string().min(1).describe('A one-sentence description of the game to build, including controls/theme/goal for best results (e.g. "a fast 2-button endless runner with a high score"). The engine produces ONE self-contained, playable HTML5 canvas game that lands in Studio › Games.'),
+};
+export const gameBuildSchema = z.object(gameBuildShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),
@@ -1047,3 +1052,12 @@ export const geminiImageEditShape = {
   image_path: z.string().describe('Absolute path to a PNG or JPEG to edit.'),
 };
 export const geminiImageEditSchema = z.object(geminiImageEditShape);
+
+// ── Loop Engineering (loop_run) ─────────────────────────────────────────────
+export const loopRunShape = {
+  goal:          z.string().describe('What the loop should produce — the objective the builder must satisfy and the verifier grades against.'),
+  artifact_kind: z.enum(['code', 'prose', 'unknown']).optional().describe("Kind of artifact being built: 'code', 'prose', or 'unknown' (default). Routes the verifier's tier-1 model."),
+  acceptance:    z.string().optional().describe('Explicit acceptance criteria that must ALL be met for the loop to pass. Folded into both the build and verify prompts.'),
+  max_rounds:    z.number().int().min(1).max(8).optional().describe('Override the max build→verify rounds (default from config, hard-capped at 8).'),
+};
+export const loopRunSchema = z.object(loopRunShape);

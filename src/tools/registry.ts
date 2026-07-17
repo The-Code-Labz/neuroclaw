@@ -83,6 +83,7 @@ import * as S from './schemas';
 import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
 import { docNotebooksEnabled } from '../system/doc-notebooks';
 import { listNotes, getNote, getNoteByTitle, createNote, appendNote } from '../system/notes-store';
+import { runLoopTask } from '../system/loop-runner';
 import { mediaEnabled, listMedia as listMediaStore, registerMediaFromUrl, registerMediaFromBase64 } from '../system/media-store';
 import {
   archiveEnabled,
@@ -684,6 +685,37 @@ export const registry: ToolDef[] = [
       return { ok: true, id: note.id, title: note.title, chars: note.content.length, url: `/dashboard#notes` };
     },
   },
+  // ── Loop Engineering (adversarial build → verify → loop-until-gate) ────────
+  // Iteratively refine an artifact: a tool-less LLM builder produces it, the
+  // tier-2 review service grades it, and the critique feeds back for a revised
+  // attempt — repeating until the gate passes or a bound trips (rounds / wall-
+  // clock / stall / cost). Best for a self-contained artifact (a spec, a doc, a
+  // function, a plan) whose quality benefits from a critique-revise cycle.
+  {
+    name:        'loop_run',
+    description: 'Iteratively refine an artifact via an adversarial build → verify → loop-until-gate cycle. A builder drafts the artifact for your goal, a reviewer grades it against the goal + acceptance criteria, and the critique feeds back for a revised attempt until it passes or a bound trips. Returns { ok, passed, rounds, stopReason, artifact, feedback }. Use for a self-contained artifact (spec, doc, function, plan) that benefits from critique-revise. NOT for multi-file builds or anything needing tool execution.',
+    schema:      S.loopRunSchema,
+    shape:       S.loopRunShape,
+    gate:        gateMcp,
+    handler: async (args, ctx) => {
+      const result = await runLoopTask({
+        goal:         args.goal,
+        artifactKind: args.artifact_kind,
+        acceptance:   args.acceptance,
+        maxRounds:    args.max_rounds,
+        runId:        ctx.runId ?? undefined,
+      });
+      return {
+        ok:         true,
+        passed:     result.passed,
+        rounds:     result.rounds,
+        stopReason: result.stopReason,
+        artifact:   result.finalArtifact,
+        feedback:   result.finalFeedback,
+        elapsedMs:  result.elapsedMs,
+      };
+    },
+  },
   {
     name:        'append_note',
     core:        true,
@@ -905,6 +937,43 @@ export const registry: ToolDef[] = [
       logHive('agent_task_assigned', `run_montage: assigned "${taskTitle}" to Sachi Komine`, sachi.id, { taskId: task.id, projectId: pid, pipeline });
 
       return { ok: true, project_id: pid, pipeline_type: pipeline, next_stage: parsed.next, task_id: task.id, assigned_to: sachi.name };
+    },
+  },
+
+  // ── Game Studio ────────────────────────────────────────────────────────────
+  {
+    name:        'game_build',
+    description: 'Build a real, playable browser game from a one-sentence description. Produces ONE self-contained HTML5 canvas game (inline JS, keyboard + touch controls, session high-score) that lands in the Studio › Games gallery, playable in-browser. Reuses the Canvas engine with a game-tuned prompt — no external assets, runs in a sandboxed iframe. The more specific the brief (controls, theme, goal), the better the game. Returns the game id + a play URL. Takes ~30s–2 min.',
+    schema:  S.gameBuildSchema,
+    shape:   S.gameBuildShape,
+    handler: async (args) => {
+      const brief = (args.brief ?? '').trim();
+      if (!brief) return { ok: false, error: 'brief is required' };
+      const { generate } = await import('../skills/canvas');
+      let projectId: string | undefined;
+      let artifactId: string | undefined;
+      let error: string | undefined;
+      let chars = 0;
+      try {
+        for await (const evt of generate({ brief, kind: 'game' })) {
+          if (evt.type === 'project.start') projectId = evt.payload.projectId;
+          else if (evt.type === 'chunk') chars += (evt.payload?.text || '').length;
+          else if (evt.type === 'artifact.emit') artifactId = evt.payload.id;
+          else if (evt.type === 'error') error = evt.payload?.message;
+        }
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      if (error) return { ok: false, error };
+      if (!artifactId) return { ok: false, error: `game build produced no artifact (${chars} chars streamed)` };
+      logger.info(`game_build: built game — project=${projectId} artifact=${artifactId} chars=${chars}`);
+      return {
+        ok: true,
+        game_id: projectId,
+        artifact_id: artifactId,
+        play_url: `/api/canvas/artifact/${artifactId}/view`,
+        note: 'Playable in Studio › Games. Session high-score only (sandboxed — no persistence).',
+      };
     },
   },
 
