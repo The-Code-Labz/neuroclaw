@@ -1447,6 +1447,13 @@
     .gap-responsive { gap: 10px; }
   }
 
+  /* Native <select> popups default to a white OS/browser popup; without this,
+     any select using light inherited text color renders near-invisible text
+     on a white dropdown list. Forces the browser to draw the popup itself
+     (background + text) using its dark UI theme. Global safety net so this
+     class of bug can't recur on any page. */
+  select { color-scheme: dark; }
+
 </style>
 
 </head>

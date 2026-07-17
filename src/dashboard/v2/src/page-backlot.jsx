@@ -134,8 +134,13 @@ const OverridePanel = ({ id, overrides, onSaved }) => {
     finally { setSaving(false); }
   };
 
+  // colorScheme:'dark' makes the browser render the native <option> popup using
+  // dark chrome (dark bg, light text) instead of defaulting to a white popup that
+  // the inherited light text color becomes invisible against.
   const sel = { padding: '6px 8px', borderRadius: 6, background: 'rgba(255,255,255,0.04)',
-                border: '1px solid rgba(255,255,255,0.12)', color: 'inherit', fontSize: 12, minWidth: 150 };
+                border: '1px solid rgba(255,255,255,0.12)', color: '#e4e7f0', fontSize: 12,
+                minWidth: 150, colorScheme: 'dark' };
+  const opt = { background: '#181a20', color: '#e4e7f0' };
   const lbl = { fontSize: 10, color: '#8892a0', marginBottom: 4, display: 'block' };
 
   return (
@@ -150,9 +155,9 @@ const OverridePanel = ({ id, overrides, onSaved }) => {
           <label style={lbl}>Image provider</label>
           <select style={sel} value={imageProvider}
             onChange={e => { setImageProvider(e.target.value); setImageModel(''); }}>
-            <option value="">(pipeline default)</option>
+            <option style={opt} value="">(pipeline default)</option>
             {providers.map(p => (
-              <option key={p.id} value={p.id}>{p.label}{p.degraded ? ' ⚠' : ''}</option>
+              <option style={opt} key={p.id} value={p.id}>{p.label}{p.degraded ? ' ⚠' : ''}</option>
             ))}
           </select>
         </div>
@@ -160,15 +165,15 @@ const OverridePanel = ({ id, overrides, onSaved }) => {
           <label style={lbl}>Image model</label>
           <select style={sel} value={imageModel} disabled={!imageProvider}
             onChange={e => setImageModel(e.target.value)}>
-            <option value="">(provider default)</option>
-            {modelsForProvider.map(m => <option key={m} value={m}>{m}</option>)}
+            <option style={opt} value="">(provider default)</option>
+            {modelsForProvider.map(m => <option style={opt} key={m} value={m}>{m}</option>)}
           </select>
         </div>
         <div>
           <label style={lbl}>Narration voice (Kokoro)</label>
           <select style={sel} value={ttsVoice} onChange={e => setTtsVoice(e.target.value)}>
-            <option value="">(default · af_heart)</option>
-            {voices.map(v => <option key={v.id} value={v.id}>{v.name || v.id}</option>)}
+            <option style={opt} value="">(default · af_heart)</option>
+            {voices.map(v => <option style={opt} key={v.id} value={v.id}>{v.name || v.id}</option>)}
           </select>
         </div>
         <button className="nc-btn primary" disabled={saving} onClick={save} style={{ height: 32 }}>

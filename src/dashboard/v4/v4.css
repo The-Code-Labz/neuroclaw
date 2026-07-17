@@ -1476,3 +1476,6 @@ input.nc-input::placeholder { color: var(--text-tertiary); }
   .pulse, .orb, .orb::before, .orb.busy::before, .blink { animation: none !important; }
   .nc-btn, .nc-panel, .stat-card, .agent-card, .agent-row, .provider-row, .hive-row { transition: none !important; }
 }
+
+/* Native select popup contrast fix — see v2/index.html for full explanation. */
+select { color-scheme: dark; }
