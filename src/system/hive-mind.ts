@@ -88,6 +88,8 @@ export type HiveAction =
   | 'review_failopen_risky'
   | 'self_heal_storm'
   | 'self_heal_learned'
+  | 'loop_passed'
+  | 'loop_stopped'
   | 'browser_action'
   | 'web_search'
   | 'provider_cooldown_set'

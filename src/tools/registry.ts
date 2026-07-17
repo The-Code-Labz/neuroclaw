@@ -83,6 +83,7 @@ import * as S from './schemas';
 import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
 import { docNotebooksEnabled } from '../system/doc-notebooks';
 import { listNotes, getNote, getNoteByTitle, createNote, appendNote } from '../system/notes-store';
+import { runLoopTask } from '../system/loop-runner';
 import { mediaEnabled, listMedia as listMediaStore, registerMediaFromUrl, registerMediaFromBase64 } from '../system/media-store';
 import {
   archiveEnabled,
@@ -682,6 +683,37 @@ export const registry: ToolDef[] = [
         agentId: ctx.agentId ?? null,
       });
       return { ok: true, id: note.id, title: note.title, chars: note.content.length, url: `/dashboard#notes` };
+    },
+  },
+  // ── Loop Engineering (adversarial build → verify → loop-until-gate) ────────
+  // Iteratively refine an artifact: a tool-less LLM builder produces it, the
+  // tier-2 review service grades it, and the critique feeds back for a revised
+  // attempt — repeating until the gate passes or a bound trips (rounds / wall-
+  // clock / stall / cost). Best for a self-contained artifact (a spec, a doc, a
+  // function, a plan) whose quality benefits from a critique-revise cycle.
+  {
+    name:        'loop_run',
+    description: 'Iteratively refine an artifact via an adversarial build → verify → loop-until-gate cycle. A builder drafts the artifact for your goal, a reviewer grades it against the goal + acceptance criteria, and the critique feeds back for a revised attempt until it passes or a bound trips. Returns { ok, passed, rounds, stopReason, artifact, feedback }. Use for a self-contained artifact (spec, doc, function, plan) that benefits from critique-revise. NOT for multi-file builds or anything needing tool execution.',
+    schema:      S.loopRunSchema,
+    shape:       S.loopRunShape,
+    gate:        gateMcp,
+    handler: async (args, ctx) => {
+      const result = await runLoopTask({
+        goal:         args.goal,
+        artifactKind: args.artifact_kind,
+        acceptance:   args.acceptance,
+        maxRounds:    args.max_rounds,
+        runId:        ctx.runId ?? undefined,
+      });
+      return {
+        ok:         true,
+        passed:     result.passed,
+        rounds:     result.rounds,
+        stopReason: result.stopReason,
+        artifact:   result.finalArtifact,
+        feedback:   result.finalFeedback,
+        elapsedMs:  result.elapsedMs,
+      };
     },
   },
   {
