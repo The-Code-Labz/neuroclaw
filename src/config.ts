@@ -260,6 +260,26 @@ export const config = {
         ['session_name', 'tagging', 'naming']),
     };
   },
+  get loop() {
+    // Loop Engineering — adversarial build → verify → loop-until-gate.
+    // All bounds are enforced together: whichever trips first ends the loop.
+    return {
+      enabled:           (process.env.LOOP_ENABLED ?? 'true').toLowerCase() !== 'false',
+      maxRounds:         parseInt(process.env.LOOP_MAX_ROUNDS ?? '4', 10),
+      // Per-round wall-clock cap (build+verify each get their own timeout below).
+      perRoundTimeoutMs: parseInt(process.env.LOOP_PER_ROUND_TIMEOUT_MS ?? '120000', 10),
+      // Independent hard verifier timeout so a hung gate can't deadlock the loop.
+      verifyTimeoutMs:   parseInt(process.env.LOOP_VERIFY_TIMEOUT_MS ?? '45000', 10),
+      // Total time budget across all rounds — checked before each round.
+      totalBudgetMs:     parseInt(process.env.LOOP_TOTAL_BUDGET_MS ?? '420000', 10),
+      // Consecutive repeat/oscillating critiques before declaring 'stalled'.
+      stallLimit:        parseInt(process.env.LOOP_STALL_LIMIT ?? '2', 10),
+      // Estimated-token cost gate — projected spend checked BEFORE each round.
+      maxTotalTokens:    parseInt(process.env.LOOP_MAX_TOTAL_TOKENS ?? '120000', 10),
+      // Builder model (MiniMax-M3 native lane by default; VoidAI id overrides).
+      builderModel:      process.env.LOOP_BUILDER_MODEL?.trim() || 'MiniMax-M3',
+    };
+  },
   get selfHeal() {
     // Master shadow / panic switch. When true it forces BOTH action mechanisms
     // inert, preserving the observe/learn-only posture. When false, two

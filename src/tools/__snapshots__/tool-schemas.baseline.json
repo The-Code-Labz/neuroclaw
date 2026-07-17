@@ -2075,6 +2075,39 @@
     "properties": {},
     "additionalProperties": false
   },
+  "loop_run": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "goal": {
+        "type": "string",
+        "description": "What the loop should produce — the objective the builder must satisfy and the verifier grades against."
+      },
+      "artifact_kind": {
+        "description": "Kind of artifact being built: 'code', 'prose', or 'unknown' (default). Routes the verifier's tier-1 model.",
+        "type": "string",
+        "enum": [
+          "code",
+          "prose",
+          "unknown"
+        ]
+      },
+      "acceptance": {
+        "description": "Explicit acceptance criteria that must ALL be met for the loop to pass. Folded into both the build and verify prompts.",
+        "type": "string"
+      },
+      "max_rounds": {
+        "description": "Override the max build→verify rounds (default from config, hard-capped at 8).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 8
+      }
+    },
+    "required": [
+      "goal"
+    ],
+    "additionalProperties": false
+  },
   "manage_project": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2904,6 +2937,35 @@
     },
     "required": [
       "content"
+    ],
+    "additionalProperties": false
+  },
+  "run_montage": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "brief": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The creative brief for the montage — what the video should be about. Sachi reasons over this to author each stage. Persisted on the node so gate-resumes can re-read it."
+      },
+      "pipeline_type": {
+        "description": "OpenMontage pipeline manifest id (default \"mvp_zero_key\"). mvp_zero_key = 4 tool-exec stages (assets→edit→compose→publish). explainer/cinematic/animation add reasoning stages (verify vendored first).",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Reuse an existing project id, or omit to auto-generate (nc-montage-<ts>). Must match ^[a-zA-Z0-9._-]{1,64}$.",
+        "type": "string"
+      },
+      "priority": {
+        "description": "Task priority for the Sachi assignment (default 55).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      }
+    },
+    "required": [
+      "brief"
     ],
     "additionalProperties": false
   },

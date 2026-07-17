@@ -1047,3 +1047,12 @@ export const geminiImageEditShape = {
   image_path: z.string().describe('Absolute path to a PNG or JPEG to edit.'),
 };
 export const geminiImageEditSchema = z.object(geminiImageEditShape);
+
+// ── Loop Engineering (loop_run) ─────────────────────────────────────────────
+export const loopRunShape = {
+  goal:          z.string().describe('What the loop should produce — the objective the builder must satisfy and the verifier grades against.'),
+  artifact_kind: z.enum(['code', 'prose', 'unknown']).optional().describe("Kind of artifact being built: 'code', 'prose', or 'unknown' (default). Routes the verifier's tier-1 model."),
+  acceptance:    z.string().optional().describe('Explicit acceptance criteria that must ALL be met for the loop to pass. Folded into both the build and verify prompts.'),
+  max_rounds:    z.number().int().min(1).max(8).optional().describe('Override the max build→verify rounds (default from config, hard-capped at 8).'),
+};
+export const loopRunSchema = z.object(loopRunShape);
