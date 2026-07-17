@@ -9,6 +9,16 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
 
+# tini becomes PID 1 in the container. Chrome forks renderer/GPU/crashpad-handler
+# child processes for every crawl (Playwright's zygote model); when those get
+# reparented to PID 1 after their immediate parent exits, something has to
+# waitpid() on them or they pile up as zombies forever. Plain `python launcher.py`
+# as PID 1 never does that reaping — tini does it by design, and also forwards
+# signals correctly to the whole process tree on stop/restart.
+RUN apt-get update -qq \
+    && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
@@ -24,4 +34,4 @@ ENV PYTHONPATH=/app HOST=0.0.0.0 \
 # Pre-warm here so container start is fast and offline-safe.
 RUN python -c "from crawl4ai import AsyncWebCrawler" || true
 
-ENTRYPOINT ["python", "-u", "/app/docker/launcher.py"]
+ENTRYPOINT ["/usr/bin/tini", "--", "python", "-u", "/app/docker/launcher.py"]
