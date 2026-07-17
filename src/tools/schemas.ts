@@ -165,6 +165,14 @@ export const webappBuildShape = {
 };
 export const webappBuildSchema = z.object(webappBuildShape);
 
+export const deployToGithubShape = {
+  artifact_id: z.string().min(1).describe('The artifact id to deploy (from a canvas/game/webapp build — the id returned as artifact_id, or a project\'s latest artifact). Must be an HTML artifact.'),
+  repo_name:   z.string().min(1).describe('Desired GitHub repository name (e.g. "my-kanban-app"). Auto-sanitized to GitHub\'s allowed charset; if it already exists on the account it is updated (redeploy).'),
+  private:     z.boolean().optional().describe('Create the repo as private. Defaults to true. Ignored when enable_pages is true (GitHub Pages on free plans requires a public repo).'),
+  enable_pages: z.boolean().optional().describe('Enable GitHub Pages so the artifact is instantly live at a public URL. Forces the repo public. Defaults to false.'),
+};
+export const deployToGithubSchema = z.object(deployToGithubShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),

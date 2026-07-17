@@ -7609,6 +7609,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       scale?: string;
       direction?: string;
       projectId?: string;
+      agentName?: string;
     }>().catch(() => ({} as any));
 
     if (!body.brief || typeof body.brief !== 'string') {
@@ -7634,6 +7635,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           tone:      body.tone,
           scale:     body.scale     as any,
           direction: body.direction,
+          agentName: body.agentName || undefined,
         }, { projectId: body.projectId })) {
           if (clientGone) break;
           try { await stream.writeSSE({ data: JSON.stringify(evt) }); }
@@ -7851,6 +7853,46 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     c.header('X-Content-Type-Options', 'nosniff');
     c.header('Referrer-Policy', 'no-referrer');
     return c.body(a.content);
+  });
+
+  // ── Studio: deploy an artifact to GitHub ─────────────────────────────────
+  // Push any Studio artifact (design / game / web app) to a GitHub repo via the
+  // REST API — broker PAT (SHARED_GITHUB_PAT), no local git. Optionally enables
+  // GitHub Pages so it's instantly live. Backs the "Deploy to GitHub" button in
+  // Game Studio and WebApp Studio.
+  app.post('/api/studio/deploy-github', async (c) => {
+    const body = await c.req.json<{
+      artifactId?: string; repoName?: string; private?: boolean; pages?: boolean;
+    }>().catch(() => ({} as any));
+    const artifactId = (body.artifactId || '').trim();
+    const repoName   = (body.repoName || '').trim();
+    if (!artifactId) return c.json({ error: 'artifactId is required' }, 400);
+    if (!repoName)   return c.json({ error: 'repoName is required' }, 400);
+
+    const { getArtifact, deployHtmlToGithub } = await import('../skills/canvas');
+    const a = getArtifact(artifactId);
+    if (!a) return c.json({ error: 'artifact not found' }, 404);
+    if (a.type !== 'html') return c.json({ error: 'only HTML artifacts can be deployed to GitHub' }, 400);
+
+    // withSecrets needs a broker agent context (AsyncLocalStorage); a raw HTTP
+    // route has none, so establish a system-scoped one. SHARED_GITHUB_PAT is a
+    // shared-scope secret → resolvable under any agent identity.
+    const { agentStore } = await import('../broker');
+    try {
+      const result = await agentStore.run(
+        { agentName: 'studio', sessionId: 'studio-deploy' },
+        () => deployHtmlToGithub({
+          html: a.content,
+          repoName,
+          title: a.title,
+          isPrivate: body.private !== false,   // default private
+          enablePages: !!body.pages,
+        }),
+      );
+      return c.json(result);
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 502);
+    }
   });
 
   // New-tab artifact viewer — opened by the ⧉ button in the /canvas tab.

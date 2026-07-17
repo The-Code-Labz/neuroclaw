@@ -86,6 +86,25 @@ function canvasProvider(agentName?: string): string {
 function webappDefaultProvider(): string { return process.env.WEBAPP_PROVIDER || 'openrouter'; }
 function webappDefaultModel(): string    { return process.env.WEBAPP_MODEL    || 'google/gemini-2.5-flash-lite'; }
 
+// Claude-family providers have NO OpenAI-compatible endpoint reachable here:
+// - 'anthropic'           → subscription OAuth via the Claude Agent SDK
+// - 'claude-gateway'      → LiteLLM /v1/messages (Anthropic wire format, not chat/completions)
+// - 'claude-interactive'  → tmux PTY, no plain-completion transport
+// - 'claude-cli'          → SDK subprocess
+// Their model IDs (e.g. claude-sonnet-5) would fall to the default VoidAI client
+// and 400. Route them to VoidAI's Claude models instead so ANY such agent builds.
+const CLAUDE_FAMILY_PROVIDERS = new Set([
+  'anthropic', 'claude-gateway', 'claude-interactive', 'claude-cli',
+]);
+/** Map a Claude-family model id to a VoidAI-served equivalent. */
+function voidaiClaudeEquivalent(_model: string): string {
+  // claude-sonnet-4-6 is the known-good VoidAI Claude (verified in catalog
+  // 2026-07-15). We deliberately collapse the whole family to it rather than
+  // guess opus/haiku ids that may 404 — Claude is excellent at code either way,
+  // and the stub auto-fallback catches any residual failure.
+  return 'claude-sonnet-4-6';
+}
+
 /**
  * Provider-aware STREAMING text completion. Mirrors the resolveProviderClient()
  * logic in alfred.ts so canvas always routes to the same backend as Asia's
@@ -102,8 +121,15 @@ async function* streamModelText(
     provider?: string; model?: string;
   } = {},
 ): AsyncIterable<string> {
-  const model    = opts.model    ?? canvasModel(opts.agentName);
-  const provider = opts.provider ?? canvasProvider(opts.agentName);
+  let model    = opts.model    ?? canvasModel(opts.agentName);
+  let provider = opts.provider ?? canvasProvider(opts.agentName);
+
+  // Route Claude-family providers to VoidAI's Claude (they have no OpenAI-compat
+  // endpoint here — otherwise they 400 on the default client → "no code").
+  if (CLAUDE_FAMILY_PROVIDERS.has(provider)) {
+    model    = voidaiClaudeEquivalent(model);
+    provider = 'voidai';
+  }
 
   if (provider === 'antigravity' || model.startsWith('antigravity/')) {
     const systemMsg = messages.find(m => m.role === 'system')?.content;
@@ -164,6 +190,52 @@ async function callModelText(
   let out = '';
   for await (const delta of streamModelText(messages, opts)) out += delta;
   return out;
+}
+
+/**
+ * Stream an artifact with a UNIVERSAL safety net. Attempt the picked route —
+ * the chosen agent, or (when no agent is picked) the reliable non-reasoning
+ * default model. If that yields a stub (empty / non-HTML — e.g. a reasoning
+ * model that burned its budget, or an unroutable provider), transparently RETRY
+ * ONCE on the reliable default. This makes "any agent, any provider" literally
+ * true: even a bad pick still produces code. Yields UI `chunk` events;
+ * RETURNS the final extracted HTML ('' only if even the fallback stubbed).
+ */
+async function* streamArtifactWithFallback(
+  sys: string,
+  userMsg: string,
+  opts: { temperature: number; max_tokens: number; agentName?: string },
+): AsyncGenerator<CanvasEvent, string, void> {
+  const messages = [
+    { role: 'system' as const, content: sys },
+    { role: 'user'   as const, content: userMsg },
+  ];
+  const wantDefault = !opts.agentName;   // no agent → reliable default lane
+
+  const runOnce = async function* (
+    o: { temperature: number; max_tokens: number; agentName?: string; provider?: string; model?: string },
+  ): AsyncGenerator<CanvasEvent, string, void> {
+    let raw = '';
+    for await (const delta of streamModelText(messages, o)) {
+      raw += delta;
+      yield { type: 'chunk', payload: { text: delta } };
+    }
+    return extractHtml(raw);
+  };
+
+  // Attempt 1 — the picked route (agent) or the reliable default (no agent).
+  let html: string = wantDefault
+    ? yield* runOnce({ temperature: opts.temperature, max_tokens: opts.max_tokens, provider: webappDefaultProvider(), model: webappDefaultModel() })
+    : yield* runOnce({ temperature: opts.temperature, max_tokens: opts.max_tokens, agentName: opts.agentName });
+  if (!looksLikeStub(html)) return html;
+
+  // Attempt 2 — universal fallback to the reliable default. Skip only when we
+  // were already on it (nothing better to try).
+  if (wantDefault) return html;
+  logger.warn(`canvas: agent "${opts.agentName}" produced a stub — retrying on the reliable default model`);
+  yield { type: 'chunk', payload: { text: `\n\n[ “${opts.agentName}” returned no usable code — retrying on the reliable default model… ]\n\n` } };
+  html = yield* runOnce({ temperature: opts.temperature, max_tokens: opts.max_tokens, provider: webappDefaultProvider(), model: webappDefaultModel() });
+  return html;
 }
 
 const DISCOVERY_FORM: DiscoveryForm = {
@@ -451,7 +523,7 @@ export async function* generate(
 
   yield {
     type:    'tool.call',
-    payload: { name: 'llm.complete', args: { direction: direction.id, model: canvasModel(brief.agentName) } },
+    payload: { name: 'llm.complete', args: { direction: direction.id, model: brief.agentName || 'default' } },
   };
 
   // Phase 4: actually generate — stream tokens so the UI shows live progress
@@ -461,10 +533,7 @@ export async function* generate(
   const t0 = Date.now();
   const isGame   = brief.kind === 'game';
   const isWebApp = brief.kind === 'webapp';
-  // WebApp with no agent picked → reliable default code model (not Asia).
-  const useWebAppDefault = isWebApp && !brief.agentName;
-  const effModel = useWebAppDefault ? webappDefaultModel() : canvasModel(brief.agentName);
-  logger.info(`canvas/generate: llm.complete start — model=${effModel}${isWebApp ? ` · agent=${brief.agentName || 'default'}` : ''}`);
+  logger.info(`canvas/generate: llm.complete start — agent=${brief.agentName || 'default'} · kind=${brief.kind || 'design'}`);
   try {
     const sys = isWebApp ? webAppSystemPromptFor(brief)
               : isGame   ? gameSystemPromptFor(brief)
@@ -472,24 +541,14 @@ export async function* generate(
     const userMsg = isWebApp ? 'Build the web app now. Return only the HTML document.'
                   : isGame   ? 'Build the game now. Return only the HTML document.'
                   :            'Design now. Return only the HTML document.';
-    let raw = '';
-    for await (const delta of streamModelText(
-      [
-        { role: 'system', content: sys },
-        { role: 'user',   content: userMsg },
-      ],
-      {
-        temperature: isGame || isWebApp ? 0.7 : 0.65,
-        max_tokens:  isGame || isWebApp ? 32000 : 16000,
-        agentName:   brief.agentName,
-        provider:    useWebAppDefault ? webappDefaultProvider() : undefined,
-        model:       useWebAppDefault ? webappDefaultModel()    : undefined,
-      },
-    )) {
-      raw += delta;
-      yield { type: 'chunk', payload: { text: delta } };
-    }
-    html = extractHtml(raw);
+    // Any agent, any provider: run the picked agent (or the reliable default
+    // when none is chosen) and auto-fall back to the reliable default if the
+    // pick yields no usable code.
+    html = yield* streamArtifactWithFallback(sys, userMsg, {
+      temperature: isGame || isWebApp ? 0.7 : 0.65,
+      max_tokens:  isGame || isWebApp ? 32000 : 16000,
+      agentName:   brief.agentName,
+    });
   } catch (err) {
     const msg = (err as Error).message;
     logger.warn('canvas/generate: model call failed', { err: msg });
@@ -497,11 +556,10 @@ export async function* generate(
     return;
   }
 
-  // Reject stub/empty output (the "blank page with ..." failure) — fail loudly
-  // rather than persist a blank artifact the iframe renders as a white page.
+  // Only reached if even the reliable-default fallback produced a stub.
   if (looksLikeStub(html)) {
-    logger.warn(`canvas/generate: stub artifact rejected — ${html.length} chars · model=${effModel}`);
-    yield { type: 'error', payload: { message: `Model "${effModel}" returned an empty/stub artifact (${html.length} chars). This usually means a reasoning model (e.g. MiniMax-M3) consumed its token budget on hidden reasoning — pick a non-reasoning HTML/code generator agent, or leave "Built by" on the default.` } };
+    logger.warn(`canvas/generate: stub artifact rejected after fallback — ${html.length} chars`);
+    yield { type: 'error', payload: { message: `Could not generate a usable artifact (${html.length} chars) — even the reliable default model returned an empty result. Try rephrasing the brief.` } };
     return;
   }
 
@@ -625,36 +683,25 @@ export async function* iterate(
   ].join('\n');
 
   const t0 = Date.now();
-  const iterWebAppDefault = p.brief.kind === 'webapp' && !p.brief.agentName;
-  const iterModel = iterWebAppDefault ? webappDefaultModel() : canvasModel(p.brief.agentName);
   let html = '';
   try {
-    let raw = '';
-    for await (const delta of streamModelText(
-      [
-        { role: 'system', content: sys },
-        { role: 'user',   content: `Existing artifact:\n${a.content}\n\nChange request:\n${instruction}\n\nReturn the full updated HTML.` },
-      ],
+    html = yield* streamArtifactWithFallback(
+      sys,
+      `Existing artifact:\n${a.content}\n\nChange request:\n${instruction}\n\nReturn the full updated HTML.`,
       {
         temperature: 0.55,
         max_tokens:  p.brief.kind === 'webapp' ? 32000 : 16000,
         agentName:   p.brief.agentName,
-        provider:    iterWebAppDefault ? webappDefaultProvider() : undefined,
-        model:       iterWebAppDefault ? webappDefaultModel()    : undefined,
       },
-    )) {
-      raw += delta;
-      yield { type: 'chunk', payload: { text: delta } };
-    }
-    html = extractHtml(raw);
+    );
   } catch (err) {
     yield { type: 'error', payload: { message: `Iteration failed: ${(err as Error).message}` } };
     return;
   }
 
   if (looksLikeStub(html)) {
-    logger.warn(`canvas/iterate: stub artifact rejected — ${html.length} chars · model=${iterModel}`);
-    yield { type: 'error', payload: { message: `Model "${iterModel}" returned an empty/stub artifact (${html.length} chars) — pick a non-reasoning HTML/code generator agent, or leave "Built by" on the default.` } };
+    logger.warn(`canvas/iterate: stub artifact rejected after fallback — ${html.length} chars`);
+    yield { type: 'error', payload: { message: `Could not produce a usable update (${html.length} chars) — even the reliable default returned an empty result.` } };
     return;
   }
 

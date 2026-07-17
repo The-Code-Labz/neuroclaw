@@ -107,10 +107,89 @@ function PreviewOverlay({ app, onClose }) {
   );
 }
 
+// ─── Deploy-to-GitHub modal button (shared shape with Game Studio) ─────────
+// Pushes the artifact to a GitHub repo via /api/studio/deploy-github (broker
+// PAT, no local git). Optionally enables GitHub Pages for an instant live URL.
+function DeployButton({ artifactId, defaultName, disabled }) {
+  const [open, setOpen]     = React.useState(false);
+  const [name, setName]     = React.useState(defaultName || '');
+  const [pages, setPages]   = React.useState(true);
+  const [busy, setBusy]     = React.useState(false);
+  const [result, setResult] = React.useState(null);
+  const [err, setErr]       = React.useState(null);
+  React.useEffect(() => { if (open) setName(defaultName || ''); }, [open, defaultName]);
+  const deploy = async () => {
+    if (!name.trim() || busy || !artifactId) return;
+    setBusy(true); setErr(null); setResult(null);
+    try {
+      const r = await window.NC_API.post('/api/studio/deploy-github',
+        { artifactId, repoName: name.trim(), private: !pages, pages }, 120000);
+      if (r?.error) setErr(r.error); else setResult(r);
+    } catch (e) { setErr(String(e.message || e)); }
+    setBusy(false);
+  };
+  return (
+    <>
+      <button className="nc-btn" disabled={disabled} title="Deploy to GitHub"
+        onClick={(e) => { e.stopPropagation(); setOpen(true); }}>⬆ GitHub</button>
+      {open && (
+        <div onClick={() => !busy && setOpen(false)} style={{ position: 'fixed', inset: 0, zIndex: 1100,
+          background: 'rgba(2,6,23,.82)', display: 'grid', placeItems: 'center', padding: 16 }}>
+          <div onClick={(e) => e.stopPropagation()} className="nc-card" style={{ width: 'min(440px,94vw)', padding: 18 }}>
+            <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>⬆ Deploy to GitHub</div>
+            {!result ? (
+              <>
+                <label style={{ fontSize: 12, color: 'var(--muted,#94a3b8)' }}>Repository name</label>
+                <input value={name} onChange={(e) => setName(e.target.value)} placeholder="my-app" disabled={busy}
+                  style={{ width: '100%', margin: '6px 0 12px', padding: 8, borderRadius: 8,
+                    background: 'var(--bg,#020617)', color: 'inherit', border: '1px solid var(--line,#1e293b)' }} />
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                  <input type="checkbox" checked={pages} onChange={(e) => setPages(e.target.checked)} disabled={busy} />
+                  Enable GitHub Pages — instant live URL (makes the repo public)
+                </label>
+                {err && <div style={{ fontSize: 12, color: 'var(--err,#ef4444)', marginTop: 10 }}>⚠ {err}</div>}
+                <div style={{ display: 'flex', gap: 8, marginTop: 16, justifyContent: 'flex-end' }}>
+                  <button className="nc-btn" onClick={() => setOpen(false)} disabled={busy}>Cancel</button>
+                  <button className="nc-btn nc-btn-primary" onClick={deploy} disabled={busy || !name.trim()}>
+                    {busy ? 'Deploying…' : 'Deploy'}</button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: 13, color: 'var(--ok,#22c55e)', marginBottom: 10 }}>
+                  ✓ {result.created === false ? 'Updated' : 'Deployed'} to GitHub
+                </div>
+                <div style={{ fontSize: 12, marginBottom: 6, wordBreak: 'break-all' }}>
+                  Repo: <a href={result.repo_url} target="_blank" rel="noopener noreferrer">{result.repo_url}</a>
+                </div>
+                {result.pages_url && (
+                  <div style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                    Live: <a href={result.pages_url} target="_blank" rel="noopener noreferrer">{result.pages_url}</a>
+                    <span style={{ color: 'var(--muted,#94a3b8)' }}> (~1 min to build)</span>
+                  </div>
+                )}
+                <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 16 }}>
+                  <button className="nc-btn nc-btn-primary" onClick={() => setOpen(false)}>Done</button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function WebAppStudio() {
   const [brief, setBrief]       = React.useState('');
   const [agents, setAgents]     = React.useState([]);
-  const [agentName, setAgent]   = React.useState('');
+  // Persisted "Built by" choice → the remembered default for this tab.
+  const [agentName, setAgent]   = React.useState(() => {
+    try { return localStorage.getItem('nc_webapp_agent') || ''; } catch { return ''; }
+  });
+  React.useEffect(() => {
+    try { localStorage.setItem('nc_webapp_agent', agentName); } catch { /* noop */ }
+  }, [agentName]);
   const [busy, setBusy]         = React.useState(false);
   const [status, setStatus]     = React.useState('idle');   // idle | building | complete | error
   const [chars, setChars]       = React.useState(0);
@@ -251,6 +330,10 @@ function WebAppStudio() {
                   <button className="nc-btn nc-btn-primary" disabled={!ready} onClick={() => setPrev(g)} style={{ flex: 1 }}>
                     ▶ Preview
                   </button>
+                  <DeployButton
+                    artifactId={g.artifacts?.[g.artifacts.length - 1]?.id}
+                    defaultName={(g.brief?.brief || 'webapp').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40)}
+                    disabled={!ready} />
                   <button className="nc-btn" onClick={(e) => del(g.id, e)} title="Delete">🗑</button>
                 </div>
               </div>

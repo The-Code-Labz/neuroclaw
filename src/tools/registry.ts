@@ -1016,6 +1016,41 @@ export const registry: ToolDef[] = [
     },
   },
 
+  // ── Deploy a Studio artifact to GitHub ─────────────────────────────────────
+  {
+    name:        'deploy_to_github',
+    description: 'Deploy a Studio artifact (design / game / web app) to a GitHub repository via the GitHub REST API — creates or updates a repo and commits the artifact as index.html, optionally enabling GitHub Pages so it is instantly live at a public URL. Uses the shared GitHub token (no local git). The artifact_id must be an HTML artifact from a canvas/game/webapp build. Returns the repo URL (+ Pages URL if enabled).',
+    schema:  S.deployToGithubSchema,
+    shape:   S.deployToGithubShape,
+    handler: async (args) => {
+      const artifactId = (args.artifact_id ?? '').trim();
+      const repoName   = (args.repo_name ?? '').trim();
+      if (!artifactId) return { ok: false, error: 'artifact_id is required' };
+      if (!repoName)   return { ok: false, error: 'repo_name is required' };
+      const { getArtifact, deployHtmlToGithub } = await import('../skills/canvas');
+      const a = getArtifact(artifactId);
+      if (!a) return { ok: false, error: `artifact not found: ${artifactId}` };
+      if (a.type !== 'html') return { ok: false, error: 'only HTML artifacts can be deployed to GitHub' };
+      try {
+        const r = await deployHtmlToGithub({
+          html: a.content, repoName, title: a.title,
+          isPrivate: args.private !== false,
+          enablePages: !!args.enable_pages,
+        });
+        return {
+          ok: true,
+          repo_url: r.repoUrl,
+          pages_url: r.pagesUrl,
+          repo: `${r.owner}/${r.repo}`,
+          created: r.created,
+          note: r.pagesUrl ? 'Live via GitHub Pages (may take ~1 min to build).' : 'Committed to the repo.',
+        };
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+    },
+  },
+
   // ── NeuroArchive (MinIO long-term reusable asset store) ────────────────────
   // Distinct from the Media gallery: these are durable, deliberately reusable
   // assets (b-roll, brand assets, code templates) kept indefinitely.

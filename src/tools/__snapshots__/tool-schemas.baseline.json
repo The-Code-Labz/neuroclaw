@@ -561,6 +561,35 @@
     ],
     "additionalProperties": false
   },
+  "deploy_to_github": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "artifact_id": {
+        "type": "string",
+        "minLength": 1,
+        "description": "The artifact id to deploy (from a canvas/game/webapp build — the id returned as artifact_id, or a project's latest artifact). Must be an HTML artifact."
+      },
+      "repo_name": {
+        "type": "string",
+        "minLength": 1,
+        "description": "Desired GitHub repository name (e.g. \"my-kanban-app\"). Auto-sanitized to GitHub's allowed charset; if it already exists on the account it is updated (redeploy)."
+      },
+      "private": {
+        "description": "Create the repo as private. Defaults to true. Ignored when enable_pages is true (GitHub Pages on free plans requires a public repo).",
+        "type": "boolean"
+      },
+      "enable_pages": {
+        "description": "Enable GitHub Pages so the artifact is instantly live at a public URL. Forces the repo public. Defaults to false.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "artifact_id",
+      "repo_name"
+    ],
+    "additionalProperties": false
+  },
   "discord_add_channel_route": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
