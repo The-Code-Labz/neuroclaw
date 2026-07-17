@@ -176,7 +176,10 @@ jobs:
             https://x-access-token:${{ secrets.PUBLIC_REPO_PUSH_TOKEN }}@github.com/The-Code-Labz/neuroclaw.git \
             publish-work
           cd publish-work
-          BRANCH="automated/sync-$(date -u +%Y-%m-%d)"
+          # Unique per run: date + run-id. A per-DAY name collided (non-fast-forward
+          # push) whenever the workflow ran twice in one day (e.g. Monday cron + a
+          # manual dispatch), which failed the publish. The run-id makes it unique.
+          BRANCH="automated/sync-$(date -u +%Y-%m-%d)-${GITHUB_RUN_ID}"
           git checkout -b "${BRANCH}"
 
           # Wipe tree (keep .git) and drop in the sanitized snapshot
@@ -189,20 +192,51 @@ jobs:
             exit 0
           fi
 
+          # --- Auto-bump VERSION so the merge actually SHIPS a release ---
+          # release.yml on public fires on a VERSION change and cuts the v<VERSION>
+          # tag that update.sh's stable channel tracks. Without a bump, new code
+          # reaches public main but never becomes a release, so stable users never
+          # see it. We only reach this point when there ARE content changes (the
+          # no-changes guard above already exited), so a quiet week never bumps.
+          # Next version = highest existing public tag + patch; a higher, not-yet-
+          # tagged VERSION already in the source (a manual major/minor bump) wins.
+          LATEST_TAG="$(git ls-remote --tags origin 'v[0-9]*' \
+            | sed -E 's#.*refs/tags/v##; s/\^\{\}$//' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          LATEST_TAG="${LATEST_TAG:-0.0.0}"
+          IFS=. read -r _MA _MI _PA <<< "${LATEST_TAG}"
+          NEXT="${_MA}.${_MI}.$((_PA + 1))"
+          SRC_VER="$(tr -d '[:space:]' < VERSION 2>/dev/null || true)"
+          if printf '%s' "${SRC_VER}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+             && [ "$(printf '%s\n%s\n' "${SRC_VER}" "${NEXT}" | sort -V | tail -1)" = "${SRC_VER}" ] \
+             && [ "${SRC_VER}" != "${NEXT}" ] \
+             && ! git ls-remote --tags origin "v${SRC_VER}" | grep -q .; then
+            NEXT="${SRC_VER}"
+          fi
+          echo "${NEXT}" > VERSION
+          git add VERSION
+          echo "Auto-bumped VERSION -> ${NEXT} (latest public tag: v${LATEST_TAG})"
+
           git -c user.name="neuroclaw-publish-bot" \
               -c user.email="publish-bot@users.noreply.github.com" \
-              commit -m "sync: publish sanitized snapshot from private source ($(date -u +%Y-%m-%d))
+              commit -m "sync: publish sanitized snapshot from private source ($(date -u +%Y-%m-%d)) — release v${NEXT}
 
           Squashed single commit — private history is never included.
           Passed reconciliation check + gitleaks + trufflehog gates.
+          VERSION bumped to ${NEXT}; merging this PR triggers release.yml to cut tag v${NEXT}.
           Source: private main @ ${GITHUB_SHA}"
 
           git push origin "${BRANCH}"
           echo "branch=${BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT}" >> "$GITHUB_OUTPUT"
         id: push
 
       - name: Open PR against public main (never auto-merge)
-        if: ${{ inputs.dry_run != true }}
+        # Guard on a non-empty branch output: the squash step exits 0 (no push,
+        # no output) on a no-changes run, which left --head empty and hard-failed
+        # this step (`gh pr create --head ""`). Skipping cleanly when there is
+        # nothing to publish makes the scheduled cron a green no-op on quiet weeks.
+        if: ${{ inputs.dry_run != true && steps.push.outputs.branch != '' }}
         env:
           GH_TOKEN: ${{ secrets.PUBLIC_REPO_PUSH_TOKEN }}
         run: |
@@ -210,8 +244,8 @@ jobs:
             --repo The-Code-Labz/neuroclaw \
             --base main \
             --head "${{ steps.push.outputs.branch }}" \
-            --title "Automated sync: sanitized snapshot ($(date -u +%Y-%m-%d))" \
-            --body "Automated publish from private source. Gitleaks + trufflehog: 0 findings. Reconciliation check: passed against current public/main tip. Requires manual review before merge — branch protection on main enforces this."
+            --title "Automated sync: sanitized snapshot ($(date -u +%Y-%m-%d)) — release v${{ steps.push.outputs.version }}" \
+            --body "Automated publish from private source. Gitleaks + trufflehog: 0 findings. Reconciliation check: passed against current public/main tip. **VERSION bumped to ${{ steps.push.outputs.version }} — merging this PR triggers release.yml to cut tag \`v${{ steps.push.outputs.version }}\`, which update.sh's stable channel then offers to users.** Requires manual review before merge — branch protection on main enforces this."
 
       - name: Upload gate reports (audit trail)
         if: always()
