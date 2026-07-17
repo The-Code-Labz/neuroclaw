@@ -50,12 +50,17 @@ const GAME_IDEAS = [
   'a grid-based 2048 puzzle',
 ];
 
-// ─── Play overlay — sandboxed iframe over the /view route ──────────────────
+// ─── Play overlay — sandboxed iframe over the /file route ──────────────────
+// NOTE: use /file, NOT /view. The /view route is the standalone new-tab
+// wrapper and sets `frame-ancestors 'none'` — it REFUSES to be embedded in an
+// iframe. The /file route serves the raw artifact with `frame-ancestors 'self'`
+// (same-origin embeddable) + the sandbox-matching CSP, which is exactly what a
+// same-origin play overlay needs.
 function PlayOverlay({ game, onClose }) {
   const artifactId = game?.artifacts?.[0]?.id;
   const token = window.NC_API?.token;
   const src = artifactId
-    ? `/api/canvas/artifact/${artifactId}/view${token ? '?token=' + encodeURIComponent(token) : ''}`
+    ? `/api/canvas/artifact/${artifactId}/file${token ? '?token=' + encodeURIComponent(token) : ''}`
     : null;
   React.useEffect(() => {
     const onKey = (e) => { if (e.key === 'Escape') onClose(); };
