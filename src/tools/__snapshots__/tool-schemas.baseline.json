@@ -3826,6 +3826,25 @@
     ],
     "additionalProperties": false
   },
+  "webapp_build": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "brief": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A description of the web app to build (e.g. \"a kanban board with drag-drop and 3 columns\" or \"a markdown note-taking app with live preview\"). The engine produces ONE self-contained, genuinely functional modern web app (React + Tailwind via CDN) that lands in Studio › WebApps and previews in a sandboxed iframe."
+      },
+      "agent_name": {
+        "description": "The registered agent NAME whose provider+model should build the app (e.g. \"Jarvis\", \"F.R.I.D.A.Y\"). Pick a strong code/HTML generator. Omit to use the default design agent. Not every deployment has a \"Jarvis\" — this lets the caller choose any available agent.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "brief"
+    ],
+    "additionalProperties": false
+  },
   "write_note": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

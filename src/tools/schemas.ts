@@ -159,6 +159,12 @@ export const gameBuildShape = {
 };
 export const gameBuildSchema = z.object(gameBuildShape);
 
+export const webappBuildShape = {
+  brief:      z.string().min(1).describe('A description of the web app to build (e.g. "a kanban board with drag-drop and 3 columns" or "a markdown note-taking app with live preview"). The engine produces ONE self-contained, genuinely functional modern web app (React + Tailwind via CDN) that lands in Studio › WebApps and previews in a sandboxed iframe.'),
+  agent_name: z.string().optional().describe('The registered agent NAME whose provider+model should build the app (e.g. "Jarvis", "F.R.I.D.A.Y"). Pick a strong code/HTML generator. Omit to use the default design agent. Not every deployment has a "Jarvis" — this lets the caller choose any available agent.'),
+};
+export const webappBuildSchema = z.object(webappBuildShape);
+
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
   type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),

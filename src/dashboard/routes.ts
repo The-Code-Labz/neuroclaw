@@ -7693,6 +7693,81 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     });
   });
 
+  // ── WebApp Studio ────────────────────────────────────────────────────────
+  // A "lovable/bolt"-style tab: any registered agent builds a genuinely
+  // functional single-file modern web app (React+Tailwind via CDN). WebApps are
+  // Canvas projects tagged brief.kind='webapp' — reusing the whole Canvas engine
+  // (generate/iterate/store) with a web-app prompt and a per-call agent choice.
+  // Preview via the relaxed-CSP /api/webapp/artifact/:id/file (allows CDN scripts
+  // + https fetch, still sandboxed with NO same-origin). Delete via canvas route.
+  app.get('/api/webapp/projects', async (c) => {
+    const { listProjects } = await import('../skills/canvas');
+    const list = listProjects()
+      .filter(p => p.brief?.kind === 'webapp')
+      .map(p => ({
+        ...p,
+        artifacts: p.artifacts.map(a => ({ ...a, content: a.type === 'html' ? `[${a.content.length} bytes]` : a.content })),
+      }));
+    return c.json(list);
+  });
+
+  app.post('/api/webapp/generate', async (c) => {
+    const body = await c.req.json<{ brief: string; agentName?: string; projectId?: string }>().catch(() => ({} as any));
+    if (!body.brief || typeof body.brief !== 'string') {
+      return c.json({ error: 'brief is required' }, 400);
+    }
+    const agentName = typeof body.agentName === 'string' && body.agentName.trim() ? body.agentName.trim() : undefined;
+    const { generate } = await import('../skills/canvas');
+    return streamSSE(c, async (stream) => {
+      let clientGone = false;
+      c.req.raw.signal.addEventListener('abort', () => { clientGone = true; }, { once: true });
+      const keepalive = setInterval(() => {
+        stream.write(': keepalive\n\n').catch(() => { clientGone = true; });
+      }, 15000);
+      try {
+        for await (const evt of generate({ brief: body.brief, kind: 'webapp', agentName }, { projectId: body.projectId })) {
+          if (clientGone) break;
+          try { await stream.writeSSE({ data: JSON.stringify(evt) }); }
+          catch { clientGone = true; break; }
+        }
+      } catch (err) {
+        try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', payload: { message: (err as Error).message } }) }); }
+        catch { /* client gone */ }
+      } finally {
+        clearInterval(keepalive);
+      }
+      try { await stream.writeSSE({ data: '[DONE]' }); } catch { /* client gone */ }
+    });
+  });
+
+  // Relaxed-CSP preview for WebApp artifacts. Distinct from the canvas /file
+  // route: a real React+Tailwind app needs external CDN scripts and https fetch,
+  // which the strict canvas CSP blocks. Safety is preserved by the iframe
+  // sandbox (allow-scripts, NO allow-same-origin) — even with CDN + fetch the
+  // app cannot read our cookies, DOM, storage, or reach our own origin. There is
+  // no sensitive data in scope for a user-generated app, so this is contained.
+  // ('unsafe-eval' is required by Babel-standalone compiling JSX in-browser.)
+  app.get('/api/webapp/artifact/:id/file', async (c) => {
+    const { getArtifact } = await import('../skills/canvas');
+    const a = getArtifact(c.req.param('id'));
+    if (!a) return c.text('not found', 404);
+
+    c.header('Content-Type', 'text/html; charset=utf-8');
+    c.header('Content-Security-Policy', [
+      "default-src 'none'",
+      "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com",
+      "font-src https://fonts.gstatic.com data:",
+      "img-src data: https: blob:",
+      "media-src data: https: blob:",
+      "script-src 'unsafe-inline' 'unsafe-eval' https://unpkg.com https://cdn.jsdelivr.net https://esm.sh https://cdn.tailwindcss.com",
+      "connect-src https:",
+      "frame-ancestors 'self'",
+    ].join('; '));
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Referrer-Policy', 'no-referrer');
+    return c.body(a.content);
+  });
+
   app.post('/api/canvas/iterate', async (c) => {
     const body = await c.req.json<{ artifactId: string; instruction: string }>().catch(() => ({} as any));
     if (!body.artifactId || !body.instruction) {
