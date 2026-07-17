@@ -1108,6 +1108,21 @@
     ],
     "additionalProperties": false
   },
+  "game_build": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "brief": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A one-sentence description of the game to build, including controls/theme/goal for best results (e.g. \"a fast 2-button endless runner with a high score\"). The engine produces ONE self-contained, playable HTML5 canvas game that lands in Studio › Games."
+      }
+    },
+    "required": [
+      "brief"
+    ],
+    "additionalProperties": false
+  },
   "gemini_image_edit": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

@@ -940,6 +940,43 @@ export const registry: ToolDef[] = [
     },
   },
 
+  // ── Game Studio ────────────────────────────────────────────────────────────
+  {
+    name:        'game_build',
+    description: 'Build a real, playable browser game from a one-sentence description. Produces ONE self-contained HTML5 canvas game (inline JS, keyboard + touch controls, session high-score) that lands in the Studio › Games gallery, playable in-browser. Reuses the Canvas engine with a game-tuned prompt — no external assets, runs in a sandboxed iframe. The more specific the brief (controls, theme, goal), the better the game. Returns the game id + a play URL. Takes ~30s–2 min.',
+    schema:  S.gameBuildSchema,
+    shape:   S.gameBuildShape,
+    handler: async (args) => {
+      const brief = (args.brief ?? '').trim();
+      if (!brief) return { ok: false, error: 'brief is required' };
+      const { generate } = await import('../skills/canvas');
+      let projectId: string | undefined;
+      let artifactId: string | undefined;
+      let error: string | undefined;
+      let chars = 0;
+      try {
+        for await (const evt of generate({ brief, kind: 'game' })) {
+          if (evt.type === 'project.start') projectId = evt.payload.projectId;
+          else if (evt.type === 'chunk') chars += (evt.payload?.text || '').length;
+          else if (evt.type === 'artifact.emit') artifactId = evt.payload.id;
+          else if (evt.type === 'error') error = evt.payload?.message;
+        }
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      if (error) return { ok: false, error };
+      if (!artifactId) return { ok: false, error: `game build produced no artifact (${chars} chars streamed)` };
+      logger.info(`game_build: built game — project=${projectId} artifact=${artifactId} chars=${chars}`);
+      return {
+        ok: true,
+        game_id: projectId,
+        artifact_id: artifactId,
+        play_url: `/api/canvas/artifact/${artifactId}/view`,
+        note: 'Playable in Studio › Games. Session high-score only (sandboxed — no persistence).',
+      };
+    },
+  },
+
   // ── NeuroArchive (MinIO long-term reusable asset store) ────────────────────
   // Distinct from the Media gallery: these are durable, deliberately reusable
   // assets (b-roll, brand assets, code templates) kept indefinitely.
