@@ -895,6 +895,19 @@ export const registry: ToolDef[] = [
       if (!pid) pid = `nc-montage-${Date.now()}`;
       const title = `Montage: ${brief.slice(0, 60)}`;
 
+      // Validate + assemble init-time media overrides. Written on the node in the
+      // SAME exec BEFORE Sachi is assigned, so the assets stage (stage 1 — where
+      // both image + TTS overrides apply) reads them deterministically with no race.
+      const okOmId = (s: string) => /^[A-Za-z0-9._-]+$/.test(s) && !s.includes('..');
+      const okOmModel = (s: string) => /^[A-Za-z0-9._/-]+$/.test(s) && !s.includes('..');
+      const overridesObj: Record<string, string> = {};
+      const ip = args.image_provider?.trim();
+      const im = args.image_model?.trim();
+      const tv = args.tts_voice?.trim();
+      if (ip) { if (!okOmId(ip))    return { ok: false, error: 'invalid image_provider' }; overridesObj.image_provider = ip; }
+      if (im) { if (!okOmModel(im)) return { ok: false, error: 'invalid image_model' };    overridesObj.image_model    = im; }
+      if (tv) { if (!okOmModel(tv)) return { ok: false, error: 'invalid tts_voice' };       overridesObj.tts_voice      = tv; }
+
       // Init (or reuse) the project on the render node and persist the brief so
       // post-gate resumes can re-read it (each openmontage_exec is a fresh process).
       // JSON.stringify produces valid Python string literals — safe interpolation.
@@ -909,7 +922,9 @@ export const registry: ToolDef[] = [
         'if not pdir.exists():',
         '    cp.init_project(pid, title=title, pipeline_type=pt); created=True',
         "(pdir / 'brief.txt').write_text(brief, encoding='utf-8')",
-        'print("RESULT="+json.dumps({"ok":True,"project_id":pid,"pipeline_type":pt,"created":created,"next":cp.get_next_stage(PROJECTS_DIR, pid, pt)}))',
+        `ov=${JSON.stringify(overridesObj)}`,
+        'stored = cp.set_project_overrides(pid, ov) if ov else (cp.get_project_overrides(pid) or {})',
+        'print("RESULT="+json.dumps({"ok":True,"project_id":pid,"pipeline_type":pt,"created":created,"overrides":stored,"next":cp.get_next_stage(PROJECTS_DIR, pid, pt)}))',
       ].join('\n');
       const b64 = Buffer.from(py, 'utf8').toString('base64');
       const command = `cd "$HOME/openmontage" && .venv/bin/python -c "import base64;exec(base64.b64decode('${b64}').decode())"`;
@@ -920,7 +935,7 @@ export const registry: ToolDef[] = [
       });
       if (!res.ok) return { ok: false, error: res.error || 'init_project exec failed', stderr: (res.stderr || '').slice(-800) };
       const m = /RESULT=(\{.*\})/.exec(res.stdout || '');
-      let parsed: { ok?: boolean; next?: string } = {};
+      let parsed: { ok?: boolean; next?: string; overrides?: Record<string, unknown> } = {};
       try { parsed = JSON.parse(m?.[1] ?? '{}'); } catch { /* keep empty */ }
       if (!parsed.ok) return { ok: false, error: 'init_project failed on node', stdout: (res.stdout || '').slice(-800) };
 
@@ -936,7 +951,7 @@ export const registry: ToolDef[] = [
       } satisfies AgentTaskPayload);
       logHive('agent_task_assigned', `run_montage: assigned "${taskTitle}" to Sachi Komine`, sachi.id, { taskId: task.id, projectId: pid, pipeline });
 
-      return { ok: true, project_id: pid, pipeline_type: pipeline, next_stage: parsed.next, task_id: task.id, assigned_to: sachi.name };
+      return { ok: true, project_id: pid, pipeline_type: pipeline, next_stage: parsed.next, overrides: parsed.overrides ?? {}, task_id: task.id, assigned_to: sachi.name };
     },
   },
 
