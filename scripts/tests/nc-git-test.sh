@@ -100,6 +100,25 @@ ensure_branch() {
   fi
 }
 
+# Tracked-file permission guard: the shim exec's nc-git.sh directly, so both
+# must be committed with mode 100755. Runtime chmods in other places hide the
+# bug; this assertion looks at the actual tracked index entry.
+test_tracked_exec_bits() {
+  say "test tracked exec bits"
+  local repo_root mode file failed=0
+  repo_root="$(cd "$SCRIPT_DIR/../.." && pwd)"
+  for file in scripts/nc-git.sh scripts/git-shim/git; do
+    mode="$(git -C "$repo_root" ls-files -s "$file" | awk '{print $1}')"
+    if [ "$mode" = "100755" ]; then
+      ok "tracked $file is executable ($mode)"
+    else
+      bad "tracked $file is not executable (mode=${mode:-missing})"
+      failed=$((failed + 1))
+    fi
+  done
+  return "$failed"
+}
+
 # (a) Worktree commit is unaffected.
 test_a_worktree_unaffected() {
   say "test (a) worktree commit unaffected"
@@ -489,6 +508,7 @@ EOF
 }
 
 # Run all tests.
+test_tracked_exec_bits
 test_a_worktree_unaffected
 test_b_direct_merge_shadow_and_enforce
 test_c_ncgit_merge_succeeds

@@ -27,6 +27,14 @@ if [ -f "$SHIM_SRC" ]; then
   echo "ensured executable: $SHIM_SRC"
 fi
 
+# Belt-and-suspenders: the wrapper itself must be executable too, otherwise the
+# shim's `exec` fails with "Permission denied" even though the shim is +x.
+NCGIT_SRC="$REPO_ROOT/scripts/nc-git.sh"
+if [ -f "$NCGIT_SRC" ]; then
+  chmod +x "$NCGIT_SRC"
+  echo "ensured executable: $NCGIT_SRC"
+fi
+
 installed=0
 for src in "$REPO_ROOT"/scripts/hooks/*; do
   name=$(basename "$src")
