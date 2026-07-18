@@ -11,6 +11,7 @@ import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
 import { spawnCollect } from './spawn-collect';
 import { resolveWorkspace, workspaceRoot, workspaceEnv } from './workspace';
+import { isMainCheckout, maybeInjectGitShim, stampGitAttribution } from './nc-git-env';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
 // with a hard-deny denylist for catastrophic commands. All calls are audited.
@@ -36,49 +37,11 @@ function buildChildEnv(
   // Never leak the supervisor token into child shells.
   delete out.NC_AGENT_TOKEN;
   // Wire agent attribution so serialized git ops can identify the caller.
-  if (agentId !== undefined) out.NC_AGENT = agentId;
-  if (sessionId !== undefined) out.NC_SESSION = sessionId;
   if (extra) for (const [k, v] of Object.entries(extra)) out[k] = v;
-  return out;
+  return stampGitAttribution(out, agentId, sessionId);
 }
 
 const execFileAsync = promisify(execFile);
-
-// ── Main-checkout coordination-lock shim (spec 2026-07-17-exec-path-ncgit-autoroute) ──
-
-const NC_GIT_SHIM_DIR = path.join(config.ncGit.repoRoot, 'scripts', 'git-shim');
-
-/** Return true only when cwd is inside the guarded main checkout. Fast-path the
- *  exact repo root; for subdirectories use git rev-parse --show-toplevel and
- *  compare EQUALITY (never substring) so worktrees at /home/nclaw-worktrees/*
- *  stay exempt. */
-async function isMainCheckout(cwd: string): Promise<boolean> {
-  const repoRoot = config.ncGit.repoRoot;
-  if (path.resolve(cwd) === repoRoot) return true;
-  try {
-    const { stdout } = await execFileAsync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
-      timeout: 5000,
-    });
-    return stdout.trim() === repoRoot;
-  } catch {
-    return false;
-  }
-}
-
-/** If cwd is the main checkout and the lock is not disabled, prepend the git
- *  PATH shim so every `git` invocation in the child shell routes through
- *  scripts/nc-git.sh with a lock token. The caller's process.env.PATH is never
- *  mutated (M3): only the per-call child-env copy is touched. */
-function maybeInjectGitShim(
-  env: Record<string, string | undefined>,
-): Record<string, string | undefined> {
-  const currentPath = env.PATH ?? process.env.PATH ?? '';
-  return {
-    ...env,
-    PATH: `${NC_GIT_SHIM_DIR}${path.delimiter}${currentPath}`,
-    NC_GIT_REAL_GIT: '/usr/bin/git',
-  };
-}
 
 // ── Workspace-scoped default paths ───────────────────────────────────────────
 
