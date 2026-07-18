@@ -7,9 +7,62 @@
 
 ---
 
-## §0 — BINDING MANDATE (filled after A.S.A.G.I gate; overrides body on conflict)
+## §0 — BINDING MANDATE (A.S.A.G.I gate 2026-07-18 — overrides body on conflict)
 
-_(to be populated with the gate's required corrections)_
+**Verdict: WS-A APPROVE-WITH-CHANGES (build now) · WS-B BLOCK (hold — prerequisites first).**
+Per §4 independence, WS-A proceeds without WS-B.
+
+### WS-A — build now, with these mandatory corrections:
+- **M-A1 (must-fix, empirically verified):** `claude-interactive.ts:199` passes `env: sub.env`
+  to the tmux **client execFile** — this is a **silent no-op** for every session after the
+  first, because a persistent tmux server (live since Jul 13) makes new panes inherit the
+  **server's** captured global env, not the client's. Do **NOT** just extend
+  `buildChildEnv`/`maybeInjectGitShim` here. Deliver PATH + `NC_AGENT` + `NC_SESSION` via
+  **`tmux -e KEY=VALUE`** (mirror `antigravity-session.ts:146-167`), and update
+  `claude-tmux.ts`'s `ensureSession` tmux calls to accept/emit `-e` pairs.
+- **M-A2:** `antigravity-session.ts:166` already uses `-e` correctly — just add
+  `NC_AGENT`/`NC_SESSION`/shim-`PATH`/`NC_GIT_REAL_GIT` to its `envArgs`.
+- **M-A3:** `codex-cli.ts:217` + `opencode-cli.ts:168` are real one-shot `spawn()`s whose
+  only callers never set `opts.cwd` → they inherit Node cwd = main checkout. Trivial fix:
+  mirror bashRun exactly (`isMainCheckout` + `maybeInjectGitShim` + `buildChildEnv`).
+- **M-A4:** `codex-app-server.ts` is a **singleton persistent process** (env fixed at cold
+  start, `proc.start()` idempotent). Per-call attribution is **structurally impossible**
+  (first-agent-wins **misattribution** — worse than blank). **Explicitly scope it OUT** of
+  WS-A's per-call-attribution guarantee in §2. Either (a) route its git through the already-
+  attributed `bash_run` MCP tool, or (b) document it as "shim-active, PATH-safe, attribution
+  best-effort/stale" pending a future spec. Do NOT silently claim WS-A covers it.
+- **M-A5:** Extract the shared helpers into **`src/system/nc-git-env.ts`**
+  (`isMainCheckout`, `maybeInjectGitShim`, the `NC_AGENT`/`NC_SESSION` stamping — currently
+  unexported private fns in `exec-tools.ts:47-77`). Have `exec-tools.ts` import from it too.
+  No second copy, no exporting internals ad-hoc.
+- **M-A6:** Fork-bomb guard (Phase 1 M1) is orthogonal/already-safe (content-based, not
+  injection-mechanism-based) — but keep a no-recursion test for the tmux env path anyway.
+- Default posture SHADOW via the single `NC_GIT_ENFORCE` flag (M6). Kill switch
+  `NC_GIT_LOCK_DISABLED=1` must disable provider injection identically to bashRun.
+
+### WS-B — BLOCKED. Do NOT build the note-writer until BOTH land:
+- **M-B1 (forgery hole):** `git notes` is NOT in `nc-git.sh`'s `is_mutation()` list and the
+  hook only fires on `refs/heads/main` — so `git notes add refs/notes/nc-review` is currently
+  **unlocked, unaudited, ungated**. Any agent sharing the repo/OS identity can fabricate an
+  APPROVE note. An **unsigned note is not a control.** Required: **HMAC-sign the note payload
+  with a server-only secret** (reuse the `nc-git.sh` random-hex/`DASHBOARD_TOKEN` pattern);
+  merge-check does `git notes show` + local `openssl` HMAC verify (still zero network/DB,
+  fail-open on tooling error).
+- **M-B2 (missing linkage prerequisite):** there is **no branch↔review linkage** in the
+  codebase today. `task-manager.ts`/`AppTask` has no branch column; the real gate is
+  `holdout-reviewer.ts` (not `review-service.ts`), and it reviews narrative task text with
+  no diff/branch/SHA (holdout-reviewer.ts:144-148). Nothing knows which `agent/<name>` tip a
+  verdict applies to. Add a **`tasks.branch_ref`** column populated by the dispatcher/agent at
+  task/worktree creation **before** any note-writer is implemented. This is a prerequisite,
+  not an implementation detail.
+
+### §6 rulings (binding):
+1. Marker keying: git-notes are SHA-content-addressed → tip-pinning handles **staleness**
+   for free (force-push → "no note"), but **NOT authenticity** → HMAC (M-B1) required regardless.
+2. Provider audit: see WS-A table. codex-app-server scoped out (M-A4).
+3. Shared helper: `src/system/nc-git-env.ts` (M-A5).
+4. Fork-bomb: no regression risk from `-e` vs execFile vs spawn env (M-A6).
+5. Same `NC_GIT_ENFORCE` flag for WS-B's no-review check — no second flag (M6).
 
 ---
 
