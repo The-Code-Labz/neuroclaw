@@ -600,6 +600,26 @@ export const registry: ToolDef[] = [
       return { response, session_id: sessionId, agent: targetAgent?.name ?? 'Alfred' };
     },
   },
+  // ── composio (deterministic single-tool execute) ─────────────────────────
+  {
+    name:        'composio_execute',
+    category:    'action',
+    description: 'Execute ONE Composio tool with structured arguments (e.g. YOUTUBE_LIST_PLAYLIST_ITEMS, GMAIL_SEND_EMAIL). Use this for single Composio tool calls — it passes arguments deterministically and avoids the nested-argument corruption of the multi-execute meta-tool. Only tools within your allowed Composio toolkits are permitted. For genuine parallel fan-out across multiple tools, use COMPOSIO_MULTI_EXECUTE_TOOL instead.',
+    schema: z.object({
+      tool_slug:           z.string().describe('The Composio tool slug to execute, e.g. "YOUTUBE_LIST_PLAYLIST_ITEMS".'),
+      arguments:           z.record(z.string(), z.any()).optional().describe('Flat object of the tool\'s arguments, e.g. { playlistId: "PL...", maxResults: 50 }.'),
+      connected_account_id: z.string().optional().describe('Optional specific connected account id; defaults to the agent\'s connected account for the toolkit.'),
+    }),
+    shape: {
+      tool_slug:           z.string().describe('The Composio tool slug to execute, e.g. "YOUTUBE_LIST_PLAYLIST_ITEMS".'),
+      arguments:           z.record(z.string(), z.any()).optional().describe('Flat object of the tool\'s arguments, e.g. { playlistId: "PL...", maxResults: 50 }.'),
+      connected_account_id: z.string().optional().describe('Optional specific connected account id; defaults to the agent\'s connected account for the toolkit.'),
+    },
+    handler: async (args, ctx) => {
+      const { runComposioExecute } = await import('./adapters/composio');
+      return runComposioExecute(args as { tool_slug?: string; arguments?: Record<string, unknown>; connected_account_id?: string }, ctx);
+    },
+  },
   // ── memory / vault ───────────────────────────────────────────────────────
   {
     name:            'search_memory',
