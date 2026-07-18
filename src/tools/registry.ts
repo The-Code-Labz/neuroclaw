@@ -4501,6 +4501,7 @@ Requires ABACUS_API_KEY in .env.`,
       allow_composio: z.boolean().optional().describe('Set true to let this sub-agent call Composio tools (COMPOSIO_*) for READ/lookup/pagination work — e.g. driving a multi-page YouTube/Gmail/Notion list loop without burning the parent context. Off by default. Blast-radius note: this blesses the whole Composio surface for the spawn, so keep destructive actions (delete/send) on the parent for human review and scope the sub-agent task to fetch-only.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
       force:         z.boolean().optional().describe('Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.'),
+      preload_tools: z.array(z.string()).optional().describe('Exact tool name(s) to offer the sub-agent UPFRONT (max 5) so it calls them on turn 1 instead of burning turns on search_tools → get_tool_schema. Use when you already know the tool(s) the job needs — e.g. ["COMPOSIO_MULTI_EXECUTE_TOOL"] for a paginated YouTube/Gmail fetch, or ["web_search"]. Names that don\'t resolve are silently dropped; blocked tools are not offered. Pair with priority:\'frontier\' for long sequential pagination.'),
     }),
     shape: {
       task:          z.string().describe('What the sub-agent should do — be specific and self-contained'),
@@ -4512,9 +4513,10 @@ Requires ABACUS_API_KEY in .env.`,
       allow_composio: z.boolean().optional().describe('Set true to let this sub-agent call Composio tools (COMPOSIO_*) for READ/lookup/pagination work — e.g. driving a multi-page YouTube/Gmail/Notion list loop without burning the parent context. Off by default. Blast-radius note: this blesses the whole Composio surface for the spawn, so keep destructive actions (delete/send) on the parent for human review and scope the sub-agent task to fetch-only.'),
       kind:          z.enum(['code', 'prose']).optional().describe("Optional explicit routing hint. 'code' → Kimi K2.6 (coding model). 'prose' → MiniMax 2.7 (research/planning/writing). Omit to let the triage scorer decide based on task content."),
       force:         z.boolean().optional().describe('Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.'),
+      preload_tools: z.array(z.string()).optional().describe('Exact tool name(s) to offer the sub-agent UPFRONT (max 5) so it calls them on turn 1 instead of burning turns on search_tools → get_tool_schema. Use when you already know the tool(s) the job needs — e.g. ["COMPOSIO_MULTI_EXECUTE_TOOL"] for a paginated YouTube/Gmail fetch, or ["web_search"]. Names that don\'t resolve are silently dropped; blocked tools are not offered. Pair with priority:\'frontier\' for long sequential pagination.'),
     },
     gate: gateSubAgent,
-    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; allow_composio?: boolean; kind?: 'code' | 'prose'; force?: boolean }, ctx: ToolContext) => {
+    handler: async (args: { task: string; context: string; agent_name?: string; priority?: string; notify_policy?: string; allow_bash?: boolean; allow_composio?: boolean; kind?: 'code' | 'prose'; force?: boolean; preload_tools?: string[] }, ctx: ToolContext) => {
       // Dedup backstop: if an IDENTICAL task is already running in this session,
       // return that task instead of spawning a duplicate. Root cause it guards:
       // across turns (esp. Discord, where history is restored from DB as
@@ -4624,6 +4626,21 @@ Requires ABACUS_API_KEY in .env.`,
             : {}),
         });
       } catch { /* advisory only — never let telemetry break a spawn */ }
+      // preload_tools (graduated-budget C): cap at 5, dedupe, drop blanks. On
+      // over-supply, truncate and surface a VISIBLE warning (mirror shellWarning)
+      // so a parent stuffing the whole registry upfront finds out instead of
+      // silently getting partial preload.
+      let preloadWarning: string | undefined;
+      let preloadTools:   string[] | undefined;
+      if (Array.isArray(args.preload_tools) && args.preload_tools.length > 0) {
+        const deduped = [...new Set(args.preload_tools.map(s => String(s).trim()).filter(Boolean))];
+        if (deduped.length > 5) {
+          preloadWarning = `preload_tools capped at 5 (received ${deduped.length}); using first 5: ${deduped.slice(0, 5).join(', ')}. Unresolvable names are silently dropped.`;
+          preloadTools   = deduped.slice(0, 5);
+        } else {
+          preloadTools = deduped;
+        }
+      }
       const handle = runSubAgentAsync({
         task:                 args.task,
         context:              args.context,
@@ -4633,6 +4650,7 @@ Requires ABACUS_API_KEY in .env.`,
         priorityOverride:     args.priority,
         kind:                 args.kind,
         notifyPolicy:         args.notify_policy as TaskNotifyPolicy | undefined,
+        preloadTools,
         allowedToolOverrides: (() => {
           // Per-spawn tool blessings. bash_run enables the shell executor;
           // the 'composio' sentinel (honored by isToolBlockedForSubAgent BEFORE
@@ -4648,6 +4666,7 @@ Requires ABACUS_API_KEY in .env.`,
       const shellWarning = !args.allow_bash && SHELL_HINT_RE.test(args.task)
         ? 'WARNING: This task appears to need shell/git access but allow_bash is not set. If the sub-agent returns blocked status, re-call run_subtask with allow_bash: true.'
         : undefined;
+      const combinedWarning = [shellWarning, preloadWarning].filter(Boolean).join(' ') || undefined;
       // Auto-continuation: unless notify_policy is 'never', the system brings
       // this agent back automatically when the sub-agent(s) finish, with the
       // results in hand. The agent must NOT tell the user to reply/check back —
@@ -4663,7 +4682,7 @@ Requires ABACUS_API_KEY in .env.`,
         provider: handle.provider,
         model:    handle.model,
         message:  `SubAgent spawned [task-id: ${handle.taskId}] using ${handle.provider}/${handle.model}. ${guidance}`,
-        ...(shellWarning ? { warning: shellWarning } : {}),
+        ...(combinedWarning ? { warning: combinedWarning } : {}),
       };
     },
   },
