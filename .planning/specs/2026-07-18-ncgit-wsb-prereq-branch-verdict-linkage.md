@@ -8,9 +8,21 @@
 
 ---
 
-## §0 — BINDING MANDATE (overrides body on any conflict; folded from A.S.A.G.I gate)
+## §0 — BINDING MANDATE (overrides body on any conflict; folded from A.S.A.G.I gate — APPROVE-WITH-CHANGES)
 
-*(populated after gate review — placeholder until verdict lands)*
+**M1 — Signer is in-process trusted-path ONLY (the crypto gap).** The HMAC protects payload *integrity*, not *caller authority*. The D3 signer MUST NOT be exposed as an agent-callable tool/CLI that accepts free-form `reviewer`/`verdict` args — that lets any agent request a validly-signed note claiming `reviewer:"A.S.A.G.I", verdict:"APPROVE"` (signature verifies, claim fabricated). The signer is invocable **only in-process from the trusted verdict path** (`holdout-reviewer.ts` / `review-service.ts`), where `reviewer` is the pipeline-assigned identity (`tier1`/`tier2`/etc.), never a caller-supplied string. No tool registry entry, no bash CLI that takes reviewer+verdict.
+
+**M2 — Pin canonical serialization NOW as a fixed-order delimited string (not JSON.stringify).** The future WS-B verifier uses local `openssl` HMAC (bash), not Node. Node signer and bash verifier must agree byte-for-byte. Define the canonical string explicitly now — fixed field order, explicit delimiter, no JSON key-order/whitespace/encoding ambiguity, e.g. `v1|<sha>|<verdict>|<reviewer>|<task_id>|<ts_iso8601>` — and document it as the frozen wire format. Do not defer to implementation.
+
+**M3 — `branch_sha` is reviewer-computed provenance, never caller-supplied.** Per Q-A: `branch_sha` MUST be computed by the reviewer process itself via `git rev-parse` at verdict time — never accepted as an input parameter (a caller can lie about what was reviewed). Apply the same explicit try/catch/never-throw convention as D1 (make "best-effort" structural, not implied).
+
+**M4 — D4 scopes to MUTATING notes subverbs only, not bare `notes`.** `is_mutation()` matches on `$1` only, so blanket-adding `"notes"` would force `git notes show`/`list` (pure reads) through the flock — an inert-today trap that becomes a **nested-flock self-deadlock** when the future WS-B hook verifies a note via `nc-git.sh notes show` while a merge already holds the lock (60s `LOCK_WAIT_S` hang; distinct from and uncaught by the M1 fork-bomb fix). Gate only `notes add|append|edit|remove|merge|prune`; leave `notes show|list` lock-free. Add tests **both ways** (add → locks; show → does not).
+
+**M5 — Q-B / Q-C ratified as written.** Fail-closed on HMAC key rotation (re-review, no key-id/versioned-key scheme) and local-only `refs/notes/nc-review` namespace are the correct minimal calls for this stage.
+
+**M6 — Code lands via branch + recorded verdict, NOT direct-to-main.** Meta-flag on record: this spec doc landed as a direct locked commit to `main` by Oracle (`ee53d826`) — acceptable for a spec-only doc, but the D1/D3/D4 **code** changes MUST land via a worktree branch + post-build gate verdict, never direct-to-main by any agent (Oracle included). The prereq-for-fixing-bypasses must not itself set the precedent of bypassing.
+
+**Build order:** D1 + D4 (with M4 subverb scoping) are safe to build immediately. D3 requires M1 (caller-auth boundary) + M2 (canonical serialization) pinned in the implementation from the start — cheap at spec stage, expensive to retrofit once a trusted signer exists.
 
 ---
 
