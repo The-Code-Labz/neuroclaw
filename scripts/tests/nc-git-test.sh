@@ -68,6 +68,13 @@ mkdir -p "$MAIN/scripts"
 cp "$SRC_NCGIT" "$NC_GIT"
 chmod +x "$NC_GIT"
 
+# Install the PATH shim too (M8: tests exercise it under scratch repo).
+SHIM_SRC="$SCRIPT_DIR/../git-shim/git"
+SHIM_DIR="$MAIN/scripts/git-shim"
+mkdir -p "$SHIM_DIR"
+cp "$SHIM_SRC" "$SHIM_DIR/git"
+chmod +x "$SHIM_DIR/git"
+
 # Point every script at the scratch repo.
 export NC_GIT_REPO_ROOT="$MAIN"
 
@@ -309,6 +316,178 @@ test_i_audit_log_unwritable() {
   chmod 755 "$readonly_dir" || true
 }
 
+# (j) Read ops bypass the flock (M2).
+test_j_read_bypass_lock() {
+  say "test (j) read ops bypass lock"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  local before after
+  before="$(audit_hits '\"mode\": \"read\"')"
+  if "$NC_GIT" -C "$MAIN" status >/dev/null 2>&1; then
+    ok "nc-git status (read) succeeded"
+  else
+    bad "nc-git status (read) failed"
+  fi
+  after="$(audit_hits '\"mode\": \"read\"')"
+  if [ "$((after - before))" -eq 1 ]; then
+    ok "read op logged exactly once without taking lock"
+  else
+    bad "expected 1 read audit, got $((after - before))"
+  fi
+}
+
+# (k) PATH shim does not recurse (M1 + M8).
+test_k_no_recursion_under_shim() {
+  say "test (k) no recursion under PATH shim"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  local before after out
+  before="$(audit_hits '\"mode\": \"read\"')"
+  out="$TMPDIR/shim-status.out"
+  if PATH="$SHIM_DIR:$PATH" bash -lc "git -C '$MAIN' status" >"$out" 2>&1; then
+    ok "shim-routed git status succeeded"
+  else
+    bad "shim-routed git status failed"
+    [ "$VERBOSE" = "1" ] && cat "$out" >&2
+  fi
+  after="$(audit_hits '\"mode\": \"read\"')"
+  local new=$((after - before))
+  if [ "$new" -eq 1 ]; then
+    ok "exactly one wrapper invocation (no recursion)"
+  else
+    bad "expected 1 wrapper invocation, got $new"
+  fi
+}
+
+# (l) Worktree git is unaffected by the shim regime (M4 sanity).
+test_l_worktree_exempt() {
+  say "test (l) worktree remains exempt under shim"
+  mkdir -p "$WT_ROOT"
+  git -C "$MAIN" worktree add -q -b agent/test-l "$WT_ROOT/test-l" main
+
+  local out
+  out="$TMPDIR/wt-toplevel.out"
+  if git -C "$WT_ROOT/test-l" rev-parse --show-toplevel >"$out" 2>&1; then
+    local toplevel
+    toplevel="$(cat "$out")"
+    if [ "$toplevel" = "$WT_ROOT/test-l" ]; then
+      ok "worktree git resolves to worktree root"
+    else
+      bad "worktree toplevel mismatch: $toplevel"
+    fi
+  else
+    bad "worktree rev-parse failed"
+    [ "$VERBOSE" = "1" ] && cat "$out" >&2
+  fi
+
+  git -C "$MAIN" worktree remove "$WT_ROOT/test-l" || true
+  git -C "$MAIN" branch -D agent/test-l >/dev/null 2>&1 || true
+}
+
+# (m) PATH shadow drift canary (M8): under the exact bash -lc path, the shim
+# must resolve first. If a vendor dir is placed before the shim, the canary
+# documents the real misconfiguration rather than hiding it.
+test_m_path_shadow_drift() {
+  say "test (m) PATH shadow drift canary"
+  local shadow_dir out
+  shadow_dir="$TMPDIR/shadow-git"
+  mkdir -p "$shadow_dir"
+  printf '#!/usr/bin/env bash\necho shadow-git\n' > "$shadow_dir/git"
+  chmod +x "$shadow_dir/git"
+
+  out="$TMPDIR/path-shadow.out"
+  # Production wiring: shim is prepended to the caller's PATH.
+  PATH="$SHIM_DIR:$shadow_dir:/usr/bin:/bin" bash -lc "command -v git" >"$out" 2>&1
+  local resolved
+  resolved="$(cat "$out")"
+  if [ "$resolved" = "$SHIM_DIR/git" ]; then
+    ok "shim resolves first under bash -lc"
+  else
+    bad "shim shadowed or missing; resolved to: $resolved"
+  fi
+}
+
+# (n) bashRun injects the shim only for the main checkout and never mutates
+# the Node process's process.env.PATH (M3 + M4).
+test_n_bashrun_path_unchanged() {
+  say "test (n) process.env.PATH unchanged after bashRun"
+  local checker out repo_root
+  repo_root="$(cd "$SCRIPT_DIR/../.." && pwd)"
+  checker="$TMPDIR/autoroute-check.ts"
+  out="$TMPDIR/autoroute-check.out"
+
+  cat > "$checker" <<EOF
+import { writeFileSync } from 'fs';
+import { bashRun } from '$repo_root/src/system/exec-tools';
+
+const before = process.env.PATH;
+
+async function main() {
+  const main = await bashRun({
+    command: 'command -v git',
+    cwd: '$MAIN',
+    agentId: 'test-agent',
+    sessionId: 'test-session',
+  });
+  const nonMain = await bashRun({
+    command: 'command -v git',
+    cwd: '$TMPDIR',
+    agentId: 'test-agent',
+    sessionId: 'test-session',
+  });
+  const after = process.env.PATH;
+  writeFileSync('$TMPDIR/autoroute-result.json', JSON.stringify({
+    before,
+    after,
+    mainOk: main.ok,
+    mainOut: main.stdout.trim(),
+    nonMainOk: nonMain.ok,
+    nonMainOut: nonMain.stdout.trim(),
+  }));
+}
+
+main();
+EOF
+
+  if (
+    cd "$TMPDIR" &&
+    NC_GIT_REPO_ROOT="$MAIN" \
+    DB_PATH="$TMPDIR/autoroute.db" \
+    npx tsx "$checker" >"$out" 2>&1
+  ); then
+    local result before after main_out nonmain_out
+    result="$TMPDIR/autoroute-result.json"
+    before="$(python3 -c "import json; print(json.load(open('$result'))['before'])")"
+    after="$(python3 -c "import json; print(json.load(open('$result'))['after'])")"
+    main_out="$(python3 -c "import json; print(json.load(open('$result'))['mainOut'])")"
+    nonmain_out="$(python3 -c "import json; print(json.load(open('$result'))['nonMainOut'])")"
+
+    if [ "$before" = "$after" ]; then
+      ok "process.env.PATH unchanged after bashRun"
+    else
+      bad "process.env.PATH was mutated"
+      [ "$VERBOSE" = "1" ] && { echo "before: $before"; echo "after: $after"; }
+    fi
+
+    if [ "$main_out" = "$SHIM_DIR/git" ]; then
+      ok "main-checkout bashRun resolves shim"
+    else
+      bad "main-checkout bashRun did not resolve shim: $main_out"
+    fi
+
+    if [ "$nonmain_out" != "$SHIM_DIR/git" ]; then
+      ok "non-main bashRun does not inject shim"
+    else
+      bad "non-main bashRun unexpectedly injected shim"
+    fi
+  else
+    bad "Node autoroute check failed"
+    [ "$VERBOSE" = "1" ] && cat "$out" >&2
+  fi
+}
+
 # Run all tests.
 test_a_worktree_unaffected
 test_b_direct_merge_shadow_and_enforce
@@ -319,6 +498,11 @@ test_f_kill_switch
 test_g_self_update_detached
 test_h_drift_restore
 test_i_audit_log_unwritable
+test_j_read_bypass_lock
+test_k_no_recursion_under_shim
+test_l_worktree_exempt
+test_m_path_shadow_drift
+test_n_bashrun_path_unchanged
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then

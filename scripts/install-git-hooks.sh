@@ -19,6 +19,14 @@ esac
 
 mkdir -p "$HOOKS_DIR"
 
+# Ensure the PATH shim that routes main-checkout git writes through nc-git.sh is
+# executable after deploy / fresh clone.
+SHIM_SRC="$REPO_ROOT/scripts/git-shim/git"
+if [ -f "$SHIM_SRC" ]; then
+  chmod +x "$SHIM_SRC"
+  echo "ensured executable: $SHIM_SRC"
+fi
+
 installed=0
 for src in "$REPO_ROOT"/scripts/hooks/*; do
   name=$(basename "$src")

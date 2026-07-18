@@ -31,6 +31,23 @@ NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-0}"
 NC_GIT_LOCK_DISABLED="${NC_GIT_LOCK_DISABLED:-0}"
 NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
 
+# M1: pin a shim-immune real git binary. Internal bare `git` calls in this
+# script must never re-resolve through a PATH shim, or an exec-path shim
+# would recursively re-exec this wrapper and fork-bomb the host.
+# Note: `command -p type -P git` is NOT safe because `type` is a shell builtin
+# and its `-P` flag searches the inherited PATH. We reset PATH to the system
+# default via `getconf PATH` (with a portable fallback) before resolving `git`.
+NC_GIT_REAL_GIT="${NC_GIT_REAL_GIT:-$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) command -v git)}"
+if [ -z "$NC_GIT_REAL_GIT" ] || [ ! -x "$NC_GIT_REAL_GIT" ]; then
+  echo "nc-git: cannot locate a real git binary" >&2
+  exit 1
+fi
+# Ensure git's own internal subprocesses find the real git first, even if a
+# PATH shim is active in the caller. This prevents noisy (but reentrancy-token
+# safe) recursive wrapper forks during porcelain operations.
+REAL_GIT_DIR="$(dirname "$NC_GIT_REAL_GIT")"
+export PATH="$REAL_GIT_DIR${PATH:+:$PATH}"
+
 # Inherit or default agent/session attribution.
 NC_AGENT="${NC_AGENT:-${AGENT:-}}"
 NC_SESSION="${NC_SESSION:-${SESSION:-}}"
@@ -80,7 +97,7 @@ make_token() {
 
 # Determine HEAD commit before/after.
 head_sha() {
-  git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown"
+  "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo "unknown"
 }
 
 # --- main ------------------------------------------------------------------
@@ -88,11 +105,45 @@ head_sha() {
 OP="${1:-unknown}"
 ARGS="$*"
 
+# M2: read/write split. Mutating ops take the flock; read-only ops bypass
+# lock+state entirely so a long merge cannot hard-fail `git status` after 60s.
+# Matches self-update.ts NC_GIT_MUTATIONS plus rebase/cherry-pick/push/commit/
+# update-ref.
+is_mutation() {
+  case "$1" in
+    fetch|checkout|merge|reset|tag|stash|rebase|cherry-pick|push|commit|update-ref) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if ! is_mutation "$OP"; then
+  OLD_HEAD="$(head_sha)"
+  set +e
+  "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" "$@"
+  RC=$?
+  set -e
+  NEW_HEAD="$(head_sha)"
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "$OP" \
+    args "$ARGS" \
+    old_head "$OLD_HEAD" \
+    new_head "$NEW_HEAD" \
+    lock_held "0" \
+    token_ok "0" \
+    mode "read" \
+    result "$RC"
+  exit "$RC"
+fi
+
 # Kill switch: still log, but skip all locking.
 if [ "$NC_GIT_LOCK_DISABLED" = "1" ]; then
   OLD_HEAD="$(head_sha)"
   set +e
-  git -C "$REPO_ROOT" "$@"
+  "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" "$@"
   RC=$?
   set -e
   NEW_HEAD="$(head_sha)"
@@ -122,7 +173,7 @@ if [ -n "${NC_GIT_LOCK_TOKEN:-}" ]; then
     if [ "$OLD_TOKEN" = "$NC_GIT_LOCK_TOKEN" ] && pid_alive "$OLD_PID"; then
       OLD_HEAD="$(head_sha)"
       set +e
-      git -C "$REPO_ROOT" "$@"
+      "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" "$@"
       RC=$?
       set -e
       NEW_HEAD="$(head_sha)"
@@ -203,7 +254,7 @@ printf '%s\n' "$$ $TOKEN $NC_AGENT $NC_SESSION $OP $(ts)" > "$STATE_FILE"
 OLD_HEAD="$(head_sha)"
 
 set +e
-NC_GIT_LOCK_TOKEN="$TOKEN" git -C "$REPO_ROOT" "$@"
+NC_GIT_LOCK_TOKEN="$TOKEN" "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" "$@"
 RC=$?
 set -e
 

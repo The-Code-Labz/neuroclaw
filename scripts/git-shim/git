@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# PATH shim: transparently route `git` calls in the main checkout through the
+# serialized nc-git wrapper. This is installed on PATH by exec-tools.ts bashRun
+# when cwd resolves to the guarded main checkout. Worktrees never see this shim.
+set -euo pipefail
+SHIM_DIR="$(cd "$(dirname "$0")" && pwd)"
+exec "$SHIM_DIR/../nc-git.sh" "$@"
