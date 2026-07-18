@@ -507,6 +507,130 @@ EOF
   fi
 }
 
+# (o) prepareProviderGitEnv stamps attribution and injects shim only when enabled.
+test_o_provider_env_attribution() {
+  say "test (o) provider env: attribution + shim injection"
+  local checker out repo_root
+  repo_root="$(cd "$SCRIPT_DIR/../.." && pwd)"
+  checker="$TMPDIR/provider-env-check.ts"
+  out="$TMPDIR/provider-env-check.out"
+
+  cat > "$checker" <<EOF
+import { writeFileSync } from 'fs';
+import { prepareProviderGitEnv } from '$repo_root/src/system/nc-git-env';
+
+async function main() {
+  const mode = process.argv[2];
+  const lockDisabled = mode === 'disabled' ? '1' : '0';
+  process.env.NC_GIT_LOCK_DISABLED = lockDisabled;
+  const env = await prepareProviderGitEnv(
+    { SOME_VAR: 'yes' },
+    'test-agent',
+    'test-session',
+    '$MAIN',
+  );
+  writeFileSync('$TMPDIR/provider-env-result-' + mode + '.json', JSON.stringify({
+    path: env.PATH,
+    agent: env.NC_AGENT,
+    session: env.NC_SESSION,
+    realGit: env.NC_GIT_REAL_GIT,
+    shimPrefix: env.PATH?.startsWith('$SHIM_DIR') ?? false,
+  }));
+}
+
+main();
+EOF
+
+  local ok_enabled=1 ok_disabled=1
+  for mode in enabled disabled; do
+    if (
+      cd "$TMPDIR" &&
+      NC_GIT_REPO_ROOT="$MAIN" \
+      DB_PATH="$TMPDIR/provider-env.db" \
+      npx tsx "$checker" "$mode" >"$out" 2>&1
+    ); then
+      :
+    else
+      bad "Node provider env check failed for mode=$mode"
+      [ "$VERBOSE" = "1" ] && cat "$out" >&2
+      ok_enabled=0
+      ok_disabled=0
+    fi
+  done
+
+  if [ "$ok_enabled" -eq 1 ] && [ "$ok_disabled" -eq 1 ]; then
+    local enabled_prefix enabled_agent enabled_session enabled_real disabled_prefix
+    enabled_prefix="$(python3 -c "import json; print(json.load(open('$TMPDIR/provider-env-result-enabled.json'))['shimPrefix'])")"
+    enabled_agent="$(python3 -c "import json; print(json.load(open('$TMPDIR/provider-env-result-enabled.json'))['agent'])")"
+    enabled_session="$(python3 -c "import json; print(json.load(open('$TMPDIR/provider-env-result-enabled.json'))['session'])")"
+    enabled_real="$(python3 -c "import json; print(json.load(open('$TMPDIR/provider-env-result-enabled.json'))['realGit'])")"
+    disabled_prefix="$(python3 -c "import json; print(json.load(open('$TMPDIR/provider-env-result-disabled.json'))['shimPrefix'])")"
+
+    if [ "$enabled_prefix" = "True" ]; then
+      ok "lock-enabled provider env prepends shim"
+    else
+      bad "lock-enabled provider env did not prepend shim"
+    fi
+    if [ "$enabled_agent" = "test-agent" ] && [ "$enabled_session" = "test-session" ]; then
+      ok "lock-enabled provider env carries attribution"
+    else
+      bad "lock-enabled provider env missing attribution"
+    fi
+    if [ "$enabled_real" = "/usr/bin/git" ]; then
+      ok "lock-enabled provider env pins real git"
+    else
+      bad "lock-enabled provider env did not pin real git"
+    fi
+    if [ "$disabled_prefix" = "False" ]; then
+      ok "kill-switch disables shim injection"
+    else
+      bad "kill-switch did not disable shim injection"
+    fi
+  fi
+}
+
+# (p) tmux -e env delivery does not recurse through the shim (M-A6).
+test_p_tmux_env_no_recursion() {
+  say "test (p) tmux -e env path: no recursion"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  local name before after out
+  name="nc-git-test-tmux-$RANDOM"
+  before="$(audit_hits '\"mode\": \"read\"')"
+  out="$TMPDIR/tmux-env-status.out"
+
+  if ! command -v tmux >/dev/null 2>&1; then
+    warn "tmux not installed — skipping tmux env recursion test"
+    return 0
+  fi
+
+  tmux new-session -d -s "$name" -x 80 -y 24 -c "$MAIN" \
+    -e "PATH=$SHIM_DIR:$PATH" \
+    -e "NC_GIT_REPO_ROOT=$MAIN" \
+    -e "NC_GIT_REAL_GIT=/usr/bin/git" \
+    -e "NC_AGENT=test-tmux-agent" \
+    -e "NC_SESSION=test-tmux-session"
+  # Shell startup files can reorder PATH ahead of a tmux -e value, so export PATH
+  # in the pane itself (defense-in-depth, matching the provider launch commands).
+  tmux send-keys -t "$name" -l -- "export PATH='$SHIM_DIR':\"\$PATH\""
+  tmux send-keys -t "$name" Enter
+  tmux send-keys -t "$name" -l -- "git -C '$MAIN' status"
+  tmux send-keys -t "$name" Enter
+  sleep 1
+  tmux capture-pane -t "$name" -p >"$out" 2>&1 || true
+  tmux kill-session -t "$name" >/dev/null 2>&1 || true
+
+  after="$(audit_hits '\"mode\": \"read\"')"
+  local new=$((after - before))
+  if [ "$new" -eq 1 ]; then
+    ok "tmux -e env path: exactly one wrapper invocation (no recursion)"
+  else
+    bad "tmux -e env path: expected 1 wrapper invocation, got $new"
+    [ "$VERBOSE" = "1" ] && cat "$out" >&2
+  fi
+}
+
 # Run all tests.
 test_tracked_exec_bits
 test_a_worktree_unaffected
@@ -523,6 +647,8 @@ test_k_no_recursion_under_shim
 test_l_worktree_exempt
 test_m_path_shadow_drift
 test_n_bashrun_path_unchanged
+test_o_provider_env_attribution
+test_p_tmux_env_no_recursion
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then
