@@ -40,7 +40,7 @@ import {
   startImport, cancelImport, importEvents,
 } from '../memory/memory-importer';
 import { listImportSessions, getImportSession } from '../db';
-import { getTasks, createTask, updateTask, TASK_STATUSES, type TaskStatus } from '../system/task-manager';
+import { getTasks, createTask, updateTask, requeueSelfHealBlockedTasks, TASK_STATUSES, type TaskStatus } from '../system/task-manager';
 import { configEvents } from '../system/config-watcher';
 import { chatStream, orchestrateMultiAgent, resolveAgent, clearHistory, type MetaEvent } from '../agent/alfred';
 import { setRelayDispatch, clearRelayDispatch, createPending, resolvePending } from '../system/relay';
@@ -3610,6 +3610,26 @@ except Exception as e:
       .prepare(`UPDATE tasks SET archived = 1, archived_at = datetime('now'), archived_by = 'dashboard' WHERE ${where.join(' AND ')}`)
       .run(...args);
     return c.json({ ok: true, archived: result.changes });
+  });
+
+  // ── Requeue tasks buried by the reviewer fail-closed bug ─────────────────
+  // Recovery for tasks parked at `blocked` by the self-heal storm breaker after
+  // the reviewer failed them with ZERO issues (`### tier1 (none)`). Narrow and
+  // positive by construction — real `deterministic gate` failures and unmarked
+  // blocked rows are never matched.
+  //
+  // DRY RUN by default: previews the affected tasks and mutates nothing. Pass
+  // { dryRun: false } to actually requeue. `limit` staggers the release.
+  app.post('/api/tasks/requeue-blocked', async (c) => {
+    const body   = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+    const dryRun = body.dryRun !== false;
+    const limit  = typeof body.limit === 'number' && body.limit > 0 ? body.limit : undefined;
+    try {
+      const result = requeueSelfHealBlockedTasks({ dryRun, limit });
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
+    }
   });
 
   // ── Task discipline (hive-mind engagement metrics per agent) ─────────────
