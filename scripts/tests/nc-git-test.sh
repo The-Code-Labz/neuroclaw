@@ -631,6 +631,98 @@ test_p_tmux_env_no_recursion() {
   fi
 }
 
+# (q) SEC: credentials carried in git argv must never reach the audit log.
+# Regression guard for two live GitHub-token leaks into logs/git-audit.log.
+# All tokens below are FAKE and are never sent anywhere: every command used
+# here takes the wrapper's read path, which does not touch the network.
+test_q_audit_redaction() {
+  say "test (q) audit log redacts credentials in argv"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  local log="$MAIN/logs/git-audit.log" line
+
+  # -- shape 1: credentials embedded in a remote URL (push/clone shape).
+  "$NC_GIT" remote add nc-redact-1 \
+    "https://x-access-token:ghp_FAKEAAAABBBBCCCCDDDD1111@github.com/o/r" >/dev/null 2>&1 || true
+  line="$(tail -n 1 "$log")"
+  if printf '%s' "$line" | grep -q 'ghp_FAKEAAAABBBBCCCCDDDD1111'; then
+    bad "URL-embedded token leaked into audit log"
+  elif printf '%s' "$line" | grep -q '\*\*\*REDACTED\*\*\*'; then
+    ok "URL-embedded credentials redacted"
+  else
+    bad "URL-embedded credential line has no redaction marker: $line"
+  fi
+
+  # -- shape 2: Authorization header via -c http.extraHeader.
+  "$NC_GIT" -c "http.extraHeader=Authorization: Bearer ghp_FAKEBBBB2222CCCC" \
+    rev-parse HEAD >/dev/null 2>&1 || true
+  line="$(tail -n 1 "$log")"
+  if printf '%s' "$line" | grep -q 'ghp_FAKEBBBB2222CCCC'; then
+    bad "extraHeader bearer token leaked into audit log"
+  else
+    ok "extraHeader bearer token redacted"
+  fi
+
+  # -- shape 3: bare token prefixes (GitLab PAT / GitHub fine-grained PAT).
+  "$NC_GIT" config --get-regexp glpat-FAKEDDDD3333EEEE >/dev/null 2>&1 || true
+  line="$(tail -n 1 "$log")"
+  if printf '%s' "$line" | grep -q 'glpat-FAKEDDDD3333EEEE'; then
+    bad "bare glpat- token leaked into audit log"
+  else
+    ok "bare glpat- token redacted"
+  fi
+
+  "$NC_GIT" config --get-regexp github_pat_11FAKEFFFF4444 >/dev/null 2>&1 || true
+  line="$(tail -n 1 "$log")"
+  if printf '%s' "$line" | grep -q 'github_pat_11FAKEFFFF4444'; then
+    bad "bare github_pat_ token leaked into audit log"
+  else
+    ok "bare github_pat_ token redacted"
+  fi
+
+  # -- benign args must survive intact (redaction must not blind the audit).
+  "$NC_GIT" rev-parse --verify HEAD >/dev/null 2>&1 || true
+  line="$(tail -n 1 "$log")"
+  if printf '%s' "$line" | grep -q 'rev-parse --verify HEAD'; then
+    ok "benign args preserved verbatim"
+  else
+    bad "benign args were mangled by redaction: $line"
+  fi
+
+  # -- fail-closed: if redaction itself breaks, the op still succeeds (exit 0,
+  #    never a transaction abort) and the log gets a placeholder, NOT raw argv.
+  local rc=0
+  NC_GIT_SED="/nonexistent/sed-does-not-exist" \
+    "$NC_GIT" config --get-regexp ghp_FAKEGGGG5555HHHH >/dev/null 2>&1 || rc=$?
+  line="$(tail -n 1 "$log")"
+  if printf '%s' "$line" | grep -q 'ghp_FAKEGGGG5555HHHH'; then
+    bad "raw argv logged when redaction failed (fail-open!)"
+  elif printf '%s' "$line" | grep -q '<redaction_failed>'; then
+    ok "redaction failure logs placeholder instead of raw argv"
+  else
+    bad "redaction failure produced no audit line: $line"
+  fi
+  # rc 1 is expected from `config --get-regexp` with no match; the wrapper must
+  # not have died on the broken redactor (which would surface as 2/126/127).
+  if [ "$rc" -eq 0 ] || [ "$rc" -eq 1 ]; then
+    ok "broken redactor did not abort the wrapper (rc=$rc)"
+  else
+    bad "broken redactor changed wrapper exit status (rc=$rc)"
+  fi
+
+  # -- the audit log must be 0600 from birth, not umask-dependent 0644.
+  rm -f "$log"
+  "$NC_GIT" rev-parse HEAD >/dev/null 2>&1 || true
+  local mode
+  mode="$(stat -c '%a' "$log" 2>/dev/null || echo missing)"
+  if [ "$mode" = "600" ]; then
+    ok "audit log created with mode 600"
+  else
+    bad "audit log created with mode $mode (expected 600)"
+  fi
+}
+
 # Run all tests.
 test_tracked_exec_bits
 test_a_worktree_unaffected
@@ -649,6 +741,7 @@ test_m_path_shadow_drift
 test_n_bashrun_path_unchanged
 test_o_provider_env_attribution
 test_p_tmux_env_no_recursion
+test_q_audit_redaction
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then

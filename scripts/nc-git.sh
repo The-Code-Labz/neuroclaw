@@ -53,12 +53,23 @@ NC_AGENT="${NC_AGENT:-${AGENT:-}}"
 NC_SESSION="${NC_SESSION:-${SESSION:-}}"
 
 # Make sure the audit log directory exists (best-effort: an unwritable log must
-# never abort a valid git operation).
-mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+# never abort a valid git operation). The umask is scoped to a subshell on
+# purpose: a global `umask 077` would also apply to every file git writes into
+# the working tree during a merge/checkout.
+( umask 077; mkdir -p "$(dirname "$LOG_FILE")" ) 2>/dev/null || true
 
 # --- helpers ---------------------------------------------------------------
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# SEC: the audit log contains full git argv, which can carry credentials. It
+# must never be world-readable, and it must be 0600 from birth — creating it
+# via a plain `>>` redirect would inherit the caller's umask (022 => 0644).
+ensure_log_mode() {
+  [ -e "$LOG_FILE" ] && return 0
+  ( umask 077; : >> "$LOG_FILE" ) 2>/dev/null || true
+  return 0
+}
 
 # Lightweight JSON audit line. Pass key/value pairs.
 write_audit() {
@@ -75,7 +86,48 @@ PY
 append_audit() {
   local line
   line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
+  ensure_log_mode
   printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+# SEC: strip credentials out of a git argv string before it is written to the
+# audit log. Git carries secrets in argv in several shapes:
+#   git push https://x-access-token:TOKEN@github.com/o/r
+#   git -c http.extraHeader="Authorization: Bearer TOKEN" clone ...
+#
+# HARD RULES for this function:
+#   1. It MUST NOT be able to fail the script. nc-git.sh runs under
+#      `set -euo pipefail`, and the sibling hook runs in the ref-transaction
+#      "prepared" phase where a non-zero exit ABORTS the git transaction.
+#      Every failure path here is swallowed and it always `return 0`.
+#   2. It MUST fail closed. If redaction cannot be applied for any reason the
+#      caller gets the literal placeholder <redaction_failed> — never the raw
+#      argv. Losing audit fidelity is acceptable; leaking a credential is not.
+#   3. It MUST NOT depend on python3 (write_audit already does, and redaction
+#      has to keep working even when that path is broken) or on the network.
+NC_GIT_SED="${NC_GIT_SED:-sed}"
+redact() {
+  local raw out
+  raw="$*"
+  [ -n "$raw" ] || { printf '%s' ''; return 0; }
+
+  # http.extraHeader is redacted to end-of-line rather than to the next space:
+  # `$*` has already destroyed the original quoting, so the header value cannot
+  # be delimited reliably. Over-redacting the tail is the fail-closed choice.
+  out="$(printf '%s' "$raw" | "$NC_GIT_SED" -E \
+    -e 's#://[^/@[:space:]]*@#://***REDACTED***@#g' \
+    -e 's#(ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|glpat-)[A-Za-z0-9_-]+#\1***REDACTED***#g' \
+    -e 's#([Aa]uthorization:[[:space:]]*([Bb]earer|[Tt]oken)[[:space:]]+)[^[:space:]]+#\1***REDACTED***#g' \
+    -e 's#(http\.extraHeader=).*#\1***REDACTED***#g' \
+    2>/dev/null)" || out=''
+
+  # Empty output from non-empty input means sed was missing/failed => fail closed.
+  if [ -z "$out" ]; then
+    printf '%s' '<redaction_failed>'
+    return 0
+  fi
+  printf '%s' "$out"
+  return 0
 }
 
 # Read the lock state file if it exists and looks like ours.
@@ -103,7 +155,9 @@ head_sha() {
 # --- main ------------------------------------------------------------------
 
 OP="${1:-unknown}"
-ARGS="$*"
+# SEC: never assign raw "$*" here — this value is written to logs/git-audit.log
+# and has twice leaked live GitHub tokens embedded in git argv.
+ARGS="$(redact "$*")" || ARGS='<redaction_failed>'
 
 # M2: read/write split. Mutating ops take the flock; read-only ops bypass
 # lock+state entirely so a long merge cannot hard-fail `git status` after 60s.
@@ -214,13 +268,15 @@ if ! flock -w "$LOCK_WAIT_S" "$LOCK_FD"; then
       HOLDER=" (recorded holder pid=$HOLDER_PID is dead; kernel will auto-release)"
     fi
   fi
+  # SEC: echo the REDACTED args, not "$*" — stderr is routinely captured into
+  # agent transcripts and job logs, so this is a credential sink too.
   cat >&2 <<EOF
 
 ✗ checkout lock is held by another session.$HOLDER
   Wait up to ${LOCK_WAIT_S}s or investigate the holder. To bypass (audited):
-    NC_GIT_UNSAFE=1 scripts/nc-git.sh $*
+    NC_GIT_UNSAFE=1 scripts/nc-git.sh $ARGS
   To disable the lock entirely:
-    NC_GIT_LOCK_DISABLED=1 git $*
+    NC_GIT_LOCK_DISABLED=1 git $ARGS
 
 EOF
   append_audit \

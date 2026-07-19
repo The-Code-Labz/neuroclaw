@@ -35,9 +35,22 @@ NC_SESSION="${NC_SESSION:-${SESSION:-}}"
 # the same audit lines if allowed to run.
 [ "${1:-}" = "prepared" ] || exit 0
 
-mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+# Scoped umask (see nc-git.sh): a global `umask 077` here would apply to files
+# git materialises during the very transaction this hook is gating.
+( umask 077; mkdir -p "$(dirname "$LOG_FILE")" ) 2>/dev/null || true
 
 ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# SEC: this hook can be the first process to create the audit log (a raw
+# `git commit` on main fires it before nc-git.sh runs), so it owns the same
+# 0600-from-birth guarantee. No redact() is needed here: every `args` value
+# this file logs is the literal string "refs/heads/main", and old/new values
+# are object IDs — no argv, and therefore no credential, reaches this sink.
+ensure_log_mode() {
+  [ -e "$LOG_FILE" ] && return 0
+  ( umask 077; : >> "$LOG_FILE" ) 2>/dev/null || true
+  return 0
+}
 
 write_audit() {
   python3 - "$@" <<'PY'
@@ -53,6 +66,7 @@ PY
 append_audit() {
   local line
   line="$(write_audit "$@")" || line='{"error":"audit_json_failed"}'
+  ensure_log_mode
   printf '%s\n' "$line" >> "$LOG_FILE" 2>/dev/null || true
 }
 
