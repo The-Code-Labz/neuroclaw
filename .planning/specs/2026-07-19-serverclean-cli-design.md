@@ -34,9 +34,20 @@ the script:
 
 - **Docker volumes** — hold real data (`docker volume prune` is never run).
 - **`docker image prune -a`** — removes unused *tagged* images, not just
-  dangling ones; can nuke images you still want. Only `-f` (dangling) runs.
+  dangling ones; can nuke images you still want. Only `docker image prune -f`
+  (dangling only) runs. Note this `-a` ban applies to **`image prune` only** —
+  it is unrelated to `builder prune -af` (see Scope, cleaner 1).
 - **`/tmp` / temp-file sweeps** — can delete live inter-process state.
-- **Old kernels, rotated app logs, user caches under `$HOME`** — out of scope.
+- **Old kernels and rotated app logs** — out of scope.
+- **Arbitrary caches/data under `$HOME`** — browser profiles,
+  `.cache/ms-playwright`, `.cache/puppeteer`, dotfiles, and anything that is not
+  one of the exact package-manager commands listed in Scope. The tool is an
+  **allowlist of specific vendor cache-clean commands, not a directory sweep**:
+  it never runs `find`/`rm -rf` against a cache path. Only the exact commands in
+  Scope run; nothing else under `$HOME` is touched, swept, or globbed. This is
+  *why* the npm/pip/go/pnpm caches (which do live under `$HOME`) are in scope
+  while `ms-playwright`/`puppeteer` (also under `$HOME`) are never at risk —
+  nothing targets them.
 - No prompting to delete anything data-bearing; if it isn't always-safe, it
   isn't in the tool.
 
@@ -47,18 +58,30 @@ check). If the tool isn't present, the cleaner is a silent no-op — the script 
 safe to run identically across heterogeneous servers.
 
 1. **Docker build cache + dangling images**
-   - `docker builder prune -af`
-   - `docker image prune -f`
-   - Never volumes, never `-a`.
+   - `docker builder prune -af` — clears **all** unused build cache. The `-a`
+     here is **intentional and always safe**: build cache has no notion of
+     "tagged, keep it" — every entry is regenerable. This is the exact command
+     that reclaimed 54G in the origin incident; **do not weaken it to `-f`**,
+     which would only drop dangling cache and gut the reclaim.
+   - `docker image prune -f` — dangling images only. **Never** `-a` here (that
+     would remove unused *tagged* images). **Never** `docker volume prune`.
 2. **Package-manager caches** (run only the ones present):
    - npm: `npm cache clean --force`
    - pnpm: `pnpm store prune`
-   - yarn: `yarn cache clean`
+   - yarn: `yarn cache clean` — this is a **Yarn Classic (v1)** command; Yarn
+     Berry (v2+) has a different cache model and may no-op or exit non-zero. That
+     is acceptable: the `run_step` wrapper catches it and reports `warn` without
+     aborting. Do not assume identical behavior across yarn versions.
    - pip: `pip cache purge`
    - go: `go clean -cache`
    - apt: `apt-get clean` (root only)
 3. **Systemd journal vacuum**
    - `journalctl --vacuum-size=<SIZE>` (default `200M`, root only)
+
+**Scope of "user" caches:** the package-manager cleaners operate on the
+**invoking user's** cache only (e.g. run as root via cron → root's `~/.npm`,
+not other system users'). This is fine for a single-operator box; a future
+multi-user deployment must not assume system-wide coverage.
 
 Explicitly **not** included (considered, rejected as not "always safe"):
 docker stopped-containers/networks prune.
@@ -86,8 +109,15 @@ and totals.
   `warn`). Print an aligned table `CLEANER · FREED · STATUS`, then total
   reclaimed and root `df` before → after.
 - **Dry-run mode:** print each cleaner, whether it would run on this host, and
-  its current reclaimable size where cheaply measurable (e.g. `docker system df`
-  build-cache reclaimable, `du -sh` of npm cache dir, `journalctl --disk-usage`).
+  its current reclaimable size where cheaply measurable. Size primitives:
+  - Docker: `docker system df --format '{{json .}}'` — machine-readable
+    (`Reclaimable` field), the preferred structured source.
+  - npm/pip/go/pnpm caches: `du -sh` of the cache dir (resolve via the tool,
+    e.g. `npm config get cache`, not a hardcoded path).
+  - Journal: `journalctl --disk-usage` output is **prose**
+    (`"Archived and active journals take up 299.8M in the file system."`), not
+    structured — there is no `--json` flag. Extract the size with a regex
+    (`grep -oE '[0-9.]+[KMGT]'` on the line), do not reach for a structured flag.
   Never mutates.
 - **Quiet mode:** suppress the table; emit one summary line
   (`serverclean: reclaimed 12.3G across 5 cleaners`).
@@ -124,7 +154,16 @@ Single file `serverclean.sh`. Layout:
 
 - Lives at `scripts/serverclean.sh` in this repo (matches existing
   `#!/usr/bin/env bash` scripts like `agent-worktree.sh`).
-- Portable by copy or `curl -fsSL <raw-url> | bash`. No install step required.
+- **Primary distribution: copy the single file** onto the target box (`scp`,
+  paste, config-management, etc.) and run it. It is dependency-free, so copy is
+  all that's needed.
+- **Curl-pipe is NOT a working default here:** this repo (`origin` =
+  `github.com/The-Code-Labz/neuroclaw`) is **private**, so a bare
+  `curl -fsSL https://raw.githubusercontent.com/.../serverclean.sh | bash`
+  returns 401/404. Curl-pipe only works once the script is published to a public
+  location, or with an authenticated request
+  (`curl -H "Authorization: token $PAT" -fsSL .../raw/...`). Do not document the
+  bare curl-pipe as the happy path.
 
 ## Testing
 
