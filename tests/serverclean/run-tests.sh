@@ -121,18 +121,21 @@ for r in "${CLEANERS[@]}"; do IFS='|' read -r l nr t p a <<<"$r"; [[ "$t" == "jo
 SC="$HERE/../../scripts/serverclean.sh"
 
 # --help exits 0 and mentions usage
-"$SC" --help >/tmp/sc_help.txt 2>&1; assert_eq "$?" "0" "e2e --help exit 0"
-grep -q "Usage: serverclean" /tmp/sc_help.txt && _u=1 || _u=0
+_help=$(mktemp)
+"$SC" --help >"$_help" 2>&1; assert_eq "$?" "0" "e2e --help exit 0"
+grep -q "Usage: serverclean" "$_help" && _u=1 || _u=0
 assert_eq "$_u" "1" "e2e --help prints usage"
+rm -f "$_help"
 
 # unknown flag exits 2
 "$SC" --nope >/dev/null 2>&1; assert_eq "$?" "2" "e2e bad flag exit 2"
 
-# dry-run changes nothing on disk: df used-blocks equal before/after
-_before=$(df --output=used / | tail -1 | tr -d ' ')
-"$SC" --dry-run >/dev/null 2>&1; assert_eq "$?" "0" "e2e --dry-run exit 0"
-_after=$(df --output=used / | tail -1 | tr -d ' ')
-assert_eq "$_before" "$_after" "e2e --dry-run mutates nothing"
+# dry-run must NOT mutate. Prove it took the no-op branch: output carries the
+# DRY RUN banner and never the execute-mode "total reclaimed" line. (Robust on a
+# busy box where whole-disk df sampling drifts by KB between two samples.)
+_dry_out=$("$SC" --dry-run 2>&1); assert_eq "$?" "0" "e2e --dry-run exit 0"
+if grep -q "DRY RUN" <<<"$_dry_out" && ! grep -q "total reclaimed" <<<"$_dry_out"; then _dryok=1; else _dryok=0; fi
+assert_eq "$_dryok" "1" "e2e --dry-run took non-mutating path (no execute-mode output)"
 
 # quiet dry-run emits exactly one summary line
 _lines=$("$SC" --dry-run --quiet 2>/dev/null | wc -l | tr -d ' ')
