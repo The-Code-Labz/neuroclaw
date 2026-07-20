@@ -114,6 +114,18 @@ run_step() {
   report "$label" "$(human "$freed")" "$status"
 }
 
+# Sum reclaimable bytes for Images + Build Cache (the two we prune). No jq.
+docker_reclaimable_bytes() {
+  docker system df --format '{{.Type}}	{{.Reclaimable}}' 2>/dev/null \
+    | awk -F'\t' '$1=="Images" || $1=="Build Cache" { n=$2; sub(/ .*/,"",n); print n }' \
+    | while IFS= read -r sz; do to_bytes "$sz"; echo; done \
+    | awk '{ s += $1 } END { print s + 0 }'
+}
+probe_docker() { docker_reclaimable_bytes; }
+clean_docker_action() { docker builder prune -af && docker image prune -f; }
+
+CLEANERS+=("docker build+image|0|docker|probe_docker|clean_docker_action")
+
 main() {
   parse_args "$@"
   TOTAL_FREED=0

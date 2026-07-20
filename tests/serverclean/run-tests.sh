@@ -81,6 +81,19 @@ run_step "fake" 0 "whatever" fake_probe noop_action
 assert_eq "$TOTAL_FREED" "2000" "run_step accumulates freed = before-after"
 rm -f "$_seqfile"
 
+# --- docker reclaimable parsing (no jq; docker itself is stubbed) ---
+docker() {                          # stub `docker system df --format ...`
+  printf 'Images\t2.9GB (9%%)\nContainers\t25MB (1%%)\nLocal Volumes\t81MB (9%%)\nBuild Cache\t51GB (95%%)\n'
+}
+# expected = to_bytes(2.9GB) + to_bytes(51GB)
+_want=$(( $(to_bytes 2.9GB) + $(to_bytes 51GB) ))
+assert_eq "$(docker_reclaimable_bytes)" "$_want" "docker_reclaimable = Images + Build Cache only"
+unset -f docker
+
+# registry contains the docker row
+_has_docker=0; for r in "${CLEANERS[@]}"; do [[ "$r" == docker* ]] && _has_docker=1; done
+assert_eq "$_has_docker" "1" "CLEANERS registry has docker row"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]
