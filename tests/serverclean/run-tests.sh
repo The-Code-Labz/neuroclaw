@@ -117,6 +117,27 @@ assert_eq "$(to_bytes "$(journal_size_str "$_line")")" "314363084" "journal size
 # registry has root-only journal row using journalctl
 for r in "${CLEANERS[@]}"; do IFS='|' read -r l nr t p a <<<"$r"; [[ "$t" == "journalctl" ]] && { assert_eq "$nr" "1" "journal row root-only"; assert_eq "$a" "clean_journal_action" "journal action wired"; }; done
 
+# --- end-to-end smoke (invoke the script as a subprocess) ---
+SC="$HERE/../../scripts/serverclean.sh"
+
+# --help exits 0 and mentions usage
+"$SC" --help >/tmp/sc_help.txt 2>&1; assert_eq "$?" "0" "e2e --help exit 0"
+grep -q "Usage: serverclean" /tmp/sc_help.txt && _u=1 || _u=0
+assert_eq "$_u" "1" "e2e --help prints usage"
+
+# unknown flag exits 2
+"$SC" --nope >/dev/null 2>&1; assert_eq "$?" "2" "e2e bad flag exit 2"
+
+# dry-run changes nothing on disk: df used-blocks equal before/after
+_before=$(df --output=used / | tail -1 | tr -d ' ')
+"$SC" --dry-run >/dev/null 2>&1; assert_eq "$?" "0" "e2e --dry-run exit 0"
+_after=$(df --output=used / | tail -1 | tr -d ' ')
+assert_eq "$_before" "$_after" "e2e --dry-run mutates nothing"
+
+# quiet dry-run emits exactly one summary line
+_lines=$("$SC" --dry-run --quiet 2>/dev/null | wc -l | tr -d ' ')
+assert_eq "$_lines" "1" "e2e --dry-run --quiet is one line"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]
