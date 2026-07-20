@@ -99,23 +99,15 @@ run_step() {
     report "$label" "-" "skipped (needs root)"; return 0
   fi
 
-  # Capture probe output via redirection into a temp file rather than
-  # command substitution: $(...) always forks a subshell in bash, which
-  # would discard any state a probe mutates between the before/after calls.
-  local _tmp; _tmp=$(mktemp)
-  "$probe" >"$_tmp" 2>/dev/null || :
-  before=$(<"$_tmp")
+  before=$("$probe" 2>/dev/null || echo 0)
   [[ "$before" =~ ^[0-9]+$ ]] || before=0
 
   if [[ $DRY_RUN -eq 1 ]]; then
-    rm -f "$_tmp"
     report "$label" "$(human "$before")" "would run"; return 0
   fi
 
   if "$action" >/dev/null 2>&1; then status="ok"; else status="warn"; fi
-  "$probe" >"$_tmp" 2>/dev/null || :
-  after=$(<"$_tmp")
-  rm -f "$_tmp"
+  after=$("$probe" 2>/dev/null || echo "$before")
   [[ "$after" =~ ^[0-9]+$ ]] || after=$before
   if (( before > after )); then freed=$(( before - after )); else freed=0; fi
   TOTAL_FREED=$(( TOTAL_FREED + freed ))

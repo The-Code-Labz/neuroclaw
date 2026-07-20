@@ -70,12 +70,16 @@ assert_eq "$TOTAL_FREED" "0" "run_step needs-root non-root frees nothing"
 # real run: probe reports 3000 then 1000 -> freed 2000
 is_root() { return 0; }
 have()    { return 0; }
-_probe_seq_state=0
-fake_probe() { if [[ $_probe_seq_state -eq 0 ]]; then _probe_seq_state=1; echo 3000; else echo 1000; fi; }
+_seqfile=$(mktemp)
+printf '0' > "$_seqfile"
+fake_probe() {
+  if [[ "$(cat "$_seqfile")" == "0" ]]; then printf '1' > "$_seqfile"; echo 3000; else echo 1000; fi
+}
 noop_action() { return 0; }
 TOTAL_FREED=0; QUIET=1; DRY_RUN=0
 run_step "fake" 0 "whatever" fake_probe noop_action
 assert_eq "$TOTAL_FREED" "2000" "run_step accumulates freed = before-after"
+rm -f "$_seqfile"
 
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
