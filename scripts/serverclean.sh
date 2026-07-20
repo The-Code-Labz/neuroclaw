@@ -25,6 +25,24 @@ human() {
   }'
 }
 
+# to_bytes <str> -> integer bytes. Understands 1.5G, 116.2MB, 299.8M, 512, kB.
+to_bytes() {
+  awk -v s="${1:-}" 'BEGIN{
+    if (!match(s, /[0-9]+(\.[0-9]+)?/)) { print 0; exit }
+    num  = substr(s, RSTART, RLENGTH);
+    unit = substr(s, RSTART + RLENGTH);
+    gsub(/[^A-Za-z]/, "", unit);   # keep letters only
+    sub(/[Bb]$/, "", unit);        # MB -> M, kB -> k, GB -> G
+    unit = toupper(unit);
+    m = 1;
+    if      (unit == "K") m = 1024;
+    else if (unit == "M") m = 1024^2;
+    else if (unit == "G") m = 1024^3;
+    else if (unit == "T") m = 1024^4;
+    printf "%d", num * m;
+  }'
+}
+
 main() {
   : # filled in Task 4 / Task 8
 }
