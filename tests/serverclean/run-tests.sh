@@ -49,6 +49,9 @@ assert_eq "$JOURNAL_SIZE" "1G" "parse_args --journal-size=SIZE"
 ( parse_args --bogus ) >/dev/null 2>&1
 assert_eq "$?" "2" "parse_args unknown flag exits 2"
 
+( parse_args --journal-size ) >/dev/null 2>&1
+assert_eq "$?" "2" "parse_args --journal-size missing value exits 2 (usage error)"
+
 ( parse_args --help ) >/dev/null 2>&1
 assert_eq "$?" "0" "parse_args --help exits 0"
 

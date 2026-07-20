@@ -66,7 +66,7 @@ parse_args() {
     case "$1" in
       -n|--dry-run)       DRY_RUN=1 ;;
       -q|--quiet)         QUIET=1 ;;
-      --journal-size)     shift; JOURNAL_SIZE="${1:?--journal-size needs a value}" ;;
+      --journal-size)     shift; [[ $# -gt 0 ]] || { echo "serverclean: --journal-size needs a value" >&2; exit 2; }; JOURNAL_SIZE="$1" ;;
       --journal-size=*)   JOURNAL_SIZE="${1#*=}" ;;
       -h|--help)          usage; exit 0 ;;
       *) echo "serverclean: unknown option: $1" >&2; usage >&2; exit 2 ;;
