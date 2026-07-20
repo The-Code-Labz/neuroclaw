@@ -43,6 +43,38 @@ to_bytes() {
   }'
 }
 
+usage() {
+  cat <<'EOF'
+serverclean — reclaim disk by clearing always-regenerable caches.
+
+Usage: serverclean [options]
+
+  -n, --dry-run          Show what would run and current reclaimable sizes;
+                         change nothing.
+      --journal-size SZ  Cap for systemd journal vacuum (default: 200M).
+  -q, --quiet            Print only the final summary line (cron-friendly).
+  -h, --help             Show this help.
+
+Cleans (only if present): docker build cache + dangling images, npm/pnpm/yarn/
+pip/go/apt caches, systemd journal. Never touches volumes, tagged images,
+/tmp, or any data.
+EOF
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -n|--dry-run)       DRY_RUN=1 ;;
+      -q|--quiet)         QUIET=1 ;;
+      --journal-size)     shift; JOURNAL_SIZE="${1:?--journal-size needs a value}" ;;
+      --journal-size=*)   JOURNAL_SIZE="${1#*=}" ;;
+      -h|--help)          usage; exit 0 ;;
+      *) echo "serverclean: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+  done
+}
+
 main() {
   : # filled in Task 4 / Task 8
 }

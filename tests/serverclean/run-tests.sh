@@ -32,6 +32,26 @@ assert_eq "$(to_bytes 116.2MB)"  "121844531"   "to_bytes 116.2MB (docker unit)"
 assert_eq "$(to_bytes kB)"       "0"           "to_bytes no-number -> 0"
 assert_eq "$(to_bytes '')"       "0"           "to_bytes empty -> 0"
 
+# --- parse_args() ---
+DRY_RUN=0; QUIET=0; JOURNAL_SIZE="200M"
+parse_args --dry-run
+assert_eq "$DRY_RUN" "1" "parse_args --dry-run sets DRY_RUN"
+
+DRY_RUN=0; QUIET=0; JOURNAL_SIZE="200M"
+parse_args -q --journal-size 500M
+assert_eq "$QUIET" "1"        "parse_args -q sets QUIET"
+assert_eq "$JOURNAL_SIZE" "500M" "parse_args --journal-size SIZE"
+
+DRY_RUN=0; QUIET=0; JOURNAL_SIZE="200M"
+parse_args --journal-size=1G
+assert_eq "$JOURNAL_SIZE" "1G" "parse_args --journal-size=SIZE"
+
+( parse_args --bogus ) >/dev/null 2>&1
+assert_eq "$?" "2" "parse_args unknown flag exits 2"
+
+( parse_args --help ) >/dev/null 2>&1
+assert_eq "$?" "0" "parse_args --help exits 0"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]
