@@ -52,6 +52,31 @@ assert_eq "$?" "2" "parse_args unknown flag exits 2"
 ( parse_args --help ) >/dev/null 2>&1
 assert_eq "$?" "0" "parse_args --help exits 0"
 
+# --- run_step() skip paths (via source seam overrides) ---
+# not installed -> skipped, TOTAL_FREED untouched
+TOTAL_FREED=0; QUIET=1
+run_step "ghost" 0 "definitely_missing_binary_xyz" true true
+assert_eq "$TOTAL_FREED" "0" "run_step skips missing tool, no freed change"
+
+# needs root but not root -> skipped, returns 0
+is_root() { return 1; }            # override the real is_root
+have()    { return 0; }            # pretend the tool exists
+TOTAL_FREED=0; QUIET=1
+run_step "aptish" 1 "whatever" true true
+rc=$?
+assert_eq "$rc" "0" "run_step needs-root non-root returns 0"
+assert_eq "$TOTAL_FREED" "0" "run_step needs-root non-root frees nothing"
+
+# real run: probe reports 3000 then 1000 -> freed 2000
+is_root() { return 0; }
+have()    { return 0; }
+_probe_seq_state=0
+fake_probe() { if [[ $_probe_seq_state -eq 0 ]]; then _probe_seq_state=1; echo 3000; else echo 1000; fi; }
+noop_action() { return 0; }
+TOTAL_FREED=0; QUIET=1; DRY_RUN=0
+run_step "fake" 0 "whatever" fake_probe noop_action
+assert_eq "$TOTAL_FREED" "2000" "run_step accumulates freed = before-after"
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]

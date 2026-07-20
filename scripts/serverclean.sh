@@ -75,8 +75,85 @@ parse_args() {
   done
 }
 
+TOTAL_FREED=0
+CLEANERS=()   # rows: "label|needs_root|tool|probe_fn|action_fn" (filled by later tasks)
+
+have()    { command -v "$1" >/dev/null 2>&1; }
+is_root() { [[ ${EUID:-$(id -u)} -eq 0 ]]; }
+
+# report <label> <freed-str> <status>
+report() {
+  [[ $QUIET -eq 1 ]] && return 0
+  printf '  %-22s %10s  %s\n' "$1" "$2" "$3"
+}
+
+# run_step <label> <needs_root> <tool> <probe_fn> <action_fn>
+run_step() {
+  local label=$1 needs_root=$2 tool=$3 probe=$4 action=$5
+  local before after freed status
+
+  if ! have "$tool"; then
+    report "$label" "-" "skipped (not installed)"; return 0
+  fi
+  if [[ $needs_root -eq 1 ]] && ! is_root; then
+    report "$label" "-" "skipped (needs root)"; return 0
+  fi
+
+  # Capture probe output via redirection into a temp file rather than
+  # command substitution: $(...) always forks a subshell in bash, which
+  # would discard any state a probe mutates between the before/after calls.
+  local _tmp; _tmp=$(mktemp)
+  "$probe" >"$_tmp" 2>/dev/null || :
+  before=$(<"$_tmp")
+  [[ "$before" =~ ^[0-9]+$ ]] || before=0
+
+  if [[ $DRY_RUN -eq 1 ]]; then
+    rm -f "$_tmp"
+    report "$label" "$(human "$before")" "would run"; return 0
+  fi
+
+  if "$action" >/dev/null 2>&1; then status="ok"; else status="warn"; fi
+  "$probe" >"$_tmp" 2>/dev/null || :
+  after=$(<"$_tmp")
+  rm -f "$_tmp"
+  [[ "$after" =~ ^[0-9]+$ ]] || after=$before
+  if (( before > after )); then freed=$(( before - after )); else freed=0; fi
+  TOTAL_FREED=$(( TOTAL_FREED + freed ))
+  report "$label" "$(human "$freed")" "$status"
+}
+
 main() {
-  : # filled in Task 4 / Task 8
+  parse_args "$@"
+  TOTAL_FREED=0
+  local mode; if [[ $DRY_RUN -eq 1 ]]; then mode="DRY RUN (nothing will change)"; else mode="cleaning"; fi
+
+  if [[ $QUIET -eq 0 ]]; then
+    echo "serverclean — $mode"
+    df -h / | sed 's/^/  /'
+    echo "  ----"
+    printf '  %-22s %10s  %s\n' "CLEANER" "FREED" "STATUS"
+  fi
+
+  local row label needs_root tool probe action
+  for row in "${CLEANERS[@]:-}"; do
+    [[ -z "$row" ]] && continue
+    IFS='|' read -r label needs_root tool probe action <<<"$row"
+    run_step "$label" "$needs_root" "$tool" "$probe" "$action"
+  done
+
+  if [[ $QUIET -eq 1 ]]; then
+    if [[ $DRY_RUN -eq 1 ]]; then
+      echo "serverclean: dry run (${#CLEANERS[@]} cleaners)"
+    else
+      echo "serverclean: reclaimed $(human "$TOTAL_FREED") across ${#CLEANERS[@]} cleaners"
+    fi
+  else
+    echo "  ----"
+    if [[ $DRY_RUN -eq 0 ]]; then
+      echo "  total reclaimed: $(human "$TOTAL_FREED")"
+      df -h / | sed 's/^/  /'
+    fi
+  fi
 }
 
 # Only run main when executed, not when sourced (test seam).
