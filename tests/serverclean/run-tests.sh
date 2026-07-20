@@ -109,6 +109,14 @@ done
 # apt row must be needs_root=1
 for r in "${CLEANERS[@]}"; do IFS='|' read -r l nr t p a <<<"$r"; [[ "$t" == "apt-get" ]] && assert_eq "$nr" "1" "apt row is root-only"; done
 
+# --- journal prose size extraction ---
+_line="Archived and active journals take up 299.8M in the file system."
+assert_eq "$(journal_size_str "$_line")" "299.8M" "journal_size_str extracts token"
+assert_eq "$(to_bytes "$(journal_size_str "$_line")")" "314363084" "journal size -> bytes"
+
+# registry has root-only journal row using journalctl
+for r in "${CLEANERS[@]}"; do IFS='|' read -r l nr t p a <<<"$r"; [[ "$t" == "journalctl" ]] && { assert_eq "$nr" "1" "journal row root-only"; assert_eq "$a" "clean_journal_action" "journal action wired"; }; done
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]

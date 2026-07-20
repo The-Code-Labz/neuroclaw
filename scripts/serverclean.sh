@@ -154,6 +154,18 @@ CLEANERS+=("pip cache|0|pip|probe_pip|clean_pip_action")
 CLEANERS+=("go build cache|0|go|probe_go|clean_go_action")
 CLEANERS+=("apt cache|1|apt-get|probe_apt|clean_apt_action")
 
+# journalctl --disk-usage prints prose, not JSON. Extract the size token.
+journal_size_str() {
+  printf '%s\n' "${1:-}" | grep -oE '[0-9]+(\.[0-9]+)?[KMGTP]?B?' | tail -1
+}
+journal_bytes() {
+  to_bytes "$(journal_size_str "$(journalctl --disk-usage 2>/dev/null)")"
+}
+probe_journal() { journal_bytes; }
+clean_journal_action() { journalctl --vacuum-size="$JOURNAL_SIZE"; }
+
+CLEANERS+=("journal|1|journalctl|probe_journal|clean_journal_action")
+
 main() {
   parse_args "$@"
   TOTAL_FREED=0
