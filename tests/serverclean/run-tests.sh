@@ -94,6 +94,21 @@ unset -f docker
 _has_docker=0; for r in "${CLEANERS[@]}"; do [[ "$r" == docker* ]] && _has_docker=1; done
 assert_eq "$_has_docker" "1" "CLEANERS registry has docker row"
 
+# --- dir_bytes() ---
+_tmp=$(mktemp -d); head -c 4096 /dev/zero > "$_tmp/f"
+_db=$(dir_bytes "$_tmp"); [[ "$_db" -ge 4096 ]] && _dbok=1 || _dbok=0
+assert_eq "$_dbok" "1" "dir_bytes returns >= file size"
+assert_eq "$(dir_bytes /nonexistent/path/xyz)" "0" "dir_bytes missing path -> 0"
+rm -rf "$_tmp"
+
+# --- registry has all package rows, apt is root-gated ---
+for want in npm pnpm yarn pip go apt; do
+  _hit=0; for r in "${CLEANERS[@]}"; do IFS='|' read -r l nr t p a <<<"$r"; [[ "$t" == "$want" || "$t" == "apt-get" && "$want" == apt ]] && _hit=1; done
+  assert_eq "$_hit" "1" "CLEANERS has $want row"
+done
+# apt row must be needs_root=1
+for r in "${CLEANERS[@]}"; do IFS='|' read -r l nr t p a <<<"$r"; [[ "$t" == "apt-get" ]] && assert_eq "$nr" "1" "apt row is root-only"; done
+
 echo "----"
 echo "PASS=$PASS FAIL=$FAIL"
 [[ $FAIL -eq 0 ]]

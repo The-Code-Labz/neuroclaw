@@ -126,6 +126,34 @@ clean_docker_action() { docker builder prune -af && docker image prune -f; }
 
 CLEANERS+=("docker build+image|0|docker|probe_docker|clean_docker_action")
 
+# dir_bytes <path> -> apparent size in bytes, or 0 if absent/unreadable.
+dir_bytes() {
+  local p=${1:-}
+  [[ -n "$p" && -e "$p" ]] || { echo 0; return 0; }
+  du -sb "$p" 2>/dev/null | awk '{ print $1 + 0 }'
+}
+
+probe_npm()  { dir_bytes "$(npm config get cache 2>/dev/null)"; }
+probe_pnpm() { dir_bytes "$(pnpm store path 2>/dev/null)"; }
+probe_yarn() { dir_bytes "$(yarn cache dir 2>/dev/null)"; }
+probe_pip()  { dir_bytes "$(pip cache dir 2>/dev/null)"; }
+probe_go()   { dir_bytes "$(go env GOCACHE 2>/dev/null)"; }
+probe_apt()  { dir_bytes /var/cache/apt/archives; }
+
+clean_npm_action()  { npm cache clean --force; }
+clean_pnpm_action() { pnpm store prune; }
+clean_yarn_action() { yarn cache clean; }   # Yarn Classic (v1); Berry may warn — run_step catches it
+clean_pip_action()  { pip cache purge; }
+clean_go_action()   { go clean -cache; }
+clean_apt_action()  { apt-get clean; }
+
+CLEANERS+=("npm cache|0|npm|probe_npm|clean_npm_action")
+CLEANERS+=("pnpm store|0|pnpm|probe_pnpm|clean_pnpm_action")
+CLEANERS+=("yarn cache|0|yarn|probe_yarn|clean_yarn_action")
+CLEANERS+=("pip cache|0|pip|probe_pip|clean_pip_action")
+CLEANERS+=("go build cache|0|go|probe_go|clean_go_action")
+CLEANERS+=("apt cache|1|apt-get|probe_apt|clean_apt_action")
+
 main() {
   parse_args "$@"
   TOTAL_FREED=0
