@@ -5012,14 +5012,20 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'send_document',
+    core:        true,
     description: `Send a file from disk to the user as a downloadable attachment in dashboard chat and on Discord.
 The file must already exist on disk — use fs_write to create it first if needed.
-Supports any file type: markdown, PDF, CSV, JSON, txt, images, zip, etc.
-Max size 25 MB. Returns an error string if the file is missing, too large, or not a regular file.`,
+Supports any file type: DOCX, PDF, CSV, XLSX, markdown, JSON, txt, images, zip, etc.
+Max size 25 MB. Returns an error string if the file is missing, too large, or not a regular file.
+
+This is the ONLY way to deliver a file to the user as a real downloadable attachment.
+If the user asks for a document/report/worksheet as a file, build it on disk then send it
+with this tool — never claim a file was delivered without calling it.`,
     schema:  S.sendDocumentSchema,
     shape:   S.sendDocumentShape,
-    // send_document is a delivery tool, not a shell-exec tool — it should be
-    // available to all agents just like send_image_to_user (which has no gate).
+    // send_document is a delivery tool, not a shell-exec tool — it is core (always
+    // in the upfront tool list) just like send_image_to_user, so agents never have to
+    // discover it via search_tools. File access is still bounded by checkFsBoundary.
     handler: async (args: { path: string; caption?: string; filename?: string }, ctx: ToolContext) => {
       try {
         let stat: ReturnType<typeof fs.statSync>;
