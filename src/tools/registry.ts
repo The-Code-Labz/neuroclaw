@@ -517,9 +517,27 @@ async function proxyMcpImageTool(
     } catch { /* fall through to raw text */ }
   }
 
-  // Path not locally readable (sidecar on another host) — return the raw result.
-  return { ok: true, source: `${server}/${remoteTool}`, result: text || raw,
-    instructions: 'If a file path was returned, it lives on the image sidecar; use send_image_to_user with a URL/base64 if you need it inline.' };
+  // The sidecar returned a plain-text failure (timeout/refusal/session-expired)
+  // rather than an isError envelope or an image. Surface it as a real failure
+  // instead of "ok: true" with no url — the latter reads as success everywhere
+  // downstream (e.g. Studio Gen's url-extraction) and produces the misleading
+  // "returned a successful response but no image URLs" error.
+  if (/^error:/i.test(text.trim())) {
+    return { ok: false, error: text.trim() };
+  }
+
+  // A real `path:` was found but points at a remote host we can't read locally
+  // — that's a legitimate non-failure, just not inline-deliverable from here.
+  if (filePath) {
+    return { ok: true, source: `${server}/${remoteTool}`, result: text || raw,
+      instructions: 'The file path lives on the image sidecar host, not locally readable from here; use send_image_to_user with a URL/base64 if you need it inline.' };
+  }
+
+  // No image block, no error envelope, no file path at all — the sidecar
+  // didn't actually produce an image. Don't default to "ok: true" here; that's
+  // the exact trap that produced the misleading "returned a successful
+  // response but no image URLs" error upstream. Treat it as a real failure.
+  return { ok: false, error: text.trim() || `${server}/${remoteTool} returned no image and no recognizable content.` };
 }
 
 // ── Generated-image delivery + archive ──────────────────────────────────────

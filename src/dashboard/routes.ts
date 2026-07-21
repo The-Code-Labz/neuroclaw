@@ -1462,7 +1462,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     // background-removers / outpaint excluded — those are edit-tab / phase-2). The
     // higgsfield_image tool delivers+archives internally (same pattern as openart_image).
     { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt', resolutions: ['1k', '2k', '4k'] },
-    { id: 'gpt_image_generate', label: 'ChatGPT · DALL·E (session)', tier: 2, models: ['dall-e-3'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
+    // ChatGPT web no longer generates with DALL·E 3 — it's on GPT Image now.
+    // There's no real model choice here (the sidecar's chatgpt_image_generate
+    // only takes prompt+style), so the "models" list is really the style enum.
+    { id: 'gpt_image_generate', label: 'ChatGPT · GPT Image (session)', tier: 2, models: ['auto', 'vivid', 'natural'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, mode: 'edit', models: ['grok-edit'], requiresSession: true, note: 'Edit-only via Grok web session. Generation is covered by xAI · Grok Imagine.' },
@@ -1833,7 +1836,9 @@ export function registerApiRoutes(app: Hono<any>): void {
         const [width, height] = aspectRatioToDimensions(aspectRatio);
         toolArgs = { prompt, model, width, height, ...(negative ? { negative_prompt: negative } : {}) };
       } else if (provider === 'gpt_image_generate') {
-        const styleMap: Record<string, 'auto' | 'vivid' | 'natural'> = { 'dall-e-3': 'auto', vivid: 'vivid', natural: 'natural' };
+        // "model" here is actually the style enum (auto/vivid/natural) — this
+        // tool has no real model selector.
+        const styleMap: Record<string, 'auto' | 'vivid' | 'natural'> = { auto: 'auto', vivid: 'vivid', natural: 'natural' };
         toolArgs = { prompt, style: styleMap[model || ''] ?? rawStyle };
       } else if (provider === 'gemini_image_generate' || provider === 'gemini_web_generate_image') {
         toolArgs = { prompt };
