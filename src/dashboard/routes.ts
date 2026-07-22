@@ -2589,7 +2589,7 @@ except Exception as e:
         try {
           const sachi = getAgentByName('Sachi Komine');
           if (sachi && sachi.status === 'active') {
-            const taskTitle = `Advance montage ${id} to next gate`;
+            const taskTitle = `Advance montage ${id} past ${stage}`;
             const taskDesc = `Stage "${stage}" was approved in Backlot. Resume OpenMontage project "${id}" and drive it to its next awaiting_human gate using the openmontage-sachi-stage-loop-procedure skill. END YOUR TURN at any awaiting_human gate — do NOT self-approve.`;
             const task = await createTask(taskTitle, taskDesc, undefined, sachi.id, 55);
             enqueueJob('agent_task', {
