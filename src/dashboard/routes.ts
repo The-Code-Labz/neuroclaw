@@ -65,6 +65,7 @@ import {
   MODEL_PROVIDERS, type ModelTier, type ModelProvider,
 } from '../system/model-catalog';
 import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent, logSpend } from '../system/model-spend';
+import { defaultAnthropicModel } from '../system/model-defaults';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import {
   listSkills, clearSkillCache, getSkill,
@@ -3315,7 +3316,7 @@ except Exception as e:
 
     const provider    = body.provider ?? 'voidai';
     const defaultModel = provider === 'anthropic'
-      ? 'claude-sonnet-4-6'
+      ? defaultAnthropicModel()
       : provider === 'kimi-api'
           ? config.kimiApi.model
           : provider === 'openrouter'
