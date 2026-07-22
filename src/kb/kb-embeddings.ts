@@ -42,6 +42,47 @@ export function assertMemoryEmbeddingHealthy(): void {
   }
 }
 
+/**
+ * Fail-LOUD-ish config check for the memory subsystem as a whole. Unlike the two
+ * asserts above this never throws — it WARNS, because an inert memory store is a
+ * degraded mode, not a broken boot.
+ *
+ * Why this exists: memory fails *silently*. The extractor's LLM call is what
+ * writes memories, and on failure it `return null`s (memory-extractor.ts:206/224)
+ * — so with no usable background credential the store simply stays empty forever
+ * and `search_memory` returns nothing. A fresh clone (public release ships no
+ * secrets) looks identical to "memory is broken". This turns that mystery into
+ * one actionable line at boot.
+ *
+ * Two independent degradations, reported separately:
+ *  1. No extract credential  → memories are NEVER WRITTEN (hard: store stays empty).
+ *  2. Embeddings disabled    → recall falls back to keyword matching (soft).
+ */
+export function warnMemoryConfigInert(): void {
+  // 'none' means the operator deliberately turned memory off — nothing to warn about.
+  if (config.memory.provider === 'none') return;
+
+  // The extractor's fallback lane is bgChatCompletion({preferGemini:true}) →
+  // OpenRouter, with VoidAI as the only other background credential. If BOTH are
+  // absent every extraction call throws and is swallowed.
+  const hasExtractCredential = !!(config.openrouter.apiKey || config.voidai.bgApiKey);
+  if (!hasExtractCredential) {
+    logger.warn(
+      'memory: INERT — no background LLM credential, so memories will never be written ' +
+      '(search_memory will always return empty). Set OPENROUTER_API_KEY (or VOIDAI_BG_API_KEY) in .env to enable memory.',
+      { provider: config.memory.provider, backend: config.memory.backend },
+    );
+  }
+
+  if (!config.embeddings.enabled) {
+    logger.warn(
+      'memory: embeddings are disabled (MEMORY_EMBEDDINGS_ENABLED=false) — recall is keyword-only, not semantic. ' +
+      'Set MEMORY_EMBEDDINGS_ENABLED=true (needs OPENAI_API_KEY or a VoidAI key) for semantic recall.',
+      { model: config.embeddings.model },
+    );
+  }
+}
+
 /** Embed text for the KB. Returns a number[] for the pgvector RPC, or null. */
 export async function embedKbText(text: string): Promise<number[] | null> {
   const res = await embedText(text);

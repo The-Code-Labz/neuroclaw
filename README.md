@@ -244,6 +244,11 @@ See [`CHANGELOG.md`](./CHANGELOG.md) for what changed in each release.
 | `ELEVENLABS_MODEL` | No | `eleven_turbo_v2_5` | ElevenLabs model id |
 | `AUDIO_MAX_MB` | No | `25` | Hard cap on uploaded audio for transcription |
 | `AUDIO_MAX_TTS_CHARS` | No | `4000` | Hard cap on text length per TTS request |
+| `MEMORY_PROVIDER` | No | `semantic` | Fleet-default memory type: `semantic` (hybrid store) or `none` (disable memory). Per-agent overrides win. |
+| `MEMORY_BACKEND` | No | `sqlite` | Where memories live: `sqlite` (local, zero setup) or `supabase` (pgvector, needs `SUPABASE_URL` + `SUPABASE_SERVICE_KEY`) |
+| `MEMORY_EMBEDDINGS_ENABLED` | No | `false` | Enable semantic (vector) recall. When `false`, recall is keyword-only. See [Memory](#memory-setup). |
+| `OPENROUTER_API_KEY` | No | — | Background-LLM credential. **Required for memory writes** — without it (or a VoidAI key) the extractor can't run and no memories are ever stored. |
+| `OPENAI_API_KEY` | No | — | Routes embeddings directly to OpenAI. Optional — embeddings fall back to your VoidAI key. |
 
 > **VoidAI quirk:** invalid API keys return HTTP 500, not 401.
 
@@ -259,6 +264,46 @@ TTS providers:
 - **ElevenLabs** — picked per-agent, requires `ELEVENLABS_API_KEY`. The voice picker is populated from `GET /v1/voices`.
 
 Transcription is always VoidAI Whisper.
+
+### Memory (setup)
+
+**If `search_memory` always comes back empty, this section is why.** Memory works out of
+the box on SQLite — but it needs one credential, and without it the whole subsystem is a
+silent no-op.
+
+**How memory actually works:**
+
+1. **Writing** is an LLM job. After each exchange an *extractor* model distils it into a
+   memory row. If that model call fails, the failure is swallowed and nothing is written.
+2. **Reading** is a search over what was written. With embeddings on it's semantic
+   (vector) search; with embeddings off it's keyword matching.
+
+So an empty store almost always means step 1 never ran.
+
+**Minimum working config:**
+
+```bash
+# Required — the extractor's model call. Without this, memories are NEVER written.
+OPENROUTER_API_KEY=sk-or-...      # (a VOIDAI_BG_API_KEY / VOIDAI_API_KEY also works)
+
+# Recommended — semantic recall instead of keyword-only matching.
+MEMORY_EMBEDDINGS_ENABLED=true
+OPENAI_API_KEY=sk-...             # optional; embeddings fall back to your VoidAI key
+```
+
+Defaults (`MEMORY_BACKEND=sqlite`, `MEMORY_PROVIDER=semantic`) are fine — no database
+setup required. Memories are user data and are **not** shipped with the repo, so a fresh
+install starts with an empty store and fills up as you use it.
+
+**Checking it:** on boot the server logs a warning if memory can't write or can't embed:
+
+```
+memory: INERT — no background LLM credential, so memories will never be written ...
+memory: embeddings are disabled (MEMORY_EMBEDDINGS_ENABLED=false) — recall is keyword-only ...
+```
+
+No warnings = memory is configured. To turn memory off deliberately, set
+`MEMORY_PROVIDER=none` (this also silences the warnings).
 
 ---
 
