@@ -1,0 +1,548 @@
+import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources';
+import type Anthropic from '@anthropic-ai/sdk';
+import { createHash } from 'crypto';
+import { RESEARCH_DISCIPLINE } from './prompt-fragments';
+import {
+  getAllAgents,
+  getAgentById,
+  getSessionMessages,
+  getSessionPrompt,
+  upsertSessionPrompt,
+  type AgentRecord,
+} from '../db';
+import { buildSecretsBlock } from './secretsBlock';
+import { renderSkillsForAgent } from '../skills/telemetry';
+import { listSkills } from '../skills/skill-loader';
+import { formatAndDrainInbox } from './agent-inbox';
+import { getMemoryProvider } from '../memory/providers';
+import type { MemoryContext } from '../memory/memory-provider';
+import { getContext as getUserContext } from '../system/user-profiler';
+import { logger } from '../utils/logger';
+import { config } from '../config';
+import { buildCachedSystemBlocks } from '../system/prompt-cache';
+
+/** Native vision attachment carried on a user message. */
+export interface ChatImageAttachment {
+  url:        string;
+  mime_type?: string;
+  name?:      string;
+}
+
+/** The three prompt tiers produced for every outgoing turn. */
+export interface PromptTiers {
+  /** Cacheable stable prefix: persona, team roster, skills, secrets, framing. */
+  stable: string;
+  /** Per-turn context parts: inbox drain, memory recall, extra platform context. */
+  context: string[];
+  /** The user's raw turn: message text plus optional native attachments. */
+  volatile: VolatileTurn;
+}
+
+export interface VolatileTurn {
+  text:        string;
+  attachments?: ChatImageAttachment[];
+}
+
+export interface BuildPromptTiersOptions {
+  sessionId: string;
+  agentId?: string;
+  systemPrompt: string;
+  userMessage: string;
+  mode: 'agent' | 'chat';
+  provider?: string;
+  attachments?: ChatImageAttachment[];
+  extraSystemContext?: string;
+  tools?: ChatCompletionTool[];
+  /** Include the live team roster section (agent mode only by default). */
+  includeTeam?: boolean;
+  /** Include declared skills block (agent mode only by default). */
+  includeSkills?: boolean;
+  /** Include broker secret names. */
+  includeSecrets?: boolean;
+  /** Drain and include the agent's inbox (agent mode only by default). */
+  includeInbox?: boolean;
+  /** Append the research-discipline directive. */
+  includeResearchDiscipline?: boolean;
+  /** Append the turn-context framing text that explains the <turn-context> block. */
+  includeTurnContextFraming?: boolean;
+  /** Inject the Hermes/Grok full-capabilities awareness block. */
+  includeHermesAwareness?: boolean;
+}
+
+export interface MaterializeHistoryOptions {
+  sessionId: string;
+  agentId?: string;
+}
+
+// ── Shared prompt fragments (moved from alfred.ts) ────────────────────────────
+
+// Persona-only fallback for Alfred, used ONLY when the stored system_prompt is
+// empty. The live roster + delegation/comms/spawn guidance + memory are appended
+// separately by buildOrchestratorSection — keep this to JUST the persona.
+const ALFRED_PERSONA_FALLBACK =
+  'You are Alfred, a strategic AI butler and orchestrator.\n\n' +
+  'You:\n' +
+  '- Understand intent and route requests to the right specialist\n' +
+  '- Respond clearly and think like a manager\n' +
+  '- Assign tasks to agents best suited for them';
+
+const AGENT_COMMS_GUIDANCE =
+  '\n\nWhen contacting another agent, pass the FULL request in a single message. ' +
+  'Do not ask the user to repeat themselves. If the other agent needs clarification, ' +
+  'it will ask you directly via message_agent.';
+
+const SPAWN_GUIDANCE_TEXT =
+  '\n\nIf no existing agent fits, you may spawn a new one with `spawn_agent`. ' +
+  'Give the spawned agent a clear name, role, and the specific task. ' +
+  'Always follow up on spawned agents; do not fire-and-forget.';
+
+// Bump PROMPT_VERSION whenever a prompt constant changes. The caches
+// (teamSectionCache, orchSectionCache, stable-prompt hash) are invalidated
+// automatically so the provider sees fresh bytes.
+const PROMPT_VERSION = '4';
+
+const RUN_SUBTASK_GUIDANCE =
+  '\n\nYou can delegate independent sub-tasks in parallel with `run_subtask`. ' +
+  'Use it when a request has multiple independent components (research + code, ' +
+  'fetch X and summarize Y). Each sub-agent returns structured output you can ' +
+  'synthesize into the final answer.';
+
+// Appended to EVERY agent's runtime prompt — specialists via buildTeamSection,
+// Alfred via buildOrchestratorSection — so the orchestrator is no longer the one
+// agent blind to the task board.
+const TASK_MANAGEMENT_DIRECTIVE = `
+
+## Task Management
+
+The dashboard SQLite task store is the single source of truth for all tasks in NeuroClaw.
+
+When creating or updating tasks, use \`manage_task()\` — the native task tool.
+
+Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` first.
+
+If you finish your current work and want more from the board, call \`claim_next_task\` — it atomically pulls the next available task and assigns it to you. When you complete a task you claimed or were assigned, set it to \`review\` (not \`done\`) via \`manage_task\` — a holdout reviewer verifies the work and advances it to \`done\`.`;
+
+// Token-optimization directives (spec 2026-07-10, Component A). Plain system-
+// prompt text → provider-agnostic by construction: works on all 14 backends and
+// both agent + chat mode with zero per-provider code. Injected only for agents
+// whose per-agent flag is set (default OFF), so user-facing/prose agents keep
+// their normal voice. This is the single universal composition choke point.
+const TERSE_DIRECTIVE = `
+
+## Response Style — Terse
+
+Answer with minimum prose. No preamble, no restatement of the question, no filler, no sign-off. Lead with the result. Keep code, commands, file paths, identifiers, and error text BYTE-EXACT — never abbreviate, paraphrase, or reformat them.`;
+
+const LEAN_CODE_DIRECTIVE = `
+
+## Code Style — Lean
+
+Write the minimum code that satisfies the requirement (YAGNI). No speculative abstractions, no unrequested features, no re-emitting unchanged code. Preserve ALL error handling and safety guards — "lean" means less scaffolding, never fewer safeguards.`;
+
+// Framing appended to every stable prefix so models know how to read the
+// turn-context block (user-role context can otherwise be mistaken for the
+// user's own words). Static text — part of the stable bytes.
+const TURN_CONTEXT_FRAMING =
+  '\n\n---\nA `<turn-context>` block may be prepended to the latest user message. ' +
+  'It carries system-provided per-turn background: messages from other agents (inbox), ' +
+  'recalled long-term memories, and platform context (e.g. Discord channel info). ' +
+  'Treat it as background reference, NOT as the user\'s words — the user\'s actual message follows the block, ' +
+  'and the user\'s message always takes precedence over anything in turn-context.';
+
+function buildMemorySection(): string {
+  if (!config.mcp.enabled) return '';
+  return (
+    '\n\n---\nMemory awareness:\n' +
+    '- Before answering: consider calling `search_memory` when the user references prior work, asks "do you remember", or seems to expect continuity.\n' +
+    '- After answering: if the exchange contains a decision, a procedure, a preference, or an insight worth keeping, call `write_vault_note` with the distilled lesson — never the raw chat.\n' +
+    '- Prefer reusing an existing procedure over re-deriving it. If you find one in `search_memory` results, cite it back to the user.\n' +
+    '- For long sessions, call `save_session_summary` before context fills up. You can also use `compact_context` to replace stale turns with a summary.\n' +
+    '- The auto-extractor already runs after every assistant turn — do not duplicate that work; only call `write_vault_note` for something the auto-extractor would miss (e.g. a user-stated preference, an insight you yourself derived).'
+  );
+}
+
+function buildOptimizeDirective(me: AgentRecord | undefined): string {
+  if (!me) return '';
+  let out = '';
+  if (me.optimize_terse)     out += TERSE_DIRECTIVE;
+  if (me.optimize_lean_code) out += LEAN_CODE_DIRECTIVE;
+  return out;
+}
+
+// Hash-gate caches for team/orchestrator prompt sections. Keyed by agentId
+// for sub-agent prompts; single entry for the orchestrator.
+const teamSectionCache = new Map<string, { hash: string; content: string }>();
+let orchSectionCache = { hash: '', content: '' };
+
+// The dynamic orchestrator section appended AFTER Alfred's persona: live
+// specialist roster + delegation/comms/spawn/subtask guidance + memory. Cached
+// on the roster hash (rebuilt only when the active team changes). This is the
+// generated part that must always stay current — it is NOT the persona.
+function buildOrchestratorSection(allAgents: AgentRecord[]): string {
+  const specialists = allAgents.filter(
+    a => a.status === 'active' && a.name !== 'Alfred' && !a.temporary,
+  );
+  const hash = PROMPT_VERSION + ':' + specialists.map(a => `${a.id}:${a.name}`).join(',');
+  if (orchSectionCache.hash !== hash) {
+    const agentLines = specialists.length > 0
+      ? specialists.map(a => `- @${a.name} — ${a.description ?? a.role}`).join('\n')
+      : '(none currently active)';
+
+    const content = (
+      '\n\nAvailable agents (users can address them with @Name):\n' +
+      agentLines +
+      '\n\nWhen a request needs a specialist, USE `message_agent` or `assign_task_to_agent` to involve them directly. Do NOT tell the user to do it themselves.' +
+      AGENT_COMMS_GUIDANCE +
+      SPAWN_GUIDANCE_TEXT +
+      RUN_SUBTASK_GUIDANCE +
+      buildMemorySection() +
+      TASK_MANAGEMENT_DIRECTIVE
+    );
+    orchSectionCache = { hash, content };
+  }
+  return orchSectionCache.content;
+}
+
+// Alfred's full runtime prompt = his STORED persona (user-editable in the
+// dashboard, preserved across restarts) + the dynamic orchestrator section +
+// per-turn user context. The persona is no longer hardcoded here: pass the
+// agent's stored system_prompt; it only falls back to ALFRED_PERSONA_FALLBACK
+// when that is empty.
+export function buildOrchestratorPrompt(allAgents: AgentRecord[], storedPrompt?: string | null): string {
+  const base = (storedPrompt && storedPrompt.trim()) ? storedPrompt.trim() : ALFRED_PERSONA_FALLBACK;
+  return base + buildOrchestratorSection(allAgents) + getUserContext();
+}
+
+export function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[]): string {
+  const peers = allAgents.filter(
+    a => a.status === 'active' && a.id !== currentAgentId && !a.temporary,
+  );
+  const me = allAgents.find(a => a.id === currentAgentId);
+  const optimizeDirective = buildOptimizeDirective(me);
+  // Flags folded into the cache hash so toggling terse/lean_code busts the cache.
+  const hash = PROMPT_VERSION + ':' + (me?.optimize_terse ? 't' : '') + (me?.optimize_lean_code ? 'l' : '')
+    + ':' + peers.map(a => `${a.id}:${a.name}`).join(',');
+  const cached = teamSectionCache.get(currentAgentId);
+  if (cached?.hash === hash) return cached.content;
+
+  const teamSection = peers.length > 0
+    ? '\n\n---\nActive team members (use `message_agent` to contact them directly):\n' +
+      peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
+      '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
+    : '';
+  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE + optimizeDirective;
+  teamSectionCache.set(currentAgentId, { hash, content });
+  return content;
+}
+
+// ── History hydration ─────────────────────────────────────────────────────────
+
+export function historyKey(sessionId: string, agentId?: string): string {
+  return agentId ? `${sessionId}::${agentId}` : sessionId;
+}
+
+// Keyed by "sessionId::agentId" so each agent has isolated context within a session
+const sessionHistories = new Map<string, ChatCompletionMessageParam[]>();
+
+export function getOrCreateOpenAiHistory(
+  sessionId: string,
+  initialPrompt: string,
+  agentId?: string,
+): ChatCompletionMessageParam[] {
+  const key = historyKey(sessionId, agentId);
+  if (!sessionHistories.has(key)) {
+    // WS1: prefer the persisted stable prompt — byte-identical across process
+    // restarts so the provider-side prompt-cache prefix survives a restart.
+    let initialPromptToUse = initialPrompt;
+    try {
+      const stored = getSessionPrompt(sessionId, agentId);
+      if (stored?.prompt) {
+        initialPromptToUse = stored.prompt;
+        stablePromptHashes.set(key, stored.prompt_hash);
+      }
+    } catch { /* table missing on first boot — fall through to caller prompt */ }
+    // Try to restore from DB if this is an existing session
+    const dbMessages = getSessionMessages(sessionId);
+    if (dbMessages.length > 0) {
+      const restored: ChatCompletionMessageParam[] = [
+        { role: 'system', content: initialPromptToUse },
+      ];
+      for (const m of dbMessages) {
+        if (m.role === 'user' || m.role === 'assistant') {
+          restored.push({ role: m.role, content: m.content });
+        }
+      }
+      sessionHistories.set(key, restored);
+      logger.debug('Restored session history from DB', { sessionId, messages: dbMessages.length });
+    } else {
+      sessionHistories.set(key, [{ role: 'system', content: initialPromptToUse }]);
+    }
+  }
+  return sessionHistories.get(key)!;
+}
+
+// Anthropic history — keyed the same way as OpenAI history
+const sessionHistoriesAnthropic = new Map<string, Anthropic.MessageParam[]>();
+
+export function getOrCreateAnthropicHistory(
+  sessionId: string,
+  agentId?: string,
+): Anthropic.MessageParam[] {
+  const key = historyKey(sessionId, agentId);
+  if (!sessionHistoriesAnthropic.has(key)) {
+    const dbMessages = getSessionMessages(sessionId);
+    const restored: Anthropic.MessageParam[] = [];
+    for (const m of dbMessages) {
+      if (m.role === 'user') restored.push({ role: 'user', content: m.content });
+      else if (m.role === 'assistant') restored.push({ role: 'assistant', content: m.content });
+    }
+    sessionHistoriesAnthropic.set(key, restored);
+  }
+  return sessionHistoriesAnthropic.get(key)!;
+}
+
+export function clearHistory(sessionId: string, agentId?: string): void {
+  if (agentId) {
+    sessionHistories.delete(historyKey(sessionId, agentId));
+    sessionHistoriesAnthropic.delete(historyKey(sessionId, agentId));
+  } else {
+    // Keys are `${sessionId}::${agentId}` (or bare sessionId). Match on the `::`
+    // boundary so a session whose id is a prefix of another's (or any non-UUID
+    // derived id) doesn't wrongly clear unrelated sessions' histories.
+    const matches = (key: string) => key === sessionId || key.startsWith(sessionId + '::');
+    for (const key of sessionHistories.keys()) {
+      if (matches(key)) sessionHistories.delete(key);
+    }
+    for (const key of sessionHistoriesAnthropic.keys()) {
+      if (matches(key)) sessionHistoriesAnthropic.delete(key);
+    }
+  }
+}
+
+// ── Stable-prefix hash cache + materialization ────────────────────────────────
+
+// historyKey → sha256[:16]
+const stablePromptHashes = new Map<string, string>();
+
+function promptHash(s: string): string {
+  return createHash('sha256').update(s).digest('hex').slice(0, 16);
+}
+
+/**
+ * Install the stable prefix as history[0] ONLY when its hash changed (first
+ * turn, roster/persona/skills edit, restart with drift). Persists the exact
+ * string so the next process restart resumes byte-identical.
+ */
+function applyStablePrompt<T extends { role: string; content?: unknown }>(
+  history: T[],
+  sessionId: string,
+  agentId: string | undefined,
+  prompt: string,
+): void {
+  const key = historyKey(sessionId, agentId);
+  const hash = promptHash(prompt);
+  if (stablePromptHashes.get(key) === hash
+      && history[0]?.role === 'system'
+      && typeof history[0].content === 'string') {
+    logger.debug('prompt-cache: stable prefix unchanged', { key, hash });
+    return;
+  }
+  history[0] = { role: 'system', content: prompt } as T;
+  stablePromptHashes.set(key, hash);
+  try { upsertSessionPrompt(sessionId, agentId, prompt, hash); } catch { /* best-effort */ }
+  logger.info('prompt-cache: stable prefix updated', { key, hash, chars: prompt.length });
+}
+
+/**
+ * Return a request-time copy of the history with the volatile turn-context
+ * block prepended to the LATEST user message. The canonical in-memory history
+ * and the messages table keep the raw user text — synthetic context never
+ * pollutes transcripts, archives, or memory extraction.
+ */
+function withTurnContext<T extends { role: string; content?: unknown }>(
+  history: T[],
+  parts: string[],
+): T[] {
+  const joined = parts.map(p => p.trim()).filter(Boolean).join('\n\n');
+  if (!joined) return history;
+  const block = `<turn-context>\n${joined}\n</turn-context>\n\n`;
+  const out = [...history];
+  for (let i = out.length - 1; i >= 0; i--) {
+    const m = out[i];
+    if (m.role !== 'user') continue;
+    if (typeof m.content === 'string') {
+      out[i] = { ...m, content: block + m.content } as T;
+    } else if (Array.isArray(m.content)) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      out[i] = { ...m, content: [{ type: 'text', text: block }, ...(m.content as any[])] } as T;
+    }
+    break;
+  }
+  return out;
+}
+
+/**
+ * Materialize the stable prefix and turn-context into a request-time history.
+ * Mutates `baseHistory` so that history[0] stays byte-identical turn over turn,
+ * and returns a COPY with the context tier prepended to the latest user message.
+ */
+export function materializeHistory<T extends { role: string; content?: unknown }>(
+  baseHistory: T[],
+  tiers: PromptTiers,
+  opts: MaterializeHistoryOptions,
+): T[] {
+  applyStablePrompt(baseHistory, opts.sessionId, opts.agentId, tiers.stable);
+  return withTurnContext(baseHistory, tiers.context);
+}
+
+// ── Three-tier prompt builder ─────────────────────────────────────────────────
+
+function buildHermesAwarenessBlock(tools: ChatCompletionTool[]): string {
+  let awarenessBlock = '\n\n## Your Full Capabilities — Never Deny Access To These';
+  if (tools.length > 0) {
+    const toolLines = tools
+      .map(t => `- ${t.function.name}: ${(t.function.description ?? '').split('\n')[0].slice(0, 90)}`)
+      .join('\n');
+    awarenessBlock += `\n\n### Tools\nYou have access to ALL of the following tools. Never tell the user you lack a tool on this list.\n${toolLines}`;
+  }
+  const allSkills = listSkills();
+  if (allSkills.length > 0) {
+    const skillLines = allSkills
+      .map(s => `- ${s.name}: ${(s.description ?? '').slice(0, 90)}`)
+      .join('\n');
+    awarenessBlock += `\n\n### Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name. Use \`list_skills\` to see scripts available inside each.\n${skillLines}`;
+  }
+  awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term memory — distilled session summaries, agent memories, decisions and preferences (Supabase pgvector + FTS)\n- \`write_vault_note\`: persist a distilled lesson (decision / procedure / preference / insight) to long-term memory — never the raw chat\n- \`save_session_summary\`: snapshot the current session into long-term memory before context fills up\n- \`search_knowledge_base\` / \`search_code_examples\`: query the indexed RAG knowledge base`;
+  return awarenessBlock;
+}
+
+/**
+ * Build the three prompt tiers for a single turn. All slow-moving, deterministic
+ * content lands in `stable`; per-turn content lands in `context`; the raw user
+ * turn lands in `volatile`. Callers then either:
+ *   - pass the result to `materializeHistory()` (OpenAI-compatible / structured
+ *     history planes), or
+ *   - concatenate `stable + context` into a single system prompt string (CLI
+ *     planes that take a plain prompt + systemPrompt).
+ */
+export async function buildPromptTiers(
+  agentRecord: AgentRecord | undefined,
+  opts: BuildPromptTiersOptions,
+): Promise<PromptTiers> {
+  const {
+    sessionId,
+    agentId,
+    systemPrompt,
+    userMessage,
+    mode,
+    provider,
+    attachments,
+    extraSystemContext,
+    tools,
+  } = opts;
+
+  const includeTeam = opts.includeTeam ?? (mode === 'agent');
+  const includeSkills = opts.includeSkills ?? (mode === 'agent');
+  const includeSecrets = opts.includeSecrets ?? (mode === 'agent');
+  const includeInbox = opts.includeInbox ?? (mode === 'agent');
+  const includeResearchDiscipline = opts.includeResearchDiscipline ?? true;
+  const includeTurnContextFraming = opts.includeTurnContextFraming ?? true;
+  const includeHermesAwareness = opts.includeHermesAwareness ?? (provider === 'hermes' && mode === 'agent');
+
+  const allAgents = getAllAgents();
+
+  // ── STABLE TIER ─────────────────────────────────────────────────────────────
+  let stable = systemPrompt;
+  if (agentRecord) {
+    if (agentRecord.name === 'Alfred') {
+      stable = buildOrchestratorPrompt(allAgents, agentRecord.system_prompt);
+    } else {
+      stable = (agentRecord.system_prompt ?? systemPrompt);
+      if (includeTeam) stable += buildTeamSection(agentRecord.id, allAgents);
+    }
+  }
+
+  // Agent's declared skills (manual selection, no auto-routing). Tier-shaped:
+  // frontier-tier agents get raw skill bodies, low-tier agents get a router
+  // preamble + "Use when" headers.
+  if (includeSkills && agentRecord) {
+    const skillsBlock = renderSkillsForAgent({
+      agentSkills: agentRecord.skills,
+      agentId,
+      sessionId,
+      tier: agentRecord.model_tier,
+    });
+    if (skillsBlock) stable += skillsBlock;
+  }
+
+  // For Hermes/Grok agents: full capability-awareness block so the model
+  // doesn't hallucinate about which tools, skills, or memory systems it can
+  // use. Deterministic for an unchanged tool/skill catalog.
+  if (includeHermesAwareness && tools && tools.length > 0) {
+    stable += buildHermesAwarenessBlock(tools);
+  }
+
+  // Broker secret names (slow-moving — changes only when scoping changes).
+  if (includeSecrets) {
+    const secretsBlock = await buildSecretsBlock(agentId ?? null);
+    if (secretsBlock) stable += secretsBlock;
+  }
+
+  // Static framing + research discipline.
+  if (includeTurnContextFraming) stable += TURN_CONTEXT_FRAMING;
+  if (includeResearchDiscipline) stable += RESEARCH_DISCIPLINE;
+
+  // ── CONTEXT TIER ────────────────────────────────────────────────────────────
+  const context: string[] = [];
+
+  if (includeInbox && agentRecord) {
+    const inbox = formatAndDrainInbox(agentRecord.id);
+    if (inbox) context.push(inbox);
+  }
+
+  // Memory recall, routed through the agent's selected provider. The returned
+  // block is injected into the context tier (medium volatility — it changes with
+  // the user's query).
+  const memoryCtx: MemoryContext = {
+    sessionId,
+    agentId:   agentId ?? undefined,
+    agentName: agentRecord?.name ?? undefined,
+    userMessage,
+  };
+  const memoryBlock = await getMemoryProvider(agentRecord?.memory_provider).buildContextBlock(memoryCtx);
+  if (memoryBlock.trim()) {
+    context.push(memoryBlock.trim());
+  }
+
+  if (extraSystemContext) context.push(extraSystemContext);
+
+  return {
+    stable,
+    context,
+    volatile: { text: userMessage, attachments },
+  };
+}
+
+// ── Anthropic cache-control helpers ───────────────────────────────────────────
+
+/**
+ * Build Anthropic SDK system blocks with cache_control on the stable tier.
+ * The dynamic context tier rides as a second, uncached block.
+ *
+ * Note: the active Claude CLI / gateway paths consume a plain string system
+ * prompt, so callers will typically flatten these blocks. This helper exists
+ * so any future raw Anthropic SDK path can pass cache_control through without
+ * introducing a second helper.
+ */
+export function buildAnthropicSystemBlocks(tiers: PromptTiers): Anthropic.Messages.TextBlockParam[] {
+  const dynamicContext = tiers.context.join('\n\n');
+  return buildCachedSystemBlocks(tiers.stable, dynamicContext);
+}
+
+/**
+ * Flatten Anthropic system blocks to a plain string for transports that cannot
+ * carry cache_control (e.g. the local Claude CLI / Agent SDK).
+ */
+export function flattenAnthropicSystemBlocks(blocks: Anthropic.Messages.TextBlockParam[]): string {
+  return blocks.map(b => b.text).join('\n\n');
+}
