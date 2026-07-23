@@ -52,6 +52,7 @@ import { markTurnDone, startTurn, clearTurn } from '../agent/turn-state';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
 import { broadcastIntroduction } from '../system/herald';
+import { extractCapabilitiesFromPrompt } from '../agent/capability-extractor';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
 import { getAnthropicAuthStatus } from '../agent/anthropic-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
@@ -142,6 +143,11 @@ import { getRoomSessionId, sendToRoom } from '../system/room-session';
 import { dispatchSlash, getCommandCatalog } from '../system/slash-registry';
 import { browserlessRequest } from '../system/browser';
 import { registerBrokerRoutes, registerBrokerPublicRoutes } from '../broker/server';
+
+// ── Capability auto-regen guard: one extraction per agent at a time ─────────
+// Leading-edge dedup: drops a rapid second save's regen rather than queuing it
+// (accepted per spec — self-corrects on the agent's next edit).
+const capabilityRegenInFlight = new Set<string>();
 
 // ── Browserless status cache (30s TTL, shared across buildProviderSummaries) ─
 interface BrowserStatusCache {
@@ -3349,6 +3355,26 @@ except Exception as e:
       compress_rtk:       body.compress_rtk,
     });
     broadcastIntroduction(agent);
+
+    // Auto-generate capabilities on creation when a system prompt was supplied
+    // and the caller didn't hand-specify capabilities themselves. Fire-and-forget:
+    // never block or fail the create response on the background extraction.
+    const createSystemPrompt = body.system_prompt?.trim();
+    if (createSystemPrompt && !Array.isArray(body.capabilities) && !capabilityRegenInFlight.has(agent.id)) {
+      capabilityRegenInFlight.add(agent.id);
+      void extractCapabilitiesFromPrompt(agent.name, agent.description, createSystemPrompt)
+        .then((caps) => {
+          updateAgentRecord(agent.id, { capabilities: caps });
+          logger.info('capability-regen completed (on create)', { agentId: agent.id, agentName: agent.name, caps });
+        })
+        .catch((err) => {
+          logger.warn('capability-regen failed (on create)', { agentId: agent.id, agentName: agent.name, error: String(err) });
+        })
+        .finally(() => {
+          capabilityRegenInFlight.delete(agent.id);
+        });
+    }
+
     return c.json(agent, 201);
   });
 
@@ -3409,6 +3435,31 @@ except Exception as e:
       compress_headroom:  body.compress_headroom,
       compress_rtk:       body.compress_rtk,
     });
+
+    // Auto-regenerate capabilities when the system prompt changed and the user
+    // did NOT hand-edit capabilities in the same save (their explicit write wins).
+    // Fire-and-forget with error-logging only — never blocks/fails the PATCH.
+    const newSystemPrompt = body.system_prompt?.trim();
+    if (
+      newSystemPrompt !== undefined &&
+      newSystemPrompt !== (agent.system_prompt ?? undefined) &&
+      body.capabilities === undefined &&
+      !capabilityRegenInFlight.has(id)
+    ) {
+      capabilityRegenInFlight.add(id);
+      void extractCapabilitiesFromPrompt(agent.name, agent.description, newSystemPrompt)
+        .then((caps) => {
+          updateAgentRecord(id, { capabilities: caps });
+          logger.info('capability-regen completed (on edit)', { agentId: id, agentName: agent.name, caps });
+        })
+        .catch((err) => {
+          logger.warn('capability-regen failed (on edit)', { agentId: id, agentName: agent.name, error: String(err) });
+        })
+        .finally(() => {
+          capabilityRegenInFlight.delete(id);
+        });
+    }
+
     return c.json(getAgentById(id));
   });
 
