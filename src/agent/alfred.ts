@@ -1285,6 +1285,7 @@ async function chatStreamClaudeCli(
         model,
         agentId,
         runId:        activeRunId,
+        onMeta:       _onMeta,
         signal,       // external stop/runaway interrupt (Item C — gateway/anthropic plane)
         gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
         execEnabled:  !!agentRecord?.exec_enabled,

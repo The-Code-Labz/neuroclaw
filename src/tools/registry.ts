@@ -1553,8 +1553,32 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
         const alt     = args.alt ?? 'image';
         const caption = args.caption ?? '';
 
+        const safeAlt = alt.replace(/[\[\]]/g, '');
+        const markdown = caption
+          ? `![${safeAlt}](${publicUrl})\n*${caption}*`
+          : `![${safeAlt}](${publicUrl})`;
+        const sharedPayload = {
+          url: publicUrl,
+          mime,
+          alt,
+          caption: caption || null,
+          markdown,
+        };
+
+        // Delivery requires a live SSE channel. If none is attached (sub-agent,
+        // cron, peer hand-off), stage the file but report the channel as missing
+        // so the agent never claims an inline delivery that did not happen.
+        if (!ctx.onMeta) {
+          return {
+            ok: false,
+            error: 'No live delivery channel is attached to this turn.',
+            ...sharedPayload,
+            instructions: `File staged but NOT delivered inline — no live delivery channel for this turn. If you can still reach the user via text (background/cron job or peer hand-off), share this URL directly: ${publicUrl}. Do NOT claim you "sent" or "delivered" the file.`,
+          };
+        }
+
         // Live SSE display — fires immediately, before the next LLM token.
-        await ctx.onMeta?.({
+        await ctx.onMeta({
           type: 'agent_image',
           fromName: senderName,
           url: publicUrl,
@@ -1567,22 +1591,9 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
           url: publicUrl, mime, alt, hasCaption: !!caption,
         });
 
-        // Returning the markdown tag in the tool result causes the LLM to
-        // re-emit it in its assistant reply, which is what gets persisted to
-        // messages.content. Both chat surfaces render markdown, so the image
-        // survives reload without a new DB column.
-        const safeAlt = alt.replace(/[\[\]]/g, '');
-        const markdown = caption
-          ? `![${safeAlt}](${publicUrl})\n*${caption}*`
-          : `![${safeAlt}](${publicUrl})`;
-
         return {
           ok: true,
-          url: publicUrl,
-          mime,
-          alt,
-          caption: caption || null,
-          markdown,
+          ...sharedPayload,
           instructions: 'Image has already been delivered to the user inline. Include the markdown verbatim in your text reply so it persists across reload.',
         };
       } catch (err) {
@@ -5139,7 +5150,29 @@ with this tool — never claim a file was delivered without calling it.`,
         const sender    = ctx.agentId ? getAgentById(ctx.agentId) : undefined;
         const fromName  = sender?.name ?? ctx.agentId ?? 'agent';
 
-        await ctx.onMeta?.({
+        // Delivery requires a live SSE channel. If none is attached (sub-agent,
+        // cron, peer hand-off), stage the file but report the channel as missing
+        // so the agent never claims an inline delivery that did not happen.
+        const sharedPayload = {
+          url:      publicUrl,
+          filename: safeFilename,
+          mime,
+          size:     stat.size,
+        };
+        if (!ctx.onMeta) {
+          logger.info('send_document: staged only (no onMeta channel)', {
+            agentId: ctx.agentId, sessionId: ctx.sessionId,
+            src: args.path, dest: destPath, bytes: stat.size, mime,
+          });
+          return {
+            ok:       false,
+            error:    'No live delivery channel is attached to this turn.',
+            ...sharedPayload,
+            instructions: `File staged but NOT delivered inline — no live delivery channel for this turn. If you can still reach the user via text (background/cron job or peer hand-off), share this URL directly: ${publicUrl}. Do NOT claim you "sent" or "delivered" the file.`,
+          };
+        }
+
+        await ctx.onMeta({
           type:     'agent_file',
           fromName,
           url:      publicUrl,
@@ -5157,11 +5190,8 @@ with this tool — never claim a file was delivered without calling it.`,
 
         return {
           ok:       true,
-          url:      publicUrl,
-          filename: safeFilename,
-          mime,
-          size:     stat.size,
-          instructions: "File delivered to the user. Mention it in your reply (e.g. \"I\'ve sent you the report above.\").",
+          ...sharedPayload,
+          instructions: 'File delivered to the user inline. Mention it in your reply (e.g. "I\'ve sent you the report above.").',
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
