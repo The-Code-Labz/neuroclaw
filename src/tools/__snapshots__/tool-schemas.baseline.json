@@ -511,6 +511,32 @@
     ],
     "additionalProperties": false
   },
+  "composio_execute": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "tool_slug": {
+        "type": "string",
+        "description": "The Composio tool slug to execute, e.g. \"YOUTUBE_LIST_PLAYLIST_ITEMS\"."
+      },
+      "arguments": {
+        "description": "Flat object of the tool's arguments, e.g. { playlistId: \"PL...\", maxResults: 50 }.",
+        "type": "object",
+        "propertyNames": {
+          "type": "string"
+        },
+        "additionalProperties": {}
+      },
+      "connected_account_id": {
+        "description": "Optional specific connected account id; defaults to the agent's connected account for the toolkit.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "tool_slug"
+    ],
+    "additionalProperties": false
+  },
   "crawl_and_index": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -1326,6 +1352,20 @@
     },
     "required": [
       "text"
+    ],
+    "additionalProperties": false
+  },
+  "get_agent_message_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "message_id": {
+        "type": "string",
+        "description": "The messageId returned by a message_agent call that timed out (timedOut:true). Looks up the actual outcome of that hand-off — call this instead of re-asking the same question, which would spawn a duplicate overlapping turn."
+      }
+    },
+    "required": [
+      "message_id"
     ],
     "additionalProperties": false
   },
@@ -3006,6 +3046,18 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 100
+      },
+      "image_provider": {
+        "description": "Override the assets-stage image provider (e.g. \"kie\", \"fal\", \"voidai\" — or the tool id \"fal_image\"). Written to project overrides at init BEFORE Sachi runs, so the assets stage honors it deterministically. Omit to use the pipeline default (KIE primary → fal → VoidAI).",
+        "type": "string"
+      },
+      "image_model": {
+        "description": "Override the image model paired with image_provider (e.g. \"google/nano-banana-pro\", \"fal-ai/flux/schnell\"). May carry a namespace slash.",
+        "type": "string"
+      },
+      "tts_voice": {
+        "description": "Override the Kokoro narration voice for the assets stage (e.g. \"am_michael\", \"af_heart\"). Omit for the pipeline default voice.",
+        "type": "string"
       }
     },
     "required": [
@@ -3117,6 +3169,13 @@
       "force": {
         "description": "Bypass the duplicate-task guard and spawn even if an identical subtask recently ran in this session. Only set when the user explicitly wants a re-run.",
         "type": "boolean"
+      },
+      "preload_tools": {
+        "description": "Exact tool name(s) to offer the sub-agent UPFRONT (max 5) so it calls them on turn 1 instead of burning turns on search_tools → get_tool_schema. Use when you already know the tool(s) the job needs — e.g. [\"COMPOSIO_MULTI_EXECUTE_TOOL\"] for a paginated YouTube/Gmail fetch, or [\"web_search\"]. Names that don't resolve are silently dropped; blocked tools are not offered. Pair with priority:'frontier' for long sequential pagination.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
       }
     },
     "required": [

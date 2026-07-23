@@ -31,7 +31,7 @@ import { estimateTextFit } from './text-fit';
 import {
   getAllAgents, getAgentByName, getAgentById, getDb, logAudit,
   createSession, saveMessage,
-  createAgentMessage, updateAgentMessageResponse, markAgentMessagesDelivered,
+  createAgentMessage, updateAgentMessageResponse, markAgentMessagesDelivered, getAgentMessageById,
   createAgentUserMessage,
   listDiscordBots, listDiscordRoutes,
   createDiscordBot, updateDiscordBot, deleteDiscordBot,
@@ -1339,7 +1339,7 @@ export const registry: ToolDef[] = [
 
       try {
         const parentHandoff = ctx.sessionId ? findRunningHandoffByTargetSession(ctx.sessionId) : null;
-        const { sessionId, response } = await runAgentTurn(
+        const turnPromise = runAgentTurn(
           fullMessage,
           recipient,
           `Comms: ${senderName} → ${recipient.name}`,
@@ -1355,13 +1355,75 @@ export const registry: ToolDef[] = [
             parentHandoffId: parentHandoff?.id ?? null,
           },
         );
-        if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded');
+
+        // Owns persisting the outcome to agent_messages whichever way this call
+        // resolves — attached BEFORE the race so it always runs first when
+        // turnPromise settles. Crucially, the peer turn itself is NEVER
+        // cancelled on a timeout below: it keeps running server-side (its own
+        // heartbeat/handoff-recovery record stays alive) and this handler
+        // writes the real outcome the moment it lands, so a caller that got
+        // timedOut:true can recover it via get_agent_message_status instead of
+        // re-asking blind (which would spawn a duplicate overlapping turn).
+        const persisted = turnPromise.then(
+          ({ response }) => { if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded'); },
+          (err) => { if (msgRecord) updateAgentMessageResponse(msgRecord.id, err instanceof Error ? err.message : String(err), 'failed'); },
+        );
+
+        const timeoutMs = config.messageAgent.heavyAgents.includes(recipient.name.toLowerCase())
+          ? config.messageAgent.heavyTimeoutMs
+          : config.messageAgent.timeoutMs;
+        const TIMEOUT = Symbol('message_agent_timeout');
+        const winner = await Promise.race([
+          turnPromise,
+          new Promise<typeof TIMEOUT>((resolve) => { setTimeout(() => resolve(TIMEOUT), timeoutMs); }),
+        ]);
+
+        if (winner === TIMEOUT) {
+          void persisted; // already wired to finish the DB write when the peer turn lands
+          logHive('agent_message_timeout',
+            `registry: ${senderName} → ${recipient.name} still working after ${Math.round(timeoutMs / 1000)}s — returning timedOut, peer turn continues in background`,
+            sender?.id, { toAgentId: recipient.id, messageId: msgRecord?.id ?? null });
+          return {
+            ok: false,
+            timedOut: true,
+            from: recipient.name,
+            messageId: msgRecord?.id ?? null,
+            hint: msgRecord
+              ? `${recipient.name} is still working — it was NOT cancelled. Call get_agent_message_status({ message_id: "${msgRecord.id}" }) later to check the real outcome instead of re-asking (re-asking now spawns a duplicate overlapping turn).`
+              : `${recipient.name} is still working, but no agent_messages record exists to poll (sender agent could not be resolved).`,
+          };
+        }
+
+        const { sessionId, response } = winner as { sessionId: string; response: string };
         return { ok: true, from: recipient.name, response, sessionId };
       } catch (err) {
+        // turnPromise rejected before the timeout fired — `persisted` (above)
+        // already wrote the failure to agent_messages by the time we get here.
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (msgRecord) updateAgentMessageResponse(msgRecord.id, errMsg, 'failed');
         return { ok: false, error: `Agent "${args.to}" failed to respond: ${errMsg}` };
       }
+    },
+  },
+  {
+    name:        'get_agent_message_status',
+    core:        true,
+    description: 'Poll the outcome of an earlier message_agent call that returned timedOut:true. Looks up the agent_messages row by id — the peer turn is never cancelled on a message_agent timeout, so this reports the real result once it lands (status: pending/delivered = still working, responded = done, failed = errored). Call this instead of re-sending the same message, which would spawn a duplicate overlapping turn.',
+    schema:      S.getAgentMessageStatusSchema,
+    shape:       S.getAgentMessageStatusShape,
+    handler: async (args) => {
+      const rec = getAgentMessageById(args.message_id);
+      if (!rec) return { ok: false, error: `no agent_messages record found for id "${args.message_id}"` };
+      const stillWorking = rec.status === 'pending' || rec.status === 'delivered';
+      return {
+        ok:       true,
+        status:   rec.status,
+        done:     !stillWorking,
+        from:     rec.from_name,
+        to:       rec.to_name,
+        response: rec.response,
+        sessionId: rec.session_id,
+        updated_at: rec.updated_at,
+      };
     },
   },
   {

@@ -4403,6 +4403,14 @@ export function markAgentMessagesDelivered(ids: string[]): void {
   `).run(...ids);
 }
 
+/** Fetch a single agent_messages row by id — the poll target for a caller
+ *  that got timedOut:true back from message_agent and wants to check later
+ *  whether the peer's turn has since completed. */
+export function getAgentMessageById(id: string): AgentMessageRecord | null {
+  const row = getDb().prepare('SELECT * FROM agent_messages WHERE id = ?').get(id) as AgentMessageRecord | undefined;
+  return row ?? null;
+}
+
 export function getAgentMessages(limit = 100): AgentMessageRecord[] {
   return getDb()
     .prepare('SELECT * FROM agent_messages ORDER BY created_at DESC LIMIT ?')

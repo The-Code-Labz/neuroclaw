@@ -206,6 +206,11 @@ export const messageAgentShape = {
 };
 export const messageAgentSchema = z.object(messageAgentShape);
 
+export const getAgentMessageStatusShape = {
+  message_id: z.string().describe('The messageId returned by a message_agent call that timed out (timedOut:true). Looks up the actual outcome of that hand-off — call this instead of re-asking the same question, which would spawn a duplicate overlapping turn.'),
+};
+export const getAgentMessageStatusSchema = z.object(getAgentMessageStatusShape);
+
 export const notifyUserShape = {
   message: z.string().describe('The notification message to send to the user. Be clear and specific about what you need.'),
   kind:    z.enum(['info', 'question', 'alert', 'update']).optional()
