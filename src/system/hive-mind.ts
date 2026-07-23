@@ -48,6 +48,7 @@ export type HiveAction =
   | 'background_task_complete'
   | 'background_task_failed'
   | 'agent_message_sent'
+  | 'agent_message_timeout'
   | 'agent_task_assigned'
   | 'claude_cli_throttled'
   | 'memory_extracted'

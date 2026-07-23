@@ -109,6 +109,25 @@ export const config = {
       agentDelegationTimeoutMs: parseInt(process.env.MCP_AGENT_DELEGATION_TIMEOUT_MS ?? '120000', 10),
     };
   },
+  get messageAgent() {
+    return {
+      // Wall-clock cap (ms) on message_agent's synchronous await of a peer's
+      // full turn. Real hand-offs for heavy-lift work (SSH/API deploys, batch
+      // generation, multi-sub-agent orchestration) routinely run 3-6+ min —
+      // a short ceiling here silently returns timedOut:true while the peer
+      // keeps working server-side, which reads to the caller as "no response"
+      // even though the work eventually lands. Default is generous; the peer
+      // turn is NEVER cancelled on timeout — only this await gives up, so the
+      // caller can recover the result later via get_agent_message_status.
+      timeoutMs: parseInt(process.env.MESSAGE_AGENT_TIMEOUT_MS ?? '600000', 10),
+      // Recipients matched here (case-insensitive, exact name) get the longer
+      // heavyTimeoutMs instead — for agents known to run long orchestration
+      // turns as their normal mode of operation.
+      heavyAgents: (process.env.MESSAGE_AGENT_HEAVY_AGENTS ?? 'Jarvis')
+        .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
+      heavyTimeoutMs: parseInt(process.env.MESSAGE_AGENT_HEAVY_TIMEOUT_MS ?? '1200000', 10),
+    };
+  },
   get dream() {
     return {
       enabled:       process.env.DREAM_ENABLED === 'true',

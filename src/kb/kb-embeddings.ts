@@ -60,7 +60,7 @@ export function assertMemoryEmbeddingHealthy(): void {
  */
 export function warnMemoryConfigInert(): void {
   // 'none' means the operator deliberately turned memory off — nothing to warn about.
-  if (config.memory.provider === 'none') return;
+  if (config.memory.extractProvider === 'none') return;
 
   // The extractor's fallback lane is bgChatCompletion({preferGemini:true}) →
   // OpenRouter, with VoidAI as the only other background credential. If BOTH are
@@ -70,7 +70,7 @@ export function warnMemoryConfigInert(): void {
     logger.warn(
       'memory: INERT — no background LLM credential, so memories will never be written ' +
       '(search_memory will always return empty). Set OPENROUTER_API_KEY (or VOIDAI_BG_API_KEY) in .env to enable memory.',
-      { provider: config.memory.provider, backend: config.memory.backend },
+      { provider: config.memory.extractProvider, backend: config.memory.backend },
     );
   }
 
