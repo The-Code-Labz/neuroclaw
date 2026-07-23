@@ -15,10 +15,89 @@ import type { MediaJobAdapter, MediaKind, PollState, RetryHint } from '../media-
 
 const BASE = 'https://queue.fal.run';
 
+// ── Video: per-model allowed generic fields ──────────────────────────────────
+// Spec: media-studio-video-audio-provider-fix Fix 1. Verified live 2026-07-23
+// against fal's OpenAPI schema (queue.fal.run openapi.json?endpoint_id=<id>) —
+// each model's real required/optional fields differ; blind pass-through of
+// {duration, aspect_ratio, resolution} silently no-ops or gets rejected.
+const FAL_VIDEO_FIELDS: Record<string, Array<'duration' | 'aspect_ratio' | 'resolution'>> = {
+  'fal-ai/kling-video/v2/master/text-to-video':        ['duration', 'aspect_ratio'],
+  'fal-ai/kling-video/v2/master/image-to-video':       ['duration'],
+  'fal-ai/minimax/hailuo-02/standard/text-to-video':   ['duration'],
+  'fal-ai/minimax/hailuo-02/standard/image-to-video':  ['duration', 'resolution'],
+  'fal-ai/wan/v2.2-5b/text-to-video':                  ['aspect_ratio', 'resolution'],
+  'fal-ai/wan/v2.2-5b/image-to-video':                 ['aspect_ratio', 'resolution'],
+  'fal-ai/ltx-video-13b-distilled':                    ['aspect_ratio', 'resolution'],
+};
+
+// text-to-video id → its dedicated image-to-video endpoint variant. fal has no
+// single model that does both — registry.ts swaps `model` to this before
+// calling runMediaJob when input_image is supplied.
+export const FAL_IMAGE_TO_VIDEO: Record<string, string> = {
+  'fal-ai/kling-video/v2/master/text-to-video':      'fal-ai/kling-video/v2/master/image-to-video',
+  'fal-ai/minimax/hailuo-02/standard/text-to-video': 'fal-ai/minimax/hailuo-02/standard/image-to-video',
+  'fal-ai/wan/v2.2-5b/text-to-video':                'fal-ai/wan/v2.2-5b/image-to-video',
+};
+
+function mapFalVideoInput(model: string, raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { prompt: raw.prompt };
+  if (raw.image_url !== undefined) out.image_url = raw.image_url;
+  const allowed = FAL_VIDEO_FIELDS[model];
+  // Unknown model (user override) — best-effort pass-through, unchanged legacy behavior.
+  const fields: Array<'duration' | 'aspect_ratio' | 'resolution'> = allowed ?? ['duration', 'aspect_ratio', 'resolution'];
+  for (const f of fields) if (raw[f] !== undefined) out[f] = raw[f];
+  return out;
+}
+
+// ── Audio: per-model field reshaping ──────────────────────────────────────
+// Spec Fix 2 + ASAGI corrections C3 (stable-audio-25/diffrhythm required-field
+// framing). Verified live 2026-07-23 against each model's real schema.
+function mapFalAudioInput(model: string, raw: Record<string, unknown>): Record<string, unknown> {
+  const prompt = typeof raw.prompt === 'string' ? raw.prompt : '';
+  const duration = raw.duration;
+  const lyrics = typeof raw.lyrics === 'string' && raw.lyrics.trim() ? raw.lyrics : undefined;
+  switch (model) {
+    case 'cassetteai/music-generator':
+      return { prompt, duration: duration ?? 30 };
+    case 'fal-ai/ace-step': {
+      const out: Record<string, unknown> = { tags: prompt };
+      if (lyrics) out.lyrics = lyrics;
+      if (duration !== undefined) out.duration = duration;
+      return out;
+    }
+    case 'fal-ai/diffrhythm': {
+      const out: Record<string, unknown> = { lyrics: lyrics ?? prompt, style_prompt: prompt };
+      if (duration !== undefined) out.music_duration = duration;
+      return out;
+    }
+    case 'fal-ai/minimax-music':
+      // Requires reference_audio_url, which this tool has no param to collect —
+      // scoped OUT (spec Q3). Callers get a clear pre-flight error in registry.ts
+      // before this is ever reached; this branch is a safety-net pass-through.
+      return { prompt };
+    case 'fal-ai/stable-audio-25/text-to-audio': {
+      const out: Record<string, unknown> = { prompt };
+      if (duration !== undefined) out.seconds_total = duration;
+      return out;
+    }
+    case 'fal-ai/lyria2':
+      return { prompt }; // no duration/lyrics field on this model — drop silently, schema-aware
+    default:
+      // Unknown model (user override) — best-effort pass-through, unchanged legacy behavior.
+      return raw;
+  }
+}
+
 export const falAdapter: MediaJobAdapter = {
   provider: 'fal',
 
   authHeader: (apiKey) => `Key ${apiKey}`,
+
+  mapInput(model, input, kind) {
+    if (kind === 'video') return mapFalVideoInput(model, input);
+    if (kind === 'audio') return mapFalAudioInput(model, input);
+    return input; // image: fal_image has its own established field handling, untouched
+  },
 
   submit(model, input) {
     // Model lives in the path; body is the raw input object.

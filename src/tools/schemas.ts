@@ -847,7 +847,7 @@ export const falImageSchema = z.object(falImageShape);
 // ── Async video generation (fal + KIE media queue → Studio › Media gallery) ───
 export const falVideoShape = {
   prompt:       z.string().describe('Text describing the video to generate. For image-to-video, describes the motion/action applied to input_image.'),
-  model:        z.string().optional().describe('fal video model id (endpoint_id). Default fal-ai/wan/v2.2-5b/text-to-video. Known text-to-video: fal-ai/wan/v2.2-5b/text-to-video, fal-ai/minimax/hailuo-02/standard/text-to-video, fal-ai/kling-video/v2/master/text-to-video, fal-ai/veo3, fal-ai/veo3/fast, fal-ai/ltx-video-13b-distilled. Image-to-video (set input_image): fal-ai/kling-video/v2/master/image-to-video, fal-ai/minimax/hailuo-02/standard/image-to-video, fal-ai/wan/v2.2-5b/image-to-video.'),
+  model:        z.string().optional().describe('fal video model id (endpoint_id). Default fal-ai/kling-video/v2/master/text-to-video. Known text-to-video: fal-ai/kling-video/v2/master/text-to-video, fal-ai/minimax/hailuo-02/standard/text-to-video, fal-ai/wan/v2.2-5b/text-to-video, fal-ai/ltx-video-13b-distilled. Set input_image with any of these three and the tool auto-swaps to its image-to-video variant (fal-ai/ltx-video-13b-distilled has none — text-to-video only). Live-verified 2026-07-23.'),
   input_image:  z.string().optional().describe('For image-to-video: the source/first-frame image. Pass a session upload id (from list_uploads), a local file path, a base64/data: URI, or a public https URL — the server stages it to a public URL. When set, use an image-to-video model.'),
   duration:     z.union([z.number(), z.string()]).optional().describe('Clip duration in seconds (model-dependent, e.g. 5 or 10). Omit for the model default.'),
   aspect_ratio: z.string().optional().describe('Aspect ratio, e.g. "16:9", "9:16", "1:1" (model-dependent).'),
@@ -867,7 +867,7 @@ export const kieVideoSchema = z.object(kieVideoShape);
 // ── Music / audio generation (async job queue → Studio › Media gallery) ───
 export const falAudioShape = {
   prompt:   z.string().describe('Text describing the music/audio to generate — genre, mood, instruments, tempo, style.'),
-  model:    z.string().optional().describe('fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/minimax-music (song w/ lyrics), fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (uses tags not prompt).'),
+  model:    z.string().optional().describe('fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (prompt maps to tags). ⚠️ fal-ai/minimax-music requires a reference audio clip this tool cannot supply — unusable, avoid. Live-verified 2026-07-23.'),
   duration: z.union([z.number(), z.string()]).optional().describe('Duration in seconds (model-dependent).'),
   lyrics:   z.string().optional().describe('Optional lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Ignored by instrumental models.'),
 };
