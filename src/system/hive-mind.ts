@@ -55,6 +55,7 @@ export type HiveAction =
   | 'memory_skipped'
   | 'memory_capped'
   | 'memory_graph_attached'
+  | 'memory_provider_fallback'
   | 'triage_llm_used'
   | 'triage_depth_penalty'
   | 'triage_budget_downgrade'

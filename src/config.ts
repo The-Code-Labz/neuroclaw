@@ -187,6 +187,10 @@ export const config = {
       // default) or 'supabase' (neuroclaw_kb pgvector — same schema/client as the
       // KB). Switching is the migration cutover AND the instant rollback.
       backend:             (process.env.MEMORY_BACKEND ?? 'sqlite').trim().toLowerCase() === 'supabase' ? 'supabase' as const : 'sqlite' as const,
+      // Fleet-default memory PROVIDER (a *type* selector, distinct from the
+      // storage `backend` above). Per-agent `agents.memory_provider` overrides
+      // this. Known providers: 'semantic' (hybrid store), 'none' (no-op).
+      provider:            (process.env.MEMORY_PROVIDER ?? 'semantic').trim().toLowerCase(),
     };
   },
   get curator() {

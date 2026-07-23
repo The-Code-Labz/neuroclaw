@@ -1120,6 +1120,10 @@ function runMigrations(database: Database.Database): void {
   // agent; default OFF so prose/user-facing agents keep their normal voice.
   'ALTER TABLE agents ADD COLUMN optimize_terse INTEGER DEFAULT 0',
   'ALTER TABLE agents ADD COLUMN optimize_lean_code INTEGER DEFAULT 0',
+  // Memory-provider abstraction (spec 2026-07-13). Single-select memory plugin:
+  // 'semantic' (hybrid vector+FTS store, default) | 'none' (no recall/extract)
+  // | future plugin names. NULL/legacy rows fall back to 'semantic'.
+  "ALTER TABLE agents ADD COLUMN memory_provider TEXT DEFAULT 'semantic'",
   // Per-session override (rare — used when a single conversation needs a
   // bigger budget than the agent's default).
   'ALTER TABLE sessions ADD COLUMN max_turns_override INTEGER',
@@ -2509,6 +2513,8 @@ export interface AgentRecord {
   // agent; default OFF so user-facing/prose agents keep their normal voice.
   optimize_terse:      number;            // 0/1 — minimum-prose output directive (caveman-derived)
   optimize_lean_code:  number;            // 0/1 — minimum-code / YAGNI directive (ponytail-derived)
+  // Single-select memory plugin: 'semantic' (default) | 'none' | future names.
+  memory_provider:     string;
   // Compression Phase 1 engine toggles (null = inherit global default).
   compress_lite:       number | null;
   compress_headroom:   number | null;
@@ -2940,6 +2946,7 @@ export function createAgentRecord(
     mcp_input_field?: string | null;
     optimize_terse?: boolean;
     optimize_lean_code?: boolean;
+    memory_provider?: string;
     compress_lite?: boolean | null;
     compress_headroom?: boolean | null;
     compress_rtk?: boolean | null;
@@ -2976,6 +2983,7 @@ export function createAgentRecord(
     opts.mcp_input_field ?? 'query',
   );
   if (
+    opts.memory_provider !== undefined ||
     opts.optimize_terse !== undefined ||
     opts.optimize_lean_code !== undefined ||
     opts.compress_lite !== undefined ||
@@ -2983,6 +2991,7 @@ export function createAgentRecord(
     opts.compress_rtk !== undefined
   ) {
     updateAgentRecord(id, {
+      memory_provider: opts.memory_provider,
       optimize_terse: opts.optimize_terse,
       optimize_lean_code: opts.optimize_lean_code,
       compress_lite: opts.compress_lite,
@@ -3029,6 +3038,7 @@ export function updateAgentRecord(
     avatar_url?:      string | null;
     optimize_terse?:     boolean;
     optimize_lean_code?: boolean;
+    memory_provider?:    string;
     compress_lite?:      boolean | null;
     compress_headroom?:  boolean | null;
     compress_rtk?:       boolean | null;
@@ -3101,6 +3111,7 @@ export function updateAgentRecord(
   if (fields.avatar_url      !== undefined) { sets.push('avatar_url = ?');      params.push(fields.avatar_url); }
   if (fields.optimize_terse     !== undefined) { sets.push('optimize_terse = ?');     params.push(fields.optimize_terse ? 1 : 0); }
   if (fields.optimize_lean_code !== undefined) { sets.push('optimize_lean_code = ?'); params.push(fields.optimize_lean_code ? 1 : 0); }
+  if (fields.memory_provider !== undefined) { sets.push('memory_provider = ?'); params.push(fields.memory_provider); }
   if (fields.compress_lite     !== undefined) { sets.push('compress_lite = ?');     params.push(fields.compress_lite === null ? null : fields.compress_lite ? 1 : 0); }
   if (fields.compress_headroom !== undefined) { sets.push('compress_headroom = ?'); params.push(fields.compress_headroom === null ? null : fields.compress_headroom ? 1 : 0); }
   if (fields.compress_rtk      !== undefined) { sets.push('compress_rtk = ?');      params.push(fields.compress_rtk === null ? null : fields.compress_rtk ? 1 : 0); }
