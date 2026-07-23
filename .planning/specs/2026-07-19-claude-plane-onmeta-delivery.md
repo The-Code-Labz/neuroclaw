@@ -1,5 +1,44 @@
 # send_document silently fails on the claude-cli plane (onMeta not threaded)
 
+## §0 BINDING MANDATE (A.S.A.G.I gate, APPROVE-WITH-CHANGES @ main 3e1ea421)
+This section OVERRIDES the body below where they differ. All 4 items required before merge.
+Build on a branch (own worktree), NOT direct-to-main. Stop at checkpoint for post-build gate.
+
+M1 — FIX A as spec'd (3-hop threading), confirmed correct against real code, no change:
+   - `NeuroclawMcpOptions` (claude-sdk.ts:16-27): add `onMeta?: (e: MetaEvent) => void | Promise<void>`
+   - `createNeuroclawMcpServer` ctx (claude-sdk.ts:71): set `onMeta: opts.onMeta`
+   - `claude-cli.ts:407`: pass `onMeta` through. NOTE: `ClaudeCliOptions` (claude-cli.ts:44-92)
+     has NO onMeta field today (only onUsage) — must ADD it, and source it from
+     `chatStreamClaudeCli`'s `_onMeta` (alfred.ts:774) which is currently used ONLY at
+     alfred.ts:884 (the claude-interactive tmux branch), never in the primary SDK loop 890-913.
+   - Do NOT touch `runAgentTurn` (registry.ts:375-385) peer turns — they pass onMeta=undefined
+     by design and MUST stay silent (R1-clean). Same for codex plane (codex-app-server.ts:722,
+     identical bug) — explicitly OUT OF SCOPE, file as follow-up.
+
+M2 — FIX B semantics (BOTH send_document registry.ts:5142 AND send_image_to_user :1557):
+   - `ok:true` is FORBIDDEN when `ctx.onMeta` is undefined (that is the original sin).
+   - Do NOT bare-hard-error with nothing — the file IS staged/copied/fetchable.
+   - REQUIRED shape when no channel: keep staging, return `ok:false` + `error` naming the
+     undeliverable channel + STILL populate `url`/`filename`/`mime`/`size` in the same payload.
+   - Rewrite the `instructions` string (currently "File delivered..." at registry.ts:5164) to:
+     "File staged but NOT delivered inline — no live delivery channel for this turn. If you can
+     still reach the user via text (background/cron job or peer hand-off), share this URL
+     directly: <url>. Do NOT claim you 'sent' or 'delivered' the file."
+   - Error text MUST NOT match TRANSIENT_SEEDS/TRANSIENT_PATTERNS in tool-result-class.ts
+     (avoid "try again", "unavailable", "temporary"). Currently moot (no category set →
+     mutate → not retry-safe → invokeTool breaks after 1 attempt, tool-middleware.ts:442),
+     but do NOT add a `category` to these tools later without re-checking this.
+
+M3 — R2 HARDENING (the false-negative killer): wrap EVERY `ctx.onMeta` invocation in
+   try/catch + a short timeout (1-2s via Promise.race). A throwing/stalling notification
+   consumer must NEVER (a) flip the tool's own ok verdict, or (b) hang the tool loop.
+   Centralize if practical (invokeTool/tool-middleware) rather than repeating at all 8
+   call sites (1337/1457/1557/2922/3037/3052/3059/5142).
+
+M4 — LOG TRUTH: registry.ts:5152 logs "staged and delivered" unconditionally. Change to
+   distinguish `staged-only` (no onMeta) vs `staged+delivered` (onMeta fired), for both tools,
+   so a future log-grep can't be misled again.
+
 ## Symptom
 Agents call `send_document`, get `ok: true`, and tell the user "delivered."
 No file card ever appears in Discord. No error is logged anywhere.
