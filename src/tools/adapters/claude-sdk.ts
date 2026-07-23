@@ -10,6 +10,7 @@ import { logger } from '../../utils/logger';
 import { visibleCoreTools, isToolBlockedForSubAgent } from '../registry';
 import { META_TOOL_DEFS, handleSearchTools, handleGetToolSchema, handleCallTool } from '../meta-tools';
 import type { ToolContext } from '../context';
+import type { MetaEvent } from '../../agent/alfred';
 import { isRunSuperseded } from '../../system/run-ownership';
 import { invokeTool } from '../tool-middleware';
 
@@ -24,6 +25,9 @@ export interface NeuroclawMcpOptions {
   /** Threaded from the Claude plane so tool traces attach to their run in the
    *  Traces view (the backbone plane already carries runId on its ToolContext). */
   runId?:                string | null;
+  /** Structured event sink for this turn. Only the live chat path provides one;
+   *  sub-agent / cron / peer hand-offs leave it undefined intentionally. */
+  onMeta?:               (e: MetaEvent) => void | Promise<void>;
 }
 
 function ok(payload: unknown)  { return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] }; }
@@ -72,6 +76,7 @@ export function createNeuroclawMcpServer(opts: NeuroclawMcpOptions = {}) {
     agentId:              opts.agentId   ?? null,
     sessionId:            opts.sessionId ?? null,
     runId:                opts.runId     ?? null,
+    onMeta:               opts.onMeta,
     spawnDepth:           opts.spawnDepth,
     allowedToolOverrides: opts.allowedToolOverrides,
   };

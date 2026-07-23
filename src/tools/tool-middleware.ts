@@ -19,6 +19,7 @@ import { logger } from '../utils/logger';
 import { logToolCall } from '../system/hive-mind';
 import { getAgentById } from '../db';
 import type { ToolContext } from './context';
+import type { MetaEvent } from '../agent/alfred';
 import {
   liteCompressString,
   headroomCompressString,
@@ -44,6 +45,31 @@ const RETRY_JITTER_MS = 5_000;
 
 function delay(ms: number): Promise<void> {
   return new Promise((res) => setTimeout(res, ms));
+}
+
+const ONMETA_TIMEOUT_MS = 1500;
+
+/** Best-effort meta-event emitter. A throwing or stalling onMeta consumer must
+ *  never flip a tool's ok verdict or hang the tool loop. */
+function safeOnMeta(
+  raw: ((e: MetaEvent) => void | Promise<void>) | undefined,
+): ((e: MetaEvent) => Promise<void>) | undefined {
+  if (!raw) return undefined;
+  return async (e: MetaEvent) => {
+    try {
+      await Promise.race([
+        Promise.resolve(raw(e)),
+        new Promise<void>((_, reject) =>
+          setTimeout(() => reject(new Error('onMeta consumer timeout')), ONMETA_TIMEOUT_MS),
+        ),
+      ]);
+    } catch (err) {
+      logger.warn('onMeta emit failed or timed out', {
+        type: e.type,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
 }
 
 // ── Exemption ──────────────────────────────────────────────────────────────
@@ -381,6 +407,10 @@ export async function invokeTool(params: {
   const retrySafe = isRetrySafe(name, category);
   const estCost = estimateCost(name);
   const maxAttempts = MAX_RETRY_ATTEMPTS;
+
+  // R2 hardening: every onMeta consumer runs fire-and-forget with a tight
+  // timeout. A stalled/faulty consumer cannot break the tool or the loop.
+  ctx.onMeta = safeOnMeta(ctx.onMeta);
 
   let lastResult: unknown;
   let lastError: unknown;

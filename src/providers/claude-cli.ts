@@ -5,6 +5,7 @@ import fs from 'fs';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { createNeuroclawMcpServer } from '../mcp/neuroclaw-mcp-server';
+import type { MetaEvent } from '../agent/alfred';
 import { getComposioMcp, parseAgentToolkits } from '../composio/client';
 import { config as appConfig } from '../config';
 import { getAgentById } from '../db';
@@ -79,6 +80,11 @@ export interface ClaudeCliOptions {
    * Carries real usage and cost from the Agent SDK.
    */
   onUsage?:      (usage: ClaudeCliUsage) => void;
+  /**
+   * Structured event sink for this turn. Threaded through to the in-process
+   * NeuroClaw MCP server so tools can emit agent_file / agent_image events.
+   */
+  onMeta?:       (e: MetaEvent) => void | Promise<void>;
   /**
    * When set, point the SDK at an Anthropic-compatible gateway/endpoint (LiteLLM,
    * or a provider's own native endpoint like Kimi/MiniMax) instead of subscription
@@ -404,7 +410,12 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const mcpServers: Record<string, any> = {};
     if (!opts.noMcp && config.mcp.enabled) {
-      mcpServers.neuroclaw = createNeuroclawMcpServer({ agentId: opts.agentId ?? null, sessionId: opts.sessionId ?? null, runId: opts.runId ?? null });
+      mcpServers.neuroclaw = createNeuroclawMcpServer({
+        agentId: opts.agentId ?? null,
+        sessionId: opts.sessionId ?? null,
+        runId: opts.runId ?? null,
+        onMeta: opts.onMeta,
+      });
     }
     // Composio: per-agent identity + optional toolkit allowlist. Both the
     // global API key AND the agent's composio_enabled flag must be set.
