@@ -16,7 +16,7 @@
 // never blocks the stream-open hot path (per A.S.A.G.I's parse-budget review).
 
 import { createHash } from 'crypto';
-import { chunkMarkdown } from '../kb/kb-chunker';
+import { chunkMarkdown, chunkMarkdownV2 } from '../kb/kb-chunker';
 import { embedKbText } from '../kb/kb-embeddings';
 import { getSupabase } from '../db/supabase';
 import { logHive } from './hive-mind';
@@ -25,7 +25,27 @@ import { rerank, rerankEnabled } from './reranker';
 
 const DOC_TABLE = 'doc_chunks';               // resolves against neuroclaw_kb (client schema binding)
 const SEARCH_RPC = 'doc_chunks_search';
+const SEARCH_HYBRID_RPC = 'doc_chunks_search_hybrid';
 const MAX_TOKENS = 8000;                       // matches the CHECK constraint bound
+
+// ── Notebook RAG v2 flags (spec: 2026-07-23-notebook-rag-v2) ─────────────────
+// A single master kill-switch gates EVERY v2 feature. Default OFF → all helpers
+// below return false regardless of the granular flags, so retrieval + ingestion
+// stay byte-identical to v1 until an operator explicitly opts in. Once the master
+// is on, each granular flag enables its own slice independently (spec §9).
+function flagOn(v: string | undefined): boolean { return v === 'true' || v === '1'; }
+
+export function notebooksV2Enabled(): boolean {
+  return flagOn(process.env.DOC_NOTEBOOKS_V2_ENABLED);
+}
+/** Hybrid RRF retrieval (vector + lexical). Requires master + own flag. */
+export function ragHybridEnabled(): boolean {
+  return notebooksV2Enabled() && flagOn(process.env.RAG_HYBRID_ENABLED);
+}
+/** Sentence-aware overlap chunking for NEW docs. Requires master + own flag. */
+export function ragChunkV2Enabled(): boolean {
+  return notebooksV2Enabled() && flagOn(process.env.RAG_CHUNK_V2_ENABLED);
+}
 
 // ── Retrieval tuning (spec: rag-quality-overhaul, Fix 1 + Fix 5) ─────────────
 // Strict cosine floor applied to the FINAL output when rerank is OFF or has
@@ -75,8 +95,14 @@ export async function rerankHits(
  */
 async function rerankOrFloor(query: string, candidates: DocSearchHit[], topK: number): Promise<DocSearchHit[]> {
   if (!rerankEnabled()) {
-    // Candidates were already fetched at the strict floor → behaviour unchanged.
-    return candidates.slice(0, topK);
+    // Apply the strict OUTPUT floor here, preserving RPC order. Under the v1
+    // cosine RPC this is a no-op (rows were already fetched at the floor); under
+    // the hybrid RPC the text arm has NO cosine bound, so a lexical-only hit can
+    // arrive with vec_score~0 — ragCosineScore() reads that cosine and the filter
+    // drops it, keeping the "never relax the floor on the simple path" invariant
+    // (ASAGI review #1). Keyword recall still lives on the rerank-ON path, where a
+    // successful rerank keeps its own ordering above.
+    return candidates.filter(h => ragCosineScore(h) >= OUTPUT_MINSCORE).slice(0, topK);
   }
   const { hits, reranked } = await rerankHits(query, candidates, topK);
   if (reranked) {
@@ -88,7 +114,12 @@ async function rerankOrFloor(query: string, candidates: DocSearchHit[], topK: nu
       topRerankScore: hits[0]?.score ?? null, floor: RERANK_MINSCORE,
     });
   }
-  return candidates.filter(h => h.score >= OUTPUT_MINSCORE).sort((a, b) => b.score - a.score).slice(0, topK);
+  // Fallback ordering + floor. ragCosineScore() reads vec_score when hybrid is on
+  // (score there is an RRF signal, not a cosine) so the strict floor still holds.
+  return candidates
+    .filter(h => ragCosineScore(h) >= OUTPUT_MINSCORE)
+    .sort((a, b) => ragCosineScore(b) - ragCosineScore(a))
+    .slice(0, topK);
 }
 
 export function docRagEnabled(): boolean {
@@ -148,8 +179,18 @@ export async function chunkAndEmbedDocument(input: {
       return { ok: true, chunks: count ?? 0, embedded: 0, skipped: true };
     }
 
-    const chunks = chunkMarkdown(md);
+    // V2 sentence-aware overlap chunking for NEW docs when enabled; else v1.
+    // The idempotency guard above is attachment-level + version-blind by design,
+    // so a given attachment never carries mixed v1/v2 rows (spec §3.2 CLOSED #2).
+    const useV2 = ragChunkV2Enabled();
+    const chunks = useV2 ? chunkMarkdownV2(md) : chunkMarkdown(md);
+    const chunkVersion = useV2 ? 2 : 1;
     if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
+
+    // Only stamp chunk_version when v2 is active. When the master flag is off the
+    // row shape stays byte-identical to v1 — critically, this avoids writing to a
+    // column that may not exist yet if the Stage 0 migration hasn't been applied.
+    const stampVersion = notebooksV2Enabled();
 
     let embedded = 0;
     const rows: Array<Record<string, unknown>> = [];
@@ -157,7 +198,7 @@ export async function chunkAndEmbedDocument(input: {
       const content = chunks[i];
       const vector = await embedKbText(content);   // pinned 1536 / model-guarded; null on failure
       if (!vector) continue;                        // skip un-embeddable chunk; NOT NULL forbids a null row
-      rows.push({
+      const row: Record<string, unknown> = {
         attachment_id: input.attachmentId,
         session_id:    session,
         chunk_index:   i,
@@ -165,7 +206,9 @@ export async function chunkAndEmbedDocument(input: {
         content,
         token_count:   estimateTokens(content),
         embedding:     vector,
-      });
+      };
+      if (stampVersion) row.chunk_version = chunkVersion;
+      rows.push(row);
       embedded++;
     }
 
@@ -185,12 +228,170 @@ export async function chunkAndEmbedDocument(input: {
   }
 }
 
+// ── Admin re-embed (spec §3.2) ───────────────────────────────────────────────
+// Explicit, operator-driven upgrade of an attachment's chunks to V2. This is the
+// ONLY sanctioned path off v1 chunks: we DO NOT lazy-upgrade on query, because the
+// idempotency guard in chunkAndEmbedDocument is attachment-level + version-blind
+// (ASAGI review CLOSED #2). Deletes the attachment's existing chunk rows, then
+// re-chunks with chunkMarkdownV2 and re-embeds. Fails soft.
+
+/** Reconstruct the source markdown for an attachment: prefer the live parsed
+ *  registry copy; fall back to concatenating existing chunk content in order
+ *  (lossy but sufficient to re-chunk when the 24h raw file has expired). */
+async function markdownForReembed(attachmentId: string): Promise<{ md: string; session: string | null }> {
+  let session: string | null = null;
+  try {
+    const { getAttachment } = await import('./attachment-registry');
+    const rec = getAttachment(attachmentId);
+    session = rec?.sessionId ?? null;
+    const live = rec?.parsedContent?.markdown?.trim();
+    if (live) return { md: live, session };
+  } catch { /* registry miss — fall through to chunk reconstruction */ }
+
+  // Paginate — PostgREST caps unbounded selects at 1000 rows; a large doc can
+  // exceed that, and a truncated reconstruction would silently lose its tail.
+  const PAGE = 1000;
+  const rows: Array<{ content: string; session_id: string }> = [];
+  for (let offset = 0; ; offset += PAGE) {
+    const { data } = await getSupabase()
+      .from(DOC_TABLE)
+      .select('content, session_id')
+      .eq('attachment_id', attachmentId)
+      .order('chunk_index', { ascending: true })
+      .range(offset, offset + PAGE - 1);
+    const page = (data as Array<{ content: string; session_id: string }>) ?? [];
+    rows.push(...page);
+    if (page.length < PAGE) break;
+  }
+  if (rows.length && !session) session = rows[0].session_id ?? null;
+  return { md: rows.map(r => r.content).join('\n\n').trim(), session };
+}
+
+/**
+ * Re-embed a single attachment with the V2 chunker (forced, regardless of the
+ * RAG_CHUNK_V2_ENABLED flag — this IS the explicit upgrade). Requires the master
+ * flag on (so the chunk_version column exists). Returns the fresh embed result.
+ */
+export async function reembedAttachment(attachmentId: string): Promise<DocEmbedResult> {
+  try {
+    if (!docRagEnabled()) return { ok: false, chunks: 0, embedded: 0, error: 'doc rag disabled' };
+    if (!notebooksV2Enabled()) return { ok: false, chunks: 0, embedded: 0, error: 'DOC_NOTEBOOKS_V2_ENABLED must be on to re-embed' };
+    if (!attachmentId) return { ok: false, chunks: 0, embedded: 0, error: 'attachmentId required' };
+
+    const { md, session } = await markdownForReembed(attachmentId);
+    if (!md) return { ok: false, chunks: 0, embedded: 0, error: 'no markdown available to re-embed' };
+
+    const sb = getSupabase();
+    // Delete old rows first so chunk_index re-numbers cleanly (V2 yields a
+    // different chunk count than V1).
+    const { error: delErr } = await sb.from(DOC_TABLE).delete().eq('attachment_id', attachmentId);
+    if (delErr) return { ok: false, chunks: 0, embedded: 0, error: `delete failed: ${delErr.message}` };
+
+    const chunks = chunkMarkdownV2(md);
+    if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
+
+    let embedded = 0;
+    const rows: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < chunks.length; i++) {
+      const content = chunks[i];
+      const vector = await embedKbText(content);
+      if (!vector) continue;
+      rows.push({
+        attachment_id: attachmentId,
+        session_id:    session ?? 'orphan',
+        chunk_index:   i,
+        content_hash:  chunkHash(content),
+        content,
+        token_count:   estimateTokens(content),
+        embedding:     vector,
+        chunk_version: 2,
+      });
+      embedded++;
+    }
+    if (!rows.length) return { ok: false, chunks: chunks.length, embedded: 0, error: 'no chunks embedded' };
+
+    const { error } = await sb.from(DOC_TABLE).upsert(rows, { onConflict: 'attachment_id,chunk_index' });
+    if (error) return { ok: false, chunks: chunks.length, embedded: 0, error: error.message };
+
+    logHive('kb_ingested', `doc-rag: RE-embedded ${embedded}/${chunks.length} V2 chunk(s) for attachment ${attachmentId}`,
+            undefined, { attachmentId, chunks: chunks.length, embedded, chunkVersion: 2 });
+    return { ok: true, chunks: chunks.length, embedded };
+  } catch (err) {
+    logger.warn('doc-rag: reembedAttachment failed (non-fatal)', {
+      attachmentId, error: err instanceof Error ? err.message : String(err),
+    });
+    return { ok: false, chunks: 0, embedded: 0, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export interface ReembedAllResult {
+  ok: boolean;
+  attachments: number;   // how many v1 attachments were found
+  upgraded: number;      // successfully re-embedded to v2
+  failed: number;
+  error?: string;
+}
+
+/**
+ * Re-embed EVERY v1 (chunk_version = 1 or NULL) attachment to V2. Bulk, heavy,
+ * and irreversible — double-guarded: master flag AND an explicit RAG_REEMBED_ALL
+ * flag must both be on so it can never run accidentally (spec §3.2 / open Q #2).
+ */
+export async function reembedAllV1Docs(): Promise<ReembedAllResult> {
+  try {
+    if (!docRagEnabled()) return { ok: false, attachments: 0, upgraded: 0, failed: 0, error: 'doc rag disabled' };
+    if (!notebooksV2Enabled()) return { ok: false, attachments: 0, upgraded: 0, failed: 0, error: 'DOC_NOTEBOOKS_V2_ENABLED must be on' };
+    if (!flagOn(process.env.RAG_REEMBED_ALL_ENABLED)) {
+      return { ok: false, attachments: 0, upgraded: 0, failed: 0, error: 'RAG_REEMBED_ALL_ENABLED must be on (destructive bulk op)' };
+    }
+    const sb = getSupabase();
+    // Paginate the scan — PostgREST caps unbounded selects at 1000 rows, so an
+    // unpaged scan would silently skip attachments past the first page and report
+    // a false "re-embedded ALL" success on any real-sized KB.
+    const PAGE = 1000;
+    const v1 = new Set<string>();
+    for (let offset = 0; ; offset += PAGE) {
+      const { data, error } = await sb
+        .from(DOC_TABLE)
+        .select('attachment_id, chunk_version')
+        .order('attachment_id', { ascending: true })
+        .range(offset, offset + PAGE - 1);
+      if (error) return { ok: false, attachments: 0, upgraded: 0, failed: 0, error: error.message };
+      const page = (data as Array<{ attachment_id: string; chunk_version: number | null }>) ?? [];
+      for (const r of page) if ((r.chunk_version ?? 1) < 2) v1.add(r.attachment_id);
+      if (page.length < PAGE) break;
+    }
+    let upgraded = 0, failed = 0;
+    for (const attachmentId of v1) {
+      const r = await reembedAttachment(attachmentId);
+      if (r.ok) upgraded++; else failed++;
+    }
+    logger.info('doc-rag: reembedAllV1Docs complete', { attachments: v1.size, upgraded, failed });
+    return { ok: failed === 0, attachments: v1.size, upgraded, failed };
+  } catch (err) {
+    return { ok: false, attachments: 0, upgraded: 0, failed: 0, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export interface DocSearchHit {
   attachmentId: string;
   chunkIndex:   number;
   content:      string;
   tokenCount:   number;
   score:        number;
+  // Raw cosine from the vector arm. Present ONLY on hybrid-RPC hits — with hybrid
+  // on `score` is an RRF rank signal (~0..0.033), NOT a cosine, so any floor/
+  // fallback logic must read cosine from here instead (spec §3.1 / §10.1).
+  vecScore?:    number;
+}
+
+/**
+ * Cosine-comparable score for floor filtering. With hybrid on, `score` is an RRF
+ * rank signal → read the raw cosine from `vecScore`; otherwise `score` IS cosine.
+ * The single seam every fallback/floor path uses so hybrid never leaks junk.
+ */
+export function ragCosineScore(h: DocSearchHit): number {
+  return ragHybridEnabled() ? (h.vecScore ?? 0) : h.score;
 }
 
 /**
@@ -223,13 +424,23 @@ export async function searchDocument(input: {
     const candidateCount = rerankEnabled() ? Math.max(RERANK_CANDIDATES, topK) : topK;
     const candidateFloor = rerankEnabled() ? CANDIDATE_MINSCORE : (input.minScore ?? OUTPUT_MINSCORE);
 
-    const { data, error } = await getSupabase().rpc(SEARCH_RPC, {
-      q_embedding:  vector,
-      q_attachment: input.attachmentId ?? null,
-      q_session:    input.sessionId ?? null,
-      q_topk:       candidateCount,
-      q_minscore:   candidateFloor,
-    });
+    // Hybrid RRF (vector + lexical) when enabled; else the v1 cosine-KNN RPC.
+    const { data, error } = ragHybridEnabled()
+      ? await getSupabase().rpc(SEARCH_HYBRID_RPC, {
+          q_embedding:  vector,
+          q_text:       q,
+          q_attachment: input.attachmentId ?? null,
+          q_session:    input.sessionId ?? null,
+          q_topk:       candidateCount,
+          q_minscore:   candidateFloor,
+        })
+      : await getSupabase().rpc(SEARCH_RPC, {
+          q_embedding:  vector,
+          q_attachment: input.attachmentId ?? null,
+          q_session:    input.sessionId ?? null,
+          q_topk:       candidateCount,
+          q_minscore:   candidateFloor,
+        });
     if (error) { logger.warn('doc-rag: searchDocument rpc failed', { error: error.message }); return []; }
 
     const candidates = (data as Array<Record<string, unknown>> ?? []).map(r => ({
@@ -238,6 +449,7 @@ export async function searchDocument(input: {
       content:      String(r.content),
       tokenCount:   Number(r.token_count),
       score:        Number(r.score),
+      ...(r.vec_score != null ? { vecScore: Number(r.vec_score) } : {}),
     }));
     return rerankOrFloor(q, candidates, topK);
   } catch (err) {
@@ -249,6 +461,7 @@ export async function searchDocument(input: {
 }
 
 const SEARCH_NOTEBOOK_RPC = 'doc_chunks_search_notebook';
+const SEARCH_NOTEBOOK_HYBRID_RPC = 'doc_chunks_search_notebook_hybrid';
 
 /**
  * Multi-document retrieval: cosine-KNN over ALL chunks belonging to a notebook
@@ -290,12 +503,21 @@ async function notebookVectorFetch(
 ): Promise<DocSearchHit[]> {
   const vector = await embedKbText(query);
   if (!vector) return [];
-  const { data, error } = await getSupabase().rpc(SEARCH_NOTEBOOK_RPC, {
-    q_embedding:   vector,
-    q_notebook_id: notebookId,
-    q_topk:        limit,
-    q_minscore:    minScore,
-  });
+  // Hybrid RRF over the notebook's chunks when enabled; else v1 cosine-KNN.
+  const { data, error } = ragHybridEnabled()
+    ? await getSupabase().rpc(SEARCH_NOTEBOOK_HYBRID_RPC, {
+        q_embedding:   vector,
+        q_text:        query,
+        q_notebook_id: notebookId,
+        q_topk:        limit,
+        q_minscore:    minScore,
+      })
+    : await getSupabase().rpc(SEARCH_NOTEBOOK_RPC, {
+        q_embedding:   vector,
+        q_notebook_id: notebookId,
+        q_topk:        limit,
+        q_minscore:    minScore,
+      });
   if (error) { logger.warn('doc-rag: notebookVectorFetch rpc failed', { error: error.message }); return []; }
   return (data as Array<Record<string, unknown>> ?? []).map(r => ({
     attachmentId: String(r.attachment_id),
@@ -303,6 +525,7 @@ async function notebookVectorFetch(
     content:      String(r.content),
     tokenCount:   Number(r.token_count),
     score:        Number(r.score),
+    ...(r.vec_score != null ? { vecScore: Number(r.vec_score) } : {}),
   }));
 }
 

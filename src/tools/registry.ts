@@ -289,12 +289,34 @@ async function nbStatus(_args: unknown, ctx: ToolContext) {
   return { ok: true, active: nb ? { id: nb.id, title: nb.title } : null };
 }
 async function nbAddSource(args: { notebook_id?: string; source: string }, ctx: ToolContext) {
-  const { addNotebookSource, resolveNotebookId } = await import('../system/doc-notebooks');
+  const { addNotebookSource, resolveNotebookId, notebookAsyncIngestEnabled, enqueueNotebookIngest } = await import('../system/doc-notebooks');
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
+  // Async mode: return a job handle immediately; the worker drains the queue and
+  // the caller polls notebook_ingest_status. Sync mode: byte-identical prior shape.
+  if (notebookAsyncIngestEnabled()) {
+    const j = enqueueNotebookIngest({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null });
+    if (!j.ok) return { ok: false, error: j.error ?? 'enqueue failed' };
+    return { ok: true, job_id: j.jobId, status: 'pending' };
+  }
   const r = await addNotebookSource({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'add source failed' };
+  // Sync-mode shape stays byte-identical to v1 (spec §11) — callers detect async
+  // mode by the presence of `job_id`, not a status field.
   return { ok: true, source: { notebook_id: nbId, attachment_id: r.data.attachment_id, source_title: r.data.source_title, source_kind: r.data.source_kind }, embedded: r.data.embedded };
+}
+async function nbIngestStatus(args: { job_id: string }, _ctx: ToolContext) {
+  const { getNotebookIngestJob } = await import('../system/doc-notebooks');
+  const job = getNotebookIngestJob(args.job_id);
+  if (!job) return { ok: false, error: `no ingest job "${args.job_id}"` };
+  return {
+    ok: true,
+    job: {
+      job_id: job.id, notebook_id: job.notebook_id, status: job.status,
+      progress: job.progress, error: job.error, attachment_id: job.attachment_id,
+      created_at: job.created_at, updated_at: job.updated_at,
+    },
+  };
 }
 async function nbSourceList(args: { notebook_id?: string }, ctx: ToolContext) {
   const { listNotebookSources, resolveNotebookId } = await import('../system/doc-notebooks');
@@ -5041,9 +5063,10 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_list', description: 'List all notebooks with their source counts. Returns { ok, notebooks }.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
   { name: 'notebook_use', description: 'Set the active notebook for this conversation so later notebook tools can omit notebook_id. Returns { ok, notebook }.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
   { name: 'notebook_status', description: 'Show the active notebook for this conversation. Returns { ok, active }.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
-  { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Returns { ok, source, embedded }.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
+  { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  { name: 'notebook_ingest_status', description: 'Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id.', schema: S.notebookIngestStatusSchema, shape: S.notebookIngestStatusShape, gate: gateNotebooks, handler: nbIngestStatus },
   // notebooklm_* aliases (same handlers) — drop-in for the MCP contract.
   { name: 'notebooklm_create', description: 'Alias of notebook_create.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
   { name: 'notebooklm_list', description: 'Alias of notebook_list.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },

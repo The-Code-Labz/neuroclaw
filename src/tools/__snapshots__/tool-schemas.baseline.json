@@ -2575,6 +2575,20 @@
     ],
     "additionalProperties": false
   },
+  "notebook_ingest_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "job_id": {
+        "type": "string",
+        "description": "The job_id returned by notebook_add_source when async ingestion is enabled."
+      }
+    },
+    "required": [
+      "job_id"
+    ],
+    "additionalProperties": false
+  },
   "notebook_list": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

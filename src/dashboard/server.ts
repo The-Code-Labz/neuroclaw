@@ -38,6 +38,7 @@ import { startLogAnalyzer } from '../system/log-analyzer';
 import { startTaskHealthMonitor } from '../system/task-health';
 import { startCronScheduler } from '../system/cron-scheduler';
 import { startJobWorker } from '../system/job-worker';
+import { startNotebookIngestWorker } from '../system/notebook-ingest-worker';
 import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy, warnMemoryConfigInert } from '../kb/kb-embeddings';
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
@@ -722,6 +723,9 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     if (reviews > 0) logger.info(`startup: re-fired holdout verdict for ${reviews} stranded 'review' task(s)`);
   }).catch((err: unknown) => logger.warn('startup: review recovery failed', { err: (err as Error).message }));
   startJobWorker();
+  // Notebook async-ingestion worker (spec: notebook-rag-v2 §4.4). Idles unless
+  // NOTEBOOK_ASYNC_INGEST_ENABLED (+ master flag) is on — safe to always start.
+  startNotebookIngestWorker();
   startTaskWatchdog();
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
   // sessions can discover NeuroClaw tools.

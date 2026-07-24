@@ -113,6 +113,7 @@ import {
 import {
   docNotebooksEnabled, listNotebooks, createNotebook, deleteNotebook,
   listNotebookSources, addNotebookSource, askNotebook,
+  notebookAsyncIngestEnabled, enqueueNotebookIngest, listNotebookIngestJobs,
 } from '../system/doc-notebooks';
 import {
   listNotes as listAgentNotes, getNote as getAgentNote,
@@ -2846,8 +2847,23 @@ except Exception as e:
     try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
     const source = String(b.source ?? '').trim();
     if (!source) return c.json({ ok: false, error: 'source (attachment_id or URL) required' }, 400);
+    // Async mode → enqueue + return a job handle; the UI polls /ingest-jobs.
+    if (notebookAsyncIngestEnabled()) {
+      const j = enqueueNotebookIngest({ notebookId: c.req.param('id'), source, sessionId: NB_SESSION });
+      return c.json(j.ok ? { ok: true, job_id: j.jobId, status: 'pending' } : { ok: false, error: j.error }, j.ok ? 200 : 400);
+    }
     const r = await addNotebookSource({ notebookId: c.req.param('id'), source, sessionId: NB_SESSION });
     return c.json(r.ok ? { ok: true, source: r.data } : { ok: false, error: r.error }, r.ok ? 200 : 400);
+  });
+
+  // Async ingestion job status for a notebook (spec: notebook-rag-v2 §4.4).
+  app.get('/api/notebooks/:id/ingest-jobs', (c) => {
+    if (!docNotebooksEnabled()) return c.json({ ok: true, enabled: false, items: [] });
+    const items = listNotebookIngestJobs(c.req.param('id')).map(j => ({
+      job_id: j.id, source: j.source, status: j.status, progress: j.progress,
+      error: j.error, attachment_id: j.attachment_id, created_at: j.created_at, updated_at: j.updated_at,
+    }));
+    return c.json({ ok: true, enabled: notebookAsyncIngestEnabled(), items });
   });
 
   // Upload one or more document files directly into a notebook (the core

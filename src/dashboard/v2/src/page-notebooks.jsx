@@ -25,9 +25,12 @@ const Notebooks = () => {
   const [srcInput, setSrcInput] = React.useState('');
   const [question, setQuestion] = React.useState('');
   const [answer, setAnswer]     = React.useState(null);
+  const [jobs, setJobs]         = React.useState([]);   // async ingestion jobs (v2)
   const fileRef = React.useRef(null);
 
   const flash = (text, ok = true) => { setMsg({ text, ok }); setTimeout(() => setMsg(null), 6000); };
+
+  const TERMINAL = ['done', 'failed'];
 
   const load = React.useCallback(async () => {
     const r = await nbRaw('/api/notebooks', 'GET');
@@ -42,8 +45,29 @@ const Notebooks = () => {
     setSources(Array.isArray(r.items) ? r.items : []);
   }, []);
 
+  const loadJobs = React.useCallback(async (id) => {
+    if (!id) { setJobs([]); return; }
+    const r = await nbRaw(`/api/notebooks/${id}/ingest-jobs`, 'GET');
+    setJobs(Array.isArray(r.items) ? r.items : []);
+  }, []);
+
   React.useEffect(() => { load(); }, [load]);
-  React.useEffect(() => { loadSources(active); setAnswer(null); setQuestion(''); }, [active, loadSources]);
+  React.useEffect(() => { loadSources(active); loadJobs(active); setAnswer(null); setQuestion(''); }, [active, loadSources, loadJobs]);
+
+  // Poll ingestion jobs every 2s while any job is still running. When a job flips
+  // terminal, refresh the source list so newly-embedded docs appear.
+  React.useEffect(() => {
+    if (!active) return;
+    const pending = jobs.some(j => !TERMINAL.includes(j.status));
+    if (!pending) return;
+    const t = setInterval(async () => {
+      const r = await nbRaw(`/api/notebooks/${active}/ingest-jobs`, 'GET');
+      const items = Array.isArray(r.items) ? r.items : [];
+      setJobs(items);
+      if (!items.some(j => !TERMINAL.includes(j.status))) { loadSources(active); load(); }
+    }, 2000);
+    return () => clearInterval(t);
+  }, [active, jobs, loadSources, load]);
 
   const activeNb = notebooks.find(n => n.id === active);
 
@@ -69,7 +93,8 @@ const Notebooks = () => {
     setBusy('addsrc');
     const r = await nbRaw(`/api/notebooks/${active}/sources`, 'POST', { source });
     setBusy('');
-    if (r.ok) { setSrcInput(''); flash(`Added source (${r.source?.embedded?.chunks ?? 0} chunks embedded)`); loadSources(active); load(); }
+    if (r.ok && r.job_id) { setSrcInput(''); flash('Queued ingestion — tracking progress…'); loadJobs(active); }
+    else if (r.ok) { setSrcInput(''); flash(`Added source (${r.source?.embedded?.chunks ?? 0} chunks embedded)`); loadSources(active); load(); }
     else flash(r.error || 'add failed', false);
   };
 
@@ -180,6 +205,28 @@ const Notebooks = () => {
                       ))}
                     </div>}
               </div>
+
+              {/* Async ingestion progress (v2 — only shows when jobs exist) */}
+              {jobs.filter(j => j.status !== 'done').length > 0 && (
+                <div className="mem-panel" style={{ marginBottom: 12 }}>
+                  <div className="label-tiny" style={{ marginBottom: 8 }}>Ingestion</div>
+                  <div style={{ display: 'grid', gap: 8 }}>
+                    {jobs.filter(j => j.status !== 'done').map(j => (
+                      <div key={j.job_id} className="mono" style={{ fontSize: 11 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginBottom: 3 }}>
+                          <span style={{ color: 'var(--text-soft)', wordBreak: 'break-word', flex: 1 }}>{j.source}</span>
+                          <span className={`tag ${j.status === 'failed' ? 'red' : 'blue'}`} style={{ fontSize: 8 }}>{j.status}</span>
+                        </div>
+                        {j.status !== 'failed'
+                          ? <div style={{ height: 4, background: 'var(--line-soft)', borderRadius: 2, overflow: 'hidden' }}>
+                              <div style={{ height: '100%', width: `${j.progress || 0}%`, background: 'var(--accent-2)', transition: 'width .4s' }} />
+                            </div>
+                          : <div style={{ color: 'var(--danger)', fontSize: 10 }}>{j.error || 'failed'}</div>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* Ask */}
               <div className="mem-panel">

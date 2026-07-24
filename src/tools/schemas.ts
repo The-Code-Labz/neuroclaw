@@ -730,6 +730,13 @@ export const notebookAskShape = {
 };
 export const notebookAskSchema = z.object(notebookAskShape);
 
+// Async ingestion status poll (spec: notebook-rag-v2 §4.4). Only meaningful when
+// notebook_add_source ran in async mode (returned a job_id).
+export const notebookIngestStatusShape = {
+  job_id: z.string().describe('The job_id returned by notebook_add_source when async ingestion is enabled.'),
+};
+export const notebookIngestStatusSchema = z.object(notebookIngestStatusShape);
+
 // ── SSH machine connections (spec: ssh-machine-connections) ────────────────
 export const sshRunShape = {
   machine: z.string().describe('Registered machine name or id (from the Connect → Machines tab).'),

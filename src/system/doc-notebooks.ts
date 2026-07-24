@@ -23,10 +23,14 @@
 
 import { randomUUID } from 'crypto';
 import { getSupabase } from '../db/supabase';
-import { getActiveNotebook, setActiveNotebook } from '../db';
+import {
+  getActiveNotebook, setActiveNotebook,
+  createIngestJob, getIngestJob, listIngestJobsForNotebook, type IngestJobRow,
+} from '../db';
+import { notebooksV2Enabled } from './doc-rag';
 import { getAttachment, parseAttachment, registerAttachment } from './attachment-registry';
 import {
-  chunkAndEmbedDocument, retrieveNotebookCandidates, rerankHits, type DocSearchHit,
+  chunkAndEmbedDocument, retrieveNotebookCandidates, rerankHits, ragCosineScore, type DocSearchHit,
   RAG_CANDIDATE_MINSCORE, RAG_RERANK_CANDIDATE_COUNT, RAG_OUTPUT_MINSCORE, RAG_RERANK_MINSCORE,
 } from './doc-rag';
 import { rerankEnabled } from './reranker';
@@ -52,6 +56,38 @@ export function docNotebooksEnabled(): boolean {
   // Mirrors docRagEnabled()/docArchiveEnabled(). Independent flag, but notebooks
   // are meaningless unless docs are actually parsed+embedded (DOC_ARCHIVE/RAG).
   return process.env.DOC_NOTEBOOKS_ENABLED === 'true' || process.env.DOC_NOTEBOOKS_ENABLED === '1';
+}
+
+/** Async ingestion (spec §4.4): job handle returned immediately, worker drains
+ *  the queue. Gated by the v2 master flag + own flag → off by default, so
+ *  addNotebookSource stays synchronous and byte-identical until opted in. */
+export function notebookAsyncIngestEnabled(): boolean {
+  return notebooksV2Enabled()
+    && (process.env.NOTEBOOK_ASYNC_INGEST_ENABLED === 'true' || process.env.NOTEBOOK_ASYNC_INGEST_ENABLED === '1');
+}
+
+/** Enqueue an async ingestion job; the worker picks it up. Returns the job id. */
+export function enqueueNotebookIngest(input: {
+  notebookId: string; source: string; sessionId: string | null;
+}): { ok: boolean; jobId?: string; error?: string } {
+  try {
+    if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
+    const source = (input.source ?? '').trim();
+    if (!source) return { ok: false, error: 'source required (attachment_id or URL)' };
+    const jobId = randomUUID();
+    createIngestJob({ id: jobId, notebookId: input.notebookId, sessionId: input.sessionId, source });
+    return { ok: true, jobId };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Job status for the notebook_ingest_status tool + REST poll. */
+export function getNotebookIngestJob(jobId: string): IngestJobRow | null {
+  return getIngestJob(jobId);
+}
+export function listNotebookIngestJobs(notebookId: string): IngestJobRow[] {
+  return listIngestJobsForNotebook(notebookId);
 }
 
 export interface NotebookRow {
@@ -180,6 +216,9 @@ export async function addNotebookSource(input: {
   source: string;
   sessionId: string | null;
   agentId?: string | null;
+  // Optional progress sink — the async worker passes this to surface stage +
+  // percent into the ingest-job row. Sync callers omit it (no behaviour change).
+  onProgress?: (stage: 'fetching' | 'parsing' | 'embedding', progress: number) => void;
 }): Promise<Result<{ attachment_id: string; source_title: string | null; source_kind: string; embedded: { chunks: number; embedded: number } }>> {
   try {
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
@@ -196,6 +235,7 @@ export async function addNotebookSource(input: {
       if (/youtube\.com|youtu\.be/i.test(raw)) {
         return { ok: false, error: 'YouTube URLs are not parsable in v1 — extract a transcript to a .txt attachment first, then add that.' };
       }
+      input.onProgress?.('fetching', 15);
       const fetched = await fetchUrlSource(raw);
       if (!fetched.ok || !fetched.data) return { ok: false, error: fetched.error ?? 'url fetch failed' };
       const reg = registerAttachment({
@@ -219,6 +259,7 @@ export async function addNotebookSource(input: {
     }
 
     // Ensure parsed markdown exists.
+    input.onProgress?.('parsing', 45);
     const parsed = await parseAttachment(attachmentId);
     if (parsed !== 'ok') {
       const rec = getAttachment(attachmentId);
@@ -229,6 +270,7 @@ export async function addNotebookSource(input: {
     const title = rec?.parsedContent?.title || rec?.name || null;
 
     // Ensure chunks exist — explicit + idempotent (ASAGI §5.1).
+    input.onProgress?.('embedding', 70);
     const embed = await chunkAndEmbedDocument({
       attachmentId, sessionId: input.sessionId, markdown, agentId: input.agentId,
     });
@@ -325,7 +367,9 @@ export async function askNotebook(input: {
     let ranked: DocSearchHit[];
     if (rerankEnabled()) {
       const r = await rerankHits(question, pool, pool.length);
-      const cosineFallback = () => pool.filter(h => h.score >= RAG_OUTPUT_MINSCORE).sort((a, b) => b.score - a.score);
+      // ragCosineScore() reads vec_score under hybrid (where `score` is an RRF rank
+      // signal, not a cosine), so the strict output floor still holds either way.
+      const cosineFallback = () => pool.filter(h => ragCosineScore(h) >= RAG_OUTPUT_MINSCORE).sort((a, b) => ragCosineScore(b) - ragCosineScore(a));
       // Trust rerank ordering only when the top hit clears the relevance floor;
       // an all-negative pool (docs can't answer the question) falls back to cosine
       // rather than surfacing a confidently-wrong "least-bad" chunk (A/B Q3).

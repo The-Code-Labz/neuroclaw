@@ -1299,6 +1299,29 @@ function runMigrations(database: Database.Database): void {
      updated_at   TEXT NOT NULL
    )`,
 
+  // spec: notebook-rag-v2 §4.4 — async notebook ingestion jobs. A dedicated
+  // state machine + its own lightweight poll loop (NOT job_queue — that has a
+  // hard SQL CHECK on `type` and would need a table rebuild for a new kind).
+  // GLOBAL like notebooks; source may be an attachment_id or an https URL.
+  `CREATE TABLE IF NOT EXISTS doc_notebook_ingest_jobs (
+     id            TEXT PRIMARY KEY,
+     notebook_id   TEXT NOT NULL,
+     session_id    TEXT,
+     source        TEXT NOT NULL,
+     status        TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending','fetching','parsing','embedding','summarizing','done','failed')),
+     error         TEXT,
+     progress      INTEGER DEFAULT 0,
+     attachment_id TEXT,
+     claimed_at    TEXT,
+     created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+     updated_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+   )`,
+  `CREATE INDEX IF NOT EXISTS doc_notebook_ingest_jobs_notebook_idx
+     ON doc_notebook_ingest_jobs (notebook_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS doc_notebook_ingest_jobs_status_idx
+     ON doc_notebook_ingest_jobs (status, created_at)`,
+
   // Studio Phase 1 — server-side spend circuit breaker state.
   // These tables are enforcement state, NOT a parallel meter; actual provider
   // spend continues to flow through model_spend / src/infra/*-usage.ts.
@@ -3381,6 +3404,84 @@ export function getActiveNotebook(sessionId: string): string | null {
 export function clearActiveNotebook(sessionId: string): void {
   if (!sessionId) return;
   getDb().prepare('DELETE FROM doc_notebook_context WHERE session_id = ?').run(sessionId);
+}
+
+// ── Notebook async-ingestion jobs (spec: notebook-rag-v2 §4.4) ─────────────
+// Dedicated state machine drained by notebook-ingest-worker's poll loop.
+export type IngestJobStatus = 'pending' | 'fetching' | 'parsing' | 'embedding' | 'summarizing' | 'done' | 'failed';
+
+export interface IngestJobRow {
+  id: string;
+  notebook_id: string;
+  session_id: string | null;
+  source: string;
+  status: IngestJobStatus;
+  error: string | null;
+  progress: number;
+  attachment_id: string | null;
+  claimed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export function createIngestJob(input: {
+  id: string; notebookId: string; sessionId: string | null; source: string;
+}): void {
+  getDb().prepare(
+    `INSERT INTO doc_notebook_ingest_jobs (id, notebook_id, session_id, source, status, progress)
+       VALUES (?, ?, ?, ?, 'pending', 0)`,
+  ).run(input.id, input.notebookId, input.sessionId, input.source);
+}
+
+export function getIngestJob(id: string): IngestJobRow | null {
+  return (getDb().prepare('SELECT * FROM doc_notebook_ingest_jobs WHERE id = ?').get(id) as IngestJobRow | undefined) ?? null;
+}
+
+export function listIngestJobsForNotebook(notebookId: string, limit = 50): IngestJobRow[] {
+  return getDb().prepare(
+    'SELECT * FROM doc_notebook_ingest_jobs WHERE notebook_id = ? ORDER BY created_at DESC LIMIT ?',
+  ).all(notebookId, limit) as IngestJobRow[];
+}
+
+/** Atomically claim the oldest pending job (stamps claimed_at + status=fetching). */
+export function claimNextIngestJob(): IngestJobRow | null {
+  const db = getDb();
+  const now = new Date().toISOString();
+  const claim = db.transaction((): IngestJobRow | null => {
+    const row = db.prepare(
+      `SELECT * FROM doc_notebook_ingest_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1`,
+    ).get() as IngestJobRow | undefined;
+    if (!row) return null;
+    db.prepare(
+      `UPDATE doc_notebook_ingest_jobs SET status = 'fetching', claimed_at = ?, updated_at = ? WHERE id = ?`,
+    ).run(now, now, row.id);
+    return { ...row, status: 'fetching', claimed_at: now, updated_at: now };
+  });
+  return claim();
+}
+
+export function updateIngestJob(id: string, patch: {
+  status?: IngestJobStatus; progress?: number; error?: string | null; attachment_id?: string | null;
+}): void {
+  const sets: string[] = ['updated_at = ?'];
+  const vals: unknown[] = [new Date().toISOString()];
+  if (patch.status !== undefined)        { sets.push('status = ?');        vals.push(patch.status); }
+  if (patch.progress !== undefined)      { sets.push('progress = ?');      vals.push(patch.progress); }
+  if (patch.error !== undefined)         { sets.push('error = ?');         vals.push(patch.error); }
+  if (patch.attachment_id !== undefined) { sets.push('attachment_id = ?'); vals.push(patch.attachment_id); }
+  vals.push(id);
+  getDb().prepare(`UPDATE doc_notebook_ingest_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+}
+
+/** Recover jobs claimed but stranded (worker died mid-run) back to pending. */
+export function recoverStaleIngestJobs(maxAgeMs = 10 * 60 * 1000): number {
+  const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+  const r = getDb().prepare(
+    `UPDATE doc_notebook_ingest_jobs
+       SET status = 'pending', claimed_at = NULL, updated_at = ?
+     WHERE status NOT IN ('done','failed','pending') AND claimed_at IS NOT NULL AND claimed_at < ?`,
+  ).run(new Date().toISOString(), cutoff);
+  return r.changes;
 }
 
 /**
