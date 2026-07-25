@@ -46,7 +46,19 @@ async function main(): Promise<void> {
 
   const auth = getAnthropicAuthStatus();
   fmt('Anthropic auth resolved', auth.source + (auth.subscriptionType ? ` (${auth.subscriptionType})` : ''));
-  if (auth.expired) fmt('OAuth token', 'EXPIRED — run `claude` to refresh', 'red');
+  if (auth.source === 'cli_oauth') {
+    if (auth.expired) {
+      // Refresh token itself is dead — this is a real logout requiring a human re-login.
+      fmt('OAuth token', 'EXPIRED — run `claude auth login` to re-authenticate', 'red');
+    } else if (auth.daysUntilReauth != null) {
+      // Healthy. The 8h access token auto-refreshes; only the ~28d refresh token needs a human.
+      const days = auth.daysUntilReauth;
+      const label = auth.accessTokenStale
+        ? `healthy (access token refreshing) — re-login in ${days}d`
+        : `healthy — re-login required in ${days}d`;
+      fmt('OAuth token', label, days <= 7 ? 'yellow' : 'green');
+    }
+  }
 
   console.log('');
 
