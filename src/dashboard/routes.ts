@@ -1526,7 +1526,6 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Studio Music/Audio generation ──────────────────────────────────────────
   const STATIC_FAL_AUDIO_MODELS = [
     'cassetteai/music-generator',
-    'fal-ai/minimax-music',
     'fal-ai/stable-audio-25/text-to-audio',
     'fal-ai/lyria2',
     'fal-ai/diffrhythm',
@@ -1548,7 +1547,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     supportsLyrics:  boolean;
   }
   const STUDIO_AUDIO_PROVIDERS: StudioAudioProviderMeta[] = [
-    { id: 'fal_audio', label: 'fal.ai', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/diffrhythm) · ~15-90s. ⚠️ fal-ai/minimax-music requires a reference audio clip we can\'t supply — unusable, avoid. Live-verified 2026-07-23.', supportsLyrics: true },
+    { id: 'fal_audio', label: 'fal.ai', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/diffrhythm) · ~15-90s. Live-verified 2026-07-26.', supportsLyrics: true },
     { id: 'kie_audio', label: 'KIE AI', models: STATIC_KIE_AUDIO_MODELS, defaultModel: config.kie.audioModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · Suno-style songs · ~30-120s. Model ids pending live verification.', supportsLyrics: true },
   ];
   const STUDIO_AUDIO_PROVIDER_IDS = new Set(STUDIO_AUDIO_PROVIDERS.map(p => p.id));

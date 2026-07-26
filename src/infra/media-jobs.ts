@@ -160,7 +160,7 @@ export async function runMediaJob(
       // the poll body carries the result. KIE: resultUrl===statusUrl (redundant,
       // harmless). fal: COMPLETED status has no result; needs this second GET.
       const rr = await fetchJson(resultUrl, { method: 'GET', headers: { 'Authorization': auth }, signal: opts.signal });
-      if (!rr.ok && rr.status !== 200) throw new Error(`[${adapter.provider}] result fetch failed (${rr.status}): ${rr.text.slice(0, 300)}`);
+      if (!rr.ok && rr.status !== 200) throw new Error(`[${adapter.provider}] result fetch failed (${rr.status}): ${adapter.errorMsg(rr.body) || rr.text.slice(0, 300)}`);
       const urls = adapter.extractUrls(rr.body ?? {}, kind);
       if (!urls.length) throw new Error(`[${adapter.provider}] job succeeded but returned no result URLs: ${JSON.stringify(rr.body).slice(0, 300)}`);
       const items = await Promise.all(urls.map(u => downloadBytes(u, kind)));
