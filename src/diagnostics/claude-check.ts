@@ -48,8 +48,16 @@ async function main(): Promise<void> {
   fmt('Anthropic auth resolved', auth.source + (auth.subscriptionType ? ` (${auth.subscriptionType})` : ''));
   if (auth.source === 'cli_oauth') {
     if (auth.expired) {
-      // Refresh token itself is dead — this is a real logout requiring a human re-login.
-      fmt('OAuth token', 'EXPIRED — run `claude auth login` to re-authenticate', 'red');
+      // Refresh token itself is dead. Severity depends on whether the long-lived
+      // fallback is armed: agents keep running off CLAUDE_CODE_OAUTH_TOKEN, so this
+      // degrades from an outage to a "restore your interactive session" chore.
+      fmt(
+        'OAuth token',
+        auth.fallbackTokenPresent
+          ? 'expired — agents running on long-lived fallback token; `claude auth login` restores full-scope/interactive auth'
+          : 'EXPIRED — run `claude auth login` to re-authenticate',
+        auth.fallbackTokenPresent ? 'yellow' : 'red',
+      );
     } else if (auth.daysUntilReauth != null) {
       // Healthy. The 8h access token auto-refreshes; only the ~28d refresh token needs a human.
       const days = auth.daysUntilReauth;
@@ -59,6 +67,15 @@ async function main(): Promise<void> {
       fmt('OAuth token', label, days <= 7 ? 'yellow' : 'green');
     }
   }
+  // Show the safety net BEFORE it is needed — an unarmed fallback is the difference
+  // between "agents keep working through the logout" and a hard outage.
+  fmt(
+    'Long-lived fallback',
+    auth.fallbackTokenPresent
+      ? 'armed (CLAUDE_CODE_OAUTH_TOKEN) — agents survive the ~28d logout'
+      : 'not set — agents WILL stop at the ~28d logout (see docs: claude setup-token)',
+    auth.fallbackTokenPresent ? 'green' : 'yellow',
+  );
 
   console.log('');
 

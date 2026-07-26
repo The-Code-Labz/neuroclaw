@@ -30,6 +30,15 @@ export interface AnthropicAuthStatus {
   accessTokenStale?: boolean;             // 8h token past due; CLI auto-refreshes — informational, NOT a logout
   daysUntilReauth?:  number | null;      // whole days until the refresh token expires (null if unknown)
   scopes?:           string[];            // OAuth scopes granted to the CLI credential
+  /**
+   * A long-lived (1-year) CLAUDE_CODE_OAUTH_TOKEN is present in the environment.
+   * Verified 2026-07-26: healthy credentials take precedence, and the CLI only falls
+   * through to this token once ~/.claude/.credentials.json can no longer refresh — so
+   * this is a durability fallback, not an override. Reported so an operator can see the
+   * safety net is armed BEFORE the monthly logout, and so silently-running-on-fallback
+   * (which would end in a far worse surprise a year later) is visible, not invisible.
+   */
+  fallbackTokenPresent?: boolean;
 }
 
 /**
@@ -80,17 +89,21 @@ function readCliCredentials(): CliCredentials['claudeAiOauth'] | null {
 }
 
 export function resolveAuth(): { token: string; status: AnthropicAuthStatus } {
+  // Read the env here rather than inside computeCliAuthStatus so that function stays
+  // pure and unit-testable with synthetic credential blobs.
+  const fallbackTokenPresent = !!process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+
   if (config.anthropic.apiKey) {
-    return { token: config.anthropic.apiKey, status: { source: 'api_key' } };
+    return { token: config.anthropic.apiKey, status: { source: 'api_key', fallbackTokenPresent } };
   }
   const cliCreds = readCliCredentials();
   if (cliCreds?.accessToken) {
     return {
       token:  cliCreds.accessToken,
-      status: computeCliAuthStatus(cliCreds),
+      status: { ...computeCliAuthStatus(cliCreds), fallbackTokenPresent },
     };
   }
-  return { token: '', status: { source: 'none' } };
+  return { token: '', status: { source: 'none', fallbackTokenPresent } };
 }
 
 export function getAnthropicAuthStatus(): AnthropicAuthStatus {

@@ -141,6 +141,17 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   { brokerNames: ['SHARED_VOIDAI_BG_KEY',            'NEUROCLAW_VOIDAI_BG_KEY'],            envVar: 'VOIDAI_BG_API_KEY' },
   { brokerNames: ['SHARED_SKILL_FORGE_API_KEY',     'NEUROCLAW_SKILL_FORGE_API_KEY'],     envVar: 'SKILL_FORGE_API_KEY' },
   { brokerNames: ['SHARED_ANTHROPIC_API_KEY',        'NEUROCLAW_ANTHROPIC_API_KEY'],        envVar: 'ANTHROPIC_API_KEY' },
+  // Long-lived (1-year) Claude Code OAuth token from `claude setup-token`. This is a
+  // DURABILITY FALLBACK for the ~28-day subscription logout, not an override:
+  // verified 2026-07-26 that a healthy ~/.claude/.credentials.json takes precedence
+  // (a deliberately bogus token here was ignored and the call still succeeded), while
+  // an EXPIRED credentials file falls through to this token cleanly ("FALLBACK_OK").
+  // So agents keep running across the monthly logout with zero change to normal
+  // operation. Scope is user:inference only — proven sufficient for claude-interactive's
+  // --mcp-config / --session-id / --resume (all local), see spec 2026-07-24 Q1 gate.
+  // SECURITY: scrubbed from every non-Claude child env (exec-tools, skill-runner,
+  // mcpSpawner, broker /exec, codex) — a 1-year credential must not reach a shell.
+  { brokerNames: ['SHARED_CLAUDE_CODE_OAUTH_TOKEN',  'NEUROCLAW_CLAUDE_CODE_OAUTH_TOKEN'],  envVar: 'CLAUDE_CODE_OAUTH_TOKEN' },
   { brokerNames: ['SHARED_OPENROUTER_API_KEY',       'NEUROCLAW_OPENROUTER_API_KEY'],       envVar: 'OPENROUTER_API_KEY' },
   { brokerNames: ['SHARED_VENICE_API_KEY',           'NEUROCLAW_VENICE_API_KEY'],           envVar: 'VENICE_API_KEY' },
   { brokerNames: ['SHARED_VENICE_SESSION_TOKEN',     'NEUROCLAW_VENICE_SESSION_TOKEN'],     envVar: 'VENICE_SESSION_TOKEN' },

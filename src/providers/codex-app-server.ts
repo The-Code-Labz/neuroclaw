@@ -513,6 +513,9 @@ function startEvictionScheduler(): void {
 function buildChildEnv(): Record<string, string | undefined> {
   const env = { ...process.env };
   delete env.OPENAI_API_KEY;
+  // Least privilege: the 1-year Claude OAuth fallback token is for the Claude CLI
+  // only — never hand an Anthropic credential to a different vendor's binary.
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
   return env;
 }
 

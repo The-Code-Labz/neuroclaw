@@ -20,6 +20,10 @@ import { isMainCheckout, maybeInjectGitShim, stampGitAttribution } from './nc-gi
 
 const SCRUB_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
+  // 1-YEAR Claude OAuth fallback token. Higher value than an 8h credential, so it
+  // must never be readable from an agent shell (`echo $CLAUDE_CODE_OAUTH_TOKEN`).
+  // Only the claude-cli / claude-interactive child envs are allowed to carry it.
+  'CLAUDE_CODE_OAUTH_TOKEN',
   'VOIDAI_API_KEY',
   'LANGFUSE_SECRET_KEY',
   'LANGFUSE_PUBLIC_KEY',

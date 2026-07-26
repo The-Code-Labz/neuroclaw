@@ -19,6 +19,8 @@ import { checkFsBoundary } from './exec-tools';
 
 const SCRUB_ENV_KEYS = [
   'ANTHROPIC_API_KEY',
+  // 1-year Claude OAuth fallback token — skill scripts must not be able to read it.
+  'CLAUDE_CODE_OAUTH_TOKEN',
   'VOIDAI_API_KEY',
   'LANGFUSE_SECRET_KEY',
   'LANGFUSE_PUBLIC_KEY',

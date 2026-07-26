@@ -100,10 +100,23 @@ export async function exec(opts: ExecOpts): Promise<ExecResult> {
     env[name] = v;
   }
 
+  // Scrub ambient high-value credentials before handing the shell the parent env.
+  // Mirrors BROKER_EXEC_SCRUB_KEYS in routes/agent.ts, which this path had drifted
+  // from. Only ambient values are removed — secrets the caller EXPLICITLY requested
+  // are layered on afterwards below, so intended injection is unaffected.
+  const ambient: Record<string, string | undefined> = { ...process.env };
+  for (const k of [
+    'NC_BROKER_HMAC_KEY', 'NC_AGENT_TOKEN',
+    'DASHBOARD_TOKEN', 'VOIDAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
+    'CLAUDE_CODE_OAUTH_TOKEN',
+    'LANGFUSE_SECRET_KEY', 'LANGFUSE_PUBLIC_KEY',
+    'NC_BROKER_INFISICAL_CLIENT_SECRET', 'NC_BROKER_INFISICAL_CLIENT_ID',
+  ]) delete ambient[k];
+
   const start = Date.now();
   return new Promise<ExecResult>((resolve, reject) => {
     const child = spawn('bash', ['-c', command], {
-      env: { ...process.env, ...env },
+      env: { ...ambient, ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 

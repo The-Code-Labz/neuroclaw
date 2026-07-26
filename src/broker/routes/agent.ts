@@ -28,6 +28,8 @@ import { resolveWorkspace } from '../../system/workspace';
 const BROKER_EXEC_SCRUB_KEYS = [
   'NC_BROKER_HMAC_KEY', 'NC_AGENT_TOKEN',
   'DASHBOARD_TOKEN', 'VOIDAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
+  // 1-year Claude OAuth fallback token — broker-spawned shells must not inherit it.
+  'CLAUDE_CODE_OAUTH_TOKEN',
   'LANGFUSE_SECRET_KEY', 'LANGFUSE_PUBLIC_KEY',
   'NC_BROKER_INFISICAL_CLIENT_SECRET', 'NC_BROKER_INFISICAL_CLIENT_ID',
 ];

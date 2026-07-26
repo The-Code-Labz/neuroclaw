@@ -71,7 +71,9 @@ const NC_GIT_MUTATIONS = new Set(['fetch', 'checkout', 'merge', 'reset', 'tag', 
  *  rev-list) run with plain `git -C REPO_ROOT` to avoid lock/audit noise. */
 async function git(args: string[], token?: string): Promise<GitResult> {
   const isMutation = NC_GIT_MUTATIONS.has(args[0] ?? '');
-  const baseEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  // git/npm never need the 1-year Claude OAuth token; keep it out of `npm install`
+  // lifecycle scripts (least privilege — an update runs third-party package code).
+  const baseEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', CLAUDE_CODE_OAUTH_TOKEN: undefined };
   if (isMutation) {
     const preArgs: string[] = [];
     if (token) {

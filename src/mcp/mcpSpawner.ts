@@ -110,6 +110,8 @@ export async function spawnMcp(spec: SpawnSpec): Promise<LiveMcp> {
   const MCP_SCRUB_KEYS = [
     'NC_BROKER_HMAC_KEY', 'NC_AGENT_TOKEN',
     'DASHBOARD_TOKEN', 'VOIDAI_API_KEY', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
+    // 1-year Claude OAuth fallback token — third-party MCP sidecars never need it.
+    'CLAUDE_CODE_OAUTH_TOKEN',
     'LANGFUSE_SECRET_KEY', 'LANGFUSE_PUBLIC_KEY',
     'NC_BROKER_INFISICAL_CLIENT_SECRET', 'NC_BROKER_INFISICAL_CLIENT_ID',
   ];
