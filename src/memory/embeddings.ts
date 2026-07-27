@@ -54,10 +54,10 @@ function getOrEmbedClient(): any {
  * Callers should treat null as "no embedding available; fall back to the
  * lexical path." Memory writes still succeed.
  */
-export async function embedText(text: string): Promise<{ vector: Float32Array; model: string } | null> {
+export async function embedText(text: string, minChars?: number): Promise<{ vector: Float32Array; model: string } | null> {
   if (!config.embeddings.enabled) return null;
   const trimmed = (text ?? '').trim();
-  if (trimmed.length < config.embeddings.minChars) return null;
+  if (trimmed.length < (minChars ?? config.embeddings.minChars)) return null;
 
   const model = config.embeddings.model;
 

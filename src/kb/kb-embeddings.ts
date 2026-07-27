@@ -84,8 +84,8 @@ export function warnMemoryConfigInert(): void {
 }
 
 /** Embed text for the KB. Returns a number[] for the pgvector RPC, or null. */
-export async function embedKbText(text: string): Promise<number[] | null> {
-  const res = await embedText(text);
+export async function embedKbText(text: string, minChars?: number): Promise<number[] | null> {
+  const res = await embedText(text, minChars);
   if (!res) return null;
   if (res.vector.length !== EXPECTED_DIM) {
     logger.warn('kb: unexpected embedding dim', { got: res.vector.length, expected: EXPECTED_DIM });

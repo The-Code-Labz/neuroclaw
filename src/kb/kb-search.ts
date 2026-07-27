@@ -5,7 +5,7 @@ import { logger } from '../utils/logger';
 
 export async function searchKnowledgeBase(query: string, opts?: { source?: string; limit?: number }) {
   try {
-    const embedding = await embedKbText(query);
+    const embedding = await embedKbText(query, 1);
     if (!embedding) return { ok: false, results: [], error: 'embedding unavailable' };
     const { data, error } = await getSupabase().rpc('match_pages', {
       query_embedding: embedding,
@@ -22,7 +22,7 @@ export async function searchKnowledgeBase(query: string, opts?: { source?: strin
 
 export async function searchCodeExamples(query: string, opts?: { source?: string; limit?: number }) {
   try {
-    const embedding = await embedKbText(query);
+    const embedding = await embedKbText(query, 1);
     if (!embedding) return { ok: false, results: [], error: 'embedding unavailable' };
     const { data, error } = await getSupabase().rpc('match_code_examples', {
       query_embedding: embedding,

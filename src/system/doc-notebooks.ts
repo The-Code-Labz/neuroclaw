@@ -369,13 +369,18 @@ export async function askNotebook(input: {
       const r = await rerankHits(question, pool, pool.length);
       // ragCosineScore() reads vec_score under hybrid (where `score` is an RRF rank
       // signal, not a cosine), so the strict output floor still holds either way.
-      const cosineFallback = () => pool.filter(h => ragCosineScore(h) >= RAG_OUTPUT_MINSCORE).sort((a, b) => ragCosineScore(b) - ragCosineScore(a));
+      const cosineFallback = (floor = RAG_OUTPUT_MINSCORE) => pool.filter(h => ragCosineScore(h) >= floor).sort((a, b) => ragCosineScore(b) - ragCosineScore(a));
       // Trust rerank ordering only when the top hit clears the relevance floor;
       // an all-negative pool (docs can't answer the question) falls back to cosine
       // rather than surfacing a confidently-wrong "least-bad" chunk (A/B Q3).
       ranked = (r.reranked && r.hits.length && r.hits[0].score >= RAG_RERANK_MINSCORE)
         ? r.hits
         : cosineFallback();
+      // Last-resort: if the strict floor filters out everything, fall back to the
+      // candidate floor so vague/short queries don't falsely report "no passages".
+      if (!ranked.length) {
+        ranked = cosineFallback(RAG_CANDIDATE_MINSCORE).slice(0, topK);
+      }
     } else {
       ranked = pool;
     }

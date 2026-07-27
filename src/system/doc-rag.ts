@@ -415,7 +415,7 @@ export async function searchDocument(input: {
     const q = (input.query ?? '').trim();
     if (!q) return [];
 
-    const vector = await embedKbText(q);
+    const vector = await embedKbText(q, 1);
     if (!vector) return [];
 
     // Tuned topK only when rerank is on → byte-identical behaviour when off.
@@ -501,7 +501,7 @@ export async function searchNotebook(input: {
 async function notebookVectorFetch(
   query: string, notebookId: string, limit: number, minScore: number,
 ): Promise<DocSearchHit[]> {
-  const vector = await embedKbText(query);
+  const vector = await embedKbText(query, 1);
   if (!vector) return [];
   // Hybrid RRF over the notebook's chunks when enabled; else v1 cosine-KNN.
   const { data, error } = ragHybridEnabled()
