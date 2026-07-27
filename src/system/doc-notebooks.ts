@@ -190,6 +190,40 @@ export async function deleteNotebook(notebookId: string): Promise<Result<{ id: s
   }
 }
 
+/**
+ * Remove a source from a notebook. Like deleteNotebook, doc_chunks are NOT
+ * deleted — other notebooks or single-doc RAG may still reference the same
+ * attachment. The attachment registry record is also left alone.
+ */
+export async function deleteNotebookSource(input: {
+  notebookId: string;
+  attachmentId: string;
+}): Promise<Result<{ notebook_id: string; attachment_id: string }>> {
+  try {
+    if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
+    const notebookId = (input.notebookId ?? '').trim();
+    const attachmentId = (input.attachmentId ?? '').trim();
+    if (!notebookId) return { ok: false, error: 'notebook_id required' };
+    if (!attachmentId) return { ok: false, error: 'attachment_id required' };
+
+    const sb = getSupabase();
+    const { error } = await sb.from(SRC_TABLE)
+      .delete()
+      .eq('notebook_id', notebookId)
+      .eq('attachment_id', attachmentId);
+    if (error) return { ok: false, error: error.message };
+
+    // Bump notebook updated_at so list ordering reflects the change.
+    await sb.from(NB_TABLE).update({ updated_at: new Date().toISOString() }).eq('id', notebookId);
+
+    logHive('kb_ingested', `notebook: removed source ${attachmentId} from ${notebookId}`, undefined,
+            { notebookId, attachmentId });
+    return { ok: true, data: { notebook_id: notebookId, attachment_id: attachmentId } };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 // ── Sources ────────────────────────────────────────────────────────────────
 
 export async function listNotebookSources(notebookId: string): Promise<Result<NotebookSourceRow[]>> {

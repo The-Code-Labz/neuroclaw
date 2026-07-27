@@ -326,6 +326,14 @@ async function nbSourceList(args: { notebook_id?: string }, ctx: ToolContext) {
   if (!r.ok) return { ok: false, error: r.error ?? 'list failed' };
   return { ok: true, notebook_id: nbId, sources: (r.data ?? []).map(s => ({ attachment_id: s.attachment_id, title: s.source_title, kind: s.source_kind })) };
 }
+async function nbDeleteSource(args: { notebook_id?: string; attachment_id: string }, ctx: ToolContext) {
+  const { deleteNotebookSource, resolveNotebookId } = await import('../system/doc-notebooks');
+  const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
+  if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
+  const r = await deleteNotebookSource({ notebookId: nbId, attachmentId: args.attachment_id });
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'delete source failed' };
+  return { ok: true, notebook_id: r.data.notebook_id, attachment_id: r.data.attachment_id };
+}
 async function nbAsk(args: { notebook_id?: string; question: string; top_k?: number }, ctx: ToolContext) {
   const { askNotebook, resolveNotebookId } = await import('../system/doc-notebooks');
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
@@ -5074,6 +5082,7 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_status', description: 'Show the active notebook for this conversation. Returns { ok, active }.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
   { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
+  { name: 'notebook_delete_source', description: 'Remove a source from a notebook. The attachment and its indexed chunks remain intact for other notebooks / single-doc RAG; only the membership is removed. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
   { name: 'notebook_ingest_status', description: 'Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id.', schema: S.notebookIngestStatusSchema, shape: S.notebookIngestStatusShape, gate: gateNotebooks, handler: nbIngestStatus },
   // notebooklm_* aliases (same handlers) — drop-in for the MCP contract.
@@ -5083,6 +5092,7 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebooklm_status', description: 'Alias of notebook_status.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
   { name: 'notebooklm_source_add', description: 'Alias of notebook_add_source.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebooklm_source_list', description: 'Alias of notebook_source_list.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
+  { name: 'notebooklm_source_delete', description: 'Alias of notebook_delete_source.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebooklm_ask', description: 'Alias of notebook_ask.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
   {
     name:        'ssh_run',

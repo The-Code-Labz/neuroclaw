@@ -87,6 +87,13 @@ const Notebooks = () => {
     flash(`Deleted "${title}"`); load();
   };
 
+  const delSource = async (attachment_id, title) => {
+    if (!confirm(`Remove source "${title || attachment_id}" from this notebook?\n\nThe document stays indexed for other notebooks; only this collection membership is removed.`)) return;
+    const r = await nbRaw(`/api/notebooks/${active}/sources/${attachment_id}`, 'DELETE');
+    if (r.ok) { flash('Source removed'); loadSources(active); load(); }
+    else flash(r.error || 'remove source failed', false);
+  };
+
   const addSource = async () => {
     const source = srcInput.trim();
     if (!source) { flash('paste a URL or attachment_id', false); return; }
@@ -200,7 +207,8 @@ const Notebooks = () => {
                       {sources.map(s => (
                         <div key={s.attachment_id} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }} className="mono">
                           <span className={`tag ${s.source_kind === 'url' ? 'violet' : 'cyan'}`} style={{ fontSize: 8 }}>{s.source_kind || 'file'}</span>
-                          <span style={{ color: 'var(--text-soft)', wordBreak: 'break-word' }}>{s.source_title || s.attachment_id}</span>
+                          <span style={{ color: 'var(--text-soft)', wordBreak: 'break-word', flex: 1 }}>{s.source_title || s.attachment_id}</span>
+                          <button className="nc-btn ghost" onClick={() => delSource(s.attachment_id, s.source_title)} style={{ fontSize: 9, padding: '1px 7px', color: 'var(--danger)' }}>✕</button>
                         </div>
                       ))}
                     </div>}

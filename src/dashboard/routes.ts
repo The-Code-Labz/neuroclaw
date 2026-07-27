@@ -112,7 +112,7 @@ import {
 } from '../infra/spend-breaker';
 import {
   docNotebooksEnabled, listNotebooks, createNotebook, deleteNotebook,
-  listNotebookSources, addNotebookSource, askNotebook,
+  listNotebookSources, addNotebookSource, askNotebook, deleteNotebookSource,
   notebookAsyncIngestEnabled, enqueueNotebookIngest, listNotebookIngestJobs,
 } from '../system/doc-notebooks';
 import {
@@ -1868,7 +1868,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         };
       }
 
-      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0, onMeta: async () => {} };
       if (tool.gate) {
         const gateRes = tool.gate(ctx);
         if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
@@ -2001,7 +2001,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       if (duration) toolArgs.duration = duration;
       if (inputImage) toolArgs.input_image = inputImage;
 
-      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0, onMeta: async () => {} };
       if (tool.gate) {
         const gateRes = tool.gate(ctx);
         if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
@@ -2095,7 +2095,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       if (duration) toolArgs.duration = duration;
       if (lyrics) toolArgs.lyrics = lyrics;
 
-      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0, onMeta: async () => {} };
       if (tool.gate) {
         const gateRes = tool.gate(ctx);
         if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
@@ -2307,7 +2307,7 @@ export function registerApiRoutes(app: Hono<any>): void {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model };
       }
 
-      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0 };
+      const ctx: ToolContext = { sessionId, agentId: null, runId: null, spawnDepth: 0, onMeta: async () => {} };
       if (tool.gate) {
         const gateRes = tool.gate(ctx);
         if (!gateRes.allowed) throw new Error(gateRes.reason || `${provider} is gated.`);
@@ -2838,6 +2838,13 @@ except Exception as e:
   app.get('/api/notebooks/:id/sources', async (c) => {
     const r = await listNotebookSources(c.req.param('id'));
     return c.json({ ok: r.ok, items: r.data ?? [], error: r.error });
+  });
+
+  // Remove a source from a notebook. The attachment and its chunks remain intact
+  // for other notebooks / single-doc RAG; only the membership row is deleted.
+  app.delete('/api/notebooks/:id/sources/:attachment_id', async (c) => {
+    const r = await deleteNotebookSource({ notebookId: c.req.param('id'), attachmentId: c.req.param('attachment_id') });
+    return c.json(r.ok ? { ok: true, removed: r.data } : { ok: false, error: r.error }, r.ok ? 200 : 400);
   });
 
   // Add a source by attachment_id OR URL (mirrors the notebook_add_source tool).
