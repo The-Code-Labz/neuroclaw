@@ -3,6 +3,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { logger } from '../utils/logger';
+import { getAnthropicAuthStatus } from '../agent/anthropic-auth';
 import type { ProviderLimits, LimitWindow } from './provider-limits';
 
 const OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
@@ -20,16 +21,26 @@ type UsageResponse = {
   seven_day_opus?: Window;
 };
 
-function readClaudeOauth(): { token: string; expired: boolean } | null {
+/**
+ * Reads ONLY the bearer token. Expiry judgement is deliberately NOT done here —
+ * it is delegated to getAnthropicAuthStatus() (src/agent/anthropic-auth.ts), the
+ * single source of truth.
+ *
+ * History: this function used to carry its own copy of the expiry check against
+ * `expiresAt` — the 8-HOUR access token, which the CLI silently auto-refreshes.
+ * That made the Usage tab report "OAuth token expired — run `claude` to refresh"
+ * roughly 3x/day on perfectly healthy auth (verified 2026-07-27: access token
+ * stale by 2.8h while the refresh token still had 25.7 days). Duplicating the
+ * check is exactly why the bug survived being fixed elsewhere — don't re-add it.
+ */
+function readClaudeOauthToken(): string | null {
   try {
     const f = path.join(os.homedir(), '.claude', '.credentials.json');
     if (!fs.existsSync(f)) return null;
     const parsed = JSON.parse(fs.readFileSync(f, 'utf-8')) as {
-      claudeAiOauth?: { accessToken?: string; expiresAt?: number };
+      claudeAiOauth?: { accessToken?: string };
     };
-    const o = parsed.claudeAiOauth;
-    if (!o?.accessToken) return null;
-    return { token: o.accessToken, expired: typeof o.expiresAt === 'number' && o.expiresAt < Date.now() };
+    return parsed.claudeAiOauth?.accessToken ?? null;
   } catch {
     return null;
   }
@@ -47,14 +58,36 @@ function toWindow(label: string, w: Window): LimitWindow | null {
 export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ProviderLimits> {
   if (cache && Date.now() - cache.at < CACHE_TTL_MS) return cache.value;
 
-  const creds = readClaudeOauth();
-  if (!creds) return { ok: false, provider: 'claude', windows: [], error: 'No Claude OAuth token — run `claude` to log in' };
-  if (creds.expired) return { ok: false, provider: 'claude', windows: [], error: 'OAuth token expired — run `claude` to refresh' };
+  const token = readClaudeOauthToken();
+  if (!token) return { ok: false, provider: 'claude', windows: [], error: 'No Claude OAuth token — run `claude` to log in' };
+
+  const auth = getAnthropicAuthStatus();
+
+  // Refresh token dead (~28d boundary) → a human genuinely must re-login.
+  if (auth.expired) {
+    return {
+      ok: false, provider: 'claude', windows: [],
+      error: 'Session expired — run `claude auth login` to re-authenticate',
+    };
+  }
+
+  // 8h access token past due but the session is still valid. This is TRANSIENT and
+  // self-healing: any `claude` invocation refreshes it and writes it back (verified
+  // 2026-07-27 — a single `claude --print` took the token from stale to fresh, scopes
+  // and refresh token untouched). Say so, instead of implying the session died.
+  if (auth.accessTokenStale) {
+    const days = auth.daysUntilReauth;
+    const suffix = days != null ? ` — session valid ${days}d, no re-login needed` : '';
+    return {
+      ok: false, provider: 'claude', windows: [],
+      error: `Access token stale — run any \`claude\` command to refresh${suffix}`,
+    };
+  }
 
   let res: Response;
   try {
     res = await fetch(OAUTH_USAGE_URL, {
-      headers: { Authorization: `Bearer ${creds.token}`, 'anthropic-beta': OAUTH_BETA, 'Content-Type': 'application/json' },
+      headers: { Authorization: `Bearer ${token}`, 'anthropic-beta': OAUTH_BETA, 'Content-Type': 'application/json' },
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
