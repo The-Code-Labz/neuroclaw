@@ -130,6 +130,19 @@ function nearestValue(nums: number[], target: number): number {
     (Math.abs(n - target) <= Math.abs(best - target) ? n : best));
 }
 
+// Parse a raw string that may carry the same unit suffix as the enum
+// (e.g. "720p" against enum ["512P","768P"]). Returns undefined if the suffix
+// does not match (case-insensitive) or no numeric part is present.
+function parseNumericWithSuffix(raw: string, enumSuffix: string): number | undefined {
+  const m = raw.match(/^(\d+)(\D*)$/);
+  if (!m) return undefined;
+  const num = Number(m[1]);
+  const rawSuffix = m[2];
+  if (Number.isNaN(num)) return undefined;
+  if (enumSuffix && rawSuffix.toLowerCase() !== enumSuffix.toLowerCase()) return undefined;
+  return num;
+}
+
 // Snap + coerce a raw value to a declared schema. Returns undefined when the
 // value is absent or cannot be mapped (caller should log the drop).
 function snapValue(value: unknown, schema: FieldSchema): unknown | undefined {
@@ -142,8 +155,12 @@ function snapValue(value: unknown, schema: FieldSchema): unknown | undefined {
       if (strEnum.includes(strValue)) return strValue;
       const scores = extractNumericEnumScores(strEnum);
       if (scores) {
-        const num = Number(value);
-        if (!Number.isNaN(num)) {
+        const enumSuffix = strEnum[0].match(/^(\d+)(\D*)$/)?.[2] ?? '';
+        const parsed = Number(value);
+        const num = Number.isNaN(parsed)
+          ? parseNumericWithSuffix(strValue, enumSuffix)
+          : parsed;
+        if (num !== undefined) {
           const nums = Array.from(scores.keys());
           const nearest = nearestValue(nums, num);
           return scores.get(nearest);

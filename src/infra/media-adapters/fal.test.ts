@@ -31,6 +31,12 @@ describe('falAdapter.mapInput', () => {
     {
       model: 'fal-ai/minimax/hailuo-02/standard/image-to-video',
       kind: 'video',
+      raw: { prompt: 'ocean moving', image_url: 'https://example.com/ocean.jpg', duration: 6, resolution: '720p' },
+      expected: { prompt: 'ocean moving', image_url: 'https://example.com/ocean.jpg', duration: '6', resolution: '768P' },
+    },
+    {
+      model: 'fal-ai/minimax/hailuo-02/standard/image-to-video',
+      kind: 'video',
       raw: { prompt: 'ocean moving', image_url: 'https://example.com/ocean.jpg', duration: 6, resolution: '768P' },
       expected: { prompt: 'ocean moving', image_url: 'https://example.com/ocean.jpg', duration: '6', resolution: '768P' },
     },
