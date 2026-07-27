@@ -697,6 +697,86 @@ export async function probeClaudeCli(): Promise<CliProbeResult> {
   });
 }
 
+/**
+ * Force the bundled CLI to refresh ~/.claude/.credentials.json.
+ *
+ * The 8-hour access token goes stale whenever nothing invokes the CLI for a while
+ * (e.g. overnight). That is transient and mechanically repairable — a single CLI
+ * invocation refreshes the token and writes it back, scopes and refresh token
+ * untouched (verified live 2026-07-27: stale 2.8h -> fresh in one command).
+ *
+ * WHY A REAL PROMPT AND NOT A CHEAPER SUBCOMMAND: the refresh only happens if the
+ * CLI's auth layer actually runs. Verified 2026-07-27 in an EMPTY HOME with zero
+ * credentials — `claude --print /model` exits 0 and `claude auth status` reports
+ * cleanly, so BOTH are purely local and would never refresh anything. (Note that
+ * `/model` is what fetchClaudeCliModels uses; it is a probe, not an auth path.)
+ * A tiny prompt is the cheapest thing that provably drives the auth layer; it is
+ * pinned to haiku so the token cost — and the perturbation of the very usage
+ * windows this supports — stays negligible.
+ *
+ * WHY THE FALLBACK TOKEN IS STRIPPED: a long-lived CLAUDE_CODE_OAUTH_TOKEN is
+ * hydrated into process.env as a durability fallback. If the child inherited it,
+ * the CLI could satisfy this call from that token and never rewrite the credential
+ * file — the heal would report success while the file it exists to repair stayed
+ * stale. Removing it forces the credentials path.
+ *
+ * We never write .credentials.json ourselves; only the CLI does.
+ */
+export async function refreshClaudeCredentials(
+  timeoutMs = 45_000,
+): Promise<{ ok: boolean; error?: string }> {
+  const cmd = resolveCliBinary();
+  if (!cmd) return { ok: false, error: 'claude binary not found' };
+
+  const env = buildChildEnv();
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+
+  return new Promise(resolve => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = (r: { ok: boolean; error?: string }): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(r);
+    };
+
+    const child = spawn(cmd, ['--model', 'haiku', '--print', 'ping'], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    // Both streams are captured, bounded: the CLI reports auth failures such as
+    // "Not logged in · Please run /login" on STDOUT, while stderr carries only
+    // advisory warnings — so draining stdout unread would discard the one line
+    // that explains a failed heal.
+    let stderr = '';
+    let stdout = '';
+    child.stdout.on('data', d => { if (stdout.length < 4000) stdout += d.toString(); });
+    child.stderr.on('data', d => { if (stderr.length < 4000) stderr += d.toString(); });
+    child.on('error', err => done({ ok: false, error: err.message }));
+    child.on('close', code => {
+      if (code === 0) return done({ ok: true });
+      // The CLI emits advisory warnings on stderr (e.g. "Ignoring N permissions.allow
+      // entries ... workspace has not been trusted") ahead of the real failure. Taking
+      // the whole buffer let a warning masquerade as the cause, so keep the LAST
+      // meaningful line and always carry the exit code.
+      const meaningful = (s: string): string | undefined => s
+        .split('\n')
+        .map(l => l.trim())
+        .filter(l => l && !/^Ignoring \d+ permissions\./i.test(l))
+        .pop();
+      const reason = meaningful(stderr) ?? meaningful(stdout);
+      done({ ok: false, error: `${reason ?? 'no output'} (exit ${code})`.slice(0, 300) });
+    });
+
+    timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      done({ ok: false, error: `timed out after ${timeoutMs}ms` });
+    }, timeoutMs);
+  });
+}
+
 export function fetchClaudeCliModels(): string[] {
   const cmd = resolveCliBinary() ?? config.claude.cliCommand;
   const result = spawnSync(cmd, ['--print', '/model'], {

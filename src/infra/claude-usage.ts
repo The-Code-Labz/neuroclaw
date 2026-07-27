@@ -46,6 +46,51 @@ function readClaudeOauthToken(): string | null {
   }
 }
 
+const HEAL_BACKOFF_MS = 5 * 60_000;
+let healInflight: Promise<boolean> | null = null;
+let lastHealAt = 0;
+
+/**
+ * Repair a stale 8h access token instead of asking a human to type one command.
+ *
+ * This is a purely mechanical fix with zero judgement in it, so it should not
+ * require a click. Guarded two ways: single-flight (one dashboard load fans out
+ * several provider fetches at once, and provider-health polls independently), and
+ * a backoff so a genuinely-dead session cannot spawn a subprocess on every request.
+ *
+ * Cost is bounded: at most one tiny haiku call per backoff window, and ZERO while
+ * the token is fresh — the caller only reaches here when it is already stale.
+ */
+async function healStaleAccessToken(): Promise<boolean> {
+  if (healInflight) return healInflight;                       // collapse concurrent callers
+  if (Date.now() - lastHealAt < HEAL_BACKOFF_MS) return false; // recently tried and failed
+
+  healInflight = (async () => {
+    lastHealAt = Date.now();
+    try {
+      // Imported lazily: claude-cli pulls in the Agent SDK, the MCP server and db,
+      // none of which this module should drag in just to read a usage endpoint.
+      const { refreshClaudeCredentials } = await import('../providers/claude-cli');
+      const r = await refreshClaudeCredentials();
+      if (!r.ok) {
+        logger.warn('claude-usage: access-token auto-heal failed', { error: r.error });
+        return false;
+      }
+      logger.info('claude-usage: refreshed stale Claude access token');
+      return true;
+    } catch (err) {
+      logger.warn('claude-usage: access-token auto-heal threw', { error: (err as Error).message });
+      return false;
+    }
+  })();
+
+  try {
+    return await healInflight;
+  } finally {
+    healInflight = null;
+  }
+}
+
 function toWindow(label: string, w: Window): LimitWindow | null {
   if (!w || w.utilization == null) return null;
   return {
@@ -58,10 +103,10 @@ function toWindow(label: string, w: Window): LimitWindow | null {
 export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ProviderLimits> {
   if (cache && Date.now() - cache.at < CACHE_TTL_MS) return cache.value;
 
-  const token = readClaudeOauthToken();
+  let token = readClaudeOauthToken();
   if (!token) return { ok: false, provider: 'claude', windows: [], error: 'No Claude OAuth token — run `claude` to log in' };
 
-  const auth = getAnthropicAuthStatus();
+  let auth = getAnthropicAuthStatus();
 
   // Refresh token dead (~28d boundary) → a human genuinely must re-login.
   if (auth.expired) {
@@ -71,16 +116,24 @@ export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<
     };
   }
 
-  // 8h access token past due but the session is still valid. This is TRANSIENT and
-  // self-healing: any `claude` invocation refreshes it and writes it back (verified
-  // 2026-07-27 — a single `claude --print` took the token from stale to fresh, scopes
-  // and refresh token untouched). Say so, instead of implying the session died.
+  // 8h access token past due but the session is still valid. TRANSIENT and repairable
+  // with no human judgement involved, so repair it rather than surface a chore: drive
+  // one CLI invocation, which refreshes the token and writes it back (verified
+  // 2026-07-27 — stale 2.8h -> fresh in a single command, scopes and refresh token
+  // untouched). Only if that fails do we fall back to telling the operator.
+  if (auth.accessTokenStale) {
+    if (await healStaleAccessToken()) {
+      token = readClaudeOauthToken() ?? token;
+      auth  = getAnthropicAuthStatus();   // resolveAuth() re-reads the file — no cache to bust
+    }
+  }
+
   if (auth.accessTokenStale) {
     const days = auth.daysUntilReauth;
     const suffix = days != null ? ` — session valid ${days}d, no re-login needed` : '';
     return {
       ok: false, provider: 'claude', windows: [],
-      error: `Access token stale — run any \`claude\` command to refresh${suffix}`,
+      error: `Access token stale — auto-refresh did not take; run any \`claude\` command${suffix}`,
     };
   }
 
