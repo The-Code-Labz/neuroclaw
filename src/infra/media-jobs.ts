@@ -38,6 +38,11 @@ export interface MediaJobAdapter {
   provider: string;
   // "Bearer <k>" (KIE) | "Key <k>" (fal)
   authHeader(apiKey: string): string;
+  // Optional per-model input reshaping (spec: media-studio-video-audio-provider-fix, ASAGI Q2).
+  // Runs right before submit() — lets an adapter translate the tool's generic
+  // {prompt, duration, aspect_ratio, resolution, lyrics} shape into whatever
+  // fields the resolved model's real schema actually declares. Omit to pass input through unchanged.
+  mapInput?(model: string, input: Record<string, unknown>, kind: MediaKind): Record<string, unknown>;
   // KIE: createTask + {model,input,callBackUrl}; fal: queue.fal.run/{model} + raw input
   submit(model: string, input: Record<string, unknown>): { url: string; body: unknown };
   // ASAGI #1: statusUrl and resultUrl may differ (fal) or be identical (KIE).
@@ -113,7 +118,8 @@ export async function runMediaJob(
   const jsonHdr   = { 'Authorization': auth, 'Content-Type': 'application/json' };
 
   // ── Submit (with a small retry loop for submit-time rate/concurrency 429s) ──
-  const sub = adapter.submit(model, input);
+  const mappedInput = adapter.mapInput ? adapter.mapInput(model, input, kind) : input;
+  const sub = adapter.submit(model, mappedInput);
   let submitResp: any;
   for (let attempt = 0; ; attempt++) {
     const r = await fetchJson(sub.url, { method: 'POST', headers: jsonHdr, body: JSON.stringify(sub.body), signal: opts.signal });
@@ -154,7 +160,7 @@ export async function runMediaJob(
       // the poll body carries the result. KIE: resultUrl===statusUrl (redundant,
       // harmless). fal: COMPLETED status has no result; needs this second GET.
       const rr = await fetchJson(resultUrl, { method: 'GET', headers: { 'Authorization': auth }, signal: opts.signal });
-      if (!rr.ok && rr.status !== 200) throw new Error(`[${adapter.provider}] result fetch failed (${rr.status}): ${rr.text.slice(0, 300)}`);
+      if (!rr.ok && rr.status !== 200) throw new Error(`[${adapter.provider}] result fetch failed (${rr.status}): ${adapter.errorMsg(rr.body) || rr.text.slice(0, 300)}`);
       const urls = adapter.extractUrls(rr.body ?? {}, kind);
       if (!urls.length) throw new Error(`[${adapter.provider}] job succeeded but returned no result URLs: ${JSON.stringify(rr.body).slice(0, 300)}`);
       const items = await Promise.all(urls.map(u => downloadBytes(u, kind)));

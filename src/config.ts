@@ -514,7 +514,7 @@ export const config = {
       apiKey:      process.env.FAL_API_KEY?.trim() ?? '',
       baseURL:     process.env.FAL_BASE_URL?.trim() || 'https://queue.fal.run',
       imageModel:  process.env.FAL_IMAGE_MODEL?.trim() || 'fal-ai/flux/schnell',
-      videoModel:  process.env.FAL_VIDEO_MODEL?.trim() || 'fal-ai/wan/v2.2-5b/text-to-video',
+      videoModel:  process.env.FAL_VIDEO_MODEL?.trim() || 'fal-ai/kling-video/v2/master/text-to-video',
       audioModel:  process.env.FAL_AUDIO_MODEL?.trim() || 'cassetteai/music-generator',
       enabled:     !!(process.env.FAL_API_KEY?.trim()),
     };

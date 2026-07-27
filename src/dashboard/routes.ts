@@ -1489,10 +1489,10 @@ export function registerApiRoutes(app: Hono<any>): void {
   // /api/studio/video-gen route just dispatches the tool and returns the media.
   // Curated fal/kie catalogs (schema-derived); Higgsfield live-verified 2026-07-16.
   const STATIC_FAL_VIDEO_MODELS = [
-    'fal-ai/wan/v2.2-5b/text-to-video',
-    'fal-ai/minimax/hailuo-02/standard/text-to-video',
     'fal-ai/kling-video/v2/master/text-to-video',
-    'fal-ai/ltx-video-13b-098/text-to-video',
+    'fal-ai/minimax/hailuo-02/standard/text-to-video',
+    'fal-ai/wan/v2.2-5b/text-to-video',
+    'fal-ai/ltx-video-13b-distilled',
   ];
   const STATIC_KIE_VIDEO_MODELS = [
     'veo3_fast', 'veo3', 'sora-2-text-to-video', 'runway/gen4-turbo', 'kling/v2-1-master',
@@ -1510,7 +1510,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   }
 
   const STUDIO_VIDEO_PROVIDERS: StudioVideoProviderMeta[] = [
-    { id: 'fal_video', label: 'fal.ai', models: STATIC_FAL_VIDEO_MODELS, defaultModel: config.fal.videoModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→video + image→video · ~1-4 min.', supportsImageInit: true },
+    { id: 'fal_video', label: 'fal.ai', models: STATIC_FAL_VIDEO_MODELS, defaultModel: config.fal.videoModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→video + image→video (auto-swaps to i2v variant) · ~1-4 min. Live-verified 2026-07-23.', supportsImageInit: true },
     { id: 'kie_video', label: 'KIE AI', models: STATIC_KIE_VIDEO_MODELS, defaultModel: config.kie.videoModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · veo3/sora/runway/kling · ~1-4 min. Model ids pending live verification.', supportsImageInit: true },
     { id: 'higgsfield_video', label: 'Higgsfield', models: HIGGSFIELD_VIDEO_MODELS, defaultModel: config.higgsfield.videoModel, requiresSession: false, healthKey: 'higgsfield', note: 'MCP · subscription credits · cinematic text→video · ~1-4 min.', supportsImageInit: false },
   ];
@@ -1527,7 +1527,6 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Studio Music/Audio generation ──────────────────────────────────────────
   const STATIC_FAL_AUDIO_MODELS = [
     'cassetteai/music-generator',
-    'fal-ai/minimax-music',
     'fal-ai/stable-audio-25/text-to-audio',
     'fal-ai/lyria2',
     'fal-ai/diffrhythm',
@@ -1549,7 +1548,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     supportsLyrics:  boolean;
   }
   const STUDIO_AUDIO_PROVIDERS: StudioAudioProviderMeta[] = [
-    { id: 'fal_audio', label: 'fal.ai', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/minimax-music/diffrhythm) · ~15-90s.', supportsLyrics: true },
+    { id: 'fal_audio', label: 'fal.ai', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/diffrhythm) · ~15-90s. Live-verified 2026-07-26.', supportsLyrics: true },
     { id: 'kie_audio', label: 'KIE AI', models: STATIC_KIE_AUDIO_MODELS, defaultModel: config.kie.audioModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · Suno-style songs · ~30-120s. Model ids pending live verification.', supportsLyrics: true },
   ];
   const STUDIO_AUDIO_PROVIDER_IDS = new Set(STUDIO_AUDIO_PROVIDERS.map(p => p.id));

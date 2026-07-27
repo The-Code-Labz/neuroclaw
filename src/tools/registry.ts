@@ -105,7 +105,7 @@ import { generateVoidaiImage } from '../image/voidai-image';
 import { generateVoidaiGptImage } from '../image/voidai-gpt-image';
 import { runMediaJob } from '../infra/media-jobs';
 import { kieAdapter } from '../infra/media-adapters/kie';
-import { falAdapter } from '../infra/media-adapters/fal';
+import { falAdapter, FAL_IMAGE_TO_VIDEO } from '../infra/media-adapters/fal';
 import { generateAbacusMedia, pcmToWav } from '../agent/abacus-media';
 import { synthesize } from '../audio/tts';
 import type { ToolContext } from './context';
@@ -2240,9 +2240,9 @@ Requires SHARED_FAL_API_KEY in the broker.`,
   },
   {
     name:        'fal_video',
-    description: `Generate a video via fal.ai's async media queue (default fal-ai/wan/v2.2-5b/text-to-video) and save it to Studio › Media.
+    description: `Generate a video via fal.ai's async media queue (default fal-ai/kling-video/v2/master/text-to-video) and save it to Studio › Media.
 
-Submits a queue job, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline (videos are viewed in the gallery). Text→video by default; set input_image to do image-to-video (first-frame → motion) with an image-to-video model. Params: model (fal video endpoint id), duration (seconds), aspect_ratio, resolution. Video renders take ~1-4 min.
+Submits a queue job, polls to completion, downloads the MP4, and registers it in the video gallery (Studio › Media) — it does NOT post inline (videos are viewed in the gallery). Text→video by default; set input_image to do image-to-video (first-frame → motion) — the model is automatically swapped to its dedicated image-to-video variant. Params: model (fal video endpoint id), duration (seconds), aspect_ratio, resolution — only the fields the resolved model's real schema supports are sent. Video renders take ~1-4 min.
 
 Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
     schema: S.falVideoSchema,
@@ -2253,12 +2253,18 @@ Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
       if (!config.fal.apiKey) return { ok: false, error: 'FAL_API_KEY is not configured (broker SHARED_FAL_API_KEY not resolved). Restart after provisioning.' };
       if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated videos have nowhere to land. Set R2 creds and restart.' };
 
-      const model = args.model?.trim() || config.fal.videoModel;
+      let model = args.model?.trim() || config.fal.videoModel;
       const input: Record<string, unknown> = { prompt };
       if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
       if (args.aspect_ratio && String(args.aspect_ratio).trim()) input.aspect_ratio = String(args.aspect_ratio).trim();
       if (args.resolution && String(args.resolution).trim()) input.resolution = String(args.resolution).trim();
       if (args.input_image?.trim()) {
+        // fal has no single model that does both text-to-video and image-to-video —
+        // swap onto the dedicated variant (spec Fix 1) instead of bolting image_url
+        // onto a text-to-video-only model, which silently no-ops.
+        const i2v = FAL_IMAGE_TO_VIDEO[model];
+        if (!i2v) return { ok: false, error: `Model "${model}" has no known image-to-video variant. Try fal-ai/kling-video/v2/master/text-to-video, fal-ai/minimax/hailuo-02/standard/text-to-video, or fal-ai/wan/v2.2-5b/text-to-video (all support image-to-video).` };
+        model = i2v;
         const resolved = await resolveImageInput(args.input_image.trim(), ctx, 'public-url');
         if (!resolved.ok) return { ok: false, error: resolved.error };
         input.image_url = resolved.value;
@@ -2349,9 +2355,9 @@ Requires SHARED_KIE_API_KEY in the broker and R2 media storage configured. ⚠�
   },
   {
     name:        'fal_audio',
-    description: `Generate music/audio via fal.ai's async media queue (default fal-ai/ace-step) and save it to Studio › Media.
+    description: `Generate music/audio via fal.ai's async media queue (default cassetteai/music-generator) and save it to Studio › Media.
 
-Submits a queue job, polls to completion, downloads the audio (mp3/wav), and registers it in the gallery (Studio › Media) — it does NOT post inline (audio is played in the gallery). Text→music by default; pass lyrics for song-generating models (ace-step, minimax-music, diffrhythm). Params: model (fal audio endpoint id), duration (seconds), lyrics. Music renders take ~15-90s.
+Submits a queue job, polls to completion, downloads the audio (mp3/wav), and registers it in the gallery (Studio › Media) — it does NOT post inline (audio is played in the gallery). Text→music by default; pass lyrics for song-generating models (ace-step, diffrhythm). Params: model (fal audio endpoint id), duration (seconds), lyrics — each model's real required fields are mapped automatically. Music renders take ~15-90s. Note: fal-ai/minimax-music requires a reference audio clip this tool cannot supply — unusable, avoid.
 
 Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
     schema: S.falAudioSchema,
@@ -2363,6 +2369,9 @@ Requires SHARED_FAL_API_KEY in the broker and R2 media storage configured.`,
       if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — generated audio has nowhere to land. Set R2 creds and restart.' };
 
       const model = args.model?.trim() || config.fal.audioModel;
+      if (model === 'fal-ai/minimax-music') {
+        return { ok: false, error: 'fal-ai/minimax-music requires a reference_audio_url — this tool has no param to supply one. Use cassetteai/music-generator, fal-ai/ace-step, or fal-ai/diffrhythm instead.' };
+      }
       const input: Record<string, unknown> = { prompt };
       if (args.duration !== undefined && String(args.duration).trim()) input.duration = args.duration;
       if (args.lyrics && String(args.lyrics).trim()) input.lyrics = String(args.lyrics).trim();
