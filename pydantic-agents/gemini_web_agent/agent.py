@@ -1,22 +1,25 @@
-"""Gemini web agent — image generation (Nano Banana / Imagen), audio generation
-(Lyra), web search, and image editing via gemini.google.com, exposed as FastMCP.
+"""Gemini web agent — Google-grounded web search via gemini.google.com, exposed as FastMCP.
+
+Image generation, audio generation, and image editing tools were REMOVED 2026-07-27:
+Gemini's image/audio entitlement gate (__Secure-1PSIDTS cookie) expires within
+minutes of issuance and does not survive browser automation — this is a known,
+widely-reported limitation of scraping gemini.google.com (see GitHub
+HanaokaYuzu/Gemini-API#6), not a NeuroClaw bug. Unlike the ChatGPT web sidecar
+(whose "270s timeout" was a real, fixable CDP-marshaling bug), there is no code
+fix available here. Use abacus_image / voidai_image / venice_image for reliable
+image generation instead.
 
 Tools:
   gemini_setup()                             — open visible browser for first-time Google login
   gemini_setup_complete()                    — close setup browser, save session profile
   gemini_import_cookies(cookies_path)        — import Cookie-Editor JSON export (VPS setup)
-  gemini_generate_image(prompt)              — text → image file (Nano Banana / Imagen 3)
-  gemini_generate_audio(prompt)              — text → audio file (Lyra)
+  gemini_load_storage_state(path)            — import Playwright storage_state.json (extension sync)
   gemini_search(query)                       — Google-grounded web search → answer + cited sources
-  gemini_edit_image(image_path, prompt)      — upload local image + edit prompt → edited image
   gemini_remember_image(image_path, label)   — store image path under a named label
   gemini_recall_image(label)                 — retrieve stored image path by label
 
 Returns:
-  generate_image:  "path: /abs/path/image.png\\ndescription: <prompt>"
-  generate_audio:  "path: /abs/path/audio.mp3\\ndescription: <prompt>"
   search:          "answer: <text>\\nsources:\\n- [title](url)\\n..."
-  edit_image:      "path: /abs/path/result.png\\ndescription: <prompt>"
   remember_image:  "Remembered '<label>' → <abs_path>"
   recall_image:    "/abs/path/image.png"
 """
@@ -33,8 +36,6 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
 
-from shared.image_delivery import image_tool_result
-
 load_dotenv()
 
 PORT      = int(os.getenv("GEMINI_WEB_AGENT_PORT", "7111"))
@@ -42,51 +43,10 @@ HEADLESS  = os.getenv("GEMINI_HEADLESS", "true").lower() != "false"
 
 _AGENT_DIR       = os.path.dirname(os.path.abspath(__file__))
 PROFILE_DIR      = os.getenv("GEMINI_PROFILE_DIR")      or "/root/.config/google-chrome"
-IMAGE_OUTPUT_DIR = os.getenv("GEMINI_IMAGE_OUTPUT_DIR") or os.path.join(_AGENT_DIR, "outputs", "images")
-AUDIO_OUTPUT_DIR = os.getenv("GEMINI_AUDIO_OUTPUT_DIR") or os.path.join(_AGENT_DIR, "outputs", "audio")
 
 os.makedirs(PROFILE_DIR,      exist_ok=True)
-os.makedirs(IMAGE_OUTPUT_DIR, exist_ok=True)
-os.makedirs(AUDIO_OUTPUT_DIR, exist_ok=True)
 
 _GEMINI_APP_URL = "https://gemini.google.com/app"
-
-# Network domains for Gemini-generated images (Imagen / Nano Banana)
-_GEMINI_IMAGE_DOMAINS = (
-    "lh3.googleusercontent.com",
-    "lh4.googleusercontent.com",
-    "lh5.googleusercontent.com",
-    "lh6.googleusercontent.com",
-    "aisandbox-pa.googleapis.com",
-    "generativeai-pa.googleapis.com",
-    "imagen-pa.googleapis.com",
-)
-
-# Network domains for Gemini-generated audio (Lyra)
-_GEMINI_AUDIO_DOMAINS = (
-    "storage.googleapis.com",
-    "aisandbox-pa.googleapis.com",
-    "generativeai-pa.googleapis.com",
-    "lyria-pa.googleapis.com",
-)
-
-# DOM selectors for images in the response (tried in order)
-_IMG_SELECTORS = [
-    'model-response img[src*="googleusercontent"]',
-    'model-response img[src*="googleapis"]',
-    'div[data-chunk-id] img[src*="http"]',
-    '[class*="image-gen"] img',
-    'response-container img[src*="http"]',
-]
-
-# DOM selectors for audio in the response (tried in order)
-_AUDIO_SELECTORS = [
-    'model-response audio[src]',
-    'response-container audio[src]',
-    'audio[src*="googleapis"]',
-    'audio[src*="googleusercontent"]',
-    'audio[src*="http"]',
-]
 
 # Input area selectors (tried in order)
 _INPUT_SELECTORS = [
@@ -120,26 +80,6 @@ _gen_lock = asyncio.Lock()
 # Image memory store — label → absolute path (in-process only)
 _image_memory: dict[str, str] = {}
 _memory_lock = asyncio.Lock()
-
-# MIME magic-byte check (PNG and JPEG only; WEBP excluded — Gemini upload may reject it)
-_MAGIC: list[tuple[bytes, str]] = [
-    (b"\x89PNG", "image/png"),
-    (b"\xff\xd8\xff", "image/jpeg"),
-]
-
-
-def _get_mime(path: str) -> Optional[str]:
-    """Return 'image/png' or 'image/jpeg' if the file header matches; None otherwise."""
-    try:
-        with open(path, "rb") as f:
-            header = f.read(8)
-        for magic, mime in _MAGIC:
-            if header.startswith(magic):
-                return mime
-        return None
-    except OSError:
-        return None
-
 
 mcp = FastMCP("gemini-web-agent")
 
@@ -323,7 +263,7 @@ async def _wait_for_text_response(page: Page) -> str:
     if not current_text:
         raise asyncio.TimeoutError()
 
-    # Refusal detection — matches phrases used in _wait_for_and_save_image/_audio
+    # Refusal detection
     for phrase in ("i can't", "i'm unable", "i cannot", "i'm not able"):
         if phrase in current_text.lower():
             return f"REFUSAL:{current_text}"
@@ -349,350 +289,6 @@ async def _wait_for_text_response(page: Page) -> str:
     if sources:
         result += "\nsources:\n" + "\n".join(sources)
     return result
-
-
-async def _upload_file_to_gemini(page: Page, file_path: str) -> None:
-    """Attach a local image file to the Gemini chat input.
-
-    Strategy 1: Click upload/attach button → intercept file chooser dialog →
-    set_files(). Waits up to 10s for a thumbnail/preview to confirm upload.
-
-    Strategy 2 (fallback): Locate hidden input[type=file] and set_input_files()
-    directly without clicking any button.
-
-    Raises RuntimeError('upload_failed') if no strategy succeeds.
-    """
-    _UPLOAD_BTN_SELS = [
-        'button[aria-label*="Upload"]',
-        'button[aria-label*="Add image"]',
-        'button[aria-label*="attach"]',
-        'button[aria-label*="Attach"]',
-        '[aria-label*="upload"]',
-        '[data-test-id*="upload"]',
-    ]
-    _THUMBNAIL_SELS = [
-        '[class*="upload-preview"]',
-        '[class*="attachment"]',
-        'img[alt*="upload"]',
-        '[aria-label*="Uploaded"]',
-        'img[src^="blob:"]',
-    ]
-
-    async def _wait_for_thumbnail() -> bool:
-        for thumb_sel in _THUMBNAIL_SELS:
-            try:
-                await page.wait_for_selector(thumb_sel, timeout=10_000)
-                return True
-            except Exception:
-                pass
-        return False
-
-    # Strategy 1: click button → file chooser
-    for sel in _UPLOAD_BTN_SELS:
-        try:
-            btn = await page.wait_for_selector(sel, timeout=2_000)
-            if not btn:
-                continue
-            try:
-                async with page.expect_file_chooser(timeout=3_000) as fc_info:
-                    await btn.click()
-                file_chooser = await fc_info.value
-                await file_chooser.set_files(file_path)
-                await _wait_for_thumbnail()
-                return
-            except Exception:
-                pass
-        except Exception:
-            pass
-
-    # Strategy 2: hidden input[type=file] directly
-    try:
-        file_input = await page.query_selector('input[type="file"]')
-        if file_input:
-            await file_input.set_input_files(file_path)
-            await _wait_for_thumbnail()
-            return
-    except Exception:
-        pass
-
-    raise RuntimeError("upload_failed")
-
-
-# ── Image generation (Nano Banana / Imagen 3) ──────────────────────────────
-
-async def _wait_for_and_save_image(page: Page) -> str:
-    """Wait for Gemini to produce an image and save it.
-
-    Uses two parallel strategies:
-    - Network interceptor: catches the CDN response (fast path).
-    - DOM poller: scrolls and scans for blob/http img srcs (fallback).
-
-    Uses asyncio.Event for cross-task signaling (more reliable than
-    asyncio.Future.set_result when called from Playwright callbacks).
-
-    Returns absolute path to saved file, or 'REFUSAL:<text>'.
-    """
-    img_event    = asyncio.Event()
-    refusal_event = asyncio.Event()
-    img_data:     list[bytes] = []
-    refusal_text: list[str]   = []
-
-    async def on_response(response) -> None:
-        if img_event.is_set():
-            return
-        if not any(d in response.url for d in _GEMINI_IMAGE_DOMAINS):
-            return
-        ct = response.headers.get("content-type", "")
-        if not ct.startswith("image/"):
-            return
-        # Prefer response.body() — CDN URLs are single-use tokens so
-        # re-fetching via page.evaluate() usually returns 403.
-        try:
-            body = await response.body()
-            if body and not img_event.is_set():
-                img_data.append(body)
-                img_event.set()
-                return
-        except Exception:
-            pass
-        # Fallback: re-fetch via browser JS
-        url = response.url
-        try:
-            byte_list: list = await page.evaluate("""async (url) => {
-                const resp = await fetch(url, {credentials: 'include'});
-                if (!resp.ok) return null;
-                const buf = await resp.arrayBuffer();
-                return Array.from(new Uint8Array(buf));
-            }""", url)
-            if byte_list and not img_event.is_set():
-                img_data.append(bytes(byte_list))
-                img_event.set()
-        except Exception:
-            pass
-
-    page.on("response", on_response)
-
-    async def _poll() -> None:
-        while True:
-            try:
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            except Exception:
-                pass
-
-            # Check for refusal text
-            try:
-                els = await page.query_selector_all('model-response p, response-container p')
-                for el in els:
-                    text = await el.inner_text()
-                    if text and any(w in text.lower() for w in
-                                    ("i can't", "i'm unable", "i cannot", "i'm not able",
-                                     "can't generate", "cannot generate")):
-                        if not refusal_event.is_set():
-                            refusal_text.append(text)
-                            refusal_event.set()
-                        return
-            except Exception:
-                pass
-
-            if not img_event.is_set():
-                # Broader selector: pick up any img in model responses,
-                # including those with blob: URLs (Gemini's current behaviour).
-                broad_sels = _IMG_SELECTORS + [
-                    'model-response img',
-                    'response-container img',
-                ]
-                for sel in broad_sels:
-                    try:
-                        el = await page.query_selector(sel)
-                        if not el:
-                            continue
-                        src = await el.get_attribute("src")
-                        if not src:
-                            continue
-                        # blob: URLs are same-origin and directly fetchable
-                        # from within the page context.
-                        if src.startswith("blob:") or src.startswith("http"):
-                            byte_list: list = await page.evaluate("""async (url) => {
-                                try {
-                                    const resp = await fetch(url, {credentials: 'include'});
-                                    if (!resp.ok) return null;
-                                    const ct = resp.headers.get('content-type') || '';
-                                    // Accept blob: URLs (no ct) or image/* content
-                                    if (ct && !ct.startsWith('image/')) return null;
-                                    const buf = await resp.arrayBuffer();
-                                    return Array.from(new Uint8Array(buf));
-                                } catch (e) { return null; }
-                            }""", src)
-                            if byte_list and not img_event.is_set():
-                                img_data.append(bytes(byte_list))
-                                img_event.set()
-                                return
-                    except Exception:
-                        pass
-
-            await asyncio.sleep(2)
-
-    poll_task = asyncio.create_task(_poll())
-    try:
-        # Wait for either image or refusal, with overall timeout
-        wait_img     = asyncio.ensure_future(img_event.wait())
-        wait_refusal = asyncio.ensure_future(refusal_event.wait())
-        done, pending = await asyncio.wait(
-            {wait_img, wait_refusal},
-            timeout=270,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for t in pending:
-            t.cancel()
-    finally:
-        poll_task.cancel()
-        try:
-            page.remove_listener("response", on_response)
-        except Exception:
-            pass
-
-    if not done:
-        raise asyncio.TimeoutError()
-
-    if refusal_event.is_set():
-        return f"REFUSAL:{refusal_text[0] if refusal_text else 'content refused'}"
-
-    body = img_data[0]
-    # Detect format from magic bytes (PNG, JPEG, WEBP)
-    ext = "png"
-    if body[:3] == b"\xff\xd8\xff":
-        ext = "jpg"
-    elif body[:4] == b"RIFF":
-        ext = "webp"
-    path = os.path.join(IMAGE_OUTPUT_DIR, f"{uuid.uuid4().hex}.{ext}")
-    Path(path).write_bytes(body)
-    return os.path.abspath(path)
-
-
-# ── Audio generation (Lyra) ────────────────────────────────────────────────
-
-async def _wait_for_and_save_audio(page: Page) -> str:
-    """Wait for Gemini to produce audio and save it.
-
-    Returns absolute path to saved file, or 'REFUSAL:<text>'.
-    """
-    audio_event   = asyncio.Event()
-    refusal_event = asyncio.Event()
-    audio_data:   list[bytes] = []
-    refusal_text: list[str]   = []
-
-    async def on_response(response) -> None:
-        if audio_event.is_set():
-            return
-        ct = response.headers.get("content-type", "")
-        url_match = any(d in response.url for d in _GEMINI_AUDIO_DOMAINS)
-        audio_ct = ct.startswith("audio/") or "octet-stream" in ct
-        if not (url_match and audio_ct):
-            return
-        # Prefer response.body() first
-        try:
-            body = await response.body()
-            if body and not audio_event.is_set():
-                audio_data.append(body)
-                audio_event.set()
-                return
-        except Exception:
-            pass
-        # Fallback: re-fetch via browser JS
-        try:
-            byte_list: list = await page.evaluate("""async (url) => {
-                const resp = await fetch(url, {credentials: 'include'});
-                if (!resp.ok) return null;
-                const buf = await resp.arrayBuffer();
-                return Array.from(new Uint8Array(buf));
-            }""", response.url)
-            if byte_list and not audio_event.is_set():
-                audio_data.append(bytes(byte_list))
-                audio_event.set()
-        except Exception:
-            pass
-
-    page.on("response", on_response)
-
-    async def _poll() -> None:
-        while True:
-            try:
-                await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            except Exception:
-                pass
-
-            # Check for refusal
-            try:
-                els = await page.query_selector_all('model-response p, response-container p')
-                for el in els:
-                    text = await el.inner_text()
-                    if text and any(w in text.lower() for w in
-                                    ("i can't", "i'm unable", "i cannot", "cannot generate")):
-                        if not refusal_event.is_set():
-                            refusal_text.append(text)
-                            refusal_event.set()
-                        return
-            except Exception:
-                pass
-
-            if not audio_event.is_set():
-                for sel in _AUDIO_SELECTORS:
-                    try:
-                        el = await page.query_selector(sel)
-                        if not el:
-                            continue
-                        src = await el.get_attribute("src")
-                        if not src or not src.startswith("http"):
-                            continue
-                        byte_list: list = await page.evaluate("""async (url) => {
-                            const resp = await fetch(url, {credentials: 'include'});
-                            if (!resp.ok) return null;
-                            const buf = await resp.arrayBuffer();
-                            return Array.from(new Uint8Array(buf));
-                        }""", src)
-                        if byte_list and not audio_event.is_set():
-                            audio_data.append(bytes(byte_list))
-                            audio_event.set()
-                            return
-                    except Exception:
-                        pass
-
-            await asyncio.sleep(2)
-
-    poll_task = asyncio.create_task(_poll())
-    try:
-        wait_audio   = asyncio.ensure_future(audio_event.wait())
-        wait_refusal = asyncio.ensure_future(refusal_event.wait())
-        done, pending = await asyncio.wait(
-            {wait_audio, wait_refusal},
-            timeout=300,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        for t in pending:
-            t.cancel()
-    finally:
-        poll_task.cancel()
-        try:
-            page.remove_listener("response", on_response)
-        except Exception:
-            pass
-
-    if not done:
-        raise asyncio.TimeoutError()
-
-    if refusal_event.is_set():
-        return f"REFUSAL:{refusal_text[0] if refusal_text else 'content refused'}"
-
-    body = audio_data[0]
-    # Detect format from magic bytes (MP3, WAV, OGG)
-    ext = "mp3"
-    if body[:4] == b"RIFF":
-        ext = "wav"
-    elif body[:4] == b"OggS":
-        ext = "ogg"
-    path = os.path.join(AUDIO_OUTPUT_DIR, f"{uuid.uuid4().hex}.{ext}")
-    Path(path).write_bytes(body)
-    return os.path.abspath(path)
 
 
 # ── MCP Tools ──────────────────────────────────────────────────────────────
@@ -830,80 +426,6 @@ async def gemini_load_storage_state(
             await pw.stop()
 
 
-@mcp.tool(output_schema=None)
-async def gemini_generate_image(prompt: str) -> str:
-    """Generate an image via Gemini's web UI (Nano Banana / Imagen 3).
-    Requires a saved session (run gemini_setup or gemini_import_cookies first).
-    Returns: 'path: /abs/path/image.png\\ndescription: <prompt>'"""
-    if not _profile_exists():
-        return "Error: run gemini_setup or gemini_import_cookies first"
-
-    async with _gen_lock:
-        try:
-            _, ctx = await _get_gen_context()
-            page = await _get_or_open_page(ctx)
-            try:
-                await _ensure_gemini_ready(page)
-            except RuntimeError as e:
-                if "session_expired" in str(e):
-                    return "Error: session expired — run gemini_setup or gemini_import_cookies"
-                raise
-
-            await _submit_prompt(page, f"Generate an image: {prompt}")
-
-            try:
-                result = await _wait_for_and_save_image(page)
-            except asyncio.TimeoutError:
-                await _reset_gen_context()
-                return "Error: image generation timed out after 270s"
-
-            if result.startswith("REFUSAL:"):
-                return result[8:]
-            return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
-        except FileNotFoundError:
-            return "Error: run playwright install chromium"
-        except Exception as exc:
-            await _reset_gen_context()
-            return f"Error: {exc}"
-
-
-@mcp.tool()
-async def gemini_generate_audio(prompt: str) -> str:
-    """Generate audio via Gemini's web UI (Lyra).
-    Requires a saved session (run gemini_setup or gemini_import_cookies first).
-    Returns: 'path: /abs/path/audio.mp3\\ndescription: <prompt>'"""
-    if not _profile_exists():
-        return "Error: run gemini_setup or gemini_import_cookies first"
-
-    async with _gen_lock:
-        try:
-            _, ctx = await _get_gen_context()
-            page = await _get_or_open_page(ctx)
-            try:
-                await _ensure_gemini_ready(page)
-            except RuntimeError as e:
-                if "session_expired" in str(e):
-                    return "Error: session expired — run gemini_setup or gemini_import_cookies"
-                raise
-
-            await _submit_prompt(page, f"Generate audio: {prompt}")
-
-            try:
-                result = await _wait_for_and_save_audio(page)
-            except asyncio.TimeoutError:
-                await _reset_gen_context()
-                return "Error: audio generation timed out after 300s"
-
-            if result.startswith("REFUSAL:"):
-                return result[8:]
-            return f"path: {result}\ndescription: {prompt}"
-        except FileNotFoundError:
-            return "Error: run playwright install chromium"
-        except Exception as exc:
-            await _reset_gen_context()
-            return f"Error: {exc}"
-
-
 @mcp.tool()
 async def gemini_remember_image(image_path: str, label: str) -> str:
     """Store a local image path under a named label for later retrieval.
@@ -963,78 +485,6 @@ async def gemini_search(query: str) -> str:
                 return "Error: search timed out after 60s"
 
             return result
-        except FileNotFoundError:
-            return "Error: run playwright install chromium"
-        except Exception as exc:
-            await _reset_gen_context()
-            return f"Error: {exc}"
-
-
-@mcp.tool(output_schema=None)
-async def gemini_edit_image(image_path: str, prompt: str) -> str:
-    """Upload a local image to Gemini and apply an edit prompt.
-    Requires a saved session (run gemini_setup or gemini_import_cookies first).
-    image_path: absolute path to a PNG or JPEG file.
-    Returns: 'path: /abs/path/result.png\\ndescription: <prompt>'"""
-    if not _profile_exists():
-        return "Error: run gemini_setup or gemini_import_cookies first"
-
-    abs_path = os.path.abspath(image_path)
-    if not os.path.exists(abs_path):
-        return f"Error: image file not found: {abs_path}"
-    if _get_mime(abs_path) is None:
-        return "Error: unsupported image format (PNG and JPEG only)"
-
-    async with _gen_lock:
-        try:
-            _, ctx = await _get_gen_context()
-            page = await _get_or_open_page(ctx)
-            # Navigate to a fresh conversation — required so stale context from
-            # prior searches or generations doesn't cause Gemini to misinterpret
-            # the edit prompt.
-            await page.goto(_GEMINI_APP_URL, wait_until="domcontentloaded")
-            try:
-                await _ensure_gemini_ready(page)
-            except RuntimeError as e:
-                if "session_expired" in str(e):
-                    return "Error: session expired — run gemini_setup or gemini_import_cookies"
-                raise
-
-            try:
-                await _upload_file_to_gemini(page, abs_path)
-            except RuntimeError as e:
-                if "upload_failed" in str(e):
-                    return "Error: could not attach image — check Gemini UI for upload button changes"
-                raise
-
-            # Type prompt WITHOUT calling _submit_prompt() — _submit_prompt does
-            # Ctrl+A + Delete which deletes the attachment chip from the
-            # contenteditable div before the message is sent.
-            inp = await _find_input(page)
-            await inp.click()
-            await page.keyboard.type(prompt, delay=20)
-            sent = False
-            for sel in _SEND_SELECTORS:
-                try:
-                    btn = await page.wait_for_selector(sel, timeout=2_000)
-                    if btn:
-                        await btn.click()
-                        sent = True
-                        break
-                except Exception:
-                    pass
-            if not sent:
-                await page.keyboard.press("Enter")
-
-            try:
-                result = await _wait_for_and_save_image(page)
-            except asyncio.TimeoutError:
-                await _reset_gen_context()
-                return "Error: image generation timed out after 270s"
-
-            if result.startswith("REFUSAL:"):
-                return result[8:]
-            return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
         except FileNotFoundError:
             return "Error: run playwright install chromium"
         except Exception as exc:
