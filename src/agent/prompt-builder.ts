@@ -1,7 +1,7 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources';
 import type Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'crypto';
-import { RESEARCH_DISCIPLINE } from './prompt-fragments';
+import { RESEARCH_DISCIPLINE, buildImageGenDiscipline } from './prompt-fragments';
 import {
   getAllAgents,
   getAgentById,
@@ -488,9 +488,18 @@ export async function buildPromptTiers(
     if (secretsBlock) stable += secretsBlock;
   }
 
-  // Static framing + research discipline.
+  // Static framing + research discipline + image-generation nudge for agents
+  // that have image tools elevated via extra_core_tools.
   if (includeTurnContextFraming) stable += TURN_CONTEXT_FRAMING;
   if (includeResearchDiscipline) stable += RESEARCH_DISCIPLINE;
+  if (agentRecord?.extra_core_tools) {
+    try {
+      const elevated = JSON.parse(agentRecord.extra_core_tools);
+      if (Array.isArray(elevated)) {
+        stable += buildImageGenDiscipline(elevated);
+      }
+    } catch { /* ignore malformed JSON */ }
+  }
 
   // ── CONTEXT TIER ────────────────────────────────────────────────────────────
   const context: string[] = [];

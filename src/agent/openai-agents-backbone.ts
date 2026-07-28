@@ -89,7 +89,12 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   // can report back with the right message.
   let idleAborted = false;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
-  const idleMs = config.openaiAgents.streamIdleMs;
+  // hermes (Grok) has slower pre-tool-call decision latency than other
+  // OpenAI-compat providers — give it a longer idle leash than the default so
+  // genuine "thinking before an image-gen tool_call" isn't mistaken for a hang.
+  const idleMs = opts.providerKey === 'hermes'
+    ? config.openaiAgents.streamIdleMsHermes
+    : config.openaiAgents.streamIdleMs;
   const armIdle = () => {
     if (idleMs <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);

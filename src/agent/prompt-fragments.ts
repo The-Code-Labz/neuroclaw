@@ -21,9 +21,31 @@ export const RESEARCH_DISCIPLINE =
   '0-result here means the open web genuinely refused; move on, do not retry it verbatim.\n' +
   '2. `perplexity_search` / `perplexity_research` — answer a synthesized question directly (best for "list/compare/' +
   'who-is" questions). Usually the fastest path when web_search is thin.\n' +
-  '3. `deep_research`, `crawl4ai`, `web_research`, or `gemini_web` / `grok_web` — deeper multi-source synthesis.\n' +
+  '3. `crawl4ai`, or `gemini_web` / `grok_web` — deeper multi-source synthesis.\n' +
   '4. `browser_agent` (or `browserless_fetch`) — open a specific known source URL and read it, when you need one page.\n' +
   'Only after rungs 1–4 genuinely come up empty may you tell the user you could not find it — and then say exactly ' +
   'which tools you tried and what each returned, never a bare "I couldn\'t find it."\n' +
   'This applies to identification too (e.g. naming what is in an image): describe what you can observe, then RESEARCH ' +
   'the identification with the ladder above. Do not repeatedly ask the user to name things you can verify yourself.';
+
+/**
+ * Image-generation discipline: image-focused agents often have image tools
+ * elevated to their upfront list via extra_core_tools, but still stall and
+ * narrate "I will generate..." without ever emitting the tool_call. Naming the
+ * tools explicitly in the prompt gives them a direct nudge to call rather than
+ * describe. Generated from the agent's actual elevated image tool names.
+ */
+const IMAGE_GEN_TOOL_HINT =
+  '\n\n## Image-generation discipline — call the tool, don\'t narrate\n' +
+  'When the user asks for an image, panel, illustration, scene, or any visual, call one of your DIRECT ' +
+  'image-generation tools immediately. Do NOT say you will generate and then stop; do NOT ask permission first. ' +
+  'The tools below are already in your upfront tool list — use them. If one fails or is blocked by content ' +
+  'moderation, try the next in the list rather than giving up.\n';
+
+const IMAGE_GEN_NAME_RE = /(?:^|[_-])(?:image|generate|imagine|grok[_-]?web|venice|abacus|seedream|flux|nano.?banana|gpt.?image|gemini.?image|dalle|midjourney)(?:[_-]|$)/i;
+
+export function buildImageGenDiscipline(elevatedToolNames: string[]): string {
+  const imageTools = elevatedToolNames.filter(n => IMAGE_GEN_NAME_RE.test(n));
+  if (imageTools.length === 0) return '';
+  return IMAGE_GEN_TOOL_HINT + 'Your elevated image tools: ' + imageTools.map(n => '`' + n + '`').join(', ') + '.\n';
+}

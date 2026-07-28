@@ -657,6 +657,16 @@ export const config = {
       // nothing is ever delivered ("she won't reply"). Re-armed on every SDK
       // event, so it only fires on genuine silence. 0 disables.
       streamIdleMs: parseInt(process.env.OPENAI_AGENTS_STREAM_IDLE_MS ?? '120000', 10),
+      // Hermes (Grok) is observed to sit silent noticeably longer than other
+      // OpenAI-compat providers before it emits its FIRST tool_call token on an
+      // image-gen decision — the generic 120s idle watchdog was killing the
+      // turn before Grok ever got to call the tool ("says she'll generate,
+      // never does" — see project_grok_mcp_idle_timeout_fix for the sibling
+      // MCP-tool-layer version of this same class of bug). Give hermes-routed
+      // turns (Yui/Serafall/Miyuki/Yui-style image agents) a longer leash
+      // without loosening the watchdog for every other provider. Falls back to
+      // streamIdleMs when unset.
+      streamIdleMsHermes: parseInt(process.env.OPENAI_AGENTS_STREAM_IDLE_MS_HERMES ?? '240000', 10),
       // Absolute backstop ceiling (project: Jarvis long-run triage), mirroring the
       // claude plane's timeoutMs. The streamIdleMs watchdog above only catches
       // SILENCE — a runaway loop that keeps streaming tokens or firing fast tools
