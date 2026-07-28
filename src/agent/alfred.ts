@@ -1403,6 +1403,23 @@ async function chatStreamAntigravityCli(
       }
     }
 
+    // Guard: agy's own model backend can fail mid-turn and print
+    // "[An error occurred. Reference: <uuid>]" directly into its TUI pane
+    // instead of calling the respond MCP tool. The pane-scrape fallback in
+    // AgySessions has no awareness of that marker and returns it as if it
+    // were a real reply, which then gets persisted to history and re-fed
+    // into the next turn — the actual source of the "why do I keep getting
+    // this error" self-referential loop. Same check chatStreamClaudeCli
+    // already uses; apply it here before it ever reaches onChunk/saveMessage.
+    if (isErrorReply(textAccum)) {
+      logger.error('antigravity: provider returned error text as reply — not persisting', {
+        sessionId, agentId, key, text: textAccum.trim().slice(0, 200),
+      });
+      if (ownsRun) endRun(activeRunId, { status: 'error', error_text: textAccum.trim().slice(0, 400) });
+      textAccum = `⚠️ The Gemini (agy) session hit an internal error mid-reply and didn't produce a real answer. ` +
+                  `Send a follow-up to retry — the session is still alive.`;
+    }
+
     await onChunk(textAccum);
     generation?.end({ output: textAccum, metadata: { outputTokens: estimateTokens(textAccum) } });
   } else {
