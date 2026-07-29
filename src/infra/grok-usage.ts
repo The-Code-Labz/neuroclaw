@@ -68,16 +68,23 @@ type GrokLogLine = { ts?: string; msg?: string; ctx?: { config?: GrokConfig; sub
 
 // Fail-fast auth check: the CLI self-refreshes OIDC, but if the token file is gone
 // or has lost its refresh_token there's nothing to refresh and `/usage` would hang.
-function authState(): { ok: boolean; error?: string } {
+//
+// Exported as the single source of truth so grok-login.ts shares this exact
+// predicate instead of carrying its own copy — duplicated auth checks are how
+// the Claude expiry bug survived three separate fixes.
+export function grokAuthState(): { ok: boolean; error?: string } {
   try {
     const raw = JSON.parse(fs.readFileSync(authPath(), 'utf-8')) as Record<string, { refresh_token?: string }>;
     const entry = Object.values(raw)[0];
-    if (!entry?.refresh_token) return { ok: false, error: 'Grok CLI not logged in — run `grok` to authenticate' };
+    if (!entry?.refresh_token) return { ok: false, error: 'Grok CLI signed out — sign in to restore subscription tracking' };
     return { ok: true };
   } catch {
-    return { ok: false, error: 'No Grok CLI auth (~/.grok/auth.json) — run `grok` to log in' };
+    // xAI rejected the refresh token and the CLI deleted auth.json; only a
+    // browser approval can fix this, so point at the button rather than a shell.
+    return { ok: false, error: 'Grok CLI signed out — sign in to restore subscription tracking' };
   }
 }
+const authState = grokAuthState;
 
 // Scan unified.jsonl from the end for the newest billing line at/after `sinceMs`.
 function readFreshBilling(sinceMs: number): GrokLogLine | null {

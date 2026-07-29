@@ -63,7 +63,11 @@ const QUOTA_PROVIDERS = [
   { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows' },
   { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
   { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: '/api/providers/kimi/usage',        style: 'windows' },
-  { key: 'grok',        label: 'Grok CLI',   color: '#f4f4f5',     endpoint: '/api/providers/grok/usage',        style: 'windows' },
+  // Grok is the one provider that can't self-heal: a logout is terminal (xAI
+  // rejects the refresh token, the CLI deletes auth.json) so re-auth needs a
+  // human browser approval. `login` opts this tile into the sign-in flow.
+  { key: 'grok',        label: 'Grok CLI',   color: '#f4f4f5',     endpoint: '/api/providers/grok/usage',        style: 'windows',
+    login: { start: '/api/providers/grok/login/start', status: '/api/providers/grok/login/status', label: 'Sign in to Grok' } },
   { key: 'openrouter',  label: 'OpenRouter', color: '#60a5fa',     endpoint: '/api/providers/openrouter/usage',  style: 'windows' },
   { key: 'voidai',      label: 'VoidAI',     color: '#c084fc',     endpoint: '/api/providers/voidai/usage',      style: 'windows' },
   { key: 'kie',         label: 'KIE AI',     color: '#2dd4bf',     endpoint: '/api/providers/kie/usage',          style: 'windows' },
@@ -73,9 +77,84 @@ const QUOTA_PROVIDERS = [
   { key: 'openart',     label: 'OpenArt',    color: '#fbbf24',     endpoint: '/api/providers/openart/usage',      style: 'windows' },
 ];
 
+// Device-code sign-in for providers whose logout can't be auto-healed (Grok).
+// The CLI hands back an authorize URL with the user_code already embedded, then
+// polls and self-completes on approval — so there is nothing to paste back.
+function ProviderLogin({ cfg, color, onDone }) {
+  const [state, setState] = React.useState(null);
+  const [busy, setBusy] = React.useState(false);
+  const pollRef = React.useRef(null);
+
+  React.useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
+
+  const poll = React.useCallback(() => {
+    window.NC_API.get(cfg.status)
+      .then(s => {
+        setState(s);
+        if (s.status === 'complete') {
+          if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+          onDone?.();                       // usage tile refetches itself
+        } else if (s.status !== 'pending') {
+          if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+        }
+      })
+      .catch(() => { /* transient; next tick retries */ });
+  }, [cfg.status, onDone]);
+
+  const start = () => {
+    setBusy(true);
+    // NC_API's default 10s abort is shorter than the server's URL wait, so pass
+    // an explicit timeout — and if the client still gives up, fall back to
+    // polling: the backend may have issued a perfectly good URL regardless.
+    window.NC_API.post(cfg.start, {}, 25000)
+      .then(s => {
+        setState(s);
+        if (s.status === 'pending' && !pollRef.current) pollRef.current = setInterval(poll, 3000);
+      })
+      .catch(e => {
+        setState({ status: 'pending', error: String(e?.message || e) });
+        if (!pollRef.current) pollRef.current = setInterval(poll, 3000);
+        poll();
+      })
+      .finally(() => setBusy(false));
+  };
+
+  if (state?.status === 'complete') {
+    return <span className="mono" style={{ fontSize: 10, color, marginTop: 6, display: 'block' }}>signed in ✓ refreshing…</span>;
+  }
+
+  return (
+    <div style={{ marginTop: 8 }}>
+      {state?.url ? (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+          <a href={state.url} target="_blank" rel="noreferrer" className="mono"
+             style={{ fontSize: 10, color, textDecoration: 'underline', wordBreak: 'break-all' }}>
+            Open this URL to approve →
+          </a>
+          {state.code && (
+            <span className="mono muted" style={{ fontSize: 10 }}>confirm code <b style={{ color }}>{state.code}</b></span>
+          )}
+          <span className="mono muted" style={{ fontSize: 9 }}>
+            {state.status === 'pending' ? 'waiting for approval…' : (state.error || state.status)}
+          </span>
+        </div>
+      ) : (
+        <button className="btn" onClick={start} disabled={busy}
+                style={{ fontSize: 10, padding: '3px 8px', borderColor: `${color}55`, color }}>
+          {busy ? 'starting…' : (cfg.label || 'Sign in')}
+        </button>
+      )}
+      {state?.error && !state.url && (
+        <span className="mono muted" style={{ fontSize: 9, display: 'block', marginTop: 4 }}>{state.error}</span>
+      )}
+    </div>
+  );
+}
+
 function QuotaPanel({ providerCfg }) {
   const [data, setData] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
+  const [reloadKey, setReloadKey] = React.useState(0);
 
   React.useEffect(() => {
     if (!providerCfg.endpoint) { setLoading(false); return; }  // note-only panel (e.g. Kimi)
@@ -94,7 +173,7 @@ function QuotaPanel({ providerCfg }) {
       });
     attempt(false);
     return () => { cancelled = true; if (retry) clearTimeout(retry); };
-  }, [providerCfg.endpoint]);
+  }, [providerCfg.endpoint, reloadKey]);
 
   const color = providerCfg.color;
 
@@ -141,7 +220,13 @@ function QuotaPanel({ providerCfg }) {
               {data.plan && <span className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{data.plan}</span>}
             </div>
           ) : (
-            <span className="mono muted" style={{ fontSize: 11 }}>{data.error || 'run `codex login`'}</span>
+            <div>
+              <span className="mono muted" style={{ fontSize: 11 }}>{data.error || 'run `codex login`'}</span>
+              {providerCfg.login && (
+                <ProviderLogin cfg={providerCfg.login} color={color}
+                               onDone={() => setReloadKey(k => k + 1)} />
+              )}
+            </div>
           )}
         </div>
       )}

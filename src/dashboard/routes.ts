@@ -1196,6 +1196,37 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // Grok device-code login. A Grok logout is terminal (xAI rejects the refresh
+  // token and the CLI deletes auth.json), so unlike Claude this cannot be
+  // auto-healed — a human must approve in a browser. These routes surface that
+  // flow as a button instead of an SSH-and-re-auth chore. See infra/grok-login.ts.
+  app.post('/api/providers/grok/login/start', async (c) => {
+    try {
+      const { startGrokLogin } = await import('../infra/grok-login');
+      return c.json(await startGrokLogin());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/grok/login/status', async (c) => {
+    try {
+      const { getGrokLoginState } = await import('../infra/grok-login');
+      return c.json(getGrokLoginState());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/providers/grok/login/cancel', async (c) => {
+    try {
+      const { cancelGrokLogin } = await import('../infra/grok-login');
+      return c.json(cancelGrokLogin());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
   app.get('/api/providers/openrouter/usage', async (c) => {
     try {
       // Prepaid credit balance via OpenRouter's REST /credits. Plain HTTP, no PTY.
