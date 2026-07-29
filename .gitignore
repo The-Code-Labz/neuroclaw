@@ -120,3 +120,21 @@ scripts/.backfill-images-state.json
 
 # Runtime forensic/agent export artifacts (workspace-exempt bucket, never commit)
 _shared/
+
+# ---------- External project checkouts (belong in /home/nclaw-external, NOT here) ----------
+# Agents sometimes clone/scaffold separate products into this deploy tree. Ignore
+# them so they can never clutter `git status` or be swept into a NeuroClaw commit.
+# (The manga-sanctuary clobber of 2026-07 is why this block exists.)
+/novel-sanctuary/
+/novel-sanctuary-audit/
+/muse-seed-craft/
+/project-pal/
+/bill-payment-hub/
+/huashu-design/
+/searxng-playground-pro/
+/sk-repo/
+/sk-git/
+/repo/
+/build-test/
+/_grok_probe.ts
+compression-telemetry.json

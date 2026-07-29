@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPO_ROOT="${NC_GIT_REPO_ROOT:-/home/neuroclaw-v1}"
 LOG_FILE="$REPO_ROOT/logs/git-audit.log"
-NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-0}"
+NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-$(cat "$REPO_ROOT/.git/nc-git-enforce" 2>/dev/null || echo 0)}"
 NC_GIT_LOCK_DISABLED="${NC_GIT_LOCK_DISABLED:-0}"
 NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
 NC_GIT_SELF_UPDATE="${NC_GIT_SELF_UPDATE:-0}"
