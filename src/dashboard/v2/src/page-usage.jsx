@@ -57,6 +57,15 @@ function fmtCost(usd, provider) {
 
 // ── Subscription quota panel ─────────────────────────────────────────────────
 
+// Most providers report 1-2 windows (a 5h + weekly bucket). Per-model providers
+// are the exception: Antigravity emits ONE window per model it has quota for, so
+// its tile grows with the account's model list. The quota cards live in a CSS
+// grid, where every tile in a row stretches to the tallest one — so an unbounded
+// list doesn't just make its own tile long, it drags its neighbours with it.
+// Cap the list and let it scroll instead.
+const WINDOW_LIST_MAX_H = 200;   // ≈5 windows; taller lists scroll
+const WINDOW_LIST_SCROLL_AT = 5; // only reserve a scrollbar gutter past this
+
 const QUOTA_PROVIDERS = [
   { key: 'antigravity', label: 'Antigravity', color: '#34d399',     endpoint: '/api/providers/antigravity/usage', style: 'windows' },
   { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows' },
@@ -198,6 +207,18 @@ function QuotaPanel({ providerCfg }) {
         <div>
           {data.ok && data.windows?.length > 0 ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {/* maxHeight is self-limiting: no scrollbar renders while the list
+                  already fits, so short-window providers are pixel-identical. */}
+              <div style={{
+                display: 'flex', flexDirection: 'column', gap: 8,
+                maxHeight: WINDOW_LIST_MAX_H,
+                overflowY: 'auto',
+                scrollbarWidth: 'thin',
+                scrollbarColor: `${color}66 transparent`,
+                // Reserve the gutter only when it can actually scroll, so the
+                // bars don't shift for providers that were never clipped.
+                paddingRight: data.windows.length > WINDOW_LIST_SCROLL_AT ? 6 : 0,
+              }}>
               {data.windows.map(w => (
                 <div key={w.label}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
@@ -216,6 +237,13 @@ function QuotaPanel({ providerCfg }) {
                   )}
                 </div>
               ))}
+              </div>
+              {/* A thin scrollbar is easy to miss — say so explicitly. */}
+              {data.windows.length > WINDOW_LIST_SCROLL_AT && (
+                <span className="mono muted" style={{ fontSize: 9 }}>
+                  {data.windows.length} models · scroll for more
+                </span>
+              )}
               {data.note && <span className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{data.note}</span>}
               {data.plan && <span className="mono muted" style={{ fontSize: 10, marginTop: 4 }}>{data.plan}</span>}
             </div>
