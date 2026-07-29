@@ -2,6 +2,7 @@ import { bgChatCompletion } from './openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { stripNegationTags } from '../system/agent-caps-format';
+import { getDb, updateAgentRecord } from '../db';
 
 /**
  * Agent-capability auto-extraction.
@@ -157,4 +158,49 @@ export async function extractCapabilitiesFromPrompt(
   const tags = clampTags(parsed);
   logger.info('capability-extractor: extracted', { name, tags });
   return tags;
+}
+
+// ── Self-healing sweep ────────────────────────────────────────────────────
+//
+// The on-create/on-edit hooks in routes.ts (fire-and-forget regen) have been
+// silently lost from the live checkout multiple times (2026-07-15, -22, -28)
+// despite being committed — this is a shared, multi-agent, frequently-
+// uncommitted working tree, and routes.ts gets clobbered by concurrent WIP
+// edits/stashes independent of git history. Re-adding the hook a 4th time
+// doesn't fix the actual failure mode (file drift), so this sweep makes the
+// invariant self-healing instead of "must never regress": any active,
+// non-temporary agent with a system_prompt but empty capabilities gets
+// caught and backfilled automatically, regardless of whether the create/edit
+// hooks are currently present. Runs on the existing 5-min cleanup tick.
+let sweepInFlight = false;
+
+export async function sweepMissingAgentCapabilities(): Promise<number> {
+  if (sweepInFlight) return 0;
+  sweepInFlight = true;
+  try {
+    const db = getDb();
+    const rows = db.prepare(`
+      SELECT id, name, description, system_prompt FROM agents
+      WHERE status = 'active' AND (temporary IS NULL OR temporary != 1)
+        AND (capabilities IS NULL OR capabilities = '[]' OR capabilities = '')
+        AND system_prompt IS NOT NULL AND trim(system_prompt) != ''
+    `).all() as Array<{ id: string; name: string; description: string | null; system_prompt: string }>;
+
+    let fixed = 0;
+    for (const row of rows) {
+      try {
+        const caps = await extractCapabilitiesFromPrompt(row.name, row.description, row.system_prompt);
+        updateAgentRecord(row.id, { capabilities: caps });
+        logger.info('capability-sweep: backfilled', { agentId: row.id, name: row.name, caps });
+        fixed++;
+      } catch (err) {
+        logger.warn('capability-sweep: extraction failed for agent', {
+          agentId: row.id, name: row.name, error: (err as Error).message,
+        });
+      }
+    }
+    return fixed;
+  } finally {
+    sweepInFlight = false;
+  }
 }

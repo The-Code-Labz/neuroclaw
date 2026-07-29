@@ -5,6 +5,7 @@ import { cleanupOldTasks } from './background-tasks';
 import { isSessionCleanupRunning } from './session-cleanup';
 import { sweepOrphans, sweepUploads } from './workspace';
 import { config } from '../config';
+import { sweepMissingAgentCapabilities } from '../agent/capability-extractor';
 
 export function expireTemporaryAgents(): number {
   const db  = getDb();
@@ -59,6 +60,9 @@ export function startCleanupScheduler(): void {
   if (n > 0) logger.info(`cleanup: expired ${n} temp agent(s) on startup`);
   purgeOldDebugLogs();
   sweepWorkspaces();
+  void sweepMissingAgentCapabilities()
+    .then(count => { if (count > 0) logger.info(`capability-sweep: backfilled ${count} agent(s) on startup`); })
+    .catch(err => logger.warn('capability-sweep: startup sweep failed', { error: (err as Error).message }));
 
   // Every 5 minutes
   cleanupTimer = setInterval(() => {
@@ -74,6 +78,13 @@ export function startCleanupScheduler(): void {
     purgeOldDebugLogs();
     cleanupOldTasks(); // evict completed background tasks older than 1h from the in-memory Map
     sweepWorkspaces(); // reap orphaned/aged workspaces + age out generated uploads media
+    // Self-healing net for the on-create/on-edit capability hooks in routes.ts,
+    // which have silently gone missing from this shared checkout multiple
+    // times independent of git history — catches any agent that slipped
+    // through within 5 minutes instead of days.
+    void sweepMissingAgentCapabilities()
+      .then(count2 => { if (count2 > 0) logger.info(`capability-sweep: backfilled ${count2} agent(s)`); })
+      .catch(err => logger.warn('capability-sweep: periodic sweep failed', { error: (err as Error).message }));
   }, 5 * 60 * 1000);
 
   logger.info('cleanup: temp-agent scheduler started (every 5 min)');
