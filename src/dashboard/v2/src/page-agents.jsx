@@ -77,11 +77,23 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [voidaiModels,      setVoidaiModels]      = React.useState([]);
   const [anthropicModels,  setAnthropicModels]   = React.useState([]);
   const [codexModels,      setCodexModels]       = React.useState([]);
+  // Offline fallback only — replaced by /api/models?provider=antigravity on load.
+  // These MUST use the real catalog ids (`antigravity/<slug>`); the previous
+  // `google/antigravity-*` ids existed nowhere in the catalog or in agy, so a
+  // failed fetch offered four models that could never be selected successfully.
+  // Verified against `agy models` (agy 1.1.8, 2026-07-29).
   const [antigravityModels,setAntigravityModels] = React.useState([
-    { model_id: 'google/antigravity-gemini-3.1-pro',           tier: 'high', provider: 'antigravity', is_available: true },
-    { model_id: 'google/antigravity-claude-opus-4-6-thinking', tier: 'high', provider: 'antigravity', is_available: true },
-    { model_id: 'google/antigravity-claude-sonnet-4-6',        tier: 'mid',  provider: 'antigravity', is_available: true },
-    { model_id: 'google/antigravity-gemini-3-flash',           tier: 'low',  provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-6-flash-high',      tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-6-flash-medium',    tier: 'mid',  provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-6-flash-low',       tier: 'low',  provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-5-flash-high',      tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-5-flash-medium',    tier: 'mid',  provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-5-flash-low',       tier: 'low',  provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-1-pro-high',        tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gemini-3-1-pro-low',         tier: 'mid',  provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/claude-sonnet-4-6-thinking', tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/claude-opus-4-6-thinking',   tier: 'high', provider: 'antigravity', is_available: true },
+    { model_id: 'antigravity/gpt-oss-120b-medium',        tier: 'mid',  provider: 'antigravity', is_available: true },
   ]);
   const [openrouterModels, setOpenrouterModels]  = React.useState([]);
   const [ollamaModels,     setOllamaModels]      = React.useState([]);

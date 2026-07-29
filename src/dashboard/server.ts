@@ -50,6 +50,7 @@ import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { validateRegistryShapes } from '../tools/registry';
 import { startProviderHealthPolling } from '../infra/provider-health';
 import { startGrokUsageWarmer } from '../infra/grok-usage';
+import { startAntigravityUsageWarmer } from '../infra/antigravity-usage';
 import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
 import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootstrap';
@@ -683,6 +684,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   validateRegistryShapes(); // warn on schema/shape drift (tools validating differently per plane)
   startProviderHealthPolling(); // WS2: usage-window → soft cooldown bridge
   startGrokUsageWarmer(); // keep Grok CLI usage cache hot (cold PTY drive > panel's 10s fetch timeout)
+  startAntigravityUsageWarmer(); // same: agy /usage is TUI-only, so warm it out-of-band
   startConfigWatcher();
   startCleanupScheduler();
   checkStandardsFreshness();

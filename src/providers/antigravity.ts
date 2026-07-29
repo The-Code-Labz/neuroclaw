@@ -54,15 +54,23 @@ function resolveSettingsPath(): string {
   return path.join(base, 'settings.json');
 }
 
-// Authoritative model list — verified against agy's "Switch Model" menu (2026-05-28).
-// The live fetch is disabled (non-deterministic LLM response); this list is the
-// ground truth. Update here when agy adds or removes models.
+// Authoritative model list — display names must match agy EXACTLY, because
+// writeModelToSettings() puts them straight into settings.json and agy rejects
+// anything it doesn't recognise ("Error: invalid model selection").
+//
+// Ground truth (re-verified live 2026-07-29, agy 1.1.8) from two sources that
+// agree: `agy models` (slugs) and the "Available models:" block agy prints when
+// handed an unknown --model. Update here when agy adds or removes models; the
+// live refresh below keeps availability in sync automatically.
 export const MODEL_DISPLAY_NAMES: Record<string, string> = {
-  'antigravity/gemini-3-5-flash-medium':   'Gemini 3.5 Flash (Medium)',
+  'antigravity/gemini-3-6-flash-high':     'Gemini 3.6 Flash (High)',
+  'antigravity/gemini-3-6-flash-medium':   'Gemini 3.6 Flash (Medium)',
+  'antigravity/gemini-3-6-flash-low':      'Gemini 3.6 Flash (Low)',
   'antigravity/gemini-3-5-flash-high':     'Gemini 3.5 Flash (High)',
+  'antigravity/gemini-3-5-flash-medium':   'Gemini 3.5 Flash (Medium)',
   'antigravity/gemini-3-5-flash-low':      'Gemini 3.5 Flash (Low)',
-  'antigravity/gemini-3-1-pro-low':        'Gemini 3.1 Pro (Low)',
   'antigravity/gemini-3-1-pro-high':       'Gemini 3.1 Pro (High)',
+  'antigravity/gemini-3-1-pro-low':        'Gemini 3.1 Pro (Low)',
   'antigravity/claude-sonnet-4-6-thinking':'Claude Sonnet 4.6 (Thinking)',
   'antigravity/claude-opus-4-6-thinking':  'Claude Opus 4.6 (Thinking)',
   'antigravity/gpt-oss-120b-medium':       'GPT-OSS 120B (Medium)',
@@ -293,12 +301,77 @@ export const ANTIGRAVITY_MODELS = Object.keys(MODEL_DISPLAY_NAMES);
 
 // ── Live queries via CLI slash commands ───────────────────────────────────────
 
-// `agy --print /models` sends "/models" as a chat message to an LLM — the
-// response is conversational and non-deterministic; we can never reliably parse
-// real model IDs from it. Always return [] so refreshAntigravity() falls back to
-// the compile-time MODEL_DISPLAY_NAMES list, which is the authoritative source.
-export async function fetchAntigravityModels(): Promise<string[]> {
-  return [];
+const TIER_WORDS = new Set(['high', 'medium', 'low', 'thinking']);
+
+// agy's own slug↔display naming is not bijective: `agy models` reports
+// "claude-sonnet-4-6" but its display name is "Claude Sonnet 4.6 (Thinking)",
+// which slugifies to "...-4-6-thinking" — so the reverse lookup misses and we'd
+// derive "Claude Sonnet 4 6", a name agy rejects outright. Exact-slug overrides
+// for those irregular cases. (Claude Opus already carries "-thinking" in its
+// slug, so it maps cleanly and needs no entry.)
+const SLUG_DISPLAY_OVERRIDES: Record<string, string> = {
+  'claude-sonnet-4-6': 'Claude Sonnet 4.6 (Thinking)',
+};
+
+// Best-effort slug → display name, used ONLY for models agy grows that aren't in
+// the curated map yet (e.g. "gemini-4.0-flash-high" → "Gemini 4.0 Flash (High)").
+// Irregular names (Claude's "4.6" + implicit "(Thinking)") are covered by the map,
+// so derivation never has to guess at them.
+function deriveDisplayName(slug: string): string {
+  const parts = slug.split('-');
+  const tier = parts.length > 1 && TIER_WORDS.has(parts[parts.length - 1]) ? parts.pop()! : null;
+  const base = parts
+    .map(p => (/^[0-9]/.test(p) ? p : p.charAt(0).toUpperCase() + p.slice(1)))
+    .join(' ');
+  return tier ? `${base} (${tier.charAt(0).toUpperCase()}${tier.slice(1)})` : base;
+}
+
+/**
+ * Live model list via the `agy models` subcommand.
+ *
+ * History: this used to run `agy --print /models`, which sends "/models" as a
+ * *chat message* — the LLM's prose reply got slugified straight into the catalog
+ * (82 rows of junk like "antigravity/###-how-to-switch-models..."). It was then
+ * hard-disabled to stop the bleeding, which froze the list and left the entire
+ * Gemini 3.6 family unselectable.
+ *
+ * `agy models` is a real subcommand: deterministic, one slug per line, exit 0.
+ * The strict slug guard below is what makes re-enabling this safe — any prose
+ * line (spaces/punctuation) is rejected rather than slugified into the catalog.
+ * Returns display names because refreshAntigravity() keys off them.
+ */
+export async function fetchAntigravityModels(timeoutMs = 15_000): Promise<string[]> {
+  const cmd = resolveCliBinary();
+  if (!cmd) return [];
+  return new Promise(resolve => {
+    const child = spawn(cmd, ['models'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      resolve([]);
+    }, timeoutMs);
+    child.stdout!.on('data', (d: Buffer) => { out += d.toString(); });
+    child.on('error', () => { clearTimeout(timer); resolve([]); });
+    child.on('close', (code: number | null) => {
+      clearTimeout(timer);
+      if (code !== 0) return resolve([]);
+      const names: string[] = [];
+      for (const raw of out.split('\n')) {
+        const slug = raw.trim();
+        // Slug guard — a model id only: lowercase alnum/dot/dash, must contain a
+        // dash, no whitespace. Prose can never pass this.
+        if (!slug || !/^[a-z0-9][a-z0-9.-]*$/.test(slug) || !slug.includes('-')) continue;
+        const known = SLUG_DISPLAY_OVERRIDES[slug] ?? MODEL_DISPLAY_NAMES[slugifyAntigravityModel(slug)];
+        if (known) { names.push(known); continue; }
+        const derived = deriveDisplayName(slug);
+        logger.warn('antigravity: model not in curated map — derived display name', { slug, derived });
+        names.push(derived);
+      }
+      // Never let a partial/empty parse wipe the catalog; caller falls back to
+      // the curated list when we return [].
+      return resolve(names.length > 0 ? names : []);
+    });
+  });
 }
 
 export interface AntigravityUsageRow {
