@@ -84,6 +84,10 @@ const QUOTA_PROVIDERS = [
   { key: 'venice',      label: 'Venice',     color: '#fb7185',     endpoint: '/api/providers/venice/usage',       style: 'windows' },
   { key: 'abacus',      label: 'Abacus',     color: '#818cf8',     endpoint: '/api/providers/abacus/usage',       style: 'windows' },
   { key: 'openart',     label: 'OpenArt',    color: '#fbbf24',     endpoint: '/api/providers/openart/usage',      style: 'windows' },
+  // OpenAI has no credit-balance API (browser-session-only), so this tile shows
+  // month-to-date org spend; it becomes a true remaining gauge once
+  // OPENAI_CREDIT_BUDGET is set. Needs an sk-admin-… key, not the sk-proj- one.
+  { key: 'openai',      label: 'OpenAI',     color: '#10a37f',     endpoint: '/api/providers/openai/usage',       style: 'windows' },
 ];
 
 // Device-code sign-in for providers whose logout can't be auto-healed (Grok).

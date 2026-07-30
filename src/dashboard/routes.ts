@@ -1308,6 +1308,21 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  app.get('/api/providers/openai/usage', async (c) => {
+    try {
+      // OpenAI org spend via the Admin API (/v1/organization/costs), which needs
+      // a SEPARATE sk-admin-… key with the api.usage.read scope. There is no API
+      // for the remaining credit balance at all — the legacy credit_grants
+      // endpoint is browser-session-only and 403s for admin keys too — so this
+      // is month-to-date spend, drained against OPENAI_CREDIT_BUDGET when the
+      // operator declares one. See src/infra/openai-usage.ts.
+      const { fetchOpenAiUsage } = await import('../infra/openai-usage');
+      return c.json(await fetchOpenAiUsage());
+    } catch (err) {
+      return c.json({ ok: false, provider: 'openai', windows: [], error: (err as Error).message }, 500);
+    }
+  });
+
   app.get('/api/providers/higgsfield/usage', async (c) => {
     try {
       // Higgsfield subscription credit balance via the OAuth-gated MCP

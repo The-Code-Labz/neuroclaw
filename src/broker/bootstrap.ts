@@ -226,6 +226,15 @@ export const SECRET_REGISTRY: SecretRegistryEntry[] = [
   // fal balance (usage panel) is ADMIN-key gated — a SEPARATE key from the queue
   // key above. Optional; when present the fal.ai usage panel lights up.
   { brokerNames: ['FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_API_KEY', 'SHARED_FAL_ADMIN_KEY'], envVar: 'FAL_ADMIN_API_KEY' },
+  // OpenAI org spend (usage panel) is ADMIN-key gated — an `sk-admin-…` key with
+  // the `api.usage.read` scope, SEPARATE from the `sk-proj-…` inference key. A
+  // project key can never hold org scopes, so this is a distinct credential.
+  // Optional; when present the OpenAI usage panel lights up. NOTE: OpenAI has no
+  // API for the prepaid credit *balance* at all (the legacy
+  // /dashboard/billing/credit_grants endpoint is browser-session-only and 403s
+  // for every key type, admin included — verified live 2026-07-30), so the panel
+  // renders month-to-date spend, optionally drained against OPENAI_CREDIT_BUDGET.
+  { brokerNames: ['OPENAI_ADMIN_API_KEY', 'SHARED_OPENAI_ADMIN_API_KEY', 'SHARED_OPENAI_ADMIN_KEY'], envVar: 'OPENAI_ADMIN_API_KEY' },
 
   // ── Canva MCP (official, per-user OAuth 2.1 + PKCE — see mcp/canva-oauth.ts).
   // CLIENT_ID/SECRET are static (from DCR self-registration against
