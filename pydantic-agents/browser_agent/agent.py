@@ -49,6 +49,11 @@ def _get_pw() -> Playwright:
     global _pw
     if _pw is None:
         _pw = sync_playwright().start()
+        # Register teardown *after* Playwright starts, not at import. atexit is
+        # LIFO, and Playwright registers its own shutdown during start() — so a
+        # handler registered at import time would run second, after the driver
+        # is already gone, and every close() would fail silently.
+        atexit.register(_close_all)
     return _pw
 
 
@@ -125,9 +130,10 @@ def _get_session(session: str) -> dict[str, Any]:
     return sess
 
 
-@atexit.register
 def _close_all() -> None:
-    """Release every browser on shutdown so nothing outlives the process."""
+    """Release every browser on shutdown so nothing outlives the process.
+
+    Registered from _get_pw rather than at import — see the note there."""
     for name in list(_sessions):
         _close_session(name)
 
