@@ -12,13 +12,18 @@ Typical agent workflow:
   4. Repeat until task complete
 
 Sessions are isolated browser instances. Multiple agents can work in parallel
-using different session names.
+using different session names — call browser_close when done so the underlying
+Chromium is released. Sessions left behind are reclaimed automatically: idle
+ones are swept after BROWSER_SESSION_IDLE_SEC, and the oldest is evicted once
+BROWSER_MAX_SESSIONS is reached.
 """
 
 from __future__ import annotations
 
+import atexit
 import base64
 import os
+import time
 from typing import Any, Callable
 
 from dotenv import load_dotenv
@@ -30,11 +35,13 @@ load_dotenv()
 PORT            = int(os.getenv("PYDANTIC_BROWSER_AGENT_PORT", "7107"))
 _KEY            = os.getenv("BROWSER_USE_API_KEY", "")
 _WSS_URL        = f"wss://connect.browser-use.com?apiKey={_KEY}" if _KEY else ""
+_IDLE_SEC       = int(os.getenv("BROWSER_SESSION_IDLE_SEC", "600"))
+_MAX_SESSIONS   = int(os.getenv("BROWSER_MAX_SESSIONS", "8"))
 
 mcp = FastMCP("browser-agent")
 
 _pw: Playwright | None = None
-# session name → {browser, context, page}
+# session name → {browser, context, page, last_used}
 _sessions: dict[str, dict[str, Any]] = {}
 
 
@@ -45,16 +52,60 @@ def _get_pw() -> Playwright:
     return _pw
 
 
+def _close_session(session: str) -> bool:
+    """Tear down one session's page/context/browser. Returns True if it existed.
+
+    Playwright's sync API is bound to the thread that created it, so this must
+    only ever be called from a tool call — never from a background thread."""
+    sess = _sessions.pop(session, None)
+    if not sess:
+        return False
+    for key in ("page", "context", "browser"):
+        obj = sess.get(key)
+        if obj is None:
+            continue
+        try:
+            obj.close()
+        except Exception:
+            pass  # already dead or disconnected — nothing left to release
+    return True
+
+
+def _sweep_idle(exclude: str | None = None) -> None:
+    """Close sessions untouched for longer than _IDLE_SEC.
+
+    `exclude` spares the session the caller is about to use, so resuming a
+    long-idle session refreshes it instead of closing and immediately
+    relaunching the same browser."""
+    if _IDLE_SEC <= 0:
+        return
+    cutoff = time.monotonic() - _IDLE_SEC
+    for name in [
+        n for n, s in _sessions.items()
+        if n != exclude and s.get("last_used", 0) < cutoff
+    ]:
+        _close_session(name)
+
+
+def _evict_lru() -> None:
+    """Close least-recently-used sessions until we're under the cap."""
+    while _MAX_SESSIONS > 0 and len(_sessions) >= _MAX_SESSIONS:
+        oldest = min(_sessions, key=lambda n: _sessions[n].get("last_used", 0))
+        _close_session(oldest)
+
+
 def _get_session(session: str) -> dict[str, Any]:
     """Return an existing live session or open a new one."""
     sess = _sessions.get(session)
     if sess:
         try:
             sess["page"].url  # raises if browser disconnected
+            sess["last_used"] = time.monotonic()
             return sess
         except Exception:
-            _sessions.pop(session, None)
+            _close_session(session)
 
+    _evict_lru()
     pw = _get_pw()
     try:
         if _WSS_URL:
@@ -68,9 +119,17 @@ def _get_session(session: str) -> dict[str, Any]:
         return {"error": f"Browser launch failed: {exc}.{hint}"}
 
     page = context.new_page()
-    sess = {"browser": browser, "context": context, "page": page}
+    sess = {"browser": browser, "context": context, "page": page,
+            "last_used": time.monotonic()}
     _sessions[session] = sess
     return sess
+
+
+@atexit.register
+def _close_all() -> None:
+    """Release every browser on shutdown so nothing outlives the process."""
+    for name in list(_sessions):
+        _close_session(name)
 
 
 def _snapshot(page: Any) -> str:
@@ -116,7 +175,12 @@ def _snapshot(page: Any) -> str:
 
 
 def _run(session: str, fn: Callable[[Any], str]) -> str:
-    """Resolve session, run fn(page), return result or error string."""
+    """Resolve session, run fn(page), return result or error string.
+
+    Reaping is lazy — it happens here, on the Playwright-owning thread, rather
+    than in a background timer, because the sync API cannot be driven from
+    another thread."""
+    _sweep_idle(exclude=session)
     sess = _get_session(session)
     if "error" in sess:
         return sess["error"]
@@ -124,6 +188,10 @@ def _run(session: str, fn: Callable[[Any], str]) -> str:
         return fn(sess["page"])
     except Exception as exc:
         return f"Error: {exc}"
+    finally:
+        # Stamp on completion so idle time is measured from end of last use.
+        if session in _sessions:
+            _sessions[session]["last_used"] = time.monotonic()
 
 
 # ── Navigation ────────────────────────────────────────────────────────────────
@@ -261,6 +329,40 @@ def browser_wait(condition: str, value: str = "", session: str = "default") -> s
             page.wait_for_selector(condition, timeout=30000)
         return _snapshot(page)
     return _run(session, go)
+
+
+# ── Session lifecycle ─────────────────────────────────────────────────────────
+
+@mcp.tool()
+def browser_close(session: str = "default") -> str:
+    """Close a browser session and release its Chromium process.
+    Call this when finished with a session — especially when using a unique
+    session name — so browsers don't accumulate. Pass session="*" to close all."""
+    if session == "*":
+        names = list(_sessions)
+        for name in names:
+            _close_session(name)
+        return f"Closed {len(names)} session(s)."
+    if _close_session(session):
+        return f"Closed session '{session}'. {len(_sessions)} still open."
+    return f"No open session named '{session}'."
+
+
+@mcp.tool()
+def browser_sessions() -> str:
+    """List open browser sessions with their current URL and idle time."""
+    if not _sessions:
+        return "No open sessions."
+    now = time.monotonic()
+    rows = []
+    for name, sess in sorted(_sessions.items()):
+        try:
+            url = sess["page"].url
+        except Exception:
+            url = "(disconnected)"
+        rows.append(f"{name}  idle={now - sess.get('last_used', now):.0f}s  {url}")
+    cap = _MAX_SESSIONS or "unlimited"
+    return f"{len(_sessions)}/{cap} open (idle timeout {_IDLE_SEC}s)\n" + "\n".join(rows)
 
 
 # ── Advanced ──────────────────────────────────────────────────────────────────
