@@ -25,6 +25,7 @@ import { checkStandardsFreshness } from '../standards/freshness';
 import { initStandardsHookRegistration } from '../standards/hook-registration';
 import { startSessionCleanupScheduler, startAnalyticsRetentionCleanup } from '../system/session-cleanup';
 import { startBackupScheduler } from '../system/db-backup';
+import { startGitBackupScheduler } from '../system/git-backup';
 import { startCatalogRefresh } from '../system/model-catalog';
 import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
@@ -691,6 +692,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startSessionCleanupScheduler();
   startAnalyticsRetentionCleanup(); // Prune old analytics/spend data (90/180 days)
   startBackupScheduler(); // Auto-backup database daily, keep last 7
+  startGitBackupScheduler(); // Push main to the backup remote so commits aren't local-only
   if (config.claudeInteractive.enabled) {
     void reapInteractiveSessions();                                  // boot orphan sweep
     setInterval(() => { void reapInteractiveSessions(); }, 5 * 60_000);

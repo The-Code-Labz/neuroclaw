@@ -63,52 +63,58 @@ function scrub(s: string, token?: string): string {
   return out;
 }
 
-const NC_GIT_MUTATIONS = new Set(['fetch', 'checkout', 'merge', 'reset', 'tag', 'stash']);
+/** Ops routed through the serialized nc-git wrapper so writes to the shared main
+ *  checkout hold the checkout lock. Membership is unchanged from when this was
+ *  NC_GIT_MUTATIONS — `fetch` stays here even though it only writes remote-
+ *  tracking refs, because re-routing a working path is not this change's job.
+ *  `push` is absent deliberately: it moves a *remote* ref and touches nothing
+ *  locally, so it needs no lock. */
+const NC_GIT_LOCKED = new Set(['fetch', 'checkout', 'merge', 'reset', 'tag', 'stash']);
 
-/** Run git. Mutating ops (fetch/checkout/merge/reset/tag/stash) go through the
- *  serialized nc-git wrapper so all writes to the shared main checkout hold the
- *  checkout lock and carry a valid token. Read-only ops (rev-parse/diff/log/
- *  rev-list) run with plain `git -C REPO_ROOT` to avoid lock/audit noise. */
+/** Ops that talk to the remote and therefore need credentials. Kept separate
+ *  from NC_GIT_LOCKED because "needs the lock" and "needs auth" are unrelated
+ *  questions: `push` needs auth but no lock, `reset` needs the lock but no auth.
+ *  Conflating them silently sent unauthenticated pushes, which fail against a
+ *  private remote. */
+const NC_GIT_AUTHED = new Set(['fetch', 'push', 'clone', 'ls-remote']);
+
+/** Run git. Ops that write local refs go through the serialized nc-git wrapper
+ *  so they hold the checkout lock; ops that reach the network carry the PAT via
+ *  an auth header. Everything else runs as plain `git -C REPO_ROOT` to avoid
+ *  lock/audit noise. */
 async function git(args: string[], token?: string): Promise<GitResult> {
-  const isMutation = NC_GIT_MUTATIONS.has(args[0] ?? '');
+  const verb = args[0] ?? '';
+  const needsLock = NC_GIT_LOCKED.has(verb);
+  const needsAuth = NC_GIT_AUTHED.has(verb);
   // git/npm never need the 1-year Claude OAuth token; keep it out of `npm install`
   // lifecycle scripts (least privilege — an update runs third-party package code).
   const baseEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', CLAUDE_CODE_OAUTH_TOKEN: undefined };
-  if (isMutation) {
-    const preArgs: string[] = [];
-    if (token) {
-      // credential.helper= disables any configured helper; extraHeader carries auth.
-      preArgs.push('-c', 'credential.helper=');
-      preArgs.push('-c', `http.extraHeader=Authorization: Bearer ${token}`);
-    }
-    try {
-      const { stdout, stderr } = await execFileAsync('bash', [NC_GIT_PATH, ...preArgs, ...args], {
-        cwd: REPO_ROOT,
-        maxBuffer: 32 * 1024 * 1024,
-        env: { ...baseEnv, NC_GIT_SELF_UPDATE: '1' },
-      });
-      return { code: 0, stdout: scrub(stdout, token), stderr: scrub(stderr, token) };
-    } catch (e: any) {
-      return {
-        code: typeof e.code === 'number' ? e.code : 1,
-        stdout: scrub(e.stdout ?? '', token),
-        stderr: scrub(e.stderr ?? e.message ?? '', token),
-      };
-    }
+
+  const preArgs: string[] = [];
+  if (needsAuth && token) {
+    // credential.helper= disables any configured helper; extraHeader carries auth.
+    preArgs.push('-c', 'credential.helper=');
+    preArgs.push('-c', `http.extraHeader=Authorization: Bearer ${token}`);
   }
 
+  const cmd = needsLock ? 'bash' : 'git';
+  const argv: string[] = needsLock
+    ? [NC_GIT_PATH, ...preArgs, ...args]
+    : ['-C', REPO_ROOT, ...preArgs, ...args];
+  const env = needsLock ? { ...baseEnv, NC_GIT_SELF_UPDATE: '1' } : baseEnv;
+
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', REPO_ROOT, ...args], {
+    const { stdout, stderr } = await execFileAsync(cmd, argv, {
       cwd: REPO_ROOT,
       maxBuffer: 32 * 1024 * 1024,
-      env: baseEnv,
+      env,
     });
-    return { code: 0, stdout, stderr };
+    return { code: 0, stdout: scrub(stdout, token), stderr: scrub(stderr, token) };
   } catch (e: any) {
     return {
       code: typeof e.code === 'number' ? e.code : 1,
-      stdout: e.stdout ?? '',
-      stderr: e.stderr ?? e.message ?? '',
+      stdout: scrub(e.stdout ?? '', token),
+      stderr: scrub(e.stderr ?? e.message ?? '', token),
     };
   }
 }
@@ -145,6 +151,47 @@ async function withToken<T>(fn: (token?: string) => Promise<T>): Promise<T> {
 async function currentSha(): Promise<string> {
   const r = await git(['rev-parse', 'HEAD']);
   return r.stdout.trim();
+}
+
+export interface BackupPushResult {
+  ok: boolean;
+  pushed: number;      // commits sent; 0 means already up to date
+  sha: string;
+  error?: string;
+}
+
+/** Push local `main` to the backup remote.
+ *
+ *  Exists because local commits are routinely the only copy: on 2026-07-30 a
+ *  day's work survived a clobbered deploy tree solely via the reflog, with the
+ *  remote 16 commits behind. This is deliberately a plain fast-forward push —
+ *  never --force — so a diverged remote surfaces as an error to investigate
+ *  rather than history silently overwritten. */
+export async function pushBackup(
+  remote = 'origin',
+  branch = 'main',
+): Promise<BackupPushResult> {
+  const sha = await currentSha();
+
+  const ahead = await git(['rev-list', '--count', `${remote}/${branch}..HEAD`]);
+  const pending = parseInt(ahead.stdout.trim() || '0', 10);
+  if (ahead.code === 0 && pending === 0) {
+    return { ok: true, pushed: 0, sha };
+  }
+
+  return withToken(async (token) => {
+    if (!token) {
+      return {
+        ok: false, pushed: 0, sha,
+        error: 'no SHARED_GITHUB_PAT in broker — cannot authenticate to a private backup remote',
+      };
+    }
+    const res = await git(['push', remote, `HEAD:refs/heads/${branch}`], token);
+    if (res.code !== 0) {
+      return { ok: false, pushed: 0, sha, error: (res.stderr || res.stdout).trim().slice(0, 300) };
+    }
+    return { ok: true, pushed: Number.isFinite(pending) ? pending : 0, sha };
+  });
 }
 
 /** TRACKED-ONLY dirty check (C3). Untracked files (e.g. _shared/) do not count. */
