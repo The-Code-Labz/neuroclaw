@@ -56,11 +56,24 @@ interface GitResult { code: number; stdout: string; stderr: string; }
 /** Replace every occurrence of the token value with a placeholder. Belt-and-
  *  suspenders: with PAT-via-header there is normally nothing to scrub, but a
  *  future code path (or a git that echoes headers on -v) must never leak it. */
-function scrub(s: string, token?: string): string {
+function scrub(s: string, ...secrets: (string | undefined)[]): string {
   if (!s) return s;
   let out = s;
-  if (token) out = out.split(token).join('***GITHUB_PAT***');
+  for (const secret of secrets) {
+    if (secret) out = out.split(secret).join('***GITHUB_PAT***');
+  }
   return out;
+}
+
+/** Build the git HTTPS auth header for a PAT.
+ *
+ *  Must be Basic, not Bearer. GitHub's REST API accepts `Bearer <ghp_…>`, but
+ *  the git transport rejects it with "invalid credentials" — verified against
+ *  the live remote, where Bearer failed and Basic succeeded. The previous
+ *  Bearer form meant authenticated fetch of a private repo silently fell back
+ *  to anonymous, which only looked fine because the repo used to be public. */
+function basicAuth(token: string): string {
+  return Buffer.from(`x-access-token:${token}`).toString('base64');
 }
 
 /** Ops routed through the serialized nc-git wrapper so writes to the shared main
@@ -91,10 +104,11 @@ async function git(args: string[], token?: string): Promise<GitResult> {
   const baseEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', CLAUDE_CODE_OAUTH_TOKEN: undefined };
 
   const preArgs: string[] = [];
-  if (needsAuth && token) {
+  const encoded = needsAuth && token ? basicAuth(token) : undefined;
+  if (encoded) {
     // credential.helper= disables any configured helper; extraHeader carries auth.
     preArgs.push('-c', 'credential.helper=');
-    preArgs.push('-c', `http.extraHeader=Authorization: Bearer ${token}`);
+    preArgs.push('-c', `http.extraHeader=Authorization: Basic ${encoded}`);
   }
 
   const cmd = needsLock ? 'bash' : 'git';
@@ -109,12 +123,14 @@ async function git(args: string[], token?: string): Promise<GitResult> {
       maxBuffer: 32 * 1024 * 1024,
       env,
     });
-    return { code: 0, stdout: scrub(stdout, token), stderr: scrub(stderr, token) };
+    // Scrub the base64 form too — a header echoed by `git -v` would otherwise
+    // leak the credential in encoded shape, which the raw-token scrub misses.
+    return { code: 0, stdout: scrub(stdout, token, encoded), stderr: scrub(stderr, token, encoded) };
   } catch (e: any) {
     return {
       code: typeof e.code === 'number' ? e.code : 1,
-      stdout: scrub(e.stdout ?? '', token),
-      stderr: scrub(e.stderr ?? e.message ?? '', token),
+      stdout: scrub(e.stdout ?? '', token, encoded),
+      stderr: scrub(e.stderr ?? e.message ?? '', token, encoded),
     };
   }
 }
@@ -173,12 +189,6 @@ export async function pushBackup(
 ): Promise<BackupPushResult> {
   const sha = await currentSha();
 
-  const ahead = await git(['rev-list', '--count', `${remote}/${branch}..HEAD`]);
-  const pending = parseInt(ahead.stdout.trim() || '0', 10);
-  if (ahead.code === 0 && pending === 0) {
-    return { ok: true, pushed: 0, sha };
-  }
-
   return withToken(async (token) => {
     if (!token) {
       return {
@@ -186,6 +196,35 @@ export async function pushBackup(
         error: 'no SHARED_GITHUB_PAT in broker — cannot authenticate to a private backup remote',
       };
     }
+
+    // Refresh the tracking ref first. Counting against a stale one both
+    // miscounts and hides a diverged remote until the push itself fails.
+    const fetched = await git(
+      ['fetch', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`],
+      token,
+    );
+    if (fetched.code !== 0) {
+      return { ok: false, pushed: 0, sha, error: (fetched.stderr || fetched.stdout).trim().slice(0, 300) };
+    }
+
+    const tracking = `${remote}/${branch}`;
+    const ahead = await git(['rev-list', '--count', `${tracking}..HEAD`]);
+    const pending = parseInt(ahead.stdout.trim() || '0', 10);
+    if (ahead.code === 0 && pending === 0) {
+      return { ok: true, pushed: 0, sha };
+    }
+
+    // Refuse to push a diverged history. --force is never correct for a backup:
+    // it would destroy the very copy this exists to preserve.
+    const behind = await git(['rev-list', '--count', `HEAD..${tracking}`]);
+    const missing = parseInt(behind.stdout.trim() || '0', 10);
+    if (missing > 0) {
+      return {
+        ok: false, pushed: 0, sha,
+        error: `remote ${tracking} has ${missing} commit(s) not in HEAD — diverged, refusing to push (reconcile manually)`,
+      };
+    }
+
     const res = await git(['push', remote, `HEAD:refs/heads/${branch}`], token);
     if (res.code !== 0) {
       return { ok: false, pushed: 0, sha, error: (res.stderr || res.stdout).trim().slice(0, 300) };
