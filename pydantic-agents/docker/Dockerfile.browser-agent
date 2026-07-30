@@ -36,6 +36,13 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install -r /app/requirements.txt
 
+# browser_agent.agent drives Playwright's own Chromium (pw.chromium.launch),
+# which is a separate download from the agent-browser Chrome installed above.
+# Without this the container starts healthy but every browser_open fails with
+# "Executable doesn't exist" — previously masked by browsers installed by hand
+# into the container's writable layer, which any recreate silently discards.
+RUN python -m playwright install chromium
+
 COPY . /app
 
 ENV PYTHONPATH=/app \
