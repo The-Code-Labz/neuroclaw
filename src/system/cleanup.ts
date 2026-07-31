@@ -48,9 +48,21 @@ function sweepWorkspaces(): void {
   void sweepUploads().catch(err => logger.warn('cleanup: uploads sweep failed', { error: (err as Error).message }));
 }
 
+// Kill switch for the nested-repo sweep. Same shape as GIT_BACKUP_ENABLED in
+// git-backup.ts: enabled unless explicitly set to the string 'false'.
+//
+// This is the only unattended *destructive filesystem mutation* on the tick —
+// it renames directories out of the deploy tree every 5 minutes. If it ever
+// misfires there has to be a way to stop it that does not involve editing
+// source on a live box.
+function nestedSweepEnabled(): boolean {
+  return process.env.NESTED_REPO_SWEEP_ENABLED !== 'false';
+}
+
 // Relocate foreign repos cloned into the deploy tree. Fire-and-forget; a sweep
 // failure must never block the tick.
 function sweepNested(): void {
+  if (!nestedSweepEnabled()) return;
   void sweepNestedRepos()
     .then(n => { if (n > 0) logger.warn(`nested-repo-sweep: relocated ${n} foreign repo(s) out of the deploy tree`); })
     .catch(err => logger.warn('cleanup: nested-repo sweep failed', { error: (err as Error).message }));
@@ -63,6 +75,14 @@ export function startCleanupScheduler(): void {
   if (cleanupTimer) {
     logger.warn('cleanup: scheduler already running — skipping duplicate start');
     return;
+  }
+
+  // Say out loud which way the destructive sweep is set — an operator reading
+  // boot logs after an incident must not have to guess.
+  if (nestedSweepEnabled()) {
+    logger.info('nested-repo-sweep: enabled (set NESTED_REPO_SWEEP_ENABLED=false to disable)');
+  } else {
+    logger.info('nested-repo-sweep: disabled via NESTED_REPO_SWEEP_ENABLED=false');
   }
 
   const n = expireTemporaryAgents();
