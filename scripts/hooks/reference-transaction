@@ -225,53 +225,126 @@ REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) co
 # uncommitted work", and the old unconditional `read-tree --reset -u HEAD`
 # destroyed the latter.
 #
-# A `git commit` also leaves the tree matching $newval — but not because git
-# wrote it; because $newval was built FROM it. That shape is unreachable here:
-# a commit on top of a main that already descends from the anchor descends
-# from it too, so it never reaches a refusal. (Do not lean on `git commit`
-# failing the restore because it still holds .git/index.lock: that is
-# incidental, not a guard.)
-claim_refusal() {
-  local restore=0
-  if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
-    if "$REAL_GIT" --no-optional-locks -C "$REPO_ROOT" diff --quiet "$newval" 2>/dev/null; then
-      restore=1
+# The one shape the diff alone cannot separate is `git commit`: there the tree
+# also matches $newval, not because git wrote it but because $newval was built
+# FROM it. That shape is unreachable on the foreign-lineage path — a commit on
+# top of a main that already descends from the anchor descends from it too — but
+# it is the NORMAL case on the anchor-unresolvable path, which refuses every
+# write indiscriminately. So that caller passes an explicit 0 and never
+# restores. (Do not lean on `git commit` failing the restore because it still
+# holds .git/index.lock: that is incidental, not a guard.)
+claim_refusal() { # [forced-restore-flag]
+  local restore="${1:-}"
+  if [ -z "$restore" ]; then
+    restore=0
+    if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
+      if "$REAL_GIT" --no-optional-locks -C "$REPO_ROOT" diff --quiet "$newval" 2>/dev/null; then
+        restore=1
+      fi
     fi
   fi
   ( umask 077; mkdir -p "$MARKER_DIR" ) 2>/dev/null || true
   printf '%s %s\n' "$(date +%s)" "$restore" > "$MARKER" 2>/dev/null || true
 }
 
-
+anchor=''
 if [ -r "$ANCHOR_FILE" ]; then
   anchor="$(tr -d '[:space:]' < "$ANCHOR_FILE" 2>/dev/null || echo '')"
-  if [ -n "$anchor" ]; then
-    lineage_ok=0
-    if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
-      # Explicit `if`, not `cmd && var=1`: under `set -e` a failing final
-      # command in an && list exits the hook instead of setting the flag.
-      if "$REAL_GIT" -C "$REPO_ROOT" merge-base --is-ancestor "$anchor" "$newval" 2>/dev/null; then
-        lineage_ok=1
-      fi
+fi
+
+if [ -z "$anchor" ]; then
+  # Missing / empty / whitespace-only anchor: the guard is INERT for this
+  # write. Behaviour stays permissive on purpose — a fresh clone has no anchor
+  # yet and must still be usable — but it must never be silent, or the deploy
+  # tree can sit unprotected for weeks with nothing in the audit log to say so.
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "reference-transaction" \
+    args "refs/heads/main" \
+    old_head "$oldval" \
+    new_head "$newval" \
+    lock_held "0" \
+    token_ok "0" \
+    mode "anchor-absent" \
+    result "0"
+else
+  # An anchor that does not resolve to a commit in this object store makes
+  # `merge-base --is-ancestor` fail for EVERY target, foreign or not. Reporting
+  # that as "foreign lineage" sends the operator hunting for a foreign repo
+  # that does not exist. Fail closed, but say what is actually wrong.
+  #
+  # A truncated anchor is fine: git resolves abbreviated OIDs, so only a
+  # genuinely unresolvable value reaches this branch.
+  if ! "$REAL_GIT" -C "$REPO_ROOT" cat-file -e "${anchor}^{commit}" 2>/dev/null; then
+    # Forced 0: this path refuses legitimate commits too, and there the working
+    # tree matching $newval means "the commit was made from it", not "git
+    # overwrote it". With no usable anchor we have no lineage evidence at all,
+    # so we refuse (fail closed) but never touch the tree (fail safe).
+    claim_refusal 0
+    append_audit \
+      ts "$(ts)" \
+      pid "$$" \
+      agent "$NC_AGENT" \
+      session "$NC_SESSION" \
+      op "reference-transaction" \
+      args "refs/heads/main" \
+      old_head "$oldval" \
+      new_head "$newval" \
+      lock_held "0" \
+      token_ok "0" \
+      mode "anchor-unresolvable" \
+      result "1"
+
+    cat >&2 <<EOF
+
+✗ Blocked: the lineage anchor file itself is unusable — its contents do not
+  resolve to a commit in this repository, so no write to refs/heads/main can
+  be checked. This is NOT a foreign-repository refusal.
+
+    anchor file : $ANCHOR_FILE
+    contents    : $anchor
+    target      : $newval
+
+  Fix the anchor, then retry. It should hold this repository's root commit:
+
+    git rev-list --max-parents=0 main | tail -1 > $ANCHOR_FILE
+
+  Deleting the file disables the lineage check entirely (audited as
+  "anchor-absent"); that is the deliberate opt-out, not a repair.
+
+EOF
+    exit 1
+  fi
+
+  lineage_ok=0
+  if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
+    # Explicit `if`, not `cmd && var=1`: under `set -e` a failing final
+    # command in an && list exits the hook instead of setting the flag.
+    if "$REAL_GIT" -C "$REPO_ROOT" merge-base --is-ancestor "$anchor" "$newval" 2>/dev/null; then
+      lineage_ok=1
     fi
+  fi
 
-    if [ "$lineage_ok" != "1" ]; then
-      claim_refusal
-      append_audit \
-        ts "$(ts)" \
-        pid "$$" \
-        agent "$NC_AGENT" \
-        session "$NC_SESSION" \
-        op "reference-transaction" \
-        args "refs/heads/main" \
-        old_head "$oldval" \
-        new_head "$newval" \
-        lock_held "0" \
-        token_ok "0" \
-        mode "foreign-lineage-refused" \
-        result "1"
+  if [ "$lineage_ok" != "1" ]; then
+    claim_refusal
+    append_audit \
+      ts "$(ts)" \
+      pid "$$" \
+      agent "$NC_AGENT" \
+      session "$NC_SESSION" \
+      op "reference-transaction" \
+      args "refs/heads/main" \
+      old_head "$oldval" \
+      new_head "$newval" \
+      lock_held "0" \
+      token_ok "0" \
+      mode "foreign-lineage-refused" \
+      result "1"
 
-      cat >&2 <<EOF
+    cat >&2 <<EOF
 
 ✗ Blocked: refs/heads/main would point at a commit outside this repository's
   history (foreign lineage), or would be deleted.
@@ -290,8 +363,7 @@ if [ -r "$ANCHOR_FILE" ]; then
     .git/nc-git-anchor
 
 EOF
-      exit 1
-    fi
+    exit 1
   fi
 fi
 

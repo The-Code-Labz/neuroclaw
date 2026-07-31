@@ -230,6 +230,66 @@ assert_eq "worktree-raised refusal leaves the deploy tree untouched" \
 rm -rf "$d" "$wtparent"
 
 echo
+echo "== anchor observability =="
+
+# 16. A missing anchor stays permissive but is audited (C4).
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" >/dev/null 2>&1 || true
+assert_eq "missing anchor → still inert" "$foreign" "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_contains "missing anchor is audited" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "anchor-absent"
+rm -rf "$d"
+
+# 17. A whitespace-only anchor is likewise inert AND audited.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+printf '   \n\t\n' > "$d/.git/nc-git-anchor"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" >/dev/null 2>&1 || true
+assert_eq "blank anchor → still inert" "$foreign" "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_contains "blank anchor is audited" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "anchor-absent"
+rm -rf "$d"
+
+# 18. An anchor naming an object that isn't in the store gets its OWN message
+# and audit mode — not "foreign lineage", which would send an operator hunting
+# for a foreign repository that does not exist (C5).
+d="$(mk_repo)"
+install_hook "$d" "$HOOK_SRC"
+echo 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' > "$d/.git/nc-git-anchor"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+echo three > "$d/file.txt"
+out="$(NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -qam three 2>&1)" || true
+assert_eq "unresolvable anchor blocks a legitimate commit" "$before" \
+  "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_contains "message blames the anchor file, not a foreign repo" \
+  "$out" "lineage anchor file itself is unusable"
+assert_contains "message names the anchor path" "$out" ".git/nc-git-anchor"
+assert_contains "unresolvable anchor has its own audit mode" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "anchor-unresolvable"
+assert_eq "unresolvable-anchor refusal never restores" "three" "$(cat "$d/file.txt")"
+rm -rf "$d"
+
+# 19. A TRUNCATED anchor still resolves — abbreviated OIDs are valid to git, so
+# they must not be misreported as a bad anchor file.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" | cut -c1-8 > "$d/.git/nc-git-anchor"
+echo three > "$d/file.txt"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -qam three >/dev/null 2>&1 || true
+assert_eq "truncated anchor still allows same-lineage work" "three" "$(cat "$d/file.txt")"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+out="$(NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" 2>&1)" || true
+assert_eq "truncated anchor still refuses foreign lineage" "$before" \
+  "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_contains "truncated anchor refuses as foreign, not as unresolvable" \
+  "$out" "foreign lineage"
+rm -rf "$d"
+
+echo
 echo "== external-project.sh =="
 
 EP="$REPO/scripts/external-project.sh"
