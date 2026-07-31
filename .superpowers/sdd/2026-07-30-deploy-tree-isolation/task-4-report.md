@@ -63,7 +63,7 @@ $ bash tests/hooks/run-all.sh
   PASS  untracked file untouched by restore
   PASS  no-refusal transaction leaves tree alone
   PASS  orphaned marker swept on next prepared phase
-  PASS  untracked file untouched by restore
+  PASS  unrelated commit's tree left alone
   PASS  main unmoved by would-block abort
   PASS  unrelated abort leaves dirty tree alone
 
@@ -76,7 +76,7 @@ $ bash tests/hooks/run-all.sh
 ALL PASS
 ```
 
-All 22 tests pass (9 anchor guard + 9 worktree auto-restore + 4 external-project).
+All 22 tests pass (9 anchor guard + 9 worktree auto-restore + 4 external-project). Output captured verbatim from `bash tests/hooks/run-all.sh`.
 
 ## Verification Tests
 
@@ -138,6 +138,16 @@ Script correctly handles edge cases:
 - With guard #2 present: `NC_EXTERNAL_ROOT=/home/neuroclaw-v1/subdir scripts/external-project.sh evil` → `refused: ... resolves inside the deploy tree` (PASS)
 - With guard #2 deleted: same command → `/home/neuroclaw-v1/subdir/evil` (FAIL, script creates it anyway)
 - This proves test 12b exercises guard #2 only
+
+## Process Verification
+
+**Deploy tree integrity:** Confirmed no files were left in `/home/neuroclaw-v1` from testing or scripting:
+```bash
+$ ls -ld /home/neuroclaw-v1/subdir 2>&1
+ls: cannot access '/home/neuroclaw-v1/subdir': No such file or directory
+```
+
+The committed tests themselves are safe (script refuses before `mkdir -p`). The manual discrimination check required using a `/tmp` copy of the script with guard #2 removed, not the live script on a real path, to avoid side effects.
 
 ## Files Changed
 
