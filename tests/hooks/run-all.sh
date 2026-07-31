@@ -174,5 +174,21 @@ assert_eq "unrelated abort leaves dirty tree alone" "dirty" "$(cat "$d/file.txt"
 rm -rf "$d"
 
 echo
+echo "== external-project.sh =="
+
+EP="$REPO/scripts/external-project.sh"
+
+# 12. Refuses a name that would land inside the deploy tree.
+out="$(NC_EXTERNAL_ROOT=/tmp "$EP" ../neuroclaw-v1/evil 2>&1)" || true
+assert_contains "rejects path traversal" "$out" "refus"
+
+# 13. Creates the workspace and prints its path.
+tmproot="$(mktemp -d)"
+out="$(NC_EXTERNAL_ROOT="$tmproot" "$EP" demoproj 2>&1)" || true
+assert_eq "creates the workspace dir" "yes" "$([ -d "$tmproot/demoproj" ] && echo yes || echo no)"
+assert_contains "prints the destination path" "$out" "$tmproot/demoproj"
+rm -rf "$tmproot"
+
+echo
 if [ "$FAILURES" -eq 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "$FAILURES FAILURE(S)"; exit 1

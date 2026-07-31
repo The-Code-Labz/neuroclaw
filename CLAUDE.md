@@ -20,9 +20,24 @@ Rules:
 - One worktree per agent/task. Never two agents in the same working directory.
 - `git add <specific files>` only — never `git add -A`/`git add .` (it sweeps other agents' WIP).
 - Leave `/home/neuroclaw-v1`'s branch on `main`. Don't `git checkout`/`switch` it.
-- `scripts/agent-worktree.sh list` shows who's where. There is no remote backup —
-  `origin` is hundreds of commits behind and push auth is broken — so local commits
-  + branches are the only copy. Don't force-update or delete branches you didn't create.
+- `scripts/agent-worktree.sh list` shows who's where. `origin` is
+  `The-Code-Labz/neuroclaw-private-backup` and is pushed automatically every 6 hours
+  (`startGitBackupScheduler`), so local commits are no longer the only copy.
+  Don't force-update or delete branches you didn't create.
+
+**Working on a project that is NOT NeuroClaw?** It does not go in this tree.
+`/home/neuroclaw-v1` runs the live dashboard, and cloning another project into
+it has taken the service down twice — a routine `git pull` or
+`reset --hard origin/main` then overwrites the running app. Use:
+
+```bash
+scripts/external-project.sh <name> [git-url]    # → /home/nclaw-external/<name>
+```
+
+A `refs/heads/main` write that would point at a commit outside this
+repository's history is refused outright by the `reference-transaction` hook —
+no environment variable overrides it. Nested clones found at the top level of
+the deploy tree are relocated automatically within 5 minutes.
 
 **Commit-per-session norm:** commit your work before your session ends — don't
 leave it sitting uncommitted in a worktree for the next session to rediscover
