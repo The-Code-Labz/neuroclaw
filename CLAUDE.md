@@ -36,8 +36,17 @@ scripts/external-project.sh <name> [git-url]    # → /home/nclaw-external/<name
 
 A `refs/heads/main` write that would point at a commit outside this
 repository's history is refused outright by the `reference-transaction` hook —
-no environment variable overrides it. Nested clones found at the top level of
-the deploy tree are relocated automatically within 5 minutes.
+no environment variable overrides it. If that refusal fires, the hook restores
+the working tree only when the refused command had already overwritten it
+(`reset --hard`, `merge`, `pull`); a refused `update-ref`/`branch -f`/`push`
+leaves your uncommitted work exactly as it was.
+
+Nested clones found at the *top level* of the deploy tree are relocated to
+`/home/nclaw-external/` automatically within 5 minutes. A directory this repo
+tracks (`pydantic-agents/`, `integrations/`, `docs/`, …) is never relocated
+even if a `.git` appears inside it — that is logged at `error` and left alone;
+remove the nested `.git` yourself. Set `NESTED_REPO_SWEEP_ENABLED=false` to
+turn the sweep off entirely; the boot log states which way it is set.
 
 **Commit-per-session norm:** commit your work before your session ends — don't
 leave it sitting uncommitted in a worktree for the next session to rediscover
