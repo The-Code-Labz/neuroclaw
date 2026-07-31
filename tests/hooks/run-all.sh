@@ -56,7 +56,10 @@ rm -rf "$d"
 d="$(mk_repo)"
 install_hook "$d" "$HOOK_SRC"
 root_commit "$d" > "$d/.git/nc-git-anchor"
-"$REAL_GIT" -C "$d" checkout -q -b side
+# NC_GIT_REPO_ROOT on EVERY hook-firing command, including ones that touch no
+# main ref: the hook defaults REPO_ROOT to the real deploy tree, so an unset
+# invocation would run the hook against /home/neuroclaw-v1.
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" checkout -q -b side
 NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" branch -D main >/dev/null 2>&1 || true
 assert_eq "main deletion refused" "refs/heads/main" \
   "$("$REAL_GIT" -C "$d" for-each-ref --format='%(refname)' refs/heads/main)"
@@ -66,7 +69,7 @@ rm -rf "$d"
 d="$(mk_repo)"
 install_hook "$d" "$HOOK_SRC"
 root_commit "$d" > "$d/.git/nc-git-anchor"
-"$REAL_GIT" -C "$d" checkout -q -b agent/thing
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" checkout -q -b agent/thing
 echo x > "$d/file.txt"
 NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -qam x 2>/dev/null
 assert_eq "agent/* branch unaffected" "x" "$(cat "$d/file.txt")"
@@ -172,6 +175,59 @@ NC_GIT_REPO_ROOT="$d" NC_GIT_ENFORCE=1 \
 assert_eq "main unmoved by would-block abort" "$before" "$("$REAL_GIT" -C "$d" rev-parse main)"
 assert_eq "unrelated abort leaves dirty tree alone" "dirty" "$(cat "$d/file.txt")"
 rm -rf "$d"
+
+# 13. A refused write that never touched the working tree must NOT restore.
+#
+# This is the C1 regression. `update-ref` writes no working tree at all, yet
+# the old unconditional `read-tree --reset -u HEAD` in the "aborted" phase ran
+# anyway and reverted the user's tracked modification back to HEAD.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+echo MY-UNCOMMITTED-WORK > "$d/file.txt"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" update-ref refs/heads/main "$foreign" >/dev/null 2>&1 || true
+assert_eq "refused update-ref leaves main unmoved" "$before" "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_eq "refused update-ref preserves uncommitted tracked work" \
+  "MY-UNCOMMITTED-WORK" "$(cat "$d/file.txt")"
+assert_contains "skipped restore is audited" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "restore-skipped"
+rm -rf "$d"
+
+# 14. A refused `reset --hard` DOES still restore — git wrote the tree before
+# finalising the ref, so the tree it leaves behind is the foreign content, not
+# anybody's work. Guards the fix in test 13 from over-correcting into a no-op.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" >/dev/null 2>&1 || true
+assert_eq "refused reset --hard still restores the tree" "two" "$(cat "$d/file.txt")"
+assert_eq "foreign file removed by the restore" "no" \
+  "$([ -e "$d/alien.txt" ] && echo yes || echo no)"
+assert_contains "restore is audited as performed" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" '"mode": "restored"'
+rm -rf "$d"
+
+# 15. A refusal raised FROM A WORKTREE must not touch the deploy tree.
+#
+# The hook's REPO_ROOT is the deploy tree no matter who invoked it, so the old
+# code reset the deploy tree's files for a command issued in a worktree that
+# never went near them.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+wtparent="$(mktemp -d)"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" worktree add -q -b agent/thing "$wtparent/wt" main >/dev/null 2>&1
+echo MY-UNCOMMITTED-WORK > "$d/file.txt"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$wtparent/wt" update-ref refs/heads/main "$foreign" >/dev/null 2>&1 || true
+assert_eq "worktree-raised refusal leaves main unmoved" "$before" "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_eq "worktree-raised refusal leaves the deploy tree untouched" \
+  "MY-UNCOMMITTED-WORK" "$(cat "$d/file.txt")"
+rm -rf "$d" "$wtparent"
 
 echo
 echo "== external-project.sh =="

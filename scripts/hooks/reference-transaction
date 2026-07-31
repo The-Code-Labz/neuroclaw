@@ -96,38 +96,68 @@ token_ok() {
 # common to both. Measured: $$ 2043074 then 2043077, $PPID 2043073 both times.
 # Keying the marker on $$ would write a file nobody ever reads, and the restore
 # would silently never fire.
+#
+# Marker body is "<unix-ts> <restore-flag>". The flag is decided at "prepared"
+# (see claim_refusal below) because that is the only moment at which the
+# working tree can still be compared against the value the refused operation
+# was trying to install. A legacy one-field marker parses to flag 0, i.e. no
+# restore — the fail-safe direction.
 MARKER_DIR="$REPO_ROOT/.git/nc-git-refusal"
 MARKER="$MARKER_DIR/$PPID"
 MARKER_TTL_S=120
 
 if [ "$PHASE" = "aborted" ]; then
   if [ -f "$MARKER" ]; then
-    marker_ts="$(cat "$MARKER" 2>/dev/null || echo 0)"
+    marker_body="$(cat "$MARKER" 2>/dev/null || echo '0 0')"
     rm -f "$MARKER"
+    marker_ts="$(printf '%s\n' "$marker_body" | awk 'NR==1{print $1+0}')"
+    marker_restore="$(printf '%s\n' "$marker_body" | awk 'NR==1{print $2+0}')"
+    [ -n "$marker_ts" ] || marker_ts=0
+    [ -n "$marker_restore" ] || marker_restore=0
     now="$(date +%s)"
     # TTL guard: a git process killed between phases orphans its marker, and
     # PIDs are recycled — without this an unrelated abort could restore.
     if [ "$((now - marker_ts))" -le "$MARKER_TTL_S" ] 2>/dev/null; then
-      REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) command -v git || true)"
-      [ -n "$REAL_GIT" ] || REAL_GIT=/usr/bin/git
-      # read-tree --reset -u writes NO ref, so it starts no reference
-      # transaction and cannot recurse into this hook. It resets tracked files
-      # and the index to HEAD and leaves untracked files alone.
-      restore_rc=0
-      "$REAL_GIT" -C "$REPO_ROOT" read-tree --reset -u HEAD 2>/dev/null || restore_rc=$?
-      append_audit \
-        ts "$(ts)" \
-        pid "$$" \
-        agent "$NC_AGENT" \
-        session "$NC_SESSION" \
-        op "worktree-restore" \
-        args "read-tree --reset -u HEAD" \
-        old_head "" \
-        new_head "" \
-        lock_held "0" \
-        token_ok "0" \
-        mode "restored" \
-        result "$restore_rc"
+      if [ "$marker_restore" = "1" ]; then
+        REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) command -v git || true)"
+        [ -n "$REAL_GIT" ] || REAL_GIT=/usr/bin/git
+        # read-tree --reset -u writes NO ref, so it starts no reference
+        # transaction and cannot recurse into this hook. It resets tracked files
+        # and the index to HEAD and leaves untracked files alone.
+        restore_rc=0
+        "$REAL_GIT" -C "$REPO_ROOT" read-tree --reset -u HEAD 2>/dev/null || restore_rc=$?
+        append_audit \
+          ts "$(ts)" \
+          pid "$$" \
+          agent "$NC_AGENT" \
+          session "$NC_SESSION" \
+          op "worktree-restore" \
+          args "read-tree --reset -u HEAD" \
+          old_head "" \
+          new_head "" \
+          lock_held "0" \
+          token_ok "0" \
+          mode "restored" \
+          result "$restore_rc"
+      else
+        # The refused operation never wrote the working tree (update-ref,
+        # branch -f, branch -D, push . <sha>:main, or a refusal raised from a
+        # worktree). Whatever is in the deploy tree right now is somebody's
+        # own uncommitted work — reverting it would be data loss, not repair.
+        append_audit \
+          ts "$(ts)" \
+          pid "$$" \
+          agent "$NC_AGENT" \
+          session "$NC_SESSION" \
+          op "worktree-restore" \
+          args "" \
+          old_head "" \
+          new_head "" \
+          lock_held "0" \
+          token_ok "0" \
+          mode "restore-skipped" \
+          result "0"
+      fi
     fi
   fi
   exit 0
@@ -171,14 +201,51 @@ done <<<"$stdin"
 ANCHOR_FILE="$REPO_ROOT/.git/nc-git-anchor"
 ZERO_OID='0000000000000000000000000000000000000000'
 
+# Never a bare `git`: scripts/git-shim/git execs nc-git.sh, which holds the
+# checkout flock across this very hook. NC_GIT_REAL_GIT is not exported.
+REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) command -v git || true)"
+[ -n "$REAL_GIT" ] || REAL_GIT=/usr/bin/git
+
+# Claim this transaction so the "aborted" phase knows the tree it is about to
+# see was touched by US refusing, and — crucially — whether a restore is
+# warranted at all.
+#
+# DISCRIMINATOR (measured, not assumed; transcript in the task report):
+# git writes the working tree BEFORE finalising the ref for `reset --hard`,
+# `merge` and `pull`, so by the time this "prepared" phase runs the tree
+# ALREADY matches $newval's tree and `diff --quiet <newval>` exits 0.
+# `update-ref`, `branch -f`, `branch -D` and `push . <sha>:main` never write
+# the working tree, so it still holds whatever the user had and the same diff
+# exits 1 (128 for the zero OID of a deletion, which is likewise not a write).
+# A refusal raised from a *worktree* also leaves the deploy tree untouched and
+# therefore lands on the same non-zero exit.
+#
+# Comparing against HEAD cannot make this distinction: a dirty tree is
+# ambiguous between "the foreign content git just wrote" and "the user's own
+# uncommitted work", and the old unconditional `read-tree --reset -u HEAD`
+# destroyed the latter.
+#
+# A `git commit` also leaves the tree matching $newval — but not because git
+# wrote it; because $newval was built FROM it. That shape is unreachable here:
+# a commit on top of a main that already descends from the anchor descends
+# from it too, so it never reaches a refusal. (Do not lean on `git commit`
+# failing the restore because it still holds .git/index.lock: that is
+# incidental, not a guard.)
+claim_refusal() {
+  local restore=0
+  if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
+    if "$REAL_GIT" --no-optional-locks -C "$REPO_ROOT" diff --quiet "$newval" 2>/dev/null; then
+      restore=1
+    fi
+  fi
+  ( umask 077; mkdir -p "$MARKER_DIR" ) 2>/dev/null || true
+  printf '%s %s\n' "$(date +%s)" "$restore" > "$MARKER" 2>/dev/null || true
+}
+
+
 if [ -r "$ANCHOR_FILE" ]; then
   anchor="$(tr -d '[:space:]' < "$ANCHOR_FILE" 2>/dev/null || echo '')"
   if [ -n "$anchor" ]; then
-    # Never a bare `git`: scripts/git-shim/git execs nc-git.sh, which holds the
-    # checkout flock across this very hook. NC_GIT_REAL_GIT is not exported.
-    REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) command -v git || true)"
-    [ -n "$REAL_GIT" ] || REAL_GIT=/usr/bin/git
-
     lineage_ok=0
     if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
       # Explicit `if`, not `cmd && var=1`: under `set -e` a failing final
@@ -189,10 +256,7 @@ if [ -r "$ANCHOR_FILE" ]; then
     fi
 
     if [ "$lineage_ok" != "1" ]; then
-      # Claim this transaction so the "aborted" phase knows the tree it is
-      # about to see was overwritten by US refusing, not by anything else.
-      ( umask 077; mkdir -p "$MARKER_DIR" ) 2>/dev/null || true
-      date +%s > "$MARKER" 2>/dev/null || true
+      claim_refusal
       append_audit \
         ts "$(ts)" \
         pid "$$" \
