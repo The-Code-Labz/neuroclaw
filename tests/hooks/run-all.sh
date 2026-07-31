@@ -290,6 +290,98 @@ assert_contains "truncated anchor refuses as foreign, not as unresolvable" \
 rm -rf "$d"
 
 echo
+echo "== restore discrimination under a broken anchor =="
+
+# These all run with the anchor in a state where it refuses EVERYTHING —
+# resolvable but not an ancestor of main (a legitimate history rebuild, or a
+# human doing post-clobber recovery), or unresolvable. That is precisely when
+# an operator is working by hand, and precisely when wiping their tree is worst.
+
+# 20. A commit refused because the anchor is not an ancestor of main must NOT
+# restore. The tree matches the new commit because the commit was built FROM
+# it, not because git overwrote it.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+echo "$foreign" > "$d/.git/nc-git-anchor"   # resolvable, but NOT an ancestor of main
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+echo STAGED-WORK > "$d/file.txt"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" add file.txt
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -qm staged >/dev/null 2>&1 || true
+assert_eq "non-ancestor anchor still refuses the commit" "$before" \
+  "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_eq "refused commit does not wipe staged work" "STAGED-WORK" "$(cat "$d/file.txt")"
+assert_contains "refused commit is audited as restore-skipped" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "restore-skipped"
+rm -rf "$d"
+
+# 21. Same, for `commit --amend`. This one does NOT satisfy
+# `merge-base --is-ancestor <old> <new>` — an amend replaces main's tip rather
+# than extending it — so it is caught by the matching-first-parent half of
+# built_on_main. Without that half the amend's work is wiped.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+echo "$foreign" > "$d/.git/nc-git-anchor"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+echo AMEND-WORK > "$d/file.txt"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" add file.txt
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -q --amend -m amended >/dev/null 2>&1 || true
+assert_eq "non-ancestor anchor still refuses the amend" "$before" \
+  "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_eq "refused amend does not wipe the work being amended" "AMEND-WORK" "$(cat "$d/file.txt")"
+rm -rf "$d"
+
+# 22. A `reset --hard` refused because the anchor is UNRESOLVABLE must still
+# restore. Git had already overwritten the tree, so skipping the restore here
+# leaves the deploy tree — and therefore the running dashboard — on another
+# project's files.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+echo 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' > "$d/.git/nc-git-anchor"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" >/dev/null 2>&1 || true
+assert_eq "unresolvable anchor still refuses the reset" "$before" \
+  "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_eq "reset refused on a bad anchor still restores the tree" "two" \
+  "$(cat "$d/file.txt" 2>/dev/null || echo MISSING)"
+assert_eq "foreign content does not survive a bad-anchor refusal" "no" \
+  "$([ -e "$d/alien.txt" ] && echo yes || echo no)"
+assert_contains "bad-anchor reset is audited as restored" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" '"mode": "restored"'
+rm -rf "$d"
+
+# 23. Branch CREATION writes the tree first, so it must restore. `checkout -b
+# main <foreign>` reports $oldval as all-zeros, which merge-base cannot be asked
+# about — the reason built_on_main falls through to the diff there instead of
+# assuming "not a write".
+d="$(mktemp -d)"
+"$REAL_GIT" init -q -b trunk "$d"
+"$REAL_GIT" -C "$d" config user.email t@example.com
+"$REAL_GIT" -C "$d" config user.name t
+echo one > "$d/file.txt"
+"$REAL_GIT" -C "$d" add file.txt
+"$REAL_GIT" -C "$d" commit -qm one
+"$REAL_GIT" -C "$d" checkout -q --orphan foreign
+"$REAL_GIT" -C "$d" rm -rfq --cached . 2>/dev/null || true
+rm -f "$d/file.txt"
+echo alien > "$d/alien.txt"
+"$REAL_GIT" -C "$d" add alien.txt
+"$REAL_GIT" -C "$d" commit -qm "foreign root"
+foreign="$("$REAL_GIT" -C "$d" rev-parse HEAD)"
+"$REAL_GIT" -C "$d" checkout -q -f trunk
+rm -f "$d/alien.txt"
+install_hook "$d" "$HOOK_SRC"
+"$REAL_GIT" -C "$d" rev-list --max-parents=0 trunk | tail -1 > "$d/.git/nc-git-anchor"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" checkout -q -b main "$foreign" >/dev/null 2>&1 || true
+assert_eq "foreign branch creation refused" "" \
+  "$("$REAL_GIT" -C "$d" for-each-ref --format='%(refname)' refs/heads/main)"
+assert_eq "refused creation does not strand foreign content" "no" \
+  "$([ -e "$d/alien.txt" ] && echo yes || echo no)"
+rm -rf "$d"
+
+echo
 echo "== external-project.sh =="
 
 EP="$REPO/scripts/external-project.sh"

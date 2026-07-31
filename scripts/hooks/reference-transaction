@@ -225,22 +225,59 @@ REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) co
 # uncommitted work", and the old unconditional `read-tree --reset -u HEAD`
 # destroyed the latter.
 #
-# The one shape the diff alone cannot separate is `git commit`: there the tree
-# also matches $newval, not because git wrote it but because $newval was built
-# FROM it. That shape is unreachable on the foreign-lineage path — a commit on
-# top of a main that already descends from the anchor descends from it too — but
-# it is the NORMAL case on the anchor-unresolvable path, which refuses every
-# write indiscriminately. So that caller passes an explicit 0 and never
-# restores. (Do not lean on `git commit` failing the restore because it still
-# holds .git/index.lock: that is incidental, not a guard.)
-claim_refusal() { # [forced-restore-flag]
-  local restore="${1:-}"
-  if [ -z "$restore" ]; then
-    restore=0
-    if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
-      if "$REAL_GIT" --no-optional-locks -C "$REPO_ROOT" diff --quiet "$newval" 2>/dev/null; then
-        restore=1
-      fi
+# The one shape the diff alone CANNOT separate is a commit: there the tree also
+# matches $newval — not because git wrote it, but because $newval was built FROM
+# it. `built_on_main` below is the second half of the discriminator and exists
+# purely to exclude that shape. Without it, any refusal raised while the anchor
+# is not an ancestor of main (a legitimate history rebuild, or a human doing
+# post-clobber recovery by hand) turns every `git commit` into a wipe of the
+# work being committed — measured 3/3: STAGED-WORK -> two.
+#
+# (Do not lean on `git commit` failing the restore because it still holds
+# .git/index.lock: that is incidental, not a guard.)
+#
+# "Built on main" means git did not write the working tree, in either shape:
+#   * $newval extends main       — merge-base --is-ancestor $oldval $newval
+#   * $newval replaces main's tip — first parents match (commit --amend, reword)
+# Measured: a plain commit gives is-ancestor rc=0; `commit --amend` gives rc=1
+# but newval^ == oldval^; `reset --hard <foreign>` gives rc=1 and newval^ is a
+# root (no match). See the report for the transcript.
+built_on_main() {
+  [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ] || return 1
+  # A zero $oldval is not "no parent" — git also reports zeros for `update-ref`
+  # when the caller supplied no expected old value, and for branch CREATION.
+  # merge-base cannot be asked about it, so we do not claim to know: fall
+  # through to the diff. That is load-bearing, not a shrug — `git checkout -b
+  # main <foreign>` creates the ref (old = zeros) AFTER writing the working
+  # tree, and forcing "no restore" here would strand foreign content in the
+  # deploy tree. The diff separates it from `update-ref` correctly.
+  [ -n "$oldval" ] && [ "$oldval" != "$ZERO_OID" ] || return 1
+
+  if "$REAL_GIT" -C "$REPO_ROOT" merge-base --is-ancestor "$oldval" "$newval" 2>/dev/null; then
+    return 0
+  fi
+
+  # merge-base also exits non-zero when an OID is simply not in the object
+  # store. That lands here and falls through to the diff — which is the safe
+  # direction: this branch can only ever ADD a "do not restore", so failing to
+  # prove "built on main" can never destroy work, it can only leave a foreign
+  # tree in place for a human to see.
+  local op np
+  op="$("$REAL_GIT" -C "$REPO_ROOT" rev-parse -q --verify "${oldval}^" 2>/dev/null || true)"
+  np="$("$REAL_GIT" -C "$REPO_ROOT" rev-parse -q --verify "${newval}^" 2>/dev/null || true)"
+  if [ -n "$op" ] && [ "$op" = "$np" ]; then
+    return 0
+  fi
+  return 1
+}
+
+claim_refusal() {
+  local restore=0
+  # $newval == zero is a deletion: `branch -D main` / `push . :main` remove a
+  # ref and never touch the working tree, so there is nothing to undo.
+  if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ] && ! built_on_main; then
+    if "$REAL_GIT" --no-optional-locks -C "$REPO_ROOT" diff --quiet "$newval" 2>/dev/null; then
+      restore=1
     fi
   fi
   ( umask 077; mkdir -p "$MARKER_DIR" ) 2>/dev/null || true
@@ -279,11 +316,12 @@ else
   # A truncated anchor is fine: git resolves abbreviated OIDs, so only a
   # genuinely unresolvable value reaches this branch.
   if ! "$REAL_GIT" -C "$REPO_ROOT" cat-file -e "${anchor}^{commit}" 2>/dev/null; then
-    # Forced 0: this path refuses legitimate commits too, and there the working
-    # tree matching $newval means "the commit was made from it", not "git
-    # overwrote it". With no usable anchor we have no lineage evidence at all,
-    # so we refuse (fail closed) but never touch the tree (fail safe).
-    claim_refusal 0
+    # Full discriminator, NOT a forced 0. This path refuses legitimate commits
+    # too, and `built_on_main` is what keeps those from being wiped. Forcing 0
+    # here instead would mean a `reset --hard <foreign>` refused under a bad
+    # anchor leaves the deploy tree holding the foreign content — the live
+    # dashboard would then be running off another project's files.
+    claim_refusal
     append_audit \
       ts "$(ts)" \
       pid "$$" \
