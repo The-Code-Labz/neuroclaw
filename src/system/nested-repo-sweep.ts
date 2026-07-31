@@ -67,23 +67,40 @@ export async function sweepNestedReposIn(root: string, external: string): Promis
     // Clear a 160000 gitlink first. Moving the files while the outer index
     // still holds the entry leaves a dangling submodule reference that
     // resurfaces as index corruption for the next unrelated agent — exactly
-    // the huashu-design failure from the 2026-07-28 recovery.
+    // the huashu-design failure from the 2026-07-28 recovery. If a gitlink
+    // is confirmed present but we fail to clear it (e.g. a concurrent
+    // nc-git.sh operation holding .git/index.lock), we must NOT relocate on
+    // this tick — that would reproduce the exact corruption this task exists
+    // to prevent. Only a *confirmed, uncleared* gitlink blocks the move; if
+    // we can't even determine whether one exists (ls-files itself failing),
+    // that's not evidence of a real gitlink, so fall through as before.
+    let skipRelocate = false;
     try {
       const { stdout } = await execFileAsync(REAL_GIT, ['-C', root, 'ls-files', '-s', '--', entry.name]);
       if (stdout.startsWith('160000 ')) {
-        // -f: a gitlink that was only `git add`-ed (never committed) has
-        // "staged content different from HEAD" by git's own accounting —
-        // plain `rm --cached` refuses it. That's exactly the state we expect
-        // to find here (caught minutes after the accidental `git add`), so
-        // forcing is the deliberate, intended outcome, not data loss.
-        await execFileAsync(REAL_GIT, ['-C', root, 'rm', '--cached', '-f', '-q', '--', entry.name]);
-        logger.warn('nested-repo-sweep: cleared gitlink from index', { path: entry.name });
+        try {
+          // -f: a gitlink that was only `git add`-ed (never committed) has
+          // "staged content different from HEAD" by git's own accounting —
+          // plain `rm --cached` refuses it. That's exactly the state we
+          // expect to find here (caught minutes after the accidental `git
+          // add`), so forcing is the deliberate, intended outcome, not data
+          // loss.
+          await execFileAsync(REAL_GIT, ['-C', root, 'rm', '--cached', '-f', '-q', '--', entry.name]);
+          logger.warn('nested-repo-sweep: cleared gitlink from index', { path: entry.name });
+        } catch (err) {
+          logger.error('nested-repo-sweep: failed to clear a confirmed gitlink — skipping relocation this tick, will retry next tick', {
+            path: entry.name, error: (err as Error).message,
+          });
+          skipRelocate = true;
+        }
       }
     } catch (err) {
       logger.warn('nested-repo-sweep: gitlink check failed', {
         path: entry.name, error: (err as Error).message,
       });
     }
+
+    if (skipRelocate) continue;
 
     const dest = freeDestination(external, entry.name);
     try {

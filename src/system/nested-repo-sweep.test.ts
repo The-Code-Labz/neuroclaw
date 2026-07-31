@@ -79,4 +79,29 @@ describe('sweepNestedRepos', () => {
     const entries = fs.readdirSync(external).filter(e => e.startsWith('dup'));
     assert.ok(entries.length >= 2, `expected a suffixed dir, got ${entries.join(',')}`);
   });
+
+  it('does not relocate when clearing a confirmed gitlink fails', async () => {
+    const nested = path.join(root, 'stuck');
+    mkRepo(nested);
+    git(root, 'add', 'stuck');
+    assert.match(git(root, 'ls-files', '-s', 'stuck'), /^160000 /,
+      'precondition: gitlink staged');
+
+    // Force `git rm --cached` to fail deterministically by holding the
+    // index lock the way a concurrent nc-git.sh operation would. `ls-files`
+    // is read-only and still succeeds with the lock present, but `rm
+    // --cached` needs to write the index and fails — this is the real-world
+    // trigger the reviewer called out, not a synthetic stand-in for it.
+    const lockPath = path.join(root, '.git', 'index.lock');
+    fs.writeFileSync(lockPath, '');
+    try {
+      const moved = await sweepNestedReposIn(root, external);
+
+      assert.equal(moved, 0, 'the stuck entry must not count as relocated');
+      assert.equal(fs.existsSync(nested), true, 'nested dir must stay in place');
+      assert.equal(fs.existsSync(path.join(external, 'stuck')), false);
+    } finally {
+      fs.rmSync(lockPath, { force: true });
+    }
+  });
 });
