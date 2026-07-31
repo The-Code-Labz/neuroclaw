@@ -80,6 +80,34 @@ describe('sweepNestedRepos', () => {
     assert.ok(entries.length >= 2, `expected a suffixed dir, got ${entries.join(',')}`);
   });
 
+  it('does not relocate a directory this repo tracks that gains a nested .git', async () => {
+    // The live shape: /home/neuroclaw-v1/pydantic-agents is tracked normally
+    // (mode 100644 files) AND has a running process from its .venv. Someone
+    // runs `git init` inside it and the old sweep — which only looked for a
+    // 160000 gitlink — renamed it out of the tree, leaving every file showing
+    // as `D` in `git status`.
+    const tracked = path.join(root, 'pydantic-agents');
+    fs.mkdirSync(tracked, { recursive: true });
+    fs.writeFileSync(path.join(tracked, 'app.py'), 'print("hi")\n');
+    git(root, 'add', 'pydantic-agents/app.py');
+    git(root, 'commit', '-qm', 'add pydantic-agents');
+    assert.match(git(root, 'ls-files', '-s', 'pydantic-agents'), /^100644 /,
+      'precondition: tracked as ordinary files, not a gitlink');
+
+    // …and now it acquires its own .git.
+    git(tracked, 'init', '-q', '-b', 'main');
+
+    const moved = await sweepNestedReposIn(root, external);
+
+    assert.equal(moved, 0, 'a tracked directory must never count as relocated');
+    assert.equal(fs.existsSync(tracked), true, 'tracked directory must stay in place');
+    assert.equal(fs.existsSync(path.join(tracked, 'app.py')), true,
+      'the tracked file must still be there');
+    assert.equal(fs.existsSync(path.join(external, 'pydantic-agents')), false);
+    assert.equal(git(root, 'status', '--porcelain', '--', 'pydantic-agents/app.py').trim(), '',
+      'the tracked file must not show as deleted');
+  });
+
   it('does not relocate when clearing a confirmed gitlink fails', async () => {
     const nested = path.join(root, 'stuck');
     mkRepo(nested);
