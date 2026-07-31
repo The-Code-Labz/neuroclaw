@@ -178,9 +178,13 @@ echo "== external-project.sh =="
 
 EP="$REPO/scripts/external-project.sh"
 
-# 12. Refuses a name that would land inside the deploy tree.
+# 12. Refuses a name containing path separators (guard #1: name format).
 out="$(NC_EXTERNAL_ROOT=/tmp "$EP" ../neuroclaw-v1/evil 2>&1)" || true
 assert_contains "rejects path traversal" "$out" "refus"
+
+# 12b. Refuses a clean name whose destination resolves inside the deploy tree (guard #2: readlink check).
+out="$(NC_EXTERNAL_ROOT=/home/neuroclaw-v1/subdir "$EP" evil 2>&1)" || true
+assert_contains "rejects destination inside deploy tree" "$out" "refus"
 
 # 13. Creates the workspace and prints its path.
 tmproot="$(mktemp -d)"
