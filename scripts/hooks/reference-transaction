@@ -108,6 +108,75 @@ done <<<"$stdin"
 
 [ "$main_hit" = "1" ] || exit 0
 
+# ── Lineage anchor — UNCONDITIONAL, and structurally first ────────────────────
+# Refuse any value of refs/heads/main not descended from this repo's root
+# commit. This deliberately runs BEFORE the kill switch, the UNSAFE override
+# and the token check, and is NEVER consulted against NC_GIT_ENFORCE.
+#
+# WHY unconditional: the 2026-07-30 clobber arrived with a *valid* lock and no
+# bypass flags at all (audit: lock_held:1, token_ok:1, mode:allowed). A check
+# placed after the lock logic would approve it again, and one gated on
+# NC_GIT_ENFORCE would log-and-allow it in shadow mode — which is the default
+# when .git/nc-git-enforce is absent.
+ANCHOR_FILE="$REPO_ROOT/.git/nc-git-anchor"
+ZERO_OID='0000000000000000000000000000000000000000'
+
+if [ -r "$ANCHOR_FILE" ]; then
+  anchor="$(tr -d '[:space:]' < "$ANCHOR_FILE" 2>/dev/null || echo '')"
+  if [ -n "$anchor" ]; then
+    # Never a bare `git`: scripts/git-shim/git execs nc-git.sh, which holds the
+    # checkout flock across this very hook. NC_GIT_REAL_GIT is not exported.
+    REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) command -v git || true)"
+    [ -n "$REAL_GIT" ] || REAL_GIT=/usr/bin/git
+
+    lineage_ok=0
+    if [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ]; then
+      # Explicit `if`, not `cmd && var=1`: under `set -e` a failing final
+      # command in an && list exits the hook instead of setting the flag.
+      if "$REAL_GIT" -C "$REPO_ROOT" merge-base --is-ancestor "$anchor" "$newval" 2>/dev/null; then
+        lineage_ok=1
+      fi
+    fi
+
+    if [ "$lineage_ok" != "1" ]; then
+      append_audit \
+        ts "$(ts)" \
+        pid "$$" \
+        agent "$NC_AGENT" \
+        session "$NC_SESSION" \
+        op "reference-transaction" \
+        args "refs/heads/main" \
+        old_head "$oldval" \
+        new_head "$newval" \
+        lock_held "0" \
+        token_ok "0" \
+        mode "foreign-lineage-refused" \
+        result "1"
+
+      cat >&2 <<EOF
+
+✗ Blocked: refs/heads/main would point at a commit outside this repository's
+  history (foreign lineage), or would be deleted.
+
+    anchor : $anchor
+    target : $newval
+
+  This is almost always another project being worked on inside the deploy
+  tree. Put it in its own workspace instead:
+
+    scripts/external-project.sh <name> [git-url]     → /home/nclaw-external/<name>
+
+  No environment variable overrides this check. If the repository's history
+  was legitimately rebuilt, update the anchor on disk:
+
+    .git/nc-git-anchor
+
+EOF
+      exit 1
+    fi
+  fi
+fi
+
 # Kill switch disables the gate entirely.
 if [ "$NC_GIT_LOCK_DISABLED" = "1" ]; then
   append_audit \
