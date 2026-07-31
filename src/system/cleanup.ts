@@ -4,6 +4,7 @@ import { logger } from '../utils/logger';
 import { cleanupOldTasks } from './background-tasks';
 import { isSessionCleanupRunning } from './session-cleanup';
 import { sweepOrphans, sweepUploads } from './workspace';
+import { sweepNestedRepos } from './nested-repo-sweep';
 import { config } from '../config';
 import { sweepMissingAgentCapabilities } from '../agent/capability-extractor';
 
@@ -47,6 +48,14 @@ function sweepWorkspaces(): void {
   void sweepUploads().catch(err => logger.warn('cleanup: uploads sweep failed', { error: (err as Error).message }));
 }
 
+// Relocate foreign repos cloned into the deploy tree. Fire-and-forget; a sweep
+// failure must never block the tick.
+function sweepNested(): void {
+  void sweepNestedRepos()
+    .then(n => { if (n > 0) logger.warn(`nested-repo-sweep: relocated ${n} foreign repo(s) out of the deploy tree`); })
+    .catch(err => logger.warn('cleanup: nested-repo sweep failed', { error: (err as Error).message }));
+}
+
 let cleanupTimer: NodeJS.Timeout | null = null;
 
 export function startCleanupScheduler(): void {
@@ -60,6 +69,7 @@ export function startCleanupScheduler(): void {
   if (n > 0) logger.info(`cleanup: expired ${n} temp agent(s) on startup`);
   purgeOldDebugLogs();
   sweepWorkspaces();
+  sweepNested();
   void sweepMissingAgentCapabilities()
     .then(count => { if (count > 0) logger.info(`capability-sweep: backfilled ${count} agent(s) on startup`); })
     .catch(err => logger.warn('capability-sweep: startup sweep failed', { error: (err as Error).message }));
@@ -78,6 +88,7 @@ export function startCleanupScheduler(): void {
     purgeOldDebugLogs();
     cleanupOldTasks(); // evict completed background tasks older than 1h from the in-memory Map
     sweepWorkspaces(); // reap orphaned/aged workspaces + age out generated uploads media
+    sweepNested(); // relocate foreign repos cloned into the deploy tree
     // Self-healing net for the on-create/on-edit capability hooks in routes.ts,
     // which have silently gone missing from this shared checkout multiple
     // times independent of git history — catches any agent that slipped
