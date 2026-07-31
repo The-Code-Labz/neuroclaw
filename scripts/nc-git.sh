@@ -48,6 +48,27 @@ fi
 REAL_GIT_DIR="$(dirname "$NC_GIT_REAL_GIT")"
 export PATH="$REAL_GIT_DIR${PATH:+:$PATH}"
 
+# ── Caller-cwd gate ───────────────────────────────────────────────────────────
+# Every dispatch below runs `git -C "$REPO_ROOT" "$@"`, which DISCARDS the
+# caller's working directory. Without this gate, any git command routed through
+# the shim operates on the deploy tree no matter where it was issued from.
+#
+# That is not theoretical: on 2026-07-31 an agent cloned a bench to
+# /tmp/friday-workshop-bench and ran `remote set-url`, `fetch` and `checkout -b`
+# there; all three landed on /home/neuroclaw-v1, moved it onto a disjoint
+# branch, and took the dashboard down. The same defect had already been caught
+# a day earlier aiming a `git push` from /tmp/jellystream at this repo's own
+# history.
+#
+# This wrapper exists to serialize writes to ONE checkout. If the caller is
+# somewhere else — another repo, a worktree, or no repo at all — it has no
+# business rewriting their command: hand it straight to real git, unchanged,
+# in their own cwd.
+CALLER_TOPLEVEL="$("$NC_GIT_REAL_GIT" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ "$CALLER_TOPLEVEL" != "$REPO_ROOT" ]; then
+  exec "$NC_GIT_REAL_GIT" "$@"
+fi
+
 # Inherit or default agent/session attribution.
 NC_AGENT="${NC_AGENT:-${AGENT:-}}"
 NC_SESSION="${NC_SESSION:-${SESSION:-}}"

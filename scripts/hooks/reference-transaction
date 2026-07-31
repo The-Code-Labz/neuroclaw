@@ -17,7 +17,12 @@ set -euo pipefail
 REPO_ROOT="${NC_GIT_REPO_ROOT:-/home/neuroclaw-v1}"
 STATE_FILE="$REPO_ROOT/.git/nc-checkout.lock.state"
 LOG_FILE="$REPO_ROOT/logs/git-audit.log"
-NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-$(cat "$REPO_ROOT/.git/nc-git-enforce" 2>/dev/null || echo 0)}"
+# The on-disk flag is AUTHORITATIVE; $NC_GIT_ENFORCE is deliberately ignored.
+# See the matching note in post-checkout: .env sets NC_GIT_ENFORCE=0 and the
+# dashboard leaks it into every agent subprocess, so the old
+# `${NC_GIT_ENFORCE:-$(cat …)}` form meant this gate was advisory for exactly
+# the callers it was written to stop, while .git/nc-git-enforce said 1.
+NC_GIT_ENFORCE="$(cat "$REPO_ROOT/.git/nc-git-enforce" 2>/dev/null || echo 0)"
 NC_GIT_LOCK_DISABLED="${NC_GIT_LOCK_DISABLED:-0}"
 NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
 

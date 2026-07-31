@@ -12,7 +12,14 @@ set -euo pipefail
 
 REPO_ROOT="${NC_GIT_REPO_ROOT:-/home/neuroclaw-v1}"
 LOG_FILE="$REPO_ROOT/logs/git-audit.log"
-NC_GIT_ENFORCE="${NC_GIT_ENFORCE:-$(cat "$REPO_ROOT/.git/nc-git-enforce" 2>/dev/null || echo 0)}"
+# The on-disk flag is AUTHORITATIVE; $NC_GIT_ENFORCE is deliberately ignored.
+# .env carries NC_GIT_ENFORCE=0, the dashboard loads .env into process.env, and
+# every agent subprocess inherits it — so the old `${NC_GIT_ENFORCE:-$(cat …)}`
+# form let the env value win and the file was never read. This guard logged
+# "would-restore result:0" and declined to restore during the 2026-07-31
+# clobber, while .git/nc-git-enforce had said 1 since 2026-07-29. A control
+# that a stray env var can silently disarm is not a control.
+NC_GIT_ENFORCE="$(cat "$REPO_ROOT/.git/nc-git-enforce" 2>/dev/null || echo 0)"
 NC_GIT_LOCK_DISABLED="${NC_GIT_LOCK_DISABLED:-0}"
 NC_GIT_UNSAFE="${NC_GIT_UNSAFE:-0}"
 NC_GIT_SELF_UPDATE="${NC_GIT_SELF_UPDATE:-0}"
