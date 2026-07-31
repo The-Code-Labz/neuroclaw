@@ -81,5 +81,66 @@ assert_eq "no anchor file → inert" "$foreign" "$("$REAL_GIT" -C "$d" rev-parse
 rm -rf "$d"
 
 echo
+echo "== worktree auto-restore =="
+
+# 8. A refused reset leaves the working tree matching HEAD.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" >/dev/null 2>&1 || true
+assert_eq "tree restored to HEAD after refusal" "two" "$(cat "$d/file.txt")"
+assert_eq "index clean after refusal" "0" \
+  "$(NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" status --porcelain | grep -vc '^??' || true)"
+assert_contains "restore is audited" \
+  "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "worktree-restore"
+rm -rf "$d"
+
+# 9. Untracked files survive the restore.
+d="$(mk_repo)"
+foreign="$(mk_foreign_commit "$d")"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+echo keep > "$d/untracked.txt"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" >/dev/null 2>&1 || true
+assert_eq "untracked file untouched by restore" "keep" "$(cat "$d/untracked.txt" 2>/dev/null || echo MISSING)"
+rm -rf "$d"
+
+# 10. A prepared/committed transaction (no refusal) does NOT trigger a restore.
+#
+# `update-ref refs/heads/other HEAD` succeeds — it never hits the anchor's
+# refusal branch, so no marker is ever written and no "aborted" phase fires
+# with a marker present. This verifies the restore path stays silent on the
+# ordinary allow path, not that an unrelated abort is ignored (see test 11
+# for the latter, via the sweep).
+d="$(mk_repo)"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+echo dirty > "$d/file.txt"
+# Aborting a ref update on a *different* ref must leave the dirty tree alone.
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" update-ref refs/heads/other HEAD 2>/dev/null || true
+assert_eq "no-refusal transaction leaves tree alone" "dirty" "$(cat "$d/file.txt")"
+rm -rf "$d"
+
+# 11. Orphaned markers are swept, so a recycled PID can't trigger a late restore.
+#
+# NOTE: this asserts the *sweep*, not the TTL branch. A test cannot plant a
+# marker under the PPID of a git process that hasn't started yet, so a
+# "stale marker is ignored" test would key on a PID the hook never looks up and
+# would pass without exercising anything. The sweep is the observable half.
+d="$(mk_repo)"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+mkdir -p "$d/.git/nc-git-refusal"
+echo 0 > "$d/.git/nc-git-refusal/99999"
+touch -d '1 hour ago' "$d/.git/nc-git-refusal/99999"
+echo three > "$d/file.txt"
+NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -qam three 2>/dev/null
+assert_eq "orphaned marker swept on next prepared phase" "no" \
+  "$([ -e "$d/.git/nc-git-refusal/99999" ] && echo yes || echo no)"
+assert_eq "unrelated commit's tree left alone" "three" "$(cat "$d/file.txt")"
+rm -rf "$d"
+
+echo
 if [ "$FAILURES" -eq 0 ]; then echo "ALL PASS"; exit 0; fi
 echo "$FAILURES FAILURE(S)"; exit 1
