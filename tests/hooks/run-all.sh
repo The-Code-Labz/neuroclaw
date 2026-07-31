@@ -18,7 +18,7 @@ before="$("$REAL_GIT" -C "$d" rev-parse main)"
 out="$(NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" reset --hard "$foreign" 2>&1)" || true
 after="$("$REAL_GIT" -C "$d" rev-parse main)"
 assert_eq       "foreign reset leaves HEAD unmoved" "$before" "$after"
-assert_contains "refusal explains itself"           "$out"    "foreign"
+assert_contains "refusal explains itself"           "$out"    "foreign lineage"
 assert_contains "audit records the refusal" \
   "$(cat "$d/logs/git-audit.log" 2>/dev/null || echo '')" "foreign-lineage-refused"
 rm -rf "$d"
