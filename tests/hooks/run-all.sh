@@ -109,15 +109,16 @@ rm -rf "$d"
 # 10. A prepared/committed transaction (no refusal) does NOT trigger a restore.
 #
 # `update-ref refs/heads/other HEAD` succeeds — it never hits the anchor's
-# refusal branch, so no marker is ever written and no "aborted" phase fires
-# with a marker present. This verifies the restore path stays silent on the
-# ordinary allow path, not that an unrelated abort is ignored (see test 11
-# for the latter, via the sweep).
+# refusal branch, so no marker is ever written. This verifies the restore
+# machinery stays silent on the ordinary allow path. It does NOT exercise an
+# "aborted" phase at all — no abort happens here (see test 12 for a genuine
+# "aborted, but not by us" case).
 d="$(mk_repo)"
 install_hook "$d" "$HOOK_SRC"
 root_commit "$d" > "$d/.git/nc-git-anchor"
 echo dirty > "$d/file.txt"
-# Aborting a ref update on a *different* ref must leave the dirty tree alone.
+# update-ref succeeds — no "aborted" phase ever fires here, so of course the
+# tree is untouched; this is checking the allow path, not an abort.
 NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" update-ref refs/heads/other HEAD 2>/dev/null || true
 assert_eq "no-refusal transaction leaves tree alone" "dirty" "$(cat "$d/file.txt")"
 rm -rf "$d"
@@ -139,6 +140,37 @@ NC_GIT_REPO_ROOT="$d" "$REAL_GIT" -C "$d" commit -qam three 2>/dev/null
 assert_eq "orphaned marker swept on next prepared phase" "no" \
   "$([ -e "$d/.git/nc-git-refusal/99999" ] && echo yes || echo no)"
 assert_eq "unrelated commit's tree left alone" "three" "$(cat "$d/file.txt")"
+rm -rf "$d"
+
+# 12. An abort NOT caused by our refusal must not restore.
+#
+# This is the property the brief names explicitly: the restore must fire
+# ONLY when this hook refused the transaction. Tests 8-11 never produce a
+# genuine "aborted, but not by us" phase, so none of them exercise the
+# `[ -f "$MARKER" ]` guard. This one does, via the hook's pre-existing
+# would-block path: NC_GIT_ENFORCE=1 with no valid NC_GIT_LOCK_TOKEN refuses
+# a *same-lineage* write to refs/heads/main and exits 1 from the bottom of
+# the hook — a real "aborted" phase fires — but the anchor's refusal branch
+# (the only place that writes a marker) is never entered, since lineage_ok=1
+# for a same-lineage value. No marker exists for this PPID, so the restore
+# must not fire.
+#
+# Uses a no-op `update-ref <sha> <sha>` rather than `git commit` to trigger
+# the would-block path deliberately: a failed `git commit` still holds
+# `.git/index.lock` when its own "aborted" phase runs, which makes
+# `read-tree --reset -u` fail regardless of the marker guard — a discovery
+# made while verifying this test actually discriminates (see task-2-report.md).
+# That would make this test pass for the wrong reason. update-ref holds no
+# such lock, so it cleanly isolates the guard being tested.
+d="$(mk_repo)"
+install_hook "$d" "$HOOK_SRC"
+root_commit "$d" > "$d/.git/nc-git-anchor"
+before="$("$REAL_GIT" -C "$d" rev-parse main)"
+echo dirty > "$d/file.txt"
+NC_GIT_REPO_ROOT="$d" NC_GIT_ENFORCE=1 \
+  "$REAL_GIT" -C "$d" update-ref refs/heads/main "$before" "$before" >/dev/null 2>&1 || true
+assert_eq "main unmoved by would-block abort" "$before" "$("$REAL_GIT" -C "$d" rev-parse main)"
+assert_eq "unrelated abort leaves dirty tree alone" "dirty" "$(cat "$d/file.txt")"
 rm -rf "$d"
 
 echo
