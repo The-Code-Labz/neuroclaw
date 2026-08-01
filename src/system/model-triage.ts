@@ -111,8 +111,8 @@ export function classifyComplexity(text: string, opts: { skipCache?: boolean } =
 // ── Tier → model resolver ───────────────────────────────────────────────────
 
 // Provider priority for global cross-provider triage. Lower number = preferred first.
-// voidai leads (primary paid API), then anthropic (curated 3-model pool), then
-// codex (ChatGPT subscription), then ollama (local), then everything else.
+// voidai leads (primary paid API), then ollama (local), anthropic (curated pool),
+// codex (ChatGPT subscription), then everything else.
 const PROVIDER_PRIORITY: Record<string, number> = {
   voidai:     0,
   ollama:     1,
@@ -123,8 +123,28 @@ const PROVIDER_PRIORITY: Record<string, number> = {
   'kimi-api': 6,
 };
 
+// Operational escape hatch for a provider whose *listing* endpoint is healthy but
+// whose *inference* is failing. The catalog refresh only reads /models, so it
+// cannot detect that class of outage and keeps the provider's models marked
+// available — triage then happily picks them and every call fails. Naming a
+// provider here pushes it below every non-demoted one until it recovers.
+// Deliberately env-driven: an outage is transient, and a hardcoded demote gets
+// forgotten and silently becomes wrong once the provider is healthy again.
+//   MODEL_TRIAGE_DEMOTE=voidai,venice
+const DEMOTED_PROVIDERS = new Set(
+  (process.env.MODEL_TRIAGE_DEMOTE ?? '')
+    .split(',')
+    .map(p => p.trim().toLowerCase())
+    .filter(Boolean),
+);
+
+// Offset chosen to sort below the ?? 99 fallback used for unlisted providers, so
+// an explicitly demoted provider is never preferred over an unknown-but-working one.
+const DEMOTE_OFFSET = 1000;
+
 function providerPriority(provider: string): number {
-  return PROVIDER_PRIORITY[provider] ?? 99;
+  const base = PROVIDER_PRIORITY[provider] ?? 99;
+  return DEMOTED_PROVIDERS.has(provider.toLowerCase()) ? base + DEMOTE_OFFSET : base;
 }
 
 export interface ResolveOpts {

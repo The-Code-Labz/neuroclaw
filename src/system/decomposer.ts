@@ -346,7 +346,9 @@ export async function evaluateSpawn(
       temperature: 0,
       max_tokens:  100,
       stream:      false,
-    }, { label: 'decomposer:spawn-eval' });
+      // NOTE: `model` above is always overridden by bgChatCompletion (every
+      // branch spreads `...args` then sets its own model), so it is inert here.
+    }, { preferMinimax: true, label: 'decomposer:spawn-eval' });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const raw     = (response as any).choices[0]?.message?.content?.trim() ?? '';

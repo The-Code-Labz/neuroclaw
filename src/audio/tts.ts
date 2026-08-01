@@ -17,6 +17,21 @@ import { pcmToWav } from '../agent/abacus-media';
 
 export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox';
 
+const KNOWN_TTS_PROVIDERS: TtsProvider[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'chatterbox'];
+
+/**
+ * Fallback provider used when a caller passes none and when an agent has no
+ * tts_provider set. Driven by TTS_PROVIDER so a provider outage is a one-env-var
+ * reroute, not a code edit. An unrecognised value warns and falls back to voidai
+ * rather than throwing — TTS must degrade, never hard-fail at request time.
+ */
+function defaultTtsProvider(): TtsProvider {
+  const raw = config.audio.defaultTtsProvider;
+  if (KNOWN_TTS_PROVIDERS.includes(raw as TtsProvider)) return raw as TtsProvider;
+  logger.warn('tts: unrecognised TTS_PROVIDER, falling back to voidai', { TTS_PROVIDER: raw });
+  return 'voidai';
+}
+
 export interface TtsRequest {
   text:       string;
   provider?:  TtsProvider;     // defaults to 'voidai'
@@ -73,7 +88,7 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   // pushed back over maxTtsChars and reach the provider (cost / HTTP 413 risk).
   const finalText = normalized.length > max ? normalized.slice(0, max) : normalized;
 
-  const provider: TtsProvider = req.provider ?? 'voidai';
+  const provider: TtsProvider = req.provider ?? defaultTtsProvider();
   const format = req.format ?? 'mp3';
 
   if (provider === 'elevenlabs') return synthesizeElevenLabs(finalText, req, format);
@@ -418,19 +433,21 @@ export function chunkTextForTts(text: string, maxChars: number): string[] {
 /** Resolve TTS provider+voice for an agent record, falling back to env defaults. */
 export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voice?: string | null }): { provider: TtsProvider; voiceId: string } {
   const raw = agent.tts_provider;
-  const KNOWN: TtsProvider[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'chatterbox'];
   // Surface misconfiguration: a non-empty provider string we don't recognise
-  // (e.g. a typo like '11labs') silently falls through to voidai below, which
-  // otherwise masks the error with the wrong voice.
-  if (raw && raw.trim() && !KNOWN.includes(raw as TtsProvider)) {
-    logger.warn('tts: unrecognised tts_provider, defaulting to voidai', { tts_provider: raw });
+  // (e.g. a typo like '11labs') silently falls through to the default below,
+  // which otherwise masks the error with the wrong voice.
+  if (raw && raw.trim() && !KNOWN_TTS_PROVIDERS.includes(raw as TtsProvider)) {
+    logger.warn('tts: unrecognised tts_provider, using default', { tts_provider: raw });
   }
+  // An agent with no explicit provider inherits TTS_PROVIDER, so clearing the
+  // column is how you hand an agent back to the system-wide default.
   const provider: TtsProvider =
     raw === 'elevenlabs'  ? 'elevenlabs'
     : raw === 'hermes'    ? 'hermes'
     : raw === 'kokoro'    ? 'kokoro'
     : raw === 'chatterbox' ? 'chatterbox'
-    : 'voidai';
+    : raw === 'voidai'    ? 'voidai'
+    : defaultTtsProvider();
   const voiceId =
     (agent.tts_voice && agent.tts_voice.trim()) ||
     (provider === 'elevenlabs'  ? config.audio.elevenlabs.defaultVoiceId

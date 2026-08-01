@@ -159,9 +159,17 @@ const NON_CHAT_PATTERNS = [
   /gpt[_-]?audio/i,         // gpt-audio-1.5, gpt-audio-mini
   /elevenlabs/i,            // ElevenLabs voice
   /^hume$/i,                // Hume emotional voice
-  // ── embeddings / moderation ──
+  // ── embeddings / rerankers / moderation ──
   /text-embedding/i,        // text-embedding-3-small/large
-  /\bembedding/i,           // other embedding model names
+  /\bembedding/i,           // embeddinggemma, and other *embedding* names
+  // \bembedding above misses the far more common "embed" spelling used by the
+  // ollama/HF families (nomic-embed-text, mxbai-embed-large, snowflake-arctic-embed).
+  // Those were being served to chat triage as ordinary models.
+  /\bembed\b/i,             // nomic-embed-text, mxbai-embed-large, cohere-embed-v4
+  /minilm/i,                // all-minilm — sentence-transformer, never a chat model
+  /^bge[-_]/i,              // BAAI bge-* embeddings
+  /^gte[-_]/i,              // GTE embeddings
+  /\brerank/i,              // rerankers are scoring models, not chat
   /\bmoderation\b/i,        // omni-moderation-latest
   // ── image generation ──
   /gpt[_-]?image/i,         // gpt-image-1/1.5/2, gpt_image2_edit, gpt_image_edit

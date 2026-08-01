@@ -977,6 +977,11 @@ export const config = {
   get audio() {
     const elevenKey = process.env.ELEVENLABS_API_KEY?.trim();
     return {
+      // Fallback TTS provider for callers that pass no provider, and for agents
+      // with no tts_provider set. Configurable so a provider outage can be routed
+      // around with one env var instead of a code change + redeploy. Validated
+      // against the TtsProvider union in tts.ts (unknown value => 'voidai').
+      defaultTtsProvider: process.env.TTS_PROVIDER?.trim().toLowerCase() || 'voidai',
       // VoidAI exposes OpenAI-compatible /audio/speech (TTS) and /audio/transcriptions (Whisper).
       voidai: {
         ttsModel:        process.env.VOIDAI_TTS_MODEL?.trim()        || 'tts-1',
