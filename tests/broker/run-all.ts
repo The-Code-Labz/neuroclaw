@@ -283,16 +283,21 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
     });
 
     await it('parses multi-underscore service', () => {
+      // SERVICE is non-greedy — the first token after SCOPE — so TYPE absorbs
+      // the remainder. Cosmetic only: scopeResolver keys on .scope alone.
       const p = parseName('SHARED_VOID_AI_API_KEY');
       assert.equal(p?.scope, 'SHARED');
-      assert.equal(p?.type, 'KEY');
-      assert.ok(p?.service.includes('AI'));
+      assert.equal(p?.service, 'VOID');
+      assert.equal(p?.type, 'AI_API_KEY');
     });
 
     await it('rejects bad-shape name', () => {
       assert.equal(parseName('LOWER_case_KEY'), null);
       assert.equal(parseName('JUSTONE'), null);
-      assert.equal(parseName('A_B_BAD'), null); // BAD not in ALLOWED_TYPES
+      // 'BAD' IS a valid type: ALLOWED_TYPES is a suggested list, not an
+      // allowlist (nameParser.ts). Real secrets depend on this — e.g.
+      // SHARED_SSH_JAMES_AI_VPS_PASSWORD only parses because of it.
+      assert.ok(parseName('A_B_BAD') !== null);
     });
 
     await it('normalizeAgentPrefix strips dots + spaces', () => {
@@ -310,13 +315,17 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
 
     await it('isAllowedType narrows', () => {
       assert.equal(isAllowedType('PAT'), true);
-      assert.equal(isAllowedType('NOPE'), false);
+      // Accepts any UPPER_SNAKE_CASE; rejects only non-conforming shapes.
+      assert.equal(isAllowedType('NOPE'), true);
+      assert.equal(isAllowedType('lower'), false);
     });
 
     await it('buildName composes valid names', () => {
       assert.equal(buildName('ORACLE', 'GITHUB', 'PAT'), 'ORACLE_GITHUB_PAT');
       assert.equal(buildName('shared', 'github', 'PAT'), 'SHARED_GITHUB_PAT');
-      assert.equal(buildName('ORACLE', 'GITHUB', 'NOPE'), null);
+      // Any UPPER_SNAKE type composes; only bad SHAPE yields null.
+      assert.equal(buildName('ORACLE', 'GITHUB', 'NOPE'), 'ORACLE_GITHUB_NOPE');
+      assert.equal(buildName('ORACLE', 'GITHUB', ''), null);
     });
 
     await it('globMatch supports * and ?', () => {
@@ -710,12 +719,17 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       setStorage(fakeStorage({ SHARED_GH_TOKEN: 'tok' }));
       const base = { PATH: '/usr/bin' };
       const r = await buildSubprocessEnv(null, [], 'test', base);
-      assert.equal(r.env, base);                 // same reference — untouched
+      // Not reference-equal: gitIdentityEnv() is spread onto BOTH return paths
+      // (see subprocessSecrets.ts), so even the no-op path builds a new object.
+      // What matters is that no secret leaked in and the base survived intact.
+      assert.notEqual(r.env, base);
+      assert.deepEqual(r.env, base);
       assert.deepEqual(r.resolved, {});
       assert.deepEqual(r.denied, []);
       assert.deepEqual(r.missing, []);
       const r2 = await buildSubprocessEnv(null, undefined, 'test', base);
-      assert.equal(r2.env, base);
+      assert.notEqual(r2.env, base);
+      assert.deepEqual(r2.env, base);
     });
 
     await it('merges a resolved SHARED secret onto the base env', async () => {
@@ -978,7 +992,9 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       setStorage(fakeStorage({}));
       const base = { PATH: '/usr/bin' };
       const r = await buildAgentScopedEnv(null, 'codex-cli', base);
-      assert.equal(r.env, base);                          // same reference — no-op fast path
+      // See the note above: the fast path returns a copy, not the same object.
+      assert.notEqual(r.env, base);
+      assert.deepEqual(r.env, base);
       assert.deepEqual(r.resolved, {});
     });
   });
