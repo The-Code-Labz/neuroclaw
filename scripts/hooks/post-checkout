@@ -82,10 +82,21 @@ if [ "$branch" = "(detached)" ] && [ "$NC_GIT_SELF_UPDATE" = "1" ]; then
   exit 0
 fi
 
-# Kill switch / unsafe bypass.
-if [ "$NC_GIT_LOCK_DISABLED" = "1" ] || [ "$NC_GIT_UNSAFE" = "1" ]; then
-  exit 0
-fi
+# Deliberately NO NC_GIT_UNSAFE / NC_GIT_LOCK_DISABLED bypass.
+#
+# Those flags mean "I accept the serialization risk". They do not mean "leave
+# the deploy tree on someone else's branch". Drift is not a concurrency
+# question: a restart while HEAD is elsewhere boots the wrong code, or none at
+# all. On 2026-07-31 the tree was checked out onto a disjoint branch with no
+# src/ and no scripts/, and the dashboard died.
+#
+# The bypass also made this guard useless against precisely the callers it
+# exists to stop — an agent reaching for NC_GIT_UNSAFE=1 to get past the lock
+# got drift immunity thrown in free. That flag appears on refs/heads/main three
+# times in the audit log, most recently 2026-08-01T05:53:58Z.
+#
+# The lineage anchor in reference-transaction is unconditional for the same
+# reason. A guard the caller can switch off is not a guard.
 
 # Normal state: on main.
 [ "$branch" = "main" ] && exit 0

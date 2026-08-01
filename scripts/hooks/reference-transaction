@@ -244,6 +244,24 @@ REAL_GIT="$(PATH=$(command -p getconf PATH 2>/dev/null || echo /bin:/usr/bin) co
 # root (no match). See the report for the transcript.
 built_on_main() {
   [ -n "$newval" ] && [ "$newval" != "$ZERO_OID" ] || return 1
+
+  # A merge/cherry-pick/revert IS "built on main" by the ancestry test — its
+  # first parent is main's tip — but unlike a commit, git DID write the working
+  # tree before this phase. Claiming "no restore" there strands foreign content
+  # in the live deploy tree: measured, `merge --allow-unrelated-histories` under
+  # a bad anchor left alien.txt present and file.txt gone, audited
+  # `restore-skipped`. Exclude those shapes so the diff discriminator decides.
+  if [ -n "$("$REAL_GIT" -C "$REPO_ROOT" rev-list --parents -n 1 "$newval" 2>/dev/null | cut -d' ' -f3-)" ]; then
+    return 1   # more than one parent => a merge commit
+  fi
+  # Explicit `if`, never `[ -e … ] && return 1`: under `set -e` a failing test
+  # as a list's final command exits the hook outright.
+  for _m in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+    if [ -e "$REPO_ROOT/.git/$_m" ]; then
+      return 1
+    fi
+  done
+
   # A zero $oldval is not "no parent" — git also reports zeros for `update-ref`
   # when the caller supplied no expected old value, and for branch CREATION.
   # merge-base cannot be asked about it, so we do not claim to know: fall
@@ -363,6 +381,26 @@ EOF
     # command in an && list exits the hook instead of setting the flag.
     if "$REAL_GIT" -C "$REPO_ROOT" merge-base --is-ancestor "$anchor" "$newval" 2>/dev/null; then
       lineage_ok=1
+    fi
+
+    # …but "$newval descends from the anchor" is NOT sufficient on its own.
+    #
+    # A merge commit descends from the anchor through its FIRST parent while its
+    # second parent is a completely foreign history — so `git merge
+    # --allow-unrelated-histories <foreign>` sailed through this check, moved
+    # main, and dropped foreign files into the deploy tree. Verified: with a
+    # correct anchor, main MOVED and the foreign file landed, audited only as
+    # `would-block`. The merge vector was uncovered in every anchor state.
+    #
+    # Every parent must therefore be anchor-descended too. A normal commit has
+    # one parent already proven by the test above; a root commit has none.
+    if [ "$lineage_ok" = "1" ]; then
+      for _p in $("$REAL_GIT" -C "$REPO_ROOT" rev-list --parents -n 1 "$newval" 2>/dev/null | cut -d' ' -f2-); do
+        if ! "$REAL_GIT" -C "$REPO_ROOT" merge-base --is-ancestor "$anchor" "$_p" 2>/dev/null; then
+          lineage_ok=0
+          break
+        fi
+      done
     fi
   fi
 

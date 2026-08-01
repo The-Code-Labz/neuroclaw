@@ -39,8 +39,19 @@ installed=0
 for src in "$REPO_ROOT"/scripts/hooks/*; do
   name=$(basename "$src")
   dest="$HOOKS_DIR/$name"
-  cp "$src" "$dest"
-  chmod +x "$dest"
+  # ATOMIC install. A plain `cp` onto $dest opens it with O_TRUNC and streams,
+  # so the live hook is briefly empty or half-written — and this directory is
+  # shared by every worktree (17 at last count) plus the running deploy tree,
+  # where ref transactions fire constantly. A transaction landing in that window
+  # executes a partial script: truncated to zero bytes bash exits 0 and the gate
+  # is silently OPEN (it fails open), truncated mid-statement it aborts a
+  # legitimate transaction. Write a temp file alongside, then rename — a
+  # same-filesystem rename is atomic, so a concurrent reader sees either the old
+  # inode or the new one, never a partial file.
+  tmp="$HOOKS_DIR/.$name.tmp.$$"
+  cp "$src" "$tmp"
+  chmod +x "$tmp"
+  mv -f "$tmp" "$dest"
   installed=$((installed + 1))
   echo "installed: $dest"
 done
