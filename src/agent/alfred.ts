@@ -63,7 +63,7 @@ import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
 import * as SkillForge from '../system/skill-forge';
 import { update as updateUserProfile } from '../system/user-profiler';
-import { classifyProviderError, reasonToLegacyAction, jitteredBackoff, type LegacyLlmAction } from './provider-error';
+import { classifyProviderError, isInconclusiveError, reasonToLegacyAction, jitteredBackoff, type LegacyLlmAction } from './provider-error';
 import { orderByHealth, reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 import { runOpenAiAgentsBackbone, type RunBackboneResult } from './openai-agents-backbone';
 import { backboneEnabled } from './openai-agents-tools';
@@ -1621,7 +1621,10 @@ async function chatStreamPlainOpenAI(
     } catch (err) {
       lastErr = (err as Error).message;
       logger.warn('chatStreamPlainOpenAI backbone attempt threw', { agentId, provider: cand.provider, model: cand.model, err: lastErr });
-      reportProviderFailure(cand.provider, classifyProviderError(err), extractRetryAfterMs(err));
+      // A client-side abort is inconclusive — don't penalise a healthy provider.
+      if (!isInconclusiveError(err)) {
+        reportProviderFailure(cand.provider, classifyProviderError(err), extractRetryAfterMs(err));
+      }
       continue;
     }
     if (!result.ok) {

@@ -1,6 +1,8 @@
 import OpenAI from 'openai';
 import { config } from '../config';
 import { getSubAgentMinimaxClient } from './subagent-clients';
+import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
+import { classifyProviderError, isInconclusiveError } from './provider-error';
 
 let client:              OpenAI | null = null;
 let bgClient:            OpenAI | null = null;
@@ -138,26 +140,44 @@ export async function bgChatCompletion(
 ): Promise<OpenAI.Chat.Completions.ChatCompletion> {
   if (opts.preferMinimax) {
     const model = opts.minimaxModel || config.subAgent.minimax.model;
-    return await getSubAgentMinimaxClient().chat.completions.create({
-      ...args,
-      model,
-      stream: false,
-    });
+    return await withHealthReport('minimax', () =>
+      getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false }));
   }
   if (opts.preferGemini) {
     const model = opts.openrouterModel || config.background.geminiModel;
-    return await getOpenRouterBgClient().chat.completions.create({
-      ...args,
-      model,
-      stream: false,
-    });
+    return await withHealthReport('openrouter', () =>
+      getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false }));
   }
   const model = opts.voidaiModel || config.background.voidaiModel;
-  return await getVoidaiBgClient().chat.completions.create({
-    ...args,
-    model,
-    stream: false,
-  });
+  return await withHealthReport('voidai', () =>
+    getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false }));
+}
+
+/**
+ * Report every background call into provider-health so the breaker can SEE the
+ * background plane, not just interactive chat.
+ *
+ * Before this, health was reported from exactly two places (alfred chat-mode
+ * fallback + the OpenAI-Agents backbone), so the ~10 background consumers
+ * (memory-extractor, compactor, dream-cycle, decomposer, review-service,
+ * user-profiler, doc-notebooks, capability-extractor, skill-forge, kb) could
+ * hammer a dead provider forever without the health table ever noticing.
+ *
+ * Client-side aborts are INCONCLUSIVE and never penalise the provider — we
+ * cancelled it, it didn't fail. Without this, the runaway/stop interrupt would
+ * cool down a perfectly healthy provider every time it fired.
+ */
+async function withHealthReport<T>(providerKey: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    const out = await fn();
+    reportProviderSuccess(providerKey);
+    return out;
+  } catch (err) {
+    if (!isInconclusiveError(err)) {
+      reportProviderFailure(providerKey, classifyProviderError(err), extractRetryAfterMs(err));
+    }
+    throw err;
+  }
 }
 
 // Skill-forge — uses its own dedicated SKILL_FORGE_API_KEY from broker

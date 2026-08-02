@@ -12,7 +12,7 @@ import { mapSdkEvent, toAgentInput } from './openai-agents-events';
 import { buildAgentsSdkTools } from './openai-agents-tools';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { classifyProviderError } from './provider-error';
+import { classifyProviderError, isInconclusiveError } from './provider-error';
 import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 import { recordGiveUp } from '../system/give-up-telemetry';
 
@@ -336,7 +336,9 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
     // Genuine provider failure (give-up/idle/maxTurns all returned above) —
     // feed the health layer so the next turn demotes this provider.
-    if (opts.providerKey) {
+    // ...unless WE aborted it (runaway hard-stop / stop-stream). That says
+    // nothing about the provider and must not cool down a healthy one.
+    if (opts.providerKey && !isInconclusiveError(err)) {
       reportProviderFailure(opts.providerKey, classifyProviderError(err), extractRetryAfterMs(err));
     }
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.

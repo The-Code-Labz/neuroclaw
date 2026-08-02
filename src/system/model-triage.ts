@@ -9,6 +9,7 @@ import { listCatalog, type ModelTier } from './model-catalog';
 import { logger } from '../utils/logger';
 import { config } from '../config';
 import { spendForSession, spendLastHour } from './model-spend';
+import { getProviderHealth } from '../infra/provider-health';
 import { logHive } from './hive-mind';
 
 // ── Decision cache (in-memory, LRU-bounded, TTL'd) ──────────────────────────
@@ -142,9 +143,37 @@ const DEMOTED_PROVIDERS = new Set(
 // an explicitly demoted provider is never preferred over an unknown-but-working one.
 const DEMOTE_OFFSET = 1000;
 
+// Health-aware ordering. The manual MODEL_TRIAGE_DEMOTE lever above is the
+// hand-cranked version of this: an operator noticing an outage and typing a
+// provider name into .env. The health breaker already detects the same thing
+// automatically (and, unlike a hardcoded demote, un-detects it on recovery),
+// so triage consults it directly.
+//
+// Semantics are deliberately REORDER, never EXCLUDE — same contract as
+// orderByHealth(). A fully-cooled roster still resolves a model rather than
+// returning null and stranding the capability with no provider at all. That is
+// the one place a bug here would bite hard.
+const HEALTH_COOLDOWN_OFFSET = 2000;
+const HEALTH_DEAD_OFFSET     = 4000;
+
+// Kill switch: MODEL_TRIAGE_HEALTH_AWARE=false pins the old static ordering.
+const HEALTH_AWARE = (process.env.MODEL_TRIAGE_HEALTH_AWARE ?? 'true').toLowerCase() !== 'false';
+
+function healthPenalty(provider: string): number {
+  if (!HEALTH_AWARE || !config.providerHealth.enabled) return 0;
+  try {
+    const h = getProviderHealth(provider);      // refreshes expired cooldowns
+    if (!h || h.state === 'ok') return 0;
+    return h.state === 'dead' ? HEALTH_DEAD_OFFSET : HEALTH_COOLDOWN_OFFSET;
+  } catch {
+    return 0;   // health lookup must never break model resolution
+  }
+}
+
 function providerPriority(provider: string): number {
-  const base = PROVIDER_PRIORITY[provider] ?? 99;
-  return DEMOTED_PROVIDERS.has(provider.toLowerCase()) ? base + DEMOTE_OFFSET : base;
+  const base    = PROVIDER_PRIORITY[provider] ?? 99;
+  const demoted = DEMOTED_PROVIDERS.has(provider.toLowerCase()) ? DEMOTE_OFFSET : 0;
+  return base + demoted + healthPenalty(provider);
 }
 
 export interface ResolveOpts {

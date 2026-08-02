@@ -22,6 +22,36 @@ const BLOCKED_RE   = /content (policy|filter)|safety (filter|system)|flagged by/
 const TIMEOUT_RE   = /timeout|timed out|etimedout|econnreset|socket hang up|network error|enotfound/i;
 const CONTEXT_RE   = /context length|maximum context|context window|prompt is too long|input is too long|token.*exceed|reduce the (length|number of tokens)/i;
 
+// Client-side cancellation. NOT a provider fault — WE stopped the call.
+const ABORT_RE = /\babort(ed|error)?\b|\bcancell?ed\b|operation was aborted|request was aborted/i;
+
+/**
+ * True when a failure tells us NOTHING about provider health — i.e. we
+ * cancelled the request ourselves (runaway hard-stop, /api/chat/stop, a
+ * per-task timeout firing, or a caller AbortSignal).
+ *
+ * Health breakers must treat these as INCONCLUSIVE and never penalise the
+ * provider: otherwise every runaway interrupt we fire cools down a provider
+ * that was working perfectly. Borrowed from OmniRoute's tri-state probe model
+ * (ok | fail | inconclusive), where only conclusive failures count.
+ *
+ * Deliberately narrow — it must never swallow a real server-side failure. A
+ * server-sent 499/timeout still classifies normally; only an explicit local
+ * abort signature matches.
+ */
+export function isInconclusiveError(err: unknown): boolean {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const anyErr: any = err ?? {};
+  if (anyErr?.name === 'AbortError' || anyErr?.code === 'ABORT_ERR') return true;
+  // An OpenAI-SDK APIUserAbortError carries no status; a real HTTP failure does.
+  if (typeof anyErr?.status === 'number' && anyErr.status > 0) return false;
+  const message: string =
+    err instanceof Error ? err.message
+    : typeof anyErr.message === 'string' ? anyErr.message
+    : String(err);
+  return ABORT_RE.test(message);
+}
+
 export function classifyProviderError(err: unknown): ClassifiedError {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const anyErr: any = err ?? {};
