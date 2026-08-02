@@ -1,7 +1,7 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources';
 import type Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'crypto';
-import { RESEARCH_DISCIPLINE, buildImageGenDiscipline } from './prompt-fragments';
+import { RESEARCH_DISCIPLINE, buildImageGenDiscipline, buildNotebookDiscipline } from './prompt-fragments';
 import {
   getAllAgents,
   getAgentById,
@@ -498,6 +498,7 @@ export async function buildPromptTiers(
       const elevated = JSON.parse(agentRecord.extra_core_tools);
       if (Array.isArray(elevated)) {
         stable += buildImageGenDiscipline(elevated);
+        stable += buildNotebookDiscipline(elevated);
       }
     } catch { /* ignore malformed JSON */ }
   }

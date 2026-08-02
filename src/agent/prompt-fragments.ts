@@ -49,3 +49,27 @@ export function buildImageGenDiscipline(elevatedToolNames: string[]): string {
   if (imageTools.length === 0) return '';
   return IMAGE_GEN_TOOL_HINT + 'Your elevated image tools: ' + imageTools.map(n => '`' + n + '`').join(', ') + '.\n';
 }
+
+/**
+ * Notebook/RAG discipline: research- and knowledge-synthesis-focused agents
+ * default to assuming there is no notebook/document-Q&A capability and fall
+ * back to ad-hoc web search or (worse) the now-disabled Google NotebookLM
+ * sidecar. NeuroClaw has a fully self-hosted, docuflow-backed notebook system
+ * with zero external auth dependency — this nudge points agents at it by
+ * name. Scoped narrowly via extra_core_tools (not global) to avoid paying a
+ * schema-token tax on every agent for a capability most never touch.
+ */
+const NOTEBOOK_TOOL_HINT =
+  '\n\n## Notebook / knowledge-base discipline — use it, don\'t assume it doesn\'t exist\n' +
+  'NeuroClaw has a self-hosted notebook system (docuflow-backed source ingestion + Q&A) — no Google auth, no ' +
+  'external session to expire. When the user wants you to build a knowledge base, ingest documents/sources, or ' +
+  'ask questions grounded in a specific corpus, use these tools directly instead of assuming no such capability ' +
+  'exists or improvising a summary from raw web search alone.\n';
+
+const NOTEBOOK_NAME_RE = /^notebook(?:lm)?_/i;
+
+export function buildNotebookDiscipline(elevatedToolNames: string[]): string {
+  const notebookTools = elevatedToolNames.filter(n => NOTEBOOK_NAME_RE.test(n));
+  if (notebookTools.length === 0) return '';
+  return NOTEBOOK_TOOL_HINT + 'Your elevated notebook tools: ' + notebookTools.map(n => '`' + n + '`').join(', ') + '.\n';
+}
