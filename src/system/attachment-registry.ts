@@ -87,6 +87,26 @@ const RAG_INLINE_TOKEN_THRESHOLD = parseInt(
 // Docuflow REST API URL — used in the system context block for large files.
 const DOCUFLOW_API_URL = process.env.DOCUFLOW_API_URL ?? 'https://docuflow-api.neurolearninglabs.com';
 
+/** Best-effort parse of total page count from docuflow stats string. */
+function extractPageCountFromStats(stats: string | null | undefined): number | undefined {
+  if (!stats) return undefined;
+  const patterns = [
+    /pages?[:\s]+(\d+)/i,
+    /(\d+)\s+pages?/i,
+    /page count[:\s]+(\d+)/i,
+    /"pages":\s*(\d+)/,
+    /"page_count":\s*(\d+)/,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(stats);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (!Number.isNaN(n) && n > 0) return n;
+    }
+  }
+  return undefined;
+}
+
 function safeFilename(name: string): string {
   // Strip path separators + control chars; keep dots, dashes, underscores.
   // Don't lowercase — preserves original casing in the on-disk artifact.
@@ -523,8 +543,9 @@ async function parseViaBucket(rec: AttachmentRecord): Promise<'ok' | 'error' | '
       // Embed-once hook — fire-and-forget AFTER the parse result is committed, so
       // it never blocks the stream-open budget. Idempotent + fail-soft internally.
       if (docRagEnabled() && rec.parsedContent.markdown) {
+        const totalPages = extractPageCountFromStats(rec.parsedContent.stats);
         void chunkAndEmbedDocument({
-          attachmentId: rec.id, sessionId: rec.sessionId, markdown: rec.parsedContent.markdown,
+          attachmentId: rec.id, sessionId: rec.sessionId, markdown: rec.parsedContent.markdown, totalPages,
         });
       }
 

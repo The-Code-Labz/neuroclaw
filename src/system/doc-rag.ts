@@ -16,12 +16,14 @@
 // never blocks the stream-open hot path (per A.S.A.G.I's parse-budget review).
 
 import { createHash } from 'crypto';
-import { chunkMarkdown, chunkMarkdownV2 } from '../kb/kb-chunker';
+import { chunkMarkdown, chunkMarkdownV2, chunkMarkdownV3, type ChunkUnit, type ChunkMetadata } from '../kb/kb-chunker';
 import { embedKbText } from '../kb/kb-embeddings';
 import { getSupabase } from '../db/supabase';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { rerank, rerankEnabled } from './reranker';
+import { bgChatCompletion } from '../agent/openai-client';
+import { config } from '../config';
 
 const DOC_TABLE = 'doc_chunks';               // resolves against neuroclaw_kb (client schema binding)
 const SEARCH_RPC = 'doc_chunks_search';
@@ -45,6 +47,14 @@ export function ragHybridEnabled(): boolean {
 /** Sentence-aware overlap chunking for NEW docs. Requires master + own flag. */
 export function ragChunkV2Enabled(): boolean {
   return notebooksV2Enabled() && flagOn(process.env.RAG_CHUNK_V2_ENABLED);
+}
+/** Hierarchical chunking with metadata for NEW docs. Requires master + own flag. */
+export function ragChunkV3Enabled(): boolean {
+  return notebooksV2Enabled() && flagOn(process.env.RAG_CHUNK_V3_ENABLED);
+}
+/** Hypothetical answer embedding for ambiguous queries. Requires master + own flag. */
+export function ragHydeEnabled(): boolean {
+  return notebooksV2Enabled() && flagOn(process.env.RAG_HYDE_ENABLED);
 }
 
 // ── Retrieval tuning (spec: rag-quality-overhaul, Fix 1 + Fix 5) ─────────────
@@ -87,6 +97,8 @@ const RERANK_CANDIDATES = parseEnvInt('RAG_RERANK_CANDIDATES', 30, 1, 500);
 // A/B-validated: real answers scored +1.7..+5.9, an unanswerable query scored
 // all-negative and promoted a citation-list chunk without this guard.
 const RERANK_MINSCORE = parseEnvFloat('RAG_RERANK_MINSCORE', 0, -10, 10);
+// HyDE blend weight: final vector = normalize(alpha * query_vector + (1-alpha) * hyde_vector).
+const HYDE_ALPHA = parseEnvFloat('RAG_HYDE_ALPHA', 0.7, 0, 1);
 
 /** Stable per-chunk id for rerank round-tripping. */
 function hitId(h: DocSearchHit): string { return `${h.attachmentId}#${h.chunkIndex}`; }
@@ -166,6 +178,46 @@ function estimateTokens(text: string): number {
   return Math.min(MAX_TOKENS, Math.max(1, Math.ceil(text.length / 4)));
 }
 
+/** Generate a hypothetical answer embedding for HyDE retrieval expansion.
+ *  Fail-soft: returns undefined so the caller can fall back to the raw query vector. */
+async function hydeVector(query: string): Promise<number[] | undefined> {
+  try {
+    const q = (query ?? '').trim();
+    if (!q) return undefined;
+    // Skip HyDE for obviously specific/entity-heavy queries — they already embed well.
+    const wordCount = q.split(/\s+/).length;
+    const isSpecific = /^who is|what is|when did|where is|define|name the|\d{4}/i.test(q);
+    if (wordCount >= 12 && isSpecific) return undefined;
+
+    const system = 'You write a short hypothetical document passage that would answer the user\'s question. Write 2-3 sentences as if from a source document. Include likely keywords. Do not answer with a list or preamble.';
+    const completion = await bgChatCompletion(
+      { model: config.subAgent.minimax.model, messages: [{ role: 'system', content: system }, { role: 'user', content: q }], max_tokens: 200 },
+      { preferMinimax: true, label: 'rag_hyde' },
+    );
+    const hyde = completion.choices?.[0]?.message?.content?.trim();
+    if (!hyde) return undefined;
+    const vector = await embedKbText(hyde, 1);
+    if (!vector) return undefined;
+    return vector;
+  } catch (err) {
+    logger.warn('doc-rag: hydeVector failed (non-fatal)', { error: err instanceof Error ? err.message : String(err) });
+    return undefined;
+  }
+}
+
+/** Blend two 1536-dim vectors with alpha weight and re-normalize. */
+function blendVectors(a: number[], b: number[], alpha: number): number[] {
+  const out: number[] = [];
+  let normSq = 0;
+  for (let i = 0; i < a.length; i++) {
+    const v = alpha * a[i] + (1 - alpha) * b[i];
+    out.push(v);
+    normSq += v * v;
+  }
+  const norm = Math.sqrt(normSq) || 1;
+  return out.map(v => v / norm);
+}
+
 export interface DocEmbedResult {
   ok: boolean;
   chunks: number;
@@ -186,6 +238,7 @@ export async function chunkAndEmbedDocument(input: {
   sessionId: string | null;
   markdown: string;
   agentId?: string | null;
+  totalPages?: number;
 }): Promise<DocEmbedResult> {
   try {
     if (!docRagEnabled()) return { ok: false, chunks: 0, embedded: 0, error: 'doc rag disabled' };
@@ -195,16 +248,23 @@ export async function chunkAndEmbedDocument(input: {
     const sb = getSupabase();
     const session = input.sessionId ?? 'orphan';
 
-    // V2 sentence-aware overlap chunking for NEW docs when enabled; else v1.
-    // The idempotency guard below is attachment-level + version-aware, so a
-    // given attachment never carries mixed v1/v2 rows (spec §3.2 CLOSED #2).
-    const useV2 = ragChunkV2Enabled();
-    const chunks = useV2 ? chunkMarkdownV2(md) : chunkMarkdown(md);
-    const chunkVersion = useV2 ? 2 : 1;
+    // V3 hierarchical metadata chunking > V2 sentence-aware > V1 fallback.
+    // Only one version is ever used per attachment; the idempotency guard below
+    // compares row count, so a version switch automatically re-embeds.
+    let chunks: string[];
+    let units: ChunkUnit[] | undefined;
+    const useV3 = ragChunkV3Enabled();
+    const useV2 = !useV3 && ragChunkV2Enabled();
+    if (useV3) {
+      units = chunkMarkdownV3(md, { totalPages: input.totalPages });
+      chunks = units.map(u => u.content);
+    } else {
+      chunks = useV2 ? chunkMarkdownV2(md) : chunkMarkdown(md);
+    }
+    const chunkVersion = useV3 ? 3 : (useV2 ? 2 : 1);
     if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
 
     // Idempotency guard: skip only when the COMPLETE set is already present.
-    // A previous crash that embedded only 1 of 50 chunks must be allowed to resume.
     const { count: existingCount, error: countErr } = await sb
       .from(DOC_TABLE)
       .select('id', { count: 'exact', head: true })
@@ -214,23 +274,20 @@ export async function chunkAndEmbedDocument(input: {
     }
 
     // Mismatched count = previous partial embed or chunker config changed.
-    // Nuke the stale rows so we don't leave orphan chunks or mixed content.
     if (!countErr && (existingCount ?? 0) > 0) {
       const { error: delErr } = await sb.from(DOC_TABLE).delete().eq('attachment_id', input.attachmentId);
       if (delErr) logger.warn('doc-rag: failed to clear partial embed rows', { attachmentId: input.attachmentId, error: delErr.message });
     }
 
-    // Only stamp chunk_version when v2 is active. When the master flag is off the
-    // row shape stays byte-identical to v1 — critically, this avoids writing to a
-    // column that may not exist yet if the Stage 0 migration hasn't been applied.
+    // Only stamp chunk_version/metadata when v2/v3 master is active.
     const stampVersion = notebooksV2Enabled();
 
     let embedded = 0;
     const rows: Array<Record<string, unknown>> = [];
     for (let i = 0; i < chunks.length; i++) {
       const content = chunks[i];
-      const vector = await embedKbText(content);   // pinned 1536 / model-guarded; null on failure
-      if (!vector) continue;                        // skip un-embeddable chunk; NOT NULL forbids a null row
+      const vector = await embedKbText(content);
+      if (!vector) continue;
       const row: Record<string, unknown> = {
         attachment_id: input.attachmentId,
         session_id:    session,
@@ -241,6 +298,7 @@ export async function chunkAndEmbedDocument(input: {
         embedding:     vector,
       };
       if (stampVersion) row.chunk_version = chunkVersion;
+      if (useV3 && units?.[i]?.metadata) row.metadata = units[i].metadata;
       rows.push(row);
       embedded++;
     }
@@ -251,7 +309,7 @@ export async function chunkAndEmbedDocument(input: {
     if (error) return { ok: false, chunks: chunks.length, embedded: 0, error: error.message };
 
     logHive('kb_ingested', `doc-rag: embedded ${embedded}/${chunks.length} chunk(s) for attachment ${input.attachmentId}`,
-            input.agentId ?? undefined, { attachmentId: input.attachmentId, chunks: chunks.length, embedded });
+            input.agentId ?? undefined, { attachmentId: input.attachmentId, chunks: chunks.length, embedded, chunkVersion });
     return { ok: true, chunks: chunks.length, embedded };
   } catch (err) {
     logger.warn('doc-rag: chunkAndEmbedDocument failed (non-fatal)', {
@@ -301,9 +359,8 @@ async function markdownForReembed(attachmentId: string): Promise<{ md: string; s
 }
 
 /**
- * Re-embed a single attachment with the V2 chunker (forced, regardless of the
- * RAG_CHUNK_V2_ENABLED flag — this IS the explicit upgrade). Requires the master
- * flag on (so the chunk_version column exists). Returns the fresh embed result.
+ * Re-embed a single attachment with the best available chunker (V3 if enabled,
+ * else V2). Requires the master flag on. Returns the fresh embed result.
  */
 export async function reembedAttachment(attachmentId: string): Promise<DocEmbedResult> {
   try {
@@ -315,11 +372,21 @@ export async function reembedAttachment(attachmentId: string): Promise<DocEmbedR
     if (!md) return { ok: false, chunks: 0, embedded: 0, error: 'no markdown available to re-embed' };
 
     const sb = getSupabase();
+    const useV3 = ragChunkV3Enabled();
+    let chunks: string[];
+    let units: ChunkUnit[] | undefined;
+    if (useV3) {
+      units = chunkMarkdownV3(md);
+      chunks = units.map(u => u.content);
+    } else {
+      chunks = chunkMarkdownV2(md);
+    }
+    const chunkVersion = useV3 ? 3 : 2;
+
     // Atomic-ish re-embed: upsert the new chunk set first so concurrent readers
     // still see valid (old) chunks, then delete any old rows whose index is now
     // beyond the new count. This shrinks the "zero results" window from a full
     // delete-then-insert to just the tail-prune step (Fix 13).
-    const chunks = chunkMarkdownV2(md);
     if (!chunks.length) {
       await sb.from(DOC_TABLE).delete().eq('attachment_id', attachmentId);
       return { ok: true, chunks: 0, embedded: 0 };
@@ -331,7 +398,7 @@ export async function reembedAttachment(attachmentId: string): Promise<DocEmbedR
       const content = chunks[i];
       const vector = await embedKbText(content);
       if (!vector) continue;
-      rows.push({
+      const row: Record<string, unknown> = {
         attachment_id: attachmentId,
         session_id:    session ?? 'orphan',
         chunk_index:   i,
@@ -339,8 +406,10 @@ export async function reembedAttachment(attachmentId: string): Promise<DocEmbedR
         content,
         token_count:   estimateTokens(content),
         embedding:     vector,
-        chunk_version: 2,
-      });
+        chunk_version: chunkVersion,
+      };
+      if (useV3 && units?.[i]?.metadata) row.metadata = units[i].metadata;
+      rows.push(row);
       embedded++;
     }
     if (!rows.length) return { ok: false, chunks: chunks.length, embedded: 0, error: 'no chunks embedded' };
@@ -423,6 +492,8 @@ export interface DocSearchHit {
   // on `score` is an RRF rank signal (~0..0.033), NOT a cosine, so any floor/
   // fallback logic must read cosine from here instead (spec §3.1 / §10.1).
   vecScore?:    number;
+  // Hierarchical chunk metadata (V3 chunker). May be absent for legacy chunks.
+  metadata?:    ChunkMetadata;
 }
 
 /**
@@ -464,8 +535,12 @@ export async function searchDocument(input: {
     const q = (input.query ?? '').trim();
     if (!q) return [];
 
-    const vector = await embedKbText(q, 1);
+    let vector = await embedKbText(q, 1);
     if (!vector) return [];
+    if (ragHydeEnabled()) {
+      const hyde = await hydeVector(q);
+      if (hyde) vector = blendVectors(vector, hyde, HYDE_ALPHA);
+    }
 
     // Tuned topK only when rerank is on → byte-identical behaviour when off.
     const topK = input.topK ?? (rerankEnabled() ? 8 : 6);
@@ -499,6 +574,7 @@ export async function searchDocument(input: {
       tokenCount:   Number(r.token_count),
       score:        Number(r.score),
       ...(r.vec_score != null ? { vecScore: Number(r.vec_score) } : {}),
+      ...(r.metadata ? { metadata: r.metadata as ChunkMetadata } : {}),
     }));
     return rerankOrFloor(q, candidates, topK);
   } catch (err) {
@@ -550,8 +626,12 @@ export async function searchNotebook(input: {
 async function notebookVectorFetch(
   query: string, notebookId: string, limit: number, minScore: number,
 ): Promise<DocSearchHit[]> {
-  const vector = await embedKbText(query, 1);
+  let vector = await embedKbText(query, 1);
   if (!vector) return [];
+  if (ragHydeEnabled()) {
+    const hyde = await hydeVector(query);
+    if (hyde) vector = blendVectors(vector, hyde, HYDE_ALPHA);
+  }
   // Hybrid RRF over the notebook's chunks when enabled; else v1 cosine-KNN.
   const { data, error } = ragHybridEnabled()
     ? await getSupabase().rpc(SEARCH_NOTEBOOK_HYBRID_RPC, {
@@ -575,6 +655,7 @@ async function notebookVectorFetch(
     tokenCount:   Number(r.token_count),
     score:        Number(r.score),
     ...(r.vec_score != null ? { vecScore: Number(r.vec_score) } : {}),
+    ...(r.metadata ? { metadata: r.metadata as ChunkMetadata } : {}),
   }));
 }
 

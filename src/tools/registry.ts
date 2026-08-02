@@ -406,11 +406,70 @@ async function nbDeleteSource(args: { notebook_id?: string; attachment_id: strin
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'delete source failed' };
   return { ok: true, notebook_id: r.data.notebook_id, attachment_id: r.data.attachment_id };
 }
-async function nbAsk(args: { notebook_id?: string; question: string; top_k?: number }, ctx: ToolContext) {
+async function nbAsk(args: { notebook_id?: string; question: string; top_k?: number; min_source_score?: number }, ctx: ToolContext) {
   const { askNotebook, resolveNotebookId } = await import('../system/doc-notebooks');
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
-  return askNotebook({ notebookId: nbId, question: args.question, topK: args.top_k });
+  return askNotebook({ notebookId: nbId, question: args.question, topK: args.top_k, minSourceScore: args.min_source_score });
+}
+
+async function nbEvalCreateSet(args: { notebook_id?: string; name: string }, ctx: ToolContext) {
+  const { createNotebookEvalSet, resolveNotebookId } = await import('../system/doc-notebooks');
+  const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
+  if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
+  const r = await createNotebookEvalSet({ notebookId: nbId, name: args.name });
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'create eval set failed' };
+  return { ok: true, eval_set: { id: r.data.id, notebook_id: r.data.notebook_id, name: r.data.name, created_at: r.data.created_at } };
+}
+async function nbEvalListSets(args: { notebook_id?: string }) {
+  const { listNotebookEvalSets } = await import('../system/doc-notebooks');
+  const r = listNotebookEvalSets(args.notebook_id);
+  if (!r.ok) return { ok: false, error: r.error ?? 'list eval sets failed' };
+  return { ok: true, eval_sets: (r.data ?? []).map(s => ({ id: s.id, notebook_id: s.notebook_id, name: s.name, updated_at: s.updated_at })) };
+}
+async function nbEvalAddQuestion(args: { set_id: string; question: string; expected_attachment_id?: string; expected_chunk_indices?: number[]; expected_answer_contains?: string[]; notes?: string }) {
+  const { addNotebookEvalQuestion } = await import('../system/doc-notebooks');
+  const r = await addNotebookEvalQuestion({
+    setId: args.set_id, question: args.question,
+    expectedAttachmentId: args.expected_attachment_id,
+    expectedChunkIndices: args.expected_chunk_indices,
+    expectedAnswerContains: args.expected_answer_contains,
+    notes: args.notes,
+  });
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'add eval question failed' };
+  return { ok: true, question: r.data };
+}
+async function nbEvalListQuestions(args: { set_id: string }) {
+  const { listNotebookEvalQuestions } = await import('../system/doc-notebooks');
+  const r = listNotebookEvalQuestions(args.set_id);
+  if (!r.ok) return { ok: false, error: r.error ?? 'list eval questions failed' };
+  return { ok: true, questions: r.data ?? [] };
+}
+async function nbEvalRun(args: { set_id: string; top_k?: number; min_source_score?: number }) {
+  const { runNotebookEval } = await import('../system/doc-notebooks');
+  const r = await runNotebookEval({ setId: args.set_id, topK: args.top_k, minSourceScore: args.min_source_score });
+  if (!r.ok) return { ok: false, error: r.error ?? 'eval run failed' };
+  return {
+    ok: true, run_id: r.run_id,
+    recall_at_5: r.recall_at_5, mrr: r.mrr, mean_score: r.mean_score,
+    total_questions: r.total_questions, report: r.report,
+  };
+}
+async function nbEvalGetRun(args: { run_id: string }) {
+  const { getNotebookEvalRun } = await import('../system/doc-notebooks');
+  const r = getNotebookEvalRun(args.run_id);
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'get eval run failed' };
+  return {
+    ok: true, run_id: r.data.run_id,
+    recall_at_5: r.data.recall_at_5, mrr: r.data.mrr, mean_score: r.data.mean_score,
+    total_questions: r.data.total_questions, report: r.data.report,
+  };
+}
+async function nbEvalListRuns(args: { set_id: string }) {
+  const { listNotebookEvalRuns } = await import('../system/doc-notebooks');
+  const r = listNotebookEvalRuns(args.set_id);
+  if (!r.ok) return { ok: false, error: r.error ?? 'list eval runs failed' };
+  return { ok: true, runs: r.data ?? [] };
 }
 
 // ── Coding Environment (Forge sandbox) handlers ─────────────────────────────
@@ -5240,6 +5299,14 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_delete_source', description: 'Remove a source from a notebook. The attachment and its indexed chunks remain intact for other notebooks / single-doc RAG; only the membership is removed. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
   { name: 'notebook_ingest_status', description: 'Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id.', schema: S.notebookIngestStatusSchema, shape: S.notebookIngestStatusShape, gate: gateNotebooks, handler: nbIngestStatus },
+  // Eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul)
+  { name: 'notebook_eval_create_set', description: 'Create an evaluation question set for a notebook. Returns { ok, eval_set }.', schema: S.notebookEvalCreateSetSchema, shape: S.notebookEvalCreateSetShape, gate: gateNotebooks, handler: nbEvalCreateSet },
+  { name: 'notebook_eval_list_sets', description: 'List eval sets. Returns { ok, eval_sets }.', schema: S.notebookEvalListSetsSchema, shape: S.notebookEvalListSetsShape, gate: gateNotebooks, handler: nbEvalListSets },
+  { name: 'notebook_eval_add_question', description: 'Add a question to an eval set. Returns { ok, question }.', schema: S.notebookEvalAddQuestionSchema, shape: S.notebookEvalAddQuestionShape, gate: gateNotebooks, handler: nbEvalAddQuestion },
+  { name: 'notebook_eval_list_questions', description: 'List questions in an eval set. Returns { ok, questions }.', schema: S.notebookEvalListQuestionsSchema, shape: S.notebookEvalListQuestionsShape, gate: gateNotebooks, handler: nbEvalListQuestions },
+  { name: 'notebook_eval_run', description: 'Run retrieval evaluation for an eval set. Returns { ok, run_id, recall_at_5, mrr, mean_score, total_questions, report }.', schema: S.notebookEvalRunSchema, shape: S.notebookEvalRunShape, gate: gateNotebooks, handler: nbEvalRun },
+  { name: 'notebook_eval_get_run', description: 'Get a single eval run report. Returns { ok, run_id, recall_at_5, mrr, mean_score, total_questions, report }.', schema: S.notebookEvalGetRunSchema, shape: S.notebookEvalGetRunShape, gate: gateNotebooks, handler: nbEvalGetRun },
+  { name: 'notebook_eval_list_runs', description: 'List eval runs for a set. Returns { ok, runs }.', schema: S.notebookEvalListRunsSchema, shape: S.notebookEvalListRunsShape, gate: gateNotebooks, handler: nbEvalListRuns },
   // notebooklm_* aliases (same handlers) — drop-in for the MCP contract.
   { name: 'notebooklm_create', description: 'Alias of notebook_create.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
   { name: 'notebooklm_list', description: 'Alias of notebook_list.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },

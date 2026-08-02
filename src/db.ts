@@ -1326,6 +1326,41 @@ function runMigrations(database: Database.Database): void {
   `CREATE INDEX IF NOT EXISTS doc_notebook_ingest_jobs_status_idx
      ON doc_notebook_ingest_jobs (status, created_at)`,
 
+  // spec: 2026-08-02-notebook-rag-7-8-overhaul — retrieval evaluation harness.
+  `CREATE TABLE IF NOT EXISTS doc_notebook_eval_sets (
+     id          TEXT PRIMARY KEY,
+     notebook_id TEXT NOT NULL,
+     name        TEXT NOT NULL,
+     created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+     updated_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+   )`,
+  `CREATE INDEX IF NOT EXISTS doc_notebook_eval_sets_notebook_idx
+     ON doc_notebook_eval_sets (notebook_id)`,
+  `CREATE TABLE IF NOT EXISTS doc_notebook_eval_questions (
+     id                      TEXT PRIMARY KEY,
+     set_id                  TEXT NOT NULL,
+     question                TEXT NOT NULL,
+     expected_attachment_id  TEXT,
+     expected_chunk_indices  TEXT,  -- JSON array of integers
+     expected_answer_contains TEXT, -- semicolon-separated substrings
+     notes                   TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS doc_notebook_eval_questions_set_idx
+     ON doc_notebook_eval_questions (set_id)`,
+  `CREATE TABLE IF NOT EXISTS doc_notebook_eval_runs (
+     id                TEXT PRIMARY KEY,
+     set_id            TEXT NOT NULL,
+     config            TEXT NOT NULL DEFAULT '{}', -- JSON
+     ran_at            TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+     recall_at_5       REAL,
+     mrr               REAL,
+     mean_score        REAL,
+     total_questions   INTEGER,
+     report            TEXT
+   )`,
+  `CREATE INDEX IF NOT EXISTS doc_notebook_eval_runs_set_idx
+     ON doc_notebook_eval_runs (set_id, ran_at)`,
+
   // Studio Phase 1 — server-side spend circuit breaker state.
   // These tables are enforcement state, NOT a parallel meter; actual provider
   // spend continues to flow through model_spend / src/infra/*-usage.ts.
@@ -3490,6 +3525,96 @@ export function recoverStaleIngestJobs(maxAgeMs = 10 * 60 * 1000): number {
      WHERE status NOT IN ('done','failed','pending') AND claimed_at IS NOT NULL AND claimed_at < ?`,
   ).run(new Date().toISOString(), cutoff);
   return r.changes;
+}
+
+// ── Notebook eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul) ───────
+
+export interface EvalSetRow {
+  id: string; notebook_id: string; name: string; created_at: string; updated_at: string;
+}
+export interface EvalQuestionRow {
+  id: string; set_id: string; question: string;
+  expected_attachment_id: string | null;
+  expected_chunk_indices: string | null;   // JSON array
+  expected_answer_contains: string | null; // semicolon-separated
+  notes: string | null;
+}
+export interface EvalRunRow {
+  id: string; set_id: string; config: string; ran_at: string;
+  recall_at_5: number | null; mrr: number | null; mean_score: number | null;
+  total_questions: number | null; report: string | null;
+}
+
+export function createEvalSet(input: { id: string; notebookId: string; name: string }): void {
+  const now = new Date().toISOString();
+  getDb().prepare(
+    `INSERT INTO doc_notebook_eval_sets (id, notebook_id, name, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(input.id, input.notebookId, input.name, now, now);
+}
+
+export function listEvalSets(notebookId?: string): EvalSetRow[] {
+  if (notebookId) {
+    return getDb().prepare(
+      'SELECT * FROM doc_notebook_eval_sets WHERE notebook_id = ? ORDER BY updated_at DESC'
+    ).all(notebookId) as EvalSetRow[];
+  }
+  return getDb().prepare('SELECT * FROM doc_notebook_eval_sets ORDER BY updated_at DESC').all() as EvalSetRow[];
+}
+
+export function getEvalSet(id: string): EvalSetRow | null {
+  return (getDb().prepare('SELECT * FROM doc_notebook_eval_sets WHERE id = ?').get(id) as EvalSetRow | undefined) ?? null;
+}
+
+export function addEvalQuestion(input: {
+  id: string; setId: string; question: string;
+  expectedAttachmentId?: string | null;
+  expectedChunkIndices?: number[];
+  expectedAnswerContains?: string[];
+  notes?: string;
+}): void {
+  getDb().prepare(
+    `INSERT INTO doc_notebook_eval_questions
+       (id, set_id, question, expected_attachment_id, expected_chunk_indices, expected_answer_contains, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    input.id, input.setId, input.question,
+    input.expectedAttachmentId ?? null,
+    input.expectedChunkIndices ? JSON.stringify(input.expectedChunkIndices) : null,
+    input.expectedAnswerContains?.length ? input.expectedAnswerContains.join(';') : null,
+    input.notes ?? null,
+  );
+}
+
+export function listEvalQuestions(setId: string): EvalQuestionRow[] {
+  return getDb().prepare(
+    'SELECT * FROM doc_notebook_eval_questions WHERE set_id = ? ORDER BY id'
+  ).all(setId) as EvalQuestionRow[];
+}
+
+export function createEvalRun(input: {
+  id: string; setId: string; config: Record<string, unknown>;
+  recallAt5?: number; mrr?: number; meanScore?: number; totalQuestions?: number; report?: string;
+}): void {
+  getDb().prepare(
+    `INSERT INTO doc_notebook_eval_runs
+       (id, set_id, config, recall_at_5, mrr, mean_score, total_questions, report)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    input.id, input.setId, JSON.stringify(input.config),
+    input.recallAt5 ?? null, input.mrr ?? null, input.meanScore ?? null,
+    input.totalQuestions ?? null, input.report ?? null,
+  );
+}
+
+export function getEvalRun(id: string): EvalRunRow | null {
+  return (getDb().prepare('SELECT * FROM doc_notebook_eval_runs WHERE id = ?').get(id) as EvalRunRow | undefined) ?? null;
+}
+
+export function listEvalRuns(setId: string): EvalRunRow[] {
+  return getDb().prepare(
+    'SELECT * FROM doc_notebook_eval_runs WHERE set_id = ? ORDER BY ran_at DESC'
+  ).all(setId) as EvalRunRow[];
 }
 
 /**

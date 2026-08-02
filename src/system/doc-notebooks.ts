@@ -27,6 +27,9 @@ import {
   getActiveNotebook, setActiveNotebook,
   createIngestJob, getIngestJob, listIngestJobsForNotebook, type IngestJobRow,
   getChatAttachmentByContentHash, getChatAttachmentById,
+  createEvalSet as dbCreateEvalSet, listEvalSets as dbListEvalSets, getEvalSet as dbGetEvalSet,
+  addEvalQuestion as dbAddEvalQuestion, listEvalQuestions as dbListEvalQuestions,
+  createEvalRun as dbCreateEvalRun, getEvalRun as dbGetEvalRun, listEvalRuns as dbListEvalRuns,
 } from '../db';
 import { notebooksV2Enabled } from './doc-rag';
 import { getAttachment, parseAttachment, registerAttachment, loadAttachmentFromDurable } from './attachment-registry';
@@ -54,6 +57,17 @@ function parseEnvInt(name: string, fallback: number, min?: number, max?: number)
   return v;
 }
 
+/** Parse a float env var, returning the fallback if missing, NaN, or out of bounds. */
+function parseEnvFloat(name: string, fallback: number, min?: number, max?: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseFloat(raw);
+  if (Number.isNaN(v)) return fallback;
+  if (min !== undefined && v < min) return fallback;
+  if (max !== undefined && v > max) return fallback;
+  return v;
+}
+
 // notebook_ask retrieval + synthesis tunables (§4.2, §6; rag-quality-overhaul Fix 5).
 // Per-source cap is now a CEILING FOR MULTI-DOC notebooks only (adaptive) — a
 // single/few-doc notebook uses the full topK so its answers aren't starved (D1).
@@ -67,6 +81,11 @@ const URL_MAX_BYTES        = parseEnvInt('NOTEBOOK_URL_MAX_BYTES', 50 * 1024 * 1
 // Sync ingestion is routed async for sources above this byte threshold so large
 // documents don't blow the tool-call budget.
 const SYNC_INGEST_MAX_BYTES = parseEnvInt('NOTEBOOK_SYNC_INGEST_MAX_BYTES', 5 * 1024 * 1024, 0, 50 * 1024 * 1024);
+// Per-source relevance floor: a source whose best chunk scores below this is
+// dropped from the answer context (strict source scoping).
+const SOURCE_MIN_SCORE = parseEnvFloat('NOTEBOOK_SOURCE_MIN_SCORE', 0.25, 0, 1);
+// Source summary generation after successful embed.
+const SUMMARY_ENABLED = process.env.NOTEBOOK_SUMMARY_ENABLED !== 'false' && process.env.NOTEBOOK_SUMMARY_ENABLED !== '0';
 
 export const NOTEBOOK_SYNC_INGEST_MAX_BYTES = SYNC_INGEST_MAX_BYTES;
 
@@ -115,6 +134,7 @@ export interface NotebookRow {
 export interface NotebookSourceRow {
   notebook_id: string; attachment_id: string;
   source_title: string | null; source_kind: string | null; source_hash: string | null;
+  summary: string | null;
   added_at: string;
 }
 
@@ -315,6 +335,62 @@ function reuseGlobalAttachment(contentHash: string): string | null {
   return row.id;
 }
 
+/** Best-effort parse of total page count from docuflow stats string. */
+function extractPageCountFromStats(stats: string | null | undefined): number | undefined {
+  if (!stats) return undefined;
+  const patterns = [
+    /pages?[:\s]+(\d+)/i,
+    /(\d+)\s+pages?/i,
+    /page count[:\s]+(\d+)/i,
+    /"pages":\s*(\d+)/,
+    /"page_count":\s*(\d+)/,
+  ];
+  for (const re of patterns) {
+    const m = re.exec(stats);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (!Number.isNaN(n) && n > 0) return n;
+    }
+  }
+  return undefined;
+}
+
+/** Generate a one-paragraph summary of a source for context injection.
+ *  Lightweight: asks the background model to summarize from the first ~4k chars
+ *  of markdown. Fails soft → returns null. */
+async function generateSourceSummary(attachmentId: string, markdown: string): Promise<string | null> {
+  try {
+    if (!SUMMARY_ENABLED || !markdown?.trim()) return null;
+    const sample = markdown.slice(0, 4000).trim();
+    const system = 'Summarize the following document in one concise paragraph (2-4 sentences). State what it is, its main topic, and what kind of information it contains. Do not use bullet points.';
+    const completion = await bgChatCompletion(
+      { model: config.subAgent.minimax.model, messages: [{ role: 'system', content: system }, { role: 'user', content: sample }], max_tokens: 200 },
+      { preferMinimax: true, label: 'notebook_source_summary' },
+    );
+    const summary = completion.choices?.[0]?.message?.content?.trim();
+    if (!summary) return null;
+    return summary;
+  } catch (err) {
+    logger.warn('doc-notebooks: generateSourceSummary failed (non-fatal)', { attachmentId, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+}
+
+/** Persist the generated summary to the notebook source row. */
+async function saveSourceSummary(notebookId: string, attachmentId: string, summary: string | null): Promise<void> {
+  if (!summary) return;
+  try {
+    const { error } = await getSupabase()
+      .from(SRC_TABLE)
+      .update({ summary })
+      .eq('notebook_id', notebookId)
+      .eq('attachment_id', attachmentId);
+    if (error) logger.warn('doc-notebooks: saveSourceSummary failed', { notebookId, attachmentId, error: error.message });
+  } catch (err) {
+    logger.warn('doc-notebooks: saveSourceSummary threw', { notebookId, attachmentId, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 // ── Sources ────────────────────────────────────────────────────────────────
 
 export async function listNotebookSources(notebookId: string): Promise<Result<NotebookSourceRow[]>> {
@@ -418,11 +494,12 @@ export async function addNotebookSource(input: {
     const rec = getAttachment(attachmentId);
     const markdown = rec?.parsedContent?.markdown ?? '';
     const title = rec?.parsedContent?.title || rec?.name || null;
+    const totalPages = extractPageCountFromStats(rec?.parsedContent?.stats);
 
     // Ensure chunks exist — explicit + idempotent (ASAGI §5.1).
     input.onProgress?.('embedding', 70);
     const embed = await chunkAndEmbedDocument({
-      attachmentId, sessionId: input.sessionId, markdown, agentId: input.agentId,
+      attachmentId, sessionId: input.sessionId, markdown, agentId: input.agentId, totalPages,
     });
     if (!embed.ok && !embed.skipped) {
       return { ok: false, error: `embedding failed: ${embed.error ?? 'unknown'}` };
@@ -438,6 +515,14 @@ export async function addNotebookSource(input: {
       added_at: new Date().toISOString(),
     }, { onConflict: 'notebook_id,attachment_id' });
     if (error) return { ok: false, error: error.message };
+
+    // Generate + persist a source summary for richer context injection.
+    // Fire-and-forget so sync ingestion latency is unaffected.
+    if (SUMMARY_ENABLED) {
+      generateSourceSummary(attachmentId, markdown).then(summary => {
+        if (summary) saveSourceSummary(input.notebookId, attachmentId, summary);
+      }).catch(() => { /* non-fatal */ });
+    }
 
     // Bump notebook updated_at.
     await getSupabase().from(NB_TABLE).update({ updated_at: new Date().toISOString() }).eq('id', input.notebookId);
@@ -489,8 +574,11 @@ export interface NotebookAnswer {
     chunk_indices: number[];
     score_min: number;
     score_max: number;
+    section?: string;       // leaf section heading if available
+    pages?: string;         // "start-end" page range if available
   }>;
   retrieved_chunks?: number;
+  dropped_sources?: string[]; // sources filtered out by strict scoping
   error?: string;
 }
 
@@ -498,6 +586,7 @@ export async function askNotebook(input: {
   notebookId: string;
   question: string;
   topK?: number;
+  minSourceScore?: number;
 }): Promise<NotebookAnswer> {
   try {
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
@@ -507,35 +596,38 @@ export async function askNotebook(input: {
     if (!question) return { ok: false, error: 'question required' };
 
     const topK = input.topK ?? (rerankEnabled() ? 12 : 10);
+    const minSourceScore = input.minSourceScore ?? SOURCE_MIN_SCORE;
 
-    // 1) Over-fetch a candidate pool. When rerank is ON we pull a rich low-floor
-    //    pool (ASAGI regression #2 — the over-fetch must feed the reranker, not a
-    //    stale topK*2); when OFF, keep the prior topK*2 strict-floor behaviour.
+    // Source metadata up-front: titles, summaries, content hashes.
+    const srcRes = await listNotebookSources(input.notebookId);
+    const sources = srcRes.data ?? [];
+    const titleById = new Map<string, string>();
+    const summaryById = new Map<string, string | null>();
+    const hashById = new Map<string, string | null>();
+    for (const s of sources) {
+      titleById.set(s.attachment_id, s.source_title || s.attachment_id);
+      summaryById.set(s.attachment_id, s.summary);
+      hashById.set(s.attachment_id, s.source_hash);
+    }
+
+    // 1) Over-fetch a candidate pool.
     const candidateCount = rerankEnabled() ? Math.max(RAG_RERANK_CANDIDATE_COUNT, topK * 2) : topK * 2;
     const candidateFloor = rerankEnabled() ? RAG_CANDIDATE_MINSCORE : RAG_OUTPUT_MINSCORE;
     const pool = await retrieveNotebookCandidates({
       query: question, notebookId: input.notebookId, limit: candidateCount, minScore: candidateFloor,
     });
     if (!pool.length) {
-      return { ok: true, answer: 'No relevant passages were found in this notebook for that question.', citations: [], retrieved_chunks: 0 };
+      return { ok: true, answer: 'No relevant passages were found in this notebook for that question.', citations: [], retrieved_chunks: 0, dropped_sources: [] };
     }
 
-    // 2) Rerank the WHOLE pool (relevance) before capping. On fallback, re-impose
-    //    the strict output floor so a reranker outage never leaks low-cosine junk.
+    // 2) Rerank the whole pool (relevance) before capping.
     let ranked: DocSearchHit[];
     if (rerankEnabled()) {
       const r = await rerankHits(question, pool, pool.length);
-      // ragCosineScore() reads vec_score under hybrid (where `score` is an RRF rank
-      // signal, not a cosine), so the strict output floor still holds either way.
       const cosineFallback = (floor = RAG_OUTPUT_MINSCORE) => pool.filter(h => ragCosineScore(h) >= floor).sort((a, b) => ragCosineScore(b) - ragCosineScore(a));
-      // Trust rerank ordering only when the top hit clears the relevance floor;
-      // an all-negative pool (docs can't answer the question) falls back to cosine
-      // rather than surfacing a confidently-wrong "least-bad" chunk (A/B Q3).
       ranked = (r.reranked && r.hits.length && r.hits[0].score >= RAG_RERANK_MINSCORE)
         ? r.hits
         : cosineFallback();
-      // Last-resort: if the strict floor filters out everything, fall back to the
-      // candidate floor so vague/short queries don't falsely report "no passages".
       if (!ranked.length) {
         ranked = cosineFallback(RAG_CANDIDATE_MINSCORE).slice(0, topK);
       }
@@ -543,29 +635,77 @@ export async function askNotebook(input: {
       ranked = pool;
     }
     if (!ranked.length) {
-      return { ok: true, answer: 'No relevant passages were found in this notebook for that question.', citations: [], retrieved_chunks: 0 };
+      return { ok: true, answer: 'No relevant passages were found in this notebook for that question.', citations: [], retrieved_chunks: 0, dropped_sources: [] };
     }
 
-    // 3) Adaptive per-source cap → truncate to topK.
-    const sourceCount = new Set(ranked.map(h => h.attachmentId)).size;
-    const hits = applyDiversityCap(ranked, topK, sourceCount);
+    // 3) Strict source scoping: drop sources whose best chunk is below the per-source floor.
+    const bestScoreBySource = new Map<string, number>();
+    for (const h of ranked) {
+      const s = ragCosineScore(h);
+      const cur = bestScoreBySource.get(h.attachmentId) ?? 0;
+      if (s > cur) bestScoreBySource.set(h.attachmentId, s);
+    }
+    const droppedSources: string[] = [];
+    const scoped = ranked.filter(h => {
+      const best = bestScoreBySource.get(h.attachmentId) ?? 0;
+      if (best < minSourceScore) {
+        const title = titleById.get(h.attachmentId) ?? h.attachmentId;
+        if (!droppedSources.includes(title)) droppedSources.push(title);
+        return false;
+      }
+      return true;
+    });
+    const hitsToCap = scoped.length ? scoped : ranked; // never return zero due to scoping alone
 
-    // Source titles for citation (join membership).
-    const srcRes = await listNotebookSources(input.notebookId);
-    const titleById = new Map<string, string>();
-    for (const s of srcRes.data ?? []) titleById.set(s.attachment_id, s.source_title || s.attachment_id);
+    // 4) Source deduplication by content hash: keep only the best hit per identical source.
+    const seenHash = new Map<string, DocSearchHit>();
+    const deduped: DocSearchHit[] = [];
+    for (const h of hitsToCap) {
+      const hash = hashById.get(h.attachmentId);
+      if (!hash) { deduped.push(h); continue; }
+      const existing = seenHash.get(hash);
+      if (!existing) { seenHash.set(hash, h); deduped.push(h); continue; }
+      // Replace if this hit scores better than the kept representative.
+      if (ragCosineScore(h) > ragCosineScore(existing)) {
+        seenHash.set(hash, h);
+        const idx = deduped.indexOf(existing);
+        if (idx >= 0) deduped[idx] = h;
+      }
+    }
 
-    // Build cited context block with chunk indices so the model can reference them.
+    // 5) Adaptive per-source cap → truncate to topK.
+    const sourceCount = new Set(deduped.map(h => h.attachmentId)).size;
+    const hits = applyDiversityCap(deduped, topK, sourceCount);
+
+    // 6) Build cited context block with summaries, section, and page metadata.
+    const summaryLines = sources
+      .filter(s => summaryById.get(s.attachment_id))
+      .map(s => `  - "${s.source_title ?? s.attachment_id}": ${summaryById.get(s.attachment_id)}`);
+    const summaryBlock = summaryLines.length
+      ? `Source summaries:\n${summaryLines.join('\n')}\n\n`
+      : '';
+
     const blocks = hits.map((h, idx) => {
       const title = titleById.get(h.attachmentId) ?? h.attachmentId;
-      return `[Excerpt ${idx + 1} | Source: "${title}" | chunk_index: ${h.chunkIndex} | relevance: ${Number(ragCosineScore(h).toFixed(3))}]
-${h.content}`;
+      const meta = h.metadata;
+      const section = meta?.section;
+      const pages = meta?.page_start
+        ? (meta.page_end && meta.page_end !== meta.page_start ? `${meta.page_start}-${meta.page_end}` : `${meta.page_start}`)
+        : undefined;
+      const metaParts = [
+        `Source: "${title}"`,
+        section ? `Section: "${section}"` : null,
+        pages ? `p. ${pages}` : null,
+        `chunk: ${h.chunkIndex}`,
+        `score: ${Number(ragCosineScore(h).toFixed(3))}`,
+      ].filter(Boolean);
+      return `[Excerpt ${idx + 1} | ${metaParts.join(' | ')}]\n${h.content}`;
     }).join('\n\n');
 
     const system = 'You answer questions strictly from the provided document excerpts. '
       + 'Cite sources inline by their title and excerpt number (e.g. According to "Annual Report 2025" [Excerpt 1], ...). '
       + 'If the excerpts do not contain the answer, say so plainly. Do not invent facts or sources.';
-    const user = `Question: ${question}\n\nExcerpts:\n${blocks}`;
+    const user = `Question: ${question}\n\n${summaryBlock}Excerpts:\n${blocks}`;
 
     const completion = await Promise.race([
       bgChatCompletion(
@@ -576,14 +716,20 @@ ${h.content}`;
     ]);
     const answer = completion.choices?.[0]?.message?.content?.trim() || '(no answer generated)';
 
-    // Citation summary — chunks used per source with indices and score range.
-    const bySource = new Map<string, { count: number; indices: number[]; scores: number[] }>();
+    // 7) Citation summary — chunks used per source with indices, score range, section/pages.
+    const bySource = new Map<string, { count: number; indices: number[]; scores: number[]; section?: string; pages?: string }>();
     for (const h of hits) {
       const s = ragCosineScore(h);
       const cur = bySource.get(h.attachmentId) ?? { count: 0, indices: [], scores: [] };
       cur.count++;
       cur.indices.push(h.chunkIndex);
       cur.scores.push(s);
+      if (!cur.section && h.metadata?.section) cur.section = h.metadata.section;
+      if (!cur.pages && h.metadata?.page_start) {
+        cur.pages = h.metadata.page_end && h.metadata.page_end !== h.metadata.page_start
+          ? `${h.metadata.page_start}-${h.metadata.page_end}`
+          : `${h.metadata.page_start}`;
+      }
       bySource.set(h.attachmentId, cur);
     }
     const citations = [...bySource.entries()].map(([attachment_id, cur]) => ({
@@ -593,9 +739,11 @@ ${h.content}`;
       chunk_indices: cur.indices.sort((a, b) => a - b),
       score_min: Math.min(...cur.scores),
       score_max: Math.max(...cur.scores),
+      section: cur.section,
+      pages: cur.pages,
     }));
 
-    return { ok: true, answer, citations, retrieved_chunks: hits.length };
+    return { ok: true, answer, citations, retrieved_chunks: hits.length, dropped_sources: droppedSources };
   } catch (err) {
     logger.warn('doc-notebooks: askNotebook failed', { error: err instanceof Error ? err.message : String(err) });
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -625,4 +773,229 @@ function applyDiversityCap(hits: DocSearchHit[], topK: number, sourceCount: numb
     kept.push(h);
   }
   return kept.slice(0, topK);
+}
+
+// ── Notebook eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul) ───────
+
+export interface EvalSet {
+  id: string; notebook_id: string; name: string; created_at: string; updated_at: string;
+}
+export interface EvalQuestion {
+  id: string; question: string;
+  expected_attachment_id?: string;
+  expected_chunk_indices?: number[];
+  expected_answer_contains?: string[];
+  notes?: string;
+}
+export interface EvalRunResult {
+  ok: boolean;
+  run_id?: string;
+  recall_at_5?: number;
+  mrr?: number;
+  mean_score?: number;
+  total_questions?: number;
+  report?: string;
+  error?: string;
+}
+
+export async function createNotebookEvalSet(input: {
+  notebookId: string; name: string;
+}): Promise<Result<EvalSet>> {
+  try {
+    if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
+    const nb = await getNotebook(input.notebookId);
+    if (!nb) return { ok: false, error: `notebook "${input.notebookId}" not found` };
+    const id = randomUUID();
+    dbCreateEvalSet({ id, notebookId: input.notebookId, name: input.name });
+    const row = dbGetEvalSet(id);
+    return { ok: true, data: row as EvalSet };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function listNotebookEvalSets(notebookId?: string): Result<EvalSet[]> {
+  try {
+    const rows = dbListEvalSets(notebookId).map(r => ({
+      id: r.id, notebook_id: r.notebook_id, name: r.name,
+      created_at: r.created_at, updated_at: r.updated_at,
+    }));
+    return { ok: true, data: rows };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function addNotebookEvalQuestion(input: {
+  setId: string; question: string;
+  expectedAttachmentId?: string;
+  expectedChunkIndices?: number[];
+  expectedAnswerContains?: string[];
+  notes?: string;
+}): Promise<Result<EvalQuestion>> {
+  try {
+    const set = dbGetEvalSet(input.setId);
+    if (!set) return { ok: false, error: `eval set "${input.setId}" not found` };
+    const id = randomUUID();
+    dbAddEvalQuestion({
+      id, setId: input.setId, question: input.question,
+      expectedAttachmentId: input.expectedAttachmentId,
+      expectedChunkIndices: input.expectedChunkIndices,
+      expectedAnswerContains: input.expectedAnswerContains,
+      notes: input.notes,
+    });
+    return {
+      ok: true,
+      data: {
+        id, question: input.question,
+        expected_attachment_id: input.expectedAttachmentId,
+        expected_chunk_indices: input.expectedChunkIndices,
+        expected_answer_contains: input.expectedAnswerContains,
+        notes: input.notes,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function listNotebookEvalQuestions(setId: string): Result<EvalQuestion[]> {
+  try {
+    const rows = dbListEvalQuestions(setId).map(r => ({
+      id: r.id, question: r.question,
+      expected_attachment_id: r.expected_attachment_id ?? undefined,
+      expected_chunk_indices: r.expected_chunk_indices ? JSON.parse(r.expected_chunk_indices) as number[] : undefined,
+      expected_answer_contains: r.expected_answer_contains ? r.expected_answer_contains.split(';') : undefined,
+      notes: r.notes ?? undefined,
+    }));
+    return { ok: true, data: rows };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Run an eval set against the live notebook retrieval. Measures Recall@5 and MRR. */
+export async function runNotebookEval(input: {
+  setId: string;
+  topK?: number;
+  minSourceScore?: number;
+}): Promise<EvalRunResult> {
+  try {
+    if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
+    const set = dbGetEvalSet(input.setId);
+    if (!set) return { ok: false, error: `eval set "${input.setId}" not found` };
+    const questions = dbListEvalQuestions(input.setId);
+    if (!questions.length) return { ok: false, error: 'eval set has no questions' };
+
+    const topK = input.topK ?? 5;
+    const minSourceScore = input.minSourceScore ?? SOURCE_MIN_SCORE;
+    let totalRecall = 0;
+    let totalMrr = 0;
+    let totalScore = 0;
+    let scoredQuestions = 0;
+    const lines: string[] = [];
+
+    for (const q of questions) {
+      const hits = await retrieveNotebookCandidates({
+        query: q.question, notebookId: set.notebook_id, limit: topK, minScore: RAG_OUTPUT_MINSCORE,
+      });
+      // Apply source scoping mirror.
+      const bestScoreBySource = new Map<string, number>();
+      for (const h of hits) {
+        const s = ragCosineScore(h);
+        const cur = bestScoreBySource.get(h.attachmentId) ?? 0;
+        if (s > cur) bestScoreBySource.set(h.attachmentId, s);
+      }
+      const scoped = hits.filter(h => (bestScoreBySource.get(h.attachmentId) ?? 0) >= minSourceScore);
+      const finalHits = scoped.length ? scoped : hits;
+
+      const hitIds = finalHits.slice(0, topK);
+      let relevantRank: number | null = null;
+      if (q.expected_attachment_id) {
+        for (let i = 0; i < hitIds.length; i++) {
+          if (hitIds[i].attachmentId === q.expected_attachment_id) {
+            relevantRank = i + 1;
+            break;
+          }
+        }
+      }
+      const recall = relevantRank !== null ? 1 : 0;
+      const mrr = relevantRank !== null ? 1 / relevantRank : 0;
+      const meanScore = hitIds.length
+        ? hitIds.reduce((acc, h) => acc + ragCosineScore(h), 0) / hitIds.length
+        : 0;
+
+      totalRecall += recall;
+      totalMrr += mrr;
+      if (hitIds.length) {
+        totalScore += meanScore;
+        scoredQuestions++;
+      }
+      lines.push(`Q: ${q.question} | recall@5=${recall} | mrr=${mrr.toFixed(3)} | rank=${relevantRank ?? '-'} | mean_score=${meanScore.toFixed(3)}`);
+    }
+
+    const n = questions.length;
+    const result = {
+      recall_at_5: totalRecall / n,
+      mrr: totalMrr / n,
+      mean_score: scoredQuestions ? totalScore / scoredQuestions : 0,
+      total_questions: n,
+    };
+    const report = [
+      `Eval set: ${set.name} (${set.notebook_id})`,
+      `Config: topK=${topK}, minSourceScore=${minSourceScore}`,
+      `Recall@5: ${result.recall_at_5.toFixed(3)}`,
+      `MRR:      ${result.mrr.toFixed(3)}`,
+      `Mean score: ${result.mean_score.toFixed(3)}`,
+      '',
+      ...lines,
+    ].join('\n');
+
+    const runId = randomUUID();
+    dbCreateEvalRun({
+      id: runId, setId: input.setId, config: { topK, minSourceScore },
+      ...result, report,
+    });
+
+    return { ok: true, run_id: runId, ...result, report };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function getNotebookEvalRun(runId: string): Result<EvalRunResult> {
+  try {
+    const row = dbGetEvalRun(runId);
+    if (!row) return { ok: false, error: `eval run "${runId}" not found` };
+    return {
+      ok: true,
+      data: {
+        ok: true,
+        run_id: row.id,
+        recall_at_5: row.recall_at_5 ?? undefined,
+        mrr: row.mrr ?? undefined,
+        mean_score: row.mean_score ?? undefined,
+        total_questions: row.total_questions ?? undefined,
+        report: row.report ?? undefined,
+      },
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export function listNotebookEvalRuns(setId: string): Result<Array<Omit<EvalRunResult, 'report'> & { run_id: string }>> {
+  try {
+    const rows = dbListEvalRuns(setId).map(r => ({
+      ok: true as const,
+      run_id: r.id,
+      recall_at_5: r.recall_at_5 ?? undefined,
+      mrr: r.mrr ?? undefined,
+      mean_score: r.mean_score ?? undefined,
+      total_questions: r.total_questions ?? undefined,
+    }));
+    return { ok: true, data: rows };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }

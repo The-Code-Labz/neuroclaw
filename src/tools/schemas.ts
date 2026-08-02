@@ -746,6 +746,7 @@ export const notebookAskShape = {
   notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
   question:    z.string().describe('The question to answer using RAG across ALL documents in the notebook.'),
   top_k:       z.number().int().min(1).max(30).optional().describe('How many passages to retrieve (default 10).'),
+  min_source_score: z.number().min(0).max(1).optional().describe('Per-source relevance floor. Sources whose best chunk scores below this are dropped from the answer context (default 0.25).'),
 };
 export const notebookAskSchema = z.object(notebookAskShape);
 
@@ -755,6 +756,50 @@ export const notebookIngestStatusShape = {
   job_id: z.string().describe('The job_id returned by notebook_add_source when async ingestion is enabled.'),
 };
 export const notebookIngestStatusSchema = z.object(notebookIngestStatusShape);
+
+// ── Notebook eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul) ───────
+export const notebookEvalCreateSetShape = {
+  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
+  name: z.string().describe('Name for this eval set (e.g. "Chapter 1 recall").'),
+};
+export const notebookEvalCreateSetSchema = z.object(notebookEvalCreateSetShape);
+
+export const notebookEvalListSetsShape = {
+  notebook_id: z.string().optional().describe('Filter to one notebook. Omit to list all eval sets.'),
+};
+export const notebookEvalListSetsSchema = z.object(notebookEvalListSetsShape);
+
+export const notebookEvalAddQuestionShape = {
+  set_id: z.string().describe('Eval set id.'),
+  question: z.string().describe('The question to evaluate.'),
+  expected_attachment_id: z.string().optional().describe('Optional attachment_id that should be retrieved.'),
+  expected_chunk_indices: z.array(z.number().int()).optional().describe('Optional chunk indices expected to be retrieved.'),
+  expected_answer_contains: z.array(z.string()).optional().describe('Optional substrings the generated answer should contain.'),
+  notes: z.string().optional().describe('Internal notes about this question.'),
+};
+export const notebookEvalAddQuestionSchema = z.object(notebookEvalAddQuestionShape);
+
+export const notebookEvalListQuestionsShape = {
+  set_id: z.string().describe('Eval set id.'),
+};
+export const notebookEvalListQuestionsSchema = z.object(notebookEvalListQuestionsShape);
+
+export const notebookEvalRunShape = {
+  set_id: z.string().describe('Eval set id to run.'),
+  top_k: z.number().int().min(1).max(30).optional().describe('How many chunks to retrieve per question (default 5).'),
+  min_source_score: z.number().min(0).max(1).optional().describe('Per-source floor to mirror the ask path.'),
+};
+export const notebookEvalRunSchema = z.object(notebookEvalRunShape);
+
+export const notebookEvalGetRunShape = {
+  run_id: z.string().describe('Eval run id returned by notebook_eval_run.'),
+};
+export const notebookEvalGetRunSchema = z.object(notebookEvalGetRunShape);
+
+export const notebookEvalListRunsShape = {
+  set_id: z.string().describe('Eval set id.'),
+};
+export const notebookEvalListRunsSchema = z.object(notebookEvalListRunsShape);
 
 // ── SSH machine connections (spec: ssh-machine-connections) ────────────────
 export const sshListMachinesShape = {};

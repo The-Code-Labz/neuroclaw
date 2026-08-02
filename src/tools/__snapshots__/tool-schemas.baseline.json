@@ -2914,6 +2914,12 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 30
+      },
+      "min_source_score": {
+        "description": "Per-source relevance floor. Sources whose best chunk scores below this are dropped from the answer context (default 0.25).",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
       }
     },
     "required": [
@@ -3069,6 +3075,12 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 30
+      },
+      "min_source_score": {
+        "description": "Per-source relevance floor. Sources whose best chunk scores below this are dropped from the answer context (default 0.25).",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
       }
     },
     "required": [
@@ -3123,6 +3135,146 @@
     },
     "required": [
       "attachment_id"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_eval_add_question": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "set_id": {
+        "type": "string",
+        "description": "Eval set id."
+      },
+      "question": {
+        "type": "string",
+        "description": "The question to evaluate."
+      },
+      "expected_attachment_id": {
+        "description": "Optional attachment_id that should be retrieved.",
+        "type": "string"
+      },
+      "expected_chunk_indices": {
+        "description": "Optional chunk indices expected to be retrieved.",
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        }
+      },
+      "expected_answer_contains": {
+        "description": "Optional substrings the generated answer should contain.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      },
+      "notes": {
+        "description": "Internal notes about this question.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "set_id",
+      "question"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_eval_create_set": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "name": {
+        "type": "string",
+        "description": "Name for this eval set (e.g. \"Chapter 1 recall\")."
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_eval_get_run": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "run_id": {
+        "type": "string",
+        "description": "Eval run id returned by notebook_eval_run."
+      }
+    },
+    "required": [
+      "run_id"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_eval_list_questions": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "set_id": {
+        "type": "string",
+        "description": "Eval set id."
+      }
+    },
+    "required": [
+      "set_id"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_eval_list_runs": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "set_id": {
+        "type": "string",
+        "description": "Eval set id."
+      }
+    },
+    "required": [
+      "set_id"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_eval_list_sets": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Filter to one notebook. Omit to list all eval sets.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "notebook_eval_run": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "set_id": {
+        "type": "string",
+        "description": "Eval set id to run."
+      },
+      "top_k": {
+        "description": "How many chunks to retrieve per question (default 5).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30
+      },
+      "min_source_score": {
+        "description": "Per-source floor to mirror the ask path.",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
+      }
+    },
+    "required": [
+      "set_id"
     ],
     "additionalProperties": false
   },
@@ -3216,6 +3368,12 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 30
+      },
+      "min_source_score": {
+        "description": "Per-source relevance floor. Sources whose best chunk scores below this are dropped from the answer context (default 0.25).",
+        "type": "number",
+        "minimum": 0,
+        "maximum": 1
       }
     },
     "required": [

@@ -2,6 +2,32 @@
 // and prefers splitting on markdown headers, then blank lines, then hard length.
 import { config } from '../config';
 
+// ── V3: hierarchical chunking with metadata (spec: 2026-08-02-notebook-rag-7-8-overhaul)
+//
+// Returns structured units instead of plain strings so doc_chunks can carry
+// section headers, page estimates, and normalized position for richer citations
+// and stricter source scoping.
+
+export interface ChunkMetadata {
+  headers: string[];      // header chain, leaf last, e.g. ["# Part I", "## Chapter 13"]
+  section?: string;       // leaf header text (without #)
+  level?: number;         // markdown header level (1-6)
+  page_start?: number;    // estimated PDF page start
+  page_end?: number;      // estimated PDF page end
+  position?: number;      // 0..1 normalized position through document
+}
+
+export interface ChunkUnit {
+  content: string;
+  metadata: ChunkMetadata;
+}
+
+export interface ChunkOptions {
+  maxChars?: number;      // target chunk body length
+  overlapChars?: number;  // trailing overlap copied to next chunk
+  totalPages?: number;    // total PDF pages for page estimation
+}
+
 export function chunkMarkdown(md: string, maxChars = config.kb.chunkMaxChars): string[] {
   const text = (md ?? '').trim();
   if (!text) return [];
@@ -121,4 +147,174 @@ export function chunkMarkdownV2(md: string, maxChars = 1200, overlapChars = 180)
     }
   }
   return chunks.filter(Boolean);
+}
+
+// ── V3: hierarchical chunking with metadata (spec: 2026-08-02-notebook-rag-7-8-overhaul)
+
+const PAGE_MARKER_RE = /(?:<!--\s*page\s*(\d+)\s*-->|<!-{2,}\s*page\s*(\d+)\s*-{2,}>|^\s*Page\s+(\d+)\s*$)/gim;
+const FORM_FEED_RE = /\f/g;
+const HEADER_RE = /^(#{1,6})\s+(.+)$/m;
+
+function extractHeader(line: string): { level: number; text: string } | null {
+  const m = HEADER_RE.exec(line);
+  if (!m) return null;
+  return { level: m[1].length, text: m[2].trim() };
+}
+
+/** Pull all explicit page markers out of markdown and map them to character offsets. */
+function extractPageMarkers(md: string): Array<{ charOffset: number; page: number }> {
+  const out: Array<{ charOffset: number; page: number }> = [];
+  let m: RegExpExecArray | null;
+  PAGE_MARKER_RE.lastIndex = 0;
+  while ((m = PAGE_MARKER_RE.exec(md)) !== null) {
+    const page = Number(m[1] ?? m[2] ?? m[3]);
+    if (page > 0) out.push({ charOffset: m.index, page });
+  }
+  FORM_FEED_RE.lastIndex = 0;
+  let page = 1;
+  while ((m = FORM_FEED_RE.exec(md)) !== null) {
+    out.push({ charOffset: m.index, page });
+    page++;
+  }
+  return out.sort((a, b) => a.charOffset - b.charOffset);
+}
+
+/** Given a character offset and marker list, estimate the current page. */
+function pageAtOffset(
+  offset: number,
+  markers: Array<{ charOffset: number; page: number }>,
+  totalPages?: number,
+  docLength?: number,
+): number | undefined {
+  if (markers.length === 0) {
+    if (!totalPages || !docLength || docLength <= 0) return undefined;
+    return Math.max(1, Math.min(totalPages, Math.ceil((offset / docLength) * totalPages)));
+  }
+  let prev = markers[0];
+  if (offset < prev.charOffset) return prev.page;
+  for (let i = 1; i < markers.length; i++) {
+    const cur = markers[i];
+    if (offset >= prev.charOffset && offset < cur.charOffset) {
+      const ratio = (offset - prev.charOffset) / (cur.charOffset - prev.charOffset);
+      return Math.max(prev.page, Math.min(cur.page, Math.round(prev.page + ratio * (cur.page - prev.page))));
+    }
+    prev = cur;
+  }
+  return prev.page;
+}
+
+export function chunkMarkdownV3(md: string, options: ChunkOptions = {}): ChunkUnit[] {
+  const text = (md ?? '').trim();
+  if (!text) return [];
+
+  const maxChars = options.maxChars ?? 1200;
+  const overlapChars = options.overlapChars ?? 180;
+  const totalPages = options.totalPages;
+  const markers = extractPageMarkers(text);
+  const docLength = text.length;
+
+  // Split on header boundaries first so each section keeps its header lineage.
+  const sections = text.split(/\n(?=#{1,6}\s)/g).map(s => s.trim()).filter(Boolean);
+  const units: ChunkUnit[] = [];
+
+  let chunkCounter = 0;
+  const totalEstimate = Math.max(1, Math.ceil(text.length / (maxChars * 0.7)));
+
+  for (const section of sections) {
+    const lines = section.split('\n');
+    const firstLine = lines[0] ?? '';
+    const headerInfo = extractHeader(firstLine);
+    const header = headerInfo ? firstLine : null;
+    const body = header ? section.slice(header.length).trim() : section;
+
+    const sentences: string[] = [];
+    for (const para of body.split(/\n{2,}/g)) {
+      const p = para.trim();
+      if (!p) continue;
+      for (const s of splitSentences(p)) sentences.push(s);
+    }
+
+    if (!sentences.length && header) {
+      const startOffset = text.indexOf(section);
+      const page = pageAtOffset(startOffset, markers, totalPages, docLength);
+      units.push({
+        content: header,
+        metadata: {
+          headers: headerInfo ? [headerInfo.text] : [],
+          section: headerInfo?.text,
+          level: headerInfo?.level,
+          page_start: page,
+          page_end: page,
+          position: chunkCounter / totalEstimate,
+        },
+      });
+      chunkCounter++;
+      continue;
+    }
+
+    let cur = '';
+    const flush = () => {
+      const bodyText = cur.trim();
+      if (!bodyText) return;
+      const startOffset = text.indexOf(bodyText);
+      const endOffset = startOffset + bodyText.length;
+      const pageStart = pageAtOffset(startOffset, markers, totalPages, docLength);
+      const pageEnd = pageAtOffset(endOffset, markers, totalPages, docLength);
+      const headerChain: string[] = [];
+      // In a real pipeline the header chain would be threaded from a section tree;
+      // here we at least preserve the current section header.
+      if (headerInfo) headerChain.push(headerInfo.text);
+
+      units.push({
+        content: header ? `${header}\n${bodyText}` : bodyText,
+        metadata: {
+          headers: headerChain,
+          section: headerInfo?.text,
+          level: headerInfo?.level,
+          page_start: pageStart,
+          page_end: pageEnd ?? pageStart,
+          position: Math.min(1, chunkCounter / totalEstimate),
+        },
+      });
+      chunkCounter++;
+
+      if (overlapChars > 0 && bodyText.length > overlapChars) {
+        const tail = bodyText.slice(-overlapChars);
+        const snap = tail.search(/[.!?]\s+/);
+        cur = (snap >= 0 ? tail.slice(snap + 1) : tail).trim();
+      } else {
+        cur = '';
+      }
+    };
+
+    for (const sentence of sentences) {
+      if (sentence.length > maxChars) {
+        if (cur.trim()) flush();
+        for (let i = 0; i < sentence.length; i += maxChars) {
+          const slice = sentence.slice(i, i + maxChars);
+          const startOffset = text.indexOf(slice);
+          const page = pageAtOffset(startOffset, markers, totalPages, docLength);
+          units.push({
+            content: header ? `${header}\n${slice}` : slice,
+            metadata: {
+              headers: headerInfo ? [headerInfo.text] : [],
+              section: headerInfo?.text,
+              level: headerInfo?.level,
+              page_start: page,
+              page_end: page,
+              position: Math.min(1, chunkCounter / totalEstimate),
+            },
+          });
+          chunkCounter++;
+        }
+        cur = '';
+        continue;
+      }
+      if (cur && cur.length + sentence.length + 1 > maxChars) flush();
+      cur += (cur ? ' ' : '') + sentence;
+    }
+    if (cur.trim()) flush();
+  }
+
+  return units.filter(u => u.content.trim().length > 0);
 }
