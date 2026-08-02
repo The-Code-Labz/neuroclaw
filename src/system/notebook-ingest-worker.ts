@@ -10,12 +10,16 @@
 // error string; the loop keeps draining. Gated by notebookAsyncIngestEnabled() —
 // when off the worker idles (no claims), so behaviour is byte-identical.
 
-import { claimNextIngestJob, updateIngestJob, recoverStaleIngestJobs } from '../db';
+import { claimNextIngestJob, updateIngestJob, recoverStaleIngestJobs, type IngestJobRow } from '../db';
 import { addNotebookSource, notebookAsyncIngestEnabled } from './doc-notebooks';
 import { logger } from '../utils/logger';
 
 let timer: NodeJS.Timeout | null = null;
-let running = false;   // single-flight guard so a slow job never overlaps a tick
+let running = 0;   // concurrent job counter; slow jobs never overlap beyond the concurrency limit
+
+const CONCURRENCY = Math.max(1, parseInt(process.env.NOTEBOOK_INGEST_WORKER_CONCURRENCY ?? '3', 10)) || 3;
+const MAX_RETRIES = Math.max(0, parseInt(process.env.NOTEBOOK_INGEST_MAX_RETRIES ?? '2', 10)) || 2;
+const POLL_MS     = Math.max(100, parseInt(process.env.NOTEBOOK_INGEST_WORKER_POLL_MS ?? '400', 10)) || 400;
 
 export function startNotebookIngestWorker(): void {
   const recovered = recoverStaleIngestJobs();
@@ -24,26 +28,41 @@ export function startNotebookIngestWorker(): void {
     _tick().catch((err) => logger.error('notebook-ingest: unexpected tick error', {
       error: err instanceof Error ? err.message : String(err),
     }));
-  }, 400);
-  logger.info('notebook-ingest: worker started');
+  }, POLL_MS);
+  logger.info('notebook-ingest: worker started', { concurrency: CONCURRENCY, maxRetries: MAX_RETRIES, pollMs: POLL_MS });
 }
 
 export function stopNotebookIngestWorker(): void {
   if (timer) { clearInterval(timer); timer = null; }
 }
 
+function onShutdown(): void {
+  stopNotebookIngestWorker();
+}
+
+// Best-effort cleanup on graceful exits. Node PID1 (init:true containers) may skip
+// these signals, but local systemd/nodemon exits fire SIGTERM/SIGINT reliably.
+process.once('SIGTERM', onShutdown);
+process.once('SIGINT', onShutdown);
+process.once('exit', onShutdown);
+
 async function _tick(): Promise<void> {
-  if (running) return;
-  if (!notebookAsyncIngestEnabled()) return;   // dormant unless opted in
+  if (!notebookAsyncIngestEnabled()) return;
+  if (running >= CONCURRENCY) return;
   const job = claimNextIngestJob();
   if (!job) return;
-  running = true;
+  running++;
+  _run(job).finally(() => running--);
+}
+
+async function _run(job: IngestJobRow): Promise<void> {
   try {
-    logger.info('notebook-ingest: processing job', { jobId: job.id, notebookId: job.notebook_id });
+    logger.info('notebook-ingest: processing job', { jobId: job.id, notebookId: job.notebook_id, retry: job.retry_count });
     const r = await addNotebookSource({
       notebookId: job.notebook_id,
       source:     job.source,
       sessionId:  job.session_id,
+      agentId:    job.agent_id,
       onProgress: (stage, progress) => {
         // Map the source stages to the job status enum; 'summarizing' is reserved
         // for Stage 2 and not emitted here.
@@ -54,13 +73,25 @@ async function _tick(): Promise<void> {
       updateIngestJob(job.id, { status: 'done', progress: 100, attachment_id: r.data.attachment_id, error: null });
       logger.info('notebook-ingest: job done', { jobId: job.id, attachmentId: r.data.attachment_id });
     } else {
-      updateIngestJob(job.id, { status: 'failed', error: r.error ?? 'ingestion failed' });
-      logger.warn('notebook-ingest: job failed', { jobId: job.id, error: r.error });
+      _markFailed(job, r.error ?? 'ingestion failed');
     }
   } catch (err) {
-    updateIngestJob(job.id, { status: 'failed', error: err instanceof Error ? err.message : String(err) });
-    logger.error('notebook-ingest: job threw', { jobId: job.id, error: err instanceof Error ? err.message : String(err) });
-  } finally {
-    running = false;
+    _markFailed(job, err instanceof Error ? err.message : String(err));
+  }
+}
+
+function _markFailed(job: IngestJobRow, error: string): void {
+  const willRetry = job.retry_count < MAX_RETRIES;
+  if (willRetry) {
+    updateIngestJob(job.id, {
+      status: 'pending',
+      error,
+      progress: 0,
+      retry_count: job.retry_count + 1,
+    });
+    logger.warn('notebook-ingest: job failed, will retry', { jobId: job.id, error, retry: job.retry_count + 1 });
+  } else {
+    updateIngestJob(job.id, { status: 'failed', error });
+    logger.warn('notebook-ingest: job failed permanently', { jobId: job.id, error, retries: job.retry_count });
   }
 }

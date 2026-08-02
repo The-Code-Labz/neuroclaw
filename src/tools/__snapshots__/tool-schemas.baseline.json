@@ -497,6 +497,325 @@
     },
     "additionalProperties": false
   },
+  "codingenv_container_start": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "runtime": {
+        "description": "Runtime image key to start the container with (default node:22).",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_container_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_container_stop": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_create_project": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "description": "Project name (also the workspace folder name)."
+      },
+      "runtime": {
+        "description": "Runtime image key, e.g. 'node:22' (default), 'node:20', 'bun', 'python:3.12', 'python:3.11', 'ubuntu'. Call codingenv_list_runtimes for the current list.",
+        "type": "string"
+      },
+      "team_id": {
+        "description": "Team id to create the project under. Defaults to the configured default team.",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_delete_project": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_exec": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id. Its container must be running (call codingenv_container_start first)."
+      },
+      "command": {
+        "type": "string",
+        "description": "Shell command to run inside the project container."
+      },
+      "timeout": {
+        "description": "Timeout in seconds (default 30).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 600
+      }
+    },
+    "required": [
+      "project_id",
+      "command"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_file_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "path": {
+        "type": "string",
+        "description": "File or directory path relative to the project root (directories are removed recursively)."
+      }
+    },
+    "required": [
+      "project_id",
+      "path"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_file_move": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "src": {
+        "type": "string",
+        "description": "Source path relative to the project root."
+      },
+      "dst": {
+        "type": "string",
+        "description": "Destination path relative to the project root."
+      }
+    },
+    "required": [
+      "project_id",
+      "src",
+      "dst"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_file_read": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "path": {
+        "type": "string",
+        "description": "File path relative to the project root, e.g. \"src/main.py\"."
+      },
+      "encoding": {
+        "description": "Use 'base64' for binary files (default 'utf-8').",
+        "type": "string",
+        "enum": [
+          "utf-8",
+          "base64"
+        ]
+      }
+    },
+    "required": [
+      "project_id",
+      "path"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_file_write": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "path": {
+        "type": "string",
+        "description": "File path relative to the project root. Created if missing; parent dirs auto-created."
+      },
+      "content": {
+        "type": "string",
+        "description": "File content. If encoding is base64, this must be base64-encoded raw bytes."
+      },
+      "encoding": {
+        "description": "Use 'base64' to write binary files (default 'utf-8').",
+        "type": "string",
+        "enum": [
+          "utf-8",
+          "base64"
+        ]
+      }
+    },
+    "required": [
+      "project_id",
+      "path",
+      "content"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_files_bulk_write": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "files": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "File path relative to the project root."
+            },
+            "content": {
+              "type": "string",
+              "description": "File content (base64-encoded raw bytes if encoding is base64)."
+            },
+            "encoding": {
+              "type": "string",
+              "enum": [
+                "utf-8",
+                "base64"
+              ]
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ],
+          "additionalProperties": false
+        },
+        "description": "Files to write in one request — e.g. seeding a whole generated project."
+      }
+    },
+    "required": [
+      "project_id",
+      "files"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_files_tree": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_get_project": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_list_projects": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "codingenv_list_runtimes": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
   "compact_context": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -845,7 +1164,7 @@
         "description": "Text describing the music/audio to generate — genre, mood, instruments, tempo, style."
       },
       "model": {
-        "description": "fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/minimax-music (song w/ lyrics), fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (uses tags not prompt).",
+        "description": "fal audio/music model id (endpoint_id). Default cassetteai/music-generator (prompt→music). Known: cassetteai/music-generator, fal-ai/stable-audio-25/text-to-audio (sound/music), fal-ai/lyria2, fal-ai/diffrhythm (song w/ lyrics), fal-ai/ace-step (prompt maps to tags). ⚠️ fal-ai/minimax-music requires a reference audio clip this tool cannot supply — unusable, avoid. Live-verified 2026-07-23.",
         "type": "string"
       },
       "duration": {
@@ -938,7 +1257,7 @@
         "description": "Text describing the video to generate. For image-to-video, describes the motion/action applied to input_image."
       },
       "model": {
-        "description": "fal video model id (endpoint_id). Default fal-ai/wan/v2.2-5b/text-to-video. Known text-to-video: fal-ai/wan/v2.2-5b/text-to-video, fal-ai/minimax/hailuo-02/standard/text-to-video, fal-ai/kling-video/v2/master/text-to-video, fal-ai/veo3, fal-ai/veo3/fast, fal-ai/ltx-video-13b-distilled. Image-to-video (set input_image): fal-ai/kling-video/v2/master/image-to-video, fal-ai/minimax/hailuo-02/standard/image-to-video, fal-ai/wan/v2.2-5b/image-to-video.",
+        "description": "fal video model id (endpoint_id). Default fal-ai/kling-video/v2/master/text-to-video. Known text-to-video: fal-ai/kling-video/v2/master/text-to-video, fal-ai/minimax/hailuo-02/standard/text-to-video, fal-ai/wan/v2.2-5b/text-to-video, fal-ai/ltx-video-13b-distilled. Set input_image with any of these three and the tool auto-swaps to its image-to-video variant (fal-ai/ltx-video-13b-distilled has none — text-to-video only). Live-verified 2026-07-23.",
         "type": "string"
       },
       "input_image": {
@@ -2515,6 +2834,161 @@
     ],
     "additionalProperties": false
   },
+  "nb_add_source": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook for this conversation.",
+        "type": "string"
+      },
+      "source": {
+        "type": "string",
+        "description": "An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1."
+      },
+      "force_async": {
+        "description": "If true, enqueue an async ingestion job instead of parsing inline. Useful for large documents that would exceed the tool-call timeout.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "source"
+    ],
+    "additionalProperties": false
+  },
+  "nb_ask": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "question": {
+        "type": "string",
+        "description": "The question to answer using RAG across ALL documents in the notebook."
+      },
+      "top_k": {
+        "description": "How many passages to retrieve (default 10).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30
+      }
+    },
+    "required": [
+      "question"
+    ],
+    "additionalProperties": false
+  },
+  "nb_create": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "title": {
+        "type": "string",
+        "description": "Name of the notebook (collection of documents)."
+      },
+      "description": {
+        "description": "Optional description of what the notebook is for.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "title"
+    ],
+    "additionalProperties": false
+  },
+  "nb_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to permanently delete."
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
+  "nb_delete_source": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "attachment_id": {
+        "type": "string",
+        "description": "The attachment_id of the source to remove from the notebook."
+      }
+    },
+    "required": [
+      "attachment_id"
+    ],
+    "additionalProperties": false
+  },
+  "nb_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "nb_source_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "nb_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "nb_update": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to update."
+      },
+      "title": {
+        "description": "New title for the notebook.",
+        "type": "string"
+      },
+      "description": {
+        "description": "New description for the notebook.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
+  "nb_use": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to make the active notebook for this conversation."
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
   "notebook_add_source": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2526,6 +3000,10 @@
       "source": {
         "type": "string",
         "description": "An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1."
+      },
+      "force_async": {
+        "description": "If true, enqueue an async ingestion job instead of parsing inline. Useful for large documents that would exceed the tool-call timeout.",
+        "type": "boolean"
       }
     },
     "required": [
@@ -2575,6 +3053,38 @@
     ],
     "additionalProperties": false
   },
+  "notebook_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to permanently delete."
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
+  "notebook_delete_source": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "attachment_id": {
+        "type": "string",
+        "description": "The attachment_id of the source to remove from the notebook."
+      }
+    },
+    "required": [
+      "attachment_id"
+    ],
+    "additionalProperties": false
+  },
   "notebook_ingest_status": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2610,6 +3120,28 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
+    "additionalProperties": false
+  },
+  "notebook_update": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to update."
+      },
+      "title": {
+        "description": "New title for the notebook.",
+        "type": "string"
+      },
+      "description": {
+        "description": "New description for the notebook.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
     "additionalProperties": false
   },
   "notebook_use": {
@@ -2668,6 +3200,20 @@
     ],
     "additionalProperties": false
   },
+  "notebooklm_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to permanently delete."
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
+    "additionalProperties": false
+  },
   "notebooklm_list": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2685,10 +3231,32 @@
       "source": {
         "type": "string",
         "description": "An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1."
+      },
+      "force_async": {
+        "description": "If true, enqueue an async ingestion job instead of parsing inline. Useful for large documents that would exceed the tool-call timeout.",
+        "type": "boolean"
       }
     },
     "required": [
       "source"
+    ],
+    "additionalProperties": false
+  },
+  "notebooklm_source_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook.",
+        "type": "string"
+      },
+      "attachment_id": {
+        "type": "string",
+        "description": "The attachment_id of the source to remove from the notebook."
+      }
+    },
+    "required": [
+      "attachment_id"
     ],
     "additionalProperties": false
   },
@@ -2707,6 +3275,28 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
+    "additionalProperties": false
+  },
+  "notebooklm_update": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "type": "string",
+        "description": "The notebook id to update."
+      },
+      "title": {
+        "description": "New title for the notebook.",
+        "type": "string"
+      },
+      "description": {
+        "description": "New description for the notebook.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "notebook_id"
+    ],
     "additionalProperties": false
   },
   "notebooklm_use": {

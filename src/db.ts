@@ -1307,16 +1307,20 @@ function runMigrations(database: Database.Database): void {
      id            TEXT PRIMARY KEY,
      notebook_id   TEXT NOT NULL,
      session_id    TEXT,
+     agent_id      TEXT,                          -- agent that enqueued the job
      source        TEXT NOT NULL,
      status        TEXT NOT NULL DEFAULT 'pending'
                    CHECK (status IN ('pending','fetching','parsing','embedding','summarizing','done','failed')),
      error         TEXT,
      progress      INTEGER DEFAULT 0,
      attachment_id TEXT,
+     retry_count   INTEGER DEFAULT 0,             -- how many times this job has been retried
      claimed_at    TEXT,
      created_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
      updated_at    TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
    )`,
+  `ALTER TABLE doc_notebook_ingest_jobs ADD COLUMN agent_id TEXT`,
+  `ALTER TABLE doc_notebook_ingest_jobs ADD COLUMN retry_count INTEGER DEFAULT 0`,
   `CREATE INDEX IF NOT EXISTS doc_notebook_ingest_jobs_notebook_idx
      ON doc_notebook_ingest_jobs (notebook_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS doc_notebook_ingest_jobs_status_idx
@@ -3414,23 +3418,26 @@ export interface IngestJobRow {
   id: string;
   notebook_id: string;
   session_id: string | null;
+  agent_id: string | null;
   source: string;
   status: IngestJobStatus;
   error: string | null;
   progress: number;
   attachment_id: string | null;
+  retry_count: number;
   claimed_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
 export function createIngestJob(input: {
-  id: string; notebookId: string; sessionId: string | null; source: string;
+  id: string; notebookId: string; sessionId: string | null; agentId?: string | null; source: string;
 }): void {
+  const now = new Date().toISOString();
   getDb().prepare(
-    `INSERT INTO doc_notebook_ingest_jobs (id, notebook_id, session_id, source, status, progress)
-       VALUES (?, ?, ?, ?, 'pending', 0)`,
-  ).run(input.id, input.notebookId, input.sessionId, input.source);
+    `INSERT INTO doc_notebook_ingest_jobs (id, notebook_id, session_id, agent_id, source, status, progress, retry_count, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)`,
+  ).run(input.id, input.notebookId, input.sessionId, input.agentId ?? null, input.source, now, now);
 }
 
 export function getIngestJob(id: string): IngestJobRow | null {
@@ -3461,7 +3468,7 @@ export function claimNextIngestJob(): IngestJobRow | null {
 }
 
 export function updateIngestJob(id: string, patch: {
-  status?: IngestJobStatus; progress?: number; error?: string | null; attachment_id?: string | null;
+  status?: IngestJobStatus; progress?: number; error?: string | null; attachment_id?: string | null; retry_count?: number;
 }): void {
   const sets: string[] = ['updated_at = ?'];
   const vals: unknown[] = [new Date().toISOString()];
@@ -3469,6 +3476,7 @@ export function updateIngestJob(id: string, patch: {
   if (patch.progress !== undefined)      { sets.push('progress = ?');      vals.push(patch.progress); }
   if (patch.error !== undefined)         { sets.push('error = ?');         vals.push(patch.error); }
   if (patch.attachment_id !== undefined) { sets.push('attachment_id = ?'); vals.push(patch.attachment_id); }
+  if (patch.retry_count !== undefined)   { sets.push('retry_count = ?');   vals.push(patch.retry_count); }
   vals.push(id);
   getDb().prepare(`UPDATE doc_notebook_ingest_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
 }
@@ -6129,6 +6137,15 @@ export function getChatAttachmentBySessionHash(sessionId: string, contentHash: s
   return getDb()
     .prepare('SELECT * FROM chat_attachments WHERE session_id = ? AND content_hash = ?')
     .get(sessionId, contentHash) as ChatAttachmentRow | undefined;
+}
+
+/** Global lookup by content hash across all sessions. Returns the most recent
+ *  matching row so URL sources added from different sessions can reuse the same
+ *  attachment_id + indexed chunks. */
+export function getChatAttachmentByContentHash(contentHash: string): ChatAttachmentRow | undefined {
+  return getDb()
+    .prepare('SELECT * FROM chat_attachments WHERE content_hash = ? ORDER BY created_at DESC LIMIT 1')
+    .get(contentHash) as ChatAttachmentRow | undefined;
 }
 
 export function listChatAttachmentsBySession(sessionId: string, sinceMs: number): ChatAttachmentRow[] {

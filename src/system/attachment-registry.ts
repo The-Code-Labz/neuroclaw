@@ -223,7 +223,24 @@ function rowToRecord(row: ChatAttachmentRow): AttachmentRecord {
   return rec;
 }
 
-// Put a record into the in-memory hot cache without re-persisting it.
+/** Load an attachment from durable SQLite into the in-memory hot cache.
+ *  Used when a notebook wants to reuse an attachment_id from a different session
+ *  (global content-hash dedup) but that record is not currently resident. */
+export function loadAttachmentFromDurable(attachmentId: string): AttachmentDescriptor | null {
+  try {
+    const row = getChatAttachmentById(attachmentId);
+    if (!row) return null;
+    const rec = rowToRecord(row);
+    rec.createdAt = Date.now();
+    cacheRecord(rec);
+    return recordToDescriptor(rec);
+  } catch (err) {
+    logger.warn('attachment-registry: loadAttachmentFromDurable failed', {
+      attachmentId, error: (err as Error).message,
+    });
+    return null;
+  }
+}
 function cacheRecord(rec: AttachmentRecord): void {
   store.set(rec.id, rec);
   let set = bySession.get(rec.sessionId);

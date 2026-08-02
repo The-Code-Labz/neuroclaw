@@ -51,17 +51,42 @@ export function ragChunkV2Enabled(): boolean {
 // Strict cosine floor applied to the FINAL output when rerank is OFF or has
 // FAILED — this is the "today" quality bar and must never be relaxed on fallback.
 const OUTPUT_MINSCORE = 0.30;
+
+/** Parse a float env var, returning the fallback if the value is missing, NaN,
+ *  or outside the optional bounds. */
+function parseEnvFloat(name: string, fallback: number, min?: number, max?: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseFloat(raw);
+  if (Number.isNaN(v)) return fallback;
+  if (min !== undefined && v < min) return fallback;
+  if (max !== undefined && v > max) return fallback;
+  return v;
+}
+
+/** Parse an int env var, returning the fallback if the value is missing, NaN,
+ *  or outside the optional bounds. */
+function parseEnvInt(name: string, fallback: number, min?: number, max?: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseInt(raw, 10);
+  if (Number.isNaN(v)) return fallback;
+  if (min !== undefined && v < min) return fallback;
+  if (max !== undefined && v > max) return fallback;
+  return v;
+}
+
 // Low floor used ONLY to gather a rich candidate pool for the reranker. Trusted
 // solely when a rerank actually succeeds (ASAGI regression #1 — floor decoupling).
-const CANDIDATE_MINSCORE = parseFloat(process.env.RAG_CANDIDATE_MINSCORE ?? '0.10');
+const CANDIDATE_MINSCORE = parseEnvFloat('RAG_CANDIDATE_MINSCORE', 0.10, 0, 1);
 // How many vector candidates to over-fetch to feed the cross-encoder.
-const RERANK_CANDIDATES = parseInt(process.env.RAG_RERANK_CANDIDATES ?? '30', 10);
+const RERANK_CANDIDATES = parseEnvInt('RAG_RERANK_CANDIDATES', 30, 1, 500);
 // Cross-encoder relevance floor (ms-marco logit; >0 ≈ relevant, <0 ≈ not). If the
 // TOP reranked hit falls below this, the whole pool is judged irrelevant and we
 // fall back to cosine ordering rather than surface the "least-bad" junk chunk.
 // A/B-validated: real answers scored +1.7..+5.9, an unanswerable query scored
 // all-negative and promoted a citation-list chunk without this guard.
-const RERANK_MINSCORE = parseFloat(process.env.RAG_RERANK_MINSCORE ?? '0');
+const RERANK_MINSCORE = parseEnvFloat('RAG_RERANK_MINSCORE', 0, -10, 10);
 
 /** Stable per-chunk id for rerank round-tripping. */
 function hitId(h: DocSearchHit): string { return `${h.attachmentId}#${h.chunkIndex}`; }
@@ -170,22 +195,30 @@ export async function chunkAndEmbedDocument(input: {
     const sb = getSupabase();
     const session = input.sessionId ?? 'orphan';
 
-    // Idempotency guard: skip if this attachment is already embedded.
-    const { count, error: cErr } = await sb
-      .from(DOC_TABLE)
-      .select('id', { count: 'exact', head: true })
-      .eq('attachment_id', input.attachmentId);
-    if (!cErr && (count ?? 0) > 0) {
-      return { ok: true, chunks: count ?? 0, embedded: 0, skipped: true };
-    }
-
     // V2 sentence-aware overlap chunking for NEW docs when enabled; else v1.
-    // The idempotency guard above is attachment-level + version-blind by design,
-    // so a given attachment never carries mixed v1/v2 rows (spec §3.2 CLOSED #2).
+    // The idempotency guard below is attachment-level + version-aware, so a
+    // given attachment never carries mixed v1/v2 rows (spec §3.2 CLOSED #2).
     const useV2 = ragChunkV2Enabled();
     const chunks = useV2 ? chunkMarkdownV2(md) : chunkMarkdown(md);
     const chunkVersion = useV2 ? 2 : 1;
     if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
+
+    // Idempotency guard: skip only when the COMPLETE set is already present.
+    // A previous crash that embedded only 1 of 50 chunks must be allowed to resume.
+    const { count: existingCount, error: countErr } = await sb
+      .from(DOC_TABLE)
+      .select('id', { count: 'exact', head: true })
+      .eq('attachment_id', input.attachmentId);
+    if (!countErr && (existingCount ?? 0) === chunks.length) {
+      return { ok: true, chunks: chunks.length, embedded: 0, skipped: true };
+    }
+
+    // Mismatched count = previous partial embed or chunker config changed.
+    // Nuke the stale rows so we don't leave orphan chunks or mixed content.
+    if (!countErr && (existingCount ?? 0) > 0) {
+      const { error: delErr } = await sb.from(DOC_TABLE).delete().eq('attachment_id', input.attachmentId);
+      if (delErr) logger.warn('doc-rag: failed to clear partial embed rows', { attachmentId: input.attachmentId, error: delErr.message });
+    }
 
     // Only stamp chunk_version when v2 is active. When the master flag is off the
     // row shape stays byte-identical to v1 — critically, this avoids writing to a
@@ -282,13 +315,15 @@ export async function reembedAttachment(attachmentId: string): Promise<DocEmbedR
     if (!md) return { ok: false, chunks: 0, embedded: 0, error: 'no markdown available to re-embed' };
 
     const sb = getSupabase();
-    // Delete old rows first so chunk_index re-numbers cleanly (V2 yields a
-    // different chunk count than V1).
-    const { error: delErr } = await sb.from(DOC_TABLE).delete().eq('attachment_id', attachmentId);
-    if (delErr) return { ok: false, chunks: 0, embedded: 0, error: `delete failed: ${delErr.message}` };
-
+    // Atomic-ish re-embed: upsert the new chunk set first so concurrent readers
+    // still see valid (old) chunks, then delete any old rows whose index is now
+    // beyond the new count. This shrinks the "zero results" window from a full
+    // delete-then-insert to just the tail-prune step (Fix 13).
     const chunks = chunkMarkdownV2(md);
-    if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
+    if (!chunks.length) {
+      await sb.from(DOC_TABLE).delete().eq('attachment_id', attachmentId);
+      return { ok: true, chunks: 0, embedded: 0 };
+    }
 
     let embedded = 0;
     const rows: Array<Record<string, unknown>> = [];
@@ -312,6 +347,11 @@ export async function reembedAttachment(attachmentId: string): Promise<DocEmbedR
 
     const { error } = await sb.from(DOC_TABLE).upsert(rows, { onConflict: 'attachment_id,chunk_index' });
     if (error) return { ok: false, chunks: chunks.length, embedded: 0, error: error.message };
+
+    const { error: pruneErr } = await sb.from(DOC_TABLE).delete()
+      .eq('attachment_id', attachmentId)
+      .gte('chunk_index', chunks.length);
+    if (pruneErr) logger.warn('doc-rag: reembed tail-prune failed', { attachmentId, error: pruneErr.message });
 
     logHive('kb_ingested', `doc-rag: RE-embedded ${embedded}/${chunks.length} V2 chunk(s) for attachment ${attachmentId}`,
             undefined, { attachmentId, chunks: chunks.length, embedded, chunkVersion: 2 });
@@ -389,9 +429,18 @@ export interface DocSearchHit {
  * Cosine-comparable score for floor filtering. With hybrid on, `score` is an RRF
  * rank signal → read the raw cosine from `vecScore`; otherwise `score` IS cosine.
  * The single seam every fallback/floor path uses so hybrid never leaks junk.
+ *
+ * Defensive fallback: if the hybrid RPC omits vec_score (should never happen),
+ * we fall back to `score` rather than scoring every hit as 0 and discarding the
+ * pool. A warning is emitted so operators know the RPC contract is broken.
  */
 export function ragCosineScore(h: DocSearchHit): number {
-  return ragHybridEnabled() ? (h.vecScore ?? 0) : h.score;
+  if (!ragHybridEnabled()) return h.score;
+  if (h.vecScore !== undefined && h.vecScore !== null) return h.vecScore;
+  logger.warn('doc-rag: hybrid hit missing vec_score — using score as fallback', {
+    attachmentId: h.attachmentId, chunkIndex: h.chunkIndex, score: h.score,
+  });
+  return h.score;
 }
 
 /**

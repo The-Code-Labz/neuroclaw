@@ -709,12 +709,25 @@ export const notebookUseShape = {
 };
 export const notebookUseSchema = z.object(notebookUseShape);
 
+export const notebookUpdateShape = {
+  notebook_id: z.string().describe('The notebook id to update.'),
+  title:       z.string().optional().describe('New title for the notebook.'),
+  description: z.string().optional().describe('New description for the notebook.'),
+};
+export const notebookUpdateSchema = z.object(notebookUpdateShape);
+
+export const notebookDeleteShape = {
+  notebook_id: z.string().describe('The notebook id to permanently delete.'),
+};
+export const notebookDeleteSchema = z.object(notebookDeleteShape);
+
 export const notebookStatusShape = {} as const;
 export const notebookStatusSchema = z.object(notebookStatusShape);
 
 export const notebookAddSourceShape = {
   notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook for this conversation.'),
   source:      z.string().describe('An uploaded document attachment_id, OR an https URL to a document (PDF/DOCX/HTML/MD/TXT). YouTube URLs are not supported in v1.'),
+  force_async: z.boolean().optional().describe('If true, enqueue an async ingestion job instead of parsing inline. Useful for large documents that would exceed the tool-call timeout.'),
 };
 export const notebookAddSourceSchema = z.object(notebookAddSourceShape);
 
@@ -1087,6 +1100,76 @@ export const geminiImageEditShape = {
   image_path: z.string().describe('Absolute path to a PNG or JPEG to edit.'),
 };
 export const geminiImageEditSchema = z.object(geminiImageEditShape);
+
+// ── Coding Environment (Forge sandbox — isolated agent dev boxes) ──────────
+export const codingenvListProjectsShape = {} as const;
+export const codingenvListProjectsSchema = z.object(codingenvListProjectsShape);
+
+export const codingenvListRuntimesShape = {} as const;
+export const codingenvListRuntimesSchema = z.object(codingenvListRuntimesShape);
+
+export const codingenvCreateProjectShape = {
+  name:    z.string().describe('Project name (also the workspace folder name).'),
+  runtime: z.string().optional().describe("Runtime image key, e.g. 'node:22' (default), 'node:20', 'bun', 'python:3.12', 'python:3.11', 'ubuntu'. Call codingenv_list_runtimes for the current list."),
+  team_id: z.number().int().optional().describe('Team id to create the project under. Defaults to the configured default team.'),
+};
+export const codingenvCreateProjectSchema = z.object(codingenvCreateProjectShape);
+
+export const codingenvProjectIdShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+};
+export const codingenvProjectIdSchema = z.object(codingenvProjectIdShape);
+
+export const codingenvContainerStartShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  runtime:    z.string().optional().describe('Runtime image key to start the container with (default node:22).'),
+};
+export const codingenvContainerStartSchema = z.object(codingenvContainerStartShape);
+
+export const codingenvExecShape = {
+  project_id: z.number().int().describe('The Forge project id. Its container must be running (call codingenv_container_start first).'),
+  command:    z.string().describe('Shell command to run inside the project container.'),
+  timeout:    z.number().int().min(1).max(600).optional().describe('Timeout in seconds (default 30).'),
+};
+export const codingenvExecSchema = z.object(codingenvExecShape);
+
+export const codingenvFileReadShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  path:       z.string().describe('File path relative to the project root, e.g. "src/main.py".'),
+  encoding:   z.enum(['utf-8', 'base64']).optional().describe("Use 'base64' for binary files (default 'utf-8')."),
+};
+export const codingenvFileReadSchema = z.object(codingenvFileReadShape);
+
+export const codingenvFileWriteShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  path:       z.string().describe('File path relative to the project root. Created if missing; parent dirs auto-created.'),
+  content:    z.string().describe('File content. If encoding is base64, this must be base64-encoded raw bytes.'),
+  encoding:   z.enum(['utf-8', 'base64']).optional().describe("Use 'base64' to write binary files (default 'utf-8')."),
+};
+export const codingenvFileWriteSchema = z.object(codingenvFileWriteShape);
+
+export const codingenvFilesBulkWriteShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  files: z.array(z.object({
+    path:     z.string().describe('File path relative to the project root.'),
+    content:  z.string().describe('File content (base64-encoded raw bytes if encoding is base64).'),
+    encoding: z.enum(['utf-8', 'base64']).optional(),
+  })).describe('Files to write in one request — e.g. seeding a whole generated project.'),
+};
+export const codingenvFilesBulkWriteSchema = z.object(codingenvFilesBulkWriteShape);
+
+export const codingenvFileMoveShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  src:        z.string().describe('Source path relative to the project root.'),
+  dst:        z.string().describe('Destination path relative to the project root.'),
+};
+export const codingenvFileMoveSchema = z.object(codingenvFileMoveShape);
+
+export const codingenvFileDeleteShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  path:       z.string().describe('File or directory path relative to the project root (directories are removed recursively).'),
+};
+export const codingenvFileDeleteSchema = z.object(codingenvFileDeleteShape);
 
 // ── Loop Engineering (loop_run) ─────────────────────────────────────────────
 export const loopRunShape = {

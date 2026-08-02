@@ -21,36 +21,54 @@
 //
 // HARD CONTRACT: flag-gated (DOC_NOTEBOOKS_ENABLED). Every function fails soft.
 
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import { getSupabase } from '../db/supabase';
 import {
   getActiveNotebook, setActiveNotebook,
   createIngestJob, getIngestJob, listIngestJobsForNotebook, type IngestJobRow,
+  getChatAttachmentByContentHash, getChatAttachmentById,
 } from '../db';
 import { notebooksV2Enabled } from './doc-rag';
-import { getAttachment, parseAttachment, registerAttachment } from './attachment-registry';
+import { getAttachment, parseAttachment, registerAttachment, loadAttachmentFromDurable } from './attachment-registry';
 import {
   chunkAndEmbedDocument, retrieveNotebookCandidates, rerankHits, ragCosineScore, type DocSearchHit,
   RAG_CANDIDATE_MINSCORE, RAG_RERANK_CANDIDATE_COUNT, RAG_OUTPUT_MINSCORE, RAG_RERANK_MINSCORE,
 } from './doc-rag';
 import { rerankEnabled } from './reranker';
 import { bgChatCompletion } from '../agent/openai-client';
+import { config } from '../config';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 
 const NB_TABLE  = 'doc_notebooks';
 const SRC_TABLE = 'doc_notebook_sources';
 
+/** Parse an int env var, returning the fallback if missing, NaN, or out of bounds. */
+function parseEnvInt(name: string, fallback: number, min?: number, max?: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseInt(raw, 10);
+  if (Number.isNaN(v)) return fallback;
+  if (min !== undefined && v < min) return fallback;
+  if (max !== undefined && v > max) return fallback;
+  return v;
+}
+
 // notebook_ask retrieval + synthesis tunables (§4.2, §6; rag-quality-overhaul Fix 5).
 // Per-source cap is now a CEILING FOR MULTI-DOC notebooks only (adaptive) — a
 // single/few-doc notebook uses the full topK so its answers aren't starved (D1).
-const ASK_MAX_PER_DOC = parseInt(process.env.NOTEBOOK_ASK_MAX_PER_DOC ?? '3', 10); // 0 = no cap
+const ASK_MAX_PER_DOC = parseEnvInt('NOTEBOOK_ASK_MAX_PER_DOC', 3, 0, 100); // 0 = no cap
 // At/below this source count the per-source cap is disabled entirely.
-const DIVERSITY_MIN_SOURCES = parseInt(process.env.NOTEBOOK_DIVERSITY_MIN_SOURCES ?? '2', 10);
-const ASK_TIMEOUT_MS  = parseInt(process.env.NOTEBOOK_ASK_TIMEOUT ?? '120000', 10);
+const DIVERSITY_MIN_SOURCES = parseEnvInt('NOTEBOOK_DIVERSITY_MIN_SOURCES', 2, 1, 100);
+const ASK_TIMEOUT_MS  = parseEnvInt('NOTEBOOK_ASK_TIMEOUT', 120000, 1000, 600000);
 // URL-source ingestion caps.
-const URL_FETCH_TIMEOUT_MS = parseInt(process.env.NOTEBOOK_URL_TIMEOUT ?? '20000', 10);
-const URL_MAX_BYTES        = 50 * 1024 * 1024;
+const URL_FETCH_TIMEOUT_MS = parseEnvInt('NOTEBOOK_URL_TIMEOUT', 20000, 1000, 300000);
+const URL_MAX_BYTES        = parseEnvInt('NOTEBOOK_URL_MAX_BYTES', 50 * 1024 * 1024, 1024, 200 * 1024 * 1024);
+// Sync ingestion is routed async for sources above this byte threshold so large
+// documents don't blow the tool-call budget.
+const SYNC_INGEST_MAX_BYTES = parseEnvInt('NOTEBOOK_SYNC_INGEST_MAX_BYTES', 5 * 1024 * 1024, 0, 50 * 1024 * 1024);
+
+export const NOTEBOOK_SYNC_INGEST_MAX_BYTES = SYNC_INGEST_MAX_BYTES;
 
 export function docNotebooksEnabled(): boolean {
   // Mirrors docRagEnabled()/docArchiveEnabled(). Independent flag, but notebooks
@@ -68,14 +86,14 @@ export function notebookAsyncIngestEnabled(): boolean {
 
 /** Enqueue an async ingestion job; the worker picks it up. Returns the job id. */
 export function enqueueNotebookIngest(input: {
-  notebookId: string; source: string; sessionId: string | null;
+  notebookId: string; source: string; sessionId: string | null; agentId?: string | null;
 }): { ok: boolean; jobId?: string; error?: string } {
   try {
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
     const source = (input.source ?? '').trim();
     if (!source) return { ok: false, error: 'source required (attachment_id or URL)' };
     const jobId = randomUUID();
-    createIngestJob({ id: jobId, notebookId: input.notebookId, sessionId: input.sessionId, source });
+    createIngestJob({ id: jobId, notebookId: input.notebookId, sessionId: input.sessionId, agentId: input.agentId, source });
     return { ok: true, jobId };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -96,7 +114,8 @@ export interface NotebookRow {
 }
 export interface NotebookSourceRow {
   notebook_id: string; attachment_id: string;
-  source_title: string | null; source_kind: string | null; added_at: string;
+  source_title: string | null; source_kind: string | null; source_hash: string | null;
+  added_at: string;
 }
 
 interface Result<T> { ok: boolean; error?: string; data?: T }
@@ -138,11 +157,16 @@ export async function listNotebooks(): Promise<Result<Array<NotebookRow & { sour
     if (error) return { ok: false, error: error.message };
     const notebooks = (data as NotebookRow[]) ?? [];
 
-    // Source counts, one grouped read.
+    // Source counts via a single filtered scan of the membership table.
     const counts = new Map<string, number>();
-    const { data: srcRows } = await sb.from(SRC_TABLE).select('notebook_id');
-    for (const r of (srcRows as Array<{ notebook_id: string }>) ?? []) {
-      counts.set(r.notebook_id, (counts.get(r.notebook_id) ?? 0) + 1);
+    if (notebooks.length) {
+      const { data: srcRows } = await sb
+        .from(SRC_TABLE)
+        .select('notebook_id')
+        .in('notebook_id', notebooks.map(n => n.id));
+      for (const r of (srcRows as Array<{ notebook_id: string }>) ?? []) {
+        counts.set(r.notebook_id, (counts.get(r.notebook_id) ?? 0) + 1);
+      }
     }
     return { ok: true, data: notebooks.map(n => ({ ...n, source_count: counts.get(n.id) ?? 0 })) };
   } catch (err) {
@@ -157,6 +181,35 @@ export async function getNotebook(notebookId: string): Promise<NotebookRow | nul
     if (error) return null;
     return (data as NotebookRow) ?? null;
   } catch { return null; }
+}
+
+/** Update a notebook's title and/or description. */
+export async function updateNotebook(input: {
+  notebookId: string; title?: string; description?: string;
+}): Promise<Result<NotebookRow>> {
+  try {
+    if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
+    const notebookId = (input.notebookId ?? '').trim();
+    if (!notebookId) return { ok: false, error: 'notebook_id required' };
+
+    const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
+    const title = (input.title ?? '').trim();
+    const description = input.description === undefined ? undefined : (input.description ?? '').trim() || null;
+    if (title) patch.title = title;
+    if (description !== undefined) patch.description = description;
+    if (!Object.keys(patch).some(k => k !== 'updated_at')) {
+      return { ok: false, error: 'no fields to update' };
+    }
+
+    const { data, error } = await getSupabase().from(NB_TABLE).update(patch).eq('id', notebookId).select().maybeSingle();
+    if (error) return { ok: false, error: error.message };
+    const row = data as NotebookRow | null;
+    if (!row) return { ok: false, error: `notebook "${notebookId}" not found` };
+    logHive('kb_ingested', `notebook: updated "${row.title}"`, undefined, { notebookId });
+    return { ok: true, data: row };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /** Resolve an explicit notebook_id, else the session's active pointer. */
@@ -224,6 +277,44 @@ export async function deleteNotebookSource(input: {
   }
 }
 
+/** Best-effort check whether this notebook already has a source with the same
+ *  content hash. Requires the `source_hash` column on doc_notebook_sources; if the
+ *  column is missing (pre-migration), the check is skipped and a warning is logged. */
+async function findDuplicateSource(notebookId: string, sourceHash: string): Promise<NotebookSourceRow | null> {
+  try {
+    const { data, error } = await getSupabase()
+      .from(SRC_TABLE)
+      .select('*')
+      .eq('notebook_id', notebookId)
+      .eq('source_hash', sourceHash)
+      .maybeSingle();
+    if (error) {
+      // 42703 = undefined_column — the migration hasn't been applied yet.
+      if (!error.message?.includes('source_hash') && !error.message?.includes('42703')) {
+        logger.warn('doc-notebooks: duplicate-source check failed', { notebookId, error: error.message });
+      }
+      return null;
+    }
+    return (data as NotebookSourceRow) ?? null;
+  } catch (err) {
+    logger.warn('doc-notebooks: duplicate-source check threw', { notebookId, error: err instanceof Error ? err.message : String(err) });
+    return null;
+  }
+}
+
+/** Reuse an existing attachment across sessions when the same content has already
+ *  been registered. Returns the existing attachment_id, or null if not found. */
+function reuseGlobalAttachment(contentHash: string): string | null {
+  const row = getChatAttachmentByContentHash(contentHash);
+  if (!row) return null;
+  const existing = getAttachment(row.id);
+  if (!existing) {
+    const loaded = loadAttachmentFromDurable(row.id);
+    if (!loaded) return null;
+  }
+  return row.id;
+}
+
 // ── Sources ────────────────────────────────────────────────────────────────
 
 export async function listNotebookSources(notebookId: string): Promise<Result<NotebookSourceRow[]>> {
@@ -264,6 +355,7 @@ export async function addNotebookSource(input: {
 
     let attachmentId: string;
     let sourceKind: 'file' | 'url';
+    let sourceHash: string;
 
     if (/^https?:\/\//i.test(raw)) {
       if (/youtube\.com|youtu\.be/i.test(raw)) {
@@ -272,15 +364,24 @@ export async function addNotebookSource(input: {
       input.onProgress?.('fetching', 15);
       const fetched = await fetchUrlSource(raw);
       if (!fetched.ok || !fetched.data) return { ok: false, error: fetched.error ?? 'url fetch failed' };
-      const reg = registerAttachment({
-        sessionId: input.sessionId ?? 'orphan',
-        name: fetched.data.name,
-        data: fetched.data.base64,
-        mime: fetched.data.mime,
-      });
-      if (!reg.ok) return { ok: false, error: `url register failed: ${reg.error}` };
-      attachmentId = reg.descriptor.id;
-      sourceKind = 'url';
+      sourceHash = createHash('sha256').update(fetched.data.base64).digest('hex');
+      // Global content-hash dedup: if the same URL content was already registered
+      // from another session, reuse that attachment_id instead of creating a new one.
+      const reused = reuseGlobalAttachment(sourceHash);
+      if (reused) {
+        attachmentId = reused;
+        sourceKind = 'url';
+      } else {
+        const reg = registerAttachment({
+          sessionId: input.sessionId ?? 'orphan',
+          name: fetched.data.name,
+          data: fetched.data.base64,
+          mime: fetched.data.mime,
+        });
+        if (!reg.ok) return { ok: false, error: `url register failed: ${reg.error}` };
+        attachmentId = reg.descriptor.id;
+        sourceKind = 'url';
+      }
     } else {
       // attachment_id path — verify ownership (protects the ephemeral upload).
       const rec = getAttachment(raw);
@@ -288,8 +389,23 @@ export async function addNotebookSource(input: {
       if (input.sessionId && rec.sessionId !== input.sessionId) {
         return { ok: false, error: 'attachment belongs to a different session' };
       }
+      if (!rec.contentHash) {
+        // Recompute if an older record lacks the hash.
+        rec.contentHash = createHash('sha256').update(rec.base64 ?? '').digest('hex');
+      }
+      sourceHash = rec.contentHash;
       attachmentId = rec.id;
       sourceKind = 'file';
+    }
+
+    // Duplicate-content guard within the notebook (best-effort until source_hash
+    // column is applied in Supabase).
+    const dup = await findDuplicateSource(input.notebookId, sourceHash);
+    if (dup) {
+      return {
+        ok: false,
+        error: `duplicate source: this notebook already contains "${dup.source_title ?? dup.attachment_id}" with the same content`,
+      };
     }
 
     // Ensure parsed markdown exists.
@@ -318,6 +434,7 @@ export async function addNotebookSource(input: {
       attachment_id: attachmentId,
       source_title: title,
       source_kind: sourceKind,
+      source_hash: sourceHash,
       added_at: new Date().toISOString(),
     }, { onConflict: 'notebook_id,attachment_id' });
     if (error) return { ok: false, error: error.message };
@@ -365,7 +482,14 @@ async function fetchUrlSource(url: string): Promise<Result<{ name: string; mime:
 export interface NotebookAnswer {
   ok: boolean;
   answer?: string;
-  citations?: Array<{ title: string; attachment_id: string; chunks_used: number }>;
+  citations?: Array<{
+    title: string;
+    attachment_id: string;
+    chunks_used: number;
+    chunk_indices: number[];
+    score_min: number;
+    score_max: number;
+  }>;
   retrieved_chunks?: number;
   error?: string;
 }
@@ -431,31 +555,44 @@ export async function askNotebook(input: {
     const titleById = new Map<string, string>();
     for (const s of srcRes.data ?? []) titleById.set(s.attachment_id, s.source_title || s.attachment_id);
 
-    // Build cited context block.
-    const blocks = hits.map(h => {
+    // Build cited context block with chunk indices so the model can reference them.
+    const blocks = hits.map((h, idx) => {
       const title = titleById.get(h.attachmentId) ?? h.attachmentId;
-      return `[Source: "${title}" (attachment_id: ${h.attachmentId})]\n${h.content}`;
+      return `[Excerpt ${idx + 1} | Source: "${title}" | chunk_index: ${h.chunkIndex} | relevance: ${Number(ragCosineScore(h).toFixed(3))}]
+${h.content}`;
     }).join('\n\n');
 
     const system = 'You answer questions strictly from the provided document excerpts. '
-      + 'Cite sources inline by their title (e.g. According to "Annual Report 2025", ...). '
+      + 'Cite sources inline by their title and excerpt number (e.g. According to "Annual Report 2025" [Excerpt 1], ...). '
       + 'If the excerpts do not contain the answer, say so plainly. Do not invent facts or sources.';
     const user = `Question: ${question}\n\nExcerpts:\n${blocks}`;
 
     const completion = await Promise.race([
       bgChatCompletion(
-        { model: 'x', messages: [{ role: 'system', content: system }, { role: 'user', content: user }], max_tokens: 1200 },
+        { model: config.subAgent.minimax.model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], max_tokens: 1200 },
         { preferMinimax: true, label: 'notebook_ask' },
       ),
       new Promise<never>((_, rej) => setTimeout(() => rej(new Error('notebook_ask synthesis timed out')), ASK_TIMEOUT_MS)),
     ]);
     const answer = completion.choices?.[0]?.message?.content?.trim() || '(no answer generated)';
 
-    // Citation summary — count chunks used per source.
-    const used = new Map<string, number>();
-    for (const h of hits) used.set(h.attachmentId, (used.get(h.attachmentId) ?? 0) + 1);
-    const citations = [...used.entries()].map(([attachment_id, chunks_used]) => ({
-      title: titleById.get(attachment_id) ?? attachment_id, attachment_id, chunks_used,
+    // Citation summary — chunks used per source with indices and score range.
+    const bySource = new Map<string, { count: number; indices: number[]; scores: number[] }>();
+    for (const h of hits) {
+      const s = ragCosineScore(h);
+      const cur = bySource.get(h.attachmentId) ?? { count: 0, indices: [], scores: [] };
+      cur.count++;
+      cur.indices.push(h.chunkIndex);
+      cur.scores.push(s);
+      bySource.set(h.attachmentId, cur);
+    }
+    const citations = [...bySource.entries()].map(([attachment_id, cur]) => ({
+      title: titleById.get(attachment_id) ?? attachment_id,
+      attachment_id,
+      chunks_used: cur.count,
+      chunk_indices: cur.indices.sort((a, b) => a - b),
+      score_min: Math.min(...cur.scores),
+      score_max: Math.max(...cur.scores),
     }));
 
     return { ok: true, answer, citations, retrieved_chunks: hits.length };

@@ -80,15 +80,15 @@ export function chunkMarkdownV2(md: string, maxChars = 1200, overlapChars = 180)
     if (!sentences.length && header) { chunks.push(header); continue; }
 
     let cur = '';
-    let firstOfSection = true;
     const flush = () => {
       const bodyText = cur.trim();
       if (!bodyText) return;
-      // Prepend the header chain only to the first chunk of the section so the
-      // heading context is retrievable without bloating every overlap.
-      const head = header && firstOfSection ? `${header}\n` : '';
+      // Prepend the header chain to EVERY chunk of the section so heading context
+      // is preserved even when a fact relevant to the question lands in a later
+      // chunk (Fix 16). The first chunk keeps the full header; later chunks keep
+      // the header lineage so citations remain meaningful.
+      const head = header ? `${header}\n` : '';
       chunks.push((head + bodyText).trim());
-      firstOfSection = false;
       // Seed the next chunk with the trailing overlapChars of this one, snapped
       // to a sentence boundary so the overlap is itself whole sentences.
       if (overlapChars > 0 && bodyText.length > overlapChars) {
@@ -105,9 +105,8 @@ export function chunkMarkdownV2(md: string, maxChars = 1200, overlapChars = 180)
       if (sentence.length > maxChars) {
         if (cur.trim()) flush();
         for (let i = 0; i < sentence.length; i += maxChars) {
-          const head = header && firstOfSection ? `${header}\n` : '';
+          const head = header ? `${header}\n` : '';
           chunks.push((head + sentence.slice(i, i + maxChars)).trim());
-          firstOfSection = false;
         }
         cur = '';
         continue;
@@ -117,7 +116,7 @@ export function chunkMarkdownV2(md: string, maxChars = 1200, overlapChars = 180)
       cur += (cur ? ' ' : '') + sentence;
     }
     if (cur.trim()) {
-      const head = header && firstOfSection ? `${header}\n` : '';
+      const head = header ? `${header}\n` : '';
       chunks.push((head + cur.trim()).trim());
     }
   }

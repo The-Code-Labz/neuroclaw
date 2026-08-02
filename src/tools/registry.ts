@@ -97,6 +97,16 @@ import {
   deleteArchiveItem,
 } from '../system/archive-store';
 import { renderRemote } from '../system/render-forge';
+import {
+  codingenvEnabled, codingenvDefaultTeamId,
+  listProjects as cenvListProjects, getProject as cenvGetProject, listRuntimes as cenvListRuntimes,
+  createProject as cenvCreateProject, deleteProject as cenvDeleteProject,
+  containerStart as cenvContainerStart, containerStop as cenvContainerStop,
+  containerStatus as cenvContainerStatus,
+  filesTree as cenvFilesTree, fileRead as cenvFileRead, fileWrite as cenvFileWrite,
+  filesBulkWrite as cenvFilesBulkWrite, fileMove as cenvFileMove, fileDelete as cenvFileDelete,
+  execCommand as cenvExec,
+} from '../system/codingenv';
 import { execRemoteWithSecrets } from '../system/render-node-exec';
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
@@ -260,6 +270,13 @@ function gateArchive(_ctx: ToolContext): GateResult {
     : { allowed: false, reason: 'archive storage not configured (MINIO creds missing)' };
 }
 
+// Coding Environment (Forge sandbox) — gated on CODINGENV_API_KEY being present.
+function gateCodingEnv(_ctx: ToolContext): GateResult {
+  return codingenvEnabled()
+    ? ALLOW
+    : { allowed: false, reason: 'coding environment not configured (CODINGENV_API_KEY missing)' };
+}
+
 // ── Notebook handlers (shared by notebook_* and notebooklm_* aliases) ───────
 async function nbCreate(args: { title: string; description?: string }, ctx: ToolContext) {
   const { createNotebook } = await import('../system/doc-notebooks');
@@ -280,6 +297,18 @@ async function nbUse(args: { notebook_id: string }, ctx: ToolContext) {
   useNotebook(ctx.sessionId ?? null, nb.id);
   return { ok: true, notebook: { id: nb.id, title: nb.title } };
 }
+async function nbUpdate(args: { notebook_id: string; title?: string; description?: string }, ctx: ToolContext) {
+  const { updateNotebook } = await import('../system/doc-notebooks');
+  const r = await updateNotebook({ notebookId: args.notebook_id, title: args.title, description: args.description });
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'update failed' };
+  return { ok: true, notebook: { id: r.data.id, title: r.data.title, description: r.data.description, updated_at: r.data.updated_at } };
+}
+async function nbDelete(args: { notebook_id: string }, _ctx: ToolContext) {
+  const { deleteNotebook } = await import('../system/doc-notebooks');
+  const r = await deleteNotebook(args.notebook_id);
+  if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'delete failed' };
+  return { ok: true, notebook_id: r.data.id };
+}
 async function nbStatus(_args: unknown, ctx: ToolContext) {
   const { getActiveNotebook } = await import('../db');
   const { getNotebook } = await import('../system/doc-notebooks');
@@ -288,23 +317,65 @@ async function nbStatus(_args: unknown, ctx: ToolContext) {
   const nb = await getNotebook(id);
   return { ok: true, active: nb ? { id: nb.id, title: nb.title } : null };
 }
-async function nbAddSource(args: { notebook_id?: string; source: string }, ctx: ToolContext) {
-  const { addNotebookSource, resolveNotebookId, notebookAsyncIngestEnabled, enqueueNotebookIngest } = await import('../system/doc-notebooks');
+async function nbAddSource(args: { notebook_id?: string; source: string; force_async?: boolean }, ctx: ToolContext) {
+  const {
+    addNotebookSource, resolveNotebookId, notebookAsyncIngestEnabled, enqueueNotebookIngest,
+    NOTEBOOK_SYNC_INGEST_MAX_BYTES,
+  } = await import('../system/doc-notebooks');
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
-  // Async mode: return a job handle immediately; the worker drains the queue and
-  // the caller polls notebook_ingest_status. Sync mode: byte-identical prior shape.
-  if (notebookAsyncIngestEnabled()) {
-    const j = enqueueNotebookIngest({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null });
+
+  // Explicit async request or globally-enabled async mode → enqueue immediately.
+  if (args.force_async || notebookAsyncIngestEnabled()) {
+    const j = enqueueNotebookIngest({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
     if (!j.ok) return { ok: false, error: j.error ?? 'enqueue failed' };
     return { ok: true, job_id: j.jobId, status: 'pending' };
   }
-  const r = await addNotebookSource({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
+
+  const source = (args.source ?? '').trim();
+
+  // Sync-mode size guard: large sources are routed async so they don't blow the
+  // tool-call timeout budget. A threshold of 0 disables the guard (only explicit
+  // force_async or the global async mode will enqueue).
+  if (NOTEBOOK_SYNC_INGEST_MAX_BYTES > 0) {
+    if (/^https?:\/\//i.test(source)) {
+      const len = await headUrlContentLength(source);
+      if (len === null || len > NOTEBOOK_SYNC_INGEST_MAX_BYTES) {
+        const j = enqueueNotebookIngest({ notebookId: nbId, source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
+        if (!j.ok) return { ok: false, error: j.error ?? 'enqueue failed' };
+        return { ok: true, job_id: j.jobId, status: 'pending', note: `URL routed async because size is ${len === null ? 'unknown' : `${(len / 1024 / 1024).toFixed(1)} MB`} (threshold ${(NOTEBOOK_SYNC_INGEST_MAX_BYTES / 1024 / 1024).toFixed(1)} MB)` };
+      }
+    } else {
+      const { getAttachment } = await import('../system/attachment-registry');
+      const rec = getAttachment(source);
+      if (rec && rec.size > NOTEBOOK_SYNC_INGEST_MAX_BYTES) {
+        const j = enqueueNotebookIngest({ notebookId: nbId, source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
+        if (!j.ok) return { ok: false, error: j.error ?? 'enqueue failed' };
+        return { ok: true, job_id: j.jobId, status: 'pending', note: `attachment routed async because size is ${(rec.size / 1024 / 1024).toFixed(1)} MB (threshold ${(NOTEBOOK_SYNC_INGEST_MAX_BYTES / 1024 / 1024).toFixed(1)} MB)` };
+      }
+    }
+  }
+
+  const r = await addNotebookSource({ notebookId: nbId, source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'add source failed' };
   // Sync-mode shape stays byte-identical to v1 (spec §11) — callers detect async
   // mode by the presence of `job_id`, not a status field.
   return { ok: true, source: { notebook_id: nbId, attachment_id: r.data.attachment_id, source_title: r.data.source_title, source_kind: r.data.source_kind }, embedded: r.data.embedded };
 }
+
+async function headUrlContentLength(url: string): Promise<number | null> {
+  try {
+    const res = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(10000), redirect: 'follow' });
+    if (!res.ok) return null;
+    const len = res.headers.get('content-length');
+    if (!len) return null;
+    const n = parseInt(len, 10);
+    return Number.isNaN(n) ? null : n;
+  } catch {
+    return null;
+  }
+}
+
 async function nbIngestStatus(args: { job_id: string }, _ctx: ToolContext) {
   const { getNotebookIngestJob } = await import('../system/doc-notebooks');
   const job = getNotebookIngestJob(args.job_id);
@@ -314,6 +385,7 @@ async function nbIngestStatus(args: { job_id: string }, _ctx: ToolContext) {
     job: {
       job_id: job.id, notebook_id: job.notebook_id, status: job.status,
       progress: job.progress, error: job.error, attachment_id: job.attachment_id,
+      retry_count: job.retry_count,
       created_at: job.created_at, updated_at: job.updated_at,
     },
   };
@@ -339,6 +411,72 @@ async function nbAsk(args: { notebook_id?: string; question: string; top_k?: num
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
   return askNotebook({ notebookId: nbId, question: args.question, topK: args.top_k });
+}
+
+// ── Coding Environment (Forge sandbox) handlers ─────────────────────────────
+async function cenvHandleListProjects(_args: unknown, _ctx: ToolContext) {
+  const r = await cenvListProjects();
+  return r.ok ? { ok: true, projects: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleListRuntimes(_args: unknown, _ctx: ToolContext) {
+  const r = await cenvListRuntimes();
+  return r.ok ? { ok: true, runtimes: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleCreateProject(args: { name: string; runtime?: string; team_id?: number }, _ctx: ToolContext) {
+  const teamId = args.team_id ?? codingenvDefaultTeamId();
+  if (teamId == null) return { ok: false, error: 'no team_id given and CODINGENV_DEFAULT_TEAM_ID not configured' };
+  const r = await cenvCreateProject({ team_id: teamId, name: args.name, runtime: args.runtime });
+  return r.ok ? { ok: true, project: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleGetProject(args: { project_id: number }, _ctx: ToolContext) {
+  const r = await cenvGetProject(args.project_id);
+  return r.ok ? { ok: true, project: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleDeleteProject(args: { project_id: number }, _ctx: ToolContext) {
+  const r = await cenvDeleteProject(args.project_id);
+  return r.ok ? { ok: true } : { ok: false, error: r.error };
+}
+async function cenvHandleContainerStart(args: { project_id: number; runtime?: string }, _ctx: ToolContext) {
+  const r = await cenvContainerStart(args.project_id, args.runtime);
+  return r.ok ? { ok: true, container: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleContainerStop(args: { project_id: number }, _ctx: ToolContext) {
+  const r = await cenvContainerStop(args.project_id);
+  return r.ok ? { ok: true } : { ok: false, error: r.error };
+}
+async function cenvHandleContainerStatus(args: { project_id: number }, _ctx: ToolContext) {
+  const r = await cenvContainerStatus(args.project_id);
+  return r.ok ? { ok: true, status: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleExec(args: { project_id: number; command: string; timeout?: number }, _ctx: ToolContext) {
+  const r = await cenvExec(args.project_id, args.command, args.timeout ?? 30);
+  if (!r.ok && r.status === 409) return { ok: false, error: 'container not running — call codingenv_container_start first' };
+  return r.ok ? { ok: true, result: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleFilesTree(args: { project_id: number }, _ctx: ToolContext) {
+  const r = await cenvFilesTree(args.project_id);
+  return r.ok ? { ok: true, tree: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleFileRead(args: { project_id: number; path: string; encoding?: 'utf-8' | 'base64' }, _ctx: ToolContext) {
+  const r = await cenvFileRead(args.project_id, args.path, args.encoding ?? 'utf-8');
+  if (!r.ok && r.status === 415) return { ok: false, error: 'file is not valid UTF-8 — retry with encoding: "base64"' };
+  return r.ok ? { ok: true, content: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleFileWrite(args: { project_id: number; path: string; content: string; encoding?: 'utf-8' | 'base64' }, _ctx: ToolContext) {
+  const r = await cenvFileWrite(args.project_id, args.path, args.content, args.encoding ?? 'utf-8');
+  return r.ok ? { ok: true, path: r.data && (r.data as { path: string }).path } : { ok: false, error: r.error };
+}
+async function cenvHandleFilesBulkWrite(args: { project_id: number; files: { path: string; content: string; encoding?: 'utf-8' | 'base64' }[] }, _ctx: ToolContext) {
+  const r = await cenvFilesBulkWrite(args.project_id, args.files);
+  return r.ok ? { ok: true, results: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleFileMove(args: { project_id: number; src: string; dst: string }, _ctx: ToolContext) {
+  const r = await cenvFileMove(args.project_id, args.src, args.dst);
+  return r.ok ? { ok: true } : { ok: false, error: r.error };
+}
+async function cenvHandleFileDelete(args: { project_id: number; path: string }, _ctx: ToolContext) {
+  const r = await cenvFileDelete(args.project_id, args.path);
+  return r.ok ? { ok: true, deleted: r.data && (r.data as { deleted: string }).deleted } : { ok: false, error: r.error };
 }
 
 // ── Sub-agent tool lockdown gate ──────────────────────────────────────────
@@ -5079,8 +5217,11 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_create', description: 'Create a named notebook (a collection of documents you can query together, like NotebookLM). Returns { ok, notebook }.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
   { name: 'notebook_list', description: 'List all notebooks with their source counts. Returns { ok, notebooks }.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
   { name: 'notebook_use', description: 'Set the active notebook for this conversation so later notebook tools can omit notebook_id. Returns { ok, notebook }.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
+  { name: 'notebook_update', description: 'Update a notebook title and/or description. Returns { ok, notebook }.', schema: S.notebookUpdateSchema, shape: S.notebookUpdateShape, gate: gateNotebooks, handler: nbUpdate },
+  { name: 'notebook_delete', description: 'Permanently delete a notebook and its source list. The underlying attachments and indexed chunks are NOT deleted (no-data-loss design). Returns { ok, notebook_id }.',
+    schema: S.notebookDeleteSchema, shape: S.notebookDeleteShape, gate: gateNotebooks, handler: nbDelete },
   { name: 'notebook_status', description: 'Show the active notebook for this conversation. Returns { ok, active }.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
-  { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
+  { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled or force_async is true it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'notebook_delete_source', description: 'Remove a source from a notebook. The attachment and its indexed chunks remain intact for other notebooks / single-doc RAG; only the membership is removed. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
@@ -5089,11 +5230,47 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebooklm_create', description: 'Alias of notebook_create.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
   { name: 'notebooklm_list', description: 'Alias of notebook_list.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
   { name: 'notebooklm_use', description: 'Alias of notebook_use.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
+  { name: 'notebooklm_update', description: 'Alias of notebook_update.', schema: S.notebookUpdateSchema, shape: S.notebookUpdateShape, gate: gateNotebooks, handler: nbUpdate },
+  { name: 'notebooklm_delete', description: 'Alias of notebook_delete.', schema: S.notebookDeleteSchema, shape: S.notebookDeleteShape, gate: gateNotebooks, handler: nbDelete },
   { name: 'notebooklm_status', description: 'Alias of notebook_status.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
   { name: 'notebooklm_source_add', description: 'Alias of notebook_add_source.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebooklm_source_list', description: 'Alias of notebook_source_list.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'notebooklm_source_delete', description: 'Alias of notebook_delete_source.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebooklm_ask', description: 'Alias of notebook_ask.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  // Short nb_* aliases for ergonomic agent use (Fix 19).
+  { name: 'nb_create', description: 'Alias of notebook_create.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
+  { name: 'nb_list', description: 'Alias of notebook_list.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
+  { name: 'nb_use', description: 'Alias of notebook_use.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
+  { name: 'nb_update', description: 'Alias of notebook_update.', schema: S.notebookUpdateSchema, shape: S.notebookUpdateShape, gate: gateNotebooks, handler: nbUpdate },
+  { name: 'nb_delete', description: 'Alias of notebook_delete.', schema: S.notebookDeleteSchema, shape: S.notebookDeleteShape, gate: gateNotebooks, handler: nbDelete },
+  { name: 'nb_status', description: 'Alias of notebook_status.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
+  { name: 'nb_add_source', description: 'Alias of notebook_add_source.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
+  { name: 'nb_source_list', description: 'Alias of notebook_source_list.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
+  { name: 'nb_delete_source', description: 'Alias of notebook_delete_source.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
+  { name: 'nb_ask', description: 'Alias of notebook_ask.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+
+  // ── Coding Environment (Forge sandbox) — isolated per-project dev boxes ──
+  // Each project is its own Docker container (any runtime, persistent tmux
+  // terminal, file API, wildcard-subdomain preview URL, no host port binding).
+  // Use this instead of bash_run/fs_write when building/running a project —
+  // it stops agents from squatting on the NeuroClaw host, and gives them a
+  // real place to run + preview what they build.
+  { name: 'codingenv_list_projects', description: 'List all Forge sandbox projects across every team you belong to. Returns { ok, projects }.', schema: S.codingenvListProjectsSchema, shape: S.codingenvListProjectsShape, gate: gateCodingEnv, handler: cenvHandleListProjects },
+  { name: 'codingenv_list_runtimes', description: 'List available Forge runtime images (e.g. node:22, python:3.12, bun, ubuntu). Returns { ok, runtimes }.', schema: S.codingenvListRuntimesSchema, shape: S.codingenvListRuntimesShape, gate: gateCodingEnv, handler: cenvHandleListRuntimes },
+  { name: 'codingenv_create_project', description: 'Create a new isolated Forge sandbox project (directory + git init + starter template for the chosen runtime). Returns { ok, project }. Call codingenv_container_start next to run it.', schema: S.codingenvCreateProjectSchema, shape: S.codingenvCreateProjectShape, gate: gateCodingEnv, handler: cenvHandleCreateProject },
+  { name: 'codingenv_get_project', description: 'Get details of one Forge sandbox project by id. Returns { ok, project }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleGetProject },
+  { name: 'codingenv_delete_project', description: 'Permanently delete a Forge sandbox project: stops+removes its container, kills terminal sessions, deletes the workspace from disk. Irreversible. Returns { ok }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleDeleteProject },
+  { name: 'codingenv_container_start', description: 'Start (or resume) the Docker container for a Forge project. Required before codingenv_exec. Returns { ok, container: { container_port, preview_url, status } } — preview_url is a public wildcard-subdomain URL agents can share to show off what they built.', schema: S.codingenvContainerStartSchema, shape: S.codingenvContainerStartShape, gate: gateCodingEnv, handler: cenvHandleContainerStart },
+  { name: 'codingenv_container_stop', description: 'Stop a Forge project container (workspace data is preserved, restart anytime with codingenv_container_start). Returns { ok }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleContainerStop },
+  { name: 'codingenv_container_status', description: 'Check whether a Forge project container exists and its current status. Returns { ok, status: { exists, status } }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleContainerStatus },
+  { name: 'codingenv_exec', description: 'Run a shell command inside a Forge project\'s Docker container (isolated from the NeuroClaw host). Container must be running — call codingenv_container_start first, or this returns a clear error. Returns { ok, result: { stdout, stderr, exit_code } }.', schema: S.codingenvExecSchema, shape: S.codingenvExecShape, gate: gateCodingEnv, handler: cenvHandleExec },
+  { name: 'codingenv_files_tree', description: 'List the file tree of a Forge project (recursive; hidden/build dirs excluded from the listing but still readable by exact path). Returns { ok, tree }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleFilesTree },
+  { name: 'codingenv_file_read', description: 'Read a file from a Forge project by path. Use encoding:"base64" for binary files (UTF-8 read on a binary file returns a clear error telling you to retry with base64). Returns { ok, content }.', schema: S.codingenvFileReadSchema, shape: S.codingenvFileReadShape, gate: gateCodingEnv, handler: cenvHandleFileRead },
+  { name: 'codingenv_file_write', description: 'Write (create or overwrite) a single file in a Forge project. Parent directories are auto-created. Use encoding:"base64" to write binary files. Returns { ok, path }.', schema: S.codingenvFileWriteSchema, shape: S.codingenvFileWriteShape, gate: gateCodingEnv, handler: cenvHandleFileWrite },
+  { name: 'codingenv_files_bulk_write', description: 'Write many files to a Forge project in one call — e.g. seeding a whole generated project. Each file is applied independently; one bad path does not abort the rest. Returns { ok, results: [{path, status, detail?}] }.', schema: S.codingenvFilesBulkWriteSchema, shape: S.codingenvFilesBulkWriteShape, gate: gateCodingEnv, handler: cenvHandleFilesBulkWrite },
+  { name: 'codingenv_file_move', description: 'Rename or move a file/folder within a Forge project. Returns { ok }.', schema: S.codingenvFileMoveSchema, shape: S.codingenvFileMoveShape, gate: gateCodingEnv, handler: cenvHandleFileMove },
+  { name: 'codingenv_file_delete', description: 'Delete a file or directory (recursive) from a Forge project. Returns { ok, deleted }.', schema: S.codingenvFileDeleteSchema, shape: S.codingenvFileDeleteShape, gate: gateCodingEnv, handler: cenvHandleFileDelete },
+
   {
     name:        'ssh_run',
     description: 'Run a shell command on a registered remote machine over SSH. The machine (host, user, and its broker-stored key/password) is configured in the Connect → Machines tab; you reference it by name. Credentials are resolved server-side via the broker — you never see the key. Returns { ok, machine, exitCode, stdout, stderr }.',
