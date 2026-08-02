@@ -497,6 +497,22 @@
     },
     "additionalProperties": false
   },
+  "codingenv_container_health": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "additionalProperties": false
+  },
   "codingenv_container_start": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -608,11 +624,36 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 600
+      },
+      "background": {
+        "description": "Set true for commands that may run past a normal timeout (npm install, builds, test suites). Returns a job_id immediately — poll it with codingenv_exec_job_status instead of blocking.",
+        "type": "boolean"
       }
     },
     "required": [
       "project_id",
       "command"
+    ],
+    "additionalProperties": false
+  },
+  "codingenv_exec_job_status": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "project_id": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991,
+        "description": "The Forge project id."
+      },
+      "job_id": {
+        "type": "string",
+        "description": "The job_id returned by codingenv_exec when called with background:true."
+      }
+    },
+    "required": [
+      "project_id",
+      "job_id"
     ],
     "additionalProperties": false
   },

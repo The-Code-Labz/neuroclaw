@@ -1130,8 +1130,20 @@ export const codingenvExecShape = {
   project_id: z.number().int().describe('The Forge project id. Its container must be running (call codingenv_container_start first).'),
   command:    z.string().describe('Shell command to run inside the project container.'),
   timeout:    z.number().int().min(1).max(600).optional().describe('Timeout in seconds (default 30).'),
+  background: z.boolean().optional().describe('Set true for commands that may run past a normal timeout (npm install, builds, test suites). Returns a job_id immediately — poll it with codingenv_exec_job_status instead of blocking.'),
 };
 export const codingenvExecSchema = z.object(codingenvExecShape);
+
+export const codingenvExecJobStatusShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+  job_id:     z.string().describe('The job_id returned by codingenv_exec when called with background:true.'),
+};
+export const codingenvExecJobStatusSchema = z.object(codingenvExecJobStatusShape);
+
+export const codingenvContainerHealthShape = {
+  project_id: z.number().int().describe('The Forge project id.'),
+};
+export const codingenvContainerHealthSchema = z.object(codingenvContainerHealthShape);
 
 export const codingenvFileReadShape = {
   project_id: z.number().int().describe('The Forge project id.'),

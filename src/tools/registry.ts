@@ -102,10 +102,10 @@ import {
   listProjects as cenvListProjects, getProject as cenvGetProject, listRuntimes as cenvListRuntimes,
   createProject as cenvCreateProject, deleteProject as cenvDeleteProject,
   containerStart as cenvContainerStart, containerStop as cenvContainerStop,
-  containerStatus as cenvContainerStatus,
+  containerStatus as cenvContainerStatus, containerHealth as cenvContainerHealth,
   filesTree as cenvFilesTree, fileRead as cenvFileRead, fileWrite as cenvFileWrite,
   filesBulkWrite as cenvFilesBulkWrite, fileMove as cenvFileMove, fileDelete as cenvFileDelete,
-  execCommand as cenvExec,
+  execCommand as cenvExec, execCommandBackground as cenvExecBackground, execJobStatus as cenvExecJobStatus,
 } from '../system/codingenv';
 import { execRemoteWithSecrets } from '../system/render-node-exec';
 import { describeImage } from '../vision/vision-service';
@@ -448,10 +448,24 @@ async function cenvHandleContainerStatus(args: { project_id: number }, _ctx: Too
   const r = await cenvContainerStatus(args.project_id);
   return r.ok ? { ok: true, status: r.data } : { ok: false, error: r.error };
 }
-async function cenvHandleExec(args: { project_id: number; command: string; timeout?: number }, _ctx: ToolContext) {
+async function cenvHandleExec(args: { project_id: number; command: string; timeout?: number; background?: boolean }, _ctx: ToolContext) {
+  if (args.background) {
+    const r = await cenvExecBackground(args.project_id, args.command);
+    if (!r.ok && r.status === 409) return { ok: false, error: 'container not running — call codingenv_container_start first' };
+    return r.ok ? { ok: true, job: r.data } : { ok: false, error: r.error };
+  }
   const r = await cenvExec(args.project_id, args.command, args.timeout ?? 30);
   if (!r.ok && r.status === 409) return { ok: false, error: 'container not running — call codingenv_container_start first' };
+  if (!r.ok && r.status === 408) return { ok: false, error: 'command timed out — retry with a higher timeout, or background:true to run it as a pollable job' };
   return r.ok ? { ok: true, result: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleExecJobStatus(args: { project_id: number; job_id: string }, _ctx: ToolContext) {
+  const r = await cenvExecJobStatus(args.project_id, args.job_id);
+  return r.ok ? { ok: true, job: r.data } : { ok: false, error: r.error };
+}
+async function cenvHandleContainerHealth(args: { project_id: number }, _ctx: ToolContext) {
+  const r = await cenvContainerHealth(args.project_id);
+  return r.ok ? { ok: true, health: r.data } : { ok: false, error: r.error };
 }
 async function cenvHandleFilesTree(args: { project_id: number }, _ctx: ToolContext) {
   const r = await cenvFilesTree(args.project_id);
@@ -5263,7 +5277,9 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'codingenv_container_start', description: 'Start (or resume) the Docker container for a Forge project. Required before codingenv_exec. Returns { ok, container: { container_port, preview_url, status } } — preview_url is a public wildcard-subdomain URL agents can share to show off what they built.', schema: S.codingenvContainerStartSchema, shape: S.codingenvContainerStartShape, gate: gateCodingEnv, handler: cenvHandleContainerStart },
   { name: 'codingenv_container_stop', description: 'Stop a Forge project container (workspace data is preserved, restart anytime with codingenv_container_start). Returns { ok }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleContainerStop },
   { name: 'codingenv_container_status', description: 'Check whether a Forge project container exists and its current status. Returns { ok, status: { exists, status } }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleContainerStatus },
-  { name: 'codingenv_exec', description: 'Run a shell command inside a Forge project\'s Docker container (isolated from the NeuroClaw host). Container must be running — call codingenv_container_start first, or this returns a clear error. Returns { ok, result: { stdout, stderr, exit_code } }.', schema: S.codingenvExecSchema, shape: S.codingenvExecShape, gate: gateCodingEnv, handler: cenvHandleExec },
+  { name: 'codingenv_container_health', description: 'Live TCP readiness probe for a Forge project\'s dev server — distinct from codingenv_container_status, which only reports Docker\'s "running" state. A container can report "running" for 10-60s+ before npm/bundle install finishes and the dev server actually binds its port. Poll this after codingenv_container_start instead of guessing with a sleep; preview_url isn\'t safe to share until ready:true. Returns { ok, health: { ready, internal_port?, preview_url?, detail? } }.', schema: S.codingenvContainerHealthSchema, shape: S.codingenvContainerHealthShape, gate: gateCodingEnv, handler: cenvHandleContainerHealth },
+  { name: 'codingenv_exec', description: 'Run a shell command inside a Forge project\'s Docker container (isolated from the NeuroClaw host). Container must be running — call codingenv_container_start first, or this returns a clear error. Blocks until the command finishes or timeout elapses (default 30s, max 600s). For anything that might run longer (npm install, a build, a full test suite), pass background:true instead — it returns a job_id immediately (202) and never blocks this call; poll it with codingenv_exec_job_status. Returns { ok, result: { stdout, stderr, exit_code } } (sync) or { ok, job: { job_id, status } } (background).', schema: S.codingenvExecSchema, shape: S.codingenvExecShape, gate: gateCodingEnv, handler: cenvHandleExec },
+  { name: 'codingenv_exec_job_status', description: 'Poll a background Forge exec job started via codingenv_exec with background:true. Returns { ok, job: { job_id, status: "running"|"done"|"error", stdout?, stderr?, exit_code?, error? } }.', schema: S.codingenvExecJobStatusSchema, shape: S.codingenvExecJobStatusShape, gate: gateCodingEnv, handler: cenvHandleExecJobStatus },
   { name: 'codingenv_files_tree', description: 'List the file tree of a Forge project (recursive; hidden/build dirs excluded from the listing but still readable by exact path). Returns { ok, tree }.', schema: S.codingenvProjectIdSchema, shape: S.codingenvProjectIdShape, gate: gateCodingEnv, handler: cenvHandleFilesTree },
   { name: 'codingenv_file_read', description: 'Read a file from a Forge project by path. Use encoding:"base64" for binary files (UTF-8 read on a binary file returns a clear error telling you to retry with base64). Returns { ok, content }.', schema: S.codingenvFileReadSchema, shape: S.codingenvFileReadShape, gate: gateCodingEnv, handler: cenvHandleFileRead },
   { name: 'codingenv_file_write', description: 'Write (create or overwrite) a single file in a Forge project. Parent directories are auto-created. Use encoding:"base64" to write binary files. Returns { ok, path }.', schema: S.codingenvFileWriteSchema, shape: S.codingenvFileWriteShape, gate: gateCodingEnv, handler: cenvHandleFileWrite },

@@ -98,6 +98,15 @@ export const containerStop = (id: number) => request<{ detail: string }>('POST',
 export const containerDelete = (id: number) => request<void>('DELETE', `/projects/${id}/container`);
 export const containerStatus = (id: number) =>
   request<{ project_id: number; exists: boolean; status: string }>('GET', `/projects/${id}/container`);
+export interface ContainerHealth {
+  project_id: number; ready: boolean; internal_port?: number; preview_url?: string; detail?: string;
+}
+// Live TCP readiness probe for the dev server — distinct from containerStatus,
+// which only reports Docker's "running" state. A container can be "running" for
+// 10-60s+ before npm/bundle install finishes and the dev server actually binds
+// its port. Poll this after containerStart instead of guessing with a sleep.
+export const containerHealth = (id: number) =>
+  request<ContainerHealth>('GET', `/projects/${id}/container/health`);
 
 // ── Files ────────────────────────────────────────────────────────────────
 export interface FileNode { name: string; path: string; is_dir: boolean; children: FileNode[] }
@@ -120,6 +129,22 @@ export const fileDelete = (id: number, filePath: string) =>
 export interface ExecResult { stdout: string; stderr: string; exit_code: number; ran_in: string }
 export const execCommand = (id: number, command: string, timeoutSec = 30) =>
   request<ExecResult>('POST', `/projects/${id}/exec`, { body: { command, timeout: timeoutSec }, timeoutMs: (timeoutSec + 15) * 1000 });
+
+// Fire-and-poll variant for anything that can legitimately run past the
+// caller's own idle-timeout (npm install, a build, a test suite) — returns a
+// job_id immediately (202) instead of blocking the HTTP connection. Poll with
+// execJobStatus. This is the fix for the class of bug already seen with the
+// grok/gemini MCP idle-timeout incidents.
+export interface ExecJobStarted { job_id: string; status: string }
+export const execCommandBackground = (id: number, command: string) =>
+  request<ExecJobStarted>('POST', `/projects/${id}/exec`, { body: { command, background: true } });
+
+export interface ExecJobStatus {
+  job_id: string; status: 'running' | 'done' | 'error';
+  stdout?: string; stderr?: string; exit_code?: number | null; error?: string | null;
+}
+export const execJobStatus = (id: number, jobId: string) =>
+  request<ExecJobStatus>('GET', `/projects/${id}/exec/jobs/${jobId}`);
 
 // ── Terminal ─────────────────────────────────────────────────────────────
 export const terminalSessions = (id: number) => request<{ sessions: string[] }>('GET', `/projects/${id}/terminal/sessions`);
