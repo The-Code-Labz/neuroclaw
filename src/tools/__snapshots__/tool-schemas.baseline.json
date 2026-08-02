@@ -4213,6 +4213,12 @@
     ],
     "additionalProperties": false
   },
+  "ssh_list_machines": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
   "ssh_run": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",

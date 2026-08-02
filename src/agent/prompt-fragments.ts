@@ -73,3 +73,18 @@ export function buildNotebookDiscipline(elevatedToolNames: string[]): string {
   if (notebookTools.length === 0) return '';
   return NOTEBOOK_TOOL_HINT + 'Your elevated notebook tools: ' + notebookTools.map(n => '`' + n + '`').join(', ') + '.\n';
 }
+
+/**
+ * SSH discipline: agents with ssh_enabled sometimes bypass the governed
+ * Connect → Machines path and hand-roll raw `ssh`/`scp` via bash_run instead —
+ * real incident (nc-git.sh REPO_ROOT hijack) came from exactly this pattern.
+ * Gated on the agent's ssh_enabled DB flag, not extra_core_tools, since the ssh
+ * tools are capability-gated per-agent rather than upfront-elevated.
+ */
+export const SSH_DISCIPLINE =
+  '\n\n## SSH discipline — use the governed tools, never hand-roll raw ssh/scp\n' +
+  'You have SSH access to registered remote machines via `ssh_run` / `ssh_upload` / `ssh_download`. Call ' +
+  '`ssh_list_machines` FIRST to see which machines you can reach by name — do not guess. NEVER shell out to a raw ' +
+  '`ssh`/`scp`/`sftp` command via bash_run, even if you know a host/IP — that bypasses broker-resolved credentials, ' +
+  'the allow-list, and the audit trail, and has caused real incidents before. If a machine you need isn\'t in ' +
+  '`ssh_list_machines`, tell the user it needs to be registered in Connect → Machines rather than working around it.\n';

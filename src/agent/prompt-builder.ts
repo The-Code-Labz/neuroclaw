@@ -1,7 +1,7 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from 'openai/resources';
 import type Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'crypto';
-import { RESEARCH_DISCIPLINE, buildImageGenDiscipline, buildNotebookDiscipline } from './prompt-fragments';
+import { RESEARCH_DISCIPLINE, buildImageGenDiscipline, buildNotebookDiscipline, SSH_DISCIPLINE } from './prompt-fragments';
 import {
   getAllAgents,
   getAgentById,
@@ -502,6 +502,7 @@ export async function buildPromptTiers(
       }
     } catch { /* ignore malformed JSON */ }
   }
+  if (agentRecord?.ssh_enabled) stable += SSH_DISCIPLINE;
 
   // ── CONTEXT TIER ────────────────────────────────────────────────────────────
   const context: string[] = [];

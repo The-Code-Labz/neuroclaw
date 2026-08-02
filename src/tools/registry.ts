@@ -5288,6 +5288,31 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'codingenv_file_delete', description: 'Delete a file or directory (recursive) from a Forge project. Returns { ok, deleted }.', schema: S.codingenvFileDeleteSchema, shape: S.codingenvFileDeleteShape, gate: gateCodingEnv, handler: cenvHandleFileDelete },
 
   {
+    name:        'ssh_list_machines',
+    description: 'List the registered remote machines you can reach with ssh_run/ssh_upload/ssh_download (Connect → Machines tab). Call this FIRST — before ever hand-rolling a raw `ssh`/`scp` command via bash_run — to discover what\'s actually available and its name to reference. No secrets are returned, just name/host/tags/sensitivity. Returns { ok, machines: [{ name, host, port, username, sensitivity, tags, disabled }] }, filtered to machines you are allow-listed on.',
+    schema:  S.sshListMachinesSchema,
+    shape:   S.sshListMachinesShape,
+    gate:    gateSsh,
+    handler: async (_args: Record<string, never>, ctx: ToolContext) => {
+      const { listSshMachines } = await import('../db');
+      const all = listSshMachines();
+      const machines = all
+        .filter((m) => {
+          if (m.disabled) return false;
+          let allowed: string[] = [];
+          try { allowed = JSON.parse(m.allowed_agents || '[]'); } catch { allowed = []; }
+          return !!ctx.agentId && allowed.includes(ctx.agentId);
+        })
+        .map((m) => ({
+          name: m.name, host: m.host, port: m.port, username: m.username,
+          sensitivity: m.sensitivity,
+          tags: (() => { try { return JSON.parse(m.tags || '[]'); } catch { return []; } })(),
+          disabled: !!m.disabled,
+        }));
+      return { ok: true, machines };
+    },
+  },
+  {
     name:        'ssh_run',
     description: 'Run a shell command on a registered remote machine over SSH. The machine (host, user, and its broker-stored key/password) is configured in the Connect → Machines tab; you reference it by name. Credentials are resolved server-side via the broker — you never see the key. Returns { ok, machine, exitCode, stdout, stderr }.',
     schema:  S.sshRunSchema,

@@ -757,6 +757,9 @@ export const notebookIngestStatusShape = {
 export const notebookIngestStatusSchema = z.object(notebookIngestStatusShape);
 
 // ── SSH machine connections (spec: ssh-machine-connections) ────────────────
+export const sshListMachinesShape = {};
+export const sshListMachinesSchema = z.object(sshListMachinesShape);
+
 export const sshRunShape = {
   machine: z.string().describe('Registered machine name or id (from the Connect → Machines tab).'),
   command: z.string().describe('Shell command to run on the remote host.'),
