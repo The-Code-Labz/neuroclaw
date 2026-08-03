@@ -36,6 +36,7 @@ import { getAttachment, parseAttachment, registerAttachment, loadAttachmentFromD
 import {
   chunkAndEmbedDocument, retrieveNotebookCandidates, rerankHits, ragCosineScore, type DocSearchHit,
   RAG_CANDIDATE_MINSCORE, RAG_RERANK_CANDIDATE_COUNT, RAG_OUTPUT_MINSCORE, RAG_RERANK_MINSCORE,
+  deleteDocChunks,
 } from './doc-rag';
 import { rerankEnabled } from './reranker';
 import { bgChatCompletion } from '../agent/openai-client';
@@ -253,9 +254,27 @@ export async function deleteNotebook(notebookId: string): Promise<Result<{ id: s
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
     if (!notebookId) return { ok: false, error: 'notebook_id required' };
     const sb = getSupabase();
-    await sb.from(SRC_TABLE).delete().eq('notebook_id', notebookId);   // membership only
+
+    // Capture attachment IDs before deleting membership rows so we can garbage
+    // collect any attachments that become unreferenced.
+    const { data: srcRows } = await sb
+      .from(SRC_TABLE)
+      .select('attachment_id')
+      .eq('notebook_id', notebookId);
+    const attachmentIds = [...new Set((srcRows ?? []).map((r: any) => r.attachment_id).filter(Boolean))];
+
+    await sb.from(SRC_TABLE).delete().eq('notebook_id', notebookId);
     const { error } = await sb.from(NB_TABLE).delete().eq('id', notebookId);
     if (error) return { ok: false, error: error.message };
+
+    // Best-effort cleanup: drop chunks for attachments no longer referenced by
+    // any notebook. Single-doc session attachments are handled separately.
+    for (const attachmentId of attachmentIds) {
+      if (!(await isAttachmentReferenced(attachmentId))) {
+        await deleteDocChunks(attachmentId);
+      }
+    }
+
     logHive('kb_ingested', `notebook: deleted ${notebookId}`, undefined, { notebookId });
     return { ok: true, data: { id: notebookId } };
   } catch (err) {
@@ -264,9 +283,9 @@ export async function deleteNotebook(notebookId: string): Promise<Result<{ id: s
 }
 
 /**
- * Remove a source from a notebook. Like deleteNotebook, doc_chunks are NOT
- * deleted — other notebooks or single-doc RAG may still reference the same
- * attachment. The attachment registry record is also left alone.
+ * Remove a source from a notebook. Also deletes the underlying doc_chunks if
+ * the attachment is no longer referenced by any notebook (single-doc session
+ * attachments are handled separately by clearSessionAttachments).
  */
 export async function deleteNotebookSource(input: {
   notebookId: string;
@@ -289,12 +308,84 @@ export async function deleteNotebookSource(input: {
     // Bump notebook updated_at so list ordering reflects the change.
     await sb.from(NB_TABLE).update({ updated_at: new Date().toISOString() }).eq('id', notebookId);
 
+    // Best-effort chunk cleanup if the attachment is now unreferenced.
+    if (!(await isAttachmentReferenced(attachmentId))) {
+      await deleteDocChunks(attachmentId);
+    }
+
     logHive('kb_ingested', `notebook: removed source ${attachmentId} from ${notebookId}`, undefined,
             { notebookId, attachmentId });
     return { ok: true, data: { notebook_id: notebookId, attachment_id: attachmentId } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** Best-effort check whether any notebook still references an attachment. */
+async function isAttachmentReferenced(attachmentId: string): Promise<boolean> {
+  try {
+    const { count, error } = await getSupabase()
+      .from(SRC_TABLE)
+      .select('*', { count: 'exact', head: true })
+      .eq('attachment_id', attachmentId);
+    if (error) {
+      logger.warn('doc-notebooks: isAttachmentReferenced query failed', { attachmentId, error: error.message });
+      return true; // fail-safe: assume referenced so we don't delete
+    }
+    return (count ?? 0) > 0;
+  } catch (err) {
+    logger.warn('doc-notebooks: isAttachmentReferenced error', { attachmentId, error: err instanceof Error ? err.message : String(err) });
+    return true;
+  }
+}
+
+/**
+ * Garbage-collect doc_chunks rows whose attachment is no longer referenced by
+ * any notebook. Safe to run manually; always returns counts without failing.
+ */
+export async function garbageCollectNotebookChunks(): Promise<{
+  scanned: number;
+  deleted: number;
+  errors: number;
+  attachmentIds: string[];
+}> {
+  const result = { scanned: 0, deleted: 0, errors: 0, attachmentIds: [] as string[] };
+  try {
+    if (!docNotebooksEnabled()) return result;
+    const sb = getSupabase();
+
+    // All distinct attachment_ids currently in doc_chunks.
+    const { data: chunkRows, error: listErr } = await sb
+      .from('doc_chunks')
+      .select('attachment_id');
+    if (listErr) {
+      logger.warn('doc-notebooks: gc list chunks failed', { error: listErr.message });
+      return result;
+    }
+    const allAttachmentIds = [...new Set((chunkRows ?? []).map((r: any) => r.attachment_id).filter(Boolean))];
+    result.scanned = allAttachmentIds.length;
+
+    for (const attachmentId of allAttachmentIds) {
+      try {
+        if (!(await isAttachmentReferenced(attachmentId))) {
+          const { error: delErr } = await sb.from('doc_chunks').delete().eq('attachment_id', attachmentId);
+          if (delErr) {
+            result.errors++;
+            logger.warn('doc-notebooks: gc delete failed', { attachmentId, error: delErr.message });
+          } else {
+            result.deleted++;
+            result.attachmentIds.push(attachmentId);
+          }
+        }
+      } catch (err) {
+        result.errors++;
+        logger.warn('doc-notebooks: gc per-attachment error', { attachmentId, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  } catch (err) {
+    logger.warn('doc-notebooks: garbageCollectNotebookChunks error', { error: err instanceof Error ? err.message : String(err) });
+  }
+  return result;
 }
 
 /** Best-effort check whether this notebook already has a source with the same
@@ -489,7 +580,10 @@ export async function addNotebookSource(input: {
       // attachment_id path — verify ownership (protects the ephemeral upload).
       const rec = getAttachment(raw);
       if (!rec) return { ok: false, error: `no attachment "${raw}" — it may have expired or never existed` };
-      if (input.sessionId && rec.sessionId !== input.sessionId) {
+      // Reject cross-session ephemeral uploads, but allow durable/system sessions
+      // (e.g. dashboard-notebooks) to be shared across notebooks.
+      const DURABLE_SESSIONS = new Set(['dashboard-notebooks']);
+      if (input.sessionId && rec.sessionId !== input.sessionId && !DURABLE_SESSIONS.has(rec.sessionId)) {
         return { ok: false, error: 'attachment belongs to a different session' };
       }
       if (!rec.contentHash) {
@@ -738,7 +832,8 @@ export async function askNotebook(input: {
 
     const system = 'You answer questions strictly from the provided document excerpts. '
       + 'Cite sources inline by their title and excerpt number (e.g. According to "Annual Report 2025" [Excerpt 1], ...). '
-      + 'If the excerpts do not contain the answer, say so plainly. Do not invent facts or sources.';
+      + 'If the excerpts do not contain the answer, say so plainly. Do not invent facts or sources. '
+      + 'Do not include chain-of-thought, reasoning, or <think> tags in your output.';
     const user = `Question: ${question}\n\n${summaryBlock}Excerpts:\n${blocks}`;
 
     const completion = await Promise.race([

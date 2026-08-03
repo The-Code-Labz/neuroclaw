@@ -757,6 +757,10 @@ export const notebookIngestStatusShape = {
 };
 export const notebookIngestStatusSchema = z.object(notebookIngestStatusShape);
 
+// Manual garbage collector: removes orphan doc_chunks not referenced by any notebook.
+export const notebookGarbageCollectShape = {} as const;
+export const notebookGarbageCollectSchema = z.object(notebookGarbageCollectShape);
+
 // ── Notebook eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul) ───────
 export const notebookEvalCreateSetShape = {
   notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),

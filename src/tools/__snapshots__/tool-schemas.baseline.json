@@ -2977,6 +2977,12 @@
     ],
     "additionalProperties": false
   },
+  "nb_garbage_collect": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
   "nb_list": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -3278,6 +3284,12 @@
     ],
     "additionalProperties": false
   },
+  "notebook_garbage_collect": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
   "notebook_ingest_status": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -3411,6 +3423,12 @@
     "required": [
       "notebook_id"
     ],
+    "additionalProperties": false
+  },
+  "notebooklm_garbage_collect": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
     "additionalProperties": false
   },
   "notebooklm_list": {

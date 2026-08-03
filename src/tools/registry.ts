@@ -412,6 +412,11 @@ async function nbAsk(args: { notebook_id?: string; question: string; top_k?: num
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
   return askNotebook({ notebookId: nbId, question: args.question, topK: args.top_k, minSourceScore: args.min_source_score });
 }
+async function nbGarbageCollect(_args: unknown, _ctx: ToolContext) {
+  const { garbageCollectNotebookChunks } = await import('../system/doc-notebooks');
+  const r = await garbageCollectNotebookChunks();
+  return { ok: true, scanned: r.scanned, deleted: r.deleted, errors: r.errors, attachment_ids: r.attachmentIds };
+}
 
 async function nbEvalCreateSet(args: { notebook_id?: string; name: string }, ctx: ToolContext) {
   const { createNotebookEvalSet, resolveNotebookId } = await import('../system/doc-notebooks');
@@ -5291,13 +5296,14 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_list', description: 'List all notebooks with their source counts. Returns { ok, notebooks }.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
   { name: 'notebook_use', description: 'Set the active notebook for this conversation so later notebook tools can omit notebook_id. Returns { ok, notebook }.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
   { name: 'notebook_update', description: 'Update a notebook title and/or description. Returns { ok, notebook }.', schema: S.notebookUpdateSchema, shape: S.notebookUpdateShape, gate: gateNotebooks, handler: nbUpdate },
-  { name: 'notebook_delete', description: 'Permanently delete a notebook and its source list. The underlying attachments and indexed chunks are NOT deleted (no-data-loss design). Returns { ok, notebook_id }.',
+  { name: 'notebook_delete', description: 'Permanently delete a notebook and its source list. Any attachment that is no longer referenced by another notebook will also have its indexed chunks removed. Returns { ok, notebook_id }.',
     schema: S.notebookDeleteSchema, shape: S.notebookDeleteShape, gate: gateNotebooks, handler: nbDelete },
   { name: 'notebook_status', description: 'Show the active notebook for this conversation. Returns { ok, active }.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
   { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled or force_async is true it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
-  { name: 'notebook_delete_source', description: 'Remove a source from a notebook. The attachment and its indexed chunks remain intact for other notebooks / single-doc RAG; only the membership is removed. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
+  { name: 'notebook_delete_source', description: 'Remove a source from a notebook. If the attachment is no longer referenced by any notebook, its indexed chunks are also deleted. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  { name: 'notebook_garbage_collect', description: 'Remove doc_chunks rows that are not referenced by any notebook source. Useful for cleaning up leftovers from source removals or failed ingests. Returns { ok, scanned, deleted, errors, attachment_ids }.', schema: S.notebookGarbageCollectSchema, shape: S.notebookGarbageCollectShape, gate: gateNotebooks, handler: nbGarbageCollect },
   { name: 'notebook_ingest_status', description: 'Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id.', schema: S.notebookIngestStatusSchema, shape: S.notebookIngestStatusShape, gate: gateNotebooks, handler: nbIngestStatus },
   // Eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul)
   { name: 'notebook_eval_create_set', description: 'Create an evaluation question set for a notebook. Returns { ok, eval_set }.', schema: S.notebookEvalCreateSetSchema, shape: S.notebookEvalCreateSetShape, gate: gateNotebooks, handler: nbEvalCreateSet },
@@ -5318,6 +5324,7 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebooklm_source_list', description: 'Alias of notebook_source_list.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'notebooklm_source_delete', description: 'Alias of notebook_delete_source.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebooklm_ask', description: 'Alias of notebook_ask.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  { name: 'notebooklm_garbage_collect', description: 'Alias of notebook_garbage_collect.', schema: S.notebookGarbageCollectSchema, shape: S.notebookGarbageCollectShape, gate: gateNotebooks, handler: nbGarbageCollect },
   // Short nb_* aliases for ergonomic agent use (Fix 19).
   { name: 'nb_create', description: 'Alias of notebook_create.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
   { name: 'nb_list', description: 'Alias of notebook_list.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
@@ -5329,6 +5336,7 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'nb_source_list', description: 'Alias of notebook_source_list.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'nb_delete_source', description: 'Alias of notebook_delete_source.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'nb_ask', description: 'Alias of notebook_ask.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  { name: 'nb_garbage_collect', description: 'Alias of notebook_garbage_collect.', schema: S.notebookGarbageCollectSchema, shape: S.notebookGarbageCollectShape, gate: gateNotebooks, handler: nbGarbageCollect },
 
   // ── Coding Environment (Forge sandbox) — isolated per-project dev boxes ──
   // Each project is its own Docker container (any runtime, persistent tmux

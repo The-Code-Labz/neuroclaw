@@ -154,9 +154,9 @@ AS $$
     chunk_index,
     max(content) AS content,
     max(token_count) AS token_count,
-    coalesce(max(vscore), 0) AS vec_score,
     (coalesce(1.0 / (60 + min(vrank)), 0) + coalesce(1.0 / (60 + min(trank)), 0))::numeric AS score,
-    max(metadata) AS metadata
+    coalesce(max(vscore), 0) AS vec_score,
+    (array_agg(metadata) FILTER (WHERE metadata IS NOT NULL))[1] AS metadata
   FROM combined
   GROUP BY attachment_id, chunk_index
   ORDER BY score DESC
@@ -225,9 +225,9 @@ AS $$
     chunk_index,
     max(content) AS content,
     max(token_count) AS token_count,
-    coalesce(max(vscore), 0) AS vec_score,
     (coalesce(1.0 / (60 + min(vrank)), 0) + coalesce(1.0 / (60 + min(trank)), 0))::numeric AS score,
-    max(metadata) AS metadata
+    coalesce(max(vscore), 0) AS vec_score,
+    (array_agg(metadata) FILTER (WHERE metadata IS NOT NULL))[1] AS metadata
   FROM combined
   GROUP BY attachment_id, chunk_index
   ORDER BY score DESC
