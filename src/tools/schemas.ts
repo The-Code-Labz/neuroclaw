@@ -1162,7 +1162,7 @@ export const codingenvListRuntimesSchema = z.object(codingenvListRuntimesShape);
 
 export const codingenvCreateProjectShape = {
   name:    z.string().describe('Project name (also the workspace folder name).'),
-  runtime: z.string().optional().describe("Runtime image key, e.g. 'node:22' (default), 'node:20', 'bun', 'python:3.12', 'python:3.11', 'ubuntu'. Call codingenv_list_runtimes for the current list."),
+  runtime: z.string().optional().describe("Exact runtime image key (default 'node:22') — must match one of: 'node:22', 'node:20', 'bun', 'python:3.12', 'python:3.11', 'go:1.23', 'rust:1.82', 'java:21', 'dotnet:8', 'ruby:3.3', 'php:8.3', 'ubuntu'. Bare aliases like 'python' or 'go' are rejected (400) — call codingenv_list_runtimes for the current authoritative list."),
   team_id: z.number().int().optional().describe('Team id to create the project under. Defaults to the configured default team.'),
 };
 export const codingenvCreateProjectSchema = z.object(codingenvCreateProjectShape);
@@ -1174,7 +1174,7 @@ export const codingenvProjectIdSchema = z.object(codingenvProjectIdShape);
 
 export const codingenvContainerStartShape = {
   project_id: z.number().int().describe('The Forge project id.'),
-  runtime:    z.string().optional().describe('Runtime image key to start the container with (default node:22).'),
+  runtime:    z.string().optional().describe("Exact runtime image key to start the container with (default 'node:22'). Same valid set as codingenv_create_project — call codingenv_list_runtimes for the current list."),
 };
 export const codingenvContainerStartSchema = z.object(codingenvContainerStartShape);
 

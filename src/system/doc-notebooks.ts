@@ -427,21 +427,23 @@ function reuseGlobalAttachment(contentHash: string): string | null {
 }
 
 /** Best-effort parse of total page count from docuflow stats string and/or raw PDF bytes. */
-function extractPageCount(source: { stats?: string | null; base64?: string | null; mime?: string | null }): number | undefined {
-  // 1) Try docuflow stats first.
+function extractPageCount(source: { stats?: string | object | null; base64?: string | null; mime?: string | null }): number | undefined {
+  // 1) Try docuflow stats first (stringified JSON or plain string).
   const stats = source.stats;
   if (stats) {
+    const statsText = typeof stats === 'string' ? stats : JSON.stringify(stats);
     const patterns = [
+      /"pages_total"\s*:\s*(\d+)/,
+      /"pages"\s*:\s*(\d+)/,
+      /"page_count"\s*:\s*(\d+)/,
       /pages?[\s]*[:=][\s]*(\d+)/i,
       /^(\d+)[\s]*pages?$/im,
       /page count[\s]*[:=][\s]*(\d+)/i,
-      /"pages"\s*:\s*(\d+)/,
-      /"page_count"\s*:\s*(\d+)/,
       /Page\s+\d+\s+of\s+(\d+)/i,
       /(\d+)\s*pp\.?/i,
     ];
     for (const re of patterns) {
-      const m = re.exec(stats);
+      const m = re.exec(statsText);
       if (m) {
         const n = parseInt(m[1], 10);
         if (!Number.isNaN(n) && n > 0) return n;
@@ -486,6 +488,7 @@ async function generateSourceSummary(attachmentId: string, markdown: string): Pr
     if (!summary) return null;
     // Strip reasoning tags that some models emit (e.g. <think>...</think>).
     summary = summary.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    summary = summary.replace(/<reasoning>[\s\S]*?<\/reasoning>/g, '').trim();
     if (!summary) return null;
     return summary;
   } catch (err) {
@@ -785,21 +788,28 @@ export async function askNotebook(input: {
       return { ok: true, answer: 'No relevant passages were found in this notebook for that question.', citations: [], retrieved_chunks: 0, dropped_sources: droppedSources };
     }
 
-    // 4) Source deduplication by content hash: keep only the best hit per identical source.
-    const seenHash = new Map<string, DocSearchHit>();
-    const deduped: DocSearchHit[] = [];
+    // 4) Source deduplication by content hash: if the same content appears under
+    //    multiple attachment_ids (e.g. PDF + markdown of the same book), keep the
+    //    best-scoring attachment_id as the representative and drop the other source
+    //    entirely. Do NOT collapse hits within a source — we need multiple chunks.
+    const bestByHash = new Map<string, { attachmentId: string; score: number }>();
+    const representativeIds = new Set<string>();
     for (const h of hitsToCap) {
       const hash = hashById.get(h.attachmentId);
-      if (!hash) { deduped.push(h); continue; }
-      const existing = seenHash.get(hash);
-      if (!existing) { seenHash.set(hash, h); deduped.push(h); continue; }
-      // Replace if this hit scores better than the kept representative.
-      if (ragCosineScore(h) > ragCosineScore(existing)) {
-        seenHash.set(hash, h);
-        const idx = deduped.indexOf(existing);
-        if (idx >= 0) deduped[idx] = h;
+      if (!hash) { representativeIds.add(h.attachmentId); continue; }
+      const existing = bestByHash.get(hash);
+      const score = ragCosineScore(h);
+      if (!existing || score > existing.score) {
+        bestByHash.set(hash, { attachmentId: h.attachmentId, score });
       }
     }
+    for (const h of hitsToCap) {
+      const hash = hashById.get(h.attachmentId);
+      if (!hash) { /* already counted above */ continue; }
+      const best = bestByHash.get(hash);
+      if (best && best.attachmentId === h.attachmentId) representativeIds.add(h.attachmentId);
+    }
+    const deduped = hitsToCap.filter(h => representativeIds.has(h.attachmentId));
 
     // 5) Adaptive per-source cap → truncate to topK.
     const sourceCount = new Set(deduped.map(h => h.attachmentId)).size;
@@ -843,7 +853,10 @@ export async function askNotebook(input: {
       ),
       new Promise<never>((_, rej) => setTimeout(() => rej(new Error('notebook_ask synthesis timed out')), ASK_TIMEOUT_MS)),
     ]);
-    const answer = completion.choices?.[0]?.message?.content?.trim() || '(no answer generated)';
+    let answer = completion.choices?.[0]?.message?.content?.trim() || '(no answer generated)';
+    // Some background models emit chain-of-thought even when instructed not to.
+    answer = answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+    answer = answer.replace(/<reasoning>[\s\S]*?<\/reasoning>/g, '').trim();
 
     // 7) Citation summary — chunks used per source with indices, score range, section/pages.
     const bySource = new Map<string, { count: number; indices: number[]; scores: number[]; section?: string; pages?: string }>();

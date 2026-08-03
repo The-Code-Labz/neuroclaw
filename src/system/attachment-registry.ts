@@ -87,15 +87,26 @@ const RAG_INLINE_TOKEN_THRESHOLD = parseInt(
 // Docuflow REST API URL — used in the system context block for large files.
 const DOCUFLOW_API_URL = process.env.DOCUFLOW_API_URL ?? 'https://docuflow-api.neurolearninglabs.com';
 
-/** Best-effort parse of total page count from docuflow stats string. */
+/** DocuFlow returns stats as either a string or a JSON object. Normalize to a
+ *  searchable string so downstream regex/page extraction works either way. */
+function normalizeDocuflowStats(stats: unknown): string {
+  if (stats == null) return '';
+  if (typeof stats === 'string') return stats;
+  try { return JSON.stringify(stats); } catch { return String(stats); }
+}
+
+/** Best-effort parse of total page count from docuflow stats string/object. */
 function extractPageCountFromStats(stats: string | null | undefined): number | undefined {
   if (!stats) return undefined;
   const patterns = [
+    /"pages_total"\s*:\s*(\d+)/,
+    /"pages"\s*:\s*(\d+)/,
+    /"page_count"\s*:\s*(\d+)/,
     /pages?[:\s]+(\d+)/i,
     /(\d+)\s+pages?/i,
     /page count[:\s]+(\d+)/i,
-    /"pages":\s*(\d+)/,
-    /"page_count":\s*(\d+)/,
+    /Page\s+\d+\s+of\s+(\d+)/i,
+    /(\d+)\s*pp\.?/i,
   ];
   for (const re of patterns) {
     const m = re.exec(stats);
@@ -526,7 +537,7 @@ async function parseViaBucket(rec: AttachmentRecord): Promise<'ok' | 'error' | '
       rec.parsedContent = {
         title:    parsed.title    || rec.name,
         markdown: parsed.markdown ?? '',
-        stats:    parsed.stats    ?? '',
+        stats:    normalizeDocuflowStats(parsed.stats),
         parsedAt: Date.now(),
       };
       try {
@@ -659,7 +670,7 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
     rec.parsedContent = {
       title:    json.title    ?? rec.name,
       markdown: json.markdown ?? '',
-      stats:    json.stats    ?? '',
+      stats:    normalizeDocuflowStats(json.stats),
       parsedAt: Date.now(),
     };
     // Persist the parse so a re-fed document (carryover / post-restart) reuses

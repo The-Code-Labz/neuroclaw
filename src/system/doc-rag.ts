@@ -264,16 +264,26 @@ export async function chunkAndEmbedDocument(input: {
     const chunkVersion = useV3 ? 3 : (useV2 ? 2 : 1);
     if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
 
-    // Idempotency guard: skip only when the COMPLETE set is already present.
+    // Idempotency guard: skip only when the COMPLETE set is already present AND
+    // the chunk version matches the current chunker config. A version mismatch
+    // means metadata (e.g. page numbers) may be missing from existing rows.
     const { count: existingCount, error: countErr } = await sb
       .from(DOC_TABLE)
       .select('id', { count: 'exact', head: true })
       .eq('attachment_id', input.attachmentId);
-    if (!countErr && (existingCount ?? 0) === chunks.length) {
+    const { data: existingSample } = await sb
+      .from(DOC_TABLE)
+      .select('chunk_version')
+      .eq('attachment_id', input.attachmentId)
+      .order('chunk_index', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    const existingVersion = (existingSample as { chunk_version?: number } | null)?.chunk_version ?? 0;
+    if (!countErr && (existingCount ?? 0) === chunks.length && existingVersion === chunkVersion) {
       return { ok: true, chunks: chunks.length, embedded: 0, skipped: true };
     }
 
-    // Mismatched count = previous partial embed or chunker config changed.
+    // Mismatched count/version = previous partial embed or chunker config changed.
     if (!countErr && (existingCount ?? 0) > 0) {
       const { error: delErr } = await sb.from(DOC_TABLE).delete().eq('attachment_id', input.attachmentId);
       if (delErr) logger.warn('doc-rag: failed to clear partial embed rows', { attachmentId: input.attachmentId, error: delErr.message });

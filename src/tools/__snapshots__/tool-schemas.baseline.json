@@ -524,7 +524,7 @@
         "description": "The Forge project id."
       },
       "runtime": {
-        "description": "Runtime image key to start the container with (default node:22).",
+        "description": "Exact runtime image key to start the container with (default 'node:22'). Same valid set as codingenv_create_project — call codingenv_list_runtimes for the current list.",
         "type": "string"
       }
     },
@@ -574,7 +574,7 @@
         "description": "Project name (also the workspace folder name)."
       },
       "runtime": {
-        "description": "Runtime image key, e.g. 'node:22' (default), 'node:20', 'bun', 'python:3.12', 'python:3.11', 'ubuntu'. Call codingenv_list_runtimes for the current list.",
+        "description": "Exact runtime image key (default 'node:22') — must match one of: 'node:22', 'node:20', 'bun', 'python:3.12', 'python:3.11', 'go:1.23', 'rust:1.82', 'java:21', 'dotnet:8', 'ruby:3.3', 'php:8.3', 'ubuntu'. Bare aliases like 'python' or 'go' are rejected (400) — call codingenv_list_runtimes for the current authoritative list.",
         "type": "string"
       },
       "team_id": {

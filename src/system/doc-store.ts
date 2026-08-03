@@ -26,6 +26,14 @@ export const RAW_TTL_MS = parseInt(
 // DocuFlow REST base (URL-based parse route — smoke-tested 2026-07-05).
 const DOCUFLOW_API_URL = process.env.DOCUFLOW_API_URL ?? 'https://docuflow-api.neurolearninglabs.com';
 
+/** DocuFlow returns stats as either a string or a JSON object. Normalize to a
+ *  searchable string so downstream regex/page extraction works either way. */
+function normalizeDocuflowStats(stats: unknown): string {
+  if (stats == null) return '';
+  if (typeof stats === 'string') return stats;
+  try { return JSON.stringify(stats); } catch { return String(stats); }
+}
+
 // Capped total budget for inline parse retries. Parse blocks stream-open, so we
 // never spend more than this on the hot path — on exhaustion the caller marks
 // parse_status='failed' and enqueues a background re-parse for the next turn.
@@ -168,7 +176,7 @@ export async function parseDocViaUrl(signedUrl: string, opts?: { title?: string;
           ok:       true,
           title:    json.title    ?? '',
           markdown: json.markdown ?? '',
-          stats:    json.stats    ?? '',
+          stats:    normalizeDocuflowStats(json.stats),
         };
       }
 
