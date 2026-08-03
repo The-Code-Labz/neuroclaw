@@ -3,8 +3,121 @@
 **Date:** 2026-08-03
 **Author:** Oracle
 **Reviewer (gate):** Nightwing (OpSec lead — owns the remediation track, ticket `c226f1f8`)
-**Status:** DRAFT — awaiting Wing's approval before build
-**Grounded against:** `main @ 7c1043ee`
+**Status:** APPROVED-WITH-CHANGES by Nightwing 2026-08-03 — cleared to build once §0 is honoured
+**Grounded against:** `main @ 7c1043ee` / spec committed `803e5655`
+
+---
+
+## §0 — BINDING MANDATE (Nightwing gate, 2026-08-03)
+
+**This section overrides the body wherever they disagree.** Verdict: APPROVE-WITH-CHANGES.
+Four blocking amendments (C1–C4) + rulings + two additions.
+
+### C1 — BLOCKING: §2 F5 is FALSE for the three most dangerous functions
+`resolveNotebookId` is **not** called by every handler. The destroy/mutate-class handlers take
+`args.notebook_id` **raw**:
+
+| Handler | Line | Path |
+|---|---|---|
+| `nbUpdate` → `updateNotebook` | `registry.ts:302` | `{ notebookId: args.notebook_id }` — no resolver |
+| `nbDelete` → `deleteNotebook` | `registry.ts:308` | `deleteNotebook(args.notebook_id)` — no resolver |
+| `nbGet` → `getNotebook` | `registry.ts:295`, `:317` | `getNotebook(args.notebook_id)` — no resolver |
+| `listNotebooks` | `registry.ts:289` | no args at all |
+
+Only `325 / 395 / 403 / 411 / 423` use the resolver.
+
+**Consequence:** implementing D2 literally (authorize *in the resolver*) covers
+`deleteNotebookSource` but **silently misses `deleteNotebook` and `updateNotebook`** — the two
+worst holes in P0-B. The fix would ship, pass its own tests, and leave unauthenticated delete live.
+
+**REQUIRED:** enforcement lives **inside the lib functions** in `doc-notebooks.ts`
+(`getNotebook`, `listNotebooks`, `updateNotebook`, `deleteNotebook`, `deleteNotebookSource`,
+`askNotebook`). The authorizing resolver is the *ergonomic front door*, **not** the security
+boundary. Restate D2 as: *resolver authorizes for handlers that use it; every lib mutator
+independently authorizes its own `notebookId`.*
+**Also explicitly in scope:** `routes.ts:2880` and `:2892` call `deleteNotebook` /
+`deleteNotebookSource` **directly**, bypassing the tool layer. Lib-layer enforcement covers them
+for free; resolver-layer enforcement does not.
+
+### C2 — BLOCKING: D3 is simultaneously a tightening AND a widening; the fail-open is load-bearing
+`doc-notebooks.ts:588` has the `DURABLE_SESSIONS` carve-out. The three registry guards
+(`registry.ts:5180/:5225/:5268`) **do not**. Live data: every durable/pinned document on this box
+is owned by `dashboard-notebooks` (3 attachments, 2 pinned).
+
+Truth table for Akeno-reads-a-textbook-tomorrow, **today**:
+- real sessionId → `≠ 'dashboard-notebooks'` → **DENIED** at all three registry tools
+- absent sessionId → guard short-circuits → **ADMITTED**
+
+⇒ **The primary use case currently works *only* through the fail-open** (or through
+`notebook_ask`'s total absence of a check). **The vulnerability is load-bearing.**
+
+**REQUIRED:**
+1. A bare fail-closed flip **without** the operator carve-out at `5180/5225/5268` removes the last
+   working path and breaks Akeno completely. The carve-out ships in the *same commit*.
+2. D3 must be documented as **both** a tightening (absent → deny) **and** a widening
+   (cross-session durable → allow). The widening gets its own test and its own review line.
+3. **D6.2 is insufficient** — extend it beyond `notebook_ask` to `search_document`,
+   `get_attachment`, `get_attachment_parsed` against a `dashboard-notebooks`-owned attachment
+   with a real agent sessionId. This **must fail against `803e5655`** (second proof-of-P0).
+
+### C3 — BLOCKING: the principal is caller-asserted and spoofable
+`mcp-route.ts:44-47` — `sessionId` comes from the `x-neuroclaw-session-id` header / query param,
+authenticated only by `DASHBOARD_TOKEN`. Any token holder can assert
+`x-neuroclaw-session-id: dashboard-notebooks` and **become the operator principal**.
+
+Moot under `single` (everyone is the operator by design; the control bought is against *accidental*
+cross-session reach and unattributed deletes — which it does deliver). But `strict` mode as written
+would be **isolation theatre**.
+
+**REQUIRED — add to §6 Non-goals verbatim:** *"`strict` mode partitions by a caller-asserted session
+header and is NOT an authentication boundary. It must not be used for multi-tenant isolation until
+sessionId is server-derived/signed rather than client-supplied."* Track as successor ticket.
+
+### C4 — Q5 ANSWERED: three legitimate absent-`sessionId` callers exist
+1. **MCP clients that omit the header** — `http-mcp.ts:106/:116` → `ctx = {}`. The header is
+   *documented as optional* (`mcp-route.ts:36-37`). Live, supported path.
+2. **The notebook ingest worker** — `db.ts:1309` `session_id TEXT` nullable; `registry.ts:330/344/352`
+   enqueue `ctx.sessionId ?? null`; `notebook-ingest-worker.ts:64` replays it into `addNotebookSource`.
+   Board is currently clean (2 jobs, 0 null) but schema+enqueue permit null ⇒ fail-closed converts this
+   into a **deferred failure that dies later, in a worker, unwatched**.
+3. `claude-sdk.ts:77` — `sessionId: opts.sessionId ?? null`.
+
+**REQUIRED:** D3 must **not** bare-deny on absent sessionId. Absent-session callers resolve to the
+**explicit operator principal** under `single` (deny only under `strict`). The ingest worker stamps an
+explicit operator principal **at enqueue time** rather than persisting `null` — *"a null in a durable
+queue is a landmine with a delay fuse."* Add D6 case: *ingest job with `session_id IS NULL` replays
+successfully.*
+
+### Rulings on the open questions
+- **Q1 — CONFIRMED.** Single implicit operator principal is the correct reading of the
+  principal-owned ruling: `dashboard-notebooks` is a *role*, not a session, and F4 shows the codebase
+  already knew that. Subject to C3's honesty clause.
+- **Q2 — Filter `listNotebooks` by principal.** No-op under `single`, so `strict` needs no second
+  change. Take the principal as an **explicit parameter**, not ambient context, so the REST caller
+  (`routes.ts:2864`) must state its principal out loud. **Delete the now-false comment** at
+  `doc-notebooks.ts:172` (*"GLOBAL list … session not a filter"*) — stale comments are how we got F7.
+- **Q3 — DROP the M4 volume guard.** It doesn't exist in code, so "retain" would mean "build new."
+  A rate limit on deletes is a poor substitute for an ACL; D5's audit delivers the attribution that
+  actually mattered. Backlog it.
+- **Q4 — SPLIT D3 and ship first, WITH ONE CONDITION.** The D3 hotfix **must carry the operator
+  carve-out from C2 in the same commit**. Sequence: **(1)** `D3 + operator-principal resolver`,
+  **(2)** notebook CRUD authz. *"Do not let #1 land as a bare fail-closed flip — that is an outage
+  with a security changelog entry."*
+- **R2 — Atomic, no deprecated wrapper.** Blast radius is **5 call sites, all in `registry.ts`**
+  (`325, 395, 403, 411, 423`), not 10+. Kill the old signature outright and let `tsc` find stragglers;
+  a wrapper would leave the unauthorized path alive, contradicting R2's own requirement.
+
+### Additions
+- **A1** — Second stale comment, same defect class as F7: `routes.ts:2890-2891` repeats the false
+  *"attachment and its chunks remain intact … only the membership row is deleted."* Fix **both** in the
+  same commit as D4.
+- **A2** — D5 audit must log the **principal source** (header / query param / absent-session default).
+  Given C3, *"who claimed to be the operator and how did they claim it"* is the field that closes a case.
+
+### Post-build gate condition
+Nightwing reviews the built artifact and **requires seeing D6.1 and the extended D6.2 FAIL against
+`803e5655` before passing against the branch** — *"a regression test that never demonstrated the bug
+isn't proof of a fix."*
 
 ---
 
