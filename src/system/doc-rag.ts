@@ -261,7 +261,7 @@ export async function chunkAndEmbedDocument(input: {
     } else {
       chunks = useV2 ? chunkMarkdownV2(md) : chunkMarkdown(md);
     }
-    const chunkVersion = useV3 ? 3 : (useV2 ? 2 : 1);
+    const chunkVersion = useV3 ? 4 : (useV2 ? 2 : 1);
     if (!chunks.length) return { ok: true, chunks: 0, embedded: 0 };
 
     // Idempotency guard: skip only when the COMPLETE set is already present AND

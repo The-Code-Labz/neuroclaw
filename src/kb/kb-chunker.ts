@@ -150,6 +150,10 @@ export function chunkMarkdownV2(md: string, maxChars = 1200, overlapChars = 180)
 }
 
 // ── V3: hierarchical chunking with metadata (spec: 2026-08-02-notebook-rag-7-8-overhaul)
+//
+// Returns structured units instead of plain strings so doc_chunks can carry
+// section headers, page estimates, and normalized position for richer citations
+// and stricter source scoping.
 
 const PAGE_MARKER_RE = /(?:<!--\s*page\s*(\d+)\s*-->|<!-{2,}\s*page\s*(\d+)\s*-{2,}>|^\s*Page\s+(\d+)\s*$)/gim;
 const FORM_FEED_RE = /\f/g;
@@ -159,6 +163,32 @@ function extractHeader(line: string): { level: number; text: string } | null {
   const m = HEADER_RE.exec(line);
   if (!m) return null;
   return { level: m[1].length, text: m[2].trim() };
+}
+
+/** Heuristic: epigraphs/quotations are often rendered by PDF parsers as
+ *  markdown headers, but they end with sentence punctuation and are long.
+ *  Real headers rarely end with a period/exclamation/question mark. */
+function isQuoteHeader(text: string): boolean {
+  const t = text.trim();
+  if (t.length <= 40) return false;
+  return /[.!?]["']?$/.test(t);
+}
+
+/** Split markdown into sections while preserving each section's original
+ *  character offset so page estimation can be accurate. */
+function splitIntoSections(md: string): Array<{ offset: number; text: string }> {
+  const out: Array<{ offset: number; text: string }> = [];
+  const re = /\n(?=#{1,6}\s)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(md)) !== null) {
+    const slice = md.slice(last, m.index).trim();
+    if (slice) out.push({ offset: last, text: slice });
+    last = m.index + 1; // keep the header at the start of the next section
+  }
+  const tail = md.slice(last).trim();
+  if (tail) out.push({ offset: last, text: tail });
+  return out;
 }
 
 /** Pull all explicit page markers out of markdown and map them to character offsets. */
@@ -191,7 +221,8 @@ function pageAtOffset(
     return Math.max(1, Math.min(totalPages, Math.ceil((offset / docLength) * totalPages)));
   }
   let prev = markers[0];
-  if (offset < prev.charOffset) return prev.page;
+  // Content before the first explicit marker is assumed to be on page 1.
+  if (offset < prev.charOffset) return 1;
   for (let i = 1; i < markers.length; i++) {
     const cur = markers[i];
     if (offset >= prev.charOffset && offset < cur.charOffset) {
@@ -213,19 +244,31 @@ export function chunkMarkdownV3(md: string, options: ChunkOptions = {}): ChunkUn
   const markers = extractPageMarkers(text);
   const docLength = text.length;
 
-  // Split on header boundaries first so each section keeps its header lineage.
-  const sections = text.split(/\n(?=#{1,6}\s)/g).map(s => s.trim()).filter(Boolean);
+  const rawSections = splitIntoSections(text);
   const units: ChunkUnit[] = [];
 
   let chunkCounter = 0;
   const totalEstimate = Math.max(1, Math.ceil(text.length / (maxChars * 0.7)));
 
-  for (const section of sections) {
-    const lines = section.split('\n');
+  for (const sec of rawSections) {
+    const lines = sec.text.split('\n');
     const firstLine = lines[0] ?? '';
-    const headerInfo = extractHeader(firstLine);
-    const header = headerInfo ? firstLine : null;
-    const body = header ? section.slice(header.length).trim() : section;
+    const firstInfo = extractHeader(firstLine);
+
+    // Reject quote headers; otherwise keep the header lineage.
+    let headerLine: string | null = null;
+    let headerInfo: { level: number; text: string } | null = null;
+    let body: string;
+    let headerLength = 0;
+
+    if (firstInfo && !isQuoteHeader(firstInfo.text)) {
+      headerInfo = firstInfo;
+      headerLine = firstLine;
+      headerLength = firstLine.length;
+      body = sec.text.slice(firstLine.length).trim();
+    } else {
+      body = sec.text;
+    }
 
     const sentences: string[] = [];
     for (const para of body.split(/\n{2,}/g)) {
@@ -234,15 +277,15 @@ export function chunkMarkdownV3(md: string, options: ChunkOptions = {}): ChunkUn
       for (const s of splitSentences(p)) sentences.push(s);
     }
 
-    if (!sentences.length && header) {
-      const startOffset = text.indexOf(section);
-      const page = pageAtOffset(startOffset, markers, totalPages, docLength);
+    // Header-only section.
+    if (!sentences.length && headerInfo) {
+      const page = pageAtOffset(sec.offset, markers, totalPages, docLength);
       units.push({
-        content: header,
+        content: headerLine!,
         metadata: {
-          headers: headerInfo ? [headerInfo.text] : [],
-          section: headerInfo?.text,
-          level: headerInfo?.level,
+          headers: [headerInfo.text],
+          section: headerInfo.text,
+          level: headerInfo.level,
           page_start: page,
           page_end: page,
           position: chunkCounter / totalEstimate,
@@ -253,22 +296,23 @@ export function chunkMarkdownV3(md: string, options: ChunkOptions = {}): ChunkUn
     }
 
     let cur = '';
+    let curSrcLen = 0;
+    let bodySrcOffset = 0;
+    let chunkBodyStartSrcOffset = 0;
+    const bodyStartOffset = sec.offset + headerLength + (headerLength > 0 ? 1 : 0);
+
     const flush = () => {
       const bodyText = cur.trim();
       if (!bodyText) return;
-      const startOffset = text.indexOf(bodyText);
-      const endOffset = startOffset + bodyText.length;
+      const startOffset = bodyStartOffset + chunkBodyStartSrcOffset;
+      const endOffset = bodyStartOffset + bodySrcOffset;
       const pageStart = pageAtOffset(startOffset, markers, totalPages, docLength);
       const pageEnd = pageAtOffset(endOffset, markers, totalPages, docLength);
-      const headerChain: string[] = [];
-      // In a real pipeline the header chain would be threaded from a section tree;
-      // here we at least preserve the current section header.
-      if (headerInfo) headerChain.push(headerInfo.text);
 
       units.push({
-        content: header ? `${header}\n${bodyText}` : bodyText,
+        content: headerLine ? `${headerLine}\n${bodyText}` : bodyText,
         metadata: {
-          headers: headerChain,
+          headers: headerInfo ? [headerInfo.text] : [],
           section: headerInfo?.text,
           level: headerInfo?.level,
           page_start: pageStart,
@@ -281,21 +325,28 @@ export function chunkMarkdownV3(md: string, options: ChunkOptions = {}): ChunkUn
       if (overlapChars > 0 && bodyText.length > overlapChars) {
         const tail = bodyText.slice(-overlapChars);
         const snap = tail.search(/[.!?]\s+/);
-        cur = (snap >= 0 ? tail.slice(snap + 1) : tail).trim();
+        const overlapText = (snap >= 0 ? tail.slice(snap + 1) : tail).trim();
+        cur = overlapText;
+        const ratio = overlapText.length / bodyText.length;
+        curSrcLen = Math.max(1, Math.round(curSrcLen * ratio));
+        chunkBodyStartSrcOffset = bodySrcOffset - curSrcLen;
       } else {
         cur = '';
+        curSrcLen = 0;
+        chunkBodyStartSrcOffset = bodySrcOffset;
       }
     };
 
     for (const sentence of sentences) {
+      const srcLen = Math.max(1, sentence.length + 1);
       if (sentence.length > maxChars) {
         if (cur.trim()) flush();
         for (let i = 0; i < sentence.length; i += maxChars) {
           const slice = sentence.slice(i, i + maxChars);
-          const startOffset = text.indexOf(slice);
-          const page = pageAtOffset(startOffset, markers, totalPages, docLength);
+          const sliceStartOffset = bodyStartOffset + bodySrcOffset + i;
+          const page = pageAtOffset(sliceStartOffset, markers, totalPages, docLength);
           units.push({
-            content: header ? `${header}\n${slice}` : slice,
+            content: headerLine ? `${headerLine}\n${slice}` : slice,
             metadata: {
               headers: headerInfo ? [headerInfo.text] : [],
               section: headerInfo?.text,
@@ -307,11 +358,17 @@ export function chunkMarkdownV3(md: string, options: ChunkOptions = {}): ChunkUn
           });
           chunkCounter++;
         }
+        bodySrcOffset += srcLen;
         cur = '';
+        curSrcLen = 0;
+        chunkBodyStartSrcOffset = bodySrcOffset;
         continue;
       }
       if (cur && cur.length + sentence.length + 1 > maxChars) flush();
+      if (!cur) chunkBodyStartSrcOffset = bodySrcOffset;
       cur += (cur ? ' ' : '') + sentence;
+      curSrcLen += srcLen;
+      bodySrcOffset += srcLen;
     }
     if (cur.trim()) flush();
   }
