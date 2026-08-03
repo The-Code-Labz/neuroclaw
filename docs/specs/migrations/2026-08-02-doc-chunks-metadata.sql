@@ -11,6 +11,12 @@ ALTER TABLE neuroclaw_kb.doc_chunks
 COMMENT ON COLUMN neuroclaw_kb.doc_chunks.metadata
   IS 'Hierarchical chunk metadata: headers[], section, level, page_start, page_end, position.';
 
+-- Drop existing RPCs so we can change their OUT row types.
+DROP FUNCTION IF EXISTS neuroclaw_kb.doc_chunks_search_notebook_hybrid(vector, text, text, integer, numeric) CASCADE;
+DROP FUNCTION IF EXISTS neuroclaw_kb.doc_chunks_search_hybrid(vector, text, text, text, integer, numeric) CASCADE;
+DROP FUNCTION IF EXISTS neuroclaw_kb.doc_chunks_search_notebook(vector, text, integer, numeric) CASCADE;
+DROP FUNCTION IF EXISTS neuroclaw_kb.doc_chunks_search(vector, text, text, integer, numeric) CASCADE;
+
 -- 2. Update the single-doc cosine-KNN RPC to return metadata.
 CREATE OR REPLACE FUNCTION neuroclaw_kb.doc_chunks_search(
   q_embedding  vector(1536),

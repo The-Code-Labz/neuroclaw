@@ -371,12 +371,31 @@ export async function reembedAttachment(attachmentId: string): Promise<DocEmbedR
     const { md, session } = await markdownForReembed(attachmentId);
     if (!md) return { ok: false, chunks: 0, embedded: 0, error: 'no markdown available to re-embed' };
 
+    // Try to recover total pages from the live registry for V3 page estimation.
+    let totalPages: number | undefined;
+    try {
+      const { getAttachment } = await import('./attachment-registry');
+      const rec = getAttachment(attachmentId);
+      if (rec?.base64 && (rec.mime?.includes('pdf') || rec.base64.startsWith('JVBER'))) {
+        const buf = Buffer.from(rec.base64, 'base64');
+        const tail = buf.slice(Math.max(0, buf.length - 32768)).toString('latin1');
+        const counts: number[] = [];
+        const re = /\/Count\s+(\d+)/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(tail)) !== null) {
+          const n = parseInt(m[1], 10);
+          if (!Number.isNaN(n) && n > 0) counts.push(n);
+        }
+        if (counts.length) totalPages = Math.max(...counts);
+      }
+    } catch { /* ignore */ }
+
     const sb = getSupabase();
     const useV3 = ragChunkV3Enabled();
     let chunks: string[];
     let units: ChunkUnit[] | undefined;
     if (useV3) {
-      units = chunkMarkdownV3(md);
+      units = chunkMarkdownV3(md, { totalPages });
       chunks = units.map(u => u.content);
     } else {
       chunks = chunkMarkdownV2(md);

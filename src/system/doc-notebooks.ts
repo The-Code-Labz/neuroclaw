@@ -335,23 +335,47 @@ function reuseGlobalAttachment(contentHash: string): string | null {
   return row.id;
 }
 
-/** Best-effort parse of total page count from docuflow stats string. */
-function extractPageCountFromStats(stats: string | null | undefined): number | undefined {
-  if (!stats) return undefined;
-  const patterns = [
-    /pages?[:\s]+(\d+)/i,
-    /(\d+)\s+pages?/i,
-    /page count[:\s]+(\d+)/i,
-    /"pages":\s*(\d+)/,
-    /"page_count":\s*(\d+)/,
-  ];
-  for (const re of patterns) {
-    const m = re.exec(stats);
-    if (m) {
-      const n = parseInt(m[1], 10);
-      if (!Number.isNaN(n) && n > 0) return n;
+/** Best-effort parse of total page count from docuflow stats string and/or raw PDF bytes. */
+function extractPageCount(source: { stats?: string | null; base64?: string | null; mime?: string | null }): number | undefined {
+  // 1) Try docuflow stats first.
+  const stats = source.stats;
+  if (stats) {
+    const patterns = [
+      /pages?[\s]*[:=][\s]*(\d+)/i,
+      /^(\d+)[\s]*pages?$/im,
+      /page count[\s]*[:=][\s]*(\d+)/i,
+      /"pages"\s*:\s*(\d+)/,
+      /"page_count"\s*:\s*(\d+)/,
+      /Page\s+\d+\s+of\s+(\d+)/i,
+      /(\d+)\s*pp\.?/i,
+    ];
+    for (const re of patterns) {
+      const m = re.exec(stats);
+      if (m) {
+        const n = parseInt(m[1], 10);
+        if (!Number.isNaN(n) && n > 0) return n;
+      }
     }
   }
+
+  // 2) Fallback: scan the raw PDF trailer for /Count N.
+  const raw = source.base64;
+  if (raw && (source.mime?.includes('pdf') || raw.startsWith('JVBER'))) {
+    try {
+      const buf = Buffer.from(raw, 'base64');
+      const tail = buf.slice(Math.max(0, buf.length - 32768)).toString('latin1');
+      // PDF trailer usually has /Count N before startxref.
+      const counts: number[] = [];
+      const re = /\/Count\s+(\d+)/g;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(tail)) !== null) {
+        const n = parseInt(m[1], 10);
+        if (!Number.isNaN(n) && n > 0) counts.push(n);
+      }
+      if (counts.length) return Math.max(...counts);
+    } catch { /* ignore */ }
+  }
+
   return undefined;
 }
 
@@ -362,12 +386,15 @@ async function generateSourceSummary(attachmentId: string, markdown: string): Pr
   try {
     if (!SUMMARY_ENABLED || !markdown?.trim()) return null;
     const sample = markdown.slice(0, 4000).trim();
-    const system = 'Summarize the following document in one concise paragraph (2-4 sentences). State what it is, its main topic, and what kind of information it contains. Do not use bullet points.';
+    const system = 'Summarize the following document in one concise paragraph (2-4 sentences). State what it is, its main topic, and what kind of information it contains. Do not use bullet points. Do not include reasoning, chain-of-thought, or meta commentary. Output only the summary paragraph.';
     const completion = await bgChatCompletion(
       { model: config.subAgent.minimax.model, messages: [{ role: 'system', content: system }, { role: 'user', content: sample }], max_tokens: 200 },
       { preferMinimax: true, label: 'notebook_source_summary' },
     );
-    const summary = completion.choices?.[0]?.message?.content?.trim();
+    let summary = completion.choices?.[0]?.message?.content?.trim();
+    if (!summary) return null;
+    // Strip reasoning tags that some models emit (e.g. <think>...</think>).
+    summary = summary.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
     if (!summary) return null;
     return summary;
   } catch (err) {
@@ -494,7 +521,11 @@ export async function addNotebookSource(input: {
     const rec = getAttachment(attachmentId);
     const markdown = rec?.parsedContent?.markdown ?? '';
     const title = rec?.parsedContent?.title || rec?.name || null;
-    const totalPages = extractPageCountFromStats(rec?.parsedContent?.stats);
+    const totalPages = extractPageCount({
+      stats: rec?.parsedContent?.stats,
+      base64: rec?.base64,
+      mime: rec?.mime,
+    });
 
     // Ensure chunks exist — explicit + idempotent (ASAGI §5.1).
     input.onProgress?.('embedding', 70);
@@ -655,7 +686,10 @@ export async function askNotebook(input: {
       }
       return true;
     });
-    const hitsToCap = scoped.length ? scoped : ranked; // never return zero due to scoping alone
+    const hitsToCap = scoped;
+    if (!hitsToCap.length) {
+      return { ok: true, answer: 'No relevant passages were found in this notebook for that question.', citations: [], retrieved_chunks: 0, dropped_sources: droppedSources };
+    }
 
     // 4) Source deduplication by content hash: keep only the best hit per identical source.
     const seenHash = new Map<string, DocSearchHit>();
