@@ -76,6 +76,7 @@ const ASK_MAX_PER_DOC = parseEnvInt('NOTEBOOK_ASK_MAX_PER_DOC', 3, 0, 100); // 0
 // At/below this source count the per-source cap is disabled entirely.
 const DIVERSITY_MIN_SOURCES = parseEnvInt('NOTEBOOK_DIVERSITY_MIN_SOURCES', 2, 1, 100);
 const ASK_TIMEOUT_MS  = parseEnvInt('NOTEBOOK_ASK_TIMEOUT', 120000, 1000, 600000);
+const ASK_MAX_TOKENS  = parseEnvInt('NOTEBOOK_ASK_MAX_TOKENS', 2500, 256, 8000);
 // URL-source ingestion caps.
 const URL_FETCH_TIMEOUT_MS = parseEnvInt('NOTEBOOK_URL_TIMEOUT', 20000, 1000, 300000);
 const URL_MAX_BYTES        = parseEnvInt('NOTEBOOK_URL_MAX_BYTES', 50 * 1024 * 1024, 1024, 200 * 1024 * 1024);
@@ -426,6 +427,31 @@ function reuseGlobalAttachment(contentHash: string): string | null {
   return row.id;
 }
 
+/** Remove reasoning / chain-of-thought artifacts from model output.
+ *  Handles <think>, <reasoning>, <antThinking>, <thinking>, and tags with attributes,
+ *  plus markdown/code-fenced variants. Strips repeatedly until stable. */
+export function stripReasoningTags(text: string): string {
+  let prev = text;
+  for (let i = 0; i < 5; i++) {
+    let next = prev
+      // XML-style tags with optional attributes.
+      .replace(/<think\b[^>]*>[\s\S]*?<\/think\b[^>]*>/gi, '')
+      .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning\b[^>]*>/gi, '')
+      .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking\b[^>]*>/gi, '')
+      .replace(/<antThinking\b[^>]*>[\s\S]*?<\/antThinking\b[^>]*>/gi, '')
+      // Markdown/code fences sometimes used by reasoning models.
+      .replace(/```\s*thinking\s*[\s\S]*?```/gi, '')
+      .replace(/```\s*reasoning\s*[\s\S]*?```/gi, '')
+      // Special delimiter tokens.
+      .replace(/\<\|begin_of_thought\|\>[\s\S]*?\<\|end_of_thought\|\>/gi, '')
+      .replace(/\<\|start_header_id\|\>reasoning\<\|end_header_id\|\>[\s\S]*?(?=\<\|start_header_id\|\>|$)/gi, '')
+      .trim();
+    if (next === prev) break;
+    prev = next;
+  }
+  return prev;
+}
+
 /** Best-effort parse of total page count from docuflow stats string and/or raw PDF bytes. */
 function extractPageCount(source: { stats?: string | object | null; base64?: string | null; mime?: string | null }): number | undefined {
   // 1) Try docuflow stats first (stringified JSON or plain string).
@@ -486,9 +512,7 @@ async function generateSourceSummary(attachmentId: string, markdown: string): Pr
     );
     let summary = completion.choices?.[0]?.message?.content?.trim();
     if (!summary) return null;
-    // Strip reasoning tags that some models emit (e.g. <think>...</think>).
-    summary = summary.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-    summary = summary.replace(/<reasoning>[\s\S]*?<\/reasoning>/g, '').trim();
+    summary = stripReasoningTags(summary);
     if (!summary) return null;
     return summary;
   } catch (err) {
@@ -843,20 +867,20 @@ export async function askNotebook(input: {
     const system = 'You answer questions strictly from the provided document excerpts. '
       + 'Cite sources inline by their title and excerpt number (e.g. According to "Annual Report 2025" [Excerpt 1], ...). '
       + 'If the excerpts do not contain the answer, say so plainly. Do not invent facts or sources. '
-      + 'Do not include chain-of-thought, reasoning, or <think> tags in your output.';
+      + 'Do not include chain-of-thought, reasoning, <think>, <reasoning>, or any meta commentary in your output. '
+      + 'Answer completely and end on a finished sentence; do not trail off.';
     const user = `Question: ${question}\n\n${summaryBlock}Excerpts:\n${blocks}`;
 
     const completion = await Promise.race([
       bgChatCompletion(
-        { model: config.subAgent.minimax.model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], max_tokens: 1200 },
+        { model: config.subAgent.minimax.model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }], max_tokens: ASK_MAX_TOKENS },
         { preferMinimax: true, label: 'notebook_ask' },
       ),
       new Promise<never>((_, rej) => setTimeout(() => rej(new Error('notebook_ask synthesis timed out')), ASK_TIMEOUT_MS)),
     ]);
     let answer = completion.choices?.[0]?.message?.content?.trim() || '(no answer generated)';
     // Some background models emit chain-of-thought even when instructed not to.
-    answer = answer.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
-    answer = answer.replace(/<reasoning>[\s\S]*?<\/reasoning>/g, '').trim();
+    answer = stripReasoningTags(answer);
 
     // 7) Citation summary — chunks used per source with indices, score range, section/pages.
     const bySource = new Map<string, { count: number; indices: number[]; scores: number[]; section?: string; pages?: string }>();
