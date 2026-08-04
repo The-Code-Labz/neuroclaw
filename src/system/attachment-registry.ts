@@ -163,6 +163,33 @@ export interface AttachmentRecord {
   parseError?: string;     // set when parseAttachment() failed or timed out
 }
 
+/** Sessions whose attachments are operator-owned durable/shared content.
+ *  Cross-session access is allowed because the data is not private to one
+ *  conversation (e.g. dashboard-uploaded textbooks). Keep this as the single
+ *  source of truth — registry authz and notebook source reuse should point here. */
+export const DURABLE_SESSIONS = new Set(['dashboard-notebooks']);
+
+/** Fail-closed attachment access check.
+ *  - Durable/operator-owned records are reachable from any caller.
+ *  - A caller with no sessionId resolves to the operator principal. That principal
+ *    may access operator-owned durable content, but is NOT a wildcard into other
+ *    sessions' private attachments (closes the P0 fail-open).
+ *  - Otherwise the caller must own the record's session.
+ *  Returns the same error shape as the existing registry tools. */
+export function authorizeAttachmentAccess(
+  rec: AttachmentRecord,
+  callerSessionId: string | null | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (DURABLE_SESSIONS.has(rec.sessionId)) return { ok: true };
+  if (!callerSessionId) {
+    return { ok: false, error: 'attachment belongs to a different session' };
+  }
+  if (rec.sessionId !== callerSessionId) {
+    return { ok: false, error: 'attachment belongs to a different session' };
+  }
+  return { ok: true };
+}
+
 export interface AttachmentDescriptor {
   id:          string;
   name:        string;

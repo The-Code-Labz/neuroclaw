@@ -5173,13 +5173,12 @@ Requires ABACUS_API_KEY in .env.`,
     schema:      S.getAttachmentSchema,
     shape:       S.getAttachmentShape,
     handler: async (args, ctx) => {
-      const { getAttachment } = await import('../system/attachment-registry');
+      const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
       const LARGE_THRESHOLD = parseInt(process.env.DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES ?? String(1 * 1024 * 1024), 10);
       const rec = getAttachment(args.id);
       if (!rec) return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
-      if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
-        return { ok: false, error: 'attachment belongs to a different session' };
-      }
+      const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
+      if (!auth.ok) return auth;
       const isLarge = rec.size >= LARGE_THRESHOLD;
       return {
         ok:        true,
@@ -5217,14 +5216,13 @@ Requires ABACUS_API_KEY in .env.`,
     schema:      S.getAttachmentParsedSchema,
     shape:       S.getAttachmentParsedShape,
     handler: async (args, ctx) => {
-      const { getAttachment } = await import('../system/attachment-registry');
+      const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
       const rec = getAttachment(args.id);
       if (!rec) {
         return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
       }
-      if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
-        return { ok: false, error: 'attachment belongs to a different session' };
-      }
+      const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
+      if (!auth.ok) return auth;
       if (rec.parseError) {
         return { ok: false, id: rec.id, name: rec.name, parseError: rec.parseError };
       }
@@ -5259,15 +5257,14 @@ Requires ABACUS_API_KEY in .env.`,
       // Authz: resolve the attachment and confirm it belongs to THIS session
       // before searching — an agent must not pull chunks from another session's
       // document by guessing an attachment_id (A.S.A.G.I by-id authz review).
-      const { getAttachment } = await import('../system/attachment-registry');
+      const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
       const { searchDocument, docRagEnabled } = await import('../system/doc-rag');
       const rec = getAttachment(args.id);
       if (!rec) {
         return { ok: false, error: `no attachment with id "${args.id}" — it may have expired or never existed` };
       }
-      if (ctx.sessionId && rec.sessionId !== ctx.sessionId) {
-        return { ok: false, error: 'attachment belongs to a different session' };
-      }
+      const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
+      if (!auth.ok) return auth;
       if (!docRagEnabled()) {
         return { ok: false, id: rec.id, name: rec.name, error: 'document search is not enabled — use get_attachment_parsed to read the full markdown instead' };
       }
