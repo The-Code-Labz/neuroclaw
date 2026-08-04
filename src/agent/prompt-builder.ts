@@ -99,7 +99,7 @@ const SPAWN_GUIDANCE_TEXT =
 // Bump PROMPT_VERSION whenever a prompt constant changes. The caches
 // (teamSectionCache, orchSectionCache, stable-prompt hash) are invalidated
 // automatically so the provider sees fresh bytes.
-const PROMPT_VERSION = '4';
+const PROMPT_VERSION = '5';
 
 const RUN_SUBTASK_GUIDANCE =
   '\n\nYou can delegate independent sub-tasks in parallel with `run_subtask`. ' +
@@ -121,6 +121,25 @@ When creating or updating tasks, use \`manage_task()\` — the native task tool.
 Do NOT create tasks in any other system. Always confirm a tool returned success before assuming a task was updated. If you are unsure whether a task exists, call \`find_tasks()\` first.
 
 If you finish your current work and want more from the board, call \`claim_next_task\` — it atomically pulls the next available task and assigns it to you. When you complete a task you claimed or were assigned, set it to \`review\` (not \`done\`) via \`manage_task\` — a holdout reviewer verifies the work and advances it to \`done\`.`;
+
+// Appended to EVERY agent's runtime prompt, same rail as TASK_MANAGEMENT_DIRECTIVE.
+//
+// Root cause this fixes: the scoped workspace was a silent default. Nothing in
+// any prompt or tool description mentioned it, and `bash_run.cwd` / `fs_write.path`
+// carried no guidance — so agents picked plausible-looking absolute paths and
+// scattered project output into the deploy tree. Scoping only ever applied by
+// accident, when an agent happened to use a relative path.
+const WORKSPACE_DIRECTIVE = `
+
+## Where your files go
+
+You have a scoped workspace — its absolute path is in the \`$WORKSPACE_DIR\` environment variable (\`echo "$WORKSPACE_DIR"\` in \`bash_run\`).
+
+- **Relative paths** in \`bash_run\`, \`fs_write\`, and \`fs_read\` resolve INSIDE that workspace. Prefer them — leave \`cwd\` unset and new project files land in the right place automatically.
+- **Absolute paths still work** for reading and editing existing code (shared-read model). Use them for real repository work.
+- **Never create new project directories inside the app/deploy tree.** That tree is a live git checkout: files written there pollute \`git status\`, and a deploy-time \`git clean\`/\`reset --hard\` will delete your work without warning.
+
+If you need scratch that outlives the session TTL, write under the \`_shared/\` bucket in your workspace rather than somewhere outside it.`;
 
 // Token-optimization directives (spec 2026-07-10, Component A). Plain system-
 // prompt text → provider-agnostic by construction: works on all 14 backends and
@@ -196,7 +215,8 @@ function buildOrchestratorSection(allAgents: AgentRecord[]): string {
       SPAWN_GUIDANCE_TEXT +
       RUN_SUBTASK_GUIDANCE +
       buildMemorySection() +
-      TASK_MANAGEMENT_DIRECTIVE
+      TASK_MANAGEMENT_DIRECTIVE +
+      WORKSPACE_DIRECTIVE
     );
     orchSectionCache = { hash, content };
   }
@@ -230,7 +250,7 @@ export function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[
       peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
-  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE + optimizeDirective;
+  const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE + WORKSPACE_DIRECTIVE + optimizeDirective;
   teamSectionCache.set(currentAgentId, { hash, content });
   return content;
 }

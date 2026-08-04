@@ -291,7 +291,8 @@ export const getContextPackSchema = z.object(getContextPackShape);
 
 export const bashRunShape = {
   command:    z.string().describe('Full shell command (bash -lc).'),
-  cwd:        z.string().optional(),
+  cwd:        z.string().optional()
+    .describe('Working directory. LEAVE UNSET for new project work — it defaults to your scoped workspace ($WORKSPACE_DIR), which is where generated files belong. Only pass an absolute path to operate on an existing checkout, and never create new project folders inside the app/deploy tree.'),
   timeout_ms: z.number().int().optional(),
   secrets:    z.array(z.string()).optional()
     .describe('Broker secret names to inject as environment variables for this command, scoped to you. Values are placed directly into the child process and never shown to you; command output is scrubbed of them.'),
@@ -300,17 +301,24 @@ export const bashRunShape = {
 };
 export const bashRunSchema = z.object(bashRunShape);
 
-export const fsReadShape  = { path: z.string() };
+// Path guidance: relative paths resolve inside the caller's scoped workspace
+// ($WORKSPACE_DIR). Absolute paths still work (shared-read model) but must not
+// be used to create new project trees inside the app/deploy checkout.
+const WORKSPACE_PATH_HINT =
+  'Relative paths resolve inside your scoped workspace ($WORKSPACE_DIR). Absolute paths are allowed for existing code.';
+
+export const fsReadShape  = { path: z.string().describe(`Path to read. ${WORKSPACE_PATH_HINT}`) };
 export const fsReadSchema = z.object(fsReadShape);
 
 export const fsWriteShape = {
-  path:    z.string(),
+  path:    z.string()
+    .describe(`Path to write. PREFER a relative path — it lands in your scoped workspace ($WORKSPACE_DIR), where generated files belong. Absolute paths are allowed for editing existing code, but never create new project directories inside the app/deploy tree.`),
   content: z.string(),
   mode:    z.enum(['create','overwrite','append']).optional(),
 };
 export const fsWriteSchema = z.object(fsWriteShape);
 
-export const fsListShape  = { path: z.string() };
+export const fsListShape  = { path: z.string().describe(`Directory to list. ${WORKSPACE_PATH_HINT}`) };
 export const fsListSchema = z.object(fsListShape);
 
 export const fsSearchShape = {

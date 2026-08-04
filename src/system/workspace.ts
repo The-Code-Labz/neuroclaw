@@ -32,9 +32,47 @@ export function sanitizeId(id: string | null | undefined, fallback: string): str
   return safe || fallback;
 }
 
-/** Absolute workspace root (`./workspaces` by default), resolved against cwd. */
+// HARD RULE: agent scratch must NEVER live inside the deploy tree.
+//
+// The deploy tree is a git checkout that agents also edit, and a workspace root
+// inside it puts every generated file in the blast radius of a deploy-time
+// `git clean -fdx` / `reset --hard`, while permanently polluting `git status`
+// (which is what deploy-clobber detection reads). A relative default like
+// `./workspaces` silently resolves *into* the repo, so the safe path has to be
+// enforced here rather than trusted to configuration.
+//
+// If the configured root lands inside the app tree we refuse it and relocate to
+// a sibling directory, loudly. Fail-safe (relocate + log), not fail-closed
+// (throw), so a misconfigured deployment still boots.
+let rootCache: { input: string; resolved: string } | null = null;
+let warnedInTree = false;
+
+/** Absolute workspace root, resolved against cwd and forced outside the deploy
+ *  tree. Set `WORKSPACE_ROOT` to an absolute path outside the app directory. */
 export function workspaceRoot(): string {
-  return path.resolve(config.workspace.root);
+  const input = config.workspace.root;
+  if (rootCache && rootCache.input === input) return rootCache.resolved;
+
+  const configured = path.resolve(input);
+  const appRoot    = path.resolve(process.cwd());
+  const inAppTree  = configured === appRoot || configured.startsWith(appRoot + path.sep);
+
+  let resolved = configured;
+  // Only override for an actual source checkout — a packaged install may
+  // legitimately keep its data dir beside the binary.
+  if (inAppTree && fs.existsSync(path.join(appRoot, '.git'))) {
+    resolved = path.join(path.dirname(appRoot), `${path.basename(appRoot)}-workspaces`);
+    if (!warnedInTree) {
+      warnedInTree = true;
+      logger.error('workspace: root is inside the deploy tree — relocated', {
+        configured, appRoot, relocatedTo: resolved,
+        fix: 'set WORKSPACE_ROOT to an absolute path outside the app directory',
+      });
+    }
+  }
+
+  rootCache = { input, resolved };
+  return resolved;
 }
 
 // Persistent sandbox buckets — direct children of the workspace root that the
