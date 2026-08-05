@@ -314,6 +314,7 @@
         "description": "Full shell command (bash -lc)."
       },
       "cwd": {
+        "description": "Working directory. LEAVE UNSET for new project work — it defaults to your scoped workspace ($WORKSPACE_DIR), which is where generated files belong. Only pass an absolute path to operate on an existing checkout, and never create new project folders inside the app/deploy tree.",
         "type": "string"
       },
       "timeout_ms": {
@@ -1456,7 +1457,8 @@
     "type": "object",
     "properties": {
       "path": {
-        "type": "string"
+        "type": "string",
+        "description": "Directory to list. Relative paths resolve inside your scoped workspace ($WORKSPACE_DIR). Absolute paths are allowed for existing code."
       }
     },
     "required": [
@@ -1469,7 +1471,8 @@
     "type": "object",
     "properties": {
       "path": {
-        "type": "string"
+        "type": "string",
+        "description": "Path to read. Relative paths resolve inside your scoped workspace ($WORKSPACE_DIR). Absolute paths are allowed for existing code."
       }
     },
     "required": [
@@ -1503,7 +1506,8 @@
     "type": "object",
     "properties": {
       "path": {
-        "type": "string"
+        "type": "string",
+        "description": "Path to write. PREFER a relative path — it lands in your scoped workspace ($WORKSPACE_DIR), where generated files belong. Absolute paths are allowed for editing existing code, but never create new project directories inside the app/deploy tree."
       },
       "content": {
         "type": "string"
