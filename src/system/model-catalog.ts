@@ -12,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway', 'abacus', 'omniroute'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway', 'abacus', 'omniroute', 'hermes'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -253,7 +253,67 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'claude-gateway') return refreshGatewayModels();
   if (provider === 'abacus')        return refreshAbacus();
   if (provider === 'omniroute')     return refreshOmniRoute();
+  if (provider === 'hermes')        return refreshHermes();
   return { added: 0, updated: 0, missing: 0 };
+}
+
+// Hermes (xAI/Grok) tier map. xAI's ids carry their own capability signal, so we
+// classify by family rather than the generic name-regex (which returns 'mid' for
+// every grok-* id). Mirrors the tiers the agent-editor previously hardcoded.
+function hermesTierFor(modelId: string): ModelTier {
+  // grok-build / grok-code-fast — the cheap, fast coding model.
+  if (/grok[-_]?(build|code)/i.test(modelId)) return 'low';
+  // Explicit non-reasoning variants trade depth for latency/price.
+  if (/non[-_]?reasoning/i.test(modelId))     return 'mid';
+  // Flagships + reasoning + multi-agent (grok-4.3, grok-4.5, grok-4.20-*).
+  return 'high';
+}
+
+// Hermes proxy (provider='hermes') — a local OpenAI-compatible shim that attaches
+// the user's xAI OAuth credentials from ~/.hermes/auth.json. It exposes the live
+// xAI catalog at /v1/models, so new Grok releases (e.g. grok-4.5) appear the hour
+// they ship instead of waiting on a hardcoded list. Billed against the user's
+// Grok subscription window, not per-token → subscriptionProvider=true (cost $0).
+//
+// Non-chat ids (grok-imagine-image/video) are stripped by isChatCapable's
+// /grok[_-]?imagine/ pattern so they never reach the agent model picker.
+async function refreshHermes(): Promise<{ added: number; updated: number; missing: number }> {
+  const base = config.hermes.proxyUrl.replace(/\/+$/, '');
+  const fallback = [config.hermes.model].filter(Boolean);
+  try {
+    const res = await fetch(`${base}/models`, {
+      headers: { Authorization: 'Bearer hermes-proxy' },
+      signal:  AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json() as { data?: Array<{ id?: string }> };
+    const modelIds = (body?.data ?? [])
+      .map((m) => String(m?.id ?? '').trim())
+      .filter(Boolean)
+      .filter(isChatCapable);
+    if (modelIds.length === 0) throw new Error('empty model list');
+    const tiers: Record<string, ModelTier> = {};
+    for (const id of modelIds) tiers[id] = hermesTierFor(id);
+    return upsertSeen('hermes', modelIds, true /* subscription */, tiers);
+  } catch (err) {
+    // The proxy is a local process that may simply not be running. Never call
+    // upsertSeen with an empty list here: a non-additive refresh would mark every
+    // previously-seen Grok model unavailable and empty the picker on a transient
+    // blip. Keep the last good snapshot; only seed the configured default when the
+    // catalog has nothing at all (fresh install).
+    const existing = getDb()
+      .prepare('SELECT COUNT(*) AS n FROM model_catalog WHERE provider = ?')
+      .get('hermes') as { n: number } | undefined;
+    if ((existing?.n ?? 0) > 0) {
+      logger.debug('model-catalog: hermes proxy unreachable — keeping last snapshot', { error: (err as Error).message });
+      return { added: 0, updated: 0, missing: 0 };
+    }
+    if (fallback.length === 0) return { added: 0, updated: 0, missing: 0 };
+    logger.warn('model-catalog: hermes /v1/models failed — seeding configured default', { error: (err as Error).message });
+    const seedTiers: Record<string, ModelTier> = {};
+    for (const id of fallback) seedTiers[id] = hermesTierFor(id);
+    return upsertSeen('hermes', fallback, true, seedTiers);
+  }
 }
 
 async function refreshVoidAi(): Promise<{ added: number; updated: number; missing: number }> {
