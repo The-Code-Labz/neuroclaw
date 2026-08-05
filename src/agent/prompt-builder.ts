@@ -99,7 +99,7 @@ const SPAWN_GUIDANCE_TEXT =
 // Bump PROMPT_VERSION whenever a prompt constant changes. The caches
 // (teamSectionCache, orchSectionCache, stable-prompt hash) are invalidated
 // automatically so the provider sees fresh bytes.
-const PROMPT_VERSION = '5';
+const PROMPT_VERSION = '6';
 
 const RUN_SUBTASK_GUIDANCE =
   '\n\nYou can delegate independent sub-tasks in parallel with `run_subtask`. ' +
@@ -139,7 +139,7 @@ You have a scoped workspace — its absolute path is in the \`$WORKSPACE_DIR\` e
 - **Absolute paths still work** for reading and editing existing code (shared-read model). Use them for real repository work.
 - **Never create new project directories inside the app/deploy tree.** That tree is a live git checkout: files written there pollute \`git status\`, and a deploy-time \`git clean\`/\`reset --hard\` will delete your work without warning.
 
-If you need scratch that outlives the session TTL, write under the \`_shared/\` bucket in your workspace rather than somewhere outside it.`;
+If you need scratch that outlives the session TTL, write under \`"$WORKSPACE_DIR/_shared/<project>"\` — ALWAYS anchored to \`$WORKSPACE_DIR\`. Never a bare relative \`_shared/\`: that resolves against your current directory, so while doing repo work it lands inside the deploy tree — the exact thing this section forbids.`;
 
 // Token-optimization directives (spec 2026-07-10, Component A). Plain system-
 // prompt text → provider-agnostic by construction: works on all 14 backends and

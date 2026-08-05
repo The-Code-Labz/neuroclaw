@@ -119,7 +119,7 @@ src/dashboard/v4/dist/
 scripts/.backfill-images-state.json
 
 # Runtime forensic/agent export artifacts (workspace-exempt bucket, never commit)
-_shared/
+_shared
 
 # ---------- External project checkouts (belong in /home/nclaw-external, NOT here) ----------
 # Agents sometimes clone/scaffold separate products into this deploy tree. Ignore
