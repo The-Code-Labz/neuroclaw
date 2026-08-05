@@ -64,8 +64,17 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'deepseek':         128_000,
   'qwen':             128_000,
   'phi':              128_000,
-  // xAI / Grok
-  'grok-4':         256_000,
+  // xAI / Grok. Longest-prefix wins, so the specific ids below override the
+  // generic 'grok-4' catch-all. Values are the context_length xAI reports on the
+  // Hermes proxy's /v1/models (verified live) — the old single 'grok-4' entry was
+  // compacting grok-4.3 at 256k when it actually carries 1M, forcing needless
+  // summarization ~4x early on every Hermes agent.
+  'grok-4':         256_000,   // conservative catch-all for older grok-4* ids
+  'grok-4.20':    1_000_000,   // grok-4.20-*-reasoning / non-reasoning / multi-agent
+  'grok-4.3':     1_000_000,
+  'grok-4.5':       500_000,
+  'grok-build':     256_000,   // grok-build-0.1 (aka grok-code-fast)
+  'grok-code':      256_000,
 };
 
 /**

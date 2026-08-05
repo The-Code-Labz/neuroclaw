@@ -100,6 +100,10 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [veniceModels,     setVeniceModels]      = React.useState([]);
   const [abacusModels,     setAbacusModels]      = React.useState([]);
   const [omnirouteModels,  setOmnirouteModels]   = React.useState([]);
+  // Hermes/Grok — seeded only so the picker isn't empty before the first catalog
+  // fetch lands. The live set comes from /api/models?provider=hermes, which the
+  // model-catalog refreshes hourly from the Hermes proxy's own /v1/models, so new
+  // xAI releases (grok-4.5, grok-build-*) show up without a code change.
   const [hermesModels,     setHermesModels]      = React.useState([
     { model_id: 'grok-4.3',                    tier: 'high', provider: 'hermes', is_available: true },
     { model_id: 'grok-4.20-multi-agent-0309',  tier: 'high', provider: 'hermes', is_available: true },
@@ -169,7 +173,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     setModelsLoading(true);
     setModelsErr(null);
     try {
-      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm, ci, ab, omr] = await Promise.all([
+      const [v, a, c, ag, ve, oCatalog, oLive, olLive, oc, kma, ll, gw, km, mm, ci, ab, omr, hm] = await Promise.all([
         window.NC_API.get('/api/models?provider=voidai').catch(() => []),
         window.NC_API.get('/api/models?provider=anthropic').catch(() => []),
         window.NC_API.get('/api/models?provider=codex').catch(() => []),
@@ -188,6 +192,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         window.NC_API.get('/api/models?provider=claude-interactive').catch(() => []),
         window.NC_API.get('/api/models?provider=abacus&includeUnavailable=0').catch(() => []),
         window.NC_API.get('/api/models?provider=omniroute').catch(() => []),
+        window.NC_API.get('/api/models?provider=hermes').catch(() => []),
       ]);
       setVoidaiModels(Array.isArray(v) ? v : []);
       setAnthropicModels(Array.isArray(a) ? a : []);
@@ -203,6 +208,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       if (Array.isArray(km) && km.length > 0) setKimiModels(km);
       if (Array.isArray(mm) && mm.length > 0) setMinimaxModels(mm);
       if (Array.isArray(ci) && ci.length > 0) setInteractiveModels(ci);
+      if (Array.isArray(hm) && hm.length > 0) setHermesModels(hm);
 
       // For OpenRouter: prefer live API models, fall back to catalog
       const liveModels = oLive?.models || [];
