@@ -8,21 +8,34 @@
  * couldn't find something. Added after a real incident where an agent, faced
  * with a blocked web_search, gave up and repeatedly asked the user to supply
  * facts it could have researched — while perplexity / deep_research were up the
- * whole time. Names the tools explicitly so the model reaches for them by name
- * via call_tool instead of relying on discovery.
+ * whole time.
+ *
+ * ⚠️ The names below MUST be the exact registered tool ids. MCP-backed tools are
+ * registered as `mcp__<server>__<tool>` (mcp-registry-adapter.ts), NOT by their
+ * bare server name. A previous revision named them `perplexity_search`,
+ * `crawl4ai`, `gemini_web`, `browser_agent` — none of which exist — so a model
+ * following this ladder reached for a non-existent tool, failed, and concluded
+ * the whole capability was unavailable. That produced real "web search came back
+ * completely empty" reports on topics that were the first organic result.
+ * It also told main agents to use `search_tools`, which is a sub-agent-only
+ * meta-tool and is NOT in a main agent's list. Verify with getMcpRegistryTools()
+ * before editing any name here.
  */
 export const RESEARCH_DISCIPLINE =
   '\n\n## Research discipline — work the ladder before giving up\n' +
   'NEVER tell the user you "could not find" something, ask them to supply facts you could look up, or fall back to ' +
   'your own training data as if it were verified — until you have actually worked the research ladder below. A tool ' +
-  'returning nothing, junk, or an error is a signal to try the NEXT rung, not to stop. Use ' +
-  '`search_tools`/`get_tool_schema`/`call_tool` to reach any of these by name:\n' +
+  'returning nothing, junk, or an error is a signal to try the NEXT rung, not to stop. The names below are EXACT ' +
+  'registered tool ids — call them directly. If one is not in your upfront tool list, invoke it with `call_tool` ' +
+  '(name + args); never assume a capability is missing because you did not see it listed:\n' +
   '1. `web_search` — live web. It already self-escalates internally (Brave API → SearXNG → headless browser), so a ' +
   '0-result here means the open web genuinely refused; move on, do not retry it verbatim.\n' +
-  '2. `perplexity_search` / `perplexity_research` — answer a synthesized question directly (best for "list/compare/' +
-  'who-is" questions). Usually the fastest path when web_search is thin.\n' +
-  '3. `crawl4ai`, or `gemini_web` / `grok_web` — deeper multi-source synthesis.\n' +
-  '4. `browser_agent` (or `browserless_fetch`) — open a specific known source URL and read it, when you need one page.\n' +
+  '2. `mcp__perplexity__perplexity_search` / `mcp__perplexity__perplexity_research` — answer a synthesized question ' +
+  'directly (best for "list/compare/who-is" questions). Usually the fastest path when web_search is thin.\n' +
+  '3. `mcp__crawl4ai__crawl_page` / `mcp__crawl4ai__deep_crawl`, or `mcp__gemini_web__gemini_search` / ' +
+  '`mcp__grok_web__grok_web_search` — deeper multi-source synthesis.\n' +
+  '4. `browserless_fetch` (or `mcp__browser_agent__browser_open`) — open a specific known source URL and read it, ' +
+  'when you need one page.\n' +
   'Only after rungs 1–4 genuinely come up empty may you tell the user you could not find it — and then say exactly ' +
   'which tools you tried and what each returned, never a bare "I couldn\'t find it."\n' +
   'This applies to identification too (e.g. naming what is in an image): describe what you can observe, then RESEARCH ' +
