@@ -175,7 +175,53 @@ head_sha() {
 
 # --- main ------------------------------------------------------------------
 
-OP="${1:-unknown}"
+# M7: resolve the git SUBCOMMAND, not argv[0]. Git global options legally
+# precede the verb (`git -c user.name=X commit`), and the previous positional
+# `OP="${1:-unknown}"` read classified those mutations as READS: no flock, no
+# lock token, audited mode:"read". The reference-transaction hook then aborted
+# the write to refs/heads/main — correctly, reacting to a misclassification
+# upstream of itself. 121 of 725 audited ops had a flag in this field; 7 were
+# real mutations (push/commit/fetch) dispatched unlocked.
+#
+# Verified empirically on git 2.43.0 — these consume the FOLLOWING token when
+# given in space form, so the resolver must skip two:
+#   -c  -C  --git-dir  --work-tree  --namespace  --config-env  --attr-source
+# (--super-prefix is absent from this git; listed for forward-compat.)
+# `--exec-path` bare PRINTS the path and exits, so it never reaches a verb.
+# `--key=value` forms are self-contained. Attached short forms (`-cfoo=bar`,
+# `-C/path`) are rejected by git itself with exit 129, so they need no case.
+#
+# Unknown `-`-prefixed tokens are treated as boolean ON PURPOSE. If a future
+# git adds an unrecognised value-consuming flag we would latch onto its VALUE,
+# fail the mutation match, and fall to the read path — i.e. degrade to exactly
+# the pre-M7 behaviour, with the hook still gating refs/heads/main. The
+# opposite bias (unknown => assume mutation) would take the flock on ordinary
+# reads and re-introduce the 60s `git status` stall that the M2 read/write
+# split exists to prevent. Accuracy matters in BOTH directions here.
+#
+# Scans the positional array directly. It must NEVER re-split a flattened
+# string: `$*` destroys word boundaries, and self-update.ts really does pass
+# `-c http.extraHeader=Authorization: Basic …` with spaces inside one argv.
+resolve_subcommand() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -c|-C|--git-dir|--work-tree|--namespace|--config-env|--super-prefix|--attr-source)
+        # `|| return 0` also guards `set -e`: a trailing value-flag with no
+        # value (`git -c`) makes `shift 2` fail, which means no verb exists.
+        shift 2 || return 0
+        ;;
+      -*) shift ;;
+      *) printf '%s' "$1"; return 0 ;;
+    esac
+  done
+  return 0
+}
+
+# Empty resolution coerces to "unknown": OP is written as space-delimited
+# column 5 of STATE_FILE and read back via `awk '{print $5}'`, so a blank
+# field would misalign that parse.
+OP="$(resolve_subcommand "$@")"
+OP="${OP:-unknown}"
 # SEC: never assign raw "$*" here — this value is written to logs/git-audit.log
 # and has twice leaked live GitHub tokens embedded in git argv.
 ARGS="$(redact "$*")" || ARGS='<redaction_failed>'

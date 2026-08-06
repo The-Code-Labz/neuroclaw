@@ -88,6 +88,34 @@ audit_hits() {
   echo "${n:-0}"
 }
 
+# Helper: read one field from the last audit line written by the WRAPPER.
+# The hooks append to the same log, so a bare `tail -1` frequently returns a
+# reference-transaction/post-checkout line instead; those ops are skipped.
+# Field-level (not substring) access is required to assert on mode/lock_held.
+last_wrapper_field() {
+  python3 - "$MAIN/logs/git-audit.log" "$1" <<'PY'
+import json, sys
+HOOKS = {'reference-transaction', 'post-checkout', 'pre-push'}
+last = {}
+try:
+    fh = open(sys.argv[1], errors='replace')
+except OSError:
+    print(''); raise SystemExit(0)
+for line in fh:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        obj = json.loads(line)
+    except Exception:
+        continue
+    if obj.get('op') in HOOKS:
+        continue
+    last = obj
+print(last.get(sys.argv[2], ''))
+PY
+}
+
 # Helper: ensure a branch exists for merge tests.
 ensure_branch() {
   local name="$1" file="$2"
@@ -723,6 +751,63 @@ test_q_audit_redaction() {
   fi
 }
 
+# (r) M7: git global options before the subcommand resolve to the REAL verb.
+# Regression guard for the positional `OP="${1:-unknown}"` bug, where any
+# leading flag (`-c`, `-C`, `--no-pager`, …) classified a mutation as a read:
+# no flock, no lock token, and the hook then aborted the refs/heads/main write.
+# Asserts on audit FIELDS (op/mode/lock_held), because a zero exit code proves
+# nothing about whether the lock was actually taken.
+test_r_global_flag_resolution() {
+  say "test (r) global-flag subcommand resolution"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  # desc  expect_op  expect_mode  expect_lock  --  git args...
+  chk_res() {
+    local desc="$1" xop="$2" xmode="$3" xlock="$4"; shift 4
+    "$NC_GIT" "$@" >/dev/null 2>&1 || true
+    local gop gmode glock
+    gop="$(last_wrapper_field op)"
+    gmode="$(last_wrapper_field mode)"
+    glock="$(last_wrapper_field lock_held)"
+    if [ "$gop" = "$xop" ] && [ "$gmode" = "$xmode" ] && [ "$glock" = "$xlock" ]; then
+      ok "(r) $desc → op=$gop mode=$gmode lock=$glock"
+    else
+      bad "(r) $desc → op=$gop mode=$gmode lock=$glock (want op=$xop mode=$xmode lock=$xlock)"
+    fi
+  }
+
+  # -- mutations: must resolve past leading flags and TAKE the lock ----------
+  echo r1 > "$MAIN/r1.txt"; git -C "$MAIN" add r1.txt
+  chk_res "plain commit"                 commit normal 1 commit -q -m r1
+
+  echo r2 > "$MAIN/r2.txt"; git -C "$MAIN" add r2.txt
+  chk_res "-c ident… commit (THE BUG)"   commit normal 1 \
+    -c user.name=T -c user.email=t@e commit -q -m r2
+
+  echo r3 > "$MAIN/r3.txt"; git -C "$MAIN" add r3.txt
+  chk_res "--attr-source HEAD commit"    commit normal 1 \
+    --attr-source HEAD commit -q -m r3
+
+  ensure_branch feat-r r-file
+  chk_res "--no-pager merge"             merge  normal 1 --no-pager merge --ff-only feat-r -q
+
+  # -- reads: must NOT over-lock (M2 read/write split must survive) ----------
+  chk_res "plain status"                 status read 0 status --short
+  chk_res "-C <other> status"            status read 0 -C "$TMPDIR" status --short
+  chk_res "-c foo=bar status"            status read 0 -c foo=bar status --short
+  chk_res "--version (no verb)"          unknown read 0 --version
+
+  # -- authenticated shape: verb resolved AND credential still redacted ------
+  chk_res "-c extraHeader… fetch"        fetch  normal 1 \
+    -c "http.extraHeader=Authorization: Basic ghp_TESTSECRETVALUE" fetch origin
+  if last_wrapper_field args | grep -q "ghp_TESTSECRETVALUE"; then
+    bad "(r) credential leaked into audit args"
+  else
+    ok "(r) credential redacted in audit args"
+  fi
+}
+
 # Run all tests.
 test_tracked_exec_bits
 test_a_worktree_unaffected
@@ -742,6 +827,7 @@ test_n_bashrun_path_unchanged
 test_o_provider_env_attribution
 test_p_tmux_env_no_recursion
 test_q_audit_redaction
+test_r_global_flag_resolution
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then
