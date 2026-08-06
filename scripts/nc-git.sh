@@ -325,9 +325,19 @@ ARGS="$(redact "$*")" || ARGS='<redaction_failed>'
 # lock+state entirely so a long merge cannot hard-fail `git status` after 60s.
 # Matches self-update.ts NC_GIT_MUTATIONS plus rebase/cherry-pick/push/commit/
 # update-ref.
+# M9/C2: the second group below also writes the working tree, and was being
+# dispatched down the READ path — no flock, no lock token, audited mode:"read".
+# `git clean -fd` is the acute one: it wipes untracked files, and the 2026-08-02
+# loss was an untracked-but-imported module (b86c1f15). `restore`/`switch` are
+# the modern spellings of `checkout --`/`checkout <branch>`, which were already
+# gated, so omitting them was an inconsistency rather than a decision. `pull` is
+# fetch+merge, both already mutations. Every READ verb (status/log/diff/
+# rev-parse/show) stays on the read path, preserving the M2 split that keeps a
+# long merge from hard-failing `git status` after 60s.
 is_mutation() {
   case "$1" in
     fetch|checkout|merge|reset|tag|stash|rebase|cherry-pick|push|commit|update-ref) return 0 ;;
+    clean|restore|switch|pull|am|apply|revert|mv|rm) return 0 ;;
     *) return 1 ;;
   esac
 }
