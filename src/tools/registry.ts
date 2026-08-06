@@ -194,6 +194,20 @@ function gateSubAgent(ctx: ToolContext): GateResult {
   // This check defends against future code paths that might route sub-agents
   // through chatStream, where they would build a toolCtx with spawnDepth from DB.
   if ((ctx.spawnDepth ?? 0) >= 1) return { allowed: false, reason: 'run_subtask not available inside a sub-agent (depth limit)' };
+  // Provider-level bar (see config.subAgent.blockedParentProviders). Some models
+  // relay a sub-agent's fabricated "done" verbatim AND use the spawn to satisfy
+  // the phantom-call guard. Do the work inline instead — it stays observable.
+  const blocked = config.subAgent.blockedParentProviders;
+  if (blocked.length > 0 && ctx.agentId) {
+    const provider = getAgentById(ctx.agentId)?.provider?.toLowerCase();
+    if (provider && blocked.includes(provider)) {
+      return {
+        allowed: false,
+        reason:  `run_subtask is not available to ${provider} agents — do the work yourself with direct tool calls ` +
+                 `(e.g. run_skill_script, call_tool) and report only what the tool actually returned.`,
+      };
+    }
+  }
   return ALLOW;
 }
 function gateExec(ctx: ToolContext): GateResult {

@@ -768,6 +768,21 @@ export const config = {
       // applies on top. Flip these to relax.
       blockAgentDelegation: process.env.SUB_AGENT_BLOCK_AGENT_DELEGATION !== 'false',
       blockComposio:        process.env.SUB_AGENT_BLOCK_COMPOSIO !== 'false',
+      // Parent providers barred from spawning sub-agents at all. Grok-via-hermes
+      // is a strong TEXT model but an unreliable AGENTIC one: measured 2026-08-06,
+      // 8/8 hermes-parented subtasks were marked `done` while the underlying work
+      // never happened — the sub-agent fabricated success and the parent relayed
+      // it verbatim. Two independent harms:
+      //   1. Fabrication laundry — a fabricated sub-agent result arrives as a
+      //      trusted string the parent has no way to falsify.
+      //   2. Phantom-guard BYPASS — the promissory guard only fires on a turn
+      //      with no successful work tool call; `run_subtask` counts as work, so
+      //      "spawned a subtask + I'll report back ♡" reads as a productive turn
+      //      and the narration is never challenged.
+      // Blocking the spawn removes the laundry AND makes those turns visible to
+      // the guard. Set SUB_AGENT_BLOCKED_PARENT_PROVIDERS='' to disable.
+      blockedParentProviders: (process.env.SUB_AGENT_BLOCKED_PARENT_PROVIDERS ?? 'hermes')
+        .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
       // Ollama Cloud model for the (legacy) coding sub-agent route.
       // Retained for back-compat; the live routes are subAgent.kimi/.minimax below.
       ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',
