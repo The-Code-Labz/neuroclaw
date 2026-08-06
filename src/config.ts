@@ -617,6 +617,23 @@ export const config = {
       // Local OpenAI-compatible proxy started with: hermes proxy start --provider xai
       proxyUrl: process.env.HERMES_PROXY_URL?.trim() || 'http://127.0.0.1:8645/v1',
       model:    process.env.HERMES_MODEL?.trim()     || 'grok-4.3',
+      // ── Request-size guard (src/agent/hermes-guard.ts) ────────────────────
+      // The hermes proxy binary hard-rejects bodies over 1 MiB:
+      //   "413 Maximum request body size 1048576 exceeded, actual body size 1310222"
+      // `hermes proxy start` exposes only --provider/--host/--port, so this
+      // cannot be raised upstream — we must stay under it. NOTE this is the
+      // BINDING constraint, not grok-4.3's 1M-token context: 1 MiB of JSON is
+      // only ~250-300k tokens.
+      bodyCapBytes:  parseInt(process.env.HERMES_BODY_CAP_BYTES ?? '1048576', 10),
+      // Fraction of the cap reserved for what the call site can't measure: the
+      // Agents-SDK request envelope, the serialized tool schemas (large — the
+      // full registry), and the assistant's own tool-call payloads.
+      bodyMarginPct: parseFloat(process.env.HERMES_BODY_MARGIN_PCT ?? '0.35'),
+      // Per-tool-result ceiling. One fat result (file read, web scrape, verbose
+      // command) is enough to push the NEXT request over the cap and kill the
+      // turn right after the tool succeeded — observed live on Maria Naruse as
+      // `413 ... {"toolCalls":1}`. 0 disables.
+      toolResultCapBytes: parseInt(process.env.HERMES_TOOL_RESULT_CAP_BYTES ?? '120000', 10),
     };
   },
   get openaiAgents() {

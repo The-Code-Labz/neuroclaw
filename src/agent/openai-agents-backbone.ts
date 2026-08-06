@@ -15,6 +15,7 @@ import { logger } from '../utils/logger';
 import { classifyProviderError, isInconclusiveError } from './provider-error';
 import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 import { recordGiveUp } from '../system/give-up-telemetry';
+import { trimHistoryForHermes } from './hermes-guard';
 
 // Without this the SDK tries to export OpenAI tracing spans and warns/errors
 // when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
@@ -217,10 +218,20 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       ...(opts.providerData ? { modelSettings: { providerData: opts.providerData } } : {}),
     });
 
+    // PREFLIGHT request-size guard (hermes only). The hermes proxy binary hard-
+    // rejects bodies over 1 MiB, and a 413 here is FATAL: the main chat path has
+    // no candidate-fallback loop, so `ok:false` ends the turn — the run is marked
+    // error and the user's message row is deleted, i.e. one silently lost reply.
+    // classifyProviderError already flags 413 as context_overflow{shouldCompress}
+    // but nothing reads shouldCompress (dead flag), so prevention is the only
+    // real defence. Other providers are untouched.
+    const guardedHistory = opts.providerKey === 'hermes'
+      ? trimHistoryForHermes(opts.history, opts.systemPrompt).history
+      : opts.history;
     // toAgentInput returns plain {role, content} objects. Cast to AgentInputItem[]
     // — the SDK accepts these simple message shapes at runtime even though the
     // union type also includes richer variants.
-    const input = toAgentInput(opts.history) as unknown as AgentInputItem[];
+    const input = toAgentInput(guardedHistory) as unknown as AgentInputItem[];
     // maxTurns is only a pathological-loop backstop (0/negative = unlimited —
     // the SDK treats null as no cap); the give-up condition above is the real
     // stop signal, delivered through the abort signal.

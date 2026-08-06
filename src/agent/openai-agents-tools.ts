@@ -7,6 +7,7 @@ import { config } from '../config';
 import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
 import { buildComposioOpenAiTools, dispatchComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
+import { capToolResultForHermes } from './hermes-guard';
 
 /** True when this provider key is routed to the Agents-SDK backbone. */
 export function backboneEnabled(key: string): boolean {
@@ -60,10 +61,20 @@ export async function buildAgentsSdkTools(
       // which itself can reach Composio).
       execute: async (args: unknown) => {
         const argsStr = JSON.stringify(args ?? {});
-        const result = await (t.function.name.startsWith('COMPOSIO_')
+        const raw = await (t.function.name.startsWith('COMPOSIO_')
           ? dispatchComposioTool(t.function.name, argsStr, ctx)
           : dispatchOpenAiTool(t.function.name, argsStr, ctx));
-        try { onToolResult?.(t.function.name, result); } catch { /* observer must never break the tool */ }
+        // MID-LOOP request-size guard (hermes only). The hermes proxy hard-rejects
+        // bodies over 1 MiB, and a single fat tool result is enough to push the
+        // NEXT request over it — killing the turn right AFTER the tool succeeded.
+        // Observed live on Maria Naruse: `413 ... {"toolCalls":1}`. Cap the result
+        // with a self-describing marker so the model knows to narrow its query.
+        const result = providerKey === 'hermes'
+          ? capToolResultForHermes(t.function.name, raw)
+          : raw;
+        // Observe the UNCAPPED result: the give-up counter parses the error
+        // envelope, and truncation could corrupt that JSON into a false "clean".
+        try { onToolResult?.(t.function.name, raw); } catch { /* observer must never break the tool */ }
         return result;
       },
     }),
