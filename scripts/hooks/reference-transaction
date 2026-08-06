@@ -443,6 +443,43 @@ EOF
   fi
 fi
 
+# ── No-op exemption (M9/C1) ───────────────────────────────────────────────────
+# A ref update whose old and new OIDs are identical cannot move refs/heads/main.
+# git emits exactly this shape for the internal reset phase of `git stash` and
+# `git reset --hard HEAD`. Refusing it aborts the transaction AFTER git has
+# already written the working tree (see the ordering note above), so the ref is
+# rolled back but the tree is not: another agent's uncommitted work is destroyed
+# while the caller is told `fatal: ref updates aborted by hook` and reasonably
+# concludes nothing happened. Measured 2026-08-06 in a scratch repo — tracked
+# modification reverted to HEAD, untracked file deleted, rc=1.
+#
+# Zero-width by construction: old == new leaves main pointing exactly where it
+# already was. Ref creation (zero -> X) and deletion (X -> zero) both have
+# old != new and stay fully gated.
+#
+# Placed AFTER the lineage anchor, never before it. The anchor is documented as
+# structurally first for every main_hit event because the 2026-07-30 clobber
+# arrived with a valid lock and no bypass flags; keeping this below it means a
+# corrupted-main collision on a no-op is still detected and audited instead of
+# going dark. Audited rather than a bare `exit 0` so stash/reset — common
+# operations — remain in the forensic log that postmortems are rebuilt from.
+if [ -n "$oldval" ] && [ "$oldval" = "$newval" ]; then
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "reference-transaction" \
+    args "refs/heads/main" \
+    old_head "$oldval" \
+    new_head "$newval" \
+    lock_held "0" \
+    token_ok "0" \
+    mode "noop-exempt" \
+    result "0"
+  exit 0
+fi
+
 # Kill switch disables the gate entirely.
 if [ "$NC_GIT_LOCK_DISABLED" = "1" ]; then
   append_audit \
