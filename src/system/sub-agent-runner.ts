@@ -18,7 +18,7 @@ import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider, type SubAgentComplexity } from './sub-agent-triage';
 import { getSubAgentKimiClient, getSubAgentMinimaxClient, getSubAgentHermesClient } from '../agent/subagent-clients';
 import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
-import { PROMISSORY_RE } from '../agent/promissory';
+import { isPromissory } from '../agent/promissory';
 import type OpenAI from 'openai';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
@@ -508,7 +508,7 @@ async function runOnRoute(
         forcedRetries === 0 &&
         tools.length > 0 &&
         route.family === 'hermes' &&
-        PROMISSORY_RE.test(finalText)
+        isPromissory(finalText)
       ) {
         forcedRetries++;
         logger.warn('sub-agent-runner: promissory no-call detected — forcing tool_choice', {

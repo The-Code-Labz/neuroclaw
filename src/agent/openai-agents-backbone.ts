@@ -31,7 +31,7 @@ setTracingDisabled(true);
 // Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
-import { PROMISSORY_RE } from './promissory';
+import { isPromissory, isDeliveryOnlyTool } from './promissory';
 
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
@@ -74,6 +74,9 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
   let acc = '';
   let toolCalls = 0;
+  // Work tool calls = toolCalls MINUS delivery-only tools (`respond`). Used to
+  // decide whether the turn actually DID anything, for phantom-call enforcement.
+  let workToolCalls = 0;
   // Give-up condition (mirrors the claude-cli plane's CLAUDE_MAX_FAILED_TOOL_CALLS):
   // count FAILED tool calls this turn and bail early with a report-back note
   // instead of letting the model grind to the maxTurns backstop. Dispatchers
@@ -287,6 +290,10 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       if (!mapped) { if (toolsInFlight === 0) armIdle(); continue; }
       if (mapped.kind === 'tool_start') {
         toolCalls++;
+        // `respond` only DELIVERS a reply — it performs no work. A turn whose
+        // only call is `respond` has done nothing, so it must stay eligible for
+        // phantom-call enforcement; gating on raw `toolCalls` would skip it.
+        if (!isDeliveryOnlyTool(mapped.tool)) workToolCalls++;
         toolsInFlight++;
         clearIdle(); // tool executing — pause the model-silence clock
       } else if (mapped.kind === 'tool_done') {
@@ -319,7 +326,7 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // total below so the extra LLM run is not invisible to spend tracking.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let forcedUsageRaw: any;
-    if (toolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && PROMISSORY_RE.test(final)) {
+    if (workToolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && isPromissory(final)) {
       logger.warn('openai-agents-backbone: promissory-no-call detected, forcing retry', {
         agent: opts.agentName, preview: final.trim().slice(0, 160),
       });
