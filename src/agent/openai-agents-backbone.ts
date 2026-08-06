@@ -122,11 +122,28 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   let absAborted = false;
   let absTimer: ReturnType<typeof setTimeout> | undefined;
   const absMaxMs = config.openaiAgents.absoluteMaxMs;
+  // Anchored at turn start, NOT at each arm() call. armAbsolute() is re-armable
+  // (the forced tool_choice retry clears then re-arms it), and a naive re-arm
+  // would grant a FRESH full ceiling each time — two 25m windows = 50m, which
+  // inverts the tuned ladder in config.ts:
+  //   absoluteMaxMs (25m) < RUNAWAY_BUDGET_MS (30m) < WEDGED_JOB_CAP_MS (35m)
+  // Arming only the REMAINING budget keeps the ceiling a true wall-clock bound
+  // on the whole turn no matter how many times it is re-armed.
+  const turnStartedAt = Date.now();
   const armAbsolute = () => {
     if (absMaxMs <= 0) return;
+    if (absTimer) clearTimeout(absTimer);   // never stack timers across re-arms
+    const remaining = absMaxMs - (Date.now() - turnStartedAt);
+    if (remaining <= 0) {
+      // Budget already spent before this arm — trip immediately rather than
+      // handing out a negative/zero delay that setTimeout would fire "soon"
+      // but unpredictably.
+      if (!gaveUp && !idleAborted) { absAborted = true; abort.abort(); }
+      return;
+    }
     absTimer = setTimeout(() => {
       if (!gaveUp && !idleAborted) { absAborted = true; abort.abort(); }
-    }, absMaxMs);
+    }, remaining);
     if (typeof (absTimer as { unref?: () => void }).unref === 'function') (absTimer as unknown as { unref: () => void }).unref();
   };
   const clearAbsolute = () => { if (absTimer) { clearTimeout(absTimer); absTimer = undefined; } };
@@ -294,6 +311,10 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // retry with the SDK's native tool_choice:'required' — a real request-level
     // constraint, not a hint it can ignore. If it still refuses to call
     // anything, deliver an honest failure instead of the fabricated narration.
+    // Raw SDK usage from the forced retry (if one runs) — merged into the turn
+    // total below so the extra LLM run is not invisible to spend tracking.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let forcedUsageRaw: any;
     if (toolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && PROMISSORY_RE.test(final)) {
       logger.warn('openai-agents-backbone: promissory-no-call detected, forcing retry', {
         agent: opts.agentName, preview: final.trim().slice(0, 160),
@@ -308,14 +329,41 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
           modelSettings: { ...(opts.providerData ? { providerData: opts.providerData } : {}), toolChoice: 'required' },
         });
         let forcedToolCalls = 0;
+        // The watchdogs were cleared when the first stream completed. Re-arm them
+        // for the retry: `signal: abort.signal` below is ONLY ever fired by these
+        // timers, so running the retry without them means a wedged forced request
+        // hangs on nothing but the OpenAI SDK's own 600s x2-retry ceiling (~30m) —
+        // which would breach the 25m turn ceiling the ladder depends on.
+        // armAbsolute() arms the REMAINING budget, so this cannot extend the turn.
+        let forcedToolsInFlight = 0;
+        armIdle();
+        armAbsolute();
         const forcedStream = await run(forcedAgent, input, { stream: true, maxTurns, signal: abort.signal });
         for await (const ev of forcedStream) {
           const mapped = mapSdkEvent(ev);
-          if (!mapped) continue;
-          if (mapped.kind === 'tool_start') { forcedToolCalls++; toolCalls++; }
+          if (!mapped) { if (forcedToolsInFlight === 0) armIdle(); continue; }
+          if (mapped.kind === 'tool_start') {
+            forcedToolCalls++; toolCalls++;
+            forcedToolsInFlight++;
+            clearIdle();                       // tool executing — pause the silence clock
+          } else if (mapped.kind === 'tool_done') {
+            if (forcedToolsInFlight > 0) forcedToolsInFlight--;
+            if (forcedToolsInFlight === 0) armIdle();
+          } else if (forcedToolsInFlight === 0) {
+            armIdle();
+          }
           await bridgeBackendEvent(mapped, sink);
         }
         await forcedStream.completed;
+        clearIdle();
+        clearAbsolute();
+        // A watchdog that tripped DURING the retry must bail the same way the
+        // main path does, rather than falling through and reporting a "success".
+        if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
+        // Fold the retry's spend into the turn total (it is a full extra LLM run;
+        // omitting it under-reports cost by ~2x on every enforced turn).
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        forcedUsageRaw = (forcedStream as any).state?.usage ?? (forcedStream as any).usage;
         if (forcedToolCalls > 0) {
           final = (typeof forcedStream.finalOutput === 'string' && forcedStream.finalOutput) ? forcedStream.finalOutput : final;
           logger.info('openai-agents-backbone: forced retry actually called a tool', { agent: opts.agentName, forcedToolCalls });
@@ -325,6 +373,12 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
             `I don't have a real result for that yet. Tell me to try again and I'll actually invoke it this time.`;
         }
       } catch (forceErr) {
+        clearIdle();
+        clearAbsolute();
+        // A watchdog abort surfaces here as a thrown AbortError on some SDK paths —
+        // route it to the same report-back the main stream uses instead of the
+        // generic "hit an error" text, which would misreport a timeout as a tool bug.
+        if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
         logger.warn('openai-agents-backbone: forced tool_choice retry failed', {
           agent: opts.agentName, message: (forceErr as Error).message,
         });
@@ -358,17 +412,24 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // of per-request detail records ({cached_tokens: N} per LLM call in the
     // run) — sum across them. Fall back to object/raw shapes defensively.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const detailEntries: Array<Record<string, any>> = Array.isArray(u?.inputTokensDetails)
-      ? u.inputTokensDetails
-      : (u?.inputTokensDetails ? [u.inputTokensDetails] : (u?.prompt_tokens_details ? [u.prompt_tokens_details] : []));
+    const detailsOf = (x: any): Array<Record<string, any>> => Array.isArray(x?.inputTokensDetails)
+      ? x.inputTokensDetails
+      : (x?.inputTokensDetails ? [x.inputTokensDetails] : (x?.prompt_tokens_details ? [x.prompt_tokens_details] : []));
+    // Both runs' detail records — the forced retry is a second billed LLM call.
+    const detailEntries: Array<Record<string, any>> = [...detailsOf(u), ...detailsOf(forcedUsageRaw)];
     const cachedRaw = detailEntries.reduce((s, d) => {
       const v = d?.cached_tokens ?? d?.cachedTokens;
       return s + (typeof v === 'number' ? v : 0);
     }, 0);
-    const usage = (u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number')
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const num = (x: any): number => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+    const forcedIn  = num(forcedUsageRaw?.inputTokens);
+    const forcedOut = num(forcedUsageRaw?.outputTokens);
+    const mainOk = u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number';
+    const usage = (mainOk || forcedIn > 0 || forcedOut > 0)
       ? {
-          inputTokens:  u.inputTokens,
-          outputTokens: u.outputTokens,
+          inputTokens:  num(u?.inputTokens)  + forcedIn,
+          outputTokens: num(u?.outputTokens) + forcedOut,
           ...(cachedRaw > 0 ? { cachedInputTokens: cachedRaw } : {}),
         }
       : undefined;
