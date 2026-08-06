@@ -21,21 +21,88 @@
 // entirely separate execution paths, and a divergent copy would mean the bug
 // gets fixed on one plane and silently persists on the other.
 //
-// Measured false-positive rate on real message history (2026-08-06):
-//   narrative agents (Kuroka/Albedo/Arlecchino/Venelana/Maria):  1 / 111  = 0.9%
-//   action agent (Yui):                                         24 / 302  = 7.9%
-// The single narrative hit was Maria discussing tooling ("spawning a new
-// sub-agent is blocked"), not prose — so this is safe to run on roleplay text.
+// ---------------------------------------------------------------------------
+// 2026-08-06 REVISION — the first pattern was far too narrow and missed the
+// real-world failures it was written for. Maria Naruse repeatedly promised to
+// run the novel-sanctuary skill and never did; the guard never fired because
+// her actual phrasing matched none of the original alternatives:
+//
+//   "Running it now… ♡"                      MISS
+//   "I'm now going to do that properly"      MISS  (i'm ≠ "i am now")
+//   "I'll do the real call this time."       MISS  ("do" not in the verb list)
+//   "Let me run the skill now"               MISS  ("let me" absent entirely)
+//   "I'm going to run the skill"             MISS  ("run" not in the verb list)
+//
+// 7 of her 8 observed phrasings slipped through. The verb list is now broad
+// (run/execute/ingest/add/fix/update/... plus their -ing forms), and the
+// subject forms cover "i'm", "let me", "about to", "going to".
+//
+// TAIL MATCHING: a genuine promise-to-act is TERMINAL — the model announces the
+// action and then stops. Roleplay prose that happens to contain "I'll call you
+// later" is mid-paragraph. Matching only the last PROMISSORY_TAIL_CHARS keeps
+// essentially all of the detection while halving false positives on narrative
+// agents. Measured on 643 real assistant messages (2026-08-06):
+//
+//   agent      n     old   new(full)     new(tail)
+//   Maria     48       1   8 (16.7%)    7 (14.6%)   <- 7x detection on the failing agent
+//   Kuroka    77       0   5  (6.5%)    2  (2.6%)   <- FP halved by tail matching
+//   Serafall 211       3   8  (3.8%)    3  (1.4%)
+//   Yui      302      24  37 (12.3%)   26  (8.6%)   <- mostly TRUE positives (narrates instead of generating)
+//   Venelana   5       0   0  (0.0%)    0  (0.0%)
+//
+// A false positive costs one forced tool call, which the SDK resets to 'auto'
+// immediately after (resetToolChoice defaults true) — bounded and recoverable.
+// A false NEGATIVE costs the user a fabricated "done" for work never performed,
+// which is exactly what happened here. The asymmetry justifies the wider net.
 
-export const PROMISSORY_RE =
-  /\b(calling (the )?tool|generating now|one moment|spawning (a |the )?(new )?(sub-?agent)|i(?:'ll| will| am going to| am now)\s+(actually\s+)?(generate|call|message|search|spawn)\b)/i;
+/** Verbs that denote doing work, in base and -ing form. */
+const PROMISSORY_VERB =
+  '(?:generate|call|message|search|spawn|run|execute|ingest|add|fix|update|create|fetch|build|start|deploy|do|trigger|invoke)';
+const PROMISSORY_VERB_ING =
+  '(?:generating|calling|messaging|searching|spawning|running|executing|ingesting|adding|fixing|updating|creating|fetching|building|starting|deploying|doing|triggering|invoking)';
+
+export const PROMISSORY_RE = new RegExp(
+  '(?:' +
+    // "I'll run …", "I'm going to call …", "let me run …", "about to spawn …"
+    `\\b(?:i'?(?:ll|m)|i will|i am|let me|going to|about to)` +
+      `\\s+(?:now\\s+|actually\\s+|really\\s+|just\\s+)*` +
+      `(?:go(?:ing)?\\s+(?:ahead\\s+)?(?:and|to)\\s+)*(?:${PROMISSORY_VERB})\\b` +
+    '|' +
+    // "Running it now", "generating the first panel now", "Generating now"
+    `\\b${PROMISSORY_VERB_ING}\\b[^.!?\\n]{0,40}\\b(?:right\\s+)?now\\b` +
+    '|' +
+    '\\bone moment\\b|\\bcalling (?:the )?tool\\b|\\bspawning (?:a |the )?(?:new )?sub-?agent\\b' +
+  ')',
+  'i',
+);
+
+/**
+ * How much of the message tail to inspect. A promise-to-act is terminal; this
+ * window is what keeps roleplay prose from tripping the guard.
+ */
+export const PROMISSORY_TAIL_CHARS = 220;
+
+/**
+ * Tools that only DELIVER a reply — they perform no work of their own. A turn
+ * whose sole tool call is one of these has done nothing, so it must still be
+ * eligible for phantom-call enforcement. Callers should exclude these when
+ * counting "did this turn actually do anything?".
+ */
+export const DELIVERY_ONLY_TOOLS = new Set(['respond', 'mcp__neuroclaw__respond']);
+
+/** True when `tool` merely delivers a reply rather than performing work. */
+export function isDeliveryOnlyTool(tool: string | null | undefined): boolean {
+  if (!tool) return false;
+  return DELIVERY_ONLY_TOOLS.has(tool) || DELIVERY_ONLY_TOOLS.has(tool.replace(/^.*__/, ''));
+}
 
 /**
  * True when `text` promises an action the model did not actually take.
- * Callers must ALSO check that zero tool calls were emitted and that tools were
- * offered — this only inspects the language.
+ * Only the TAIL of the message is inspected (see PROMISSORY_TAIL_CHARS).
+ * Callers must ALSO check that zero *work* tool calls were emitted (see
+ * `isDeliveryOnlyTool`) and that tools were offered — this only inspects language.
  */
 export function isPromissory(text: string | null | undefined): boolean {
   if (!text) return false;
-  return PROMISSORY_RE.test(text);
+  return PROMISSORY_RE.test(text.slice(-PROMISSORY_TAIL_CHARS));
 }
