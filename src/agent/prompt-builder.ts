@@ -461,9 +461,12 @@ function buildHermesAwarenessBlock(tools: ChatCompletionTool[], agentSkills?: st
     }
   }
 
-  // Discovery pointer replaces the full catalog dump. `list_skills` returns the
-  // live set on demand, so capability awareness is preserved at ~0 prompt cost.
-  awarenessBlock += `\n\n### Skill Library\nA large shared skill library is available to you. It is NOT listed here — call \`list_skills\` to search or browse it, then \`run_skill_script\` to execute one. Never tell the user a skill does not exist without calling \`list_skills\` first.`;
+  // Discovery pointer replaces the full catalog dump. NOTE: this only works
+  // because list_skills is a SEARCH (query + hard cap) — an unfiltered dump of
+  // the live catalog is ~920 KB / ~230k tokens, i.e. bigger than the proxy body
+  // limit and half a 500k context. Teach the query form explicitly; Grok will
+  // not infer it, and a bare "call list_skills" pointer is a broken path.
+  awarenessBlock += `\n\n### Skill Library — SEARCHABLE, not listed\nThousands of shared skills are available to you. They are deliberately NOT listed here (the catalog is far too large to inline). Reach any of them with a SEARCH:\n\`list_skills({ query: "<keywords>" })\` → read \`scripts\` on the match → \`run_skill_script({ skill_name, script, args })\`.\nAlways pass \`query\` (an unfiltered call is truncated), and try a second phrasing before concluding nothing matched. Never tell the user a skill is unavailable unless \`list_skills\` returned \`matched: 0\` for a relevant query THIS turn.`;
   awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term memory — distilled session summaries, agent memories, decisions and preferences (Supabase pgvector + FTS)\n- \`write_vault_note\`: persist a distilled lesson (decision / procedure / preference / insight) to long-term memory — never the raw chat\n- \`save_session_summary\`: snapshot the current session into long-term memory before context fills up\n- \`search_knowledge_base\` / \`search_code_examples\`: query the indexed RAG knowledge base`;
   awarenessBlock += `\n\n### Tool-Result Integrity — Never Fabricate Outcomes\nWhen you say you will call a tool (generate an image, message another agent, search, etc.), you MUST actually emit that tool_call before describing any result. Never invent, paraphrase-from-memory, or pre-write what another agent "said", "responded", or "confirmed" — only report the literal content returned by the tool_call you just made this turn. This applies especially to \`message_agent\`: if it returns \`ok:false\` (including \`timedOut:true\`), say plainly that the call failed or is still running — quote the returned \`hint\`/\`error\` — and do not substitute a fabricated reply in its place. A tool result you did not actually receive does not exist.`;
   return awarenessBlock;

@@ -4166,21 +4166,78 @@ Requires ABACUS_API_KEY in .env.`,
   // so an attacker-controlled arg string can't inject more commands.
   {
     name:        'list_skills',
-    description: 'List every skill registered on disk (project-local, user-global, installed skill packs, plugins, and marketplaces). Returns name, description, source, and the scripts each skill exposes. Pass include_body=true to also get the markdown body of each skill.',
+    // core: sub-agents got 27 upfront tools with NO skill discovery at all, so a
+    // delegated "run the novel-sanctuary skill" task truthfully reported "skill
+    // not available" — it was reachable only via search_tools → call_tool, an
+    // indirection the model never traversed. Now that the handler is a bounded
+    // search (not a 920 KB dump) it is cheap and safe to offer everywhere.
+    core:        true,
+    description: 'Search the skill library (project-local, user-global, skill packs, plugins, marketplaces). ALWAYS pass `query` — there are thousands of skills and an unfiltered listing is truncated to the first page. Returns name, description, triggers and the scripts each skill exposes; feed `scripts[0]` straight into run_skill_script. e.g. list_skills({query:"novel sanctuary"}).',
     schema:      S.listSkillsSchema,
     shape:       S.listSkillsShape,
     handler: async (args) => {
-      const skills = listSkills().map(s => ({
+      // HARD CAP. An unfiltered dump of the live catalog serializes to ~920 KB
+      // (~230k tokens) — larger than the Hermes/Grok proxy body limit and half
+      // of a 500k context window, so the "just call list_skills to discover"
+      // path was catastrophically unusable. Discovery must be a SEARCH.
+      const DEFAULT_LIMIT = 40;
+      const MAX_BODIES    = 3;   // full markdown bodies are large; only for narrowed queries
+      const DESC_CAP      = 180;
+
+      const all   = listSkills();
+      const limit = Math.min(args.limit ?? DEFAULT_LIMIT, 200);
+      const q     = (args.query ?? '').trim().toLowerCase();
+      const terms = q ? q.split(/\s+/).filter(Boolean) : [];
+
+      // Relevance rank: exact name > name substring > trigger > description.
+      // Every term must match somewhere (AND), so multi-word queries narrow.
+      const scored = terms.length === 0
+        ? all.map(s => ({ s, score: 0 }))
+        : all
+            .map(s => {
+              const name = s.name.toLowerCase();
+              const desc = (s.description ?? '').toLowerCase();
+              const trig = (s.triggers ?? []).join(' ').toLowerCase();
+              let score = 0;
+              for (const t of terms) {
+                if (name === t)                  score += 100;
+                else if (name.includes(t))       score += 40;
+                else if (trig.includes(t))       score += 15;
+                else if (desc.includes(t))       score += 5;
+                else return null;                // term matched nothing → drop
+              }
+              return { s, score };
+            })
+            .filter((x): x is { s: typeof all[number]; score: number } => x !== null)
+            .sort((a, b) => b.score - a.score);
+
+      const page = scored.slice(0, limit);
+      const skills = page.map(({ s }, i) => ({
         name:        s.name,
-        description: s.description,
+        description: (s.description ?? '').slice(0, DESC_CAP),
         source:      s.source,
         triggers:    s.triggers,
         tools:       s.tools,
         scripts:     s.scripts,
-        path:        s.path,
-        ...(args.include_body ? { body: s.body } : {}),
+        // `path` intentionally omitted — internal detail, pure token bulk.
+        ...(args.include_body && i < MAX_BODIES ? { body: s.body } : {}),
       }));
-      return { ok: true, count: skills.length, skills };
+
+      const truncated = scored.length > page.length;
+      return {
+        ok:       true,
+        total:    all.length,
+        matched:  scored.length,
+        returned: skills.length,
+        truncated,
+        ...(truncated
+          ? { hint: `Showing ${skills.length} of ${scored.length} matches. Narrow with a more specific \`query\` (or raise \`limit\`, max 200).` }
+          : {}),
+        ...(terms.length === 0
+          ? { hint_query: `No \`query\` supplied — this is the first ${skills.length} of ${all.length} skills in name order. Pass \`query\` to actually find something.` }
+          : {}),
+        skills,
+      };
     },
   },
   {

@@ -100,11 +100,16 @@ export const SSH_DISCIPLINE =
  * SSH_DISCIPLINE (per-agent DB flag), not extra_core_tools.
  */
 export const SKILL_DISCIPLINE =
-  '\n\n## Skill discipline — check list_skills before concluding a capability doesn\'t exist\n' +
-  'Not every capability is its own named tool. Many live as SKILLS — bundled instructions + scripts under ' +
+  '\n\n## Skill discipline — SEARCH list_skills before saying a capability does not exist\n' +
+  'Not every capability is its own named tool. Thousands live as SKILLS — bundled instructions + scripts under ' +
   '.claude/skills/<name>/ — invoked generically via `run_skill_script` (or `manage_skill`/`manage_skill_script` to ' +
-  'author new ones), not as individually-registered tools. If a user asks you to use a named capability and ' +
-  '`search_tools` comes up empty, do NOT conclude it doesn\'t exist — call `list_skills` first to check whether it\'s ' +
-  'implemented as a skill instead. A skill named e.g. "novel-sanctuary" is invoked as ' +
-  '`run_skill_script(skill_name: "novel-sanctuary", script: "<its script filename>", args: [...])`, never by ' +
-  'searching for a tool with that literal name.\n';
+  'author new ones). They are NOT in your tool list and you will NOT remember them, so treat the skill library ' +
+  'like a search index you must query, not a menu you can recall.\n' +
+  'The exact three-step sequence, every time:\n' +
+  '1. `list_skills({ query: "<keywords from the request>" })` — ALWAYS pass `query`; an unfiltered call is truncated. ' +
+  'Try more than one phrasing before giving up (e.g. "novel sanctuary", then "novel", then "sanctuary").\n' +
+  '2. Read `scripts` on the match — that is the exact filename to run. Do NOT guess a script name.\n' +
+  '3. `run_skill_script({ skill_name: "<name>", script: "<scripts[0]>", args: [...] })`.\n' +
+  'NEVER tell the user a skill is missing, unavailable, or does not exist until you have actually called ' +
+  '`list_skills` with a relevant `query` THIS TURN and it returned `matched: 0`. "I don\'t have access to that skill" ' +
+  'is a claim about a search you must actually run first.\n';

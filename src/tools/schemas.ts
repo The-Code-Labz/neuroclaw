@@ -561,7 +561,9 @@ export const manageSkillScriptShape = {
 export const manageSkillScriptSchema = z.object(manageSkillScriptShape);
 
 export const listSkillsShape = {
-  include_body: z.boolean().optional().describe('When true, return each skill\'s full markdown body. Default false (just metadata + scripts list).'),
+  query:        z.string().optional().describe('Keyword(s) to search for across skill names, descriptions and triggers. STRONGLY RECOMMENDED — there are thousands of skills, and an unfiltered listing is truncated. e.g. "novel sanctuary", "youtube thumbnail", "seo".'),
+  limit:        z.number().int().min(1).max(200).optional().describe('Max skills to return (default 40, hard max 200). Results are relevance-ranked when `query` is supplied.'),
+  include_body: z.boolean().optional().describe('When true, return each matching skill\'s full markdown body. Only applied to the first few matches — narrow with `query` first.'),
 };
 export const listSkillsSchema = z.object(listSkillsShape);
 
