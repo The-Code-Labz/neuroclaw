@@ -10,6 +10,7 @@ import { resolveFamilyBaseURL } from '../system/subagent-providers-store';
 
 let kimiClient: OpenAI | null = null;
 let minimaxClient: OpenAI | null = null;
+let hermesClient: OpenAI | null = null;
 
 /**
  * Thrown when a sub-agent family is selected but has no key configured. The
@@ -58,7 +59,28 @@ export function getSubAgentMinimaxClient(): OpenAI {
   return minimaxClient;
 }
 
+/**
+ * Hermes (Grok) sub-agent client — points at the LOCAL hermes proxy.
+ *
+ * Unlike kimi/minimax there is no API key: the proxy is an unauthenticated
+ * loopback service that holds the xAI OAuth credential itself. The OpenAI SDK
+ * requires a non-empty apiKey string, so we send a sentinel the proxy ignores.
+ * This is why the family carries `requiresKey: false` in the providers store —
+ * the key-presence gate would otherwise make it permanently un-enableable.
+ */
+export function getSubAgentHermesClient(): OpenAI {
+  const baseURL = resolveFamilyBaseURL('hermes');
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  if (!hermesClient || (hermesClient as any)._baseURL !== baseURL) {
+    hermesClient = new OpenAI({ apiKey: 'local-hermes-proxy', baseURL });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (hermesClient as any)._baseURL = baseURL;
+  }
+  return hermesClient;
+}
+
 export function resetSubAgentClients(): void {
   kimiClient = null;
   minimaxClient = null;
+  hermesClient = null;
 }

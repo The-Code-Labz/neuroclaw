@@ -618,13 +618,19 @@ export const config = {
       proxyUrl: process.env.HERMES_PROXY_URL?.trim() || 'http://127.0.0.1:8645/v1',
       model:    process.env.HERMES_MODEL?.trim()     || 'grok-4.3',
       // ── Request-size guard (src/agent/hermes-guard.ts) ────────────────────
-      // The hermes proxy binary hard-rejects bodies over 1 MiB:
+      // The proxy caps request bodies via aiohttp's `client_max_size`. hermes'
+      // proxy/server.py sets MAX_REQUEST_BYTES = 10_000_000; a proxy started
+      // BEFORE that upstream fix silently inherits aiohttp's 1 MiB default and
+      // rejects with:
       //   "413 Maximum request body size 1048576 exceeded, actual body size 1310222"
-      // `hermes proxy start` exposes only --provider/--host/--port, so this
-      // cannot be raised upstream — we must stay under it. NOTE this is the
-      // BINDING constraint, not grok-4.3's 1M-token context: 1 MiB of JSON is
-      // only ~250-300k tokens.
-      bodyCapBytes:  parseInt(process.env.HERMES_BODY_CAP_BYTES ?? '1048576', 10),
+      // hermes is an editable pip install, so a long-lived daemon can serve
+      // stale code for weeks after the source is patched (observed: source
+      // fixed 2026-08-04, proxy running since 2026-07-10). If 413s reappear,
+      // the proxy is stale — restart it rather than lowering this:
+      //   tmux kill-session -t hermes-proxy
+      //   tmux new-session -d -s hermes-proxy "hermes proxy start --provider xai"
+      // Verified live 2026-08-06: a 1.25 MB body returns 200, not 413.
+      bodyCapBytes:  parseInt(process.env.HERMES_BODY_CAP_BYTES ?? '10000000', 10),
       // Fraction of the cap reserved for what the call site can't measure: the
       // Agents-SDK request envelope, the serialized tool schemas (large — the
       // full registry), and the assistant's own tool-call payloads.
@@ -791,6 +797,33 @@ export const config = {
         enabled: process.env.SUBAGENT_MINIMAX_ENABLED !== undefined
                    ? process.env.SUBAGENT_MINIMAX_ENABLED === 'true'
                    : !!(process.env.MINIMAX_ANTHROPIC_KEY?.trim()),
+      },
+      // Uncensored / narrative sub-agent route — Grok via the LOCAL hermes proxy.
+      // Exists because Kimi and MiniMax refuse the mature-fiction work the hermes
+      // agents (Kuroka, Albedo, Arlecchino, Maria, Venelana…) are built for: a
+      // subtask spawned by one of those agents used to fall through to MiniMax
+      // and come back refused. Routing is by PARENT PROVIDER inheritance, not
+      // keyword sniffing — see sub-agent-runner.ts.
+      //
+      // NOTE: the proxy is a LOCAL UNAUTHENTICATED endpoint — there is no API
+      // key, so this family is gated on reachability/opt-in rather than key
+      // presence (subagent-providers-store.ts `requiresKey: false`).
+      hermes: {
+        // Defaults to the main hermes proxy so one process serves both planes.
+        baseURL: process.env.SUBAGENT_HERMES_BASE_URL?.trim()
+                   || process.env.HERMES_PROXY_URL?.trim()
+                   || 'http://127.0.0.1:8645/v1',
+        model:   process.env.SUBAGENT_HERMES_MODEL?.trim()
+                   || process.env.HERMES_MODEL?.trim()
+                   || 'grok-4.3',
+        // Enabled by default: subscription-billed ($0 marginal) and the proxy is
+        // local. Set SUBAGENT_HERMES_ENABLED=false to keep it out of routing.
+        enabled: process.env.SUBAGENT_HERMES_ENABLED !== undefined
+                   ? process.env.SUBAGENT_HERMES_ENABLED === 'true'
+                   : true,
+        // One local process on one port — the cloud-tuned providerMaxConcurrent
+        // (6) would queue requests against a single uvicorn worker. Keep it low.
+        maxConcurrent: parseInt(process.env.SUBAGENT_HERMES_MAX_CONCURRENT ?? '2', 10),
       },
       // Comma-separated tools blocked for sub-agents (spawnDepth >= 1).
       // fs_read/fs_list are read-only and allowed — sub-agents need them to inspect cloned repos etc.
