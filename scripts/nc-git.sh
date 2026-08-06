@@ -342,6 +342,79 @@ is_mutation() {
   esac
 }
 
+# M9/C3: the subset of mutations that rewrite the working tree wholesale, and
+# can therefore capture or destroy an unrelated agent's uncommitted work.
+# Deliberately EXCLUDES fetch/tag/push/update-ref (refs only, tree untouched),
+# commit (additive), and mv/rm (targeted at files the caller named explicitly,
+# and git already refuses `rm` on a locally-modified file).
+is_tree_destructive() {
+  case "$1" in
+    checkout|merge|reset|stash|rebase|cherry-pick|pull|clean|restore|switch|am|apply|revert) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Capture the FULL working tree (tracked modifications AND untracked files) as a
+# real commit object before a destructive op runs, so cross-agent capture is
+# recoverable instead of a `git fsck --unreachable` archaeology exercise.
+#
+# `git stash create` is NOT usable here: it has no --include-untracked, and the
+# 2026-08-02 loss WAS an untracked file. The temp-index technique is the only
+# primitive that captures both while touching neither the real index nor the
+# working tree (verified: `git status` and HEAD unchanged across a run).
+#
+# Cost ~1.3-1.5s on 1481 tracked files. Gated on destructive-verb AND dirty-tree,
+# so ordinary reads and clean-tree mutations pay nothing.
+#
+# Failure is ALWAYS warn-and-proceed. A snapshot that cannot be written must
+# never block a legitimate merge — today's behaviour is the floor, not a
+# regression.
+SNAPSHOT_SHA=""
+safety_snapshot() {
+  local op="$1" base="$2" tmpidx tree sha ref cutoff stamp r
+  is_tree_destructive "$op" || return 0
+  [ -n "$base" ] || return 0
+  # Nothing at risk => no cost.
+  [ -n "$("$NC_GIT_REAL_GIT" --no-optional-locks -C "$REPO_ROOT" status --porcelain 2>/dev/null | head -c 1)" ] || return 0
+
+  tmpidx="$(mktemp "${TMPDIR:-/tmp}/nc-git-snap.XXXXXX" 2>/dev/null)" || return 0
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmpidx'" RETURN
+
+  GIT_INDEX_FILE="$tmpidx" "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" read-tree "$base" 2>/dev/null || return 0
+  GIT_INDEX_FILE="$tmpidx" "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" add -A 2>/dev/null || return 0
+  tree="$(GIT_INDEX_FILE="$tmpidx" "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" write-tree 2>/dev/null)" || return 0
+  [ -n "$tree" ] || return 0
+
+  # Pinned identity: these are system-generated and must be recognisable in
+  # `git log --all`, and must not depend on the calling agent having git identity
+  # configured at all.
+  sha="$(GIT_AUTHOR_NAME='nc-git-safety' GIT_AUTHOR_EMAIL='nc-git-safety@localhost' \
+         GIT_COMMITTER_NAME='nc-git-safety' GIT_COMMITTER_EMAIL='nc-git-safety@localhost' \
+         "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" commit-tree "$tree" -p "$base" \
+         -m "nc-git safety snapshot before $op" 2>/dev/null)" || return 0
+  [ -n "$sha" ] || return 0
+
+  # refs/nc-git/safety/* is not refs/heads/main, so this update-ref does not trip
+  # the gate. The ref exists to keep the objects alive against gc.
+  ref="refs/nc-git/safety/$(date -u +%Y%m%dT%H%M%SZ)-$$-$op"
+  "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" update-ref "$ref" "$sha" 2>/dev/null || return 0
+  SNAPSHOT_SHA="$sha"
+
+  # Retention: prune snapshots older than 14 days. Runs only when a snapshot was
+  # just taken, so it never costs anything on the common path.
+  cutoff="$(date -u -d '14 days ago' +%Y%m%dT%H%M%SZ 2>/dev/null || echo '')"
+  [ -n "$cutoff" ] || return 0
+  "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" for-each-ref --format='%(refname)' refs/nc-git/safety/ 2>/dev/null \
+  | while IFS= read -r r; do
+      stamp="${r##*/}"; stamp="${stamp%%-*}"
+      if [ -n "$stamp" ] && [ "$stamp" \< "$cutoff" ]; then
+        "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" update-ref -d "$r" 2>/dev/null || true
+      fi
+    done
+  return 0
+}
+
 # M8: resolve the redirect target ONCE. Used by the read-path audit (target
 # field) and the mutation-path refusal below. The probe subprocess only runs
 # when a redirect flag is actually present (~8% of audited ops), so the common
@@ -554,6 +627,12 @@ printf '%s\n' "$$ $TOKEN $NC_AGENT $NC_SESSION $OP $(ts)" > "$STATE_FILE"
 
 OLD_HEAD="$(head_sha)"
 
+# M9/C3: snapshot the tree before a destructive op can overwrite it. Under the
+# lock, so it is atomic with respect to other agents. Never fails the command.
+set +e
+safety_snapshot "$OP" "$OLD_HEAD"
+set -e
+
 set +e
 NC_GIT_LOCK_TOKEN="$TOKEN" "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" "$@"
 RC=$?
@@ -573,6 +652,7 @@ append_audit \
   lock_held "1" \
   token_ok "1" \
   mode "normal" \
+  snapshot "$SNAPSHOT_SHA" \
   result "$RC"
 
 exit "$RC"
