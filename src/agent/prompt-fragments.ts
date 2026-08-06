@@ -88,3 +88,23 @@ export const SSH_DISCIPLINE =
   '`ssh`/`scp`/`sftp` command via bash_run, even if you know a host/IP — that bypasses broker-resolved credentials, ' +
   'the allow-list, and the audit trail, and has caused real incidents before. If a machine you need isn\'t in ' +
   '`ssh_list_machines`, tell the user it needs to be registered in Connect → Machines rather than working around it.\n';
+
+/**
+ * Skill discipline: real incident — an agent asked to run a named capability
+ * (e.g. "novel sanctuary") called search_tools for a tool with that literal
+ * name, got zero results, and concluded the capability didn't exist. It was
+ * actually a fully working SKILL (.claude/skills/<name>/), invoked generically
+ * through run_skill_script rather than as its own named tool — so search_tools
+ * alone can never surface it. list_skills/run_skill_script/manage_skill are
+ * available to every exec_enabled agent, so this is gated the same way as
+ * SSH_DISCIPLINE (per-agent DB flag), not extra_core_tools.
+ */
+export const SKILL_DISCIPLINE =
+  '\n\n## Skill discipline — check list_skills before concluding a capability doesn\'t exist\n' +
+  'Not every capability is its own named tool. Many live as SKILLS — bundled instructions + scripts under ' +
+  '.claude/skills/<name>/ — invoked generically via `run_skill_script` (or `manage_skill`/`manage_skill_script` to ' +
+  'author new ones), not as individually-registered tools. If a user asks you to use a named capability and ' +
+  '`search_tools` comes up empty, do NOT conclude it doesn\'t exist — call `list_skills` first to check whether it\'s ' +
+  'implemented as a skill instead. A skill named e.g. "novel-sanctuary" is invoked as ' +
+  '`run_skill_script(skill_name: "novel-sanctuary", script: "<its script filename>", args: [...])`, never by ' +
+  'searching for a tool with that literal name.\n';

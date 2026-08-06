@@ -3903,10 +3903,20 @@
         "description": "Filename of the script inside that skill's scripts/ folder, e.g. \"extract.py\". Single segment — no path components."
       },
       "args": {
-        "description": "Argv passed to the script. Each element is one CLI argument; no shell interpolation.",
+        "description": "Argv passed to the script. Each element is one CLI argument; no shell interpolation. Numbers/booleans are accepted and coerced to strings automatically (some models emit \"--limit\": 10 as a raw JSON number instead of a string).",
         "type": "array",
         "items": {
-          "type": "string"
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "number"
+            },
+            {
+              "type": "boolean"
+            }
+          ]
         }
       },
       "stdin": {

@@ -4170,10 +4170,15 @@ Requires ABACUS_API_KEY in .env.`,
       let scriptPath: string;
       try { scriptPath = getSkillScriptPath(args.skill_name, args.script); }
       catch (err) { return { ok: false, error: (err as Error).message }; }
+      // Some models (Grok-4.3/hermes, confirmed live) emit numeric/boolean argv
+      // elements as raw JSON (e.g. --limit: 10) instead of strings. Coerce here
+      // rather than in the zod schema — a .transform() there breaks z.toJSONSchema
+      // generation (zod 4 can't represent transforms in JSON Schema output).
+      const coercedArgs = args.args?.map((v: string | number | boolean) => typeof v === 'string' ? v : String(v));
       const result = await runSkillScript({
         skillName:  args.skill_name,
         scriptPath,
-        args:       args.args,
+        args:       coercedArgs,
         stdin:      args.stdin,
         cwd:        args.cwd,
         timeout_ms: args.timeout_ms,

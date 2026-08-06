@@ -21,6 +21,14 @@ import { trimHistoryForHermes } from './hermes-guard';
 // when no OPENAI_API_KEY is set — true for every non-OpenAI provider here.
 setTracingDisabled(true);
 
+// Promissory-no-call detection (hermes/Grok pattern, confirmed repeatedly:
+// Yui narrating "Calling the tool now…" then never calling generate_image;
+// Maria narrating "spawning a sub-agent" / "messaging Felicity" with zero
+// real tool calls in the log). The model commits to an action in prose but
+// emits no tool call this turn. Broad enough to catch the confirmed phrasing
+// without matching ordinary future-tense conversation.
+const PROMISSORY_RE = /\b(calling (the )?tool|generating now|one moment|spawning (a |the )?(new )?(sub-?agent)|i(?:'ll| will| am going to| am now)\s+(actually\s+)?(generate|call|message|search|spawn)\b)/i;
+
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
   model:        string;
@@ -279,7 +287,51 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
 
     // Prefer the SDK's finalOutput, but fall back to the streamed accumulation
     // if it's absent or empty (defensive — never return '' when text streamed).
-    const final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
+    let final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
+
+    // Hard enforcement (not another prompt nudge) for the promissory-no-call
+    // pattern: if the model narrated an action but called nothing, force ONE
+    // retry with the SDK's native tool_choice:'required' — a real request-level
+    // constraint, not a hint it can ignore. If it still refuses to call
+    // anything, deliver an honest failure instead of the fabricated narration.
+    if (toolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && PROMISSORY_RE.test(final)) {
+      logger.warn('openai-agents-backbone: promissory-no-call detected, forcing retry', {
+        agent: opts.agentName, preview: final.trim().slice(0, 160),
+      });
+      try {
+        const forcedModel = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
+        const forcedAgent = new Agent({
+          name:         opts.agentName || 'agent',
+          instructions: opts.systemPrompt,
+          model:        forcedModel,
+          tools,
+          modelSettings: { ...(opts.providerData ? { providerData: opts.providerData } : {}), toolChoice: 'required' },
+        });
+        let forcedToolCalls = 0;
+        const forcedStream = await run(forcedAgent, input, { stream: true, maxTurns, signal: abort.signal });
+        for await (const ev of forcedStream) {
+          const mapped = mapSdkEvent(ev);
+          if (!mapped) continue;
+          if (mapped.kind === 'tool_start') { forcedToolCalls++; toolCalls++; }
+          await bridgeBackendEvent(mapped, sink);
+        }
+        await forcedStream.completed;
+        if (forcedToolCalls > 0) {
+          final = (typeof forcedStream.finalOutput === 'string' && forcedStream.finalOutput) ? forcedStream.finalOutput : final;
+          logger.info('openai-agents-backbone: forced retry actually called a tool', { agent: opts.agentName, forcedToolCalls });
+        } else {
+          logger.warn('openai-agents-backbone: forced tool_choice still produced zero tool calls', { agent: opts.agentName });
+          final = `I described taking an action just now but didn't actually call the tool — that was wrong to say. ` +
+            `I don't have a real result for that yet. Tell me to try again and I'll actually invoke it this time.`;
+        }
+      } catch (forceErr) {
+        logger.warn('openai-agents-backbone: forced tool_choice retry failed', {
+          agent: opts.agentName, message: (forceErr as Error).message,
+        });
+        final = `I described taking an action just now but hit an error actually calling the tool. Tell me to try again.`;
+      }
+    }
+
     // 200-error-sentinel guard: some providers (e.g. VoidAI when an upstream model
     // is down) return HTTP 200 with finish_reason:"error" and the error envelope AS
     // the content — the SDK surfaces it as a normal reply. Detect it and fail the

@@ -525,7 +525,8 @@ export const claimNextTaskSchema = z.object(claimNextTaskShape);
 export const runSkillScriptShape = {
   skill_name: z.string().describe('Name of the skill that owns the script (must already exist; create one with manage_skill first).'),
   script:     z.string().describe('Filename of the script inside that skill\'s scripts/ folder, e.g. "extract.py". Single segment — no path components.'),
-  args:       z.array(z.string()).optional().describe('Argv passed to the script. Each element is one CLI argument; no shell interpolation.'),
+  args:       z.array(z.union([z.string(), z.number(), z.boolean()])).optional()
+    .describe('Argv passed to the script. Each element is one CLI argument; no shell interpolation. Numbers/booleans are accepted and coerced to strings automatically (some models emit "--limit": 10 as a raw JSON number instead of a string).'),
   stdin:      z.string().optional().describe('Optional input piped to the script\'s stdin (capped at 1 MB).'),
   cwd:        z.string().optional().describe('Working directory for the script. Defaults to the script\'s folder.'),
   timeout_ms: z.number().int().optional().describe('Hard timeout in ms. Capped at 2× EXEC_TIMEOUT_MS.'),
