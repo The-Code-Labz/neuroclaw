@@ -77,6 +77,12 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   // Work tool calls = toolCalls MINUS delivery-only tools (`respond`). Used to
   // decide whether the turn actually DID anything, for phantom-call enforcement.
   let workToolCalls = 0;
+  // Work tool calls that returned a CLEAN result (no error envelope). This — not
+  // `workToolCalls` — is the real "did anything actually happen" signal. A turn
+  // that called a tool, got an error envelope back, and then narrated success is
+  // fabricating just as much as one that called nothing; gating enforcement on
+  // the raw call count lets that class through. Incremented in onToolResult.
+  let okWorkToolCalls = 0;
   // Give-up condition (mirrors the claude-cli plane's CLAUDE_MAX_FAILED_TOOL_CALLS):
   // count FAILED tool calls this turn and bail early with a report-back note
   // instead of letting the model grind to the maxTurns backstop. Dispatchers
@@ -155,15 +161,19 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
   };
   const clearAbsolute = () => { if (absTimer) { clearTimeout(absTimer); absTimer = undefined; } };
   const onToolResult = (name: string, result: string) => {
+    // A clean result only counts as real work if the tool DOES work. `respond`
+    // always succeeds and only delivers text, so crediting it here would let a
+    // narrate-and-deliver turn masquerade as productive.
+    const isWork = !isDeliveryOnlyTool(name);
     let parsed: unknown;
     // Non-JSON result = a tool that ran and returned plain text → progress, wipe streak.
-    try { parsed = JSON.parse(result); } catch { failStreak = 0; return; }
-    if (!parsed || typeof parsed !== 'object') { failStreak = 0; return; }
+    try { parsed = JSON.parse(result); } catch { failStreak = 0; if (isWork) okWorkToolCalls++; return; }
+    if (!parsed || typeof parsed !== 'object') { failStreak = 0; if (isWork) okWorkToolCalls++; return; }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const p = parsed as any;
     // Clean result (no error envelope) = real progress → reset the streak. The
     // give-up means "it KEEPS failing" — a CONSECUTIVE notion, not a running total.
-    if (!p.error && p.ok !== false) { failStreak = 0; return; }
+    if (!p.error && p.ok !== false) { failStreak = 0; if (isWork) okWorkToolCalls++; return; }
     failedToolCalls++;                       // cumulative (reporting)
     failStreak++;                            // consecutive (drives bail)
     lastFailedTool = name;
@@ -317,18 +327,26 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // if it's absent or empty (defensive — never return '' when text streamed).
     let final = (typeof stream.finalOutput === 'string' && stream.finalOutput) ? stream.finalOutput : acc;
 
-    // Hard enforcement (not another prompt nudge) for the promissory-no-call
-    // pattern: if the model narrated an action but called nothing, force ONE
-    // retry with the SDK's native tool_choice:'required' — a real request-level
-    // constraint, not a hint it can ignore. If it still refuses to call
-    // anything, deliver an honest failure instead of the fabricated narration.
+    // Hard enforcement (not another prompt nudge) for the promissory-no-work
+    // pattern: if the model narrated an action but nothing actually SUCCEEDED,
+    // force ONE retry with the SDK's native tool_choice:'required' — a real
+    // request-level constraint, not a hint it can ignore. If it still produces
+    // no successful work, deliver an honest failure instead of the narration.
+    //
+    // Gate on okWorkToolCalls, NOT workToolCalls: the two failure classes are
+    //   (a) narrated an action, called nothing            → 0 calls,  0 ok
+    //   (b) narrated an action, called tools, ALL errored  → N calls,  0 ok
+    // (b) is the one that produced fabricated "done" reports in practice, and
+    // the old raw-count gate skipped it entirely. Note >=3 consecutive failures
+    // already trip the give-up bail; this covers the 1-2 failure window under it.
     // Raw SDK usage from the forced retry (if one runs) — merged into the turn
     // total below so the extra LLM run is not invisible to spend tracking.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let forcedUsageRaw: any;
-    if (workToolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && isPromissory(final)) {
-      logger.warn('openai-agents-backbone: promissory-no-call detected, forcing retry', {
-        agent: opts.agentName, preview: final.trim().slice(0, 160),
+    if (okWorkToolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && isPromissory(final)) {
+      logger.warn('openai-agents-backbone: promissory-no-work detected, forcing retry', {
+        agent: opts.agentName, workToolCalls, okWorkToolCalls,
+        preview: final.trim().slice(0, 160),
       });
       try {
         const forcedModel = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
@@ -375,9 +393,23 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
         // omitting it under-reports cost by ~2x on every enforced turn).
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         forcedUsageRaw = (forcedStream as any).state?.usage ?? (forcedStream as any).usage;
-        if (forcedToolCalls > 0) {
+        // The gate guarantees okWorkToolCalls === 0 on entry, so any increment
+        // here came from the retry. Test SUCCESS, not call count: a retry that
+        // dutifully called a tool and got an error envelope back has produced no
+        // result to report, and accepting its narration would re-open exactly
+        // the fabrication path this guard exists to close.
+        if (okWorkToolCalls > 0) {
           final = (typeof forcedStream.finalOutput === 'string' && forcedStream.finalOutput) ? forcedStream.finalOutput : final;
-          logger.info('openai-agents-backbone: forced retry actually called a tool', { agent: opts.agentName, forcedToolCalls });
+          logger.info('openai-agents-backbone: forced retry did real work', {
+            agent: opts.agentName, forcedToolCalls, okWorkToolCalls,
+          });
+        } else if (forcedToolCalls > 0) {
+          logger.warn('openai-agents-backbone: forced retry called tools but all failed', {
+            agent: opts.agentName, forcedToolCalls, lastFailedTool, lastFailure: lastFailure.slice(0, 200),
+          });
+          final = `I said I'd take an action, and I did try to call the tool — but it failed, so I have no real result. ` +
+            (lastFailedTool ? `The \`${lastFailedTool}\` call errored` + (lastFailure ? `: ${lastFailure.slice(0, 300)}` : '') + '. ' : '') +
+            `I'm not going to report success I don't have. Tell me how you'd like to proceed.`;
         } else {
           logger.warn('openai-agents-backbone: forced tool_choice still produced zero tool calls', { agent: opts.agentName });
           final = `I described taking an action just now but didn't actually call the tool — that was wrong to say. ` +
