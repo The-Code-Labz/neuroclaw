@@ -217,6 +217,101 @@ resolve_subcommand() {
   return 0
 }
 
+# M8: caller-supplied git GLOBAL OPTIONS can retarget a mutation away from the
+# repo this wrapper serializes and audits. Two shapes, both verified live:
+#
+#   V1a  -C <path> / --git-dir=<path>   → the write lands in ANOTHER repository.
+#        Every dispatch here is `git -C "$REPO_ROOT" "$@"`, and git applies -C
+#        cumulatively with the LATER absolute path winning, so the caller's flag
+#        overrides the pin. head_sha() independently hardcodes -C "$REPO_ROOT",
+#        so the audit faithfully reports THIS repo's (unmoved) HEAD: a reviewer
+#        sees a clean, locked, successful no-op. Audit blindness, not just a
+#        bypass. The reference-transaction hook cannot fire either — it lives in
+#        $REPO_ROOT/.git/hooks, and the write is elsewhere.
+#   V1b  --work-tree <path>             → CONTENT INJECTION. Refs land in the
+#        correct git dir (hook fires, lock real, head movement honest) but the
+#        committed tree is sourced from an arbitrary external directory. The
+#        git dir is UNCHANGED, so only the toplevel key catches this.
+#   V2   -c core.hooksPath=<path>       → the write lands HERE with the
+#        reference-transaction gate silenced. Lock and audit correct; the last
+#        line of defence simply switched off.
+#
+# Detection delegates to git itself (see probe_target): re-implementing git's
+# cumulative -C/--git-dir/--work-tree precedence in shell is ~40 lines of path
+# arithmetic with its own bug surface, inside a guard file.
+#
+# NOTE this is NOT a security boundary. /usr/bin/git bypasses the wrapper
+# entirely. What it buys is audit fidelity and accident prevention — every real
+# incident in this family was an agent aiming an operation at the wrong tree.
+#
+# GOTCHA: the scan MUST stop at the verb. `-C` is ALSO a `git commit` flag
+# (--reuse-message), so `git commit -C HEAD` would otherwise be read as a
+# redirect to a path named "HEAD", fail the probe, and — fail-closed — refuse a
+# completely legitimate commit. Git global options may only PRECEDE the
+# subcommand, so returning at the first non-flag token is both correct and the
+# fix for that collision.
+REDIRECT_FLAGS=()
+redirect_flags_of() {
+  REDIRECT_FLAGS=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -C|--git-dir|--work-tree)
+        # Space form: keep flag AND value. A trailing flag with no value is
+        # malformed git; stop rather than let `shift 2` trip `set -e`.
+        [ "$#" -ge 2 ] || return 0
+        REDIRECT_FLAGS+=("$1" "$2")
+        shift 2
+        ;;
+      --git-dir=*|--work-tree=*)
+        REDIRECT_FLAGS+=("$1")
+        shift
+        ;;
+      # Value-consuming NON-redirect globals: skip the pair so their VALUE is
+      # never mistaken for a redirect target.
+      -c|--namespace|--config-env|--super-prefix|--attr-source)
+        shift 2 || return 0
+        ;;
+      -*) shift ;;
+      *) return 0 ;;   # the verb — globals cannot follow it
+    esac
+  done
+  return 0
+}
+
+# V2 detector. Git config section/key parts are case-insensitive, so compare
+# lowercased. Verified live: control was blocked and HEAD frozen; with the flag
+# the commit landed.
+has_hooks_disable() {
+  local key
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -c|--config-env)
+        [ "$#" -ge 2 ] || return 1
+        key="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+        case "$key" in core.hookspath|core.hookspath=*) return 0 ;; esac
+        shift 2
+        ;;
+      --config-env=*)
+        key="$(printf '%s' "${1#--config-env=}" | tr '[:upper:]' '[:lower:]')"
+        case "$key" in core.hookspath|core.hookspath=*) return 0 ;; esac
+        shift
+        ;;
+      -*) shift ;;
+      *) return 1 ;;   # the verb — globals cannot follow it
+    esac
+  done
+  return 1
+}
+
+# Ask git where an argv actually points. Receives ONLY extracted redirect flags
+# — never arbitrary caller argv — so rev-parse can't be handed hostile options.
+# Both keys come from ONE invocation: the git dir catches V1a, the toplevel
+# catches V1b, and neither is redundant.
+probe_target() {
+  "$NC_GIT_REAL_GIT" -C "$REPO_ROOT" "$@" \
+    rev-parse --absolute-git-dir --show-toplevel 2>/dev/null
+}
+
 # Empty resolution coerces to "unknown": OP is written as space-delimited
 # column 5 of STATE_FILE and read back via `awk '{print $5}'`, so a blank
 # field would misalign that parse.
@@ -237,6 +332,18 @@ is_mutation() {
   esac
 }
 
+# M8: resolve the redirect target ONCE. Used by the read-path audit (target
+# field) and the mutation-path refusal below. The probe subprocess only runs
+# when a redirect flag is actually present (~8% of audited ops), so the common
+# path — including every ordinary read — pays nothing.
+redirect_flags_of "$@"
+REDIRECT_PAIR=""
+REDIRECT_GITDIR=""
+if [ "${#REDIRECT_FLAGS[@]}" -gt 0 ]; then
+  REDIRECT_PAIR="$(probe_target "${REDIRECT_FLAGS[@]}" | tr '\n' ' ')" || REDIRECT_PAIR=""
+  REDIRECT_GITDIR="${REDIRECT_PAIR%% *}"
+fi
+
 if ! is_mutation "$OP"; then
   OLD_HEAD="$(head_sha)"
   set +e
@@ -244,6 +351,15 @@ if ! is_mutation "$OP"; then
   RC=$?
   set -e
   NEW_HEAD="$(head_sha)"
+  # M8: a read carrying a redirect flag inspected some OTHER repo, but
+  # old_head/new_head report $REPO_ROOT's. Record where it actually pointed so
+  # those fields are no longer misleading without context. 60 of 730 audited
+  # ops are exactly this shape (legitimate cross-repo reads) — they keep
+  # working, they just stop lying about their target.
+  READ_EXTRA=()
+  if [ -n "$REDIRECT_GITDIR" ]; then
+    READ_EXTRA=(target "$REDIRECT_GITDIR")
+  fi
   append_audit \
     ts "$(ts)" \
     pid "$$" \
@@ -256,8 +372,60 @@ if ! is_mutation "$OP"; then
     lock_held "0" \
     token_ok "0" \
     mode "read" \
+    ${READ_EXTRA[@]+"${READ_EXTRA[@]}"} \
     result "$RC"
   exit "$RC"
+fi
+
+# ── M8: refuse retargeted / hook-disabled MUTATIONS ───────────────────────────
+# Mutation path only, before ANY lock acquisition or dispatch. Reads keep the
+# fast path untouched: the M2 read/write split exists so a long merge cannot
+# hard-fail `git status` after 60s.
+refuse_mutation() {
+  local violation="$1" detail="$2" head
+  head="$(head_sha)"
+  append_audit \
+    ts "$(ts)" \
+    pid "$$" \
+    agent "$NC_AGENT" \
+    session "$NC_SESSION" \
+    op "$OP" \
+    args "$ARGS" \
+    old_head "$head" \
+    new_head "$head" \
+    lock_held "0" \
+    token_ok "0" \
+    mode "refused" \
+    violation "$violation" \
+    target "$detail" \
+    result "1"
+  exit 1
+}
+
+if has_hooks_disable "$@"; then
+  {
+    echo "nc-git: refusing \`$OP\` — this argv disables the reference-transaction"
+    echo "        hook (core.hooksPath). That hook is the last line of defence on"
+    echo "        refs/heads/main; nc-git will not run a mutation with it silenced."
+  } >&2
+  refuse_mutation hooks_disabled "core.hooksPath"
+fi
+
+if [ "${#REDIRECT_FLAGS[@]}" -gt 0 ]; then
+  BASE_PAIR="$(probe_target | tr '\n' ' ')" || BASE_PAIR=""
+  # Fail closed: an unresolvable target is not a target we can vouch for, and
+  # the real command would fail anyway.
+  if [ -z "$REDIRECT_PAIR" ] || [ -z "$BASE_PAIR" ] || [ "$REDIRECT_PAIR" != "$BASE_PAIR" ]; then
+    {
+      echo "nc-git: refusing \`$OP\` — this argv redirects the write away from the"
+      echo "        checkout nc-git serializes and audits."
+      echo "        effective : ${REDIRECT_PAIR:-<unresolvable>}"
+      echo "        guarded   : ${BASE_PAIR:-<unresolvable>}"
+      echo "        To work on another repo, cd into it and run git normally —"
+      echo "        the caller-cwd gate hands off to real git unchanged."
+    } >&2
+    refuse_mutation redirect "${REDIRECT_GITDIR:-unresolvable}"
+  fi
 fi
 
 # Kill switch: still log, but skip all locking.

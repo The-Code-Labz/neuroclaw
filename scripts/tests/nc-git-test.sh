@@ -192,12 +192,19 @@ test_b_direct_merge_shadow_and_enforce() {
   ensure_branch feat-b-direct2 b-direct2
 
   # Enforce mode: direct merge fails.
+  # The hook reads .git/nc-git-enforce FROM DISK and deliberately ignores the
+  # NC_GIT_ENFORCE env var (the dashboard leaks NC_GIT_ENFORCE=0 into every
+  # agent subprocess, so env could silently disarm it). Exporting the env var
+  # here therefore did nothing and this assertion could never fire — the
+  # enforcement path had no passing coverage. Arm it the way production does.
   git -C "$MAIN" checkout -q main
-  if NC_GIT_ENFORCE=1 git -C "$MAIN" merge --ff-only feat-b-direct2 -q 2>/dev/null; then
+  echo 1 > "$MAIN/.git/nc-git-enforce"
+  if git -C "$MAIN" merge --ff-only feat-b-direct2 -q 2>/dev/null; then
     bad "enforce-mode direct merge should have been blocked"
   else
     ok "enforce-mode direct merge blocked"
   fi
+  rm -f "$MAIN/.git/nc-git-enforce"
 }
 
 # (c) nc-git merge succeeds.
@@ -309,12 +316,18 @@ test_h_drift_restore() {
   git -C "$MAIN" reset --hard origin/main -q || true
   local before
   before="$(audit_hits would-restore)"
-  if NC_GIT_ENFORCE=1 git -C "$MAIN" checkout -q feat-h 2>/dev/null; then
+  # See test (b): enforcement is armed by .git/nc-git-enforce on disk, not by
+  # the env var. Without this file post-checkout stays in shadow mode and never
+  # restores, so this assertion could not fire.
+  echo 1 > "$MAIN/.git/nc-git-enforce"
+  if git -C "$MAIN" checkout -q feat-h 2>/dev/null; then
     : # checkout succeeds; post-checkout should restore
   else
+    rm -f "$MAIN/.git/nc-git-enforce"
     bad "drift checkout failed unexpectedly"
     return
   fi
+  rm -f "$MAIN/.git/nc-git-enforce"
   local current
   current="$(git -C "$MAIN" symbolic-ref --short HEAD 2>/dev/null || echo detached)"
   if [ "$current" = "main" ]; then
@@ -808,6 +821,89 @@ test_r_global_flag_resolution() {
   fi
 }
 
+# (s) M8: caller-supplied global options must not retarget a mutation.
+# Regression guard for two live-verified vectors:
+#   V1a  -C / --git-dir → the write lands in ANOTHER repo while the audit
+#        reports $REPO_ROOT's unmoved HEAD (clean, locked, successful no-op).
+#   V1b  --work-tree    → content injection; the GIT DIR IS UNCHANGED, so only
+#        the --show-toplevel key catches it. Case (d) below MUST fail if the
+#        probe is ever narrowed back to comparing the git dir alone.
+#   V2   -c core.hooksPath → hook silenced on an otherwise-correct write.
+# Asserts on audit fields AND the other repo's HEAD: a zero exit proves nothing
+# about where the write landed.
+test_s_redirect_refusal() {
+  say "test (s) redirect / hook-disable refusal"
+  git -C "$MAIN" checkout -q main
+  git -C "$MAIN" reset --hard origin/main -q || true
+
+  local OTHER="$TMPDIR/other-repo"
+  rm -rf "$OTHER"
+  git init -q "$OTHER"
+  git -C "$OTHER" -c user.email=t@e -c user.name=T commit -q --allow-empty -m other-base
+  local OTHER_BEFORE
+  OTHER_BEFORE="$(git -C "$OTHER" rev-parse HEAD)"
+
+  # desc  expect_mode  expect_violation  --  git args...
+  chk_ref() {
+    local desc="$1" xmode="$2" xviol="$3"; shift 3
+    "$NC_GIT" "$@" >/dev/null 2>&1 || true
+    local gmode gviol
+    gmode="$(last_wrapper_field mode)"
+    gviol="$(last_wrapper_field violation)"
+    if [ "$gmode" = "$xmode" ] && [ "$gviol" = "$xviol" ]; then
+      ok "(s) $desc → mode=$gmode violation=${gviol:-none}"
+    else
+      bad "(s) $desc → mode=$gmode violation=${gviol:-none} (want mode=$xmode violation=${xviol:-none})"
+    fi
+  }
+
+  # -- must REFUSE (mutations) ----------------------------------------------
+  chk_ref "(a) -C other commit"      refused redirect \
+    -C "$OTHER" commit --allow-empty -m HIJACK
+  chk_ref "(b) -C other push"        refused redirect \
+    -C "$OTHER" push origin main
+  chk_ref "(c) --git-dir=other commit" refused redirect \
+    --git-dir="$OTHER/.git" commit --allow-empty -m HIJACK
+  chk_ref "(d) --work-tree other commit [git dir UNCHANGED]" refused redirect \
+    --work-tree "$OTHER" commit --allow-empty -m INJECT
+  chk_ref "(i) -c core.hooksPath commit" refused hooks_disabled \
+    -c core.hooksPath=/dev/null commit --allow-empty -m NOHOOK
+
+  # -- must ALLOW ------------------------------------------------------------
+  # `tag --list` classifies as a mutation (takes the lock) but mutates nothing.
+  chk_ref "(e) -C MAIN tag"          normal "" -C "$MAIN" tag --list
+  chk_ref "(f) -C in-repo subdir tag" normal "" -C "$MAIN/scripts" tag --list
+  chk_ref "(k) -c ident tag (M7)"    normal "" -c user.name=X tag --list
+  chk_ref "(l) plain tag"            normal "" tag --list
+  chk_ref "(g) -C other status"      read ""   -C "$OTHER" status --short
+  chk_ref "(h) -C other log"         read ""   -C "$OTHER" log --oneline
+  chk_ref "(j) -c hooksPath ls-files" read ""  -c core.hooksPath=/dev/null ls-files
+  chk_ref "(m) -C with no value"     read ""   -C
+
+  # (g) a read carrying a redirect must record where it actually pointed.
+  "$NC_GIT" -C "$OTHER" status --short >/dev/null 2>&1 || true
+  if [ "$(last_wrapper_field target)" = "$OTHER/.git" ]; then
+    ok "(s) read audit carries target=$OTHER/.git"
+  else
+    bad "(s) read audit target='$(last_wrapper_field target)' (want $OTHER/.git)"
+  fi
+
+  # `git commit -C <commit>` is --reuse-message, NOT a redirect. The scan must
+  # stop at the verb or this legitimate commit is refused fail-closed.
+  echo s1 > "$MAIN/s1.txt"; git -C "$MAIN" add s1.txt
+  chk_ref "(collision) commit -C HEAD" normal "" \
+    commit -C HEAD --allow-empty-message --no-edit
+
+  # -- the whole point: nothing landed in the other repo ----------------------
+  local OTHER_AFTER
+  OTHER_AFTER="$(git -C "$OTHER" rev-parse HEAD)"
+  if [ "$OTHER_AFTER" = "$OTHER_BEFORE" ]; then
+    ok "(s) other repo HEAD unchanged ($OTHER_BEFORE)"
+  else
+    bad "(s) other repo HEAD MOVED $OTHER_BEFORE → $OTHER_AFTER"
+  fi
+}
+
 # Run all tests.
 test_tracked_exec_bits
 test_a_worktree_unaffected
@@ -828,6 +924,7 @@ test_o_provider_env_attribution
 test_p_tmux_env_no_recursion
 test_q_audit_redaction
 test_r_global_flag_resolution
+test_s_redirect_refusal
 
 printf '\n'
 if [ "$FAILED" -eq 0 ]; then
