@@ -14,7 +14,11 @@ import { logger } from '../utils/logger';
 import { getDb } from '../db';
 import { resolveFamilyModel } from './subagent-providers-store';
 
-export type SubAgentProvider  = 'kimi' | 'minimax';
+// 'hermes' is never chosen by the keyword scorer — it is selected only by
+// PARENT-PROVIDER INHERITANCE in sub-agent-runner.ts (a subtask spawned by a
+// hermes agent stays on hermes). Sniffing task text for "uncensored" would
+// misfire constantly; inheritance is exact.
+export type SubAgentProvider  = 'kimi' | 'minimax' | 'hermes';
 export type SubAgentComplexity = 'simple' | 'complex' | 'frontier';
 
 export interface SubAgentTriage {

@@ -16,8 +16,10 @@ import { logger }     from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider, type SubAgentComplexity } from './sub-agent-triage';
-import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../agent/subagent-clients';
+import { getSubAgentKimiClient, getSubAgentMinimaxClient, getSubAgentHermesClient } from '../agent/subagent-clients';
 import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
+import { PROMISSORY_RE } from '../agent/promissory';
+import type OpenAI from 'openai';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
@@ -71,7 +73,28 @@ interface SubAgentRoute {
 const ALL_FAMILIES: SubAgentRoute[] = [
   { provider: 'kimi',    model: '', family: 'kimi'    },  // model resolved at runtime
   { provider: 'minimax', model: '', family: 'minimax' },  // model resolved at runtime
+  { provider: 'hermes',  model: '', family: 'hermes'  },  // Grok via local proxy
 ];
+
+// Family → client factory. This MUST stay exhaustive: it used to be a
+// `route.provider === 'kimi' ? kimi : minimax` ternary, which meant any newly
+// registered family silently fell into the MiniMax branch carrying the WRONG
+// model string — it would look wired end-to-end (visible in Settings, joins the
+// fallback chain, resolves a model) while actually hitting MiniMax. For hermes
+// that is the worst possible outcome: uncensored work would still land on
+// MiniMax and still be refused, now disguised as "hermes".
+const CLIENT_FACTORIES: Record<string, () => OpenAI> = {
+  kimi:    getSubAgentKimiClient,
+  minimax: getSubAgentMinimaxClient,
+  hermes:  getSubAgentHermesClient,
+};
+
+// Hermes is ONE local uvicorn process on ONE port, not a cloud endpoint — the
+// shared cloud-tuned gate (6) would pile requests onto a single worker.
+const hermesGate = new KeyedSemaphore(config.subAgent.hermes.maxConcurrent);
+function gateFor(family: string): KeyedSemaphore {
+  return family === 'hermes' ? hermesGate : providerGate;
+}
 
 /**
  * A provider family is usable only if it's flagged enabled AND actually has a
@@ -85,6 +108,27 @@ const ALL_FAMILIES: SubAgentRoute[] = [
  */
 function isFamilyEnabled(family: string): boolean {
   return resolveFamilyEnabled(family);
+}
+
+/**
+ * True when the SPAWNING agent itself runs on the hermes provider, meaning the
+ * subtask should stay on hermes rather than being triaged onto a family that
+ * will refuse the work. Returns false on any lookup failure — routing must
+ * never break because a parent row is missing.
+ */
+function inheritedFamily(parentAgentId?: string | null): boolean {
+  if (!parentAgentId) return false;
+  try {
+    const row = getDb().prepare(
+      `SELECT provider FROM agents WHERE id = ? LIMIT 1`,
+    ).get(parentAgentId) as { provider: string | null } | undefined;
+    if (row?.provider !== 'hermes') return false;
+    // Respect the operator: if the hermes family is disabled in Settings, fall
+    // back to normal triage instead of forcing a route that cannot run.
+    return isFamilyEnabled('hermes');
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -352,18 +396,22 @@ async function runOnRoute(
     }
   }
 
-  const client = route.provider === 'kimi' ? getSubAgentKimiClient() : getSubAgentMinimaxClient();
+  const factory = CLIENT_FACTORIES[route.family];
+  if (!factory) throw new Error(`sub-agent-runner: no client factory registered for family "${route.family}"`);
+  const client = factory();
+  const gate   = gateFor(route.family);
   const model  = resolveModel(route);
 
   let failStreak     = 0; // Component B — consecutive fail weight; clean result resets to 0
   let turnsCompleted = 0; // §3.2.1 — successful model responses so far (guards mid-loop reroute)
   let midloopRetries = 0; // §3.2.1 — same-route retries used after real progress
+  let forcedRetries  = 0; // phantom-call enforcement — bounded to 1 per run
 
   for (let turn = 0; turn < budget; turn++) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let response: any;
     try {
-      response = await providerGate.run(route.family, () => client.chat.completions.create({
+      response = await gate.run(route.family, () => client.chat.completions.create({
         model,
         messages,
         stream: false,
@@ -445,7 +493,73 @@ async function runOnRoute(
       continue;
     }
 
-    return { text: stripThinkBlocks(msg.content ?? ''), exhausted: false };
+    // ── Phantom-call enforcement (mirrors openai-agents-backbone.ts) ────────
+    // The model finished a turn with PROSE ONLY while promising an action it
+    // never took ("generating now…", "I'll call the tool"). Grok does this
+    // routinely and prompt-level nudges do not fix it. Retry ONCE with
+    // tool_choice:'required', which forces the provider to emit a real call.
+    //
+    // Bounded to one attempt (forcedRetries), gated on tools actually being
+    // offered, and wrapped so a failure degrades to the original text rather
+    // than killing a turn that already produced output.
+    {
+      const finalText = stripThinkBlocks(msg.content ?? '');
+      if (
+        forcedRetries === 0 &&
+        tools.length > 0 &&
+        route.family === 'hermes' &&
+        PROMISSORY_RE.test(finalText)
+      ) {
+        forcedRetries++;
+        logger.warn('sub-agent-runner: promissory no-call detected — forcing tool_choice', {
+          family: route.family, model, turn, snippet: finalText.slice(0, 120),
+        });
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const forced: any = await gate.run(route.family, () => client.chat.completions.create({
+            model,
+            messages: [...messages, {
+              role: 'user',
+              content: 'You stated you would perform an action but emitted no tool call. Call the appropriate tool NOW. Do not describe what you are about to do.',
+            }],
+            stream: false,
+            tools,
+            tool_choice: 'required',
+          }));
+          const fMsg = forced?.choices?.[0]?.message;
+          if (Array.isArray(fMsg?.tool_calls) && fMsg.tool_calls.length > 0) {
+            // Real call obtained — splice it in and let the normal loop run it.
+            messages.push({ role: 'assistant', content: null, tool_calls: fMsg.tool_calls });
+            const results = await Promise.all(
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              fMsg.tool_calls.map(async (tc: any) => ({
+                role:         'tool' as const,
+                tool_call_id: tc.id,
+                content:      await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx),
+              })),
+            );
+            messages.push(...results);
+            failStreak = foldStreak(failStreak, results.map(r => r.content));
+            continue;   // consumes a budget turn — bounded, no infinite loop
+          }
+          // Still refused to call. Do NOT return the fabricated narration as if
+          // the work happened — say so explicitly so the parent can react.
+          logger.warn('sub-agent-runner: forced tool_choice still produced no call', {
+            family: route.family, model,
+          });
+          return {
+            text: `[sub-agent did NOT perform the action it described. The model claimed to act but emitted no tool call even when forced. Its text was:]\n${finalText}`,
+            exhausted: true,
+          };
+        } catch (err) {
+          logger.warn('sub-agent-runner: forced tool_choice retry failed — returning original text', {
+            family: route.family,
+            error: err instanceof Error ? err.message.slice(0, 160) : String(err).slice(0, 160),
+          });
+        }
+      }
+      return { text: finalText, exhausted: false };
+    }
   }
 
   // Budget exhausted (or mid-loop pause) — return last assistant text as a
@@ -481,8 +595,24 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
 
   const systemPrompt = sanitizeSystemPromptForSubAgent(rawPrompt, opts.allowedToolOverrides);
 
-  const primaryRoute: SubAgentRoute = { provider: triage.provider, model: triage.model, family: triage.family };
-  const fallbacks = buildFallbackRoutes(triage.family);
+  // ── Parent-provider inheritance ────────────────────────────────────────
+  // The keyword triage only knows code-vs-prose; it has no concept of "this
+  // work is uncensored". A subtask spawned by a hermes agent (Kuroka, Albedo,
+  // Arlecchino, Maria, Venelana…) therefore triaged to MiniMax and came back
+  // REFUSED — the sub-agent plane silently could not do what its parent does.
+  //
+  // Inheritance instead of sniffing: if the parent runs on hermes, so does the
+  // subtask. Exact, no heuristics, and it cannot misfire on unrelated agents.
+  const inherited = inheritedFamily(opts.parentAgentId);
+  const primaryRoute: SubAgentRoute = inherited
+    ? { provider: 'hermes', model: '', family: 'hermes' }   // model resolved at runtime
+    : { provider: triage.provider, model: triage.model, family: triage.family };
+  if (inherited) {
+    logger.info('sub-agent-runner: inheriting parent provider', {
+      parentAgentId: opts.parentAgentId, family: 'hermes', triaged: triage.family,
+    });
+  }
+  const fallbacks = buildFallbackRoutes(primaryRoute.family);
   // Drop disabled/unconfigured families (incl. a disabled PRIMARY — e.g. a code
   // task triaged to kimi on a MiniMax-only box routes to minimax instead), then
   // drop any family in the 60s quota-exhaustion window.
@@ -494,8 +624,9 @@ async function executeSubAgent(opts: RunSubAgentOptions, triage: ReturnType<type
     const anyEnabled = ALL_FAMILIES.some(r => isFamilyEnabled(r.family));
     if (!anyEnabled) {
       throw new Error(
-        'sub-agent-runner: no sub-agent provider is configured — set a key for at least one family ' +
-        '(KIMI_ANTHROPIC_KEY and/or MINIMAX_ANTHROPIC_KEY) or enable one via SUBAGENT_KIMI_ENABLED / SUBAGENT_MINIMAX_ENABLED',
+        'sub-agent-runner: no sub-agent provider is configured — set a key for at least one hosted family ' +
+        '(KIMI_ANTHROPIC_KEY and/or MINIMAX_ANTHROPIC_KEY), or run the local hermes proxy and set ' +
+        'SUBAGENT_HERMES_ENABLED=true (no key needed). Families can also be toggled in Settings › Sub-Agents.',
       );
     }
     throw new Error(`sub-agent-runner: all enabled providers quota-exhausted for task (primary: ${triage.family})`);

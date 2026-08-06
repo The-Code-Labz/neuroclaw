@@ -29,8 +29,8 @@ import { getDb } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 
-export type SubAgentFamily = 'kimi' | 'minimax';
-export const SUB_AGENT_FAMILIES: SubAgentFamily[] = ['kimi', 'minimax'];
+export type SubAgentFamily = 'kimi' | 'minimax' | 'hermes';
+export const SUB_AGENT_FAMILIES: SubAgentFamily[] = ['kimi', 'minimax', 'hermes'];
 
 interface FamilyConfig {
   label:      string;
@@ -39,6 +39,11 @@ interface FamilyConfig {
   baseURL:    string;   // env default base URL
   apiKey:     string;
   envDefault: boolean;   // config.subAgent.<family>.enabled
+  // Whether an API key is REQUIRED for this family to be usable. True for the
+  // hosted families (an empty key 401s every request, so keyless ⇒ skip). False
+  // for hermes, which is a LOCAL UNAUTHENTICATED proxy — gating it on key
+  // presence would make it permanently un-enableable with no way to turn it on.
+  requiresKey: boolean;
 }
 
 function familyConfig(family: string): FamilyConfig | null {
@@ -50,6 +55,7 @@ function familyConfig(family: string): FamilyConfig | null {
       baseURL:    config.subAgent.kimi.baseURL,
       apiKey:     config.subAgent.kimi.apiKey,
       envDefault: config.subAgent.kimi.enabled,
+      requiresKey: true,
     };
   }
   if (family === 'minimax') {
@@ -60,6 +66,18 @@ function familyConfig(family: string): FamilyConfig | null {
       baseURL:    config.subAgent.minimax.baseURL,
       apiKey:     config.subAgent.minimax.apiKey,
       envDefault: config.subAgent.minimax.enabled,
+      requiresKey: true,
+    };
+  }
+  if (family === 'hermes') {
+    return {
+      label:      'Hermes (Grok)',
+      role:       'uncensored / narrative tasks — inherited from a hermes parent agent',
+      model:      config.subAgent.hermes.model,
+      baseURL:    config.subAgent.hermes.baseURL,
+      apiKey:     '',   // local proxy — unauthenticated by design
+      envDefault: config.subAgent.hermes.enabled,
+      requiresKey: false,
     };
   }
   return null;
@@ -138,7 +156,7 @@ export function getFamilyOverride(family: string): boolean | undefined {
 export function resolveFamilyEnabled(family: string): boolean {
   const fc = familyConfig(family);
   if (!fc) return false;
-  if (!fc.apiKey) return false;              // no key ⇒ never usable
+  if (fc.requiresKey && !fc.apiKey) return false;  // hosted family, no key ⇒ every request 401s
   const override = getFamilyOverride(family);
   return override !== undefined ? override : fc.envDefault;
 }
@@ -173,7 +191,7 @@ export function resolveFamilyBaseURL(family: string): string {
 export function setFamilyEnabled(family: string, enabled: boolean): void {
   const fc = familyConfig(family);
   if (!fc) throw new Error(`unknown sub-agent family: ${family}`);
-  if (enabled && !fc.apiKey) {
+  if (enabled && fc.requiresKey && !fc.apiKey) {
     throw new Error(`cannot enable "${family}" — no API key configured for this family`);
   }
   upsertOverride(family, { enabled: enabled ? 1 : 0 });
@@ -231,7 +249,11 @@ export function listSubAgentProviderStatus() {
       family,
       label:           fc.label,
       role:            fc.role,
-      keyPresent:      !!fc.apiKey,
+      // A keyless family that doesn't NEED one (hermes: local unauthenticated
+      // proxy) must not render as "NO KEY" — the UI hides the toggle in that
+      // state, which would leave it permanently un-enableable.
+      keyPresent:      !fc.requiresKey || !!fc.apiKey,
+      requiresKey:     fc.requiresKey,
       envDefault:      fc.envDefault,
       enabledOverride: row?.enabled === undefined ? null : row.enabled,
       enabled:         resolveFamilyEnabled(family),

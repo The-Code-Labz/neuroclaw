@@ -27,7 +27,11 @@ setTracingDisabled(true);
 // real tool calls in the log). The model commits to an action in prose but
 // emits no tool call this turn. Broad enough to catch the confirmed phrasing
 // without matching ordinary future-tense conversation.
-const PROMISSORY_RE = /\b(calling (the )?tool|generating now|one moment|spawning (a |the )?(new )?(sub-?agent)|i(?:'ll| will| am going to| am now)\s+(actually\s+)?(generate|call|message|search|spawn)\b)/i;
+//
+// Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
+// a completely separate loop that never touches this file — shares the SAME
+// pattern instead of drifting a second copy.
+import { PROMISSORY_RE } from './promissory';
 
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
