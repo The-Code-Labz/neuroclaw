@@ -120,7 +120,7 @@ import {
   createNote as createAgentNote, updateNote as updateAgentNote, deleteNote as deleteAgentNote,
 } from '../system/notes-store';
 import {
-  listWorkspaces, listWorkspaceFiles, readWorkspaceFile, resolveWorkspaceFile, fileKind as wsFileKind,
+  listWorkspaces, listWorkspaceFiles, listWorkspaceDir, readWorkspaceFile, resolveWorkspaceFile, fileKind as wsFileKind,
 } from '../system/workspace-browser';
 import {
   mediaEnabled, listMedia, getMediaItem, presignDownload as presignMediaDownload,
@@ -3026,6 +3026,13 @@ except Exception as e:
   app.get('/api/workspace-artifacts/:session/:agent/files', async (c) => {
     const r = await listWorkspaceFiles(c.req.param('session'), c.req.param('agent'));
     return r ? c.json({ ok: true, ...r }) : c.json({ ok: false, error: 'workspace not found' }, 404);
+  });
+
+  // Tree navigation: immediate children of one directory. A flat recursive list
+  // truncates hard on 30k-file projects; this never does.
+  app.get('/api/workspace-artifacts/:session/:agent/dir', async (c) => {
+    const r = await listWorkspaceDir(c.req.param('session'), c.req.param('agent'), c.req.query('path') || '');
+    return r ? c.json({ ok: true, ...r }) : c.json({ ok: false, error: 'directory not found' }, 404);
   });
 
   app.get('/api/workspace-artifacts/:session/:agent/file', async (c) => {

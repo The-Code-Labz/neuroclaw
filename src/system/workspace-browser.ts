@@ -14,12 +14,33 @@ import { workspaceRoot } from './workspace';
 
 export type WsFileKind = 'text' | 'image' | 'video' | 'audio' | 'pdf' | 'binary';
 
+/** What the second path segment actually *is*.
+ *  `<session>/<agent>/` → a per-session agent sandbox.
+ *  `_shared/<project>/` (and `_persistent/`) are sessionless buckets, so their
+ *  children are PROJECTS, not agents — labelling them "agent" was wrong. */
+export type WsEntryKind = 'agent' | 'project';
+
+/** Sessionless buckets whose children are projects rather than agent sandboxes.
+ *  Kept in sync with the sweep exemptions in workspace.ts. */
+const SESSIONLESS_BUCKETS = new Set(['_shared', '_persistent']);
+
 export interface WsEntry {
   session: string;
   agent: string;
   root: string;
   mtime: number;
   fileCount: number;
+  /** True when fileCount hit the traversal budget and is a floor, not an exact total. */
+  countPartial: boolean;
+  /** 'project' for _shared/_persistent children, 'agent' for per-session sandboxes. */
+  entryKind: WsEntryKind;
+}
+
+/** One immediate child directory, for tree navigation. */
+export interface WsDir {
+  name: string;
+  relPath: string;
+  mtime: number;
 }
 export interface WsFile {
   name: string;
@@ -63,19 +84,35 @@ async function safeStat(p: string) {
   try { return await stat(p); } catch { return null; }
 }
 
-async function countFiles(dir: string, depth = 4): Promise<number> {
-  if (depth < 0) return 0;
+/** Shared traversal depth. Previously countFiles used 4 while the file walker
+ *  used 5, so the displayed count and the displayed list disagreed and BOTH
+ *  under-reported. One constant now governs both. */
+const MAX_DEPTH = 8;
+/** Hard ceiling on nodes visited per count so a pathological tree (some project
+ *  dirs hold 30k+ files) can never stall the Artifacts request. When hit, the
+ *  count is reported as a floor via `countPartial`. */
+const COUNT_BUDGET = 100_000;
+
+async function countFiles(dir: string): Promise<{ count: number; partial: boolean }> {
   let n = 0;
-  try {
-    const items = await readdir(dir, { withFileTypes: true });
+  let visited = 0;
+  let partial = false;
+
+  async function rec(d: string, depth: number): Promise<void> {
+    if (depth > MAX_DEPTH || partial) return;
+    let items;
+    try { items = await readdir(d, { withFileTypes: true }); }
+    catch { return; }
     for (const it of items) {
+      if (partial) return;
       if (SKIP_DIRS.has(it.name)) continue;
-      const full = path.join(dir, it.name);
+      if (++visited > COUNT_BUDGET) { partial = true; return; }
       if (it.isFile()) n++;
-      else if (it.isDirectory()) n += await countFiles(full, depth - 1);
+      else if (it.isDirectory()) await rec(path.join(d, it.name), depth + 1);
     }
-  } catch { /* ignore */ }
-  return n;
+  }
+  await rec(dir, 0);
+  return { count: n, partial };
 }
 
 /** List every (session, agent) scoped workspace that holds at least one file,
@@ -102,9 +139,13 @@ export async function listWorkspaces(maxEntries = 200): Promise<WsEntry[]> {
       const agDir = path.join(sesDir, ag.name);
       const st = await safeStat(agDir);
       if (!st) continue;
-      const fileCount = await countFiles(agDir);
+      const { count: fileCount, partial: countPartial } = await countFiles(agDir);
       if (fileCount === 0) continue; // nothing to show
-      out.push({ session: ses.name, agent: ag.name, root: agDir, mtime: st.mtimeMs, fileCount });
+      out.push({
+        session: ses.name, agent: ag.name, root: agDir, mtime: st.mtimeMs,
+        fileCount, countPartial,
+        entryKind: SESSIONLESS_BUCKETS.has(ses.name) ? 'project' : 'agent',
+      });
     }
   }
   out.sort((a, b) => b.mtime - a.mtime);
@@ -119,17 +160,22 @@ function scopedRoot(session: string, agent: string): string | null {
   return dir;
 }
 
-/** List the files in one scoped workspace (recursive, capped, newest first). */
+/** List the files in one scoped workspace (recursive, capped, newest first).
+ *
+ *  The cap is real and unavoidable for a UI (some project dirs hold 30k+ files),
+ *  but it used to be SILENT — the tab showed 200 of 32,044 with no indication.
+ *  We now return `total` + `truncated` so the caller can say so out loud, and
+ *  `listWorkspaceDir` gives a non-truncating way to browse the whole tree. */
 export async function listWorkspaceFiles(
   session: string, agent: string, maxFiles = 200,
-): Promise<{ root: string; files: WsFile[] } | null> {
+): Promise<{ root: string; files: WsFile[]; total: number; truncated: boolean; totalPartial: boolean } | null> {
   const wsRoot = scopedRoot(session, agent);
   if (!wsRoot) return null;
   const rootDir: string = wsRoot; // typed non-null for closure capture
 
   const out: WsFile[] = [];
   async function walk(dir: string, depth: number) {
-    if (out.length >= maxFiles || depth > 5) return;
+    if (out.length >= maxFiles || depth > MAX_DEPTH) return;
     let items;
     try { items = await readdir(dir, { withFileTypes: true }); }
     catch { return; }
@@ -156,7 +202,48 @@ export async function listWorkspaceFiles(
   }
   await walk(rootDir, 0);
   out.sort((a, b) => b.mtime - a.mtime);
-  return { root: rootDir, files: out };
+  const { count: total, partial: totalPartial } = await countFiles(rootDir);
+  return { root: rootDir, files: out, total, truncated: out.length < total, totalPartial };
+}
+
+/** List the IMMEDIATE children of one directory inside a scoped workspace.
+ *
+ *  This is the tree-navigation primitive. A flat recursive list is unusable
+ *  (and untruthful) for a 30k-file project no matter how high the cap goes —
+ *  one directory at a time is O(children) and never truncates in practice.
+ *  `relDir` is traversal-guarded via resolveWorkspaceFile. */
+export async function listWorkspaceDir(
+  session: string, agent: string, relDir = '',
+): Promise<{ root: string; relDir: string; dirs: WsDir[]; files: WsFile[] } | null> {
+  const wsRoot = scopedRoot(session, agent);
+  if (!wsRoot) return null;
+  const abs = resolveWorkspaceFile(session, agent, relDir || '.');
+  if (!abs) return null;
+  const st = await safeStat(abs);
+  if (!st || !st.isDirectory()) return null;
+
+  const dirs: WsDir[] = [];
+  const files: WsFile[] = [];
+  let items;
+  try { items = await readdir(abs, { withFileTypes: true }); }
+  catch { return null; }
+
+  for (const it of items) {
+    if (SKIP_DIRS.has(it.name)) continue;
+    const full = path.join(abs, it.name);
+    const s = await safeStat(full);
+    if (!s) continue;
+    const rel = path.relative(wsRoot, full);
+    if (it.isDirectory()) {
+      dirs.push({ name: it.name, relPath: rel, mtime: s.mtimeMs });
+    } else if (it.isFile()) {
+      const kind = fileKind(it.name);
+      files.push({ name: it.name, relPath: rel, bytes: s.size, mtime: s.mtimeMs, isText: kind === 'text', kind });
+    }
+  }
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  files.sort((a, b) => b.mtime - a.mtime);
+  return { root: wsRoot, relDir: path.relative(wsRoot, abs), dirs, files };
 }
 
 /** Resolve a file path inside a scoped workspace, guarding against traversal.

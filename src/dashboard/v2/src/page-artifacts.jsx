@@ -7,6 +7,11 @@ const Artifacts = () => {
   const [files, setFiles]       = React.useState(null);
   const [preview, setPreview]   = React.useState(null); // { file, data }
   const [err, setErr]           = React.useState('');
+  // Tree navigation. A flat recursive list truncates hard on 30k-file projects,
+  // so browsing is directory-at-a-time; `meta` carries the honest total.
+  const [cwd, setCwd]           = React.useState('');   // relPath of current dir
+  const [dirs, setDirs]         = React.useState([]);
+  const [meta, setMeta]         = React.useState(null); // { total, truncated, totalPartial }
 
   const loadEntries = React.useCallback(async () => {
     setErr('');
@@ -20,14 +25,29 @@ const Artifacts = () => {
 
   React.useEffect(() => { loadEntries(); }, [loadEntries]);
 
-  const openWorkspace = async (e) => {
-    setSel(e); setFiles(null); setPreview(null);
+  // Browse one directory (immediate children only — never truncates).
+  const openDir = React.useCallback(async (e, relDir) => {
+    setFiles(null); setDirs([]); setPreview(null);
     try {
-      const r = await fetch(`/api/workspace-artifacts/${encodeURIComponent(e.session)}/${encodeURIComponent(e.agent)}/files`, { credentials: 'same-origin' });
+      const r = await fetch(`/api/workspace-artifacts/${encodeURIComponent(e.session)}/${encodeURIComponent(e.agent)}/dir?path=${encodeURIComponent(relDir || '')}`, { credentials: 'same-origin' });
       const j = await r.json();
-      setFiles(j.ok ? j.files : []);
-    } catch { setFiles([]); }
+      if (!j.ok) throw new Error(j.error || 'failed');
+      setDirs(j.dirs || []); setFiles(j.files || []); setCwd(j.relDir === '.' ? '' : j.relDir || '');
+    } catch { setDirs([]); setFiles([]); }
+  }, []);
+
+  const openWorkspace = async (e) => {
+    setSel(e); setCwd(''); setMeta(null);
+    // Honest total for the header, alongside the directory view.
+    fetch(`/api/workspace-artifacts/${encodeURIComponent(e.session)}/${encodeURIComponent(e.agent)}/files`, { credentials: 'same-origin' })
+      .then((r) => r.json())
+      .then((j) => { if (j.ok) setMeta({ total: j.total, truncated: j.truncated, totalPartial: j.totalPartial }); })
+      .catch(() => {});
+    await openDir(e, '');
   };
+
+  // Breadcrumb segments for the current directory.
+  const crumbs = cwd ? cwd.split('/').filter(Boolean) : [];
 
   const rawUrl = (f) =>
     `/api/workspace-artifacts/${encodeURIComponent(sel.session)}/${encodeURIComponent(sel.agent)}/raw?path=${encodeURIComponent(f.relPath)}`;
@@ -75,9 +95,11 @@ const Artifacts = () => {
                 <div key={`${e.session}/${e.agent}`} onClick={() => openWorkspace(e)}
                      className={active ? 'ob-row ob-active-row' : 'ob-row'}
                      style={{ marginBottom: 2 }}>
-                  <div className="mono" style={{ fontSize: 11, color: 'var(--text)' }}>{e.agent}</div>
+                  <div className="mono" style={{ fontSize: 11, color: 'var(--text)' }}>
+                    {e.entryKind === 'project' ? '📁 ' : ''}{e.agent}
+                  </div>
                   <div className="mono muted" style={{ fontSize: 9 }}>
-                    {prettySession(e.session)} · {e.fileCount} file{e.fileCount === 1 ? '' : 's'} · {ago(e.mtime)}
+                    {prettySession(e.session)} · {e.countPartial ? '≥' : ''}{(e.fileCount ?? 0).toLocaleString()} file{e.fileCount === 1 ? '' : 's'} · {ago(e.mtime)}
                   </div>
                 </div>
               );
@@ -89,11 +111,52 @@ const Artifacts = () => {
         <Section title={sel ? `FILES · ${sel.agent}` : 'FILES'}>
           {!sel && <div className="mono muted" style={{ fontSize: 11 }}>Select a workspace to browse its files.</div>}
           {sel && files === null && <div className="mono muted" style={{ fontSize: 11 }}>Loading files…</div>}
-          {sel && files?.length === 0 && <div className="mono muted" style={{ fontSize: 11 }}>Empty.</div>}
 
-          {sel && files && files.length > 0 && (
+          {/* Breadcrumb + honest total. The old flat list silently showed 200 of
+              32,044; now the tree is walkable and the count is stated. */}
+          {sel && files !== null && (
+            <div className="mono muted" style={{ fontSize: 9, marginBottom: 6, display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span onClick={() => openDir(sel, '')} style={{ cursor: 'pointer', color: cwd ? 'var(--accent)' : 'var(--text)' }}>{sel.agent}</span>
+              {crumbs.map((seg, i) => (
+                <span key={i}>
+                  <span style={{ opacity: 0.5 }}> / </span>
+                  <span onClick={() => openDir(sel, crumbs.slice(0, i + 1).join('/'))}
+                        style={{ cursor: 'pointer', color: i === crumbs.length - 1 ? 'var(--text)' : 'var(--accent)' }}>{seg}</span>
+                </span>
+              ))}
+              {meta && (
+                <span style={{ marginLeft: 'auto', opacity: 0.7 }}>
+                  {meta.totalPartial ? '≥' : ''}{(meta.total ?? 0).toLocaleString()} files total
+                </span>
+              )}
+            </div>
+          )}
+
+          {sel && files !== null && dirs.length === 0 && files.length === 0 && (
+            <div className="mono muted" style={{ fontSize: 11 }}>Empty directory.</div>
+          )}
+
+          {sel && files !== null && (dirs.length > 0 || files.length > 0) && (
             <div style={{ display: 'grid', gridTemplateColumns: preview ? '1fr 1.4fr' : '1fr', gap: 12 }}>
               <div style={{ maxHeight: 500, overflowY: 'auto' }}>
+                {/* Folders first — this is what makes a 30k-file project browsable. */}
+                {cwd && (
+                  <div onClick={() => openDir(sel, crumbs.slice(0, -1).join('/'))} className="ob-row"
+                       style={{ display: 'flex', alignItems: 'center', gap: 6, borderBottom: '1px solid var(--line-soft)' }}>
+                    <span style={{ fontSize: 12 }}>↩</span>
+                    <div className="mono" style={{ fontSize: 11 }}>..</div>
+                  </div>
+                )}
+                {dirs.map((d) => (
+                  <div key={d.relPath} onClick={() => openDir(sel, d.relPath)} className="ob-row"
+                       style={{ display: 'flex', alignItems: 'center', gap: 6, borderBottom: '1px solid var(--line-soft)' }}>
+                    <span style={{ fontSize: 12 }}>📁</span>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{d.name}/</div>
+                      <div className="mono muted" style={{ fontSize: 9 }}>{ago(d.mtime)}</div>
+                    </div>
+                  </div>
+                ))}
                 {files.map((f) => {
                   const active = preview && preview.file.relPath === f.relPath;
                   return (
@@ -102,7 +165,7 @@ const Artifacts = () => {
                          style={{ display: 'flex', alignItems: 'center', gap: 6, borderBottom: '1px solid var(--line-soft)' }}>
                       <span style={{ fontSize: 12 }}>{kindIcon(f.kind)}</span>
                       <div style={{ flex: 1, minWidth: 0 }}>
-                        <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.relPath}</div>
+                        <div className="mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name || f.relPath}</div>
                         <div className="mono muted" style={{ fontSize: 9 }}>{fmtBytes(f.bytes)} · {ago(f.mtime)}</div>
                       </div>
                     </div>
