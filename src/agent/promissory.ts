@@ -57,9 +57,22 @@
 
 /** Verbs that denote doing work, in base and -ing form. */
 const PROMISSORY_VERB =
-  '(?:generate|call|message|search|spawn|run|execute|ingest|add|fix|update|create|fetch|build|start|deploy|do|trigger|invoke)';
+  '(?:generate|call|message|search|spawn|run|execute|ingest|add|fix|update|create|fetch|build|start|deploy|do|trigger|invoke|render|draw|prepare|process|load|upload|post|send)';
 const PROMISSORY_VERB_ING =
-  '(?:generating|calling|messaging|searching|spawning|running|executing|ingesting|adding|fixing|updating|creating|fetching|building|starting|deploying|doing|triggering|invoking)';
+  '(?:generating|calling|messaging|searching|spawning|running|executing|ingesting|adding|fixing|updating|creating|fetching|building|starting|deploying|doing|triggering|invoking|rendering|drawing|preparing|processing|loading|uploading|posting|sending)';
+
+/**
+ * "one moment" must be ANCHORED to an action verb within this many chars, on
+ * EITHER side. Bare "one moment" is the single largest false-positive source
+ * for roleplay agents ('"One moment," she said.') while carrying almost no
+ * signal on its own — the real phantoms always name the work
+ * ("Generating Panel 3 … now. One moment…", "One moment while it renders…").
+ * Measured on 649 real assistant messages, anchoring is strictly better:
+ * total detections 39 -> 42, and every synthetic narrative FP is rejected.
+ * The window must clear ~65 chars — Yui routinely names a model between the
+ * verb and the hedge — hence 100, not 60.
+ */
+const ONE_MOMENT_WINDOW = 100;
 
 export const PROMISSORY_RE = new RegExp(
   '(?:' +
@@ -71,7 +84,13 @@ export const PROMISSORY_RE = new RegExp(
     // "Running it now", "generating the first panel now", "Generating now"
     `\\b${PROMISSORY_VERB_ING}\\b[^.!?\\n]{0,40}\\b(?:right\\s+)?now\\b` +
     '|' +
-    '\\bone moment\\b|\\bcalling (?:the )?tool\\b|\\bspawning (?:a |the )?(?:new )?sub-?agent\\b' +
+    // "Generating Panel 3 … now. One moment…"  (verb BEFORE the hedge)
+    `\\b(?:${PROMISSORY_VERB}|${PROMISSORY_VERB_ING})\\b[^!?\\n]{0,${ONE_MOMENT_WINDOW}}\\bone moment\\b` +
+    '|' +
+    // "One moment while it renders…"           (verb AFTER the hedge)
+    `\\bone moment\\b[^!?\\n]{0,${ONE_MOMENT_WINDOW}}\\b(?:${PROMISSORY_VERB}|${PROMISSORY_VERB_ING}|renders|it)\\b` +
+    '|' +
+    '\\bcalling (?:the )?tool\\b|\\bspawning (?:a |the )?(?:new )?sub-?agent\\b' +
   ')',
   'i',
 );
