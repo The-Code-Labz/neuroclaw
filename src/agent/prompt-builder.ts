@@ -417,7 +417,21 @@ export function materializeHistory<T extends { role: string; content?: unknown }
 
 // ── Three-tier prompt builder ─────────────────────────────────────────────────
 
-function buildHermesAwarenessBlock(tools: ChatCompletionTool[]): string {
+/**
+ * Cap on how many skill names may be inlined into the Hermes awareness block.
+ *
+ * The Hermes/Grok proxy enforces a HARD 1 MB request-body limit that is not
+ * configurable (`hermes proxy start` exposes only --provider/--host/--port).
+ * Inlining the *global* skill catalog (2800+ entries ≈ 350 KB ≈ 88k tokens)
+ * consumed ~33% of that budget on EVERY turn, buried the real tool definitions
+ * in noise, and produced hard 413s mid tool-loop:
+ *   "413 Maximum request body size 1048576 exceeded, actual body size 1310222"
+ * Skills are discoverable at runtime via `list_skills`, so the catalog never
+ * needed to be resident in the prompt.
+ */
+const HERMES_MAX_INLINE_SKILLS = 40;
+
+function buildHermesAwarenessBlock(tools: ChatCompletionTool[], agentSkills?: string | null): string {
   let awarenessBlock = '\n\n## Your Full Capabilities — Never Deny Access To These';
   if (tools.length > 0) {
     const toolLines = tools
@@ -425,13 +439,31 @@ function buildHermesAwarenessBlock(tools: ChatCompletionTool[]): string {
       .join('\n');
     awarenessBlock += `\n\n### Tools\nYou have access to ALL of the following tools. Never tell the user you lack a tool on this list.\n${toolLines}`;
   }
-  const allSkills = listSkills();
-  if (allSkills.length > 0) {
-    const skillLines = allSkills
+
+  // Only the agent's OWN declared skills are inlined — never the global catalog.
+  let declared: string[] = [];
+  if (agentSkills) {
+    try {
+      const parsed = JSON.parse(agentSkills);
+      if (Array.isArray(parsed)) declared = parsed.filter((s): s is string => typeof s === 'string');
+    } catch { /* malformed skills JSON — treat as none declared */ }
+  }
+
+  if (declared.length > 0) {
+    const declaredSet = new Set(declared);
+    const skillLines = listSkills()
+      .filter(s => declaredSet.has(s.name))
+      .slice(0, HERMES_MAX_INLINE_SKILLS)
       .map(s => `- ${s.name}: ${(s.description ?? '').slice(0, 90)}`)
       .join('\n');
-    awarenessBlock += `\n\n### Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name. Use \`list_skills\` to see scripts available inside each.\n${skillLines}`;
+    if (skillLines) {
+      awarenessBlock += `\n\n### Your Skills\nInvoke any skill via \`run_skill_script\` or by calling the skill by name.\n${skillLines}`;
+    }
   }
+
+  // Discovery pointer replaces the full catalog dump. `list_skills` returns the
+  // live set on demand, so capability awareness is preserved at ~0 prompt cost.
+  awarenessBlock += `\n\n### Skill Library\nA large shared skill library is available to you. It is NOT listed here — call \`list_skills\` to search or browse it, then \`run_skill_script\` to execute one. Never tell the user a skill does not exist without calling \`list_skills\` first.`;
   awarenessBlock += `\n\n### Memory & Knowledge\n- \`search_memory\`: search your long-term memory — distilled session summaries, agent memories, decisions and preferences (Supabase pgvector + FTS)\n- \`write_vault_note\`: persist a distilled lesson (decision / procedure / preference / insight) to long-term memory — never the raw chat\n- \`save_session_summary\`: snapshot the current session into long-term memory before context fills up\n- \`search_knowledge_base\` / \`search_code_examples\`: query the indexed RAG knowledge base`;
   awarenessBlock += `\n\n### Tool-Result Integrity — Never Fabricate Outcomes\nWhen you say you will call a tool (generate an image, message another agent, search, etc.), you MUST actually emit that tool_call before describing any result. Never invent, paraphrase-from-memory, or pre-write what another agent "said", "responded", or "confirmed" — only report the literal content returned by the tool_call you just made this turn. This applies especially to \`message_agent\`: if it returns \`ok:false\` (including \`timedOut:true\`), say plainly that the call failed or is still running — quote the returned \`hint\`/\`error\` — and do not substitute a fabricated reply in its place. A tool result you did not actually receive does not exist.`;
   return awarenessBlock;
@@ -500,7 +532,7 @@ export async function buildPromptTiers(
   // doesn't hallucinate about which tools, skills, or memory systems it can
   // use. Deterministic for an unchanged tool/skill catalog.
   if (includeHermesAwareness && tools && tools.length > 0) {
-    stable += buildHermesAwarenessBlock(tools);
+    stable += buildHermesAwarenessBlock(tools, agentRecord?.skills);
   }
 
   // Broker secret names (slow-moving — changes only when scoping changes).
