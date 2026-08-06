@@ -1,6 +1,6 @@
 # Shared-tree uncommitted-work destruction (M9)
 
-Status: SPEC — awaiting review
+Status: ✅ IMPLEMENTED 2026-08-06 — C1 adb1d2e9, C2 77413023, C3 1e8dee67 (reviewed by A.S.A.G.I)
 Author: Oracle
 Date: 2026-08-06
 Related: `2026-08-06-ncgit-global-option-subversion.md` (M8), `project_deploy_tree_clobber_pattern`
@@ -256,3 +256,48 @@ Assert on **audit fields and file contents**, never exit codes alone — the C1 
   belt-and-braces given `stash drop` is the documented loss path? Leaning keep.
 - **Q3.** Does any in-repo caller rely on `clean`/`pull`/`restore` being lock-free
   in a hot path where +flock latency matters? Grep before landing C2.
+
+
+---
+
+## 10. Implementation record (2026-08-06)
+
+All three shipped to `main`. Suites: nc-git **65/65**, `tests/hooks` **ALL PASS**.
+
+| | commit | verification |
+|---|---|---|
+| C1 | `adb1d2e9` | Reproduced in scratch (branch `main`, enforce=1, anchor present): tracked mod reverted, untracked file DELETED, rc=1. After fix: rc=0, `stash pop` restores **both**. Real main move without token and foreign-lineage value **still blocked** (rc=128). |
+| C2 | `77413023` | `clean -fdn` → `mode=normal lock_held=1`; `status` → `mode=read lock_held=0` (M2 split intact). |
+| C3 | `1e8dee67` | Scratch: untracked file captured, author `nc-git-safety`, clean tree ⇒ no ref, 0 tempfiles leaked. Live (1484 tracked, 2 dirty): **0.596s**, HEAD and `git status` verifiably unchanged. |
+
+### A.S.A.G.I review corrections applied
+1. **C1 placement** moved to *after* the lineage anchor (not before). The anchor is
+   documented as structurally first for every `main_hit` event because the
+   2026-07-30 clobber arrived with a valid lock and no bypass flags; keeping the
+   exemption below it means a corrupted-main collision on a no-op is still
+   detected and audited rather than going dark.
+2. **C1 audits** as `mode:"noop-exempt"` instead of a bare `exit 0` — `stash` and
+   `reset --hard` are common, and the 2026-08-02 postmortem was rebuilt from this
+   log.
+3. **C3** gained trap-based tempfile cleanup, `$NC_GIT_REAL_GIT` instead of ambient
+   `PATH`, and a pinned `nc-git-safety` identity.
+4. **Citation fix**: the `refs/heads/main` match is line 182; 189 is the `main_hit`
+   gate-exit.
+
+### Q4 — resolved empirically (new finding, pre-existing gap)
+`git switch main` / `git checkout main` **from another branch** produces **zero**
+audit lines: git updates the `HEAD` symref, not `refs/heads/main`, so `main_hit`
+never fires and the gate is bypassed entirely. This predates C1 and is not a
+regression.
+
+Risk assessment: the **ref-integrity** half is nil — switching onto `main` cannot
+change the value `refs/heads/main` points at, so anchor/lineage protection is not
+applicable. The **data-loss** half is now covered incidentally by this work:
+`switch` is classified a mutation (C2, takes the lock) and is tree-destructive
+(C3, gets a safety snapshot). No further action proposed.
+
+### Known remaining gap (unchanged, out of scope)
+`GIT_DIR` / `GIT_WORK_TREE` / `GIT_CONFIG_*` **environment** redirects still bypass
+the wrapper, and `GIT_DIR` additionally overrides `head_sha()`'s own pin — so the
+audit reports the *foreign* repo's hashes with plausible movement, which is better
+camouflage than a frozen no-op. Wants its own spec.
