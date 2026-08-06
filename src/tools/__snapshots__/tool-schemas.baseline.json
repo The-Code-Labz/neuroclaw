@@ -2741,7 +2741,7 @@
         "type": "string"
       },
       "status": {
-        "description": "Workflow status. todo→doing→review→done is the normal flow; use \"blocked\" to park a task that cannot proceed (needs input/dependency) or \"cancelled\" to abandon one you cannot or should not do — both cleanly release the task off the active board.",
+        "description": "Workflow status. todo→doing→review→done is the normal flow. \"done\" is a VERIFIED state you cannot self-declare: setting it here is downgraded to \"review\" and graded, so submit your work as \"review\" with an `output` and let the reviewer advance it. Use \"blocked\" to park a task that cannot proceed (needs input/dependency) or \"cancelled\" to abandon one you cannot or should not do — both cleanly release the task off the active board.",
         "type": "string",
         "enum": [
           "todo",
@@ -2751,6 +2751,10 @@
           "blocked",
           "cancelled"
         ]
+      },
+      "output": {
+        "description": "The artifact you produced — REQUIRED when you move a task to \"review\"/\"done\". Must be checkable: the commit hash(es) you actually landed, the files you changed, or the command you ran and its result. A task with an empty or noise-word output (\"done\", \"ok\") is blocked at review and bounced back, and a cited commit hash that does not exist in the repository is treated as fabricated evidence and also blocked. If the correct outcome was genuinely no change, say so explicitly and why.",
+        "type": "string"
       },
       "assignee": {
         "description": "Free-text assignee. Accepts agent names, \"User\", \"AI IDE Agent\", or anything else. Defaults to \"User\" on create.",

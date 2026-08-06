@@ -211,6 +211,15 @@ export function updateTask(
     max_retries?:        number;
     archon_task_id?:     string | null;
   },
+  opts?: {
+    /** Non-empty ⇒ this caller is authorized to write a TERMINAL 'done' directly,
+     *  recorded verbatim in the audit trail. Only two callers may set it:
+     *  `'holdout'` (the review verdict — the one legitimate machine path) and
+     *  `'human-api'` (a person acting on the board via the dashboard).
+     *  Everything else — every agent, every tool, every future caller — is
+     *  DELIBERATELY left on the gated default. */
+    verifiedBy?: string;
+  },
 ): void {
   // Wave-2 Item D (ASAGI FATAL fix): the claim-SQL gate alone is NOT airtight —
   // manage_task(update, status='doing') calls here directly, bypassing the claim
@@ -224,6 +233,27 @@ export function updateTask(
       logAudit('task_doing_blocked_by_deps', 'task', id, { unmetBlockers: unmet });
       fields = { ...fields, status: undefined };
     }
+  }
+
+  // ── False-done chokepoint ───────────────────────────────────────────────────
+  // `done` is a VERIFIED state, not a self-declarable one. Only the holdout
+  // verdict (and an explicit human) may write it. Historically manage_task
+  // (action='update', status='done') called straight through to here, so an
+  // agent could self-report completion and skip review entirely — the field
+  // isn't even settable from that tool, which is why 146/1114 `done` rows landed
+  // with a NULL output and no work on disk.
+  //
+  // Unauthorized `done` is DOWNGRADED to `review`, never rejected: the write
+  // still lands, no work or output is lost, and the task enters the existing
+  // review path (which the evidence gate now backs). Because this sits in
+  // updateTask rather than in any one caller, it covers every present and future
+  // path to the tasks table by default.
+  if (fields.status === 'done' && !opts?.verifiedBy) {
+    logger.warn('task-mgr: unverified done-transition downgraded to review', { taskId: id });
+    logAudit('task_done_downgraded_to_review', 'task', id, { attempted: 'done', appliedStatus: 'review' });
+    fields = { ...fields, status: 'review' };
+  } else if (fields.status === 'done') {
+    logAudit('task_done_verified', 'task', id, { verifiedBy: opts!.verifiedBy });
   }
 
   const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
@@ -321,7 +351,7 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
     verdict = await runHoldoutReview(task);
   } catch (err) {
     logger.warn('task-mgr: holdout-reviewer unexpected error (fail-open)', { taskId: id, err: String(err) });
-    updateTask(id, { status: 'done' });
+    updateTask(id, { status: 'done' }, { verifiedBy: 'holdout:fail-open' });
     deactivateIdleTempAgent(task.agent_id, id);
     return;
   }
@@ -336,7 +366,7 @@ async function applyHoldoutVerdict(id: string, task: AppTask): Promise<void> {
       priorFeedback: task.reviewer_feedback,
       runId:         task.session_id ?? undefined,
     });
-    updateTask(id, { status: 'done' });
+    updateTask(id, { status: 'done' }, { verifiedBy: 'holdout' });
     deactivateIdleTempAgent(task.agent_id, id);
     return;
   }

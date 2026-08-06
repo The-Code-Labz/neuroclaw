@@ -4028,10 +4028,15 @@ Requires ABACUS_API_KEY in .env.`,
           verification_mode: args.verification_mode,
           dependsOn:         args.dependsOn,
         });
-        if (args.status && args.status !== 'todo') {
-          updateTask(t.id, { status: args.status });
+        if ((args.status && args.status !== 'todo') || args.output !== undefined) {
+          updateTask(t.id, { status: args.status, output: args.output });
         }
-        return { ok: true, task: serializeTask({ ...t, status: args.status ?? t.status }) };
+        // Re-read rather than assuming the requested status stuck — updateTask
+        // can legitimately rewrite it (e.g. an unverified 'done' → 'review'), and
+        // echoing the REQUESTED status back would tell the agent its task is
+        // done when the board says otherwise.
+        const created = getDb().prepare('SELECT * FROM tasks WHERE id = ?').get(t.id) as AppTask;
+        return { ok: true, task: serializeTask(created) };
       }
       if (!args.task_id) return { ok: false, error: 'task_id is required for update/delete' };
       const existing = getDb().prepare('SELECT * FROM tasks WHERE id = ?').get(args.task_id) as AppTask | undefined;
@@ -4069,10 +4074,14 @@ Requires ABACUS_API_KEY in .env.`,
           const unmet = unmetBlockerCount(existing.id);
           if (unmet > 0) return { ok: false, error: `cannot move to "doing": ${unmet} blocker(s) not yet done` };
         }
+        // `output` is now settable here so an agent can attach its artifact in
+        // the SAME call that moves the task to review — without it the evidence
+        // gate would be a deadlock (nothing could ever supply the evidence).
         updateTask(existing.id, {
           title:          args.title,
           description:    args.description,
           status:         args.status,
+          output:         args.output,
           assignee:       args.assignee,
           priority_level: args.priority_level,
           task_order:     args.task_order,

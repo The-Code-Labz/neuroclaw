@@ -3706,7 +3706,12 @@ except Exception as e:
         sources:        body.sources,
         code_examples:  body.code_examples,
         archived:       body.archived,
-      });
+      // A PATCH on this route is a PERSON acting on the board (Kanban drag,
+      // manual close), so it keeps the ability to write a terminal 'done'
+      // directly — audited as 'human-api'. Agents do NOT reach the board this
+      // way; they go through the manage_task tool, which is deliberately left on
+      // the gated default so a self-reported 'done' is downgraded to review.
+      }, { verifiedBy: 'human-api' });
     } catch (err) {
       return c.json({ error: `update failed: ${(err as Error).message}` }, 400);
     }

@@ -12,6 +12,7 @@ import { reviewInput } from './review-service';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
 import { RECONCILE_RE, textReadsAsReview } from './task-classification';
+import { assessCompletionEvidence } from './completion-evidence';
 
 const MAX_ARTIFACT_CHARS = 6000;
 
@@ -110,6 +111,41 @@ function verifyReconcileClaim(task: AppTask): AggregateVerdict | null {
   };
 }
 
+/** Returns a BLOCKING verdict when a task is being marked complete with no
+ *  completion evidence at all (empty/noise-word output), or with FABRICATED
+ *  evidence (a cited commit hash that resolves nowhere in the object store).
+ *
+ *  Same fail-closed-on-positive-detection / fail-open-on-tooling-error contract
+ *  as the reconcile gate above. Tasks with a real narrative output that cites no
+ *  hashes are untouched and continue through the normal (fail-open) review. */
+function verifyCompletionEvidence(task: AppTask): AggregateVerdict | null {
+  const assessment = assessCompletionEvidence(task.output, [task.id, task.session_id ?? '']);
+  if (assessment.ok) return null;
+
+  logger.warn('holdout: evidence gate BLOCKED review→done', {
+    taskId: task.id,
+    code: assessment.code,
+    citedHashes: assessment.citedHashes,
+    phantomHashes: assessment.phantomHashes,
+  });
+  const issue = {
+    location: assessment.code === 'phantom_commit'
+      ? `task ${task.id} output → commit ${assessment.phantomHashes.join(', ')}`
+      : `task ${task.id} output`,
+    problem:  assessment.code === 'phantom_commit'
+      ? 'Task claims commits that do not exist in the repository — the described work was never committed.'
+      : 'Task marked complete with no recorded output — there is no evidence any work was produced.',
+    fix:      'Re-submit with a checkable artifact: real commit hash(es), changed files, or a command and its result.',
+    severity: 'high' as const,
+  };
+  return {
+    passed:   false,
+    verdicts: [{ reviewer: 'tier1', passed: false, severity: 'high', issues: [issue], summary: `deterministic evidence gate: ${assessment.code}` }],
+    blocking: [issue],
+    feedback: assessment.reason,
+  };
+}
+
 function buildArtifact(task: AppTask): string {
   // Prefer the task's own recorded output — it is the literal produced artifact
   // (set on the review transition). Reading the session's last assistant
@@ -135,7 +171,13 @@ function buildArtifact(task: AppTask): string {
 }
 
 export async function runHoldoutReview(task: AppTask): Promise<AggregateVerdict> {
-  // Deterministic pre-gate: block a reconcile/merge "done" when main is untouched.
+  // Deterministic pre-gates, cheapest first. Both fail-CLOSED on a positive
+  // detection and fail-OPEN on tooling error.
+  //   1. evidence: no artifact at all, or a fabricated commit hash.
+  //   2. reconcile: a merge claimed while main HEAD never moved.
+  const evidenceBlock = verifyCompletionEvidence(task);
+  if (evidenceBlock) return evidenceBlock;
+
   const reconcileBlock = verifyReconcileClaim(task);
   if (reconcileBlock) return reconcileBlock;
 
