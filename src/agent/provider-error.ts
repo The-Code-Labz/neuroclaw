@@ -17,6 +17,25 @@ export interface ClassifiedError {
 }
 
 const BILLING_RE   = /insufficient|\bcredits?\b|quota.*exceed|billing|top ?up|payment required/i;
+
+/**
+ * Billing language that is UNAMBIGUOUS on a 401/403.
+ *
+ * Deliberately NARROWER than BILLING_RE: that pattern matches a bare
+ * "insufficient", which on a 403 is far more likely to mean "insufficient
+ * permissions/scope/privileges" — a genuine auth fault — than a spend block.
+ * Reusing it here would invert the bug it is meant to fix (a real credential
+ * problem would get a 60m billing cooldown and be reported as a payment issue).
+ * So every alternative below must name money, credits, or a plan.
+ *
+ * Real-world hits this must catch:
+ *   xAI/hermes 403 "personal-team-blocked:spending-limit ... run out of credits
+ *                   or need a Grok subscription"
+ * Real-world misses it must preserve:
+ *   403 "forbidden" / "insufficient permissions" / 401 "invalid api key"
+ */
+const BILLING_ON_AUTH_RE =
+  /insufficient (credit|fund|balance|quota)|\bcredits?\b|out of credit|spending[-_ ]?limit|\bbilling\b|top ?up|payment required|usage balance|need a[^.]{0,24}subscription|upgrade[^.]{0,24}(plan|subscription)/i;
 const RATELIMIT_RE = /rate limit|too many requests|throttl/i;
 const BLOCKED_RE   = /content (policy|filter)|safety (filter|system)|flagged by/i;
 const TIMEOUT_RE   = /timeout|timed out|etimedout|econnreset|socket hang up|network error|enotfound/i;
@@ -72,7 +91,15 @@ export function classifyProviderError(err: unknown): ClassifiedError {
   });
 
   // Status-code first (most reliable).
-  if (status === 401 || status === 403) return make('auth',            { shouldFallback: true });
+  // 401/403 default to auth, but inspect the BODY first: providers routinely
+  // return 403 for a spend block (xAI: "personal-team-blocked:spending-limit").
+  // Classifying that as auth gives it a 5m cooldown instead of 60m, so we
+  // re-probe a hard-blocked account every 5 minutes forever AND report a
+  // payment problem as a credential problem. Mirrors the 429 branch below.
+  if (status === 401 || status === 403) {
+    if (BILLING_ON_AUTH_RE.test(lower)) return make('billing', { shouldFallback: true });
+    return make('auth', { shouldFallback: true });
+  }
   if (status === 402)                    return make('billing',         { shouldFallback: true });
   if (status === 404)                    return make('model_not_found', { shouldFallback: true });
   if (status === 413)                    return make('context_overflow',{ shouldCompress: true, retryable: true });
