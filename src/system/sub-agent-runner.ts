@@ -18,7 +18,7 @@ import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider, type SubAgentComplexity } from './sub-agent-triage';
 import { getSubAgentKimiClient, getSubAgentMinimaxClient, getSubAgentHermesClient } from '../agent/subagent-clients';
 import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
-import { isPromissory } from '../agent/promissory';
+import { isPromissory, isCompletionClaim } from '../agent/promissory';
 import type OpenAI from 'openai';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
@@ -504,15 +504,25 @@ async function runOnRoute(
     // than killing a turn that already produced output.
     {
       const finalText = stripThinkBlocks(msg.content ?? '');
+      // Second fabrication class, mirroring the backbone: the model DID call a
+      // tool, the tool errored, and it now reports success ("It's done.") in
+      // past tense — which the promissory (future-tense) pattern cannot see.
+      // `failStreak > 0` is this plane's equivalent of the backbone's
+      // `workToolCalls > 0 && okWorkToolCalls === 0`: it is non-zero only when
+      // tools actually ran AND their most recent results were failures. Without
+      // it, a prose-only turn could trip on ordinary past-tense narration.
+      const claimedDone = failStreak > 0 && isCompletionClaim(finalText);
       if (
         forcedRetries === 0 &&
         tools.length > 0 &&
         route.family === 'hermes' &&
-        isPromissory(finalText)
+        (isPromissory(finalText) || claimedDone)
       ) {
         forcedRetries++;
         logger.warn('sub-agent-runner: promissory no-call detected — forcing tool_choice', {
-          family: route.family, model, turn, snippet: finalText.slice(0, 120),
+          family: route.family, model, turn, failStreak,
+          kind: claimedDone && !isPromissory(finalText) ? 'completion-claim' : 'promissory',
+          snippet: finalText.slice(0, 120),
         });
         try {
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
