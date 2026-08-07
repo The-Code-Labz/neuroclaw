@@ -31,7 +31,7 @@ setTracingDisabled(true);
 // Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
-import { isPromissory, isDeliveryOnlyTool } from './promissory';
+import { isPromissory, isCompletionClaim, isDeliveryOnlyTool } from './promissory';
 
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
@@ -343,9 +343,24 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // total below so the extra LLM run is not invisible to spend tracking.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let forcedUsageRaw: any;
-    if (okWorkToolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && isPromissory(final)) {
+    // Two distinct fabrication classes share this one enforcement path:
+    //
+    //   promissory      — future tense, nothing succeeded.  gate: ok === 0
+    //                     ("Running it now…")
+    //   completion-claim — past tense, every tool FAILED.   gate: ok === 0 AND calls > 0
+    //                     ("It's done." after a 127 error)
+    //
+    // The extra `workToolCalls > 0` on the completion arm is NOT redundant. A
+    // narrative turn calls only `respond` (delivery-only) and therefore sits at
+    // 0 calls / 0 ok on EVERY turn; without that clause, prose such as
+    // `"It's done," she whispered.` would force a spurious tool call mid-story.
+    // Requiring a real tool to have run first makes the arm unreachable from
+    // prose-only turns.
+    const claimedDone = workToolCalls > 0 && isCompletionClaim(final);
+    if (okWorkToolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && (isPromissory(final) || claimedDone)) {
       logger.warn('openai-agents-backbone: promissory-no-work detected, forcing retry', {
         agent: opts.agentName, workToolCalls, okWorkToolCalls,
+        kind: claimedDone && !isPromissory(final) ? 'completion-claim' : 'promissory',
         preview: final.trim().slice(0, 160),
       });
       try {
