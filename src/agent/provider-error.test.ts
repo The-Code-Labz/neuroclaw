@@ -70,6 +70,54 @@ test('jitteredBackoff is capped at maxMs (+jitter)', () => {
 test('403 -> auth', () => {
   assert.equal(classifyProviderError({ status: 403, message: 'forbidden' }).reason, 'auth');
 });
+
+// ── 401/403 body inspection: spend blocks ship as 403 ──────────────────────
+// Regression guard for the xAI/hermes incident: a 403 whose body says "run out
+// of credits" was classified auth (5m cooldown) instead of billing (60m), so we
+// re-probed a hard-blocked account every 5 minutes and reported a payment
+// failure as a credential failure.
+test('403 with real xAI spend-block body -> billing', () => {
+  const c = classifyProviderError({
+    status: 403,
+    message: '403 {"code":"personal-team-blocked:spending-limit","error":"You have '
+           + 'run out of credits or need a Grok subscription. Add credits at '
+           + 'grok.com/?_s=usage or upgrade at grok.com/supergrok"}',
+  });
+  assert.equal(c.reason, 'billing');
+  assert.equal(c.shouldFallback, true);
+});
+
+test('403 spending-limit code alone -> billing', () => {
+  assert.equal(
+    classifyProviderError({ status: 403, message: 'personal-team-blocked:spending-limit' }).reason,
+    'billing',
+  );
+});
+
+test('401 with credit language -> billing', () => {
+  assert.equal(
+    classifyProviderError({ status: 401, message: 'account out of credits' }).reason,
+    'billing',
+  );
+});
+
+// The inverse must NOT regress: a bare "insufficient" on a 403 is an auth fault
+// ("insufficient permissions"), not a spend block. BILLING_RE would match it —
+// which is exactly why the 401/403 path uses the narrower BILLING_ON_AUTH_RE.
+for (const msg of [
+  'insufficient permissions for this resource',
+  'insufficient scope',
+  'insufficient privileges',
+  'forbidden: api key lacks access to this model',
+]) {
+  test(`403 auth-shaped body stays auth: "${msg}"`, () => {
+    assert.equal(classifyProviderError({ status: 403, message: msg }).reason, 'auth');
+  });
+}
+
+test('401 invalid key stays auth', () => {
+  assert.equal(classifyProviderError({ status: 401, message: 'invalid api key' }).reason, 'auth');
+});
 test('404 -> model_not_found', () => {
   assert.equal(classifyProviderError({ status: 404, message: 'model not found' }).reason, 'model_not_found');
 });
