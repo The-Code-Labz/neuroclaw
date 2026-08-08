@@ -337,6 +337,143 @@ def browser_wait(condition: str, value: str = "", session: str = "default") -> s
     return _run(session, go)
 
 
+# ── Cookies ───────────────────────────────────────────────────────────────────
+
+_SAME_SITE_MAP = {
+    "no_restriction": "None", "unspecified": "None", "none": "None",
+    "lax": "Lax", "strict": "Strict",
+}
+
+
+def _normalize_same_site(value: Any) -> str:
+    if value in ("Strict", "Lax", "None"):
+        return value
+    return _SAME_SITE_MAP.get(str(value or "").lower(), "Lax")
+
+
+def _to_playwright_cookies(raw: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Normalize a Cookie-Editor export or storage_state cookie list into the
+    shape Playwright's context.add_cookies() expects. Returns (cookies, skipped)."""
+    out: list[dict[str, Any]] = []
+    skipped = 0
+    for c in raw:
+        name, value, domain = c.get("name"), c.get("value"), c.get("domain")
+        if not name or value is None or not domain:
+            skipped += 1
+            continue
+        expires = c.get("expires")
+        if expires is None:
+            exp_date = c.get("expirationDate")
+            expires = -1 if (c.get("session") or exp_date is None) else float(exp_date)
+        out.append({
+            "name": name, "value": value, "domain": domain,
+            "path": c.get("path") or "/",
+            "expires": expires,
+            "httpOnly": bool(c.get("httpOnly", False)),
+            "secure": bool(c.get("secure", False)),
+            "sameSite": _normalize_same_site(c.get("sameSite")),
+        })
+    return out, skipped
+
+
+@mcp.tool()
+def browser_import_cookies(cookies_json: str, session: str = "default", url: str = "") -> str:
+    """Import cookies into a browser session for ANY site — including httpOnly
+    session/auth cookies that JS-based methods (document.cookie via browser_eval)
+    cannot read or set, since those are stripped from page JS by design.
+
+    This uses Playwright's context-level add_cookies(), which operates below the
+    page sandbox at the same level as a real browser's cookie jar — the correct
+    way to inject a logged-in session, unlike a JS injection trick.
+
+    `cookies_json` accepts either shape as a JSON string:
+      - A Cookie-Editor export: a plain JSON array of cookie objects.
+      - A Playwright storage_state.json: {"cookies": [...], "origins": [...]}.
+        If "origins" entries carry localStorage and `url` is given, matching
+        localStorage is also restored after navigation (best-effort — only for
+        the origin actually navigated to).
+
+    Typical flow: export cookies from your real logged-in browser (Cookie-Editor
+    extension, or the AI Cookie Sync extension's storage_state.json), read the
+    file, pass its contents as `cookies_json` here, then call browser_open (or
+    pass `url` to navigate immediately) to continue as that logged-in session.
+    """
+    import json
+    try:
+        data = json.loads(cookies_json)
+    except Exception as exc:
+        return f"Error: invalid JSON — {exc}"
+
+    if isinstance(data, dict):
+        raw_cookies = data.get("cookies")
+        origins = data.get("origins") or []
+    elif isinstance(data, list):
+        raw_cookies, origins = data, []
+    else:
+        return "Error: expected a JSON array of cookies or a {cookies:[...]} object"
+
+    if not isinstance(raw_cookies, list) or not raw_cookies:
+        return "Error: no cookies found in payload"
+
+    pw_cookies, skipped = _to_playwright_cookies(raw_cookies)
+    if not pw_cookies:
+        return f"Error: {skipped} cookie(s) provided but none had name/value/domain"
+
+    _sweep_idle(exclude=session)
+    sess = _get_session(session)
+    if "error" in sess:
+        return sess["error"]
+
+    try:
+        sess["context"].add_cookies(pw_cookies)
+    except Exception as exc:
+        return f"Error importing cookies: {exc}"
+
+    result = f"Imported {len(pw_cookies)} cookie(s) into session '{session}'"
+    if skipped:
+        result += f" ({skipped} skipped — missing name/value/domain)"
+
+    if url:
+        def go(page: Any) -> str:
+            page.goto(url, timeout=30000, wait_until="domcontentloaded")
+            if origins:
+                from urllib.parse import urlsplit
+                current_origin = urlsplit(page.url)
+                current = f"{current_origin.scheme}://{current_origin.netloc}"
+                for entry in origins:
+                    if entry.get("origin") != current:
+                        continue
+                    for item in entry.get("localStorage", []):
+                        page.evaluate(
+                            "([k, v]) => localStorage.setItem(k, v)",
+                            [item.get("name", ""), item.get("value", "")],
+                        )
+            return _snapshot(page)
+        result += "\n\n" + _run(session, go)
+    else:
+        sess["last_used"] = time.monotonic()
+
+    return result
+
+
+@mcp.tool()
+def browser_export_cookies(session: str = "default") -> str:
+    """Export the current session's cookies as Playwright storage_state JSON.
+    Useful to verify an import actually authenticated (check for the site's
+    real session-cookie name/value), or to save a session established via
+    manual browser_open/browser_click/browser_fill login for later re-import
+    with browser_import_cookies."""
+    import json
+    sess = _sessions.get(session)
+    if not sess:
+        return f"No open session named '{session}'."
+    try:
+        state = sess["context"].storage_state()
+    except Exception as exc:
+        return f"Error exporting cookies: {exc}"
+    return json.dumps(state, indent=2)
+
+
 # ── Session lifecycle ─────────────────────────────────────────────────────────
 
 @mcp.tool()
