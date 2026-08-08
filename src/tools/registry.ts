@@ -426,6 +426,21 @@ async function nbAsk(args: { notebook_id?: string; question: string; top_k?: num
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
   return askNotebook({ notebookId: nbId, question: args.question, topK: args.top_k, minSourceScore: args.min_source_score });
 }
+async function nbGetSourceText(
+  args: {
+    notebook_id?: string;
+    attachment_id: string;
+    section?: string;
+    page_start?: number;
+    page_end?: number;
+    char_offset?: number;
+    char_limit?: number;
+  },
+  ctx: ToolContext,
+) {
+  const { getNotebookSourceText } = await import('../system/doc-text');
+  return getNotebookSourceText(args, ctx);
+}
 async function nbGarbageCollect(_args: unknown, _ctx: ToolContext) {
   const { garbageCollectNotebookChunks } = await import('../system/doc-notebooks');
   const r = await garbageCollectNotebookChunks();
@@ -5385,6 +5400,7 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'notebook_delete_source', description: 'Remove a source from a notebook. If the attachment is no longer referenced by any notebook, its indexed chunks are also deleted. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
+  { name: 'notebook_get_source_text', description: 'Retrieve verbatim text from a single notebook source. Tries the pre-parsed markdown first (fast, fidelity: parsed), otherwise re-parses the raw document (slower, fidelity: exact). Always ranged — provide section/page or char_offset/char_limit. Returns { ok, text, tier, fidelity, range, truncated, total_chars }.', schema: S.notebookGetSourceTextSchema, shape: S.notebookGetSourceTextShape, gate: gateNotebooks, handler: nbGetSourceText },
   { name: 'notebook_garbage_collect', description: 'Remove doc_chunks rows that are not referenced by any notebook source. Useful for cleaning up leftovers from source removals or failed ingests. Returns { ok, scanned, deleted, errors, attachment_ids }.', schema: S.notebookGarbageCollectSchema, shape: S.notebookGarbageCollectShape, gate: gateNotebooks, handler: nbGarbageCollect },
   { name: 'notebook_ingest_status', description: 'Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id.', schema: S.notebookIngestStatusSchema, shape: S.notebookIngestStatusShape, gate: gateNotebooks, handler: nbIngestStatus },
   // Eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul)

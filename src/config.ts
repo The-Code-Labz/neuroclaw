@@ -1352,6 +1352,9 @@ export const config = {
       // OpenArt is subscription-credit (no per-call USD); rough flat estimate so
       // the org/session USD ledger + call-count throttle still engage.
       'openart_image':                       0.02,
+      // Notebook verbatim re-parse (DocuFlow + signed URL) — priced to throttle
+      // the expensive exact tier without blocking the cheap parsed tier.
+      'notebook_get_source_text':            0.05,
     };
     // Allow operator overrides as JSON: STUDIO_COST_MAP='{"voidai_image":0.04}'
     try {

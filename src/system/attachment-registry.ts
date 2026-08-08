@@ -710,6 +710,7 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
         parsedAt:       rec.parsedContent.parsedAt,
         parseError:     null,
       });
+      updateChatAttachmentStorage(id, { parseStatus: 'done' });
     } catch { /* non-fatal — in-memory parse still serves this process */ }
 
     logger.debug('attachment-registry: parseAttachment ok', {

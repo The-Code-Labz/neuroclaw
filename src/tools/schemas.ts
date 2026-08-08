@@ -762,6 +762,17 @@ export const notebookAskShape = {
 };
 export const notebookAskSchema = z.object(notebookAskShape);
 
+export const notebookGetSourceTextShape = {
+  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook for this conversation.'),
+  attachment_id: z.string().describe('The attachment_id of the notebook source to retrieve verbatim text from.'),
+  section: z.string().optional().describe('Exact section heading to retrieve. Used when chunk metadata exists.'),
+  page_start: z.number().int().min(1).optional().describe('First page to retrieve (inclusive).'),
+  page_end: z.number().int().min(1).optional().describe('Last page to retrieve (inclusive).'),
+  char_offset: z.number().int().min(0).optional().describe('Fallback character offset into the document text.'),
+  char_limit: z.number().int().min(1).max(80000).optional().describe('Maximum characters to return (default 40000, hard ceiling 80000).'),
+};
+export const notebookGetSourceTextSchema = z.object(notebookGetSourceTextShape);
+
 // Async ingestion status poll (spec: notebook-rag-v2 §4.4). Only meaningful when
 // notebook_add_source ran in async mode (returned a job_id).
 export const notebookIngestStatusShape = {
