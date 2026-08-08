@@ -1,8 +1,98 @@
 # Library — verbatim document access (backend units + UI surface)
 
-Status: DRAFT — for A.S.A.G.I gate
+Status: **APPROVED-WITH-CHANGES** (A.S.A.G.I gate, 2026-08-08) — §0 below is BINDING
 Author: Oracle
 Date: 2026-08-08
+
+---
+
+## §0 BINDING MANDATE (overrides the body wherever they disagree)
+
+A.S.A.G.I gate verdict: **APPROVE-WITH-CHANGES**, verified against live code at
+`main a8ba9db7`. Two of the body's grounding claims had drifted from live reality
+and are corrected here. Items 1–6 and 8–10 are his, verbatim in substance. Item 7
+is **REVOKED by post-gate verification** — see M7-VOID.
+
+**M1 — L1's premise is FALSE; do not build it as scoped.** D4 write-back already
+works. `DOC_ARCHIVE_ENABLED=true` (`.env:563`) flipped 2026-08-04, so
+`doc-notebooks.ts:637 → parseAttachment() → parseViaBucket()`
+(`attachment-registry.ts:524`) already calls `updateChatAttachmentStorage({parseStatus:'done'})`
+at :570–578. Verified live: **7/7** `dashboard-notebooks` attachments are
+`parse_status='done'` with `parsed_markdown` populated (11K–740K chars). **T1
+already lights up today.** The one real residual gap is the legacy multipart
+fallback branch (`attachment-registry.ts:645–724`), which sets `parsed_markdown`
+but never `parseStatus:'done'`. Fold that 2-line fix into L2. **Drop "L1 must land
+first" as a gate** — M9 of the 08-02 spec is corrected accordingly.
+
+**M2 — L2's file list is undercounted.** Tool schemas live in `src/tools/schemas.ts`,
+separate from `registry.ts`. L2's real scope: `src/system/doc-text.ts` (new) +
+`src/tools/schemas.ts` + `src/tools/registry.ts` (thin handler, same pattern as
+`nbAddSource` at `registry.ts:334`) + 1 test. Name all four up front.
+
+**M3 — M10 needs an implementation rule, not just a type.** `ToolDef.handler`
+returns `Promise<unknown>` (`registry.ts:130`) and there is **no runtime output-schema
+validation** in this registry. So `fidelity:'exact'` is enforced only as a
+compile-time discriminated union inside `doc-text.ts` (`tsconfig strict:true`
+confirmed). The registry handler wrapper **must pass the typed object through
+unmodified** — no `as any`, no manual `fidelity` default, no re-derivation.
+
+**M4 — unit #2 is NON-BLOCKING for L2**, on one condition: L2's read-path authz
+must import and call `authorizeAttachmentAccess()` (`attachment-registry.ts:179`)
+directly and never re-derive an inline session/`DURABLE_SESSIONS` check.
+`doc-notebooks.ts` already imports from that module (line 35).
+
+**M5 — rate-limit T3 via the EXISTING breaker.** Add a `config.studio.costMap`
+entry for the tool; `estimateCost()`/`checkSpendBreaker` (`spend-breaker.ts:24–29`)
+are already wired into every `invokeTool()` (`tool-middleware.ts:391`). Write no
+bespoke rate-limit code.
+
+**M6 — the M4 volume guard lives inside `doc-text.ts`**, logged via `logHive` —
+NOT in `invokeTool()`/`tool-middleware.ts`. Wrong blast radius to teach universal
+middleware about per-notebook char budgets.
+
+**M7-VOID — the R3 "live loaded gun" is REVOKED. Do not build the fail-loud
+assertion.** The gate asserted `RAG_CHUNK_V3_ENABLED=true` was live against a
+`doc_chunks` table lacking a `metadata` column, and called it an untested
+production hazard. **Verified false.** The `metadata` column exists and is
+populated on the live Supabase `neuroclaw_kb.doc_chunks` table:
+
+```
+chunk_version distribution:  v1=0  v2=0  v3=5  v4=2294
+sample (book, chunk_index 843, v4):
+  {"level":1,"headers":["…"],"section":"…","page_start":220,"page_end":220,"position":1}
+```
+
+Both the 08-02 spec and this gate inherited stale grounding — the column was added
+by the notebook-RAG overhaul. V3 is working correctly; 2294 chunks written. No
+assertion is needed and adding one risks breaking a healthy path.
+
+**M8 — Q2 is CORRECTED (consequence of M7-VOID).** Body §3.1 and the gate both
+concluded "char-offset only, section/page impossible." **Wrong.** Live chunks carry
+`section`, `headers`, `level`, `page_start`, `page_end`. Therefore:
+**section- and page-addressing are FIRST-CLASS in v1**, with `char_offset`/`char_limit`
+as the universal fallback. "Give me pages 180–185 verbatim" is directly answerable.
+
+**M9 — L4 gets a `routes.ts` addition, not just the JSX.** A React panel cannot
+invoke an MCP tool. Add `GET /api/notebooks/:id/sources/:attachment_id/text`
+(range via query params) calling `doc-text.ts` directly. L4 = 2 files.
+Bonus: `page-notebooks.jsx` is imported by **both** `v2` and `v4` memory hubs, so
+one edit covers `/dashboard` and `/dashboard-v4`.
+
+**M10 — L3 splits further (highest-risk unit).**
+- **L3a** — dedup/reconstruction (header-chain strip + `overlapChars`-suffix strip,
+  real defects at `kb-chunker.ts:112,120–121,281,325–326`), validated against small
+  synthetic fixtures only, no network.
+- **L3b** — the M2 measured eval: reconstruct + T3-diff the real corpus (**7
+  substantial docs, 11K–740K chars — grown from the 3 assumed on 08-02**) and gate
+  the 0.5% threshold. DocuFlow round-trips are wall-clock-slow; treat as a
+  data-collection dispatch, with the ladder-flip as a tiny follow-up commit.
+- Simplification from M7-VOID's evidence: **all live chunks are v3/v4** (v1/v2 = 0),
+  so "version-aware dedup" has effectively one family to handle.
+
+**M11 — 08-02 §0 mandates M1–M8 remain binding, unmodified.** Its M9 is superseded
+by M1 above; its M10 is implemented per M3 above.
+
+**Revised order: L2 → L4 → L3a → L3b.** (L1 is absorbed into L2 per M1.)
 Supersedes-in-part: `.planning/specs/2026-08-02-verbatim-doc-text-retrieval.md` (that
 spec's §0 mandate M1–M10 remains BINDING and is incorporated by reference; this
 spec re-scopes its delivery into budget-sized units and adds the UI surface it
