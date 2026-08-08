@@ -104,6 +104,95 @@ function tryMkdir(dir: string): boolean {
   }
 }
 
+// ── Deploy-tree workspace redirects ──────────────────────────────────────────
+//
+// resolveAgentPath() lets ABSOLUTE paths through unchanged — deliberately, since
+// agents legitimately edit `<repo>/src` (shared-read model). And bash_run only
+// resolves `cwd`: a shell redirect or a generated script writes whatever
+// absolute path it constructed, never passing through resolveAgentPath at all.
+//
+// So an agent that builds `<deployTree>/_shared/<project>` pollutes the repo,
+// and NO code-level path rewrite can cover the shell case. The only universal
+// defense is at the filesystem layer: keep the workspace-ish names inside the
+// deploy tree as SYMLINKS into the real workspace root.
+//
+// Verified 2026-08-05: a write to `<deployTree>/_shared/x` landed physically at
+// `<workspaceRoot>/_shared/x` with `git status` clean. The symlink is
+// LOAD-BEARING, not a migration artifact — deleting it silently re-opens the
+// hole. ensureWorkspaceRedirects() re-creates it at boot so a cleanup pass
+// (human or agent) can't leave the tree unprotected.
+const REDIRECT_NAMES = ['workspaces', '_shared', '_persistent'] as const;
+
+/** Where a deploy-tree redirect should point. `workspaces` mirrors the root
+ *  itself; the persistent buckets mirror their directory inside it. */
+function redirectTarget(name: string): string {
+  return name === 'workspaces' ? workspaceRoot() : path.join(workspaceRoot(), name);
+}
+
+/** Rewrite an absolute path that points into a deploy-tree redirect
+ *  (`<repo>/_shared/foo`) to its real workspace location. Idempotent, and a
+ *  no-op for every other path — agents keep full absolute access to the repo.
+ *  Belt-and-braces for the in-process tool paths, so correctness doesn't depend
+ *  solely on the symlink surviving. */
+export function normalizeWorkspacePath(abs: string): string {
+  if (!config.workspace.enabled) return abs;
+  const appRoot = path.resolve(process.cwd());
+  for (const name of REDIRECT_NAMES) {
+    const prefix = path.join(appRoot, name);
+    if (abs === prefix) return redirectTarget(name);
+    if (abs.startsWith(prefix + path.sep)) {
+      return path.join(redirectTarget(name), abs.slice(prefix.length + 1));
+    }
+  }
+  return abs;
+}
+
+/** Ensure the deploy-tree redirects exist and point at the real workspace root.
+ *  Fail-safe: a REAL directory sitting where a redirect belongs is reported
+ *  loudly and left ALONE — relocating data at boot could race a live process,
+ *  and work has already been lost that way. */
+export function ensureWorkspaceRedirects(): void {
+  if (!config.workspace.enabled) return;
+  const appRoot = path.resolve(process.cwd());
+  // Source checkout only — a packaged install shouldn't sprout symlinks.
+  if (!fs.existsSync(path.join(appRoot, '.git'))) return;
+
+  for (const name of REDIRECT_NAMES) {
+    const link   = path.join(appRoot, name);
+    const target = redirectTarget(name);
+    try {
+      if (!tryMkdir(target)) continue;   // never symlink to a nonexistent target
+
+      let st: fs.Stats | null = null;
+      try { st = fs.lstatSync(link); } catch { st = null; }
+
+      if (!st) {
+        fs.symlinkSync(target, link);
+        logger.warn('workspace: recreated deploy-tree redirect', { link, target });
+        continue;
+      }
+
+      if (st.isSymbolicLink()) {
+        const current = path.resolve(appRoot, fs.readlinkSync(link));
+        if (current === target) continue;  // already correct — the common case
+        fs.unlinkSync(link);
+        fs.symlinkSync(target, link);
+        logger.warn('workspace: repointed deploy-tree redirect', { link, was: current, target });
+        continue;
+      }
+
+      logger.error('workspace: deploy-tree redirect is a REAL path — agent writes will pollute the repo', {
+        link, target,
+        fix: `move its contents into ${target}, remove ${link}, then restart`,
+      });
+    } catch (err) {
+      logger.error('workspace: could not ensure deploy-tree redirect', {
+        link, target, error: (err as Error).message,
+      });
+    }
+  }
+}
+
 /**
  * Resolve the scoped working directory for (session, agent), creating it on
  * demand. NEVER returns the repo root:

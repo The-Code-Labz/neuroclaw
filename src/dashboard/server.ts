@@ -51,6 +51,7 @@ import { probeAll as probeMcpServers } from '../mcp/mcp-registry';
 import { validateRegistryShapes } from '../tools/registry';
 import { startProviderHealthPolling } from '../infra/provider-health';
 import { startGrokUsageWarmer } from '../infra/grok-usage';
+import { ensureWorkspaceRedirects } from '../system/workspace';
 import { startAntigravityUsageWarmer } from '../infra/antigravity-usage';
 import { initAntigravityModel } from '../providers/antigravity';
 import { attachTerminalWs } from './terminal-ws';
@@ -687,6 +688,7 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startGrokUsageWarmer(); // keep Grok CLI usage cache hot (cold PTY drive > panel's 10s fetch timeout)
   startAntigravityUsageWarmer(); // same: agy /usage is TUI-only, so warm it out-of-band
   startConfigWatcher();
+  ensureWorkspaceRedirects(); // deploy-tree _shared/workspaces symlinks are load-bearing — recreate if a cleanup pass removed them
   startCleanupScheduler();
   checkStandardsFreshness();
   startSessionCleanupScheduler();

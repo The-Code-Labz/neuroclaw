@@ -10,7 +10,7 @@ import { logAudit } from '../db';
 import { buildSubprocessEnv } from '../broker/subprocessSecrets';
 import { scrubOutput } from '../broker/scrubber';
 import { spawnCollect } from './spawn-collect';
-import { resolveWorkspace, workspaceRoot, workspaceEnv } from './workspace';
+import { resolveWorkspace, workspaceRoot, workspaceEnv, normalizeWorkspacePath } from './workspace';
 import { isMainCheckout, maybeInjectGitShim, stampGitAttribution } from './nc-git-env';
 
 // Exec tools — gated per-agent via agents.exec_enabled. Default-allow shell
@@ -60,7 +60,10 @@ function defaultExecCwd(agentId?: string | null, sessionId?: string | null): str
  *  checkFsBoundary); relative paths resolve against the agent's workspace so
  *  default writes land there instead of the repo root. */
 function resolveAgentPath(p: string, agentId?: string | null, sessionId?: string | null): string {
-  if (path.isAbsolute(p)) return path.resolve(p);
+  // Absolute paths keep passing through (shared-read model) — except when they
+  // point into a deploy-tree workspace redirect, which we rewrite to the real
+  // workspace so a missing symlink can't turn into repo pollution.
+  if (path.isAbsolute(p)) return normalizeWorkspacePath(path.resolve(p));
   if (config.workspace.enabled) return path.resolve(resolveWorkspace(sessionId ?? null, agentId ?? null), p);
   return path.resolve(p);
 }
@@ -147,7 +150,9 @@ export interface BashRunResult {
 
 export async function bashRun(opts: BashRunOpts): Promise<BashRunResult> {
   const command = opts.command;
-  const cwd = path.resolve(opts.cwd?.trim() || defaultExecCwd(opts.agentId, opts.sessionId));
+  // Normalize a caller-supplied cwd that points into a deploy-tree redirect, so
+  // relative writes inside the shell land in the real workspace either way.
+  const cwd = normalizeWorkspacePath(path.resolve(opts.cwd?.trim() || defaultExecCwd(opts.agentId, opts.sessionId)));
   const timeoutMs = Math.min(opts.timeout_ms ?? config.exec.timeoutMs, config.exec.timeoutMs * 2);
 
   const denied = isDeniedCommand(command);
