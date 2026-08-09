@@ -2,10 +2,12 @@
  * SSRF-resistant fetch wrapper for unauthenticated URL ingestion.
  *
  * Step 5a: D1 scheme allowlist + D2 resolve-and-validate + D3 manual redirect loop.
- * Step 5b will layer in an undici connect-time dispatcher for DNS-rebinding pinning.
+ * Step 5b: D4 undici connect-time IP pinning, closing the DNS-rebinding TOCTOU
+ *          between validate-time resolution and fetch-time re-resolution.
  */
 import dns from 'node:dns';
 import { isIP } from 'node:net';
+import { Agent, buildConnector } from 'undici';
 
 export const SAFE_FETCH_GENERIC_ERROR = 'url rejected: host not permitted';
 
@@ -131,24 +133,62 @@ function isRedirectStatus(status: number): boolean {
   return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
 }
 
-async function validateUrl(url: URL): Promise<void> {
+function stripBrackets(host: string): string {
+  return host.replace(/^\[|\]$/g, '');
+}
+
+/**
+ * D4 — DNS-rebinding defence.
+ *
+ * validateUrl() resolves a hostname and checks every returned address, but Node's
+ * fetch() then re-resolves independently. An attacker controlling a low-TTL record
+ * can answer public at validate-time and loopback at connect-time. We close that
+ * window by pinning the connection to an address that already passed validation.
+ *
+ * Invariant: we only ever *connect* to an address that passed isIPv4Blocked /
+ * isIPv6Blocked. The registry is written immediately before each fetch, so a
+ * concurrent overwrite can only ever substitute another validated address for the
+ * same hostname — never an unvalidated one.
+ */
+const pinRegistry = new Map<string, string>();
+
+const baseConnector = buildConnector({});
+
+const pinningAgent = new Agent({
+  connect: (opts: Parameters<typeof baseConnector>[0], cb: Parameters<typeof baseConnector>[1]) => {
+    const host = stripBrackets(String(opts.hostname ?? ''));
+    const pinned = pinRegistry.get(host);
+    if (!pinned) return baseConnector(opts, cb);
+    // Connect to the validated IP, but keep SNI/cert validation on the real
+    // hostname — otherwise every https ingest breaks on certificate mismatch.
+    return baseConnector({ ...opts, hostname: pinned, servername: opts.servername || host }, cb);
+  },
+});
+
+/**
+ * Validate a URL for SSRF safety.
+ *
+ * @returns the address to pin the connection to, or null when the host is
+ *          already an IP literal (nothing to rebind).
+ */
+async function validateUrl(url: URL): Promise<string | null> {
   // D1: scheme allowlist
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new SafeFetchError();
   }
 
   // D2: resolve and validate all addresses
-  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const host = stripBrackets(url.hostname);
   const version = isIP(host);
 
   if (version === 4) {
     if (isIPv4Blocked(host)) throw new SafeFetchError();
-    return;
+    return null;
   }
 
   if (version === 6) {
     if (isIPv6Blocked(host)) throw new SafeFetchError();
-    return;
+    return null;
   }
 
   // Hostname: DNS lookup and validate every returned address
@@ -159,11 +199,16 @@ async function validateUrl(url: URL): Promise<void> {
     throw new SafeFetchError();
   }
 
+  if (records.length === 0) throw new SafeFetchError();
+
   for (const { address } of records) {
     const family = isIP(address);
     if (family === 4 && isIPv4Blocked(address)) throw new SafeFetchError();
     if (family === 6 && isIPv6Blocked(address)) throw new SafeFetchError();
   }
+
+  // Every address passed — pin to the first one.
+  return records[0].address;
 }
 
 async function safeFetchRecursive(
@@ -171,15 +216,28 @@ async function safeFetchRecursive(
   init: RequestInit | undefined,
   remainingRedirects: number,
 ): Promise<Response> {
-  await validateUrl(url);
+  // D4: a fresh pin is taken on every hop — never reused across redirects.
+  const pinned = await validateUrl(url);
+  if (pinned) pinRegistry.set(stripBrackets(url.hostname), pinned);
 
-  const res = await fetch(url.toString(), { ...init, redirect: 'manual' });
+  const res = await fetch(url.toString(), {
+    ...init,
+    redirect: 'manual',
+    ...(pinned ? { dispatcher: pinningAgent } : {}),
+  } as RequestInit);
 
   if (isRedirectStatus(res.status)) {
     if (remainingRedirects <= 0) throw new SafeFetchError();
 
     const location = res.headers.get('location');
     if (!location) throw new SafeFetchError();
+
+    // Release the socket for the hop we are abandoning.
+    try {
+      await res.body?.cancel();
+    } catch {
+      /* best-effort */
+    }
 
     const nextUrl = new URL(location, url.toString());
     return safeFetchRecursive(nextUrl, init, remainingRedirects - 1);
