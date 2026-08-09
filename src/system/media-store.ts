@@ -23,6 +23,21 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
+import { fetchRemoteBytes } from './safe-fetch';
+
+// Step 6 (SSRF): registerMediaFromUrl() takes a caller-supplied URL (register_media
+// tool arg, POST /api/media body), so it sits on the same trust boundary as notebook
+// ingestion. The ceiling is generous because this path stores video — the goal is
+// bounding an unbounded memory sink, not policing legitimate media size.
+function parseEnvInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseInt(raw, 10);
+  if (Number.isNaN(v) || v < min || v > max) return fallback;
+  return v;
+}
+const MEDIA_URL_TIMEOUT_MS = parseEnvInt('MEDIA_URL_TIMEOUT', 30_000, 1000, 300_000);
+const MEDIA_URL_MAX_BYTES  = parseEnvInt('MEDIA_URL_MAX_BYTES', 200 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
 
 export type MediaKind = 'image' | 'video' | 'audio';
 
@@ -193,12 +208,21 @@ export async function uploadMedia(bytes: Buffer, input: RegisterInput): Promise<
   return (await getMediaItem(id))!;
 }
 
-/** Fetch a remote URL (e.g. a generated image link) and register the bytes. */
+/**
+ * Fetch a remote URL (e.g. a generated image link) and register the bytes.
+ *
+ * The guard lives HERE rather than at each call site: this is the choke point every
+ * caller funnels through (register_media tool, POST /api/media, the higgsfield_video
+ * store loop), so a future caller cannot forget to apply it.
+ */
 export async function registerMediaFromUrl(url: string, input: RegisterInput): Promise<MediaItem> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`fetch media source failed: HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const mime = input.mimeType || res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+  const { buf, mime: fetchedMime } = await fetchRemoteBytes(url, {
+    timeoutMs: MEDIA_URL_TIMEOUT_MS,
+    maxBytes:  MEDIA_URL_MAX_BYTES,
+    label:     'media source',
+  });
+  // Caller-declared mime still wins, matching the prior behaviour.
+  const mime = input.mimeType || fetchedMime;
   return uploadMedia(buf, { ...input, mimeType: mime });
 }
 

@@ -440,3 +440,34 @@ export async function safeFetch(url: string | URL, init?: RequestInit): Promise<
   }
   return safeFetchRecursive(parsed, init, MAX_REDIRECTS);
 }
+
+/**
+ * Fetch remote bytes with the full SSRF + resource-exhaustion guard set applied.
+ *
+ * Step 6: three sibling ingestion sinks (media-store, archive-store, the OpenArt
+ * image-edit reference fetch) each took a caller-supplied URL straight to a bare
+ * `fetch()`. They share the same trust boundary as notebook ingestion, so they
+ * share one guarded path rather than three hand-rolled copies that can drift.
+ *
+ * Composition only — this adds no validation of its own; safeFetch() enforces the
+ * blocked-range table + connect-time IP pin, readCapped() enforces the ceiling.
+ *
+ * @throws {SafeFetchError} when the URL (or any redirect hop) targets a blocked host.
+ */
+export async function fetchRemoteBytes(
+  url: string,
+  opts: { timeoutMs: number; maxBytes: number; method?: string; label?: string },
+): Promise<{ buf: Buffer; mime: string }> {
+  const label = opts.label ?? 'remote source';
+  const res = await safeFetch(url, {
+    method: opts.method ?? 'GET',
+    signal: AbortSignal.timeout(opts.timeoutMs),
+  });
+  if (!res.ok) throw new Error(`fetch ${label} failed: HTTP ${res.status}`);
+  // Streaming cap: arrayBuffer() would materialise the whole body before any size
+  // check could run, leaving an unbounded memory sink on an unauthenticated path.
+  const buf = await readCapped(res, opts.maxBytes);
+  if (buf === null) throw new Error(`${label} too large (limit ${opts.maxBytes} bytes)`);
+  const mime = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+  return { buf, mime };
+}

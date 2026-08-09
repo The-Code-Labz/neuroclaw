@@ -2756,9 +2756,16 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
             if (!m) return { ok: false, error: 'could not parse resolved data URI for edit input' };
             referenceBytes = { buf: Buffer.from(m[2], 'base64'), mime: m[1] };
           } else {
-            const r = await fetch(resolved.value, { signal: AbortSignal.timeout(20_000) });
-            if (!r.ok) return { ok: false, error: `fetch edit input failed: HTTP ${r.status}` };
-            referenceBytes = { buf: Buffer.from(await r.arrayBuffer()), mime: r.headers.get('content-type') || 'image/png' };
+            // Step 6 (SSRF): resolveImageInput('data-url') passes an https URL through
+            // UNCHANGED, so this branch fetches a caller-supplied URL — same trust
+            // boundary as notebook ingestion. Guarded + size-capped.
+            const { fetchRemoteBytes } = await import('../system/safe-fetch');
+            const { buf, mime } = await fetchRemoteBytes(resolved.value, {
+              timeoutMs: 20_000,
+              maxBytes:  64 * 1024 * 1024,
+              label:     'edit input',
+            });
+            referenceBytes = { buf, mime: mime || 'image/png' };
           }
         } catch (err) {
           return { ok: false, error: `could not read edit input: ${(err as Error).message}` };

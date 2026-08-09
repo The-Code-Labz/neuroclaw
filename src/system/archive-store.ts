@@ -26,6 +26,20 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
 import { workspaceRoot } from './workspace';
+import { fetchRemoteBytes } from './safe-fetch';
+
+// Step 6 (SSRF): registerArchiveFromUrl() takes a caller-supplied URL (the
+// archive_item tool arg), same trust boundary as notebook ingestion. Generous
+// ceiling — this store holds b-roll and reference footage.
+function parseEnvInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseInt(raw, 10);
+  if (Number.isNaN(v) || v < min || v > max) return fallback;
+  return v;
+}
+const ARCHIVE_URL_TIMEOUT_MS = parseEnvInt('ARCHIVE_URL_TIMEOUT', 30_000, 1000, 300_000);
+const ARCHIVE_URL_MAX_BYTES  = parseEnvInt('ARCHIVE_URL_MAX_BYTES', 200 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
 
 export type ArchiveCategory = 'video' | 'image' | 'audio' | 'broll' | 'code' | 'document' | 'other';
 
@@ -278,12 +292,19 @@ export async function uploadArchiveItem(bytes: Buffer, input: RegisterArchiveInp
   return (await getArchiveItem(id))!;
 }
 
-/** Fetch a remote URL and archive the bytes. */
+/**
+ * Fetch a remote URL and archive the bytes.
+ *
+ * Guard lives here (the choke point), not at the call site — see registerMediaFromUrl.
+ */
 export async function registerArchiveFromUrl(url: string, input: RegisterArchiveInput): Promise<ArchiveItem> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`fetch archive source failed: HTTP ${res.status}`);
-  const buf = Buffer.from(await res.arrayBuffer());
-  const mime = input.mimeType || res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+  const { buf, mime: fetchedMime } = await fetchRemoteBytes(url, {
+    timeoutMs: ARCHIVE_URL_TIMEOUT_MS,
+    maxBytes:  ARCHIVE_URL_MAX_BYTES,
+    label:     'archive source',
+  });
+  // Caller-declared mime still wins, matching the prior behaviour.
+  const mime = input.mimeType || fetchedMime;
   return uploadArchiveItem(buf, { ...input, mimeType: mime });
 }
 
