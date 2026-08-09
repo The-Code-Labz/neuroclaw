@@ -2760,12 +2760,17 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
             // UNCHANGED, so this branch fetches a caller-supplied URL — same trust
             // boundary as notebook ingestion. Guarded + size-capped.
             const { fetchRemoteBytes } = await import('../system/safe-fetch');
+            // defaultMime preserves the prior `|| 'image/png'` fallback. Without it
+            // a response with no Content-Type yields the truthy octet-stream
+            // sentinel, which openart-client turns into `nc-edit-ref.octet-stream`
+            // and an octet-stream PUT header (Wing, unit 6 gate — measured).
             const { buf, mime } = await fetchRemoteBytes(resolved.value, {
-              timeoutMs: 20_000,
-              maxBytes:  64 * 1024 * 1024,
-              label:     'edit input',
+              timeoutMs:   20_000,
+              maxBytes:    64 * 1024 * 1024,
+              label:       'edit input',
+              defaultMime: 'image/png',
             });
-            referenceBytes = { buf, mime: mime || 'image/png' };
+            referenceBytes = { buf, mime };
           }
         } catch (err) {
           return { ok: false, error: `could not read edit input: ${(err as Error).message}` };

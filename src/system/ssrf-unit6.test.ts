@@ -168,3 +168,32 @@ test('unit6: fetchRemoteBytes enforces the size ceiling', async () => {
     await close(big);
   }
 });
+
+test('unit6: fetchRemoteBytes honours defaultMime when the server omits Content-Type', async () => {
+  const publicAddr = findPublicBindAddress();
+  if (!publicAddr) {
+    assert.ok(true, 'no public-range interface available on this host');
+    return;
+  }
+
+  // Node's raw http server sends no Content-Type unless one is set explicitly.
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200);
+    res.end(Buffer.alloc(16, 0x41));
+  });
+  const port = await listen(server, publicAddr);
+
+  try {
+    const { mime } = await fetchRemoteBytes(`http://${publicAddr}:${port}/`, {
+      timeoutMs: 10_000,
+      maxBytes: 1024,
+      defaultMime: 'image/png',
+    });
+    // Regression guard (Wing BLOCKING-2): without defaultMime this returns the
+    // truthy 'application/octet-stream' sentinel, which silently defeats a
+    // downstream `mime || 'image/png'` and yields nc-edit-ref.octet-stream.
+    assert.strictEqual(mime, 'image/png', 'defaultMime must win over the octet-stream sentinel');
+  } finally {
+    await close(server);
+  }
+});

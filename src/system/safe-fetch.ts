@@ -456,7 +456,7 @@ export async function safeFetch(url: string | URL, init?: RequestInit): Promise<
  */
 export async function fetchRemoteBytes(
   url: string,
-  opts: { timeoutMs: number; maxBytes: number; method?: string; label?: string },
+  opts: { timeoutMs: number; maxBytes: number; method?: string; label?: string; defaultMime?: string },
 ): Promise<{ buf: Buffer; mime: string }> {
   const label = opts.label ?? 'remote source';
   const res = await safeFetch(url, {
@@ -466,8 +466,33 @@ export async function fetchRemoteBytes(
   if (!res.ok) throw new Error(`fetch ${label} failed: HTTP ${res.status}`);
   // Streaming cap: arrayBuffer() would materialise the whole body before any size
   // check could run, leaving an unbounded memory sink on an unauthenticated path.
+  //
+  // NOTE (Wing, unit 6 gate): readCapped accumulates chunks then Buffer.concat()s,
+  // allocating a SECOND full-size buffer while the first is still live — so peak
+  // memory is ~2x maxBytes per concurrent fetch. Size ceilings must be chosen with
+  // that doubling (and request concurrency) in mind.
   const buf = await readCapped(res, opts.maxBytes);
   if (buf === null) throw new Error(`${label} too large (limit ${opts.maxBytes} bytes)`);
-  const mime = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
+  // defaultMime matters when the caller has a meaningful fallback: a bare
+  // 'application/octet-stream' sentinel is truthy, so it would silently defeat a
+  // downstream `mime || 'image/png'` and poison filename/extension derivation.
+  const mime = res.headers.get('content-type')?.split(';')[0]?.trim()
+    || opts.defaultMime
+    || 'application/octet-stream';
   return { buf, mime };
+}
+
+/**
+ * Bounded integer env reader, shared by the guarded-ingest call sites.
+ *
+ * Lives here rather than in each store: unit 6 originally shipped two
+ * byte-identical private copies, which is the same drift hazard as the duplicate
+ * DURABLE_SESSIONS set found in ACL unit 2. One definition, no divergence.
+ */
+export function parseBoundedEnvInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const v = parseInt(raw, 10);
+  if (Number.isNaN(v) || v < min || v > max) return fallback;
+  return v;
 }

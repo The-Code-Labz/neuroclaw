@@ -23,21 +23,17 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
-import { fetchRemoteBytes } from './safe-fetch';
+import { fetchRemoteBytes, parseBoundedEnvInt } from './safe-fetch';
 
 // Step 6 (SSRF): registerMediaFromUrl() takes a caller-supplied URL (register_media
 // tool arg, POST /api/media body), so it sits on the same trust boundary as notebook
 // ingestion. The ceiling is generous because this path stores video — the goal is
 // bounding an unbounded memory sink, not policing legitimate media size.
-function parseEnvInt(name: string, fallback: number, min: number, max: number): number {
-  const raw = process.env[name];
-  if (raw === undefined) return fallback;
-  const v = parseInt(raw, 10);
-  if (Number.isNaN(v) || v < min || v > max) return fallback;
-  return v;
-}
-const MEDIA_URL_TIMEOUT_MS = parseEnvInt('MEDIA_URL_TIMEOUT', 30_000, 1000, 300_000);
-const MEDIA_URL_MAX_BYTES  = parseEnvInt('MEDIA_URL_MAX_BYTES', 200 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
+//
+// Peak memory is ~2x this value per concurrent fetch (readCapped concats a second
+// full-size buffer), so 100MB here means ~200MB resident per in-flight request.
+const MEDIA_URL_TIMEOUT_MS = parseBoundedEnvInt('MEDIA_URL_TIMEOUT', 30_000, 1000, 300_000);
+const MEDIA_URL_MAX_BYTES  = parseBoundedEnvInt('MEDIA_URL_MAX_BYTES', 100 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
 
 export type MediaKind = 'image' | 'video' | 'audio';
 

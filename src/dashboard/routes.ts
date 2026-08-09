@@ -2225,6 +2225,13 @@ export function registerApiRoutes(app: Hono<any>): void {
   }
 
   // Materialize an https URL or data: URI to a local temp PNG for MCP editors.
+  //
+  // Step 6 (SSRF, Wing BLOCKING-1): this is the SECOND door on the image-edit
+  // surface. The same user-supplied `inputImage` reaches either the OpenArt path
+  // (guarded at registry.ts:2762) or here, selected purely by `provider` — so an
+  // unguarded fetch here is a selectable bypass of that guard, not a separate
+  // deferred sink. It was also worse than the sinks unit 6 set out to fix: no size
+  // cap at all, writing straight to disk via writeFileSync.
   async function stageImageToTemp(src: string): Promise<string> {
     const dest = path.join(tmpdir(), `nc-studio-edit-${Date.now()}-${Math.random().toString(36).slice(2)}.png`);
     if (src.startsWith('data:')) {
@@ -2232,9 +2239,14 @@ export function registerApiRoutes(app: Hono<any>): void {
       if (!b64) throw new Error('empty data URI');
       fs.writeFileSync(dest, Buffer.from(b64, 'base64'));
     } else {
-      const resp = await fetch(src, { signal: AbortSignal.timeout(20_000) });
-      if (!resp.ok) throw new Error(`fetch source image failed: HTTP ${resp.status}`);
-      fs.writeFileSync(dest, Buffer.from(await resp.arrayBuffer()));
+      const { fetchRemoteBytes } = await import('../system/safe-fetch');
+      const { buf } = await fetchRemoteBytes(src, {
+        timeoutMs:   20_000,
+        maxBytes:    64 * 1024 * 1024,
+        label:       'source image',
+        defaultMime: 'image/png',
+      });
+      fs.writeFileSync(dest, buf);
     }
     return dest;
   }

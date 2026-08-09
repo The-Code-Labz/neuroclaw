@@ -26,20 +26,14 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
 import { workspaceRoot } from './workspace';
-import { fetchRemoteBytes } from './safe-fetch';
+import { fetchRemoteBytes, parseBoundedEnvInt } from './safe-fetch';
 
 // Step 6 (SSRF): registerArchiveFromUrl() takes a caller-supplied URL (the
 // archive_item tool arg), same trust boundary as notebook ingestion. Generous
-// ceiling — this store holds b-roll and reference footage.
-function parseEnvInt(name: string, fallback: number, min: number, max: number): number {
-  const raw = process.env[name];
-  if (raw === undefined) return fallback;
-  const v = parseInt(raw, 10);
-  if (Number.isNaN(v) || v < min || v > max) return fallback;
-  return v;
-}
-const ARCHIVE_URL_TIMEOUT_MS = parseEnvInt('ARCHIVE_URL_TIMEOUT', 30_000, 1000, 300_000);
-const ARCHIVE_URL_MAX_BYTES  = parseEnvInt('ARCHIVE_URL_MAX_BYTES', 200 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
+// ceiling — this store holds b-roll and reference footage. Peak memory is ~2x
+// this value per concurrent fetch (readCapped concats a second full-size buffer).
+const ARCHIVE_URL_TIMEOUT_MS = parseBoundedEnvInt('ARCHIVE_URL_TIMEOUT', 30_000, 1000, 300_000);
+const ARCHIVE_URL_MAX_BYTES  = parseBoundedEnvInt('ARCHIVE_URL_MAX_BYTES', 100 * 1024 * 1024, 1024, 1024 * 1024 * 1024);
 
 export type ArchiveCategory = 'video' | 'image' | 'audio' | 'broll' | 'code' | 'document' | 'other';
 
