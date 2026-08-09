@@ -13,9 +13,30 @@
 import { randomUUID } from 'crypto';
 import { logger } from '../utils/logger';
 import { recordAgentImage, listAgentImages, countAgentImages, getAgentImage, type AgentImageRecord } from '../db';
+import { fetchRemoteBytes, parseBoundedEnvInt } from '../system/safe-fetch';
 
 const BUCKET = 'agent-images';
 const MAX_BYTES = 25 * 1024 * 1024;
+
+// SSRF unit 7: archiveGeneratedImage() fetches `sourceUrl` — a URL that arrives
+// from an image PROVIDER's response (deliverAndArchive → payload.url), not
+// directly from the caller. That makes it a SECOND-ORDER sink: exploiting the
+// SSRF requires influencing a provider response, so it is materially harder to
+// reach than the first-order sinks closed in units 5/6.
+//
+// The two defects that are NOT second-order, and are the real reason this is
+// being fixed:
+//   1. No timeout at all. `fetch(url)` carried no AbortSignal, so a hung host
+//      left a pending request forever. Because archiving is fire-and-forget,
+//      those accumulate SILENTLY — nothing upstream ever observes the stall.
+//   2. The MAX_BYTES ceiling bounded nothing. It was checked AFTER
+//      `arrayBuffer()` had already materialised the entire body, so an
+//      oversized response was fully resident in memory before being rejected.
+//      readCapped() inside fetchRemoteBytes enforces the cap DURING the read.
+//
+// Peak memory is ~2x maxBytes per concurrent fetch (readCapped concats a second
+// full-size buffer), so 25MB here means ~50MB resident per in-flight archive.
+const ARCHIVE_URL_TIMEOUT_MS = parseBoundedEnvInt('IMAGE_ARCHIVE_URL_TIMEOUT', 30_000, 1000, 300_000);
 
 function storageBase(): { url: string; key: string } | null {
   const url = process.env.SUPABASE_URL?.trim();
@@ -59,11 +80,30 @@ export async function archiveGeneratedImage(input: ArchiveInput): Promise<void> 
     if (input.base64 && input.base64.length > 0) {
       buf = Buffer.from(input.base64.replace(/^data:[^;]+;base64,/, ''), 'base64');
     } else if (input.sourceUrl && /^https?:\/\//i.test(input.sourceUrl)) {
-      const r = await fetch(input.sourceUrl);
-      if (!r.ok) { logger.warn('image-archive: source fetch failed', { status: r.status, url: input.sourceUrl.slice(0, 120) }); return; }
-      const ct = r.headers.get('content-type');
-      if (ct && ct.startsWith('image/')) mime = ct;
-      buf = Buffer.from(await r.arrayBuffer());
+      // SSRF guard + real timeout + STREAMING size cap. fetchRemoteBytes throws
+      // on a blocked host, a non-2xx, a timeout, or an over-cap body — all of
+      // which are "skip the archive", never a hard failure (see HARD CONTRACT).
+      //
+      // defaultMime is the already-resolved `mime` rather than the octet-stream
+      // sentinel: a truthy 'application/octet-stream' would pass the
+      // startsWith('image/') test below as false and silently strand the mime
+      // we already had. (Same trap Wing measured on the openart path in unit 6.)
+      try {
+        const fetched = await fetchRemoteBytes(input.sourceUrl, {
+          timeoutMs:   ARCHIVE_URL_TIMEOUT_MS,
+          maxBytes:    MAX_BYTES,
+          label:       'image archive source',
+          defaultMime: mime,
+        });
+        buf = fetched.buf;
+        if (fetched.mime.startsWith('image/')) mime = fetched.mime;
+      } catch (err) {
+        logger.warn('image-archive: source fetch failed', {
+          err: String(err instanceof Error ? err.message : err).slice(0, 200),
+          url: input.sourceUrl.slice(0, 120),
+        });
+        return;
+      }
     }
     if (!buf || buf.length === 0) return;              // local-path URL / no bytes → skip silently
     if (buf.length > MAX_BYTES) { logger.warn('image-archive: too large, skipped', { bytes: buf.length }); return; }
