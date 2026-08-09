@@ -19,13 +19,22 @@ const BUCKET = 'agent-images';
 const MAX_BYTES = 25 * 1024 * 1024;
 
 // SSRF unit 7: archiveGeneratedImage() fetches `sourceUrl` — a URL that arrives
-// from an image PROVIDER's response (deliverAndArchive → payload.url), not
-// directly from the caller. That makes it a SECOND-ORDER sink: exploiting the
-// SSRF requires influencing a provider response, so it is materially harder to
-// reach than the first-order sinks closed in units 5/6.
+// from an image provider's response (deliverAndArchive → payload.url).
 //
-// The two defects that are NOT second-order, and are the real reason this is
-// being fixed:
+// REACHABILITY (corrected by Wing at the unit 7 gate — the note here originally
+// read "materially harder to reach", which was too generous and would have led a
+// future reader to down-prioritise this path):
+//   abacus-media.ts:118-121 REGEX-SCRAPES a media URL out of the model's TEXT
+//   content when Abacus returns no structured image, then pushUrl()s it →
+//   registry.ts:2284 {url: item.url} → registry.ts:858 sourceUrl. Because
+//   abacus_image's prompt is caller-supplied, that is ONE MODEL-ECHO HOP, not a
+//   provider compromise: a caller can induce the model to emit a URL of their
+//   choosing in prose. Treat this as NEAR-FIRST-ORDER.
+//   (The other two `url:` sites — registry.ts:1929 xAI, :2859 higgsfield — are
+//   genuinely provider-structured, and those are second-order.)
+//
+// The two defects that are reachability-independent, and are the other reason
+// this is being fixed:
 //   1. No timeout at all. `fetch(url)` carried no AbortSignal, so a hung host
 //      left a pending request forever. Because archiving is fire-and-forget,
 //      those accumulate SILENTLY — nothing upstream ever observes the stall.

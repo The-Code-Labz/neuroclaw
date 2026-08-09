@@ -8,10 +8,11 @@
  *   - MAX_BYTES checked AFTER `arrayBuffer()`, so the ceiling bounded nothing —
  *     an oversized body was fully resident in memory before being rejected.
  *
- * SCOPE HONESTY: this sink is SECOND-ORDER. sourceUrl arrives from an image
- * provider's response (deliverAndArchive → payload.url), not directly from a
- * caller, so it is materially harder to reach than the first-order sinks closed
- * in units 5/6. The timeout and streaming-cap defects are the real motivation.
+ * REACHABILITY (corrected by Wing at the gate): sourceUrl arrives from a provider
+ * response, but abacus-media.ts:118-121 regex-scrapes a URL out of the model's
+ * TEXT when Abacus returns no structured image — and abacus_image's prompt is
+ * caller-supplied. That is ONE MODEL-ECHO HOP, so treat this as NEAR-FIRST-ORDER
+ * rather than the "materially harder to reach" this comment originally claimed.
  *
  * SAFETY: SUPABASE_URL points at a closed port, so even on the vulnerable tree
  * the upload leg fails at connect and neither Supabase storage nor the SQLite
