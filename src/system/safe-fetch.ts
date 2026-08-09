@@ -39,7 +39,8 @@ function ipv4NumberToString(addr: number): string {
 
 function isIPv4Blocked(ip: string): boolean {
   const addr = parseIPv4(ip);
-  if (addr === null) return false;
+  // Fail CLOSED: an address we cannot positively parse is treated as blocked.
+  if (addr === null) return true;
   const u = addr >>> 0;
 
   // [network address, mask]
@@ -51,6 +52,7 @@ function isIPv4Blocked(ip: string): boolean {
     [0xa9fe0000, 0xffff0000], // 169.254.0.0/16
     [0xac100000, 0xfff00000], // 172.16.0.0/12
     [0xc0000000, 0xffffff00], // 192.0.0.0/24
+    [0xc0586300, 0xffffff00], // 192.88.99.0/24 (6to4 relay anycast)
     [0xc0a80000, 0xffff0000], // 192.168.0.0/16
     [0xc6120000, 0xfffe0000], // 198.18.0.0/15
     [0xe0000000, 0xf0000000], // 224.0.0.0/4 (multicast)
@@ -110,7 +112,10 @@ function parseIPv6(ip: string): bigint | null {
 
 function isIPv6Blocked(ip: string): boolean {
   const addr = parseIPv6(ip);
-  if (addr === null) return false;
+  // Fail CLOSED: an address we cannot positively parse is treated as blocked.
+  // (isIP() accepts a zone id like `fe80::1%eth0`, which parseIPv6 rejects —
+  //  returning "not blocked" there let link-local escape the fe80::/10 check.)
+  if (addr === null) return true;
 
   if (addr === 0n) return true; // ::
   if (addr === 1n) return true; // ::1
@@ -126,7 +131,38 @@ function isIPv6Blocked(ip: string): boolean {
     if (isIPv4Blocked(ipv4NumberToString(v4))) return true;
   }
 
+  // NAT64 (64:ff9b::/96) — embeds IPv4 in the low 32 bits. On a DNS64/NAT64
+  // network these decode to loopback / RFC1918.
+  if (high96 === 0x0064ff9b0000000000000000n) {
+    const v4 = Number(addr & 0xffffffffn);
+    if (isIPv4Blocked(ipv4NumberToString(v4))) return true;
+  }
+
+  // 6to4 (2002::/16) — embeds IPv4 in bits 16..48.
+  if (addr >> 112n === 0x2002n) {
+    const v4 = Number((addr >> 80n) & 0xffffffffn);
+    if (isIPv4Blocked(ipv4NumberToString(v4))) return true;
+  }
+
   return false;
+}
+
+/**
+ * Single fail-closed gate for every address we might connect to.
+ *
+ * Anything not positively recognised as a permitted IPv4/IPv6 address is
+ * BLOCKED. On an unauthenticated ingest path, "unrecognised => allow" is the
+ * wrong default.
+ */
+function isAddressBlocked(address: string): boolean {
+  // Zone ids (`fe80::1%eth0`) are accepted by isIP() but are scoped addresses
+  // we never want to reach. Reject outright rather than try to parse them.
+  if (address.includes('%')) return true;
+
+  const version = isIP(address);
+  if (version === 4) return isIPv4Blocked(address);
+  if (version === 6) return isIPv6Blocked(address);
+  return true; // not an IP at all
 }
 
 function isRedirectStatus(status: number): boolean {
@@ -158,7 +194,10 @@ const pinningAgent = new Agent({
   connect: (opts: Parameters<typeof baseConnector>[0], cb: Parameters<typeof baseConnector>[1]) => {
     const host = stripBrackets(String(opts.hostname ?? ''));
     const pinned = pinRegistry.get(host);
-    if (!pinned) return baseConnector(opts, cb);
+    // Fail CLOSED. Today this is unreachable (the dispatcher is only attached
+    // when a pin exists), but pinningAgent is module-global — the day anyone
+    // reuses it, falling through to ordinary DNS would silently void the guard.
+    if (!pinned) return cb(new SafeFetchError(), null);
     // Connect to the validated IP, but keep SNI/cert validation on the real
     // hostname — otherwise every https ingest breaks on certificate mismatch.
     return baseConnector({ ...opts, hostname: pinned, servername: opts.servername || host }, cb);
@@ -179,15 +218,10 @@ async function validateUrl(url: URL): Promise<string | null> {
 
   // D2: resolve and validate all addresses
   const host = stripBrackets(url.hostname);
-  const version = isIP(host);
 
-  if (version === 4) {
-    if (isIPv4Blocked(host)) throw new SafeFetchError();
-    return null;
-  }
-
-  if (version === 6) {
-    if (isIPv6Blocked(host)) throw new SafeFetchError();
+  if (isIP(host) !== 0) {
+    // Literal IP: nothing to rebind, so no pin is needed.
+    if (isAddressBlocked(host)) throw new SafeFetchError();
     return null;
   }
 
@@ -202,9 +236,7 @@ async function validateUrl(url: URL): Promise<string | null> {
   if (records.length === 0) throw new SafeFetchError();
 
   for (const { address } of records) {
-    const family = isIP(address);
-    if (family === 4 && isIPv4Blocked(address)) throw new SafeFetchError();
-    if (family === 6 && isIPv6Blocked(address)) throw new SafeFetchError();
+    if (isAddressBlocked(address)) throw new SafeFetchError();
   }
 
   // Every address passed — pin to the first one.
@@ -239,7 +271,14 @@ async function safeFetchRecursive(
       /* best-effort */
     }
 
-    const nextUrl = new URL(location, url.toString());
+    // A malformed Location must surface as our generic error, not a raw
+    // TypeError that echoes the attacker-controlled URL back to the caller.
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(location, url.toString());
+    } catch {
+      throw new SafeFetchError();
+    }
     return safeFetchRecursive(nextUrl, init, remainingRedirects - 1);
   }
 
@@ -255,5 +294,13 @@ export async function safeFetch(url: string | URL, init?: RequestInit): Promise<
   if (!SSRF_GUARD_ENABLED) {
     return fetch(url, init);
   }
-  return safeFetchRecursive(new URL(url), init, MAX_REDIRECTS);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    // Includes IPv6 zone-id literals (`http://[fe80::1%25eth0]/`), which the
+    // URL parser rejects outright. Normalise to the generic error.
+    throw new SafeFetchError();
+  }
+  return safeFetchRecursive(parsed, init, MAX_REDIRECTS);
 }

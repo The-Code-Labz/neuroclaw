@@ -113,11 +113,45 @@ test('M4: TLS/SNI survives pinning — real https end-to-end', async () => {
   assert.ok(body.toLowerCase().includes('example domain'), 'body should be the real page');
 });
 
-test('M4: https pinning works when the host resolves to IPv6', async () => {
+test('M4: https pinning works when the pinned address is IPv6', async (t) => {
+  // Non-vacuous: assert we actually pinned a v6 address, then that https worked.
   const recs = await dns.promises.lookup('example.com', { all: true });
-  const hasV6 = recs.some((r) => r.family === 6);
-  // example.com is dual-stack on this host; assert we can still fetch it.
+  if (recs.length === 0 || recs[0].family !== 6) {
+    return t.skip(`first resolved address is not IPv6 (got ${recs[0]?.address})`);
+  }
   const res = await safeFetch('https://example.com/');
-  assert.strictEqual(res.status, 200, `https ok (v6 present: ${hasV6})`);
+  assert.strictEqual(res.status, 200, 'https over a pinned IPv6 address must work');
   await res.text();
+});
+
+// --- HIGH-1 / MED-2: the blocklist must FAIL CLOSED -------------------------
+// Regression guards for the 5a defect: parse failure returned "not blocked",
+// so isIP()-valid-but-unparseable addresses escaped the block ranges.
+
+const failClosedCases: Array<[string, string]> = [
+  ['fe80::1%eth0', 'link-local with a zone id (isIP=6, parseIPv6 fails)'],
+  ['not-an-ip-at-all', 'unparseable garbage (isIP=0)'],
+  ['64:ff9b::7f00:1', 'NAT64-embedded loopback'],
+  ['2002:7f00:1::', '6to4-embedded loopback'],
+  ['192.88.99.1', '6to4 relay anycast'],
+];
+
+for (const [addr, why] of failClosedCases) {
+  test(`fail-closed: DNS answer ${addr} is rejected — ${why}`, async () => {
+    mock.method(dns.promises, 'lookup', async () => [
+      { address: addr, family: addr.includes(':') ? 6 : 4 },
+    ]);
+    await assert.rejects(
+      () => safeFetch('http://attacker.test/'),
+      (err: Error) => err.name === 'SafeFetchError',
+      `${addr} must be blocked`,
+    );
+  });
+}
+
+test('fail-closed: literal zone-id host in the URL is rejected', async () => {
+  await assert.rejects(
+    () => safeFetch('http://[fe80::1%25eth0]/'),
+    (err: Error) => err.name === 'SafeFetchError',
+  );
 });
