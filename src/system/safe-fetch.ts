@@ -19,6 +19,17 @@ const MAX_REDIRECTS = (() => {
   return Number.isFinite(n) && n >= 0 ? n : 3;
 })();
 
+/**
+ * Ceiling on how long we WAIT for a DNS resolution (MED-2). Read per-call rather
+ * than captured at module load so the value stays tunable at runtime.
+ */
+function dnsTimeoutMs(): number {
+  const raw = process.env.NOTEBOOK_URL_DNS_TIMEOUT;
+  if (raw === undefined || raw === '') return 5000;
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) && n > 0 ? n : 5000;
+}
+
 export class SafeFetchError extends Error {
   constructor(message: string = SAFE_FETCH_GENERIC_ERROR) {
     super(message);
@@ -186,7 +197,37 @@ function stripBrackets(host: string): string {
  * concurrent overwrite can only ever substitute another validated address for the
  * same hostname — never an unvalidated one.
  */
+// Bounded so a caller cannot grow it without limit by ingesting URLs with
+// distinct hostnames (MED-1). This is NOT an SSRF bypass surface — every stored
+// address already passed validation — but 5c made it reachable from an ingest
+// path, which turns unbounded growth into a memory-exhaustion vector.
+//
+// A bounded map is deliberately chosen over delete-on-completion: deleting would
+// race concurrent fetches to the SAME host (A finishes and removes the entry
+// while B is still mid-connect), and the connector fails closed on a missing
+// pin, so that race would surface as spurious request failures. Eviction can
+// only ever fail closed too, but requires PIN_REGISTRY_MAX distinct in-flight
+// hosts to trigger rather than two.
+const PIN_REGISTRY_MAX = 1024;
 const pinRegistry = new Map<string, string>();
+
+/** Test-only introspection for the MED-1 bound. Not used in production paths. */
+export function __pinRegistryStats(): { size: number; max: number } {
+  return { size: pinRegistry.size, max: PIN_REGISTRY_MAX };
+}
+
+/** Insert a pin, evicting the oldest entry once the ceiling is reached (FIFO). */
+function setPin(host: string, address: string): void {
+  // Re-inserting must refresh recency, otherwise a long-lived host can be
+  // evicted while still in flight.
+  if (pinRegistry.has(host)) pinRegistry.delete(host);
+  pinRegistry.set(host, address);
+  while (pinRegistry.size > PIN_REGISTRY_MAX) {
+    const oldest = pinRegistry.keys().next();
+    if (oldest.done) break;
+    pinRegistry.delete(oldest.value);
+  }
+}
 
 const baseConnector = buildConnector({});
 
@@ -210,7 +251,46 @@ const pinningAgent = new Agent({
  * @returns the address to pin the connection to, or null when the host is
  *          already an IP literal (nothing to rebind).
  */
-async function validateUrl(url: URL): Promise<string | null> {
+/**
+ * `dns.promises.lookup()` accepts no AbortSignal, so it sits OUTSIDE the
+ * caller's `AbortSignal.timeout` budget (MED-2). A black-holing nameserver
+ * stalls getaddrinfo for ~40s per hop, uninterruptibly, which can overrun a
+ * 20s ingest budget to minutes.
+ *
+ * Honest limitation: the underlying getaddrinfo call cannot be cancelled and
+ * still occupies its libuv threadpool slot until the OS resolver gives up. This
+ * bounds how long we WAIT on it, which is what restores the caller's budget.
+ */
+async function lookupWithBudget(
+  host: string,
+  signal?: AbortSignal | null,
+): Promise<Array<{ address: string; family: number }>> {
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+
+  const budget = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new SafeFetchError()), dnsTimeoutMs());
+    // Deliberately NOT unref'd. During a DNS stall no socket exists yet, so an
+    // unref'd timer can be skipped entirely when nothing else holds the loop
+    // open — which is exactly the case this budget has to cover. It is always
+    // cleared in the finally below, so it can hold the loop for at most
+    // DNS_TIMEOUT_MS.
+    if (signal) {
+      if (signal.aborted) { reject(new SafeFetchError()); return; }
+      onAbort = () => reject(new SafeFetchError());
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+
+  try {
+    return await Promise.race([dns.promises.lookup(host, { all: true }), budget]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function validateUrl(url: URL, signal?: AbortSignal | null): Promise<string | null> {
   // D1: scheme allowlist
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new SafeFetchError();
@@ -228,7 +308,7 @@ async function validateUrl(url: URL): Promise<string | null> {
   // Hostname: DNS lookup and validate every returned address
   let records: Array<{ address: string; family: number }>;
   try {
-    records = await dns.promises.lookup(host, { all: true });
+    records = await lookupWithBudget(host, signal);
   } catch {
     throw new SafeFetchError();
   }
@@ -300,8 +380,9 @@ async function safeFetchRecursive(
   remainingRedirects: number,
 ): Promise<Response> {
   // D4: a fresh pin is taken on every hop — never reused across redirects.
-  const pinned = await validateUrl(url);
-  if (pinned) pinRegistry.set(stripBrackets(url.hostname), pinned);
+  // The caller's signal is threaded in so DNS shares the same abort budget.
+  const pinned = await validateUrl(url, init?.signal as AbortSignal | undefined);
+  if (pinned) setPin(stripBrackets(url.hostname), pinned);
 
   const res = await fetch(url.toString(), {
     ...init,
