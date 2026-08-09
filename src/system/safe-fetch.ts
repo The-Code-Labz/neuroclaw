@@ -243,6 +243,57 @@ async function validateUrl(url: URL): Promise<string | null> {
   return records[0].address;
 }
 
+/** Headers that must never survive a cross-origin redirect. */
+const CREDENTIAL_HEADERS = new Set(['authorization', 'cookie', 'proxy-authorization']);
+
+/**
+ * Return a copy of `init` with credential-bearing headers removed. Handles the
+ * three shapes `HeadersInit` can take (Headers, array of pairs, plain object).
+ */
+function stripCredentialHeaders(init: RequestInit | undefined): RequestInit | undefined {
+  if (!init?.headers) return init;
+  const out = new Headers(init.headers as HeadersInit);
+  for (const name of CREDENTIAL_HEADERS) out.delete(name);
+  return { ...init, headers: out };
+}
+
+/**
+ * Read a response body with a hard byte ceiling, aborting as soon as the cap is
+ * exceeded. `res.arrayBuffer()` buffers the entire body into memory *before* any
+ * length check can run, so a declared-small / actually-huge response is an
+ * unauthenticated memory-exhaustion sink. Streaming is the only way to bound it.
+ *
+ * @returns the body, or `null` if it exceeded `maxBytes`.
+ */
+export async function readCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const reader = res.body?.getReader();
+  // No stream (e.g. an empty or already-consumed body) — fall back, but still
+  // enforce the ceiling on the materialised buffer.
+  if (!reader) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.length > maxBytes ? null : buf;
+  }
+
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* best-effort */ }
+        return null;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* best-effort */ }
+  }
+  return Buffer.concat(chunks, total);
+}
+
 async function safeFetchRecursive(
   url: URL,
   init: RequestInit | undefined,
@@ -279,7 +330,11 @@ async function safeFetchRecursive(
     } catch {
       throw new SafeFetchError();
     }
-    return safeFetchRecursive(nextUrl, init, remainingRedirects - 1);
+    // Credentials must not follow a redirect to a different origin. Without
+    // this, an attacker-controlled 302 turns any authenticated request into a
+    // credential-exfiltration primitive against a host of their choosing.
+    const nextInit = nextUrl.origin === url.origin ? init : stripCredentialHeaders(init);
+    return safeFetchRecursive(nextUrl, nextInit, remainingRedirects - 1);
   }
 
   return res;

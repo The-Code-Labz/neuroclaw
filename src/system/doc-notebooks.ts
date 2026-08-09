@@ -42,6 +42,7 @@ import {
   deleteDocChunks,
 } from './doc-rag';
 import { rerankEnabled } from './reranker';
+import { safeFetch, readCapped } from './safe-fetch';
 import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { logHive } from './hive-mind';
@@ -692,13 +693,22 @@ export async function addNotebookSource(input: {
   }
 }
 
-async function fetchUrlSource(url: string): Promise<Result<{ name: string; mime: string; base64: string }>> {
+// Exported for the SSRF regression suite: addNotebookSource() calls getNotebook()
+// (a live Supabase read) before it ever reaches here, so testing the egress guard
+// through the public entry point would write to the production database.
+export async function fetchUrlSource(url: string): Promise<Result<{ name: string; mime: string; base64: string }>> {
   try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS), redirect: 'follow' });
+    // D6: SSRF guard. safeFetch validates every hop against the blocked-range
+    // table and pins the connect-time IP, so DNS-rebinding or a 302-to-loopback
+    // cannot reach an internal service. `redirect` is deliberately not passed:
+    // safeFetch walks hops manually so it can re-validate each one.
+    const res = await safeFetch(url, { signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS) });
     if (!res.ok) return { ok: false, error: `url HTTP ${res.status}` };
-    const buf = Buffer.from(await res.arrayBuffer());
+    // Streaming cap — arrayBuffer() would materialise the entire body before the
+    // size check could run, making an oversized response a memory-exhaustion sink.
+    const buf = await readCapped(res, URL_MAX_BYTES);
+    if (buf === null) return { ok: false, error: 'url content too large' };
     if (buf.length === 0) return { ok: false, error: 'empty url response' };
-    if (buf.length > URL_MAX_BYTES) return { ok: false, error: 'url content too large' };
     const mime = res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
     // Derive a filename with a supported extension so the registry accepts it.
     let name = url.split('/').pop()?.split('?')[0] || 'source';
