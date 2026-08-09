@@ -2307,7 +2307,15 @@ export function registerApiRoutes(app: Hono<any>): void {
     const sessionId    = String(body.sessionId ?? '').trim() || 'default';
     const model        = String(body.model ?? '').trim() || undefined;
     const resolution   = String(body.resolution ?? '').trim() || undefined;
-    const aspectRatio  = String(body.aspect_ratio ?? body.aspectRatio ?? '1:1').trim();
+    // NOTE: intentionally NOT defaulted to '1:1'. The Editor UI has no
+    // aspect-ratio control, so this is almost always empty — and for an
+    // *edit* (as opposed to generate), forcing a fixed aspect ratio makes
+    // the provider reframe/regenerate the composition to fit a canvas that
+    // doesn't match the source image, producing an output that looks
+    // unrelated to what was uploaded. Only forward it when the caller
+    // explicitly asked for a specific output shape.
+    const aspectRatioRaw = body.aspect_ratio ?? body.aspectRatio;
+    const aspectRatio  = aspectRatioRaw != null ? String(aspectRatioRaw).trim() : '';
     const safety       = String(body.safety_tolerance ?? '').trim();
     const mask         = String(body.mask ?? '').trim() || undefined;
     const secondImage  = String(body.second_image ?? body.compose_image ?? '').trim();
@@ -2343,16 +2351,20 @@ export function registerApiRoutes(app: Hono<any>): void {
       } else if (provider === 'abacus_image') {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(resolution ? { resolution } : {}) };
       } else if (provider === 'kie_image') {
-        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, output_format: 'png' };
+        toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, output_format: 'png', ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'fal_image') {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model, ...(FAL_SAFETY_LEVELS.includes(safety) ? { safety_tolerance: safety } : {}) };
       } else if (provider === 'higgsfield_image') {
         // higgsfield_image is dual-mode: passing input_image switches it to
         // image-to-image (imports the source → media_id internally). NO `operation` field.
-        toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };
+        // aspect_ratio omitted unless explicit — forcing one reframes the
+        // output away from the source image's actual shape (see note above).
+        toolArgs = { prompt, input_image: inputImage, model, ...(resolution ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'venice_image_edit') {
         // Venice's edit tool is a dedicated endpoint — NO `operation` field.
-        toolArgs = { prompt, input_image: inputImage, model, aspect_ratio: aspectRatio, ...(resolution ? { resolution } : {}) };
+        // aspect_ratio omitted unless explicit: Venice's own schema treats
+        // omit/'auto' as "infer from input image" (preserve source shape).
+        toolArgs = { prompt, input_image: inputImage, model, ...(resolution ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'grok_image_edit') {
         const p = await stageImageToTemp(inputImage); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };
