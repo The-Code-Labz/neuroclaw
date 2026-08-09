@@ -2756,9 +2756,21 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
             if (!m) return { ok: false, error: 'could not parse resolved data URI for edit input' };
             referenceBytes = { buf: Buffer.from(m[2], 'base64'), mime: m[1] };
           } else {
-            const r = await fetch(resolved.value, { signal: AbortSignal.timeout(20_000) });
-            if (!r.ok) return { ok: false, error: `fetch edit input failed: HTTP ${r.status}` };
-            referenceBytes = { buf: Buffer.from(await r.arrayBuffer()), mime: r.headers.get('content-type') || 'image/png' };
+            // Step 6 (SSRF): resolveImageInput('data-url') passes an https URL through
+            // UNCHANGED, so this branch fetches a caller-supplied URL — same trust
+            // boundary as notebook ingestion. Guarded + size-capped.
+            const { fetchRemoteBytes } = await import('../system/safe-fetch');
+            // defaultMime preserves the prior `|| 'image/png'` fallback. Without it
+            // a response with no Content-Type yields the truthy octet-stream
+            // sentinel, which openart-client turns into `nc-edit-ref.octet-stream`
+            // and an octet-stream PUT header (Wing, unit 6 gate — measured).
+            const { buf, mime } = await fetchRemoteBytes(resolved.value, {
+              timeoutMs:   20_000,
+              maxBytes:    64 * 1024 * 1024,
+              label:       'edit input',
+              defaultMime: 'image/png',
+            });
+            referenceBytes = { buf, mime };
           }
         } catch (err) {
           return { ok: false, error: `could not read edit input: ${(err as Error).message}` };

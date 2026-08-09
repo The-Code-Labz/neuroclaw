@@ -56,13 +56,21 @@ export function isTransientVoidaiError(status: number | undefined, detail: strin
 // function does — the VoidAI image endpoint expects a data URL for edit inputs.
 async function toDataUrl(input: string): Promise<string> {
   if (input.startsWith('data:')) return input;
-  const res = await fetch(input);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch input_image (${res.status}) from ${input.slice(0, 120)}`);
-  }
-  const buf = Buffer.from(await res.arrayBuffer());
-  const contentType = res.headers.get('content-type') || 'image/png';
-  return `data:${contentType};base64,${buf.toString('base64')}`;
+  // Step 6 (SSRF, Wing BLOCKING-1 "door 3"): input_image reaches here from
+  // POST /api/studio/edit whenever provider is a voidai_* image model, because
+  // resolveImageInput('data-url') passes an https URL through UNCHANGED.
+  // The previous bare fetch() had NO AbortSignal and no size cap, accepted plain
+  // http://127.0.0.1/169.254.169.254, and leaked the upstream HTTP status back to
+  // the caller as a reachability oracle. safeFetch rejects a blocked host with a
+  // generic error BEFORE any request is issued, which closes the oracle as well.
+  const { fetchRemoteBytes } = await import('../system/safe-fetch');
+  const { buf, mime } = await fetchRemoteBytes(input, {
+    timeoutMs:   20_000,
+    maxBytes:    64 * 1024 * 1024,
+    label:       'input_image',
+    defaultMime: 'image/png',
+  });
+  return `data:${mime};base64,${buf.toString('base64')}`;
 }
 
 export async function generateVoidaiImage(args: GenerateVoidaiImageArgs): Promise<VoidaiImageResult> {
