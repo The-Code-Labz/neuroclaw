@@ -48,13 +48,20 @@ async function fetchImageBytes(input: string): Promise<FetchedImage> {
   if (dataUrl) {
     return { buffer: Buffer.from(dataUrl[2], 'base64'), mime: dataUrl[1].toLowerCase() };
   }
-  const res = await fetch(input);
-  if (!res.ok) {
-    throw new Error(`Failed to fetch image (${res.status}) from ${input.slice(0, 120)}`);
-  }
-  const buffer = Buffer.from(await res.arrayBuffer());
-  const mime = (res.headers.get('content-type') || 'image/png').split(';')[0].trim().toLowerCase();
-  return { buffer, mime };
+  // Step 6 (SSRF, Wing BLOCKING-1 "door 3"): reached from POST /api/studio/edit
+  // via input_image, second_image AND mask for voidai_gpt_image. Same properties
+  // as voidai-image.ts:toDataUrl — previously no AbortSignal, no cap, and a status
+  // oracle. Also covers the response-side d.url call below (not caller-controlled,
+  // but capping it is free while we're here).
+  const { fetchRemoteBytes } = await import('../system/safe-fetch');
+  const fetched = await fetchRemoteBytes(input, {
+    timeoutMs:   20_000,
+    maxBytes:    64 * 1024 * 1024,
+    label:       'image',
+    defaultMime: 'image/png',
+  });
+  // EXT_FOR_MIME is case-sensitive, so keep the prior lowercase normalisation.
+  return { buffer: fetched.buf, mime: fetched.mime.split(';')[0].trim().toLowerCase() };
 }
 
 const EXT_FOR_MIME: Record<string, string> = {
