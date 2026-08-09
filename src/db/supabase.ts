@@ -25,3 +25,6 @@ export function getSupabase(): SupabaseClient {
 
 /** Test seam: drop the cached client (e.g. after a config hot-reload). */
 export function resetSupabase(): void { client = null; }
+
+/** Test seam: inject a mock client so unit tests never touch production Supabase. */
+export function setSupabaseClient(c: SupabaseClient | null): void { client = c; }
