@@ -339,14 +339,25 @@ async function nbAddSource(args: { notebook_id?: string; source: string; force_a
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
 
+  const source = (args.source ?? '').trim();
+
+  // Fail-closed ACL for attachment_id sources before any enqueue or ingest.
+  // URLs have no attachment record to authorize at this stage; the data layer
+  // still enforces notebook ownership on the resulting source row.
+  if (!/^https?:\/\//i.test(source)) {
+    const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
+    const rec = getAttachment(source);
+    if (!rec) return { ok: false, error: `no attachment "${source}" — it may have expired or never existed` };
+    const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
+    if (!auth.ok) return { ok: false, error: auth.error };
+  }
+
   // Explicit async request or globally-enabled async mode → enqueue immediately.
   if (args.force_async || notebookAsyncIngestEnabled()) {
     const j = enqueueNotebookIngest({ notebookId: nbId, source: args.source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
     if (!j.ok) return { ok: false, error: j.error ?? 'enqueue failed' };
     return { ok: true, job_id: j.jobId, status: 'pending' };
   }
-
-  const source = (args.source ?? '').trim();
 
   // Sync-mode size guard: large sources are routed async so they don't blow the
   // tool-call timeout budget. A threshold of 0 disables the guard (only explicit

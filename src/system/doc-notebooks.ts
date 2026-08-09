@@ -32,7 +32,10 @@ import {
   createEvalRun as dbCreateEvalRun, getEvalRun as dbGetEvalRun, listEvalRuns as dbListEvalRuns,
 } from '../db';
 import { notebooksV2Enabled } from './doc-rag';
-import { getAttachment, parseAttachment, registerAttachment, loadAttachmentFromDurable } from './attachment-registry';
+import {
+  getAttachment, parseAttachment, registerAttachment, loadAttachmentFromDurable,
+  authorizeAttachmentAccess,
+} from './attachment-registry';
 import {
   chunkAndEmbedDocument, retrieveNotebookCandidates, rerankHits, ragCosineScore, type DocSearchHit,
   RAG_CANDIDATE_MINSCORE, RAG_RERANK_CANDIDATE_COUNT, RAG_OUTPUT_MINSCORE, RAG_RERANK_MINSCORE,
@@ -609,10 +612,8 @@ export async function addNotebookSource(input: {
       if (!rec) return { ok: false, error: `no attachment "${raw}" — it may have expired or never existed` };
       // Reject cross-session ephemeral uploads, but allow durable/system sessions
       // (e.g. dashboard-notebooks) to be shared across notebooks.
-      const DURABLE_SESSIONS = new Set(['dashboard-notebooks']);
-      if (input.sessionId && rec.sessionId !== input.sessionId && !DURABLE_SESSIONS.has(rec.sessionId)) {
-        return { ok: false, error: 'attachment belongs to a different session' };
-      }
+      const auth = authorizeAttachmentAccess(rec, input.sessionId);
+      if (!auth.ok) return { ok: false, error: auth.error };
       if (!rec.contentHash) {
         // Recompute if an older record lacks the hash.
         rec.contentHash = createHash('sha256').update(rec.base64 ?? '').digest('hex');
