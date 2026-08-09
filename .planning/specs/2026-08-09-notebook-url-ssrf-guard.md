@@ -1,8 +1,41 @@
 # Spec: SSRF guard on unauthenticated notebook URL ingestion (ACL unit #5)
 
 **Author:** Oracle · **Date:** 2026-08-09 · **Base:** `df554b48`
-**Status:** DRAFT — awaiting gate
+**Status:** GATED — Nightwing APPROVE-WITH-CHANGES 2026-08-09. §0 is binding and overrides the body.
 **Predecessor:** ACL unit #2 (`df554b48`) closed the *attachment* side-door. This closes the *URL* door beside it.
+
+---
+
+## 0. BINDING MANDATE (Nightwing, APPROVE-WITH-CHANGES)
+
+Severity framing **confirmed by live repro**, not analysis. Canary service on `127.0.0.1:45549`, ingested with `sessionId: null`:
+`ok=true` → canary contacted from 127.0.0.1 → embedded → **`CANARY RECOVERABLE VERBATIM: true`** (`db_password=INTERNAL-ONLY-SECRET-…`). D3 also proven: a public URL 302→loopback returns the internal body. Corpus cleaned, 0 residual chunks. Harness retained at `/tmp/ssrf-gate/{repro,redirect}.ts` — reuse as the regression test; it must go red after 5c.
+
+**M1 [CRITICAL] — guard `headUrlContentLength` too.** `registry.ts:391-402`, called from `nbAddSource` at `:367`, is a **second unguarded egress** (`fetch(url,{method:'HEAD',redirect:'follow'})`) that fires *before* `addNotebookSource`. Fixing only `fetchUrlSource` leaves an unauthenticated internal HEAD **and a reachability oracle echoed to the caller** via the `note` string at `:371` (`"…size is 12.4 MB"` vs `"unknown"`). Hono routes HEAD→GET handlers, so side effects fire. `safeFetch()` must cover it **and** the `note` must not differentiate reachable-vs-unreachable. (This is the exact oracle §D5 exists to prevent, surviving the fix.)
+
+**M2 [MAJOR] — §1.1 reachability claim is WRONG for the HTTP path.** `routes.ts:868` `app.use('/api/*')` enforces `tokenMatches(...)` → 401. The route is `:2907` (not `:2897`) and is **authenticated**. It *is* privilege-escalating (hardcodes `NB_SESSION='dashboard-notebooks'`, which is in `DURABLE_SESSIONS` at `attachment-registry.ts:170`, so `authorizeAttachmentAccess` returns ok for any caller) — but that is a different claim. Restate as: **unauthenticated tool path + authenticated-but-privilege-escalating HTTP path.** Do not rest severity on a false premise.
+
+**M3 [MAJOR] — declare `undici` in `package.json` (`^6`).** Currently absent; resolves only as a hoisted transitive (6.24.1). A prune/dedupe/major bump breaks the D4 import → `safe-fetch.ts` throws at load → **all URL ingestion dies.** R3 realized via an undeclared dependency.
+
+**M4 [MAJOR] — D4 must use `buildConnector`, not a hand-rolled `connect`.** A naive `net.connect` hook **loses TLS and breaks every https ingest**. Wrap `buildConnector({})`, validate `socket.remoteAddress` in its callback, reuse the D2 range check. Verified working on Node v22.23.1 / undici 6.24.1: `fetch(url,{dispatcher})` is honored and the hook sees the real remote address. **Must handle IPv6 and IPv4-mapped forms** — `example.com` resolved to IPv6 in testing.
+
+**M5 [MEDIUM] — acceptance test must assert on the WORKER, not the tool return.** `NOTEBOOK_ASYNC_INGEST_ENABLED` is on → `nbAddSource` enqueues and returns `ok:true, job_id` **before any fetch**. This is the unit #2 trap verbatim: a tool-path test shows `ok:true` whether the guard works or not. Bind acceptance to the ingest-job error / worker outcome, and confirm the generic D5 message is what surfaces via `/api/notebooks/:id/ingest-jobs` (`routes.ts:2912`) and `notebook_ingest_status` un-enriched.
+
+**M6 [MINOR] — refresh drifted line numbers.** `reuseGlobalAttachment` = `:594` (not `:592`); `authorizeAttachmentAccess` = `:615` (not `:611-614`). `fetchUrlSource` `:695`/`:697` and branch `:584` are exact.
+
+### Rulings
+- **Q1 / D4 — APPROVE, keep it.** Verified on this exact runtime; not a reach. No D2+D3-only fallback needed. Conditional on M3 + M4.
+- **Q2 — block `100.64/10`, safe for v1.** ⚠️ **Landmine recorded:** `src/system/reranker.ts:22` → `http://100.89.249.230:8001` with `RAG_RERANK_ENABLED` on. That IS inside `100.64/10`. Not an ingest source, so v1 is unaffected — but **broad `safeFetch` adoption would kill reranking.**
+- **Q3 — AGREE, v1 = unauthenticated path only.** Upgraded from budget discipline to *correctness*: adopting `safeFetch` in agent egress today breaks the reranker.
+- **Q4 — generic message sufficient, no rate limiting in v1.** The real oracle was `headUrlContentLength` (M1), not the message. Log the residual timing oracle as accepted.
+- **Q5 — CONFIRMED.** `:589` returns early before `sourceHash` (`:591`) and `reuseGlobalAttachment` (`:594`). A rejected URL cannot bind an existing attachment. Guard is ahead of dedup.
+- **R2 — VERIFIED.** No caller passes a loopback/localhost URL; the self-referential path uses `attachment_id` (`routes.ts:2950`). Nothing breaks.
+- **R4 — half right.** `fetchUrlSource` is the single caller of that function and the lib IS the right layer (C1 holds) — but it is **not** the only egress. See M1.
+
+### Mandatory build split (do NOT fold — 30-min budget history)
+- **5a** — `safe-fetch.ts` (D1+D2+D3) + `undici` in package.json + unit tests. **No call-site change.**
+- **5b** — D4 connect-pin via `buildConnector`, incl. IPv6.
+- **5c** — wire **both** call sites (`doc-notebooks.ts:697` *and* `registry.ts:393`) + de-differentiate the `note` at `:371` + worker-level acceptance test. 5c carries the unit #2 verification trap and needs its own budget.
 
 ---
 
