@@ -390,7 +390,13 @@ async function nbAddSource(args: { notebook_id?: string; source: string; force_a
 
 async function headUrlContentLength(url: string): Promise<number | null> {
   try {
-    const res = await fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(10000), redirect: 'follow' });
+    // D7: this HEAD runs *before* addNotebookSource, so guarding only the ingest
+    // path would leave it as a standalone SSRF + reachability oracle — the caller
+    // gets `size is N MB` for a reachable internal host vs `unknown` otherwise.
+    // Routing it through safeFetch collapses that: every blocked host now throws
+    // and lands in the catch below as `null`, indistinguishable from unreachable.
+    const { safeFetch } = await import('../system/safe-fetch');
+    const res = await safeFetch(url, { method: 'HEAD', signal: AbortSignal.timeout(10000) });
     if (!res.ok) return null;
     const len = res.headers.get('content-length');
     if (!len) return null;
