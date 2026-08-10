@@ -1165,16 +1165,9 @@ export const grokImageComposeShape = {
 };
 export const grokImageComposeSchema = z.object(grokImageComposeShape);
 
-export const geminiImageGenerateShape = {
-  prompt: z.string().describe('Text describing the image to generate (Gemini Nano Banana / Imagen).'),
-};
-export const geminiImageGenerateSchema = z.object(geminiImageGenerateShape);
-
-export const geminiImageEditShape = {
-  prompt:     z.string().describe('Edit instruction to apply to the image.'),
-  image_path: z.string().describe('Absolute path to a PNG or JPEG to edit.'),
-};
-export const geminiImageEditSchema = z.object(geminiImageEditShape);
+// NOTE: geminiImageGenerate*/geminiImageEdit* schemas removed 2026-08-09 —
+// backed the now-deleted gemini_image_generate/gemini_image_edit tools
+// (dead sidecar handlers, see registry.ts removal note).
 
 // ── Coding Environment (Forge sandbox — isolated agent dev boxes) ──────────
 export const codingenvListProjectsShape = {} as const;
