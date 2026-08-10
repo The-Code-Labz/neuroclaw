@@ -2141,92 +2141,17 @@ Requires VENICE_API_KEY in .env.`,
       }, ctx, { source: 'venice_image_edit', prompt, model: args.model?.trim() || 'qwen-edit' });
     },
   },
-  {
-    name:        'gemini_web_generate_image',
-    description: `Generate an image using Gemini Web (Imagen 3 / Nano Banana) and display it inline in chat.
-
-⚠️ FALLBACK / SPECIALTY ONLY — this drives the Gemini web UI through a headless browser and REQUIRES a live, logged-in Google session (run gemini_import_cookies first); without one it hangs and times out. For everyday image generation prefer the direct-API tools that need no browser or web session: abacus_image (default), generate_image_venice, or generate_image. Use this tool ONLY when the user specifically asks for Gemini/Imagen/Nano-Banana output.
-
-quality "standard" (default, ~30-45s). Returns the image inline in the current chat reply.`,
-    schema: S.generateImageSchema,
-    shape:  S.generateImageShape,
-    gate:   gateHermes,
-    handler: async (args, ctx) => {
-      const prompt = (args.prompt ?? '').trim();
-      if (!prompt) return { ok: false, error: 'prompt is required' };
-
-      const GEMINI_WEB_URL = 'http://127.0.0.1:7111/mcp';
-
-      // 1. Init MCP session
-      let sessionId: string;
-      try {
-        const initRes = await fetch(GEMINI_WEB_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream' },
-          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'neuroclaw', version: '1.0' } } }),
-        });
-        const sid = initRes.headers.get('mcp-session-id');
-        if (!sid) return { ok: false, error: 'gemini-web-agent did not return a session ID — is it running?' };
-        sessionId = sid;
-      } catch {
-        return { ok: false, error: 'gemini-web-agent not reachable on port 7111 — run: python -m gemini_web_agent.agent' };
-      }
-
-      // 2. Call gemini_generate_image (up to 90s — Gemini takes ~30-45s)
-      let rawText: string;
-      try {
-        const callRes = await fetch(GEMINI_WEB_URL, {
-          method:  'POST',
-          headers: { 'Content-Type': 'application/json', 'Accept': 'application/json, text/event-stream', 'mcp-session-id': sessionId },
-          body:    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'gemini_generate_image', arguments: { prompt } } }),
-          signal:  AbortSignal.timeout(90_000),
-        });
-        // SSE stream — read until we see the result event
-        const text = await callRes.text();
-        // Extract the last data: {...} line
-        const lines = text.split('\n').filter(l => l.startsWith('data:'));
-        const last  = lines.at(-1);
-        if (!last) return { ok: false, error: 'No response from gemini-web-agent' };
-        const payload = JSON.parse(last.slice(5).trim());
-        const content = payload?.result?.content;
-        // Preferred path: native MCP image content block (rebuilt container).
-        const viaBlock = await deliverMcpImage(content, ctx, {
-          source: 'gemini_web_generate_image', alt: prompt, label: 'gemini_web/gemini_generate_image', model: 'nano-banana',
-        });
-        if (viaBlock) return viaBlock;
-        rawText = Array.isArray(content)
-          ? content.map((c: { text?: string }) => c.text ?? '').join('\n')
-          : (payload?.result?.structuredContent?.result ?? '');
-      } catch (err) {
-        const msg = (err as Error).message ?? String(err);
-        if (msg.includes('TimeoutError') || msg.includes('timeout')) {
-          return { ok: false, error: 'Gemini image generation timed out after 90s — try again' };
-        }
-        return { ok: false, error: `gemini-web-agent call failed: ${msg.slice(0, 200)}` };
-      }
-
-      // 3. Parse "path: /abs/path/image.jpg" from the response
-      if (rawText.startsWith('Error:')) return { ok: false, error: rawText };
-      const pathMatch = /^path:\s*(.+?\.(png|jpg|jpeg|gif|webp))\s*$/im.exec(rawText);
-      if (!pathMatch) return { ok: false, error: `Unexpected response: ${rawText.slice(0, 200)}` };
-      const absPath = pathMatch[1].trim();
-
-      // 4. Read file and encode as base64
-      let base64: string;
-      let mime: string;
-      try {
-        const buf  = fs.readFileSync(absPath);
-        base64     = buf.toString('base64');
-        const ext  = path.extname(absPath).slice(1).toLowerCase();
-        mime       = `image/${ext === 'jpg' ? 'jpeg' : ext}`;
-      } catch {
-        return { ok: false, error: `Could not read generated image at ${absPath}` };
-      }
-
-      // 5. Delegate display to send_image_to_user (SSE + persistence)
-      return deliverAndArchive({ base64, mime_type: mime, alt: prompt }, ctx, { source: 'gemini_web_generate_image', prompt, model: 'nano-banana' });
-    },
-  },
+  // NOTE: gemini_web_generate_image / gemini_image_generate / gemini_image_edit
+  // were REMOVED 2026-08-09. Root cause: Gemini's image/audio entitlement gate
+  // (__Secure-1PSIDTS cookie) expires within minutes and does not survive
+  // Playwright browser automation — an upstream limitation in the Gemini-API
+  // library (HanaokaYuzu/Gemini-API#6), not a NeuroClaw bug. The gemini_web
+  // sidecar's gemini_generate_image/gemini_edit_image handlers were already
+  // stripped out on 2026-07-27 (commit e23582f6) after repeated failed
+  // attempts across weeks; these three wrapper tools were dead code calling a
+  // tool that no longer exists on the sidecar. For Gemini/Nano-Banana output
+  // use abacus_image, voidai_image, or voidai_gemini_pro_image instead — all
+  // direct-API, no browser session required.
   {
     name:        'grok_web_generate_image',
     description: `Generate an image via grok.com (Aurora) using the logged-in X web session — no xAI API key or API rate limits. Proxies to the grok-web sidecar (port 7113) and displays the image inline in chat.
@@ -2311,7 +2236,7 @@ Requires: hermes proxy running (hermes proxy start --provider xai).`,
   },
   {
     name:        'abacus_image',
-    description: `PRIMARY image generator — generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat. Prefer this for image requests: it's a direct API (no browser, no proxy, no web-session login), so it works reliably where the browser-driven web tools (gemini_web_generate_image, ChatGPT/Grok web agents) fail without a live session.
+    description: `PRIMARY image generator — generate, edit, or upscale an image using Abacus AI's media models and display it inline in chat. Prefer this for image requests: it's a direct API (no browser, no proxy, no web-session login), so it works reliably where the browser-driven web tools (ChatGPT/Grok web agents) fail without a live session.
 
 operation: "generate" (default, text→image), "edit" (transform input_image per the prompt), or "upscale" (enhance/re-render input_image at higher fidelity per the prompt). edit/upscale REQUIRE input_image (https URL or base64 data URL).
 
@@ -2389,7 +2314,7 @@ Requires ABACUS_API_KEY in .env.`,
 
 operation: "generate" (default, text→image) or "edit" (transform input_image per the prompt). edit REQUIRES input_image (an https URL or base64 data URL).
 
-Direct API — no browser and no logged-in web session — so it works reliably where the browser-driven gemini_web_generate_image / gemini_image_generate tools fail. Prefer it (or abacus_image) over those web tools for Gemini/Nano-Banana output. Params: aspect_ratio (default "1:1"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).
+Direct API — no browser and no logged-in web session required (unlike Gemini's own web UI, whose image entitlement cookie doesn't survive browser automation). Prefer it (or abacus_image) for Gemini/Nano-Banana output. Params: aspect_ratio (default "1:1"), resolution (STANDARD/2K/4K). Images are posted inline (chat bubble + Discord).
 
 Requires VOIDAI_API_KEY in .env.`,
     schema: S.voidaiImageSchema,
@@ -3233,24 +3158,10 @@ Requires VOIDAI_API_KEY in .env.`,
       proxyMcpImageTool('grok_image_edit', 'grok_image_compose',
         { prompt: args.prompt, image_paths: args.image_paths, ...(args.quality ? { quality: args.quality } : {}) }, ctx, args.prompt),
   },
-  {
-    name:        'gemini_image_generate',
-    description: 'Generate an image from a text prompt via Gemini web (Nano Banana / Imagen). Proxies to the gemini_web MCP server. Requires a provisioned Gemini browser session.',
-    schema:      S.geminiImageGenerateSchema,
-    shape:       S.geminiImageGenerateShape,
-    handler: async (args, ctx) =>
-      proxyMcpImageTool('gemini_web', 'gemini_generate_image',
-        { prompt: args.prompt }, ctx, args.prompt, 'nano-banana'),
-  },
-  {
-    name:        'gemini_image_edit',
-    description: 'Edit an existing image with a prompt via Gemini web. Proxies to the gemini_web MCP server. Requires a provisioned Gemini browser session.',
-    schema:      S.geminiImageEditSchema,
-    shape:       S.geminiImageEditShape,
-    handler: async (args, ctx) =>
-      proxyMcpImageTool('gemini_web', 'gemini_edit_image',
-        { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt, 'nano-banana'),
-  },
+  // NOTE: gemini_image_generate / gemini_image_edit removed 2026-08-09 —
+  // see the gemini_web_generate_image removal note above. Same dead
+  // sidecar handlers, same fix: use abacus_image / voidai_image /
+  // voidai_gemini_pro_image instead.
   // NOTE: abacus_video was removed — Abacus's RouteLLM API only supports
   // text/image/audio modalities via /v1/chat/completions. Video model ids
   // (sora, veo3, kling_*) appear in /v1/models but are NOT invocable here

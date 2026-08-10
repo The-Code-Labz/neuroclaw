@@ -1542,61 +1542,6 @@
     ],
     "additionalProperties": false
   },
-  "gemini_image_edit": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "prompt": {
-        "type": "string",
-        "description": "Edit instruction to apply to the image."
-      },
-      "image_path": {
-        "type": "string",
-        "description": "Absolute path to a PNG or JPEG to edit."
-      }
-    },
-    "required": [
-      "prompt",
-      "image_path"
-    ],
-    "additionalProperties": false
-  },
-  "gemini_image_generate": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "prompt": {
-        "type": "string",
-        "description": "Text describing the image to generate (Gemini Nano Banana / Imagen)."
-      }
-    },
-    "required": [
-      "prompt"
-    ],
-    "additionalProperties": false
-  },
-  "gemini_web_generate_image": {
-    "$schema": "http://json-schema.org/draft-07/schema#",
-    "type": "object",
-    "properties": {
-      "prompt": {
-        "type": "string",
-        "description": "What to generate."
-      },
-      "quality": {
-        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard.",
-        "type": "string",
-        "enum": [
-          "standard",
-          "hd"
-        ]
-      }
-    },
-    "required": [
-      "prompt"
-    ],
-    "additionalProperties": false
-  },
   "generate_carbone_document": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -2345,6 +2290,168 @@
     },
     "required": [
       "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "library_add": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "url": {
+        "description": "Public https URL of a document to store. Provide either url or attachment_id.",
+        "type": "string"
+      },
+      "attachment_id": {
+        "description": "An uploaded attachment_id to move into the permanent library.",
+        "type": "string"
+      },
+      "title": {
+        "description": "Human-readable title. Defaults to the parsed document title or filename.",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Optional tags for organizing and filtering the library.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "additionalProperties": false
+  },
+  "library_delete": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "document_id": {
+        "type": "string",
+        "description": "The library document id to delete."
+      },
+      "hard": {
+        "description": "Permanently purge the row AND the stored raw file. Irreversible. Default false = soft delete (recoverable). Only use hard when the operator explicitly asks.",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "document_id"
+    ],
+    "additionalProperties": false
+  },
+  "library_get_text": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "document_id": {
+        "type": "string",
+        "description": "The library document id (from library_list)."
+      },
+      "section": {
+        "description": "Exact markdown heading to retrieve, e.g. \"Chapter 7\". Returns that section only.",
+        "type": "string"
+      },
+      "page_start": {
+        "description": "First page to retrieve (inclusive). Only works when the document carries page markers.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "page_end": {
+        "description": "Last page to retrieve (inclusive).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "char_offset": {
+        "description": "Character offset to start from. Use next_cursor from a previous call to paginate.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "char_limit": {
+        "description": "Maximum characters to return (default 40000, hard ceiling 80000).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 80000
+      }
+    },
+    "required": [
+      "document_id"
+    ],
+    "additionalProperties": false
+  },
+  "library_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "tag": {
+        "description": "Only return documents carrying this tag.",
+        "type": "string"
+      },
+      "query": {
+        "description": "Filter by title/filename substring.",
+        "type": "string"
+      },
+      "limit": {
+        "description": "Max documents to return (default 100).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 500
+      }
+    },
+    "additionalProperties": false
+  },
+  "library_search": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "query": {
+        "type": "string",
+        "description": "Literal text to find. This is substring/keyword search, NOT semantic search."
+      },
+      "document_id": {
+        "description": "Restrict the search to one document.",
+        "type": "string"
+      },
+      "max_results": {
+        "description": "Max matches to return (default 20).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+      },
+      "context_chars": {
+        "description": "Characters of surrounding context per match (default 300).",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 2000
+      }
+    },
+    "required": [
+      "query"
+    ],
+    "additionalProperties": false
+  },
+  "library_update": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "document_id": {
+        "type": "string",
+        "description": "The library document id to update."
+      },
+      "title": {
+        "description": "New title.",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Replacement tag list.",
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "document_id"
     ],
     "additionalProperties": false
   },
@@ -3306,6 +3413,52 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
+    "additionalProperties": false
+  },
+  "notebook_get_source_text": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "notebook_id": {
+        "description": "Notebook id. If omitted, uses the active notebook for this conversation.",
+        "type": "string"
+      },
+      "attachment_id": {
+        "type": "string",
+        "description": "The attachment_id of the notebook source to retrieve verbatim text from."
+      },
+      "section": {
+        "description": "Exact section heading to retrieve. Used when chunk metadata exists.",
+        "type": "string"
+      },
+      "page_start": {
+        "description": "First page to retrieve (inclusive).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "page_end": {
+        "description": "Last page to retrieve (inclusive).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 9007199254740991
+      },
+      "char_offset": {
+        "description": "Fallback character offset into the document text.",
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+      },
+      "char_limit": {
+        "description": "Maximum characters to return (default 40000, hard ceiling 80000).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 80000
+      }
+    },
+    "required": [
+      "attachment_id"
+    ],
     "additionalProperties": false
   },
   "notebook_ingest_status": {
