@@ -811,7 +811,8 @@ export const librarySearchShape = {
 export const librarySearchSchema = z.object(librarySearchShape);
 
 export const libraryDeleteShape = {
-  document_id: z.string().describe('The library document id to permanently delete (removes the raw file too).'),
+  document_id: z.string().describe('The library document id to delete.'),
+  hard: z.boolean().optional().describe('Permanently purge the row AND the stored raw file. Irreversible. Default false = soft delete (recoverable). Only use hard when the operator explicitly asks.'),
 };
 export const libraryDeleteSchema = z.object(libraryDeleteShape);
 

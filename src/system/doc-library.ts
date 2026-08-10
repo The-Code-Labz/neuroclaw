@@ -30,9 +30,16 @@ import {
 const TABLE = 'library_documents';
 const LIBRARY_PREFIX = 'library';
 
-/** URL ingest ceilings. Generous enough for real books, bounded enough to be safe. */
+/** URL ingest ceilings.
+ *  MUST match doc-store's MAX_BYTES (50 MB). A larger value here is dead: the
+ *  upload would download + hash + dedupe-query the whole body and only THEN be
+ *  rejected downstream — paying full memory cost (~2x maxBytes peak, per the
+ *  readCapped doubling) for a guaranteed failure. Fail fast instead. */
 const URL_FETCH_TIMEOUT_MS = 60_000;
-const URL_FETCH_MAX_BYTES = 100 * 1024 * 1024; // 100 MB
+const URL_FETCH_MAX_BYTES = 50 * 1024 * 1024; // 50 MB — matches doc-store MAX_BYTES
+
+/** Max documents whose full text is pulled into memory for one search. */
+const SEARCH_MAX_DOCS = 10;
 
 export interface LibraryDocument {
   id: string;
@@ -54,11 +61,20 @@ export interface LibraryDocument {
   updated_at: string;
 }
 
-type Result<T> = { ok: true; data: T } | { ok: false; error: string };
+type Result<T> = { ok: true; data: T; deduped?: boolean } | { ok: false; error: string };
 
 function extForName(name: string): string {
   const m = /\.([a-z0-9]{1,6})$/i.exec(name.trim());
   return m ? m[1].toLowerCase() : 'bin';
+}
+
+/**
+ * Strip characters that are structural in a PostgREST filter expression.
+ * `,` and `)` terminate/close a clause; `(` opens one; `*`/`%` are wildcards;
+ * `\` escapes. Anything left is safe to interpolate into an .ilike() pattern.
+ */
+export function sanitizeFilterValue(raw: string): string {
+  return raw.replace(/[,()*%\\]/g, '').trim().slice(0, 200);
 }
 
 /** Columns minus the (potentially enormous) cached markdown. */
@@ -91,12 +107,21 @@ export async function addLibraryDocument(input: AddLibraryInput): Promise<Result
 
     const contentHash = crypto.createHash('sha256').update(input.buf).digest('hex');
 
-    // Dedupe first — identical bytes are the same document.
+    // Dedupe first — identical bytes are the same document. The caller's title
+    // and tags are intentionally NOT applied to the pre-existing row (that would
+    // let one caller relabel another's document), so signal `deduped` back so
+    // the UI/agent can say "already stored" instead of silently dropping input.
     const existing = await getLibraryDocumentByHash(contentHash);
-    if (existing) return { ok: true, data: existing };
+    if (existing) {
+      // Re-adding bytes that were soft-deleted resurrects the document rather
+      // than failing on the UNIQUE(content_hash) index.
+      if ((existing as LibraryDocument & { deleted_at?: string | null }).deleted_at) {
+        await restoreLibraryDocument(existing.id);
+      }
+      return { ok: true, data: existing, deduped: true };
+    }
 
     const ext = extForName(input.filename);
-    const storagePath = `${LIBRARY_PREFIX}/${contentHash}.${ext}`;
     const mime = input.mime || 'application/octet-stream';
 
     // Upload raw bytes. sessionId is passed for provenance only; the path is
@@ -107,6 +132,11 @@ export async function addLibraryDocument(input: AddLibraryInput): Promise<Result
       mime,
       name: `${contentHash}.${ext}`,
       contentHash,
+      // NOT provenance. uploadDocToBucket builds the object path as
+      // `<sessionId>/<hash>.<ext>`, so passing LIBRARY_PREFIX here is what puts
+      // library objects under `library/`. Real provenance is the session_id
+      // COLUMN below. Do not "fix" this to input.sessionId — that silently
+      // relocates every future object out of the library prefix.
       sessionId: LIBRARY_PREFIX,
     });
     if (!up.ok || !up.bucket || !up.storagePath) {
@@ -220,10 +250,15 @@ export async function addLibraryDocumentFromUrl(input: {
 
 // ──────────────────────────────────────────────────────────────── read ──────
 
+/**
+ * Hash lookup for the dedupe path. Deliberately does NOT filter deleted_at:
+ * content_hash carries a UNIQUE index, so a soft-deleted row would otherwise
+ * block re-adding the same bytes forever. Callers resurrect instead.
+ */
 async function getLibraryDocumentByHash(contentHash: string): Promise<LibraryDocument | null> {
   const { data, error } = await getSupabase()
     .from(TABLE)
-    .select(LIST_COLS)
+    .select(`${LIST_COLS},deleted_at`)
     .eq('content_hash', contentHash)
     .maybeSingle();
   if (error || !data) return null;
@@ -235,6 +270,7 @@ export async function getLibraryDocument(id: string): Promise<LibraryDocument | 
     .from(TABLE)
     .select(LIST_COLS)
     .eq('id', id)
+    .is('deleted_at', null)
     .maybeSingle();
   if (error || !data) return null;
   return data as unknown as LibraryDocument;
@@ -246,9 +282,21 @@ export async function listLibraryDocuments(opts?: {
   limit?: number;
 }): Promise<Result<LibraryDocument[]>> {
   try {
-    let q = getSupabase().from(TABLE).select(LIST_COLS).order('created_at', { ascending: false });
+    let q = getSupabase()
+      .from(TABLE)
+      .select(LIST_COLS)
+      .is('deleted_at', null)
+      .order('created_at', { ascending: false });
     if (opts?.tag) q = q.contains('tags', [opts.tag]);
-    if (opts?.query) q = q.or(`title.ilike.%${opts.query}%,filename.ilike.%${opts.query}%`);
+    // PostgREST filter injection guard: a raw `,` or `)` in an .or() expression
+    // breaks out and appends arbitrary predicates. Harmless today (fixed column
+    // list, no row ACL) but it detonates the moment a session_id filter is added
+    // — the injected clause would sit alongside it and defeat it. Sanitize at
+    // the source rather than relying on the absence of an ACL.
+    if (opts?.query) {
+      const safe = sanitizeFilterValue(opts.query);
+      if (safe) q = q.or(`title.ilike.%${safe}%,filename.ilike.%${safe}%`);
+    }
     q = q.limit(Math.min(opts?.limit ?? 100, 500));
 
     const { data, error } = await q;
@@ -295,6 +343,7 @@ export async function getLibraryDocumentText(
       .from(TABLE)
       .select('id,title,filename,parsed_markdown,storage_bucket,storage_path')
       .eq('id', id)
+      .is('deleted_at', null)
       .maybeSingle();
     if (error) return { ok: false, error: error.message };
     if (!data) return { ok: false, error: `no library document "${id}"` };
@@ -394,10 +443,13 @@ export async function searchLibraryText(opts: {
     const maxResults = Math.min(opts.max_results ?? 20, 100);
     const context = Math.min(opts.context_chars ?? 300, 2000);
 
-    let q = getSupabase().from(TABLE).select('id,title,filename,parsed_markdown');
+    let q = getSupabase().from(TABLE).select('id,title,filename,parsed_markdown').is('deleted_at', null);
     if (opts.document_id) q = q.eq('id', opts.document_id);
     else q = q.textSearch('parsed_markdown', query, { type: 'websearch', config: 'english' });
-    q = q.limit(50);
+    // Row cap: each row can carry ~800K chars of markdown, and they are all
+    // materialised in Node before scanning. The GIN index narrows WHICH rows
+    // match, not how much text ships over the wire. 10 bounds peak memory.
+    q = q.limit(SEARCH_MAX_DOCS);
 
     const { data, error } = await q;
     if (error) return { ok: false, error: error.message };
@@ -432,18 +484,57 @@ export async function searchLibraryText(opts: {
 
 // ────────────────────────────────────────────────────────────── delete ──────
 
-export async function deleteLibraryDocument(id: string): Promise<Result<{ deleted: boolean }>> {
+/**
+ * Delete a library document.
+ *
+ * SOFT BY DEFAULT, and that is a security decision, not a convenience one.
+ * The Library is a deliberately shared corpus (like notebooks) with no per-row
+ * ACL. Shared *read* is defensible; shared *irreversible destruction* is not —
+ * any caller could permanently destroy a document another caller depends on,
+ * and content-hash dedupe means they might not even realise the row isn't
+ * theirs. A soft delete makes that recoverable.
+ *
+ * `hard: true` purges the row and the bucket object. Reserve it for an operator
+ * action, never a default agent path.
+ */
+export async function deleteLibraryDocument(
+  id: string,
+  opts?: { hard?: boolean },
+): Promise<Result<{ deleted: boolean; hard: boolean }>> {
   try {
     const doc = await getLibraryDocument(id);
     if (!doc) return { ok: false, error: `no library document "${id}"` };
 
-    // Remove the raw object first; a stale bucket object is worse than a stale row
-    // because nothing points at it afterwards.
+    if (!opts?.hard) {
+      const { error } = await getSupabase()
+        .from(TABLE)
+        .update({ deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq('id', id);
+      if (error) return { ok: false, error: error.message };
+      return { ok: true, data: { deleted: true, hard: false } };
+    }
+
+    // Hard purge: remove the raw object first; a stale bucket object is worse
+    // than a stale row because nothing points at it afterwards.
     await docStore.deleteDocObject(doc.storage_bucket, doc.storage_path);
 
     const { error } = await getSupabase().from(TABLE).delete().eq('id', id);
     if (error) return { ok: false, error: error.message };
-    return { ok: true, data: { deleted: true } };
+    return { ok: true, data: { deleted: true, hard: true } };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/** Restore a soft-deleted document. */
+export async function restoreLibraryDocument(id: string): Promise<Result<{ restored: boolean }>> {
+  try {
+    const { error } = await getSupabase()
+      .from(TABLE)
+      .update({ deleted_at: null, updated_at: new Date().toISOString() })
+      .eq('id', id);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true, data: { restored: true } };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -462,6 +553,7 @@ export async function updateLibraryDocument(
       .from(TABLE)
       .update(upd)
       .eq('id', id)
+      .is('deleted_at', null)
       .select(LIST_COLS)
       .maybeSingle();
     if (error) return { ok: false, error: error.message };

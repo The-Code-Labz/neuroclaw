@@ -120,3 +120,29 @@ test('findPageSpan locates a page range when markers exist', () => {
   assert.ok(text.includes('second page body'));
   assert.ok(!text.includes('third page body'), 'page range must be bounded');
 });
+
+// ── PostgREST filter-injection guard (Nightwing gate, P1) ───────────────────
+// `.or()` builds a filter EXPRESSION; a raw `,` or `)` in caller input breaks
+// out of the clause and appends arbitrary predicates. Low impact today (fixed
+// column list, no row ACL) but it defeats the session_id filter the moment a
+// per-row ACL is added — fix while it is cheap.
+import { sanitizeFilterValue } from './doc-library';
+
+test('sanitizeFilterValue strips PostgREST filter metacharacters', () => {
+  const attack = 'x,or(session_id.eq.victim)';
+  const safe = sanitizeFilterValue(attack);
+
+  assert.ok(!safe.includes(','), 'comma terminates an .or() clause');
+  assert.ok(!safe.includes('('), 'paren opens a nested filter group');
+  assert.ok(!safe.includes(')'), 'paren closes the clause');
+  assert.strictEqual(safe, 'xorsession_id.eq.victim');
+});
+
+test('sanitizeFilterValue strips wildcards and escapes, and bounds length', () => {
+  assert.ok(!sanitizeFilterValue('a%b*c\\d').match(/[%*\\]/), 'no ilike wildcards or escapes survive');
+  assert.strictEqual(sanitizeFilterValue('y'.repeat(500)).length, 200, 'length is bounded');
+});
+
+test('sanitizeFilterValue preserves ordinary search text', () => {
+  assert.strictEqual(sanitizeFilterValue('  Behavior Modification  '), 'Behavior Modification');
+});

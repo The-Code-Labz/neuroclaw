@@ -3031,19 +3031,45 @@ except Exception as e:
     const rawTags = String(form.get('tags') ?? '').trim();
     const tags = rawTags ? rawTags.split(',').map(s => s.trim()).filter(Boolean) : [];
 
+    // Bypassing registerAttachment() (to avoid its 24h raw TTL) also bypassed its
+    // extension allowlist and size cap. Reinstate both here, or this route is a
+    // durable arbitrary-file drop. Budget is checked BEFORE arrayBuffer() so a
+    // 25-file multipart POST cannot OOM us on the way to the size check.
+    const { isAcceptedAttachmentName, inferMime } = await import('../system/attachment-registry');
+    const PER_FILE_MAX = 50 * 1024 * 1024;      // matches doc-store MAX_BYTES
+    const PER_REQUEST_MAX = 100 * 1024 * 1024;  // whole-request ceiling
+
+    const declaredTotal = files.reduce((n, f) => n + (f.size || 0), 0);
+    if (declaredTotal > PER_REQUEST_MAX) {
+      return c.json({ ok: false, error: `request too large (${Math.round(declaredTotal / 1024 / 1024)} MB, max ${PER_REQUEST_MAX / 1024 / 1024} MB)` }, 413);
+    }
+
     const { addLibraryDocument } = await import('../system/doc-library');
     let added = 0, failed = 0;
-    const results: Array<{ name: string; ok: boolean; id?: string; error?: string }> = [];
+    const results: Array<{ name: string; ok: boolean; id?: string; deduped?: boolean; error?: string }> = [];
+    let consumed = 0;
     for (const file of files) {
       const name = file.name || 'document';
       try {
+        if (!isAcceptedAttachmentName(name)) {
+          failed++; results.push({ name, ok: false, error: 'unsupported file type' }); continue;
+        }
+        if ((file.size || 0) > PER_FILE_MAX) {
+          failed++; results.push({ name, ok: false, error: `too large (max ${PER_FILE_MAX / 1024 / 1024} MB)` }); continue;
+        }
+        consumed += file.size || 0;
+        if (consumed > PER_REQUEST_MAX) {
+          failed++; results.push({ name, ok: false, error: 'request byte budget exhausted' }); continue;
+        }
         const buf = Buffer.from(await file.arrayBuffer());
         const r = await addLibraryDocument({
           buf, filename: name,
-          mime: file.type || 'application/octet-stream',
+          // Derive from the extension, never trust client-supplied file.type:
+          // it is persisted and becomes the stored object's Content-Type.
+          mime: inferMime(name),
           tags, sessionId: LIB_SESSION,
         });
-        if (r.ok) { added++; results.push({ name, ok: true, id: r.data.id }); }
+        if (r.ok) { added++; results.push({ name, ok: true, id: r.data.id, deduped: r.deduped }); }
         else      { failed++; results.push({ name, ok: false, error: r.error }); }
       } catch (err) {
         failed++; results.push({ name, ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -3093,8 +3119,9 @@ except Exception as e:
 
   app.delete('/api/library/:id', async (c) => {
     const { deleteLibraryDocument } = await import('../system/doc-library');
-    const r = await deleteLibraryDocument(c.req.param('id'));
-    return r.ok ? c.json({ ok: true }) : c.json({ ok: false, error: r.error }, 400);
+    const hard = c.req.query('hard') === '1' || c.req.query('hard') === 'true';
+    const r = await deleteLibraryDocument(c.req.param('id'), { hard });
+    return r.ok ? c.json({ ok: true, hard: r.data.hard }) : c.json({ ok: false, error: r.error }, 400);
   });
 
   app.post('/api/notebooks/:id/ask', async (c) => {

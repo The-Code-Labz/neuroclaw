@@ -352,7 +352,10 @@ const ACCEPTED_MIMES = new Set([
 ]);
 const ACCEPTED_EXTS = ['.pdf', '.docx', '.epub', '.html', '.htm', '.xhtml', '.txt', '.md', '.markdown'];
 
-function inferMime(name: string, declared?: string): string {
+/** Exported for the Library upload route, which calls it with NO `declared`
+ *  argument so the mime is derived purely from the extension — a client-supplied
+ *  file.type would otherwise be persisted as the stored object's Content-Type. */
+export function inferMime(name: string, declared?: string): string {
   if (declared && ACCEPTED_MIMES.has(declared)) return declared;
   const lower = name.toLowerCase();
   if (lower.endsWith('.pdf'))   return 'application/pdf';

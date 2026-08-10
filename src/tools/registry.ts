@@ -529,10 +529,10 @@ async function libSearch(args: { query: string; document_id?: string; max_result
   return r.ok ? { ok: true, matches: r.data, count: r.data.length } : { ok: false, error: r.error };
 }
 
-async function libDelete(args: { document_id: string }) {
+async function libDelete(args: { document_id: string; hard?: boolean }) {
   const { deleteLibraryDocument } = await import('../system/doc-library');
-  const r = await deleteLibraryDocument(args.document_id);
-  return r.ok ? { ok: true, deleted: true } : { ok: false, error: r.error };
+  const r = await deleteLibraryDocument(args.document_id, { hard: args.hard });
+  return r.ok ? { ok: true, deleted: true, hard: r.data.hard } : { ok: false, error: r.error };
 }
 
 async function libUpdate(args: { document_id: string; title?: string; tags?: string[] }) {
@@ -5523,7 +5523,7 @@ Requires ABACUS_API_KEY in .env.`,
     schema: S.librarySearchSchema, shape: S.librarySearchShape, gate: gateLibrary, handler: libSearch, core: true },
   { name: 'library_update', description: 'Update a Library document title and/or tags. Returns { ok, document }.',
     schema: S.libraryUpdateSchema, shape: S.libraryUpdateShape, gate: gateLibrary, handler: libUpdate },
-  { name: 'library_delete', description: 'Permanently delete a Library document and its stored raw file. Irreversible. Returns { ok, deleted }.',
+  { name: 'library_delete', description: 'Delete a Library document. Soft by default (recoverable — the raw file is kept); pass hard:true only on explicit operator instruction to permanently purge the row and the stored file. Returns { ok, deleted, hard }.',
     schema: S.libraryDeleteSchema, shape: S.libraryDeleteShape, gate: gateLibrary, handler: libDelete },
   { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled or force_async is true it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },

@@ -68,7 +68,13 @@ const Library = () => {
     try {
       const r = await fetch('/api/library/upload', { method: 'POST', credentials: 'same-origin', body: fd })
         .then(x => x.json().catch(() => ({ ok: false })));
-      flash(r.ok ? `Stored ${r.added} document(s)` : `Stored ${r.added || 0}, failed ${r.failed || 0}`, !!r.ok);
+      const dupes = (r.results || []).filter(x => x.deduped).length;
+      flash(
+        r.ok
+          ? `Stored ${r.added} document(s)${dupes ? ` (${dupes} already in library)` : ''}`
+          : `Stored ${r.added || 0}, failed ${r.failed || 0}`,
+        !!r.ok,
+      );
       await load();
     } catch (e) {
       flash(`Upload failed: ${e.message}`, false);
@@ -110,11 +116,17 @@ const Library = () => {
     setBusy('');
   };
 
-  const del = async (doc) => {
-    if (!window.confirm(`Permanently delete "${doc.title || doc.filename}" and its stored file? This cannot be undone.`)) return;
+  // Soft by default — the Library is a shared corpus with no per-row ACL, so an
+  // irreversible cross-principal delete is a real risk. Hard purge is opt-in.
+  const del = async (doc, hard = false) => {
+    const label = doc.title || doc.filename;
+    const prompt = hard
+      ? `PERMANENTLY purge "${label}" and its stored file? This cannot be undone.`
+      : `Remove "${label}" from the library? The stored file is kept and this can be undone.`;
+    if (!window.confirm(prompt)) return;
     setBusy(`del-${doc.id}`);
-    const r = await libRaw(`/api/library/${doc.id}`, 'DELETE');
-    flash(r.ok ? 'Deleted' : (r.error || 'delete failed'), !!r.ok);
+    const r = await libRaw(`/api/library/${doc.id}${hard ? '?hard=1' : ''}`, 'DELETE');
+    flash(r.ok ? (hard ? 'Purged' : 'Removed (recoverable)') : (r.error || 'delete failed'), !!r.ok);
     if (r.ok) { if (active?.id === doc.id) { setActive(null); setText(null); } await load(); }
     setBusy('');
   };
@@ -269,7 +281,9 @@ const Library = () => {
                 </div>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
                   <button className="nc-btn" onClick={() => openDoc(d)}>Read</button>
-                  <button className="nc-btn ghost" onClick={() => del(d)} disabled={busy === `del-${d.id}`}>Delete</button>
+                  <button className="nc-btn ghost" onClick={() => del(d)} disabled={busy === `del-${d.id}`}>Remove</button>
+                  <button className="nc-btn ghost" title="Permanently purge — cannot be undone"
+                          onClick={() => del(d, true)} disabled={busy === `del-${d.id}`}>Purge</button>
                 </div>
               </div>
               {d.parse_error && <div className="label-tiny mono muted">parse error: {d.parse_error}</div>}
