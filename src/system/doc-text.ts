@@ -18,9 +18,11 @@ import * as docStore from './doc-store';
 import { logHive } from './hive-mind';
 import { getNotebook, listNotebookSources, resolveNotebookId } from './doc-notebooks';
 import type { ChunkMetadata } from '../kb/kb-chunker';
-
-const DEFAULT_CHAR_LIMIT = 40000;
-const ABSOLUTE_CHAR_LIMIT = 80000;
+// Range constants + heading lookup live in doc-range.ts so the Library
+// (verbatim storage) and this notebook path cannot drift apart. Two private
+// copies of "how do I address a span of text" is the duplicate-definition
+// antipattern caught twice in the ACL/SSRF reviews.
+import { DEFAULT_CHAR_LIMIT, ABSOLUTE_CHAR_LIMIT, findSectionHeading } from './doc-range';
 
 export interface NotebookSourceTextRange {
   section?: string;
@@ -268,12 +270,4 @@ async function resolveMetadataSpan(
   } catch {
     return null;
   }
-}
-
-function findSectionHeading(fullText: string, section: string): number {
-  const want = section.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!want) return -1;
-  const re = new RegExp(`^#{0,6}\\s*${want}\\s*$`, 'im');
-  const m = re.exec(fullText);
-  return m ? m.index : -1;
 }

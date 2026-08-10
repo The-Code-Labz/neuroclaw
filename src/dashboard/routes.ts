@@ -2990,6 +2990,113 @@ except Exception as e:
     return c.json({ ok: failed === 0, added, failed, results });
   });
 
+  // ── Document Library: permanent verbatim storage (NOT RAG) ────────────────
+  // Uploads go straight to the bucket + DocuFlow. Deliberately does NOT route
+  // through registerAttachment(): attachments carry a 24h raw TTL, and a
+  // library document must outlive any session.
+
+  const LIB_SESSION = 'dashboard-library';
+
+  app.get('/api/library', async (c) => {
+    const { listLibraryDocuments } = await import('../system/doc-library');
+    const r = await listLibraryDocuments({
+      tag: c.req.query('tag') || undefined,
+      query: c.req.query('q') || undefined,
+      limit: Number(c.req.query('limit')) || undefined,
+    });
+    return r.ok ? c.json({ ok: true, documents: r.data }) : c.json({ ok: false, error: r.error }, 500);
+  });
+
+  app.get('/api/library/search', async (c) => {
+    const { searchLibraryText } = await import('../system/doc-library');
+    const r = await searchLibraryText({
+      query: c.req.query('q') || '',
+      document_id: c.req.query('document_id') || undefined,
+      max_results: Number(c.req.query('max_results')) || undefined,
+    });
+    return r.ok ? c.json({ ok: true, matches: r.data }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
+  app.post('/api/library/upload', async (c) => {
+    const ct = c.req.header('content-type') || '';
+    if (!ct.includes('multipart/form-data')) {
+      return c.json({ ok: false, error: 'expected multipart/form-data with one or more "file" fields' }, 400);
+    }
+    let form: FormData;
+    try { form = await c.req.formData(); } catch { return c.json({ ok: false, error: 'invalid form data' }, 400); }
+    const files = form.getAll('file').filter((f): f is File => f instanceof File);
+    if (files.length === 0) return c.json({ ok: false, error: 'no files provided' }, 400);
+    if (files.length > 25) return c.json({ ok: false, error: 'too many files in one request (max 25)' }, 400);
+
+    const rawTags = String(form.get('tags') ?? '').trim();
+    const tags = rawTags ? rawTags.split(',').map(s => s.trim()).filter(Boolean) : [];
+
+    const { addLibraryDocument } = await import('../system/doc-library');
+    let added = 0, failed = 0;
+    const results: Array<{ name: string; ok: boolean; id?: string; error?: string }> = [];
+    for (const file of files) {
+      const name = file.name || 'document';
+      try {
+        const buf = Buffer.from(await file.arrayBuffer());
+        const r = await addLibraryDocument({
+          buf, filename: name,
+          mime: file.type || 'application/octet-stream',
+          tags, sessionId: LIB_SESSION,
+        });
+        if (r.ok) { added++; results.push({ name, ok: true, id: r.data.id }); }
+        else      { failed++; results.push({ name, ok: false, error: r.error }); }
+      } catch (err) {
+        failed++; results.push({ name, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return c.json({ ok: failed === 0, added, failed, results });
+  });
+
+  app.post('/api/library/from-url', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const url = typeof b.url === 'string' ? b.url : '';
+    if (!url) return c.json({ ok: false, error: 'url is required' }, 400);
+    const { addLibraryDocumentFromUrl } = await import('../system/doc-library');
+    const r = await addLibraryDocumentFromUrl({
+      url,
+      title: typeof b.title === 'string' ? b.title : undefined,
+      tags: Array.isArray(b.tags) ? (b.tags as string[]) : undefined,
+      sessionId: LIB_SESSION,
+    });
+    return r.ok ? c.json({ ok: true, document: r.data }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
+  app.get('/api/library/:id/text', async (c) => {
+    const { getLibraryDocumentText } = await import('../system/doc-library');
+    const q = c.req.query();
+    const r = await getLibraryDocumentText(c.req.param('id'), {
+      section: q.section || undefined,
+      page_start: q.page_start ? Number(q.page_start) : undefined,
+      page_end: q.page_end ? Number(q.page_end) : undefined,
+      char_offset: q.char_offset ? Number(q.char_offset) : undefined,
+      char_limit: q.char_limit ? Number(q.char_limit) : undefined,
+    });
+    return r.ok ? c.json(r) : c.json(r, 404);
+  });
+
+  app.patch('/api/library/:id', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const { updateLibraryDocument } = await import('../system/doc-library');
+    const r = await updateLibraryDocument(c.req.param('id'), {
+      title: typeof b.title === 'string' ? b.title : undefined,
+      tags: Array.isArray(b.tags) ? (b.tags as string[]) : undefined,
+    });
+    return r.ok ? c.json({ ok: true, document: r.data }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
+  app.delete('/api/library/:id', async (c) => {
+    const { deleteLibraryDocument } = await import('../system/doc-library');
+    const r = await deleteLibraryDocument(c.req.param('id'));
+    return r.ok ? c.json({ ok: true }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
   app.post('/api/notebooks/:id/ask', async (c) => {
     let b: Record<string, unknown> = {};
     try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }

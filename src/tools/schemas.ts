@@ -773,6 +773,55 @@ export const notebookGetSourceTextShape = {
 };
 export const notebookGetSourceTextSchema = z.object(notebookGetSourceTextShape);
 
+// ── Document Library (verbatim storage; NOT RAG) ────────────────────────────
+// The Library stores raw documents permanently and returns their literal text.
+// Notebooks chunk + embed + vector-search. Different systems, different tables.
+
+export const libraryAddShape = {
+  url: z.string().optional().describe('Public https URL of a document to store. Provide either url or attachment_id.'),
+  attachment_id: z.string().optional().describe('An uploaded attachment_id to move into the permanent library.'),
+  title: z.string().optional().describe('Human-readable title. Defaults to the parsed document title or filename.'),
+  tags: z.array(z.string()).optional().describe('Optional tags for organizing and filtering the library.'),
+};
+export const libraryAddSchema = z.object(libraryAddShape);
+
+export const libraryListShape = {
+  tag: z.string().optional().describe('Only return documents carrying this tag.'),
+  query: z.string().optional().describe('Filter by title/filename substring.'),
+  limit: z.number().int().min(1).max(500).optional().describe('Max documents to return (default 100).'),
+};
+export const libraryListSchema = z.object(libraryListShape);
+
+export const libraryGetTextShape = {
+  document_id: z.string().describe('The library document id (from library_list).'),
+  section: z.string().optional().describe('Exact markdown heading to retrieve, e.g. "Chapter 7". Returns that section only.'),
+  page_start: z.number().int().min(1).optional().describe('First page to retrieve (inclusive). Only works when the document carries page markers.'),
+  page_end: z.number().int().min(1).optional().describe('Last page to retrieve (inclusive).'),
+  char_offset: z.number().int().min(0).optional().describe('Character offset to start from. Use next_cursor from a previous call to paginate.'),
+  char_limit: z.number().int().min(1).max(80000).optional().describe('Maximum characters to return (default 40000, hard ceiling 80000).'),
+};
+export const libraryGetTextSchema = z.object(libraryGetTextShape);
+
+export const librarySearchShape = {
+  query: z.string().describe('Literal text to find. This is substring/keyword search, NOT semantic search.'),
+  document_id: z.string().optional().describe('Restrict the search to one document.'),
+  max_results: z.number().int().min(1).max(100).optional().describe('Max matches to return (default 20).'),
+  context_chars: z.number().int().min(0).max(2000).optional().describe('Characters of surrounding context per match (default 300).'),
+};
+export const librarySearchSchema = z.object(librarySearchShape);
+
+export const libraryDeleteShape = {
+  document_id: z.string().describe('The library document id to permanently delete (removes the raw file too).'),
+};
+export const libraryDeleteSchema = z.object(libraryDeleteShape);
+
+export const libraryUpdateShape = {
+  document_id: z.string().describe('The library document id to update.'),
+  title: z.string().optional().describe('New title.'),
+  tags: z.array(z.string()).optional().describe('Replacement tag list.'),
+};
+export const libraryUpdateSchema = z.object(libraryUpdateShape);
+
 // Async ingestion status poll (spec: notebook-rag-v2 §4.4). Only meaningful when
 // notebook_add_source ran in async mode (returned a job_id).
 export const notebookIngestStatusShape = {

@@ -82,6 +82,7 @@ import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
 import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
 import { docNotebooksEnabled } from '../system/doc-notebooks';
+import { docArchiveEnabled } from '../system/doc-store';
 import { listNotes, getNote, getNoteByTitle, createNote, appendNote } from '../system/notes-store';
 import { runLoopTask } from '../system/loop-runner';
 import { mediaEnabled, listMedia as listMediaStore, registerMediaFromUrl, registerMediaFromBase64 } from '../system/media-store';
@@ -268,6 +269,15 @@ function gateNotebooks(_ctx: ToolContext): GateResult {
   return docNotebooksEnabled()
     ? ALLOW
     : { allowed: false, reason: 'notebooks disabled (DOC_NOTEBOOKS_ENABLED=false)' };
+}
+
+// Document Library — verbatim permanent storage. Gated on the doc archive
+// (Supabase bucket), NOT on notebooks: the Library is a storage layer and must
+// work with RAG entirely switched off.
+function gateLibrary(_ctx: ToolContext): GateResult {
+  return docArchiveEnabled()
+    ? ALLOW
+    : { allowed: false, reason: 'document library disabled (DOC_ARCHIVE_ENABLED=false or Supabase storage not configured)' };
 }
 
 // Media gallery — gated on R2 object-storage creds being present.
@@ -458,6 +468,79 @@ async function nbGetSourceText(
   const { getNotebookSourceText } = await import('../system/doc-text');
   return getNotebookSourceText(args, ctx);
 }
+// ── Document Library handlers (verbatim storage; no RAG involvement) ────────
+
+async function libAdd(
+  args: { url?: string; attachment_id?: string; title?: string; tags?: string[] },
+  ctx: ToolContext,
+) {
+  const lib = await import('../system/doc-library');
+  if (args.url) {
+    const r = await lib.addLibraryDocumentFromUrl({
+      url: args.url,
+      title: args.title,
+      tags: args.tags,
+      sessionId: ctx.sessionId ?? null,
+    });
+    return r.ok ? { ok: true, document: r.data } : { ok: false, error: r.error };
+  }
+  if (args.attachment_id) {
+    const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
+    const rec = getAttachment(args.attachment_id);
+    if (!rec) return { ok: false, error: `no attachment "${args.attachment_id}" — it may have expired` };
+    const authz = authorizeAttachmentAccess(rec, ctx.sessionId);
+    if (!authz.ok) return authz;
+    if (!rec.base64?.length) return { ok: false, error: 'attachment has no raw bytes available to store' };
+    const r = await lib.addLibraryDocument({
+      buf: Buffer.from(rec.base64, 'base64'),
+      filename: rec.name,
+      mime: rec.mime,
+      title: args.title,
+      tags: args.tags,
+      sessionId: ctx.sessionId ?? null,
+    });
+    return r.ok ? { ok: true, document: r.data } : { ok: false, error: r.error };
+  }
+  return { ok: false, error: 'provide either url or attachment_id' };
+}
+
+async function libList(args: { tag?: string; query?: string; limit?: number }) {
+  const { listLibraryDocuments } = await import('../system/doc-library');
+  const r = await listLibraryDocuments(args);
+  return r.ok ? { ok: true, documents: r.data, count: r.data.length } : { ok: false, error: r.error };
+}
+
+async function libGetText(args: {
+  document_id: string;
+  section?: string;
+  page_start?: number;
+  page_end?: number;
+  char_offset?: number;
+  char_limit?: number;
+}) {
+  const { getLibraryDocumentText } = await import('../system/doc-library');
+  const { document_id, ...range } = args;
+  return getLibraryDocumentText(document_id, range);
+}
+
+async function libSearch(args: { query: string; document_id?: string; max_results?: number; context_chars?: number }) {
+  const { searchLibraryText } = await import('../system/doc-library');
+  const r = await searchLibraryText(args);
+  return r.ok ? { ok: true, matches: r.data, count: r.data.length } : { ok: false, error: r.error };
+}
+
+async function libDelete(args: { document_id: string }) {
+  const { deleteLibraryDocument } = await import('../system/doc-library');
+  const r = await deleteLibraryDocument(args.document_id);
+  return r.ok ? { ok: true, deleted: true } : { ok: false, error: r.error };
+}
+
+async function libUpdate(args: { document_id: string; title?: string; tags?: string[] }) {
+  const { updateLibraryDocument } = await import('../system/doc-library');
+  const r = await updateLibraryDocument(args.document_id, { title: args.title, tags: args.tags });
+  return r.ok ? { ok: true, document: r.data } : { ok: false, error: r.error };
+}
+
 async function nbGarbageCollect(_args: unknown, _ctx: ToolContext) {
   const { garbageCollectNotebookChunks } = await import('../system/doc-notebooks');
   const r = await garbageCollectNotebookChunks();
@@ -5425,11 +5508,28 @@ Requires ABACUS_API_KEY in .env.`,
   { name: 'notebook_delete', description: 'Permanently delete a notebook and its source list. Any attachment that is no longer referenced by another notebook will also have its indexed chunks removed. Returns { ok, notebook_id }.',
     schema: S.notebookDeleteSchema, shape: S.notebookDeleteShape, gate: gateNotebooks, handler: nbDelete },
   { name: 'notebook_status', description: 'Show the active notebook for this conversation. Returns { ok, active }.', schema: S.notebookStatusSchema, shape: S.notebookStatusShape, gate: gateNotebooks, handler: nbStatus },
+
+  // ── Document Library: permanent verbatim storage. NOT RAG. ────────────────
+  // Use these when you need EXACTLY what a document says (quoting a textbook,
+  // citing a contract, homework off a source). Use notebook_ask instead when
+  // you want a synthesized answer across many documents.
+  { name: 'library_add', description: 'Store a document PERMANENTLY in the Library from a URL or an uploaded attachment_id. The raw file is kept in Supabase storage and its full text is parsed via DocuFlow. Unlike notebooks, nothing is chunked or embedded, and the document never expires. Returns { ok, document }.',
+    schema: S.libraryAddSchema, shape: S.libraryAddShape, gate: gateLibrary, handler: libAdd, core: true },
+  { name: 'library_list', description: 'List documents stored in the Library (permanent document storage). Returns { ok, documents, count } with id, title, filename, size, tags and char_count for each. Use the id with library_get_text.',
+    schema: S.libraryListSchema, shape: S.libraryListShape, gate: gateLibrary, handler: libList, core: true },
+  { name: 'library_get_text', description: 'Read VERBATIM text from a stored Library document — the literal words, not a summary. Use this when 100% accuracy matters (quoting, homework, citations). Always ranged: pass section ("Chapter 7"), page_start/page_end, or char_offset/char_limit. Text is served from the cached parse, or re-parsed from the raw file if needed — both are exact. Returns { ok, text, source, range, truncated, next_cursor, total_chars }. For a synthesized cross-document answer use notebook_ask instead.',
+    schema: S.libraryGetTextSchema, shape: S.libraryGetTextShape, gate: gateLibrary, handler: libGetText, core: true },
+  { name: 'library_search', description: 'Find literal text across stored Library documents (keyword/substring search, NOT semantic). Returns match locations with surrounding context so you can then pull the exact span with library_get_text. Returns { ok, matches, count }.',
+    schema: S.librarySearchSchema, shape: S.librarySearchShape, gate: gateLibrary, handler: libSearch, core: true },
+  { name: 'library_update', description: 'Update a Library document title and/or tags. Returns { ok, document }.',
+    schema: S.libraryUpdateSchema, shape: S.libraryUpdateShape, gate: gateLibrary, handler: libUpdate },
+  { name: 'library_delete', description: 'Permanently delete a Library document and its stored raw file. Irreversible. Returns { ok, deleted }.',
+    schema: S.libraryDeleteSchema, shape: S.libraryDeleteShape, gate: gateLibrary, handler: libDelete },
   { name: 'notebook_add_source', description: 'Add a source to a notebook — an uploaded attachment_id OR an https document URL (PDF/DOCX/HTML/MD/TXT). It is parsed + embedded once. Sync mode returns { ok, source, embedded }; when async ingestion is enabled or force_async is true it returns { ok, job_id, status:"pending" } — poll notebook_ingest_status.', schema: S.notebookAddSourceSchema, shape: S.notebookAddSourceShape, gate: gateNotebooks, handler: nbAddSource },
   { name: 'notebook_source_list', description: 'List the sources in a notebook. Returns { ok, sources }.', schema: S.notebookSourceListSchema, shape: S.notebookSourceListShape, gate: gateNotebooks, handler: nbSourceList },
   { name: 'notebook_delete_source', description: 'Remove a source from a notebook. If the attachment is no longer referenced by any notebook, its indexed chunks are also deleted. Returns { ok, notebook_id, attachment_id }.', schema: S.notebookDeleteSourceSchema, shape: S.notebookDeleteSourceShape, gate: gateNotebooks, handler: nbDeleteSource },
   { name: 'notebook_ask', description: 'Ask a question answered with RAG across ALL documents in a notebook, with citations. Returns { ok, answer, citations, retrieved_chunks }.', schema: S.notebookAskSchema, shape: S.notebookAskShape, gate: gateNotebooks, handler: nbAsk },
-  { name: 'notebook_get_source_text', description: 'Retrieve verbatim text from a single notebook source. Tries the pre-parsed markdown first (fast, fidelity: parsed), otherwise re-parses the raw document (slower, fidelity: exact). Always ranged — provide section/page or char_offset/char_limit. Returns { ok, text, tier, fidelity, range, truncated, total_chars }.', schema: S.notebookGetSourceTextSchema, shape: S.notebookGetSourceTextShape, gate: gateNotebooks, handler: nbGetSourceText },
+  { name: 'notebook_get_source_text', description: 'Retrieve verbatim text from a document that is already a source in a notebook. PREFER library_get_text for verbatim reading — the Library is the permanent storage layer and does not require a notebook to exist. Use this tool only when the document is a notebook source and you want it in that context. Always ranged — provide section/page or char_offset/char_limit. Returns { ok, text, tier, fidelity, range, truncated, total_chars }.', schema: S.notebookGetSourceTextSchema, shape: S.notebookGetSourceTextShape, gate: gateNotebooks, handler: nbGetSourceText },
   { name: 'notebook_garbage_collect', description: 'Remove doc_chunks rows that are not referenced by any notebook source. Useful for cleaning up leftovers from source removals or failed ingests. Returns { ok, scanned, deleted, errors, attachment_ids }.', schema: S.notebookGarbageCollectSchema, shape: S.notebookGarbageCollectShape, gate: gateNotebooks, handler: nbGarbageCollect },
   { name: 'notebook_ingest_status', description: 'Poll the status of an async notebook_add_source ingestion job (only when async ingestion is enabled). Returns { ok, job } with status/progress/error/attachment_id.', schema: S.notebookIngestStatusSchema, shape: S.notebookIngestStatusShape, gate: gateNotebooks, handler: nbIngestStatus },
   // Eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul)

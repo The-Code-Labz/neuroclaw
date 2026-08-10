@@ -117,6 +117,7 @@ const PAGES = {
   studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · NeuroLab · Terminal · Neuro Room · Gallery
   // ── MIND ──
   memory:      { label: 'Memory',          cmp: lazyPage(() => import('./page-memory-hub.jsx'),   'MemoryHub')   }, // Memory · Vault · Dream
+  library:     { label: 'Library',         cmp: lazyPage(() => import('./page-library.jsx'),      'Library')     }, // Permanent verbatim doc storage. NOT rag — that's Memory › Notebooks.
   notes:       { label: 'Notes',           cmp: lazyPage(() => import('./page-notes.jsx'),        'Notes')       }, // Shared notepad — agents write markdown, user reads/copies
   // ── SYSTEM ──
   connect:     { label: 'Connect',         cmp: lazyPage(() => import('./page-connect-hub.jsx'),  'ConnectHub')  }, // Providers · MCP · Skills · Channels · Composio
