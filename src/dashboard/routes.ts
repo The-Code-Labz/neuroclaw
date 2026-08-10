@@ -2990,6 +2990,155 @@ except Exception as e:
     return c.json({ ok: failed === 0, added, failed, results });
   });
 
+  // ── Document Library: permanent verbatim storage (NOT RAG) ────────────────
+  // Uploads go straight to the bucket + DocuFlow. Deliberately does NOT route
+  // through registerAttachment(): attachments carry a 24h raw TTL, and a
+  // library document must outlive any session.
+
+  const LIB_SESSION = 'dashboard-library';
+
+  app.get('/api/library', async (c) => {
+    const { listLibraryDocuments } = await import('../system/doc-library');
+    const r = await listLibraryDocuments({
+      tag: c.req.query('tag') || undefined,
+      query: c.req.query('q') || undefined,
+      limit: Number(c.req.query('limit')) || undefined,
+    });
+    return r.ok ? c.json({ ok: true, documents: r.data }) : c.json({ ok: false, error: r.error }, 500);
+  });
+
+  app.get('/api/library/search', async (c) => {
+    const { searchLibraryText } = await import('../system/doc-library');
+    const r = await searchLibraryText({
+      query: c.req.query('q') || '',
+      document_id: c.req.query('document_id') || undefined,
+      max_results: Number(c.req.query('max_results')) || undefined,
+    });
+    return r.ok ? c.json({ ok: true, matches: r.data }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
+  app.post('/api/library/upload', async (c) => {
+    const ct = c.req.header('content-type') || '';
+    if (!ct.includes('multipart/form-data')) {
+      return c.json({ ok: false, error: 'expected multipart/form-data with one or more "file" fields' }, 400);
+    }
+
+    const PER_FILE_MAX = 50 * 1024 * 1024;      // matches doc-store MAX_BYTES
+    const PER_REQUEST_MAX = 100 * 1024 * 1024;  // whole-request ceiling
+
+    // MUST run before formData(): undici buffers the ENTIRE multipart body in
+    // memory (no disk spooling), so every later check is already too late — a
+    // 5 GB POST would OOM the dashboard before the first byte is inspected.
+    // There is no bodyLimit middleware on this app. A spoofed content-length
+    // desyncs the body framing and undici rejects it, so this fails closed.
+    const declaredLen = Number(c.req.header('content-length') || 0);
+    if (declaredLen > PER_REQUEST_MAX) {
+      return c.json({ ok: false, error: `request too large (max ${PER_REQUEST_MAX / 1024 / 1024} MB)` }, 413);
+    }
+
+    let form: FormData;
+    try { form = await c.req.formData(); } catch { return c.json({ ok: false, error: 'invalid form data' }, 400); }
+    const files = form.getAll('file').filter((f): f is File => f instanceof File);
+    if (files.length === 0) return c.json({ ok: false, error: 'no files provided' }, 400);
+    if (files.length > 25) return c.json({ ok: false, error: 'too many files in one request (max 25)' }, 400);
+
+    const rawTags = String(form.get('tags') ?? '').trim();
+    const tags = rawTags ? rawTags.split(',').map(s => s.trim()).filter(Boolean) : [];
+
+    // Bypassing registerAttachment() (to avoid its 24h raw TTL) also bypassed its
+    // extension allowlist and size cap. Reinstate both here, or this route is a
+    // durable arbitrary-file drop.
+    //
+    // Scope note: these checks run AFTER formData() has already buffered the body,
+    // so they bound the SECOND copy (arrayBuffer) — roughly halving peak memory —
+    // not the first. The content-length gate above is what bounds the first.
+    const { isAcceptedAttachmentName, inferMime } = await import('../system/attachment-registry');
+
+    const declaredTotal = files.reduce((n, f) => n + (f.size || 0), 0);
+    if (declaredTotal > PER_REQUEST_MAX) {
+      return c.json({ ok: false, error: `request too large (${Math.round(declaredTotal / 1024 / 1024)} MB, max ${PER_REQUEST_MAX / 1024 / 1024} MB)` }, 413);
+    }
+
+    const { addLibraryDocument } = await import('../system/doc-library');
+    let added = 0, failed = 0;
+    const results: Array<{ name: string; ok: boolean; id?: string; deduped?: boolean; error?: string }> = [];
+    let consumed = 0;
+    for (const file of files) {
+      const name = file.name || 'document';
+      try {
+        if (!isAcceptedAttachmentName(name)) {
+          failed++; results.push({ name, ok: false, error: 'unsupported file type' }); continue;
+        }
+        if ((file.size || 0) > PER_FILE_MAX) {
+          failed++; results.push({ name, ok: false, error: `too large (max ${PER_FILE_MAX / 1024 / 1024} MB)` }); continue;
+        }
+        consumed += file.size || 0;
+        if (consumed > PER_REQUEST_MAX) {
+          failed++; results.push({ name, ok: false, error: 'request byte budget exhausted' }); continue;
+        }
+        const buf = Buffer.from(await file.arrayBuffer());
+        const r = await addLibraryDocument({
+          buf, filename: name,
+          // Derive from the extension, never trust client-supplied file.type:
+          // it is persisted and becomes the stored object's Content-Type.
+          mime: inferMime(name),
+          tags, sessionId: LIB_SESSION,
+        });
+        if (r.ok) { added++; results.push({ name, ok: true, id: r.data.id, deduped: r.deduped }); }
+        else      { failed++; results.push({ name, ok: false, error: r.error }); }
+      } catch (err) {
+        failed++; results.push({ name, ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return c.json({ ok: failed === 0, added, failed, results });
+  });
+
+  app.post('/api/library/from-url', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const url = typeof b.url === 'string' ? b.url : '';
+    if (!url) return c.json({ ok: false, error: 'url is required' }, 400);
+    const { addLibraryDocumentFromUrl } = await import('../system/doc-library');
+    const r = await addLibraryDocumentFromUrl({
+      url,
+      title: typeof b.title === 'string' ? b.title : undefined,
+      tags: Array.isArray(b.tags) ? (b.tags as string[]) : undefined,
+      sessionId: LIB_SESSION,
+    });
+    return r.ok ? c.json({ ok: true, document: r.data }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
+  app.get('/api/library/:id/text', async (c) => {
+    const { getLibraryDocumentText } = await import('../system/doc-library');
+    const q = c.req.query();
+    const r = await getLibraryDocumentText(c.req.param('id'), {
+      section: q.section || undefined,
+      page_start: q.page_start ? Number(q.page_start) : undefined,
+      page_end: q.page_end ? Number(q.page_end) : undefined,
+      char_offset: q.char_offset ? Number(q.char_offset) : undefined,
+      char_limit: q.char_limit ? Number(q.char_limit) : undefined,
+    });
+    return r.ok ? c.json(r) : c.json(r, 404);
+  });
+
+  app.patch('/api/library/:id', async (c) => {
+    let b: Record<string, unknown> = {};
+    try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
+    const { updateLibraryDocument } = await import('../system/doc-library');
+    const r = await updateLibraryDocument(c.req.param('id'), {
+      title: typeof b.title === 'string' ? b.title : undefined,
+      tags: Array.isArray(b.tags) ? (b.tags as string[]) : undefined,
+    });
+    return r.ok ? c.json({ ok: true, document: r.data }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
+  app.delete('/api/library/:id', async (c) => {
+    const { deleteLibraryDocument } = await import('../system/doc-library');
+    const hard = c.req.query('hard') === '1' || c.req.query('hard') === 'true';
+    const r = await deleteLibraryDocument(c.req.param('id'), { hard });
+    return r.ok ? c.json({ ok: true, hard: r.data.hard }) : c.json({ ok: false, error: r.error }, 400);
+  });
+
   app.post('/api/notebooks/:id/ask', async (c) => {
     let b: Record<string, unknown> = {};
     try { b = await c.req.json(); } catch { return c.json({ ok: false, error: 'invalid body' }, 400); }
