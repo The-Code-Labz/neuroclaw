@@ -55,29 +55,6 @@ services:
     ports:
       - "127.0.0.1:7101:7101"
 
-  notebooklm:
-    <<: *base
-    container_name: pa-notebooklm
-    environment:
-      HOST: 0.0.0.0
-      AGENT_MODULE: notebooklm.agent
-      PORT: 7103
-      # Invoked as `python3 -m notebooklm.notebooklm_cli` (see agent.py) —
-      # the venv's bin/notebooklm wrapper has a host-only shebang path that
-      # doesn't resolve in-container, so we point PYTHONPATH at its
-      # site-packages instead and skip the wrapper script entirely.
-      NOTEBOOKLM_SITE_PACKAGES: /opt/notebooklm/lib/python3.12/site-packages
-      NOTEBOOKLM_CWD: /tmp
-    ports:
-      - "127.0.0.1:7103:7103"
-    volumes:
-      # Host install of the notebooklm CLI (read-only) — keeps a single source
-      # of truth for the binary + its venv.
-      - /root/.notebooklm-venv:/opt/notebooklm:ro
-      # Persistent CLI state (auth/cookies/context). Mounted rw so the agent
-      # can refresh tokens.
-      - /root/.notebooklm:/root/.notebooklm
-
   crawl4ai:
     container_name: pa-crawl4ai
     build:
@@ -140,6 +117,10 @@ services:
       # AI Cookie Sync extension writes the live chatgpt.com session here;
       # chatgpt_load_storage_state reads it (mirrors grok-web's ~/.grok mount).
       - ~/.chatgpt:/root/.chatgpt:ro
+      # Studio's stageImageToTemp() writes source images to host /tmp before
+      # handing gpt_image_edit an image_path — without this mount the
+      # container can't see the file (same bug fixed for grok-image-agent).
+      - /tmp:/tmp:ro
     shm_size: "1gb"
 
   grok-image-agent:
@@ -155,6 +136,7 @@ services:
     volumes:
       - grok-image-agent-outputs:/data/outputs
       - ~/.hermes:/root/.hermes:ro
+      - /tmp:/tmp:ro
 
   gemini-web-agent:
     container_name: pa-gemini-web-agent

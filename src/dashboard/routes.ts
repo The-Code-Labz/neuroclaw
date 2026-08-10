@@ -1733,6 +1733,7 @@ export function registerApiRoutes(app: Hono<any>): void {
       case 'higgsfield_image':
         return config.higgsfield.enabled;
       case 'gpt_image_generate':
+      case 'gpt_image_edit':
         return mcpServers.some(s => s.name === 'gpt_image' && s.enabled);
       case 'gemini_image_generate':
       case 'gemini_web_generate_image':
@@ -2217,6 +2218,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, models: ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-quality-edit', 'qwen-image-2-edit', 'qwen-image-2-pro-edit', 'wan-2-7-pro-edit', 'flux-2-max-edit', 'gpt-image-2-edit', 'gpt-image-1-5-edit', 'nano-banana-2-edit', 'nano-banana-pro-edit', 'nano-banana-2-lite-edit', 'luma-uni-1-edit', 'luma-uni-1-max-edit', 'seedream-v5-lite-edit', 'seedream-v5-pro-edit', 'seedream-v4-edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
     { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
+    // Real image-conditioned edit via the logged-in ChatGPT browser session
+    // (uploads actual image bytes, unlike Grok's vision-describe-then-regenerate
+    // roundtrip — see gpt_image_edit tool). Was never added to this manifest,
+    // so it was reachable by agents but invisible in Studio. 2026-08-09.
+    { id: 'gpt_image_edit', label: 'ChatGPT · GPT Image (session)', tier: 2, models: ['gpt-image-edit'], requiresSession: true, note: 'Requires a provisioned ChatGPT web session.' },
   ];
   const STUDIO_EDIT_PROVIDER_IDS = new Set(STUDIO_EDIT_PROVIDERS.map(p => p.id));
 
@@ -2373,6 +2379,9 @@ export function registerApiRoutes(app: Hono<any>): void {
         if (!secondImage) throw new Error('grok compose requires a second image (second_image).');
         const p2 = await stageImageToTemp(secondImage); tempFiles.push(p2);
         toolArgs = { image_paths: [p1, p2], prompt };
+      } else if (provider === 'gpt_image_edit') {
+        const p = await stageImageToTemp(inputImage); tempFiles.push(p);
+        toolArgs = { image_path: p, prompt };
       } else {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model };
       }
