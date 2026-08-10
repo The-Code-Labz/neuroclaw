@@ -115,8 +115,16 @@ export async function addLibraryDocument(input: AddLibraryInput): Promise<Result
     if (existing) {
       // Re-adding bytes that were soft-deleted resurrects the document rather
       // than failing on the UNIQUE(content_hash) index.
-      if ((existing as LibraryDocument & { deleted_at?: string | null }).deleted_at) {
+      //
+      // Recording a real property of this design (Nightwing gate): soft-delete
+      // is a RECOVERABILITY primitive, not a RETRACTION one. If a document was
+      // deleted because it should never have been stored, re-ingesting the same
+      // bytes silently restores it. Correct for a shared corpus; wrong the day
+      // someone treats delete as "make this go away".
+      const row = existing as LibraryDocument & { deleted_at?: string | null };
+      if (row.deleted_at) {
         await restoreLibraryDocument(existing.id);
+        row.deleted_at = null; // don't hand back a stale tombstone
       }
       return { ok: true, data: existing, deduped: true };
     }

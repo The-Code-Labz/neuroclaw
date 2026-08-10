@@ -3022,6 +3022,20 @@ except Exception as e:
     if (!ct.includes('multipart/form-data')) {
       return c.json({ ok: false, error: 'expected multipart/form-data with one or more "file" fields' }, 400);
     }
+
+    const PER_FILE_MAX = 50 * 1024 * 1024;      // matches doc-store MAX_BYTES
+    const PER_REQUEST_MAX = 100 * 1024 * 1024;  // whole-request ceiling
+
+    // MUST run before formData(): undici buffers the ENTIRE multipart body in
+    // memory (no disk spooling), so every later check is already too late — a
+    // 5 GB POST would OOM the dashboard before the first byte is inspected.
+    // There is no bodyLimit middleware on this app. A spoofed content-length
+    // desyncs the body framing and undici rejects it, so this fails closed.
+    const declaredLen = Number(c.req.header('content-length') || 0);
+    if (declaredLen > PER_REQUEST_MAX) {
+      return c.json({ ok: false, error: `request too large (max ${PER_REQUEST_MAX / 1024 / 1024} MB)` }, 413);
+    }
+
     let form: FormData;
     try { form = await c.req.formData(); } catch { return c.json({ ok: false, error: 'invalid form data' }, 400); }
     const files = form.getAll('file').filter((f): f is File => f instanceof File);
@@ -3033,11 +3047,12 @@ except Exception as e:
 
     // Bypassing registerAttachment() (to avoid its 24h raw TTL) also bypassed its
     // extension allowlist and size cap. Reinstate both here, or this route is a
-    // durable arbitrary-file drop. Budget is checked BEFORE arrayBuffer() so a
-    // 25-file multipart POST cannot OOM us on the way to the size check.
+    // durable arbitrary-file drop.
+    //
+    // Scope note: these checks run AFTER formData() has already buffered the body,
+    // so they bound the SECOND copy (arrayBuffer) — roughly halving peak memory —
+    // not the first. The content-length gate above is what bounds the first.
     const { isAcceptedAttachmentName, inferMime } = await import('../system/attachment-registry');
-    const PER_FILE_MAX = 50 * 1024 * 1024;      // matches doc-store MAX_BYTES
-    const PER_REQUEST_MAX = 100 * 1024 * 1024;  // whole-request ceiling
 
     const declaredTotal = files.reduce((n, f) => n + (f.size || 0), 0);
     if (declaredTotal > PER_REQUEST_MAX) {
