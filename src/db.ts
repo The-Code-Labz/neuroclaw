@@ -500,7 +500,7 @@ function initSchema(database: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS job_queue (
       id            TEXT PRIMARY KEY,
-      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task', 'tts_synthesize', 'memory_extract', 'embedding_generate', 'workflow_run', 'dream_cycle', 'maintenance')),
+      type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task', 'tts_synthesize', 'memory_extract', 'embedding_generate', 'workflow_run', 'dream_cycle', 'maintenance', 'memory_write_retry')),
       payload       TEXT NOT NULL,
       status        TEXT NOT NULL DEFAULT 'pending'
                     CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
@@ -1845,6 +1845,56 @@ function runMigrations(database: Database.Database): void {
     }
   } catch (err) {
     logger.warn('job_queue first_claimed_at migration failed', { err: String(err) });
+  }
+
+  // memory_write_retry: the memory dead-letter queue. The type CHECK is a SQL
+  // constraint, so adding the value to the TypeScript JobType union alone leaves
+  // every enqueue throwing "CHECK constraint failed" — which the DLQ's own
+  // try/catch would swallow, silently degrading back to dropping memories.
+  // Runs LAST so it also repairs a table rebuilt by the older migration above
+  // (which recreates with the pre-DLQ type list).
+  try {
+    const row = database.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='job_queue'",
+    ).get() as { sql: string } | undefined;
+    if (row && !row.sql.includes('memory_write_retry')) {
+      // Copy forward only the columns this DB actually has — earlier migrations
+      // add columns at different points, so a fixed list would drop data.
+      const cols = (database.prepare(
+        "SELECT name FROM pragma_table_info('job_queue')",
+      ).all() as { name: string }[]).map((c) => c.name);
+      const carried = ['id', 'type', 'payload', 'status', 'attempts', 'max_attempts', 'priority',
+        'run_after', 'created_at', 'claimed_at', 'first_claimed_at', 'completed_at', 'result', 'error']
+        .filter((c) => cols.includes(c));
+      const list = carried.join(', ');
+      database.exec(`
+        ALTER TABLE job_queue RENAME TO job_queue_old_dlq;
+        CREATE TABLE job_queue (
+          id            TEXT PRIMARY KEY,
+          type          TEXT NOT NULL CHECK(type IN ('background_agent', 'cron_run', 'agent_task', 'tts_synthesize', 'memory_extract', 'embedding_generate', 'workflow_run', 'dream_cycle', 'maintenance', 'memory_write_retry')),
+          payload       TEXT NOT NULL,
+          status        TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(status IN ('pending', 'claimed', 'done', 'failed')),
+          attempts      INTEGER NOT NULL DEFAULT 0,
+          max_attempts  INTEGER NOT NULL DEFAULT 3,
+          priority      INTEGER NOT NULL DEFAULT 5,
+          run_after     TEXT,
+          created_at    TEXT NOT NULL,
+          claimed_at    TEXT,
+          first_claimed_at TEXT,
+          completed_at  TEXT,
+          result        TEXT,
+          error         TEXT
+        );
+        INSERT INTO job_queue (${list}) SELECT ${list} FROM job_queue_old_dlq;
+        DROP TABLE job_queue_old_dlq;
+        CREATE INDEX IF NOT EXISTS idx_job_queue_poll
+          ON job_queue(status, priority DESC, created_at ASC);
+      `);
+      logger.info('job_queue migration: added memory_write_retry to type CHECK');
+    }
+  } catch (err) {
+    logger.warn('job_queue memory_write_retry migration failed', { err: String(err) });
   }
 
   // Tasks: add failure_count + last_error columns and extend status CHECK to include 'failed'.
