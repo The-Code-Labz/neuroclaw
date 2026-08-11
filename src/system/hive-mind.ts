@@ -53,6 +53,7 @@ export type HiveAction =
   | 'claude_cli_throttled'
   | 'memory_extracted'
   | 'memory_skipped'
+  | 'memory_write_dropped'
   | 'memory_capped'
   | 'memory_graph_attached'
   | 'memory_provider_fallback'

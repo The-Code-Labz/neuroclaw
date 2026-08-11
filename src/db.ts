@@ -5377,7 +5377,8 @@ export function pruneAudioCache(maxAgeDays = 30, minHits = 1): number {
 export type JobType =
   | 'background_agent' | 'cron_run' | 'agent_task'
   | 'tts_synthesize' | 'memory_extract' | 'embedding_generate'
-  | 'workflow_run' | 'dream_cycle' | 'maintenance';
+  | 'workflow_run' | 'dream_cycle' | 'maintenance'
+  | 'memory_write_retry';
 
 export interface JobRow {
   id:           string;
@@ -5452,6 +5453,27 @@ export interface MemoryExtractPayload {
   context_hint?: string;
 }
 
+/**
+ * Dead-letter payload for a memory whose *store write* failed (backend down).
+ * The LLM extraction already succeeded, so we carry the finished memory rather
+ * than the raw exchange — a replay must never re-run (or re-bill) the extractor.
+ *
+ * Sized deliberately small: the source `user_text`/`assistant_text` are dropped,
+ * so a multi-hour backend outage can queue thousands of these without bloating
+ * the local job DB.
+ */
+export interface MemoryWriteRetryPayload {
+  /** Serialized ExtractedMemory (type/title/summary/tags/importance/entities/rels). */
+  extracted:   Record<string, unknown>;
+  agent_id?:   string | null;
+  session_id?: string | null;
+  source?:     string;
+  /** 1-based index into the backoff schedule; also the give-up counter. */
+  attempt:     number;
+  /** ISO timestamp of the ORIGINAL write failure — preserves true memory age. */
+  firstFailedAt: string;
+}
+
 export interface EmbeddingGeneratePayload {
   /** Memory path (existing behavior). Required when target is 'memory'/absent. */
   memoryIndexId?: string;
@@ -5482,6 +5504,7 @@ export type JobPayload =
   | AgentTaskPayload
   | TtsPayload
   | MemoryExtractPayload
+  | MemoryWriteRetryPayload
   | EmbeddingGeneratePayload
   | WorkflowRunPayload
   | DreamCyclePayload

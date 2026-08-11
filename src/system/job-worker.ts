@@ -6,7 +6,7 @@ import {
   createSession, getAgentById,
   getCachedAudio, saveAudioCache, buildAudioCacheKey,
   type BackgroundAgentPayload, type CronRunPayload, type AgentTaskPayload,
-  type TtsPayload, type MemoryExtractPayload, type EmbeddingGeneratePayload,
+  type TtsPayload, type MemoryExtractPayload, type MemoryWriteRetryPayload, type EmbeddingGeneratePayload,
   type WorkflowRunPayload, type DreamCyclePayload, type MaintenancePayload,
   type JobRow,
 } from '../db';
@@ -162,6 +162,9 @@ async function _pollOnce(): Promise<void> {
         break;
       case 'memory_extract':
         result = await _runMemoryExtractJob(JSON.parse(job.payload) as MemoryExtractPayload);
+        break;
+      case 'memory_write_retry':
+        result = await _runMemoryWriteRetryJob(JSON.parse(job.payload) as MemoryWriteRetryPayload);
         break;
       case 'embedding_generate':
         result = await _runEmbeddingJob(JSON.parse(job.payload) as EmbeddingGeneratePayload);
@@ -563,6 +566,24 @@ async function _runMemoryExtractJob(payload: MemoryExtractPayload): Promise<stri
     assistant_text: payload.assistant_text,
     context_hint: payload.context_hint,
   });
+  return JSON.stringify(result);
+}
+
+/**
+ * Replay a memory whose store write failed while the backend was unreachable.
+ *
+ * Deliberately never throws: retryMemoryWrite() owns the backoff and re-enqueues
+ * itself on failure. Throwing would hand control to failJob(), which re-pends
+ * with zero delay and would hot-loop against a still-dead backend.
+ */
+async function _runMemoryWriteRetryJob(payload: MemoryWriteRetryPayload): Promise<string> {
+  const { retryMemoryWrite } = await import('../memory/memory-pipeline');
+  const result = await retryMemoryWrite(
+    payload.extracted as unknown as import('../memory/memory-extractor').ExtractedMemory,
+    { agent_id: payload.agent_id, session_id: payload.session_id, source: payload.source },
+    payload.attempt,
+    payload.firstFailedAt,
+  );
   return JSON.stringify(result);
 }
 

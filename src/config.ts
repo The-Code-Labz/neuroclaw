@@ -1015,6 +1015,27 @@ export const config = {
       enabled: (process.env.MEMORY_GRAPH_EXTRACT_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
     };
   },
+  /**
+   * Dead-letter retry for memory writes that fail because the STORE is
+   * unreachable (Supabase/network down). Without it the pipeline logs a WARN
+   * and silently drops the memory — a 3h20m outage on 2026-08-10 lost 32 that
+   * way, permanently, with no queue and no replay.
+   *
+   * Backoff is scheduled per-attempt via job_queue.run_after because failJob()
+   * re-pends immediately with NO delay — relying on the job layer's own retry
+   * would burn the whole budget within seconds of the outage starting.
+   */
+  get memoryWriteRetry() {
+    const raw = process.env.MEMORY_WRITE_RETRY_BACKOFF_MINS?.trim();
+    const parsed = raw
+      ? raw.split(',').map((s) => parseFloat(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
+      : [];
+    return {
+      enabled: (process.env.MEMORY_WRITE_RETRY_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
+      // Cumulative coverage ≈ 8h — comfortably longer than any outage we've seen.
+      backoffMins: parsed.length ? parsed : [1, 5, 15, 30, 60, 120, 240],
+    };
+  },
   get discordBot() {
     const token = process.env.DISCORD_BOT_TOKEN?.trim();
     let routes: Record<string, string> = {};
