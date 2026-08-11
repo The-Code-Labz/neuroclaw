@@ -4463,12 +4463,16 @@
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {
+      "path": {
+        "description": "PREFERRED for any image you have on disk. Absolute path, or relative to your workspace. The bytes are read server-side, so they never pass through the tool-call argument (which truncates large payloads and silently corrupts the image). Provide exactly one of path, base64, or url.",
+        "type": "string"
+      },
       "base64": {
-        "description": "Raw base64-encoded image bytes (no data: prefix). Use when you produced the image yourself (e.g. from browserless_screenshot). Provide either this OR url, not both.",
+        "description": "Raw base64-encoded image bytes (no data: prefix). ONLY safe for small images (< ~64KB decoded) — larger payloads get truncated in the tool-call argument and are now rejected. If you have a file on disk, or the image is large, use `path` instead. Provide exactly one of path, base64, or url.",
         "type": "string"
       },
       "url": {
-        "description": "Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide either this OR base64, not both.",
+        "description": "Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide exactly one of path, base64, or url.",
         "type": "string",
         "format": "uri"
       },

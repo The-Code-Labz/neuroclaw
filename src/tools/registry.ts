@@ -19,7 +19,7 @@ import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { resolveImageInput } from './image-input';
+import { resolveImageInput, readLocalImageFile, validateImageIntegrity } from './image-input';
 import {
   searchMemoryTool,
   writeVaultNoteTool, saveSessionSummaryTool, compactContextTool,
@@ -1849,22 +1849,68 @@ Use this tool when:
 - You want to reference an existing remote image by URL so it renders inline.
 - A visual is genuinely more useful than describing the image in text.
 
-Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_type\`, OR a remote \`url\` — never both. Always include \`alt\` for accessibility. The image renders live in the dashboard chat AND chat-mode bubbles, and is persisted as a markdown image tag in the saved message so it survives reload. Returns the public URL of the rendered image.`,
+Provide EXACTLY ONE of \`path\`, \`base64\`, or \`url\`.
+- \`path\` — STRONGLY PREFERRED whenever the image exists on disk (you generated it, downloaded it, or it came from an upload). The bytes are read server-side and never enter the tool-call argument.
+- \`base64\` — only for genuinely small images (< ~64KB decoded). Large base64 arguments are generated token-by-token by the model and get TRUNCATED in transit; such payloads are now rejected outright rather than served as a corrupt image. If you find yourself about to paste a long base64 blob, write it to a file and pass \`path\`.
+- \`url\` — a remote http(s) image to reference as-is.
+Always include \`alt\` for accessibility. The image renders live in the dashboard chat AND chat-mode bubbles, and is persisted as a markdown image tag in the saved message so it survives reload. Returns the public URL of the rendered image.`,
     schema:      S.sendImageToUserSchema,
     shape:       S.sendImageToUserShape,
     handler: async (args, ctx) => {
       try {
         const hasBase64 = !!args.base64 && args.base64.length > 0;
         const hasUrl    = !!args.url    && args.url.length > 0;
-        if (hasBase64 === hasUrl) {
-          return { ok: false, error: 'Provide exactly one of base64 or url (not both, not neither).' };
+        const hasPath   = !!args.path   && args.path.length > 0;
+        const provided  = [hasPath, hasBase64, hasUrl].filter(Boolean).length;
+        if (provided !== 1) {
+          return { ok: false, error: `Provide exactly one of path, base64, or url (got ${provided}).` };
         }
 
         let publicUrl: string;
         let mime: string;
 
-        if (hasBase64) {
-          mime = args.mime_type ?? 'image/png';
+        if (hasPath || hasBase64) {
+          let buf: Buffer;
+
+          if (hasPath) {
+            // Bytes are read server-side — they never traverse the tool-call
+            // argument, so there is nothing to truncate.
+            const local = await readLocalImageFile(args.path!, { agentId: ctx.agentId, sessionId: ctx.sessionId });
+            if (!local.ok) return { ok: false, error: local.error };
+            buf  = local.buf;
+            mime = local.mime;
+          } else {
+            // Strip an accidental data: prefix if the agent passed one anyway.
+            const cleaned = args.base64!.replace(/^data:[^;]+;base64,/, '');
+            try {
+              buf = Buffer.from(cleaned, 'base64');
+            } catch {
+              return { ok: false, error: 'Invalid base64 payload.' };
+            }
+            if (buf.length === 0) return { ok: false, error: 'Empty base64 payload after decode.' };
+            if (buf.length > 25 * 1024 * 1024) return { ok: false, error: `Image too large (${buf.length} bytes, max 25 MB).` };
+
+            // Buffer.from() happily decodes a TRUNCATED base64 string, which is
+            // how a corrupt half-image used to reach the user with no error
+            // signal at all. Verify the container actually terminates.
+            const verdict = validateImageIntegrity(buf);
+            if (!verdict.ok) {
+              logger.warn('send_image_to_user: rejected corrupt base64 payload', {
+                agentId: ctx.agentId, sessionId: ctx.sessionId,
+                b64Chars: cleaned.length, decodedBytes: buf.length, declaredMime: args.mime_type ?? null,
+              });
+              return { ok: false, error: verdict.error };
+            }
+            // The sniffed mime is authoritative — an agent mislabeling a JPEG as
+            // image/png would otherwise be written with the wrong extension.
+            if (args.mime_type && args.mime_type !== verdict.mime) {
+              logger.info('send_image_to_user: mime hint corrected from bytes', {
+                declared: args.mime_type, actual: verdict.mime,
+              });
+            }
+            mime = verdict.mime;
+          }
+
           const extFromMime: Record<string, string> = {
             'image/png':  'png',
             'image/jpeg': 'jpg',
@@ -1872,17 +1918,6 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
             'image/webp': 'webp',
           };
           const ext = extFromMime[mime] ?? 'png';
-
-          // Strip an accidental data: prefix if the agent passed one anyway.
-          const cleaned = args.base64!.replace(/^data:[^;]+;base64,/, '');
-          let buf: Buffer;
-          try {
-            buf = Buffer.from(cleaned, 'base64');
-          } catch {
-            return { ok: false, error: 'Invalid base64 payload.' };
-          }
-          if (buf.length === 0) return { ok: false, error: 'Empty base64 payload after decode.' };
-          if (buf.length > 25 * 1024 * 1024) return { ok: false, error: `Image too large (${buf.length} bytes, max 25 MB).` };
 
           const sessionDir = ctx.sessionId ?? 'orphan';
           // Sanity: session ids are uuid-like; still defang any path separators.
@@ -1894,8 +1929,9 @@ Provide EITHER \`base64\` (raw base64, no data: prefix) WITH a matching \`mime_t
           fs.writeFileSync(absPath, buf);
 
           publicUrl = `/uploads/chat/${safeSession}/${filename}`;
-          logger.info('send_image_to_user: wrote base64 image', {
-            agentId: ctx.agentId, sessionId: ctx.sessionId, bytes: buf.length, mime, url: publicUrl,
+          logger.info('send_image_to_user: wrote verified image', {
+            agentId: ctx.agentId, sessionId: ctx.sessionId, source: hasPath ? 'path' : 'base64',
+            bytes: buf.length, mime, url: publicUrl,
           });
         } else {
           // URL passthrough — validate http(s) and accept as-is.

@@ -223,10 +223,12 @@ export const notifyUserSchema = z.object(notifyUserShape);
 // Either a base64 blob OR a remote URL — never both. The image is displayed
 // inline in the current agent bubble in both dashboard chat surfaces.
 export const sendImageToUserShape = {
+  path:      z.string().optional()
+                       .describe('PREFERRED for any image you have on disk. Absolute path, or relative to your workspace. The bytes are read server-side, so they never pass through the tool-call argument (which truncates large payloads and silently corrupts the image). Provide exactly one of path, base64, or url.'),
   base64:    z.string().optional()
-                       .describe('Raw base64-encoded image bytes (no data: prefix). Use when you produced the image yourself (e.g. from browserless_screenshot). Provide either this OR url, not both.'),
+                       .describe('Raw base64-encoded image bytes (no data: prefix). ONLY safe for small images (< ~64KB decoded) — larger payloads get truncated in the tool-call argument and are now rejected. If you have a file on disk, or the image is large, use `path` instead. Provide exactly one of path, base64, or url.'),
   url:       z.string().url().optional()
-                       .describe('Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide either this OR base64, not both.'),
+                       .describe('Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide exactly one of path, base64, or url.'),
   mime_type: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']).optional()
                        .describe('MIME type. Required when passing base64. Determines the saved file extension. Defaults to image/png.'),
   alt:       z.string().optional()

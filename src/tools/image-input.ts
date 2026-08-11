@@ -182,3 +182,117 @@ export async function resolveImageInput(
   }
   return { ok: true, value: input };
 }
+
+// ── Output-side helpers (send_image_to_user) ────────────────────────────────
+// Same root cause as the input side documented at the top of this file, but in
+// the opposite direction: an agent that emits image bytes as a base64 tool-call
+// ARGUMENT has to generate that string token-by-token through the model. A
+// ~100KB image is ~140KB of base64 ≈ 35k+ tokens, which blows past output
+// limits and arrives truncated. Buffer.from() decodes a truncated base64 string
+// without complaint, so the corruption was silent — a short, half-decoded JPEG
+// written to disk and served as if it were real.
+//
+// Two guards below: read bytes server-side from a path (so they never enter the
+// token stream at all), and verify container integrity before anything is
+// served.
+
+/** Container-level integrity check. Confirms the buffer both STARTS with a
+ *  known image signature and ENDS with that format's terminator — the latter
+ *  is what a truncated payload always fails. */
+export function validateImageIntegrity(buf: Buffer): { ok: true; mime: string } | { ok: false; error: string } {
+  if (buf.length < 12) return { ok: false, error: `payload is only ${buf.length} bytes — not a decodable image.` };
+
+  const trunc = (mime: string, detail: string) => ({
+    ok: false as const,
+    error: `Truncated/corrupt ${mime} payload (${buf.length} bytes): ${detail}. `
+         + 'This is almost always caused by passing image bytes through the `base64` argument — '
+         + 'the string is generated token-by-token by the model and gets cut off. '
+         + 'Write the image to disk and call send_image_to_user with `path` instead.',
+  });
+
+  // Terminator search window. Encoders and transports legitimately append a
+  // little trailing padding, so an EXACT end-of-buffer match produces false
+  // rejections on otherwise-valid files. A small window absorbs that. It stays
+  // deliberately small: a JPEG's EXIF thumbnail is itself a complete JPEG with
+  // its own EOI, and a wide window could match that thumbnail in a badly
+  // truncated file and wave the corruption through.
+  const TAIL = 32;
+
+  // JPEG — SOI ffd8ff … EOI ffd9. FF D9 cannot occur inside entropy-coded data
+  // (it would be byte-stuffed as FF 00), so finding it means the scan completed.
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    const tail = buf.subarray(Math.max(3, buf.length - TAIL));
+    if (tail.indexOf(Buffer.from([0xff, 0xd9])) === -1) {
+      return trunc('image/jpeg', 'missing EOI (ffd9) marker at end of file');
+    }
+    return { ok: true, mime: 'image/jpeg' };
+  }
+
+  // PNG — 8-byte signature … IEND chunk terminating the stream.
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47
+      && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    const tail = buf.subarray(Math.max(8, buf.length - TAIL));
+    if (tail.indexOf('IEND', 0, 'ascii') === -1) {
+      return trunc('image/png', 'missing IEND chunk at end of file');
+    }
+    return { ok: true, mime: 'image/png' };
+  }
+
+  // GIF — 'GIF8' … trailer 0x3b.
+  if (buf.slice(0, 4).toString('ascii') === 'GIF8') {
+    if (buf.subarray(Math.max(6, buf.length - TAIL)).indexOf(0x3b) === -1) {
+      return trunc('image/gif', 'missing 0x3b trailer');
+    }
+    return { ok: true, mime: 'image/gif' };
+  }
+
+  // WEBP — RIFF header carries an explicit payload length; short file = truncated.
+  if (buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP') {
+    const declared = buf.readUInt32LE(4) + 8;
+    if (buf.length < declared) {
+      return trunc('image/webp', `RIFF header declares ${declared} bytes but only ${buf.length} arrived`);
+    }
+    return { ok: true, mime: 'image/webp' };
+  }
+
+  return {
+    ok: false,
+    error: 'Payload does not start with a recognized image signature (PNG/JPEG/GIF/WEBP). '
+         + 'If this was sent via `base64`, the string was very likely truncated in transit — use `path` instead.',
+  };
+}
+
+/** Read an image from a local path, server-side. The bytes never pass through
+ *  the model's token stream, which sidesteps the truncation entirely.
+ *  Path is boundary-checked (EXEC_ROOT + workspace + tmp) exactly like fs_read. */
+export async function readLocalImageFile(
+  rawPath: string,
+  ctx: ResolveCtx,
+): Promise<{ ok: true; buf: Buffer; mime: string } | { ok: false; error: string }> {
+  try {
+    const resolved = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(resolveWorkspace(ctx.sessionId ?? null, ctx.agentId ?? null), rawPath);
+
+    checkFsBoundary(resolved);  // throws if outside the allowed roots
+
+    const st = await fsp.stat(resolved).catch(() => null);
+    if (!st)          return { ok: false, error: `No such file: ${resolved}` };
+    if (!st.isFile()) return { ok: false, error: `Not a regular file: ${resolved}` };
+    if (st.size === 0) return { ok: false, error: `File is empty: ${resolved}` };
+    if (st.size > 25 * 1024 * 1024) {
+      return { ok: false, error: `Image too large (${st.size} bytes, max 25 MB): ${resolved}` };
+    }
+
+    const buf = await fsp.readFile(resolved);
+
+    // Magic-byte + terminator validation. Also means a non-image file can never
+    // be laundered into the public /uploads/ dir by renaming it .png.
+    const verdict = validateImageIntegrity(buf);
+    if (!verdict.ok) return { ok: false, error: `${resolved}: ${verdict.error}` };
+
+    return { ok: true, buf, mime: verdict.mime };
+  } catch (err) {
+    return { ok: false, error: `failed to read image path '${rawPath}': ${(err as Error).message}` };
+  }
+}
