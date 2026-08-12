@@ -735,6 +735,20 @@ export const config = {
       retryMaxTokens: parseInt(process.env.DECOMPOSER_RETRY_MAX_TOKENS ?? '32', 10),
     };
   },
+  get missionControl() {
+    return {
+      // Master switch for supervisor auto-dispatch (todo → doing). Default ON:
+      // without it every `create_task` cron is a silent no-op — the task is
+      // created, the cron reports success, and nothing ever runs it.
+      supervisorEnabled:   process.env.MC_SUPERVISOR_ENABLED !== 'false',
+      // Global ceiling on concurrently dispatched tasks. MANDATORY, not
+      // decorative: the board's accidental safety property today is that
+      // nothing auto-dispatches, so enabling dispatch without a cap converts a
+      // stalled board into a stampede. Conservative by design.
+      maxConcurrentTasks:  parseInt(process.env.MC_MAX_CONCURRENT_TASKS ?? '3', 10),
+      tickIntervalMs:      parseInt(process.env.MC_TICK_INTERVAL_MS ?? '30000', 10),
+    };
+  },
   get subAgent() {
     return {
       preferKimiFrontier: process.env.PREFER_KIMI_FRONTIER === 'true',

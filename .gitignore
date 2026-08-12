@@ -141,3 +141,4 @@ compression-telemetry.json
 
 # SDD orchestration scratch (ledgers, briefs, review packages) — never repo content
 .superpowers/
+_persistent
