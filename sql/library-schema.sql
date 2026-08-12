@@ -59,6 +59,15 @@ CREATE TABLE IF NOT EXISTS neuroclaw_kb.library_documents (
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Forward-compatibility guards. CREATE TABLE IF NOT EXISTS above is a no-op if
+-- an EARLIER draft of this file was already applied, which would leave newer
+-- columns missing and make the deleted_at index below fail with 42703. These
+-- make the "safe to re-paste" claim in the header actually true rather than
+-- true-only-on-a-virgin-database.
+ALTER TABLE neuroclaw_kb.library_documents ADD COLUMN IF NOT EXISTS deleted_at  TIMESTAMPTZ;
+ALTER TABLE neuroclaw_kb.library_documents ADD COLUMN IF NOT EXISTS source_url  TEXT;
+ALTER TABLE neuroclaw_kb.library_documents ADD COLUMN IF NOT EXISTS char_count  BIGINT;
+
 -- Dedupe: same bytes uploaded twice is the same library document. NOT filtered
 -- on deleted_at — a soft-deleted row must still collide so re-adding the same
 -- bytes resurrects it instead of creating an orphan duplicate.
