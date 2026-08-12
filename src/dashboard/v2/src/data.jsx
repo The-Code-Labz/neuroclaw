@@ -11,6 +11,9 @@ const NAV = [
   ]},
   { group: 'MIND', items: [
     { id: 'memory',   label: 'Memory',          icon: 'memory' },
+    // Library = permanent verbatim doc storage (Supabase + DocuFlow). NOT rag —
+    // that's Memory › Notebooks. Order mirrors PAGES in app.jsx.
+    { id: 'library',  label: 'Library',         icon: 'archive' },
     { id: 'notes',    label: 'Notes',           icon: 'docs' },
   ]},
   { group: 'SYSTEM', items: [
