@@ -1,6 +1,43 @@
 # Mission Control — Deconstruction & Rewrite
 
-**Author:** Oracle · **Date:** 2026-08-11 · **Status:** v2 — REVISED after A.S.A.G.I review + Oracle self-correction
+**Author:** Oracle · **Date:** 2026-08-11 · **Status:** v3 — **P1 + P2 SHIPPED** (P3/P4 open)
+
+> **Implementation record — 2026-08-11**
+>
+> | phase | commit | what |
+> |---|---|---|
+> | P1 | `f276b9b9` | `task-supervisor.ts` — single write path, I1/I2/I3 |
+> | P1 | `6b70d207` | routed all 4 raw-SQL bypass sites; §6 grep check clean |
+> | P2 | `98da917c` | `startTaskSupervisor()` at boot + 12 state-machine tests |
+>
+> **Verified:** 12/12 (`npx tsx --test src/system/task-supervisor.test.ts`), tsc 0 errors,
+> production DB untouched (tests run against a throwaway DB — the live job worker
+> polls every 200 ms and would otherwise claim dispatched jobs mid-test).
+>
+> **Safe activation:** the board holds 0 ready `todo`, so the first dispatch tick
+> after restart is a no-op. Nothing to stampede.
+>
+> **Open questions resolved:**
+> - **Q3 (28 archived todos)** — LEAVE ARCHIVED. 51+ days stale; resurrecting them
+>   into a newly-working dispatcher is precisely the stampede vector.
+> - **Q4 (concurrency default)** — static `3` via `MC_MAX_CONCURRENT_TASKS`.
+>   Deriving it from agent count/provider health is a tuning problem, and guessing
+>   at it before there is any dispatch telemetry would be premature.
+> - **Q5 (sentinel LLM check-in)** — UNCHANGED, deferred to P3. It is a detector
+>   concern; deleting it inside a plumbing change would conflate two decisions.
+>
+> **New finding (deliberately NOT fixed here).** `detached-task-runtime` wrote
+> `status='done'` via raw SQL, which **bypasses `updateTask`'s false-`done`
+> chokepoint** — the guard that exists because 146 `done` rows carry a NULL
+> output. That path is still live (23 in Jul, 1 in Aug). P1 preserves the
+> behaviour via `verifiedBy` and makes it **visible in the audit trail** instead.
+> Routing sub-agent completion to `review` is a real semantic change to how every
+> detached task closes; the trail is now the data needed to decide it. → P3.
+>
+> **Correction to §1.1.** `db.ts` and `handoff-recovery.ts` were listed as
+> status-writing bypasses; on inspection both write `last_heartbeat_at` only. The
+> real status/archive bypass set was **4 files** (sub-agent-runner,
+> detached-task-runtime, routes.ts, sentinel), all now routed.
 
 ---
 
