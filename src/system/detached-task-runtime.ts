@@ -8,6 +8,7 @@
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
 import type { DetachedTaskLifecycleRuntime } from './detached-task-runtime-contract';
+import { transition } from './task-supervisor';
 
 // ── Default runtime ───────────────────────────────────────────────────────────
 // Inlines the same DB operations as resolveSubAgentTask / failSubAgentTask to
@@ -15,22 +16,39 @@ import type { DetachedTaskLifecycleRuntime } from './detached-task-runtime-contr
 
 const DEFAULT_DETACHED_TASK_LIFECYCLE_RUNTIME: DetachedTaskLifecycleRuntime = {
   finalizeTaskRunByRunId({ taskId, status, output, error }) {
-    const db = getDb();
+    // Routed through the supervisor (was raw SQL). These three writes were the
+    // single largest hole in the gatekeeper: writing status='done' directly
+    // BYPASSES updateTask's false-`done` chokepoint, which exists because 146
+    // `done` rows landed with a NULL output and no work on disk. That path is
+    // still live (23 in Jul, 1 in Aug).
+    //
+    // P1 preserves behaviour deliberately (`verifiedBy` keeps the direct
+    // `done`) but makes it VISIBLE in the audit trail. Routing sub-agent
+    // completion to `review` instead is a real semantic change to how every
+    // detached task closes, so it is a deliberate decision, not something to
+    // slip into a plumbing commit. The trail is the data to decide it.
     if (status === 'done') {
-      db.prepare(
-        `UPDATE tasks SET status='done', output=?, terminal_outcome=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
-      ).run(output ?? '', taskId);
+      transition({
+        taskId, to: 'done', actor: 'detached-runtime',
+        reason: 'detached sub-agent task completed',
+        output: output ?? '', terminalOutcome: null, verifiedBy: 'detached-runtime',
+      });
     } else if (status === 'blocked') {
       // Phase 1: store as status='done' + terminal_outcome='blocked' per sub-agent-blocked-outcome spec.
       // Phase 2 (task-status-extension spec): update to status='blocked' natively once that migration lands.
-      db.prepare(
-        `UPDATE tasks SET status='done', output=?, terminal_outcome='blocked', updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
-      ).run(output ?? '', taskId);
+      transition({
+        taskId, to: 'done', actor: 'detached-runtime',
+        reason: 'detached sub-agent task blocked (recorded as done + terminal_outcome=blocked)',
+        output: output ?? '', terminalOutcome: 'blocked', verifiedBy: 'detached-runtime',
+      });
     } else {
       // 'failed' or 'dropped' — both map to tasks.status='failed'
-      db.prepare(
-        `UPDATE tasks SET status='failed', output=?, terminal_outcome=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
-      ).run(JSON.stringify({ error: error ?? `Task ended with status: ${status}` }), taskId);
+      const err = error ?? `Task ended with status: ${status}`;
+      transition({
+        taskId, to: 'failed', actor: 'detached-runtime',
+        reason: err, lastError: err,
+        output: JSON.stringify({ error: err }), terminalOutcome: null,
+      });
     }
   },
 

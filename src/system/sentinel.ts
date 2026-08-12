@@ -23,6 +23,7 @@ import { isTaskLive } from './task-liveness';
 import { classifyFailure } from './failure-classifier';
 import { stopStream } from './stream-control';
 import { checkAgentBudget, AGENT_BUDGET_INTERRUPT } from './model-spend';
+import { transition } from './task-supervisor';
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -513,9 +514,15 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
 
     // Re-enqueue to the SAME agent + sync assignee. Do NOT bump escalation_level —
     // the retry is tracked via reassigned_to_agent_id so a second stall escalates.
-    getDb().prepare(
-      `UPDATE tasks SET agent_id = ?, assignee = ?, status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
-    ).run(originalAgent.id, originalAgent.name, task.id);
+    // Routed through the supervisor (was raw SQL) so the requeue is attributed.
+    transition({
+      taskId:   task.id,
+      to:       'todo',
+      actor:    'sentinel',
+      reason:   'same-agent retry after stall (L3)',
+      agentId:  originalAgent.id,
+      assignee: originalAgent.name,
+    });
 
     enqueueJob('agent_task', {
       taskId:          task.id,
@@ -610,9 +617,15 @@ async function requestReassignment(task: StaleTask, state: SentinelTaskState): P
   // Reassign + reset to 'todo', then re-enqueue through the normal job pipeline.
   // _runAgentTask will set it back to 'doing' with a fresh heartbeat (→ live).
   // L2 — sync assignee to the NEW owner so the card/monitors follow the real doer.
-  getDb().prepare(
-    `UPDATE tasks SET agent_id = ?, assignee = ?, status = 'todo', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?`,
-  ).run(newAgentId, newAgent.name, task.id);
+  // Routed through the supervisor (was raw SQL) so the reassign is attributed.
+  transition({
+    taskId:   task.id,
+    to:       'todo',
+    actor:    'sentinel',
+    reason:   `reassigned to ${newAgent.name} after stall`,
+    agentId:  newAgentId,
+    assignee: newAgent.name,
+  });
 
   enqueueJob('agent_task', {
     taskId:          task.id,

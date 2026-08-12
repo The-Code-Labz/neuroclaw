@@ -28,6 +28,7 @@ import { dispatchOpenAiTool, buildOpenAiTools, buildPreloadOpenAiTools } from '.
 import { resolveSubAgentTurnBudget, foldStreak } from './sub-agent-budget';
 import type { ToolContext } from '../tools/context';
 import { KeyedSemaphore } from '../utils/keyed-semaphore';
+import { transition } from './task-supervisor';
 
 // Per-provider-family concurrency gate (P2). Bounds simultaneous sub-agent LLM
 // requests to each family (kimi/minimax) so a burst of fire-and-forget
@@ -256,18 +257,31 @@ export function resolveSubAgentTask(
  * Exported so the detached-task-runtime default implementation can use it.
  */
 export function failSubAgentTask(taskId: string, error: string): void {
-  getDb().prepare(
-    `UPDATE tasks SET status='failed', output=?, terminal_outcome=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
-  ).run(JSON.stringify({ error }), taskId);
+  // Routed through the supervisor (was raw SQL) so the failure is attributed and
+  // I2 guarantees a non-empty last_error — 45% of historical failures recorded
+  // none, and this was one of the paths that could produce that.
+  transition({
+    taskId,
+    to:              'failed',
+    actor:           'sub-agent-runner',
+    reason:          error,
+    lastError:       error,
+    output:          JSON.stringify({ error }),
+    terminalOutcome: null,
+  });
 }
 
 /**
  * Cancel a task intentionally (spec: task-status-extension).
  */
 export function cancelTask(taskId: string, reason: string): void {
-  getDb().prepare(
-    `UPDATE tasks SET status='cancelled', block_reason=?, updated_at=strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id=?`,
-  ).run(reason, taskId);
+  transition({
+    taskId,
+    to:          'cancelled',
+    actor:       'sub-agent-runner',
+    reason,
+    blockReason: reason,
+  });
 }
 
 /**

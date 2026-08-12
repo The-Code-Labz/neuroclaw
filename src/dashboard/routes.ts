@@ -3921,14 +3921,15 @@ except Exception as e:
     }
     const status    = typeof body.status === 'string' ? body.status : null;
     const projectId = typeof body.project_id === 'string' ? body.project_id : null;
-    const where: string[] = ['archived = 0'];
-    const args:  unknown[] = [];
-    if (status && valid.includes(status)) { where.push('status = ?');     args.push(status); }
-    if (projectId)                        { where.push('project_id = ?'); args.push(projectId); }
-    const result = getDb()
-      .prepare(`UPDATE tasks SET archived = 1, archived_at = datetime('now'), archived_by = 'dashboard' WHERE ${where.join(' AND ')}`)
-      .run(...args);
-    return c.json({ ok: true, archived: result.changes });
+    // Routed through the supervisor (was a raw `UPDATE tasks SET archived = 1`
+    // with NO terminal-status guard). This is D2's one still-live mechanism:
+    // called without a status it archived the entire live board — and an
+    // archived `todo` is unclaimable forever, because every claim path filters
+    // archived = 0. The supervisor intersects the filter with TERMINAL_STATUSES
+    // and reports what it refused rather than silently narrowing.
+    const { bulkArchiveTerminal } = await import('../system/task-supervisor');
+    const res = bulkArchiveTerminal({ status, projectId }, 'dashboard');
+    return c.json({ ok: true, archived: res.archived, refusedNonTerminal: res.refusedNonTerminal });
   });
 
   // ── Requeue tasks buried by the reviewer fail-closed bug ─────────────────
