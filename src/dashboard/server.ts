@@ -44,6 +44,7 @@ import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy, warnMemoryConfi
 import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
+import { startTaskSupervisor } from '../system/task-supervisor';
 import { startHandoffRecoverySweep } from '../system/handoff-recovery';
 import { startHandoffArchivist } from '../system/handoff-archivist';
 import { startCurator } from '../system/curator';
@@ -712,6 +713,10 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startTaskHealthMonitor();
   startStephanieScheduler();
   startCronScheduler();
+  startTaskSupervisor();   // P2/D1: owns todo -> doing, the edge nobody owned.
+                           // Without it every `create_task` cron is a silent
+                           // no-op: the task is created, the cron reports
+                           // success, and nothing ever claims it.
   startTaskArchivist();
   startHandoffArchivist();
   startCurator();
