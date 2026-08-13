@@ -278,7 +278,10 @@ async function processRunawayTask(task: RunawayTask): Promise<boolean> {
   //    stillOwner()=false in job-worker._runAgentTask, so when the zombie run
   //    finally resolves it can NOT overwrite this 'blocked' back to review/done.
   const reason = `runaway: exceeded ${budgetMin}m runtime budget (ran ~${elapsedMin}m), interrupted by Sentinel`;
-  updateTask(task.id, { status: 'blocked', agent_id: null, last_error: reason });
+  transition({
+    taskId: task.id, to: 'blocked', actor: 'sentinel:runaway',
+    reason, lastError: reason, agentId: null,
+  });
 
   // 3. Telemetry + cooldown.
   bumpFailureCount(task.id);
@@ -327,7 +330,10 @@ async function processBudgetOverrunTask(task: RunawayTask): Promise<boolean> {
   // 2. Park the row: blocked + agent_id=null so the zombie run can't overwrite
   //    'blocked' back to review/done when it finally resolves (stillOwner()=false).
   const reason = `budget: agent spent ${b.spent.toLocaleString()} tok (budget ${b.budget.toLocaleString()}) in window, interrupted by Sentinel`;
-  updateTask(task.id, { status: 'blocked', agent_id: null, last_error: reason });
+  transition({
+    taskId: task.id, to: 'blocked', actor: 'sentinel:budget',
+    reason, lastError: reason, agentId: null,
+  });
 
   // 3. Telemetry + cooldown.
   bumpFailureCount(task.id);
@@ -674,7 +680,10 @@ async function markBlocked(task: StaleTask, state: SentinelTaskState, reasonOver
   // the "blocked" state is never actually visible. Setting status='blocked'
   // removes it from findStaleTasks (which only selects 'doing'), so it becomes
   // a stable "needs human attention" row carrying the block reason.
-  updateTask(task.id, { status: 'blocked', last_error: reason });
+  transition({
+    taskId: task.id, to: 'blocked', actor: 'sentinel:escalation-exhausted',
+    reason, lastError: reason,
+  });
 
   // Escalation is finished for this task — clear the per-task sentinel state so
   // it is no longer tracked/cooled-down. (The task is now parked at 'blocked'.)
@@ -710,9 +719,9 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
 
   // Escalation cap — task is truly stuck, mark failed and stop monitoring.
   if (state.escalation_level >= MAX_ESCALATIONS) {
-    updateTask(task.id, {
-      status:     'failed',
-      last_error: `Sentinel: max escalations (${MAX_ESCALATIONS}) reached with no agent response. Task abandoned.`,
+    transition({
+      taskId: task.id, to: 'failed', actor: 'sentinel:max-escalations',
+      reason: `Sentinel: max escalations (${MAX_ESCALATIONS}) reached with no agent response. Task abandoned.`,
     });
     getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
     clearEscalation(task.id);
@@ -748,7 +757,14 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     const agentId = task.agent_id ?? state.original_agent_id;
     if (!agentId) {
       try {
-        updateTask(task.id, { status: 'todo', agent_id: null, assignee: 'User' });
+        // NOTE (P3): superseded by detector:orphaned, which applies the same
+        // recovery every 30s with no stale/task_source pre-filter. Routed
+        // through transition() for attribution; P4 deletes the branch.
+        transition({
+          taskId: task.id, to: 'todo', actor: 'sentinel:agentless-reset',
+          reason: 'stale task has no resolvable owner — returning to the board',
+          agentId: null, assignee: 'User',
+        });
         getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
         logHive('sentinel_reset_agentless', `sentinel: Reset agentless stuck task "${task.title}" to todo`, undefined, { taskId: task.id });
         logger.info('sentinel: reset agentless stuck task to todo', { taskId: task.id });
@@ -760,7 +776,14 @@ async function processStaleTask(task: StaleTask): Promise<boolean> {
     const agent = getAgentById(agentId);
     if (!agent || agent.status !== 'active') {
       try {
-        updateTask(task.id, { status: 'todo', agent_id: null, assignee: 'User' });
+        // NOTE (P3): exact duplicate of detector:orphaned (same predicate, same
+        // write, same hive action) — the race P3 removed. Routed for attribution;
+        // P4 deletes the branch.
+        transition({
+          taskId: task.id, to: 'todo', actor: 'sentinel:orphan-reset',
+          reason: `owning agent ${agentId} is inactive/deleted — returning task to the board`,
+          agentId: null, assignee: 'User',
+        });
         getDb().prepare('DELETE FROM sentinel_task_state WHERE task_id = ?').run(task.id);
         logHive('orphaned_doing_task_requeued', `sentinel: Sentinel reset task "${task.title}" to todo — agent ${agentId} is inactive/deleted`, undefined, { taskId: task.id, previousAgentId: agentId, source: 'sentinel' });
         logger.info('sentinel: orphaned task reset to todo', { taskId: task.id, agentId });

@@ -21,7 +21,7 @@ import {
   wasHandoffDelivered,
   markHandoffDelivered,
 } from '../db';
-import { updateTask } from './task-manager';
+import { transition } from './task-supervisor';
 import { agentBus } from './event-bus';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
@@ -241,9 +241,15 @@ function deliverRecoveredResult(
   if (record.task_id) {
     try {
       if (isOrphan) {
-        updateTask(record.task_id, { status: 'failed', last_error: text });
+        transition({
+          taskId: record.task_id, to: 'failed', actor: 'handoff-recovery:orphan',
+          reason: 'agent hand-off orphaned — no responder', lastError: text,
+        });
       } else {
-        updateTask(record.task_id, { status: 'review', output: text });
+        transition({
+          taskId: record.task_id, to: 'review', actor: 'handoff-recovery:recovered',
+          reason: 'agent hand-off response recovered after sweep', output: text,
+        });
       }
     } catch (err) {
       logger.warn('handoff-recovery: failed to update task', {

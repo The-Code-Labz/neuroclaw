@@ -32,8 +32,9 @@
 // the write is now visible in the audit trail. See the false-done note on
 // `transition()` for the one deliberate deferral.
 
-import { getDb, logAudit, enqueueJob, getAllAgents } from '../db';
-import { updateTask, getTaskById } from './task-manager';
+import { getDb, logAudit, enqueueJob, getAllAgents, bumpFailureCount } from '../db';
+import { updateTask, getTaskById, recoverStuckReviewTasks } from './task-manager';
+import { collectFindings, isDetectorError, type Finding } from './task-detectors';
 import { logger } from '../utils/logger';
 import { config } from '../config';
 import type { AppTask, TaskStatus } from './task-manager';
@@ -360,6 +361,124 @@ export function supervisorTick(): DispatchResult {
   return out;
 }
 
+// ── P3 — the recovery pass: detectors propose, the supervisor disposes ───────
+//
+// Before P3, recovery was performed by the loops that detected it — sentinel
+// (60s) and task-watchdog (600s) each scanned `doing` rows with overlapping
+// predicates and wrote independently. Nothing arbitrated, so two loops could
+// act on one task within the same window; the orphan predicate was literally
+// duplicated between them, emitting the same hive action from both.
+//
+// Now detection is pure (`task-detectors.ts`) and application happens HERE,
+// once, on one timer, after `collectFindings()` has reduced the set to at most
+// one finding per task. The race is not "handled" — it is unrepresentable,
+// because acting is no longer something a detector can do.
+
+export interface RecoveryResult {
+  findings: number;
+  applied:  number;
+  refused:  { taskId: string; reason: string }[];
+  errors:   string[];
+}
+
+/**
+ * Apply one arbitrated finding. Every write goes through `transition()`, so P1's
+ * invariants (I1 terminal-only archive, I2 mandatory failure reason, I3
+ * attribution) hold for recovery exactly as they do for dispatch.
+ *
+ * The detector name becomes the audit `actor` — a recovery is always traceable
+ * to the predicate that caused it, which is the property the pre-P1 world
+ * lacked entirely (13 archived rows with `archived_by = NULL`).
+ */
+function applyFinding(f: Finding, out: RecoveryResult): void {
+  const p = f.proposed;
+  if (!p.to) { out.refused.push({ taskId: f.taskId, reason: 'no-proposed-status' }); return; }
+
+  // Bump BEFORE the transition: `bumpFailureCount` is the atomic increment that
+  // exists specifically to avoid the read-modify-write race the old watchdog
+  // path had. Doing it first also means a crash between the two leaves the
+  // budget charged rather than a task silently retrying forever.
+  if (p.bumpFailure) {
+    try { bumpFailureCount(f.taskId); }
+    catch (err) { logger.warn('supervisor: failureCount bump failed', { taskId: f.taskId, error: String(err) }); }
+  }
+
+  const res = transition({
+    taskId:    f.taskId,
+    to:        p.to,
+    actor:     f.detector,
+    reason:    f.reason,
+    lastError: p.lastError,
+    agentId:   p.agentId,
+    assignee:  p.assignee,
+  });
+
+  if (!res.ok) { out.refused.push({ taskId: f.taskId, reason: res.refused ?? 'transition-refused' }); return; }
+  out.applied++;
+
+  logger.info('supervisor: applied recovery finding', {
+    taskId: f.taskId, kind: f.kind, detector: f.detector, to: p.to, title: f.title,
+  });
+
+  // A task returned to `todo` is picked up by the very next dispatch pass, so
+  // there is deliberately no re-enqueue here. The old watchdog enqueued an
+  // `agent_task` itself — one of the four redundant dispatch sites P4 removes.
+  // Letting the single dispatch path own it keeps the concurrency cap honest;
+  // a direct enqueue bypasses the ceiling entirely.
+}
+
+/**
+ * One recovery tick. Read-only detection, arbitrated, then applied.
+ *
+ * Exported for tests and for the loops being retired, which call it instead of
+ * writing themselves.
+ */
+// Review-sweep cadence. `recoverStuckReviewTasks` re-fires the holdout verdict
+// via setImmediate and records NO in-progress marker, so every call on a task
+// still sitting in `review` fires ANOTHER verdict. task-watchdog masked that by
+// running only every 10 minutes; the supervisor ticks every 30s, which would be
+// a ~20x amplification of holdout runs on one stranded task. The cadence is
+// therefore preserved explicitly rather than inherited from the tick interval.
+const REVIEW_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
+const REVIEW_STRANDED_MS       = 5 * 60 * 1000;
+let lastReviewSweepAt = 0;
+
+function sweepStrandedReviews(out: RecoveryResult): void {
+  const now = Date.now();
+  if (now - lastReviewSweepAt < REVIEW_SWEEP_INTERVAL_MS) return;
+  lastReviewSweepAt = now;
+  try {
+    const n = recoverStuckReviewTasks(REVIEW_STRANDED_MS);
+    if (n > 0) logger.info(`supervisor: re-fired holdout verdict for ${n} stranded 'review' task(s)`);
+  } catch (err) {
+    out.errors.push(`review-sweep: ${(err as Error).message}`);
+  }
+}
+
+export function recoveryTick(): RecoveryResult {
+  const out: RecoveryResult = { findings: 0, applied: 0, refused: [], errors: [] };
+
+  sweepStrandedReviews(out);
+
+  const findings = collectFindings();
+  for (const f of findings) {
+    if (isDetectorError(f)) { out.errors.push(f.reason); continue; }
+    out.findings++;
+    try { applyFinding(f, out); }
+    catch (err) { out.refused.push({ taskId: f.taskId, reason: `apply-threw: ${String(err)}` }); }
+  }
+
+  for (const e of out.errors) logger.warn('supervisor: detector error', { error: e });
+
+  if (out.findings > 0 || out.errors.length > 0) {
+    logAudit('supervisor_recovery', 'task', null as unknown as string, {
+      findings: out.findings, applied: out.applied,
+      refused: out.refused.length, errors: out.errors.length,
+    });
+  }
+  return out;
+}
+
 let timer: NodeJS.Timeout | null = null;
 
 export function startTaskSupervisor(): void {
@@ -370,6 +489,12 @@ export function startTaskSupervisor(): void {
   if (timer) return;
   const intervalMs = config.missionControl.tickIntervalMs;
   timer = setInterval(() => {
+    // Recovery BEFORE dispatch, deliberately: a task returned to `todo` by the
+    // recovery pass becomes dispatchable in the SAME tick, so a wedged task is
+    // recovered and re-run in one interval rather than two. Each pass is
+    // isolated — a recovery fault must not suppress dispatch, and vice versa.
+    try { recoveryTick(); }
+    catch (err) { logger.error('supervisor: recovery tick threw', { error: String(err) }); }
     try { supervisorTick(); }
     catch (err) { logger.error('supervisor: tick threw', { error: String(err) }); }
   }, intervalMs);

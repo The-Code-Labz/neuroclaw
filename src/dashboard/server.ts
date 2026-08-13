@@ -41,7 +41,6 @@ import { startCronScheduler } from '../system/cron-scheduler';
 import { startJobWorker } from '../system/job-worker';
 import { startNotebookIngestWorker } from '../system/notebook-ingest-worker';
 import { assertKbEmbeddingHealthy, assertMemoryEmbeddingHealthy, warnMemoryConfigInert } from '../kb/kb-embeddings';
-import { startTaskWatchdog } from '../system/task-watchdog';
 import { startStephanieScheduler } from '../system/stephanie';
 import { startTaskArchivist } from '../system/task-archivist';
 import { startTaskSupervisor } from '../system/task-supervisor';
@@ -737,7 +736,11 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   // Notebook async-ingestion worker (spec: notebook-rag-v2 §4.4). Idles unless
   // NOTEBOOK_ASYNC_INGEST_ENABLED (+ master flag) is on — safe to always start.
   startNotebookIngestWorker();
-  startTaskWatchdog();
+  // task-watchdog RETIRED (P3). Its orphan + stuck predicates now live in
+  // task-detectors.ts and are applied by the supervisor's recovery pass, which
+  // arbitrates to one finding per task; its review-sweep moved into the same
+  // pass on its original 10-minute cadence. Running it alongside would restore
+  // the exact duplicate-writer race P3 removed.
   // Idempotently register our MCP server in ~/.codex/config.toml so Codex
   // sessions can discover NeuroClaw tools.
   ensureCodexMcpRegistered({ url: `http://127.0.0.1:${info.port}/mcp` })
