@@ -1,6 +1,60 @@
 # Mission Control — Deconstruction & Rewrite
 
-**Author:** Oracle · **Date:** 2026-08-11 · **Status:** v3 — **P1 + P2 SHIPPED** (P3/P4 open)
+**Author:** Oracle · **Date:** 2026-08-11 · **Status:** v4 — **P1 + P2 + P3 SHIPPED** (P4 open)
+
+> **P3 implementation record — 2026-08-13 · commit `dfb49cd0`**
+>
+> **The duplicate, measured verbatim.** `task-watchdog.recoverOrphanedTasks()`
+> (600s) and `sentinel.processStaleTask()` @ L758 (60s) shared a predicate
+> (`doing` + agent inactive/deleted), a write (`status='todo', agent_id=null,
+> assignee='User'`) **and the same hive action** `orphaned_doing_task_requeued`.
+> Separately, a dead `doing` task past 2h matched BOTH sentinel's stale (>15m)
+> and watchdog's stuck (>2h) predicates — one loop escalating it up the ladder
+> while the other reset it and charged a retry.
+>
+> **Why it never burned us — and why that expires.** The P1 audit trail is
+> empty because nothing auto-dispatched before P2, so the board sat idle and the
+> loops had nothing to race over. P2 turned dispatch on. Rising throughput is
+> exactly what activates a dormant race, so arbitration had to land now.
+>
+> | | before P3 | after |
+> |---|---|---|
+> | boot-wired loops touching tasks | 7 | **6** |
+> | loops WRITING task status | 4 | **3 — all via `transition()`** |
+> | `updateTask` calls in sentinel / handoff | 6 / 2 | **0 / 0** |
+> | arbitration between detectors | none | **≤1 finding per task per tick** |
+>
+> `task-detectors.ts` is pure and read-only; `supervisor.recoveryTick()` applies.
+> Two loops can no longer act on one task because **acting is not something a
+> detector can do**. Predicates lifted verbatim per §7.
+>
+> **Verified:** 15/15 new + 12/12 P2 (no regression), tsc 0 errors, throwaway DB.
+> Load-bearing case is `arbitration`. Also locked in: an orphan returns to the
+> board **UNASSIGNED and is deliberately NOT auto-dispatched** (`resolveAgent`
+> skips assignee `User`) — easy to mistake for a bug and "fix" into dispatching
+> orphans to an arbitrary agent.
+>
+> **Cadence gotcha (would have been a live regression).**
+> `recoverStuckReviewTasks` re-fires the holdout verdict via `setImmediate` and
+> records **no in-progress marker**, so every call on a task still in `review`
+> fires another verdict. task-watchdog masked that at 10-minute intervals;
+> inheriting the supervisor's 30s tick would have been a **~20x amplification**
+> of holdout runs on one stranded task. Cadence is now preserved *explicitly*
+> rather than by accident.
+>
+> **Two writer classes §1.1 did not count** (it scoped to raw SQL; these use the
+> `updateTask` gatekeeper, so they are not invariant-breakers — but they are
+> **unattributed**, i.e. absent from the transition trail):
+> - `job-worker.ts` ×5 — the legitimate execution-path initiator (§4.1).
+> - `tools/registry.ts` ×4 — **agent tools** (`manage_task`,
+>   `assign_task_to_agent(execute_now)`) writing task status directly.
+>
+>   → **P4.** Routing these completes the trail; neither can break I1/I2.
+>
+> **Deferred to P4 as promised (P3 stays behaviour-preserving, §5).** Sentinel's
+> two orphan/agentless branches are now provably redundant *subsets* of
+> `detector:orphaned` (broader — no stale/`task_source` pre-filter — and 2x
+> faster). Routed for attribution and marked in-place; P4 deletes them.
 
 > **Implementation record — 2026-08-11**
 >
