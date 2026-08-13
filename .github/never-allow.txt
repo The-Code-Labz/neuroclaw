@@ -18,11 +18,18 @@
 # To ever let one of these paths into a public snapshot, a human must edit
 # BOTH allowlist.txt AND this file — a single mis-edit can no longer leak.
 #
+# 2026-08-13 (Oracle): added `.claude`. The list protected top-level `skills/`
+# but NOT `.claude/`, where the 3,056 real agent skills actually live — 29 of
+# which name broker secrets and 17 reference internal FQDNs. The primary
+# fail-closed allowlist did cover it, but a single mis-edit to allowlist.txt
+# would have leaked it — precisely the failure mode this file exists to stop.
+#
 # One top-level name per line. Adding an entry here always wins over
 # allowlist.txt. Removing an entry requires the same per-path human review
 # standard as promoting something in allowlist.txt.
 
 .gemini
+.claude
 scripts
 pydantic-agents
 packages
