@@ -88,10 +88,52 @@ test('every PAGES route appears in the NAV sidebar (no invisible tabs)', () => {
   );
 });
 
-test('Library specifically is present in both registries', () => {
-  // Regression pin: Library shipped in PAGES only and was unreachable from the UI.
-  assert.ok(pagesKeys().includes('library'), 'library missing from PAGES (app.jsx)');
-  assert.ok(navIds().includes('library'), 'library missing from NAV (data.jsx) — tab will be invisible');
+/* ── Library: a SUB-TAB of Memory, not a top-level page ─────────────────────
+ * Library moved from a top-level tab to #memory/library. That swaps which
+ * registries must mention it, and adds a NEW divergence axis: the v2 and v4
+ * Memory hubs each declare their own sub-tab list, so a sub-tab added to one
+ * and not the other is invisible in that dashboard — the same class of bug as
+ * the original PAGES/NAV split, one level down. Pin all four facts. */
+const V2_HUB = path.join(ROOT, 'src/dashboard/v2/src/page-memory-hub.jsx');
+const V4_HUB = path.join(ROOT, 'src/dashboard/v4/src/page-memory-hub.jsx');
+const V4_APP = path.join(ROOT, 'src/dashboard/v4/src/app.jsx');
+
+/** Sub-tab ids declared in a hub's `<SubTabs tabs={[ ... ]}/>` list. */
+function hubSubTabIds(file: string): string[] {
+  const src = stripLineComments(fs.readFileSync(file, 'utf8'));
+  return [...src.matchAll(/\{\s*id:\s*'([^']+)'\s*,\s*label:/g)].map(m => m[1]);
+}
+
+test('Library is NOT registered as a top-level page', () => {
+  assert.ok(
+    !pagesKeys().includes('library'),
+    'library is back in PAGES (v2 app.jsx) — it is a sub-tab of Memory, so a top-level ' +
+    'entry would render it twice and re-trip the invisible-tab guard.',
+  );
+  assert.ok(!navIds().includes('library'), 'library is back in NAV (data.jsx) — sub-tabs never appear in the sidebar.');
+});
+
+test('Library IS a sub-tab of the Memory hub in BOTH dashboards', () => {
+  for (const [name, file] of [['v2', V2_HUB], ['v4', V4_HUB]] as const) {
+    const ids = hubSubTabIds(file);
+    assert.ok(
+      ids.includes('library'),
+      `library missing from the ${name} Memory hub sub-tabs (${file}) — found: ${ids.join(', ')}. ` +
+      `It will be unreachable in the ${name} dashboard.`,
+    );
+  }
+});
+
+test('#library still redirects to #memory/library in BOTH dashboards', () => {
+  // Back-compat: bookmarks, nc-goto events and saved links used the old hash.
+  for (const [name, file] of [['v2', APP_JSX], ['v4', V4_APP]] as const) {
+    const redirects = stripLineComments(sliceBlock(fs.readFileSync(file, 'utf8'), 'const REDIRECTS', '{'));
+    assert.match(
+      redirects,
+      /\blibrary:\s*'memory\/library'/,
+      `${name} REDIRECTS is missing library -> memory/library (${file}); old #library links will dead-end.`,
+    );
+  }
 });
 
 test('NAV has no duplicate ids', () => {
