@@ -322,9 +322,14 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
             //   • read-before-write / stale-read guard (Edit/Write)
             //   • malformed tool input (JSON parse / InputValidationError) — the
             //     tool never even RAN, so it can't be a real failure
+            //   • JSON/decode errors on output the tool itself already flagged as
+            //     truncated (…[truncated, N bytes]) — the model correctly noticed
+            //     the data is malformed and is retrying a parse strategy, not
+            //     stuck on a real bug (see project_honoka_bash_truncation_json)
             const isSelfCorrecting = typeof txt === 'string' && (
               /has not been read yet|Read it first before|has been modified since read|Read it again/i.test(txt) ||
-              /could not be parsed as JSON|InputValidationError|InputValidation/i.test(txt)
+              /could not be parsed as JSON|InputValidationError|InputValidation/i.test(txt) ||
+              (/…\[truncated, \d+ bytes\]/.test(txt) && /JSONDecodeError|Invalid control character|Unterminated string|Expecting|json\.decoder/i.test(txt))
             );
             failedToolCalls++;                                 // cumulative (reporting)
             if (isSelfCorrecting) recoverableReadErrors++;     // observability

@@ -110,8 +110,37 @@ function isDeniedCommand(command: string): string | null {
 
 function capBytes(s: string, max: number): { text: string; truncated: boolean } {
   if (Buffer.byteLength(s, 'utf8') <= max) return { text: s, truncated: false };
-  const sliced = Buffer.from(s, 'utf8').slice(0, max).toString('utf8');
+  let sliced = Buffer.from(s, 'utf8').slice(0, max).toString('utf8');
+  // If the raw byte cut lands inside an open (unescaped) string literal — the
+  // common case for single-line JSON output — back off to the last point where
+  // quotes are balanced. Otherwise the truncation marker's literal newline gets
+  // glued mid-string, producing "Invalid control character" JSON parse errors
+  // downstream even though the caller already knows the output was truncated
+  // (see project_honoka_bash_truncation_json).
+  const safeEnd = lastBalancedQuoteIndex(sliced);
+  if (safeEnd >= 0) sliced = sliced.slice(0, safeEnd);
   return { text: sliced + `\n…[truncated, ${max} bytes]`, truncated: true };
+}
+
+/**
+ * Scans `s` for unescaped double-quotes and returns the index right after the
+ * last position where the running quote count was even (i.e. not "inside" a
+ * string literal). Returns -1 if `s` is already quote-balanced (no backoff
+ * needed) or contains no quotes at all.
+ */
+function lastBalancedQuoteIndex(s: string): number {
+  let quoteCount = 0;
+  let lastEven = -1;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\') { i++; continue; } // skip the escaped char
+    if (c === '"') {
+      quoteCount++;
+      if (quoteCount % 2 === 0) lastEven = i + 1;
+    }
+  }
+  if (quoteCount === 0 || quoteCount % 2 === 0) return -1; // already safe, no cut needed
+  return lastEven; // -1 if no even boundary ever reached — leave uncut
 }
 
 // ── Tool: bash_run ───────────────────────────────────────────────────────────
