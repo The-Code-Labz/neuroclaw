@@ -5166,6 +5166,18 @@ Requires ABACUS_API_KEY in .env.`,
           preloadTools = deduped;
         }
       }
+      // Auto-grant bash_run when the task text clearly needs it and the caller
+      // didn't set allow_bash — closes the "warn after the fact, fail once,
+      // parent has to notice and retry" gap. Still logged/surfaced so it's
+      // never silent.
+      const SHELL_HINT_RE = /\b(?:curl|wget|git\s+(?:clone|push|pull|commit|log)|npm|pip|gh\s+run|fetch\s+logs?|ci\s+logs?|github\s+actions?|bash|shell|execute|docker|ssh|scp)\b/i;
+      const shellHintMatched = !args.allow_bash && SHELL_HINT_RE.test(args.task);
+      const effectiveAllowBash = !!args.allow_bash || shellHintMatched;
+      if (shellHintMatched) {
+        logger.info('run_subtask: auto-granting bash_run on shell-hint match', {
+          agentId: ctx.agentId, sessionId: ctx.sessionId, task: args.task.slice(0, 160),
+        });
+      }
       const handle = runSubAgentAsync({
         task:                 args.task,
         context:              args.context,
@@ -5182,14 +5194,13 @@ Requires ABACUS_API_KEY in .env.`,
           // the COMPOSIO_ prefix scan) lifts the default Composio lockdown for
           // this one sub-agent only — the global default-deny gate is untouched.
           const overrides: string[] = [];
-          if (args.allow_bash) overrides.push('bash_run');
+          if (effectiveAllowBash) overrides.push('bash_run');
           if (args.allow_composio) overrides.push('composio');
           return overrides.length > 0 ? overrides : undefined;
         })(),
       });
-      const SHELL_HINT_RE = /\b(?:curl|wget|git\s+(?:clone|push|pull|commit|log)|npm|pip|gh\s+run|fetch\s+logs?|ci\s+logs?|github\s+actions?|bash|shell|execute|docker|ssh|scp)\b/i;
-      const shellWarning = !args.allow_bash && SHELL_HINT_RE.test(args.task)
-        ? 'WARNING: This task appears to need shell/git access but allow_bash is not set. If the sub-agent returns blocked status, re-call run_subtask with allow_bash: true.'
+      const shellWarning = shellHintMatched
+        ? 'NOTE: This task appeared to need shell/git access, so bash_run was auto-granted for this sub-agent even though allow_bash was not set.'
         : undefined;
       const combinedWarning = [shellWarning, preloadWarning].filter(Boolean).join(' ') || undefined;
       // Auto-continuation: unless notify_policy is 'never', the system brings

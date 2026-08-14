@@ -270,6 +270,9 @@ export const spawnAgentShape = {
   capabilities:    z.array(z.string()).optional(),
   modelTier:       z.enum(['pinned','auto','low','mid','high']).optional(),
   model:           z.string().optional(),
+  execEnabled:     z.boolean().optional().describe('Grant bash_run/fs_* exec tools to the spawned agent. Defaults to inheriting the parent (spawning) agent\'s own exec_enabled setting — set explicitly to override.'),
+  sshEnabled:      z.boolean().optional().describe('Grant ssh_run/ssh_upload/ssh_download to the spawned agent. Defaults to inheriting the parent agent\'s own ssh_enabled setting — set explicitly to override.'),
+  extraCoreTools:  z.array(z.string()).optional().describe('Tool names to elevate into the spawned agent\'s upfront ("core") toolset. Defaults to inheriting the parent agent\'s own extra_core_tools — set explicitly to override (pass [] to grant none).'),
 };
 export const spawnAgentSchema = z.object(spawnAgentShape);
 

@@ -37,6 +37,14 @@ export interface SpawnRequest {
   taskDescription?: string;
   model?:          string;     // optional override; otherwise triaged
   modelTier?:      string;     // optional override; otherwise inherits parent or 'auto'
+  // Capability inheritance — all default to the parent (spawning) agent's own
+  // values when omitted. Previously spawned agents always got exec_enabled=0,
+  // ssh_enabled=0, extra_core_tools=NULL regardless of what the parent could
+  // do, so a spawned agent could never call bash_run/ssh_run/elevated tools
+  // even when the parent had full access.
+  execEnabled?:    boolean;
+  sshEnabled?:     boolean;
+  extraCoreTools?: string[];
 }
 
 export interface SpawnResult {
@@ -187,13 +195,23 @@ function finalizeSpawn(
       ?? parent.model
       ?? config.voidai.model;
 
+    // Inherit exec/ssh/elevated-tool capability from the parent (spawning) agent
+    // by default — an explicit req field overrides. Fixes spawned agents always
+    // landing on exec_enabled=0/ssh_enabled=0/extra_core_tools=NULL regardless
+    // of what the parent could actually do.
+    const execEnabled = req.execEnabled !== undefined ? (req.execEnabled ? 1 : 0) : (parent.exec_enabled ? 1 : 0);
+    const sshEnabled  = req.sshEnabled  !== undefined ? (req.sshEnabled  ? 1 : 0) : (parent.ssh_enabled  ? 1 : 0);
+    const extraCoreTools = req.extraCoreTools !== undefined
+      ? (req.extraCoreTools.length ? JSON.stringify(req.extraCoreTools) : null)
+      : (parent.extra_core_tools ?? null);
+
     const id = randomUUID();
     getDb().prepare(`
       INSERT INTO agents
         (id, name, description, system_prompt, model, role, capabilities,
          status, temporary, spawn_depth, parent_agent_id, created_by_agent_id, expires_at,
-         provider, model_tier)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?)
+         provider, model_tier, exec_enabled, ssh_enabled, extra_core_tools)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       id,
       req.name,
@@ -208,6 +226,9 @@ function finalizeSpawn(
       expiresAt,
       triage.resolvedProvider ?? parent.provider ?? 'voidai',
       tierForSpawn,
+      execEnabled,
+      sshEnabled,
+      extraCoreTools,
     );
 
     if (triage.depthPenalty) {
