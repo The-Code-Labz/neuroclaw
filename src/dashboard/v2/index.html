@@ -776,6 +776,14 @@
     .flex-col-mobile { flex-direction: column; }
   }
 
+  /* Visually hidden but screen-reader-readable — for labels on inputs whose
+     purpose is already clear visually (e.g. via a placeholder/icon) but
+     still need a real accessible name. */
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+
   /* Hide/show utilities */
   .hide-mobile { display: block; }
   .show-mobile { display: none; }
@@ -1624,6 +1632,135 @@
   .nt-toolbar-btn:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); border-color: var(--line); }
   .nt-toolbar-btn.is-danger:hover { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--line-soft)); }
   .nt-toolbar-btn.is-active { color: var(--accent-2); border-color: color-mix(in srgb, var(--accent-2) 45%, var(--line-soft)); }
+
+  /* ============================================================
+     LIBRARY — "Calm Instrument" — "Library Workbench" redesign
+     320px document rail + reader pane, reusing the .mem-toolbar/.mem-panel
+     vocabulary above and the .nt-split rail/reader idiom from Notes. Root
+     bug this replaces: the global .stack is a horizontal flexbox on
+     desktop, but the old Library markup assumed it was vertical both at
+     the top level and in nested row groups — hence dedicated .lib-*
+     classes instead of reusing .stack.
+     ============================================================ */
+  .lib-toolbar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; margin-bottom: 16px;
+    border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px);
+  }
+  .lib-search-group { display: flex; gap: 8px; flex: 1 1 260px; min-width: 200px; }
+  .lib-scope-seg { display: inline-flex; border: 1px solid var(--line-soft); border-radius: var(--radius-control, 2px); overflow: hidden; }
+  .lib-seg-btn {
+    background: transparent; border: 0; border-right: 1px solid var(--line-soft);
+    color: var(--text-soft); font-family: var(--mono); font-size: 11px;
+    letter-spacing: 0.1em; text-transform: uppercase; padding: 7px 12px; cursor: pointer;
+    transition: background 140ms ease-out, color 140ms ease-out;
+  }
+  .lib-seg-btn:last-child { border-right: 0; }
+  .lib-seg-btn:hover { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); }
+  .lib-seg-btn.is-active { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); }
+  .lib-tag-filter { flex: 0 1 180px; min-width: 140px; }
+  .lib-scope-note { flex: 1 1 100%; }
+
+  .lib-add-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+  @media (max-width: 640px) { .lib-add-grid { grid-template-columns: 1fr; } }
+  .lib-add-heading { font-family: var(--display); font-size: 13px; font-weight: 600; color: var(--text); margin: 0 0 8px; }
+  .lib-add-section > .nc-input { margin-top: 0; }
+  .lib-dropzone {
+    display: flex; flex-direction: column; gap: 10px; align-items: flex-start;
+    border: 1px dashed var(--line); border-radius: var(--radius-panel, 6px);
+    padding: 14px; transition: border-color 140ms ease-out, background 140ms ease-out;
+  }
+  .lib-dropzone.is-drag { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+  .lib-dropzone-text { font-size: 12px; color: var(--text-soft); }
+  .lib-add-tags { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line-soft); display: flex; flex-direction: column; gap: 6px; max-width: 420px; }
+
+  .lib-split { display: grid; grid-template-columns: 320px 1fr; gap: 20px; align-items: start; }
+  .lib-mobile-tabs { display: none; gap: 6px; margin-bottom: 12px; }
+  .lib-mobile-tabs button { flex: 1; }
+  @media (max-width: 900px) {
+    .lib-split { grid-template-columns: 1fr; }
+    .lib-mobile-tabs { display: flex !important; }
+    .lib-mobile-hide { display: none !important; }
+  }
+
+  .lib-rail-list { display: flex; flex-direction: column; gap: 6px; }
+  .lib-row {
+    display: flex; align-items: stretch; gap: 4px; position: relative;
+    border: 1px solid var(--line-soft); border-left: 2px solid transparent;
+    border-radius: var(--radius-panel, 6px); background: var(--panel);
+    transition: background 140ms ease-out, border-color 140ms ease-out;
+  }
+  .lib-row:hover { background: color-mix(in srgb, var(--accent) 3%, transparent); border-color: var(--line); }
+  .lib-row.is-active { border-left-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line-soft)); }
+  .lib-row-select {
+    flex: 1 1 auto; min-width: 0; text-align: left; background: transparent; border: 0;
+    color: inherit; font: inherit; padding: 10px 8px 10px 12px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 4px;
+  }
+  .lib-row-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-panel, 6px); }
+  .lib-row-title { font-weight: 600; font-size: 13px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lib-row-meta { font-size: 11px; color: var(--text-soft); font-family: var(--mono); display: flex; flex-wrap: wrap; gap: 4px 6px; }
+  .lib-row-tags { display: flex; gap: 4px; flex-wrap: wrap; }
+  .lib-row-error { padding: 0 12px 8px; font-size: 11px; color: var(--danger); }
+
+  .lib-row-menu-wrap { position: relative; flex: 0 0 auto; display: flex; align-items: flex-start; padding: 8px 8px 0 0; }
+  .lib-row-menu-btn {
+    width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center;
+    border-radius: 6px; border: 1px solid var(--line-soft); background: transparent;
+    color: var(--text-soft); cursor: pointer;
+    transition: background 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+  }
+  .lib-row-menu-btn:hover, .lib-row-menu-btn[aria-expanded="true"] { background: color-mix(in srgb, var(--text) 5%, transparent); color: var(--text); border-color: var(--line); }
+  .lib-menu {
+    position: absolute; top: calc(100% + 4px); right: 0; min-width: 170px; z-index: 20;
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius-panel, 6px);
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35); padding: 4px; display: flex; flex-direction: column; gap: 2px;
+  }
+  .lib-menu--up { top: auto; bottom: calc(100% + 4px); }
+  .lib-menu-item {
+    text-align: left; background: transparent; border: 0; color: var(--text); font-family: var(--mono);
+    font-size: 11px; letter-spacing: 0.06em; padding: 8px 10px; border-radius: 4px; cursor: pointer; min-height: 32px;
+  }
+  .lib-menu-item:hover, .lib-menu-item:focus-visible { background: color-mix(in srgb, var(--text) 6%, transparent); outline: none; }
+  .lib-menu-item.is-danger { color: var(--danger); }
+  .lib-menu-item.is-danger:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+  .lib-menu-item:disabled { opacity: 0.5; cursor: not-allowed; }
+
+  .lib-skel-row {
+    height: 60px; border-radius: var(--radius-panel, 6px); border: 1px solid var(--line-soft);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--text) 4%, transparent) 25%, color-mix(in srgb, var(--text) 8%, transparent) 37%, color-mix(in srgb, var(--text) 4%, transparent) 63%);
+    background-size: 400% 100%; animation: lib-shimmer 1.6s ease-in-out infinite;
+  }
+  @keyframes lib-shimmer { 0% { background-position: 100% 0; } 100% { background-position: 0 0; } }
+  .lib-empty, .lib-hint { padding: 20px 12px; text-align: center; color: var(--text-soft); font-size: 12px; }
+
+  .lib-match {
+    display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+    border: 1px solid var(--line-soft); border-left: 2px solid var(--accent);
+    border-radius: var(--radius-panel, 6px); background: var(--panel);
+  }
+  .lib-match-meta { font-size: 10px; color: var(--text-soft); }
+  .lib-match-excerpt { font-size: 11px; white-space: pre-wrap; word-break: break-word; color: color-mix(in srgb, var(--text) 90%, transparent); line-height: 1.5; }
+
+  .lib-reader { border: 1px solid var(--line-soft); border-radius: var(--radius-panel, 6px); background: var(--panel); min-width: 0; }
+  .lib-reader-empty { padding: 48px 24px; text-align: center; color: var(--text-soft); font-size: 13px; }
+  .lib-reader-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--line-soft); flex-wrap: wrap; }
+  .lib-reader-title { font-family: var(--display); font-weight: 600; font-size: 16px; color: var(--text); word-break: break-word; }
+  .lib-reader-meta { font-size: 11px; color: var(--text-soft); margin-top: 4px; }
+  .lib-reader-section { display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line-soft); }
+  .lib-reader-body-wrap { padding: 18px 16px; }
+  /* Body text is readable prose, not mono — mono stays reserved for
+     filenames/offsets/technical metadata elsewhere on this page. Verbatim
+     whitespace is preserved via pre-wrap on a plain div, not a <pre> tag. */
+  .lib-reader-body { font-family: var(--display); font-size: 15px; line-height: 1.65; color: var(--text); white-space: pre-wrap; word-break: break-word; max-width: 72ch; }
+  .lib-reader-actions { display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 16px 16px; }
+
+  .lib-msg { padding: 8px 12px; border-radius: var(--radius-panel, 6px); border: 1px solid var(--line-soft); font-family: var(--mono); font-size: 12px; }
+  .lib-msg.is-ok { border-left: 3px solid var(--accent-2); color: var(--accent-2); }
+  .lib-msg.is-err { border-left: 3px solid var(--danger); color: var(--danger); }
+  @media (prefers-reduced-motion: reduce) {
+    .lib-skel-row { animation: none !important; }
+  }
 
   /* ============================================================
      CONNECT — "Calm Instrument"
