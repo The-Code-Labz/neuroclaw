@@ -4710,7 +4710,7 @@
         ]
       },
       "resolution": {
-        "description": "Resolution tier, e.g. \"1K\", \"2K\", \"4K\". Supported values vary by model. Default \"1K\".",
+        "description": "Resolution tier, e.g. \"1K\", \"2K\", \"4K\". Only honored by grok-imagine-edit, grok-imagine-quality-edit, grok-imagine-image-2-0-edit, wan-2-7-pro-edit, gpt-image-2-edit, nano-banana-2-edit, nano-banana-pro-edit, seedream-v5-pro-edit, qwen-image-3-edit, qwen-image-3-pro-edit. Silently dropped (not sent) on every other model — they 400 if it's included at all.",
         "type": "string"
       },
       "output_format": {
@@ -4906,7 +4906,7 @@
         "description": "Search query. 2-8 keywords work better than full sentences."
       },
       "category": {
-        "description": "Search category (default general). Use \"it\" for programming/dev queries, \"science\" for academic papers, \"news\" with time_range=day for fresh news.",
+        "description": "Search category (default general). Use \"general\" for everything including programming/dev queries — its engines (Google CSE etc.) already index and rank StackOverflow/GitHub/MDN better than the specialist scrapers. \"science\" for academic papers, \"news\" with time_range=day for fresh news. \"it\" is retired (routed to general automatically) — kept only for backward compatibility.",
         "type": "string",
         "enum": [
           "general",

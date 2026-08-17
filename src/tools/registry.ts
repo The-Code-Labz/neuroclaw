@@ -19,7 +19,7 @@ import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { resolveImageInput, readLocalImageFile, validateImageIntegrity } from './image-input';
+import { resolveImageInput, readLocalImageFile, validateImageIntegrity, VENICE_EDIT_RESOLUTION_MODELS } from './image-input';
 import {
   searchMemoryTool,
   writeVaultNoteTool, saveSessionSummaryTool, compactContextTool,
@@ -2136,10 +2136,17 @@ Requires VENICE_API_KEY in .env.`,
       if (!resolved.ok) return { ok: false, error: resolved.error };
       const image = resolved.value;
 
+      const editModel = args.model?.trim();
       const reqBody: Record<string, unknown> = { prompt, image, safe_mode: false };
-      if (args.model?.trim())         reqBody.model = args.model.trim();
+      if (editModel)                  reqBody.model = editModel;
       if (args.aspect_ratio)          reqBody.aspect_ratio = args.aspect_ratio;
-      if (args.resolution?.trim())    reqBody.resolution = args.resolution.trim();
+      if (args.resolution?.trim()) {
+        if (editModel && VENICE_EDIT_RESOLUTION_MODELS.has(editModel)) {
+          reqBody.resolution = args.resolution.trim();
+        } else {
+          logger.debug('venice_image_edit: dropping resolution — unsupported by model', { model: editModel || '(default)' });
+        }
+      }
       if (args.output_format)         reqBody.output_format = args.output_format;
       if (args.quality)               reqBody.quality = args.quality;
 

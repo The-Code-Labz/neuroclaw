@@ -296,3 +296,21 @@ export async function readLocalImageFile(
     return { ok: false, error: `failed to read image path '${rawPath}': ${(err as Error).message}` };
   }
 }
+
+// Venice /image/edit models that actually accept a `resolution` field.
+// Verified live against GET /api/v1/models?type=all — model_spec.constraints
+// only carries a `resolutions` array for these; the rest (qwen-edit-uncensored,
+// seedream-v5-lite-edit, firered-image-edit, etc.) 400 with "Resolution is
+// not supported by model '<id>'" if the field is sent at all. 2026-08-17.
+export const VENICE_EDIT_RESOLUTION_MODELS = new Set([
+  'grok-imagine-edit',
+  'grok-imagine-quality-edit',
+  'grok-imagine-image-2-0-edit',
+  'wan-2-7-pro-edit',
+  'gpt-image-2-edit',
+  'nano-banana-2-edit',
+  'nano-banana-pro-edit',
+  'seedream-v5-pro-edit',
+  'qwen-image-3-edit',
+  'qwen-image-3-pro-edit',
+]);

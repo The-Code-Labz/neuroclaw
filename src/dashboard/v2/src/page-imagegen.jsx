@@ -387,7 +387,11 @@ const ImageGen = () => {
   const safetyLevels = currentProvider?.safetyLevels || [];
   const supportsCount = currentProvider?.supportsCount ?? (provider === 'abacus_image');
   const supportsNegative = currentProvider?.supportsNegative ?? (provider === 'generate_image_venice');
-  const supportsResolution = resolutions.length > 0;
+  // resolutionModels (if present) means resolution support varies per-model
+  // within this provider — e.g. Venice · Edit, where only ~10 of 20 models
+  // accept the field and the rest 400 if it's sent at all.
+  const resolutionModels = currentProvider?.resolutionModels || null;
+  const supportsResolution = resolutions.length > 0 && (!resolutionModels || resolutionModels.includes(model));
   const supportsSafety = currentProvider?.supportsSafety ?? false;
 
   // Keep resolution/safety valid for the selected provider.
@@ -396,6 +400,15 @@ const ImageGen = () => {
     setSafety(prev => (safetyLevels.includes(prev) ? prev : (safetyLevels.length ? '4' : '')));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [provider, providers]);
+
+  // Some providers (Venice · Edit) support resolution only on a subset of
+  // models — clear it when switching to a model that doesn't accept it, so
+  // a stale value can't get silently forwarded (server also gates this, but
+  // keep the UI honest about what will actually be sent).
+  React.useEffect(() => {
+    if (resolutionModels && !resolutionModels.includes(model)) setResolution('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model, resolutionModels]);
 
   const onGenerate = React.useCallback(async () => {
     const clean = prompt.trim();

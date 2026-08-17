@@ -3,6 +3,7 @@ import { execFileSync } from 'child_process';
 import { tokenMatches } from './auth';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
+import { VENICE_EDIT_RESOLUTION_MODELS } from '../tools/image-input';
 import {
   getDb, createSession, getAllAgents, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
@@ -2187,6 +2188,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     supportsSafety?: boolean;  // fal content-filter tolerance
     supportsCompose?: boolean; // Grok blend (2 images)
     resolutions?:    string[];
+    resolutionModels?: string[]; // subset of `models` that actually accept `resolution` (Venice edit)
     note?:           string;
   }
 
@@ -2215,7 +2217,9 @@ export function registerApiRoutes(app: Hono<any>): void {
     // Venice /image/edit — dedicated edit endpoint (peer of generate_image_venice).
     // Model catalog mirrors veniceImageEditShape (schemas.ts). Omit model → Venice
     // built-in default (qwen-edit). NOTE: the edit tool takes NO `operation` field.
-    { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, models: ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-quality-edit', 'qwen-image-2-edit', 'qwen-image-2-pro-edit', 'wan-2-7-pro-edit', 'flux-2-max-edit', 'gpt-image-2-edit', 'gpt-image-1-5-edit', 'nano-banana-2-edit', 'nano-banana-pro-edit', 'nano-banana-2-lite-edit', 'luma-uni-1-edit', 'luma-uni-1-max-edit', 'seedream-v5-lite-edit', 'seedream-v5-pro-edit', 'seedream-v4-edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
+    // resolutions is advisory only — only resolutionModels actually accept the
+    // field (rest 400 if sent); enforced server-side via VENICE_EDIT_RESOLUTION_MODELS.
+    { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, models: ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-quality-edit', 'qwen-image-2-edit', 'qwen-image-2-pro-edit', 'wan-2-7-pro-edit', 'flux-2-max-edit', 'gpt-image-2-edit', 'gpt-image-1-5-edit', 'nano-banana-2-edit', 'nano-banana-pro-edit', 'nano-banana-2-lite-edit', 'luma-uni-1-edit', 'luma-uni-1-max-edit', 'seedream-v5-lite-edit', 'seedream-v5-pro-edit', 'seedream-v4-edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'], resolutionModels: [...VENICE_EDIT_RESOLUTION_MODELS] },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
     { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
     // Real image-conditioned edit via the logged-in ChatGPT browser session
@@ -2370,7 +2374,11 @@ export function registerApiRoutes(app: Hono<any>): void {
         // Venice's edit tool is a dedicated endpoint — NO `operation` field.
         // aspect_ratio omitted unless explicit: Venice's own schema treats
         // omit/'auto' as "infer from input image" (preserve source shape).
-        toolArgs = { prompt, input_image: inputImage, model, ...(resolution ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
+        // resolution: only ~10 of 20 edit models accept it at all — the rest
+        // 400 with "Resolution is not supported by model '<id>'" if it's sent.
+        // See VENICE_EDIT_RESOLUTION_MODELS (image-input.ts), verified live 2026-08-17.
+        const veniceResolutionOk = !!model && VENICE_EDIT_RESOLUTION_MODELS.has(model);
+        toolArgs = { prompt, input_image: inputImage, model, ...(resolution && veniceResolutionOk ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'grok_image_edit') {
         const p = await stageImageToTemp(inputImage); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };
