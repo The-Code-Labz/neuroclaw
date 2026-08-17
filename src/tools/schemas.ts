@@ -578,7 +578,7 @@ export const listSkillsSchema = z.object(listSkillsShape);
 
 export const webSearchShape = {
   query:       z.string().describe('Search query. 2-8 keywords work better than full sentences.'),
-  category:    z.enum(['general', 'news', 'images', 'videos', 'it', 'science', 'files', 'social media', 'map']).optional().describe('Search category (default general). Use "it" for programming/dev queries, "science" for academic papers, "news" with time_range=day for fresh news.'),
+  category:    z.enum(['general', 'news', 'images', 'videos', 'it', 'science', 'files', 'social media', 'map']).optional().describe('Search category (default general). Use "general" for everything including programming/dev queries — its engines (Google CSE etc.) already index and rank StackOverflow/GitHub/MDN better than the specialist scrapers. "science" for academic papers, "news" with time_range=day for fresh news. "it" is retired (routed to general automatically) — kept only for backward compatibility.'),
   time_range:  z.enum(['day', 'month', 'year']).optional().describe('Restrict results to this recency window.'),
   max_results: z.number().int().min(1).max(25).optional().describe('Max results to return (default 8).'),
 };

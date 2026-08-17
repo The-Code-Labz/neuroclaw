@@ -1188,13 +1188,21 @@ export const config = {
       baseUrl:   process.env.SEARXNG_BASE_URL?.trim() || 'https://searxng.neurolearninglabs.com',
       enabled:   process.env.SEARXNG_ENABLED !== 'false',
       timeoutMs: parseInt(process.env.SEARXNG_TIMEOUT_MS ?? '20000', 10),
-      // When a general-category search returns zero results (the default engine
-      // set — brave/ddg/startpage — is frequently blocked from datacenter IPs),
-      // retry once pinned to these engines. Reachability is time-varying, so we
-      // fan out across several known-survivable engines instead of betting on a
-      // single one (bing alone times out intermittently).
+      // When a general-category search returns zero results OR fails the
+      // relevance gate (see assessRelevance below), retry once pinned to these
+      // engines. `bing`/bare `duckduckgo` are dead from our IP (soft-blocked /
+      // CAPTCHA'd) — `google cse` and `duckduckgo web` are the verified-working
+      // replacements (2026-08-17 investigation). NOTE: the `engines=` param is
+      // ADDITIVE to whatever `categories=general` already resolves to, not an
+      // exclusive allow-list — this is defense-in-depth for when the default
+      // engine set itself goes bad, not a hard swap.
       fallbackEngines: process.env.SEARXNG_FALLBACK_ENGINES?.trim()
-        || 'bing,google,brave,duckduckgo,mojeek,wikipedia,stackoverflow',
+        || 'google cse,duckduckgo web',
+      // Relevance gate threshold: fraction (0-1) of significant query tokens
+      // that must appear across the top-5 results' title+snippet text. Kept
+      // configurable rather than hardcoded — LogAnalyst can tune this from
+      // trended {engineDiversity, tokenCoverage} hive_mind data once live.
+      relevanceTokenCoverage: parseFloat(process.env.SEARXNG_RELEVANCE_TOKEN_COVERAGE ?? '0.5'),
     };
   },
   get composio() {

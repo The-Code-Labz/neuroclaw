@@ -4423,14 +4423,20 @@ Requires ABACUS_API_KEY in .env.`,
   {
     name:        'web_search',
     core:        true,
-    description: 'Search the live web via the NeuroClaw SearXNG metasearch instance (aggregates Google, Bing, Brave, DuckDuckGo, Wikipedia, arXiv, GitHub, and more). Returns result list with {title, url, snippet, engine} plus instant answers when available. Use category="it" for programming/dev queries, "science" for academic papers, "news" with time_range="day" for current events. To read the full rendered content of a specific URL, use browserless_fetch instead.',
+    description: 'Search the live web via the NeuroClaw SearXNG metasearch instance (aggregates Google, Bing, Brave, DuckDuckGo, Wikipedia, arXiv, GitHub, and more). Returns result list with {title, url, snippet, engine} plus instant answers when available. Use category="general" (default) for everything including programming/dev queries, "science" for academic papers, "news" with time_range="day" for current events. category="it" is retired and auto-routes to general. If the response carries `quality_warning: true`, the results are weak (single-engine and/or low query-term coverage) — treat with suspicion and consider escalating to perplexity_search or browserless_fetch on a known source. To read the full rendered content of a specific URL, use browserless_fetch instead.',
     schema:      S.webSearchSchema,
     shape:       S.webSearchShape,
     gate:        gateSearch,
     handler: async (args, ctx) => {
-      const { baseUrl, timeoutMs, fallbackEngines } = config.searxng;
+      const { baseUrl, timeoutMs, fallbackEngines, relevanceTokenCoverage } = config.searxng;
       const maxResults = args.max_results ?? 8;
-      const category   = args.category ?? 'general';
+      // category="it" is retired (its engine set is site-specific API scrapers
+      // that collapse on multi-concept queries — general's Google CSE already
+      // indexes/ranks SO/GitHub/MDN better). Alias rather than reject so stale
+      // callers self-heal instead of hitting a validation error.
+      const requestedCategory = args.category ?? 'general';
+      const retiredIt = requestedCategory === 'it';
+      const category  = retiredIt ? 'general' : requestedCategory;
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const doSearch = async (engines?: string): Promise<any> => {
@@ -4445,67 +4451,147 @@ Requires ABACUS_API_KEY in .env.`,
         return res.json();
       };
 
+      type ResultRow = { title: string; url: string; snippet: string; engine: string; published?: string };
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const normalize = (rows: any[]): ResultRow[] => rows.slice(0, maxResults).map((r: any) => ({
+        title:   r.title ?? '',
+        url:     r.url ?? '',
+        snippet: typeof r.content === 'string' ? r.content.slice(0, 300) : '',
+        engine:  r.engine ?? '',
+        ...(r.publishedDate ? { published: r.publishedDate } : {}),
+      }));
+
+      // ── Relevance gate ────────────────────────────────────────────────────
+      // Root cause this guards against: a bot-blocked engine returning HTTP 200
+      // with N results keyed off only the first word of the query (e.g. Bing on
+      // "python asyncio semaphore" → generic "python" results). Zero-result
+      // detection alone can't catch that — the ladder needs a quality signal.
+      // Conjunction of two signals (neither is sufficient alone):
+      //   - single-engine result set (diversity <= 1) — a legit direct hit
+      //     (Wikipedia infobox, WolframAlpha) is also single-engine and correct,
+      //     so this alone false-positives on those.
+      //   - low query-term coverage — naive term overlap alone false-positives
+      //     too (e.g. "rust" matching the video game for a tokio/rust query).
+      // Only the conjunction reproduces the actual failure signature.
+      const STOPWORDS = new Set(['a', 'an', 'the', 'of', 'in', 'on', 'at', 'to', 'for', 'and', 'or', 'is', 'are', 'how', 'what', 'why', 'vs', 'with', 'by']);
+      const significantTokens = (q: string): string[] => q.toLowerCase().split(/\s+/)
+        .map(t => t.replace(/[^\w-]/g, ''))
+        .filter(t => t.length > 1 && !STOPWORDS.has(t));
+      const assessRelevance = (q: string, rows: ResultRow[]): { ok: boolean; engineDiversity: number; tokenCoverage: number } => {
+        if (rows.length === 0) return { ok: false, engineDiversity: 0, tokenCoverage: 0 };
+        const engineDiversity = new Set(rows.map(r => r.engine)).size;
+        const tokens = significantTokens(q);
+        if (tokens.length === 0) return { ok: true, engineDiversity, tokenCoverage: 1 };
+        const haystack = rows.slice(0, 5).map(r => `${r.title} ${r.snippet}`.toLowerCase()).join(' ');
+        const tokenCoverage = tokens.filter(t => haystack.includes(t)).length / tokens.length;
+        return { ok: !(engineDiversity <= 1 && tokenCoverage < relevanceTokenCoverage), engineDiversity, tokenCoverage };
+      };
+
+      type Quality = ReturnType<typeof assessRelevance>;
+      // Tracks the best-scoring non-empty candidate seen across tiers, so the
+      // terminal response can fall back to "least-bad" results (with an honest
+      // quality_warning) rather than nothing, when every tier fails the gate.
+      let best: { results: ResultRow[]; source: string; quality: Quality } | null = null;
+      const consider = (results: ResultRow[], source: string): { results: ResultRow[]; source: string; quality: Quality } => {
+        const quality = assessRelevance(args.query, results);
+        const cand = { results, source, quality };
+        if (results.length > 0 && (!best || quality.tokenCoverage > best.quality.tokenCoverage)) best = cand;
+        return cand;
+      };
+      const appendNote = (out: Record<string, unknown>, note: string) => {
+        out.note = out.note ? `${out.note}; ${note}` : note;
+      };
+
       try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let data: any = {};
+        let usedFallback = false;
+        let usedBrowserFallback = false;
+        let final: { results: ResultRow[]; source: string; quality: Quality } | null = null;
+
         // Tier 0 (primary, when keyed): Brave Search API — an official JSON
         // endpoint that isn't bot-challenged from datacenter IPs, unlike the
         // SearXNG scraper engines below. Falls through to the SearXNG +
-        // headless-browser ladder on error or empty result.
-        if (config.brave.enabled && ['general', 'news', 'it', 'science'].includes(category)) {
+        // headless-browser ladder on error, empty result, or failed quality gate.
+        if (config.brave.enabled && ['general', 'news', 'science'].includes(category)) {
           try {
             const braveRows = await braveSearch(args.query, { count: maxResults, timeRange: args.time_range });
-            if (braveRows.length > 0) {
-              logHive('web_search', `registry: web_search "${args.query.slice(0, 80)}"`, ctx.agentId ?? undefined, {
-                query: args.query, category, count: braveRows.length, engine: 'brave-api',
-              });
-              return { ok: true, query: args.query, category, count: braveRows.length, results: braveRows };
-            }
+            const cand = consider(braveRows, 'brave-api');
+            if (cand.quality.ok) final = cand;
           } catch (err) {
             logger.warn('web_search: Brave primary failed, falling back to SearXNG', { error: (err as Error).message });
           }
         }
 
-        let data = await doSearch();
-        let usedFallback = false;
-        // The default general engine set (brave/ddg/startpage/…) is frequently
-        // blocked from datacenter IPs (CAPTCHA, timeouts). When general search
-        // comes back empty, retry once pinned to known-reachable engines.
-        if ((data.results?.length ?? 0) === 0 && category === 'general' && fallbackEngines) {
-          data = await doSearch(fallbackEngines);
-          usedFallback = true;
+        if (!final) {
+          data = await doSearch();
+          const cand = consider(normalize(data.results ?? []), 'searxng-default');
+          final = cand.quality.ok ? cand : null;
+
+          // The default general engine set is frequently blocked from datacenter
+          // IPs (CAPTCHA, timeouts) or — the harder case — returns 200 with junk
+          // (single-engine, off-topic). Either failure mode retries once pinned
+          // to known-reachable engines.
+          if (!final && category === 'general' && fallbackEngines) {
+            const data2 = await doSearch(fallbackEngines);
+            const cand2 = consider(normalize(data2.results ?? []), 'searxng-fallback');
+            usedFallback = true;
+            data = data2;
+            final = cand2.quality.ok ? cand2 : null;
+          }
         }
 
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        let results = (data.results ?? []).slice(0, maxResults).map((r: any) => ({
-          title:   r.title ?? '',
-          url:     r.url ?? '',
-          snippet: typeof r.content === 'string' ? r.content.slice(0, 300) : '',
-          engine:  r.engine ?? '',
-          ...(r.publishedDate ? { published: r.publishedDate } : {}),
-        }));
-
-        // Final tier: when SearXNG's whole engine set is blocked (every engine
-        // CAPTCHA'd/timed-out → 0 results), drive a real headless Chromium over
-        // Bing's HTML results page, which is not bot-challenged from the same IP.
-        // Only for general queries, and only when Browserless is configured.
-        let usedBrowserFallback = false;
-        if (results.length === 0 && category === 'general' && config.browser.enabled) {
+        // Final tier: when SearXNG's whole engine set is blocked or junk, drive
+        // a real headless Chromium over Bing's HTML results page, which is not
+        // bot-challenged from the same IP. Only for general queries, and only
+        // when Browserless is configured.
+        if (!final && category === 'general' && config.browser.enabled) {
           const browserRows = await bingSearchViaBrowser(args.query, maxResults);
-          if (browserRows.length > 0) { results = browserRows; usedBrowserFallback = true; }
+          const cand = consider(browserRows, 'browser-bing');
+          if (cand.results.length > 0) {
+            usedBrowserFallback = true;
+            final = cand.quality.ok ? cand : final;
+          }
         }
 
+        // Every tier exhausted without clearing the gate — surface the
+        // least-bad non-empty candidate (if any) rather than nothing, but mark
+        // it loudly so callers can't mistake it for a clean hit.
+        if (!final) final = best ?? { results: [], source: 'none', quality: { ok: false, engineDiversity: 0, tokenCoverage: 0 } };
+
+        const results = final.results.slice(0, maxResults);
         const out: Record<string, unknown> = { ok: true, query: args.query, category, count: results.length, results };
+        if (retiredIt) appendNote(out, 'category "it" is retired; routed to general');
         if (Array.isArray(data.answers) && data.answers.length > 0)         out.answers     = data.answers.slice(0, 3);
         if (Array.isArray(data.suggestions) && data.suggestions.length > 0) out.suggestions = data.suggestions.slice(0, 5);
-        if (usedBrowserFallback) out.note = 'SearXNG engines were all blocked; results come from Bing via headless browser';
-        else if (usedFallback) out.note = `default engines returned nothing; retried with engines=${fallbackEngines}`;
+
+        if (!final.quality.ok && results.length > 0) {
+          // Prominent by design — this must not read as a footnote on an
+          // apparent success. ok:true + quality_warning:true means "I found
+          // something but don't trust it without verification."
+          out.quality_warning = true;
+          out.quality = {
+            source:          final.source,
+            engineDiversity: final.quality.engineDiversity,
+            tokenCoverage:   Math.round(final.quality.tokenCoverage * 100) / 100,
+          };
+          appendNote(out, 'low-confidence results (single-engine and/or low query-term coverage) after exhausting all tiers — verify independently before relying on this');
+        } else if (usedBrowserFallback) {
+          appendNote(out, 'SearXNG engines were all blocked or low-quality; results come from Bing via headless browser');
+        } else if (usedFallback) {
+          appendNote(out, `default engines returned nothing/low-quality; retried with engines=${fallbackEngines}`);
+        }
+
         if (results.length === 0) {
+          out.quality_warning = true;
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const dead = (data.unresponsive_engines ?? []).map((e: any) => (Array.isArray(e) ? e.join(':') : String(e)));
-          out.note = `no results${dead.length > 0 ? ` — unresponsive engines: ${dead.join(', ')}` : ''}. Try category="it"/"science"/"news", different keywords, or browserless_fetch on a known source URL.`;
+          appendNote(out, `no results${dead.length > 0 ? ` — unresponsive engines: ${dead.join(', ')}` : ''}. Try category="science"/"news", different keywords, or browserless_fetch on a known source URL.`);
         }
 
         logHive('web_search', `registry: web_search "${args.query.slice(0, 80)}"`, ctx.agentId ?? undefined, {
           query: args.query, category, count: results.length, usedFallback, usedBrowserFallback,
+          source: final.source, engineDiversity: final.quality.engineDiversity, tokenCoverage: final.quality.tokenCoverage, qualityOk: final.quality.ok,
         });
         return out;
       } catch (err) {
