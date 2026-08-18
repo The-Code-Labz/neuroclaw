@@ -17,6 +17,7 @@ import { formatAndDrainInbox } from './agent-inbox';
 import { getMemoryProvider } from '../memory/providers';
 import type { MemoryContext } from '../memory/memory-provider';
 import { getContext as getUserContext } from '../system/user-profiler';
+import { resolveWorkspace } from '../system/workspace';
 import { logger } from '../utils/logger';
 import { config } from '../config';
 import { buildCachedSystemBlocks } from '../system/prompt-cache';
@@ -99,7 +100,7 @@ const SPAWN_GUIDANCE_TEXT =
 // Bump PROMPT_VERSION whenever a prompt constant changes. The caches
 // (teamSectionCache, orchSectionCache, stable-prompt hash) are invalidated
 // automatically so the provider sees fresh bytes.
-const PROMPT_VERSION = '6';
+const PROMPT_VERSION = '7';
 
 const RUN_SUBTASK_GUIDANCE =
   '\n\nYou can delegate independent sub-tasks in parallel with `run_subtask`. ' +
@@ -133,13 +134,50 @@ const WORKSPACE_DIRECTIVE = `
 
 ## Where your files go
 
-You have a scoped workspace — its absolute path is in the \`$WORKSPACE_DIR\` environment variable (\`echo "$WORKSPACE_DIR"\` in \`bash_run\`).
+You have a scoped workspace. Its literal absolute path is printed in the "Your workspace" line below — use that exact string. It is also exported as \`$WORKSPACE_DIR\` for shell commands.
 
-- **Relative paths** in \`bash_run\`, \`fs_write\`, and \`fs_read\` resolve INSIDE that workspace. Prefer them — leave \`cwd\` unset and new project files land in the right place automatically.
-- **Absolute paths still work** for reading and editing existing code (shared-read model). Use them for real repository work.
+- **Relative paths** in \`bash_run\`, \`fs_write\`, \`fs_read\`, \`fs_list\`, and \`fs_search\` resolve INSIDE that workspace. Prefer them — leave \`cwd\`/\`path\` unset and both reads and new files land in the right place automatically.
+- **\`$WORKSPACE_DIR\` only expands in \`bash_run\`** (it is a shell variable). The \`fs_*\` tools do NOT run a shell and will treat \`$WORKSPACE_DIR/foo\` as a literal, nonexistent path. In \`fs_*\`, use a relative path or the literal absolute path from below.
+- **Your workspace starts EMPTY.** Nothing is pre-cloned into it. If you need a repository, clone it first (\`git clone <url> .\` in \`bash_run\` with \`cwd\` unset) — do not \`fs_read\` a source file before you have fetched it. A "no such file or directory" on your first read almost always means you skipped this step.
+- **Absolute paths still work** for reading and editing existing code (shared-read model). Use them for real repository work — but only under the allowed roots (see below). Never invent conventional-looking paths like \`/workspace\`, \`/app\`, or \`/repo\`; those are container conventions this system does not use.
 - **Never create new project directories inside the app/deploy tree.** That tree is a live git checkout: files written there pollute \`git status\`, and a deploy-time \`git clean\`/\`reset --hard\` will delete your work without warning.
 
 If you need scratch that outlives the session TTL, write under \`"$WORKSPACE_DIR/_shared/<project>"\` — ALWAYS anchored to \`$WORKSPACE_DIR\`. Never a bare relative \`_shared/\`: that resolves against your current directory, so while doing repo work it lands inside the deploy tree — the exact thing this section forbids.`;
+
+/**
+ * The one piece of workspace guidance that CANNOT live in the cached sections.
+ *
+ * The resolved path embeds sessionId, but `teamSectionCache` is keyed by agentId
+ * only and `orchSectionCache` is a single global slot — interpolating a
+ * session-specific path into either would serve one session's workspace path to
+ * a different session. So it is built per-turn at the call site, where both ids
+ * are in scope. Deterministic for a given (session, agent), so the stable-prefix
+ * hash stays byte-identical across restarts.
+ *
+ * Root cause this fixes: the directive named only `$WORKSPACE_DIR`, which the
+ * `fs_*` tools cannot expand (no shell). An agent reaching for a file tool first
+ * had no way to learn its workspace path and fell back to a container-convention
+ * guess (`/workspace`), which failed the EXEC_ROOT boundary check.
+ */
+function buildWorkspacePathBlock(
+  sessionId: string | null | undefined,
+  agentId: string | null | undefined,
+): string {
+  if (!config.workspace.enabled) return '';
+  let dir: string;
+  try {
+    // Same call the exec/fs tools make — idempotent, and creates the dir so the
+    // path we advertise is guaranteed to exist by the time the agent uses it.
+    dir = resolveWorkspace(sessionId ?? null, agentId ?? null);
+  } catch {
+    return '';  // never fail prompt building on a filesystem hiccup
+  }
+  const roots = config.exec.roots;
+  const rootsLine = roots.length
+    ? `\nFilesystem access is limited to these roots: ${roots.join(', ')} — paths outside them are refused.`
+    : '';
+  return `\n\n### Your workspace\nLiteral path (usable directly in \`fs_*\` tools): \`${dir}\`\nIt starts EMPTY — clone or create what you need before reading from it.${rootsLine}`;
+}
 
 // Token-optimization directives (spec 2026-07-10, Component A). Plain system-
 // prompt text → provider-agnostic by construction: works on all 14 backends and
@@ -559,6 +597,11 @@ export async function buildPromptTiers(
   }
   if (agentRecord?.ssh_enabled) stable += SSH_DISCIPLINE;
   if (agentRecord?.exec_enabled) stable += SKILL_DISCIPLINE;
+  // Literal workspace path — only for agents that actually have exec/fs tools,
+  // so we don't materialize workspace dirs for agents that never touch the
+  // filesystem. Deliberately NOT inside buildTeamSection: that cache is keyed by
+  // agentId without sessionId (see buildWorkspacePathBlock).
+  if (agentRecord?.exec_enabled) stable += buildWorkspacePathBlock(sessionId, agentId);
 
   // ── CONTEXT TIER ────────────────────────────────────────────────────────────
   const context: string[] = [];
