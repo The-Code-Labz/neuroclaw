@@ -94,6 +94,12 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
   let acc = '';
   let toolCalls = 0;
+  // Tool count actually sent this call — set once `tools` is built/truncated
+  // below. Hoisted to function scope (not `let tools` inside try) so the catch
+  // block can read it: the generic-400 tool-count fallback needs to know how
+  // many tools were on the wire to decide whether a bare "Invalid request
+  // parameters" 400 is plausibly the same overflow class as the named error.
+  let sentToolCount = 0;
   // Work tool calls = toolCalls MINUS delivery-only tools (`respond`). Used to
   // decide whether the turn actually DID anything, for phantom-call enforcement.
   let workToolCalls = 0;
@@ -281,6 +287,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
       });
       tools = tools.slice(0, toolCap);
     }
+    sentToolCount = tools.length;
     const agent = new Agent({
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
@@ -556,6 +563,28 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         agent: opts.agentName, model: opts.model, limitMax, message: message.slice(0, 200),
       });
       return runOnce(opts, limitMax);
+    }
+    // Fallback for the SAME overflow class when the provider doesn't name the
+    // number. Confirmed live (2026-08-18): Venice/Gemma returns the specific
+    // "supports at most N tool definitions" message for some requests and a
+    // bare `400 "Invalid request parameters"` for others — same root cause
+    // (tool array too large for this model), no number to parse. Gated tight
+    // to avoid misfiring on a genuinely unrelated 400: only the very first
+    // attempt (toolCap undefined), nothing streamed yet, HTTP status literally
+    // 400, and we actually sent MORE tools than the fallback cap (so trimming
+    // is a meaningful, non-degenerate action — a request that was already
+    // under the cap can't be this bug, and a re-run at the same size would
+    // just fail again identically).
+    const status = (err as { status?: number } | undefined)?.status;
+    const fallbackCap = config.openaiAgents.providerToolCapFallback;
+    if (
+      limitMax === null && toolCap === undefined && acc.length === 0 && toolCalls === 0 &&
+      status === 400 && sentToolCount > fallbackCap
+    ) {
+      logger.warn('openai-agents-backbone: generic 400 with oversized tool list — retrying with fallback tool cap', {
+        agent: opts.agentName, model: opts.model, sentToolCount, fallbackCap, message: message.slice(0, 200),
+      });
+      return runOnce(opts, fallbackCap);
     }
     logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
     // Genuine provider failure (give-up/idle/maxTurns all returned above) —

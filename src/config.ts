@@ -708,6 +708,16 @@ export const config = {
       // near-miss was an 18.5m Rossweisse run (33 tool calls / 1.3M input tokens);
       // 25m gives 6.5m headroom while still killing the 88m Akeno-class wedge.
       absoluteMaxMs: parseInt(process.env.OPENAI_AGENTS_ABSOLUTE_MAX_MS ?? '1500000', 10),
+      // Fallback truncation cap when a provider 400s on tool count but doesn't
+      // say the number (see parseToolLimitError / the generic-400 branch in
+      // openai-agents-backbone.ts). Confirmed live against Venice's Gemma family
+      // (gemma-4-uncensored, google-gemma-4-31b-it): the SPECIFIC "supports at
+      // most N tool definitions" message and a GENERIC "Invalid request
+      // parameters" 400 are both observed for the exact same >20-tool overflow —
+      // Venice's error shape for this isn't consistent, so a name-only regex
+      // match silently stopped firing once it started returning the generic
+      // form. 20 is the empirically-verified safe ceiling for this model family.
+      providerToolCapFallback: parseInt(process.env.OPENAI_AGENTS_TOOL_CAP_FALLBACK ?? '20', 10),
     };
   },
   get queue() {
