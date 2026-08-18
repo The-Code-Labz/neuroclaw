@@ -1420,6 +1420,9 @@ export function registerApiRoutes(app: Hono<any>): void {
     'imagine_art', 'grok_imagine_image', 'grok_imagine_image_quality',
   ];
   const STATIC_VENICE_IMAGE_MODELS = ['flux-2-pro', 'flux-2-dev', 'flux-dev', 'stable-diffusion-3-5'];
+  // Venice edit (type=inpaint) offline fallback — live-verified 2026-08-17 set.
+  // Superseded by fetchVeniceEditModels() below whenever a Venice key is present.
+  const STATIC_VENICE_EDIT_MODELS = ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-quality-edit', 'qwen-image-2-edit', 'qwen-image-2-pro-edit', 'wan-2-7-pro-edit', 'flux-2-max-edit', 'gpt-image-2-edit', 'gpt-image-1-5-edit', 'nano-banana-2-edit', 'nano-banana-pro-edit', 'nano-banana-2-lite-edit', 'luma-uni-1-edit', 'luma-uni-1-max-edit', 'seedream-v5-lite-edit', 'seedream-v5-pro-edit', 'seedream-v4-edit'];
   // KIE unified-jobs (createTask) generate models — live-verified 2026-07-14 by
   // probing createTask (HTTP 422 = "model name not supported"; 200 = accepted).
   // The prior list carried 7 names KIE rejects (nano-banana-2/-2-lite/-pro,
@@ -1445,6 +1448,57 @@ export function registerApiRoutes(app: Hono<any>): void {
   ];
   const FAL_MODELS_TTL_MS = 60_000;
   let falModelsCache: { at: number; models: string[] } | null = null;
+
+  // ── Shared fal.ai catalog fetch — paginated, one round-trip serves all four
+  // fal tabs (image/edit/video/audio) instead of each doing its own truncated
+  // single-page fetch. fal's v1/models caps at ~100/page; a single page only
+  // caught ~15-25% of the lower-volume video/audio categories (verified live
+  // 2026-08-18: page 1 alone showed 6/57 text-to-video, 5/28 text-to-audio).
+  // Capped at 6 pages (~600 models) — covered the full catalog in testing.
+  interface FalCatalogEntry { endpoint_id: string; category: string }
+  let falCatalogCache: { at: number; entries: FalCatalogEntry[] } | null = null;
+  const FAL_CATALOG_TTL_MS = 60_000;
+  const FAL_CATALOG_MAX_PAGES = 6;
+  async function fetchFalCatalog(): Promise<FalCatalogEntry[]> {
+    if (!config.fal.apiKey) return [];
+    if (falCatalogCache && Date.now() - falCatalogCache.at < FAL_CATALOG_TTL_MS) return falCatalogCache.entries;
+    try {
+      const entries: FalCatalogEntry[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < FAL_CATALOG_MAX_PAGES; page++) {
+        const url = new URL('https://api.fal.ai/v1/models');
+        url.searchParams.set('per_page', '100');
+        if (cursor) url.searchParams.set('cursor', cursor);
+        const resp = await fetch(url, {
+          headers: { Authorization: `Key ${config.fal.apiKey}` },
+          signal: AbortSignal.timeout(6_000),
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const json = await resp.json() as {
+          models?: Array<{ endpoint_id?: string; metadata?: { category?: string } }>;
+          next_cursor?: string; cursor?: string;
+        };
+        for (const m of json.models ?? []) {
+          if (m.endpoint_id) entries.push({ endpoint_id: m.endpoint_id, category: m.metadata?.category ?? '' });
+        }
+        const next = json.next_cursor || json.cursor || undefined;
+        if (!next || next === cursor) break;
+        cursor = next;
+      }
+      falCatalogCache = { at: Date.now(), entries };
+      return entries;
+    } catch (err) {
+      logger.warn('studio: fal catalog fetch failed', { error: (err as Error).message, staleCacheEntries: falCatalogCache?.entries.length ?? 0 });
+      // Serve a stale cache over a hard empty result if we have one — better a
+      // slightly out-of-date list than the manifest silently collapsing.
+      return falCatalogCache?.entries ?? [];
+    }
+  }
+  function falModelsByCategory(entries: FalCatalogEntry[], category: string, exclude?: RegExp): string[] {
+    return entries
+      .filter(e => e.category === category && (!exclude || !exclude.test(e.endpoint_id)))
+      .map(e => e.endpoint_id);
+  }
 
   // OpenArt models (MCP) — all seven support BOTH text2image and image2image, so
   // the same list drives Generate and Edit. Default (first) = the verified,
@@ -1485,7 +1539,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     label:           string;
     tier:            number;
     mode?:           StudioProviderMode;
-    modelsSource?:   'abacus' | 'venice' | 'fal';
+    modelsSource?:   'abacus' | 'venice' | 'fal' | 'higgsfield';
     models:          string[];
     requiresSession: boolean;
     degraded?:       boolean;
@@ -1516,7 +1570,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // 2026-07-16 via models_explore (text-to-image set; utilities like upscalers /
     // background-removers / outpaint excluded — those are edit-tab / phase-2). The
     // higgsfield_image tool delivers+archives internally (same pattern as openart_image).
-    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt', resolutions: ['1k', '2k', '4k'] },
+    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, modelsSource: 'higgsfield', models: HIGGSFIELD_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt', resolutions: ['1k', '2k', '4k'] },
     // ChatGPT web no longer generates with DALL·E 3 — it's on GPT Image now.
     // There's no real model choice here (the sidecar's chatgpt_image_generate
     // only takes prompt+style), so the "models" list is really the style enum.
@@ -1549,6 +1603,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     id:              string;   // registered tool name
     label:           string;
     models:          string[];
+    modelsSource?:   'fal' | 'higgsfield'; // fetch the live catalog when configured
     defaultModel:    string;
     requiresSession: boolean;  // false — all three are key/token backed
     healthKey:       'fal' | 'kie' | 'higgsfield';
@@ -1557,9 +1612,9 @@ export function registerApiRoutes(app: Hono<any>): void {
   }
 
   const STUDIO_VIDEO_PROVIDERS: StudioVideoProviderMeta[] = [
-    { id: 'fal_video', label: 'fal.ai', models: STATIC_FAL_VIDEO_MODELS, defaultModel: config.fal.videoModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→video + image→video (auto-swaps to i2v variant) · ~1-4 min. Live-verified 2026-07-23.', supportsImageInit: true },
+    { id: 'fal_video', label: 'fal.ai', modelsSource: 'fal', models: STATIC_FAL_VIDEO_MODELS, defaultModel: config.fal.videoModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→video + image→video (auto-swaps to i2v variant) · ~1-4 min. Live-verified 2026-07-23.', supportsImageInit: true },
     { id: 'kie_video', label: 'KIE AI', models: STATIC_KIE_VIDEO_MODELS, defaultModel: config.kie.videoModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · veo3/sora/runway/kling · ~1-4 min. Model ids pending live verification.', supportsImageInit: true },
-    { id: 'higgsfield_video', label: 'Higgsfield', models: HIGGSFIELD_VIDEO_MODELS, defaultModel: config.higgsfield.videoModel, requiresSession: false, healthKey: 'higgsfield', note: 'MCP · subscription credits · cinematic text→video · ~1-4 min.', supportsImageInit: false },
+    { id: 'higgsfield_video', label: 'Higgsfield', modelsSource: 'higgsfield', models: HIGGSFIELD_VIDEO_MODELS, defaultModel: config.higgsfield.videoModel, requiresSession: false, healthKey: 'higgsfield', note: 'MCP · subscription credits · cinematic text→video · ~1-4 min.', supportsImageInit: false },
   ];
   const STUDIO_VIDEO_PROVIDER_IDS = new Set(STUDIO_VIDEO_PROVIDERS.map(p => p.id));
 
@@ -1588,6 +1643,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     id:              string;   // registered tool name
     label:           string;
     models:          string[];
+    modelsSource?:   'fal'; // fetch the live catalog when a fal key is present
     defaultModel:    string;
     requiresSession: boolean;  // false — key/token backed
     healthKey:       'fal' | 'kie';
@@ -1595,7 +1651,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     supportsLyrics:  boolean;
   }
   const STUDIO_AUDIO_PROVIDERS: StudioAudioProviderMeta[] = [
-    { id: 'fal_audio', label: 'fal.ai', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/diffrhythm) · ~15-90s. Live-verified 2026-07-26.', supportsLyrics: true },
+    { id: 'fal_audio', label: 'fal.ai', modelsSource: 'fal', models: STATIC_FAL_AUDIO_MODELS, defaultModel: config.fal.audioModel, requiresSession: false, healthKey: 'fal', note: 'Async queue · text→music (+lyrics on ace-step/diffrhythm) · ~15-90s. Live-verified 2026-07-26.', supportsLyrics: true },
     { id: 'kie_audio', label: 'KIE AI', models: STATIC_KIE_AUDIO_MODELS, defaultModel: config.kie.audioModel, requiresSession: false, healthKey: 'kie', note: 'Unified job API · Suno-style songs · ~30-120s. Model ids pending live verification.', supportsLyrics: true },
   ];
   const STUDIO_AUDIO_PROVIDER_IDS = new Set(STUDIO_AUDIO_PROVIDERS.map(p => p.id));
@@ -1639,24 +1695,48 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   }
 
+  // Venice EDIT models — live-verified 2026-08-18: `?type=image` (used above
+  // for Generate) does NOT include edit models at all; Venice files them under
+  // `?type=inpaint` instead (confirmed: 21 live results there vs 0 under
+  // `type=image`). This is why new edit releases (grok-imagine-image-2-0-edit,
+  // qwen-image-3-edit, qwen-image-3-pro-edit) never showed up in the Edit tab —
+  // it was pinned to a hand-curated list, unlike Generate which already lived.
+  // Resolution support is also derived live here (model_spec.constraints.
+  // resolutions present/absent) instead of the separate hardcoded
+  // VENICE_EDIT_RESOLUTION_MODELS set, so a new model's resolution capability
+  // shows up automatically too.
+  let veniceEditModelsCache: { at: number; models: string[]; resolutionModels: Set<string> } | null = null;
+  async function fetchVeniceEditModels(): Promise<{ models: string[]; resolutionModels: Set<string> }> {
+    const staticResult = { models: STATIC_VENICE_EDIT_MODELS, resolutionModels: VENICE_EDIT_RESOLUTION_MODELS };
+    if (!config.venice.apiKey) return staticResult;
+    if (veniceEditModelsCache && Date.now() - veniceEditModelsCache.at < VENICE_MODELS_TTL_MS) {
+      return { models: veniceEditModelsCache.models, resolutionModels: veniceEditModelsCache.resolutionModels };
+    }
+    try {
+      const resp = await fetch(`${config.venice.baseURL}/models?type=inpaint`, {
+        headers: { Authorization: `Bearer ${config.venice.apiKey}` },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const json = await resp.json() as { data?: Array<{ id: string; model_spec?: { constraints?: { resolutions?: string[] } } }> };
+      const rows = json.data ?? [];
+      const ids = rows.map(m => m.id).filter(Boolean);
+      const resolutionModels = new Set(rows.filter(m => Array.isArray(m.model_spec?.constraints?.resolutions) && m.model_spec!.constraints!.resolutions!.length > 0).map(m => m.id));
+      const models = ids.length ? [...ids, ...STATIC_VENICE_EDIT_MODELS.filter(m => !ids.includes(m))] : STATIC_VENICE_EDIT_MODELS;
+      veniceEditModelsCache = { at: Date.now(), models, resolutionModels: ids.length ? resolutionModels : VENICE_EDIT_RESOLUTION_MODELS };
+      return { models, resolutionModels: veniceEditModelsCache.resolutionModels };
+    } catch (err) {
+      logger.warn('studio: venice edit model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: STATIC_VENICE_EDIT_MODELS.length });
+      return staticResult;
+    }
+  }
+
   async function fetchFalImageModels(): Promise<string[]> {
     if (!config.fal.apiKey) return STATIC_FAL_IMAGE_MODELS;
     if (falModelsCache && Date.now() - falModelsCache.at < FAL_MODELS_TTL_MS) return falModelsCache.models;
     try {
-      const resp = await fetch('https://api.fal.ai/v1/models?per_page=100', {
-        headers: { Authorization: `Key ${config.fal.apiKey}` },
-        signal: AbortSignal.timeout(8_000),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      // fal's v1/models returns { models: [{ endpoint_id, metadata:{category} }] }.
-      // The catalog key is `endpoint_id`, NOT `id` — reading `id` silently yields
-      // nothing and collapses the picker to the static fallback. Filter to
-      // text-to-image client-side (the Generate tab is generation-only).
-      const json = await resp.json() as { models?: Array<{ endpoint_id?: string; metadata?: { category?: string } }> };
-      const ids = (json.models ?? [])
-        .filter(m => (m.metadata?.category ?? '') === 'text-to-image')
-        .map(m => m.endpoint_id)
-        .filter((id): id is string => !!id);
+      const entries = await fetchFalCatalog();
+      const ids = falModelsByCategory(entries, 'text-to-image');
       const merged = ids.length ? [...ids, ...STATIC_FAL_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_FAL_IMAGE_MODELS;
       falModelsCache = { at: Date.now(), models: merged };
       return merged;
@@ -1676,16 +1756,8 @@ export function registerApiRoutes(app: Hono<any>): void {
     if (!config.fal.apiKey) return fallback;
     if (falEditModelsCache && Date.now() - falEditModelsCache.at < FAL_MODELS_TTL_MS) return falEditModelsCache.models;
     try {
-      const resp = await fetch('https://api.fal.ai/v1/models?per_page=200', {
-        headers: { Authorization: `Key ${config.fal.apiKey}` },
-        signal: AbortSignal.timeout(8_000),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = await resp.json() as { models?: Array<{ endpoint_id?: string; metadata?: { category?: string } }> };
-      const ids = (json.models ?? [])
-        .filter(m => (m.metadata?.category ?? '') === 'image-to-image')
-        .map(m => m.endpoint_id)
-        .filter((id): id is string => !!id && !FAL_EDIT_EXCLUDE.test(id));
+      const entries = await fetchFalCatalog();
+      const ids = falModelsByCategory(entries, 'image-to-image', FAL_EDIT_EXCLUDE);
       const merged = ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
       falEditModelsCache = { at: Date.now(), models: merged };
       return merged;
@@ -1693,6 +1765,95 @@ export function registerApiRoutes(app: Hono<any>): void {
       logger.warn('studio: fal edit model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: fallback.length });
       return fallback;
     }
+  }
+
+  // fal VIDEO/AUDIO models — same catalog, filtered to text-to-video /
+  // text-to-audio. These two categories are low-volume (dozens, not hundreds)
+  // so a single-page fetch was previously missing ~75-85% of the real catalog
+  // — that's the gap this closes (2026-08-18).
+  let falVideoModelsCache: { at: number; models: string[] } | null = null;
+  async function fetchFalVideoModels(fallback: string[]): Promise<string[]> {
+    if (!config.fal.apiKey) return fallback;
+    if (falVideoModelsCache && Date.now() - falVideoModelsCache.at < FAL_MODELS_TTL_MS) return falVideoModelsCache.models;
+    try {
+      const entries = await fetchFalCatalog();
+      const ids = falModelsByCategory(entries, 'text-to-video');
+      const merged = ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
+      falVideoModelsCache = { at: Date.now(), models: merged };
+      return merged;
+    } catch (err) {
+      logger.warn('studio: fal video model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: fallback.length });
+      return fallback;
+    }
+  }
+  let falAudioModelsCache: { at: number; models: string[] } | null = null;
+  async function fetchFalAudioModels(fallback: string[]): Promise<string[]> {
+    if (!config.fal.apiKey) return fallback;
+    if (falAudioModelsCache && Date.now() - falAudioModelsCache.at < FAL_MODELS_TTL_MS) return falAudioModelsCache.models;
+    try {
+      const entries = await fetchFalCatalog();
+      const ids = falModelsByCategory(entries, 'text-to-audio');
+      const merged = ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
+      falAudioModelsCache = { at: Date.now(), models: merged };
+      return merged;
+    } catch (err) {
+      logger.warn('studio: fal audio model fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: fallback.length });
+      return fallback;
+    }
+  }
+
+  // ── Higgsfield catalog — live via models_explore (MCP), same source
+  // higgsfield_models already exposes to agents. Previously only the Studio
+  // manifest's hand-curated lists existed, so new releases (flux_3_video,
+  // minimax_h3, seedance_2_5, happy_horse_video — confirmed live 2026-08-18,
+  // none in the old static list) never appeared. Utility/non-generative
+  // entries (upscalers, background removers, outpaint, segmentation, the
+  // `llm_text` router) are filtered out by name pattern — verified against the
+  // live catalog that every excluded entry matches this and no wanted
+  // generation model does.
+  const HIGGSFIELD_UTILITY_EXCLUDE = /_remover$|outpaint|^topaz|_upscale$|_deflicker$|^sam_\d|^llm_|^sync_so$/i;
+  const HIGGSFIELD_CATALOG_TTL_MS = 60_000;
+  interface HiggsfieldCatalogEntry { id: string; tags: string[] }
+  let higgsfieldImageCatalogCache: { at: number; entries: HiggsfieldCatalogEntry[] } | null = null;
+  let higgsfieldVideoCatalogCache: { at: number; entries: HiggsfieldCatalogEntry[] } | null = null;
+  async function fetchHiggsfieldCatalog(type: 'image' | 'video'): Promise<HiggsfieldCatalogEntry[]> {
+    const existing = type === 'image' ? higgsfieldImageCatalogCache : higgsfieldVideoCatalogCache;
+    if (existing && Date.now() - existing.at < HIGGSFIELD_CATALOG_TTL_MS) return existing.entries;
+    try {
+      const { higgsfieldConfigured } = await import('../infra/higgsfield-auth');
+      if (!higgsfieldConfigured()) return [];
+      const { higgsfieldCall } = await import('../infra/higgsfield-client');
+      const raw = await higgsfieldCall('models_explore', { action: 'list', type, limit: 100 }) as Record<string, unknown>;
+      const items = (raw?.items ?? raw?.models ?? raw?.results ?? raw) as unknown;
+      const list = Array.isArray(items) ? items : [];
+      const entries: HiggsfieldCatalogEntry[] = list
+        .map((m) => {
+          const mm = m as Record<string, unknown>;
+          const id = String(mm.id ?? mm.model_id ?? '');
+          const tags = Array.isArray(mm.tags) ? (mm.tags as unknown[]).map(String) : [];
+          return { id, tags };
+        })
+        .filter(e => e.id && !HIGGSFIELD_UTILITY_EXCLUDE.test(e.id));
+      const cached = { at: Date.now(), entries };
+      if (type === 'image') higgsfieldImageCatalogCache = cached; else higgsfieldVideoCatalogCache = cached;
+      return entries;
+    } catch (err) {
+      logger.warn('studio: higgsfield catalog fetch failed', { modelType: type, error: (err as Error).message });
+      return existing?.entries ?? [];
+    }
+  }
+  async function fetchHiggsfieldImageModels(fallback: string[]): Promise<string[]> {
+    const ids = (await fetchHiggsfieldCatalog('image')).map(e => e.id);
+    return ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
+  }
+  // Edit tab: only models the catalog itself tags image-to-image-capable.
+  async function fetchHiggsfieldEditModels(fallback: string[]): Promise<string[]> {
+    const ids = (await fetchHiggsfieldCatalog('image')).filter(e => e.tags.includes('image-to-image')).map(e => e.id);
+    return ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
+  }
+  async function fetchHiggsfieldVideoModels(fallback: string[]): Promise<string[]> {
+    const ids = (await fetchHiggsfieldCatalog('video')).map(e => e.id);
+    return ids.length ? [...ids, ...fallback.filter(m => !ids.includes(m))] : fallback;
   }
 
   function inferImageMime(url: string): string {
@@ -1750,15 +1911,17 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/studio/image-providers', async (c) => {
     try {
       const mcpServers = listMcpServers(false);
-      const [veniceModels, abacusModels, falModels] = await Promise.all([
+      const [veniceModels, abacusModels, falModels, higgsfieldModels] = await Promise.all([
         fetchVeniceImageModels(),
         Promise.resolve(getAbacusImageModels()),
         fetchFalImageModels(),
+        fetchHiggsfieldImageModels(HIGGSFIELD_IMAGE_MODELS),
       ]);
       const providers = STUDIO_IMAGE_PROVIDERS.map(meta => {
         const models = meta.modelsSource === 'abacus' ? abacusModels
           : meta.modelsSource === 'venice' ? veniceModels
           : meta.modelsSource === 'fal' ? falModels
+          : meta.modelsSource === 'higgsfield' ? higgsfieldModels
           : meta.models;
         const healthy = isStudioProviderHealthy(meta, mcpServers);
         const degraded = meta.degraded || (meta.requiresSession && !healthy);
@@ -1986,12 +2149,19 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Studio › Video — text/image → video generation ──────────────────────────
   app.get('/api/studio/video-providers', async (c) => {
     try {
+      const [falVideoModels, higgsfieldVideoModels] = await Promise.all([
+        fetchFalVideoModels(STATIC_FAL_VIDEO_MODELS),
+        fetchHiggsfieldVideoModels(HIGGSFIELD_VIDEO_MODELS),
+      ]);
       const providers = STUDIO_VIDEO_PROVIDERS.map(meta => {
         const healthy = isVideoProviderHealthy(meta.healthKey);
+        const models = meta.modelsSource === 'fal' ? falVideoModels
+          : meta.modelsSource === 'higgsfield' ? higgsfieldVideoModels
+          : meta.models;
         return {
           id: meta.id,
           label: meta.label,
-          models: meta.models,
+          models,
           defaultModel: meta.defaultModel,
           requiresSession: meta.requiresSession,
           healthy,
@@ -2081,12 +2251,14 @@ export function registerApiRoutes(app: Hono<any>): void {
   // ── Studio Music providers manifest ───────────────────────────────────────
   app.get('/api/studio/audio-providers', async (c) => {
     try {
+      const falAudioModels = await fetchFalAudioModels(STATIC_FAL_AUDIO_MODELS);
       const providers = STUDIO_AUDIO_PROVIDERS.map(meta => {
         const healthy = isAudioProviderHealthy(meta.healthKey);
+        const models = meta.modelsSource === 'fal' ? falAudioModels : meta.models;
         return {
           id: meta.id,
           label: meta.label,
-          models: meta.models,
+          models,
           defaultModel: meta.defaultModel,
           requiresSession: meta.requiresSession,
           healthy,
@@ -2182,7 +2354,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     label:           string;
     tier:            number;
     models:          string[]; // edit-capable model ids (offline fallback if modelsSource set)
-    modelsSource?:   'fal-edit'; // fetch the live catalog when a key is present
+    modelsSource?:   'fal-edit' | 'venice-edit' | 'higgsfield-edit'; // fetch the live catalog when a key is present
     requiresSession: boolean;
     supportsMask?:   boolean;  // gpt-image inpaint
     supportsSafety?: boolean;  // fal content-filter tolerance
@@ -2213,13 +2385,16 @@ export function registerApiRoutes(app: Hono<any>): void {
     // Higgsfield image-to-image. The source image is imported (media_import_url →
     // media_id) then passed to generate_image as a media ref. Only the API-tagged
     // image-to-image models are offered here (verified 2026-07-16).
-    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, models: HIGGSFIELD_EDIT_MODELS, requiresSession: false, resolutions: ['1k', '2k', '4k'], note: 'MCP · image2image · subscription credits.' },
+    { id: 'higgsfield_image', label: 'Higgsfield', tier: 1, modelsSource: 'higgsfield-edit', models: HIGGSFIELD_EDIT_MODELS, requiresSession: false, resolutions: ['1k', '2k', '4k'], note: 'MCP · image2image · subscription credits.' },
     // Venice /image/edit — dedicated edit endpoint (peer of generate_image_venice).
-    // Model catalog mirrors veniceImageEditShape (schemas.ts). Omit model → Venice
-    // built-in default (qwen-edit). NOTE: the edit tool takes NO `operation` field.
-    // resolutions is advisory only — only resolutionModels actually accept the
-    // field (rest 400 if sent); enforced server-side via VENICE_EDIT_RESOLUTION_MODELS.
-    { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, models: ['qwen-edit-uncensored', 'firered-image-edit', 'grok-imagine-edit', 'grok-imagine-quality-edit', 'qwen-image-2-edit', 'qwen-image-2-pro-edit', 'wan-2-7-pro-edit', 'flux-2-max-edit', 'gpt-image-2-edit', 'gpt-image-1-5-edit', 'nano-banana-2-edit', 'nano-banana-pro-edit', 'nano-banana-2-lite-edit', 'luma-uni-1-edit', 'luma-uni-1-max-edit', 'seedream-v5-lite-edit', 'seedream-v5-pro-edit', 'seedream-v4-edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'], resolutionModels: [...VENICE_EDIT_RESOLUTION_MODELS] },
+    // Model catalog + resolution support are fetched live from `?type=inpaint`
+    // (see fetchVeniceEditModels) — `type=image` (used for Generate) never
+    // included edit models at all, which is why new releases like
+    // grok-imagine-image-2-0-edit / qwen-image-3(-pro)-edit never showed up
+    // here. Omit model → Venice built-in default (qwen-edit). NOTE: the edit
+    // tool takes NO `operation` field. resolutions is advisory only — only
+    // resolutionModels (now derived live) actually accept the field.
+    { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, modelsSource: 'venice-edit', models: STATIC_VENICE_EDIT_MODELS, requiresSession: false, resolutions: ['1K', '2K', '4K'], resolutionModels: [...VENICE_EDIT_RESOLUTION_MODELS] },
     { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
     { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
     // Real image-conditioned edit via the logged-in ChatGPT browser session
@@ -2264,15 +2439,28 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/studio/edit-providers', async (c) => {
     try {
       const mcpServers = listMcpServers(false);
-      const falEditModels = await fetchFalEditModels(
-        STUDIO_EDIT_PROVIDERS.find(p => p.id === 'fal_image')?.models ?? [],
-      );
+      const [falEditModels, veniceEdit, higgsfieldEditModels] = await Promise.all([
+        fetchFalEditModels(STUDIO_EDIT_PROVIDERS.find(p => p.id === 'fal_image')?.models ?? []),
+        fetchVeniceEditModels(),
+        fetchHiggsfieldEditModels(HIGGSFIELD_EDIT_MODELS),
+      ]);
       const providers = STUDIO_EDIT_PROVIDERS.map(meta => {
         const healthy = studioProviderHealthyById(meta.id, mcpServers);
         const degraded = meta.requiresSession && !healthy;
         const note = meta.note
           || (healthy ? 'Ready.' : 'Provider is not configured.');
-        const models = meta.modelsSource === 'fal-edit' ? falEditModels : meta.models;
+        const models = meta.modelsSource === 'fal-edit' ? falEditModels
+          : meta.modelsSource === 'venice-edit' ? veniceEdit.models
+          : meta.modelsSource === 'higgsfield-edit' ? higgsfieldEditModels
+          : meta.models;
+        // resolutionModels was previously read by the frontend
+        // (currentProvider?.resolutionModels) but never actually serialized
+        // here — every edit model silently showed the resolution control
+        // regardless of whether the provider actually accepted it. For Venice
+        // it's now derived live per model_spec.constraints.resolutions.
+        const resolutionModels = meta.id === 'venice_image_edit'
+          ? [...veniceEdit.resolutionModels]
+          : meta.resolutionModels;
         return {
           id: meta.id,
           label: meta.label,
@@ -2286,6 +2474,7 @@ export function registerApiRoutes(app: Hono<any>): void {
           supportsSafety: !!meta.supportsSafety,
           supportsCompose: !!meta.supportsCompose,
           resolutions: meta.resolutions ?? [],
+          resolutionModels,
           safetyLevels: meta.supportsSafety ? FAL_SAFETY_LEVELS : [],
         };
       });
@@ -2374,10 +2563,14 @@ export function registerApiRoutes(app: Hono<any>): void {
         // Venice's edit tool is a dedicated endpoint — NO `operation` field.
         // aspect_ratio omitted unless explicit: Venice's own schema treats
         // omit/'auto' as "infer from input image" (preserve source shape).
-        // resolution: only ~10 of 20 edit models accept it at all — the rest
+        // resolution: only a subset of edit models accept it at all — the rest
         // 400 with "Resolution is not supported by model '<id>'" if it's sent.
-        // See VENICE_EDIT_RESOLUTION_MODELS (image-input.ts), verified live 2026-08-17.
-        const veniceResolutionOk = !!model && VENICE_EDIT_RESOLUTION_MODELS.has(model);
+        // Checked against the live catalog (cached 60s) so a newly-released
+        // model's resolution support doesn't lag the static fallback; the
+        // registry.ts tool handler is the authoritative last-line enforcement
+        // regardless (VENICE_EDIT_RESOLUTION_MODELS, image-input.ts).
+        const liveVeniceEdit = await fetchVeniceEditModels();
+        const veniceResolutionOk = !!model && liveVeniceEdit.resolutionModels.has(model);
         toolArgs = { prompt, input_image: inputImage, model, ...(resolution && veniceResolutionOk ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'grok_image_edit') {
         const p = await stageImageToTemp(inputImage); tempFiles.push(p);
