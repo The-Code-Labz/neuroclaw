@@ -70,7 +70,27 @@ export interface RunBackboneResult {
   usage?:    { inputTokens: number; outputTokens: number; cachedInputTokens?: number };
 }
 
+/**
+ * Some providers cap how many tool/function definitions a single request may
+ * carry — confirmed live on Venice's Gemma family (Shinobu Kocho, real
+ * toolset 45 → `400 "supports at most 20 tool definitions per request
+ * (received 45)"`; bisected: gemma-4-uncensored and google-gemma-4-31b-it
+ * both cap at exactly 20, venice-uncensored-1-2 and llama-3.3-70b handled 25+
+ * fine). Not exposed anywhere in Venice's /models capability metadata, so it
+ * only ever surfaces as this 400 at request time — no way to pre-detect it.
+ */
+function parseToolLimitError(message: string): number | null {
+  const m = /supports at most (\d+) tool definitions/i.exec(message);
+  return m ? parseInt(m[1], 10) : null;
+}
+
 export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<RunBackboneResult> {
+  return runOnce(opts);
+}
+
+// toolCap: set only on the internal retry below — undefined on every normal
+// (first) call, so the retry can never recurse a second time.
+async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBackboneResult> {
   const sink = { onChunk: opts.onChunk, onMeta: opts.onMeta };
   let acc = '';
   let toolCalls = 0;
@@ -251,7 +271,16 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
     // (same HTTP client interface). Cast through unknown to satisfy tsc.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const model = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
-    const tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey, onToolResult);
+    let tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey, onToolResult);
+    if (toolCap && toolCap > 0 && tools.length > toolCap) {
+      // Native/meta tools are always first in buildAgentsSdkTools' output
+      // ([...base, ...composio]) — truncating from the end drops the
+      // per-agent Composio extras before any core capability.
+      logger.warn('openai-agents-backbone: provider tool-count ceiling — truncating tool list', {
+        agent: opts.agentName, model: opts.model, toolCap, originalCount: tools.length,
+      });
+      tools = tools.slice(0, toolCap);
+    }
     const agent = new Agent({
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
@@ -514,6 +543,19 @@ export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<Ru
       await opts.onChunk(note);
       await bridgeBackendEvent({ kind: 'done' }, sink);
       return { text: acc + note, ok: true, toolCalls };
+    }
+    // Provider tool-count ceiling (see parseToolLimitError). Fires on the very
+    // first LLM call before any tokens/tools stream — acc/toolCalls are still
+    // 0, so there is nothing to preserve. Silently retry ONCE with a truncated
+    // tool list instead of surfacing an error event; toolCap is only ever set
+    // on this internal retry, so a second failure of the same kind falls
+    // through to the generic handling below rather than looping.
+    const limitMax = parseToolLimitError(message);
+    if (limitMax !== null && toolCap === undefined && acc.length === 0 && toolCalls === 0) {
+      logger.warn('openai-agents-backbone: provider tool-count limit hit, retrying with truncated tool list', {
+        agent: opts.agentName, model: opts.model, limitMax, message: message.slice(0, 200),
+      });
+      return runOnce(opts, limitMax);
     }
     logger.error('openai-agents-backbone: turn failed', { agent: opts.agentName, message, toolCalls });
     // Genuine provider failure (give-up/idle/maxTurns all returned above) —
