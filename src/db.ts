@@ -2127,11 +2127,14 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   //   gemini / gemini-api → antigravity (Google moved behind the agy gateway)
   //   openai              → voidai      (same VoidAI client; collapse the duplicate string)
   //   kilo / opencode / kimi-api → deactivate (provider pruned 2026-06-06; 0 live agents, redundant)
-  //   venice → deactivate as a CHAT provider (pruned 2026-06-07). The Venice image
-  //            API/tool is KEPT (generate_image_venice + config.venice) — only the
-  //            chat-roster entry is removed.
+  //   venice → RESTORED as a chat provider 2026-08-18 (see 1bbb79f8). It was listed
+  //            here after the 2026-06-07 prune. The restore re-added Venice to
+  //            MODEL_PROVIDERS, resolveProviderClient and the agent dropdown but
+  //            MISSED this list — so every boot silently flipped live Venice agents
+  //            to 'inactive' (exactly the kimi drift the note above warns about).
+  //            DO NOT re-add 'venice' here while it is in the dropdown.
   const stale = (database.prepare(
-    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'openai', 'kilo', 'opencode', 'kimi-api', 'venice')"
+    "SELECT COUNT(*) as n FROM agents WHERE provider IN ('gemini', 'gemini-api', 'openai', 'kilo', 'opencode', 'kimi-api')"
   ).get() as { n: number }).n;
   if (stale === 0) return;
 
@@ -2143,9 +2146,24 @@ function migrateDeprecatedProviders(database: Database.Database): void {
     "UPDATE agents SET provider = 'voidai' WHERE provider = 'openai'"
   ).run();
 
+  // This is a raw-SQL write, so it bypasses updateAgentRecord() and leaves NO
+  // audit_logs row — a silent deactivation is untraceable after the fact (that is
+  // what made the Venice drift above cost hours to find). Name the victims in the
+  // boot log so the next occurrence is visible immediately.
+  const toDeactivate = database.prepare(
+    "SELECT name FROM agents WHERE provider IN ('kilo', 'opencode', 'kimi-api') AND status = 'active'"
+  ).all() as { name: string }[];
+
   database.prepare(
-    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'opencode', 'kimi-api', 'venice') AND status = 'active'"
+    "UPDATE agents SET status = 'inactive' WHERE provider IN ('kilo', 'opencode', 'kimi-api') AND status = 'active'"
   ).run();
+
+  if (toDeactivate.length > 0) {
+    console.log(
+      `[db] migrateDeprecatedProviders: DEACTIVATED ${toDeactivate.length} agent(s) on deprecated providers: ` +
+      toDeactivate.map(a => a.name).join(', ')
+    );
+  }
 
   console.log(`[db] migrateDeprecatedProviders: migrated ${stale} agent(s)`);
 }
