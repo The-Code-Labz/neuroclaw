@@ -12,7 +12,7 @@ import { logger } from '../utils/logger';
 // name pattern unless the user has explicitly pinned an override.
 
 export type ModelTier = 'low' | 'mid' | 'high';
-export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway', 'abacus', 'omniroute', 'hermes'] as const;
+export const MODEL_PROVIDERS = ['voidai', 'anthropic', 'codex', 'antigravity', 'openrouter', 'ollama', 'kimi', 'minimax', 'claude-interactive', 'litellm', 'claude-gateway', 'abacus', 'omniroute', 'hermes', 'venice'] as const;
 export type ModelProvider = typeof MODEL_PROVIDERS[number];
 
 export interface ModelCatalogRow {
@@ -254,7 +254,71 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'abacus')        return refreshAbacus();
   if (provider === 'omniroute')     return refreshOmniRoute();
   if (provider === 'hermes')        return refreshHermes();
+  if (provider === 'venice')        return refreshVenice();
   return { added: 0, updated: 0, missing: 0 };
+}
+
+// Venice (provider='venice') — OpenAI-compatible, privacy-first (no server-side
+// retention) with an uncensored + e2ee catalog. `/models?type=text` returns rich
+// per-model metadata, so tier comes from Venice's own published output price
+// rather than the generic name-regex, which reads 'mid' for nearly every Venice
+// id (zai-org-glm-5, qwen-3-8-max, venice-uncensored-*).
+//
+// Thresholds are Venice's own USD-per-1M output figures. Only the *relative*
+// ordering matters here — we derive a tier label, never a stored price (upsertSeen
+// computes that from KNOWN_PRICES/tier like every other provider) — so this stays
+// correct even if Venice restates the unit. Live distribution at time of writing:
+// min 0.13 / q1 0.94 / median 3.2 / q3 9.375 / max 225.
+function veniceTierFromPrice(outputUsd: number | undefined): ModelTier | undefined {
+  if (typeof outputUsd !== 'number' || !Number.isFinite(outputUsd)) return undefined;
+  if (outputUsd >= 10) return 'high';   // claude-opus-5 (60), openai-gpt-54-pro (225)
+  if (outputUsd >= 1)  return 'mid';    // zai-org-glm-5 (3.2) — the configured default
+  return 'low';                          // gpt-oss-120b (0.3), gemma-3-27b (0.2)
+}
+
+async function refreshVenice(): Promise<{ added: number; updated: number; missing: number }> {
+  const fallback = [config.venice.model].filter(Boolean);
+  if (!config.venice.apiKey) return upsertSeen('venice', fallback);
+
+  const meta: Record<string, ModelMeta> = {};
+  let modelIds: string[] = [];
+  let noToolCall = 0;
+  try {
+    const base = config.venice.baseURL.replace(/\/+$/, '');
+    const res = await fetch(`${base}/models?type=text`, {
+      headers: { Authorization: `Bearer ${config.venice.apiKey}` },
+      signal:  AbortSignal.timeout(8000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const body: any = await res.json();
+    const rows = Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
+    for (const m of rows) {
+      const id = String(m?.id ?? '').trim();
+      if (!id) continue;
+      const spec    = m?.model_spec ?? {};
+      const outUsd  = spec?.pricing?.output?.usd;
+      const canTool = spec?.capabilities?.supportsFunctionCalling !== false;
+      // Every NeuroClaw agent turn is tool-driven, so a model without function
+      // calling produces an agent that breaks on its first tool call. Marking it
+      // chat_capable=0 keeps it out of *automatic* triage (the column's documented
+      // purpose) while leaving it deliberately selectable in the agent editor,
+      // which does not filter on that column — e.g. picking an e2ee/private model
+      // for a companion agent stays possible, it just won't be auto-chosen.
+      if (!canTool) noToolCall++;
+      meta[id] = { tier: veniceTierFromPrice(outUsd), chatCapable: canTool };
+      modelIds.push(id);
+    }
+  } catch (err) {
+    logger.warn('model-catalog: Venice /models?type=text failed', { error: (err as Error).message });
+    modelIds = fallback;
+  }
+
+  if (modelIds.length === 0) modelIds = fallback;
+  if (noToolCall > 0) {
+    logger.info('model-catalog: Venice models without function calling excluded from auto-triage', { count: noToolCall });
+  }
+  return upsertSeen('venice', modelIds, false, {}, meta);
 }
 
 // Hermes (xAI/Grok) tier map. xAI's ids carry their own capability signal, so we
@@ -867,6 +931,7 @@ async function runAll(): Promise<void> {
     if (provider === 'litellm' && !config.litellm.enabled)  continue;
     if (provider === 'claude-gateway' && !config.litellm.enabled) continue;
     if (provider === 'abacus'  && !config.abacus.apiKey)    continue;
+    if (provider === 'venice'  && !config.venice.apiKey)    continue;
     try {
       await refreshCatalog(provider);
     } catch (err) {

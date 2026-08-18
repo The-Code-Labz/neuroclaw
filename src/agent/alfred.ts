@@ -14,6 +14,7 @@ import { getKimiApiClient } from './kimi-api-client';
 import { getLiteLlmClient } from './litellm-client';
 import { getAbacusClient } from './abacus-client';
 import { getOmniRouteClient } from './omniroute-client';
+import { getVeniceClient } from './venice-client';
 import {
   streamClaudeCliChat,
   ClaudeCliRateLimitError,
@@ -171,6 +172,13 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getAbacusClient(),     key: 'abacus',     label: 'Abacus AI',   defaultModel: config.abacus.model };
     case 'omniroute':
       return { client: getOmniRouteClient(),  key: 'omniroute',  label: 'OmniRoute',   defaultModel: config.omniroute.model };
+    // Venice — OpenAI-compatible, privacy-first (no-retention) with an uncensored
+    // catalog. Without this case a provider='venice' agent silently fell through to
+    // `default:` and ran on the VoidAI client with a Venice model id, which VoidAI
+    // does not serve. heartbeat.ts and canvas/engine.ts already treat 'venice' as a
+    // first-class provider, so this case restores consistency rather than adding it.
+    case 'venice':
+      return { client: getVeniceClient(),     key: 'venice',     label: 'Venice',      defaultModel: config.venice.model };
     default:
       return { client: getClient(),           key: 'voidai',     label: 'VoidAI',     defaultModel: config.voidai.model };
   }
