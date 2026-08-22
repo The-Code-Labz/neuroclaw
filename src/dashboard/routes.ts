@@ -1510,6 +1510,46 @@ export function registerApiRoutes(app: Hono<any>): void {
     'kling-3-omni',
   ];
 
+  // OpenArt catalog — live via `openart_model_list` (MCP). Filters to
+  // image-capable models only (the endpoint also returns video-only entries).
+  // Falls back to the hand-curated static list above on no-token/failure —
+  // same pattern as fetchHiggsfieldCatalog.
+  const OPENART_CATALOG_TTL_MS = 60_000;
+  interface OpenArtCatalogEntry { id: string; imageCapable: boolean }
+  let openartCatalogCache: { at: number; entries: OpenArtCatalogEntry[] } | null = null;
+  async function fetchOpenArtCatalog(): Promise<OpenArtCatalogEntry[]> {
+    if (!config.openart.enabled) return [];
+    if (openartCatalogCache && Date.now() - openartCatalogCache.at < OPENART_CATALOG_TTL_MS) return openartCatalogCache.entries;
+    try {
+      const { openartCall } = await import('../infra/openart-client');
+      const raw = await openartCall('openart_model_list', {}) as Record<string, unknown>;
+      const items = (raw?.items ?? raw?.models ?? raw?.results ?? raw) as unknown;
+      const list = Array.isArray(items) ? items : [];
+      const entries: OpenArtCatalogEntry[] = list
+        .map((m) => {
+          const mm = m as Record<string, unknown>;
+          const id = String(mm.id ?? mm.model ?? mm.model_id ?? '');
+          const modes = Array.isArray(mm.modes) ? (mm.modes as unknown[]).map(String) : [];
+          const capsText = JSON.stringify(mm).toLowerCase();
+          const imageCapable = modes.length
+            ? modes.some(m2 => /image/i.test(m2))
+            : /text2image|image2image|"type":"image"|"category":"image"/i.test(capsText) && !/video-only/i.test(capsText);
+          return { id, imageCapable };
+        })
+        .filter(e => e.id);
+      const cached = { at: Date.now(), entries };
+      openartCatalogCache = cached;
+      return entries;
+    } catch (err) {
+      logger.warn('studio: openart catalog fetch failed — falling back to static list', { error: (err as Error).message, fallbackCount: STATIC_OPENART_IMAGE_MODELS.length });
+      return openartCatalogCache?.entries ?? [];
+    }
+  }
+  async function fetchOpenArtImageModels(): Promise<string[]> {
+    const ids = (await fetchOpenArtCatalog()).filter(e => e.imageCapable).map(e => e.id);
+    return ids.length ? [...ids, ...STATIC_OPENART_IMAGE_MODELS.filter(m => !ids.includes(m))] : STATIC_OPENART_IMAGE_MODELS;
+  }
+
   // Higgsfield model catalogs — live-verified 2026-07-16 via models_explore.
   // IMAGE: text-to-image generation set (utilities excluded). EDIT: the models
   // tagged image-to-image by the API. VIDEO: text-to-video generation set (kept
@@ -1539,7 +1579,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     label:           string;
     tier:            number;
     mode?:           StudioProviderMode;
-    modelsSource?:   'abacus' | 'venice' | 'fal' | 'higgsfield';
+    modelsSource?:   'abacus' | 'venice' | 'fal' | 'higgsfield' | 'openart';
     models:          string[];
     requiresSession: boolean;
     degraded?:       boolean;
@@ -1565,7 +1605,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal', models: STATIC_FAL_IMAGE_MODELS, requiresSession: false, argHint: 'fast FLUX / Nano-Banana · 1 image per prompt', supportsSafety: true },
-    { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt' },
+    { id: 'openart_image', label: 'OpenArt', tier: 1, modelsSource: 'openart', models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, argHint: 'MCP · subscription credits · 1 image per prompt' },
     // Higgsfield (MCP · OAuth · subscription credits). Model catalog live-verified
     // 2026-07-16 via models_explore (text-to-image set; utilities like upscalers /
     // background-removers / outpaint excluded — those are edit-tab / phase-2). The
@@ -1662,12 +1702,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     return false;
   }
 
+  // Fully dynamic — refreshAbacus() (model-catalog.ts) syncs from Abacus's real
+  // /v1/models on an hourly cron and marks anything Abacus stops reporting as
+  // unavailable (non-additive upsert), so `includeUnavailable:false` alone is
+  // an accurate live mirror: no static allowlist needed, and removed models
+  // drop out automatically instead of lingering. ABACUS_IMAGE_MODELS is kept
+  // only as the offline/never-refreshed-yet fallback below.
   function getAbacusImageModels(): string[] {
     try {
       const rows = listCatalog({ provider: 'abacus', mediaType: 'image', includeUnavailable: false });
-      const ids = rows.map(r => r.model_id).filter(id => id && ABACUS_IMAGE_MODELS.includes(id));
-      const seen = new Set(ids);
-      return [...ids, ...ABACUS_IMAGE_MODELS.filter(m => !seen.has(m))];
+      const ids = rows.map(r => r.model_id).filter((id): id is string => !!id);
+      if (ids.length === 0) return ABACUS_IMAGE_MODELS;
+      return ids;
     } catch {
       return ABACUS_IMAGE_MODELS;
     }
@@ -1911,17 +1957,19 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/studio/image-providers', async (c) => {
     try {
       const mcpServers = listMcpServers(false);
-      const [veniceModels, abacusModels, falModels, higgsfieldModels] = await Promise.all([
+      const [veniceModels, abacusModels, falModels, higgsfieldModels, openartModels] = await Promise.all([
         fetchVeniceImageModels(),
         Promise.resolve(getAbacusImageModels()),
         fetchFalImageModels(),
         fetchHiggsfieldImageModels(HIGGSFIELD_IMAGE_MODELS),
+        fetchOpenArtImageModels(),
       ]);
       const providers = STUDIO_IMAGE_PROVIDERS.map(meta => {
         const models = meta.modelsSource === 'abacus' ? abacusModels
           : meta.modelsSource === 'venice' ? veniceModels
           : meta.modelsSource === 'fal' ? falModels
           : meta.modelsSource === 'higgsfield' ? higgsfieldModels
+          : meta.modelsSource === 'openart' ? openartModels
           : meta.models;
         const healthy = isStudioProviderHealthy(meta, mcpServers);
         const degraded = meta.degraded || (meta.requiresSession && !healthy);
@@ -2354,7 +2402,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     label:           string;
     tier:            number;
     models:          string[]; // edit-capable model ids (offline fallback if modelsSource set)
-    modelsSource?:   'fal-edit' | 'venice-edit' | 'higgsfield-edit'; // fetch the live catalog when a key is present
+    modelsSource?:   'abacus' | 'fal-edit' | 'venice-edit' | 'higgsfield-edit' | 'openart-edit'; // fetch the live catalog when a key is present
     requiresSession: boolean;
     supportsMask?:   boolean;  // gpt-image inpaint
     supportsSafety?: boolean;  // fal content-filter tolerance
@@ -2368,7 +2416,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'voidai_image', label: 'VoidAI · Nano-Banana', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, supportsMask: true },
-    { id: 'abacus_image', label: 'Abacus AI', tier: 1, models: ['flux_kontext_edit', 'gpt_image_edit', 'gpt_image2_edit', 'qwen_image_edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
+    // Abacus has no separate edit-model list — the same catalog models handle
+    // both generate and edit via operation:'edit', so this reuses the fully
+    // dynamic getAbacusImageModels() catalog read. `models` below is only the
+    // offline fallback if the catalog has never synced.
+    { id: 'abacus_image', label: 'Abacus AI', tier: 1, modelsSource: 'abacus', models: ['flux_kontext_edit', 'gpt_image_edit', 'gpt_image2_edit', 'qwen_image_edit'], requiresSession: false, resolutions: ['1K', '2K', '4K'] },
     // Edit catalog live-verified 2026-07-14 (zero-credit probe: createTask with
     // empty input → 422 "model name not supported" = invalid). The prior list
     // carried 7 names KIE rejects (nano-banana-pro-image-to-image, flux2/*,
@@ -2381,7 +2433,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // fal-ai/gpt-image-1/edit-image) that fal no longer serves. This fallback is
     // the live-verified prompt-editable subset (2026-07-14).
     { id: 'fal_image', label: 'fal.ai', tier: 1, modelsSource: 'fal-edit', models: ['fal-ai/nano-banana/edit', 'fal-ai/nano-banana-2/edit', 'fal-ai/nano-banana-pro/edit', 'fal-ai/flux-pro/kontext', 'fal-ai/flux-pro/kontext/max', 'fal-ai/flux-2/edit', 'fal-ai/flux-2-pro/edit', 'fal-ai/bytedance/seedream/v4/edit', 'fal-ai/bytedance/seedream/v4.5/edit', 'bytedance/seedream/v5/pro/edit', 'openai/gpt-image-2/edit', 'fal-ai/gpt-image-1.5/edit', 'xai/grok-imagine-image/edit'], requiresSession: false, supportsSafety: true },
-    { id: 'openart_image', label: 'OpenArt', tier: 1, models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
+    { id: 'openart_image', label: 'OpenArt', tier: 1, modelsSource: 'openart-edit', models: STATIC_OPENART_IMAGE_MODELS, requiresSession: false, note: 'MCP · image2image · subscription credits.' },
     // Higgsfield image-to-image. The source image is imported (media_import_url →
     // media_id) then passed to generate_image as a media ref. Only the API-tagged
     // image-to-image models are offered here (verified 2026-07-16).
@@ -2439,18 +2491,21 @@ export function registerApiRoutes(app: Hono<any>): void {
   app.get('/api/studio/edit-providers', async (c) => {
     try {
       const mcpServers = listMcpServers(false);
-      const [falEditModels, veniceEdit, higgsfieldEditModels] = await Promise.all([
+      const [falEditModels, veniceEdit, higgsfieldEditModels, openartEditModels] = await Promise.all([
         fetchFalEditModels(STUDIO_EDIT_PROVIDERS.find(p => p.id === 'fal_image')?.models ?? []),
         fetchVeniceEditModels(),
         fetchHiggsfieldEditModels(HIGGSFIELD_EDIT_MODELS),
+        fetchOpenArtImageModels(),
       ]);
       const providers = STUDIO_EDIT_PROVIDERS.map(meta => {
         const healthy = studioProviderHealthyById(meta.id, mcpServers);
         const degraded = meta.requiresSession && !healthy;
         const note = meta.note
           || (healthy ? 'Ready.' : 'Provider is not configured.');
-        const models = meta.modelsSource === 'fal-edit' ? falEditModels
+        const models = meta.modelsSource === 'abacus' ? getAbacusImageModels()
+          : meta.modelsSource === 'fal-edit' ? falEditModels
           : meta.modelsSource === 'venice-edit' ? veniceEdit.models
+          : meta.modelsSource === 'openart-edit' ? openartEditModels
           : meta.modelsSource === 'higgsfield-edit' ? higgsfieldEditModels
           : meta.models;
         // resolutionModels was previously read by the frontend
