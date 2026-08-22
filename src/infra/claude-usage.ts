@@ -13,6 +13,17 @@ const CACHE_TTL_MS = 60_000; // the usage endpoint itself is rate-limited
 
 let cache: { at: number; value: ProviderLimits } | null = null;
 
+/**
+ * Drop the cached result so the next read hits the API.
+ *
+ * Called after an interactive sign-in (infra/claude-login.ts). Without it a
+ * successful login would keep showing the cached *failure* for up to
+ * CACHE_TTL_MS — a success that looks like it did nothing.
+ */
+export function invalidateClaudeUsageCache(): void {
+  cache = null;
+}
+
 type Window = { utilization?: number | null; resets_at?: string | null } | null;
 type UsageResponse = {
   five_hour?: Window;

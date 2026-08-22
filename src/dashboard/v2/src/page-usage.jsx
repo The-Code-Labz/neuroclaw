@@ -68,7 +68,13 @@ const WINDOW_LIST_SCROLL_AT = 5; // only reserve a scrollbar gutter past this
 
 const QUOTA_PROVIDERS = [
   { key: 'antigravity', label: 'Antigravity', color: '#34d399',     endpoint: '/api/providers/antigravity/usage', style: 'windows' },
-  { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows' },
+  // Claude's AGENTS survive a logout via the 1-year fallback token, but this
+  // panel can't: it reads the credentials file, and the reporting endpoint
+  // permanently rate-limits that token (429, not 401 — auth passes, then throttles).
+  // `submit` opts this tile into the paste-back step Grok's device flow lacks.
+  { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows',
+    login: { start: '/api/providers/claude/login/start', status: '/api/providers/claude/login/status',
+             submit: '/api/providers/claude/login/submit', label: 'Sign in to Claude' } },
   { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows' },
   { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
   { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: '/api/providers/kimi/usage',        style: 'windows' },
@@ -90,12 +96,16 @@ const QUOTA_PROVIDERS = [
   { key: 'openai',      label: 'OpenAI',     color: '#10a37f',     endpoint: '/api/providers/openai/usage',       style: 'windows' },
 ];
 
-// Device-code sign-in for providers whose logout can't be auto-healed (Grok).
-// The CLI hands back an authorize URL with the user_code already embedded, then
-// polls and self-completes on approval — so there is nothing to paste back.
+// Browser sign-in for providers whose logout can't be auto-healed.
+// Two shapes, one component:
+//   - Grok: device flow. The URL embeds the user_code and the CLI self-completes
+//     on approval, so there is nothing to paste back.
+//   - Claude: the CLI blocks on a paste prompt, so `cfg.submit` opts the tile
+//     into a code field. The hosted callback page displays the code to copy.
 function ProviderLogin({ cfg, color, onDone }) {
   const [state, setState] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
+  const [code, setCode] = React.useState('');
   const pollRef = React.useRef(null);
 
   React.useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
@@ -107,7 +117,8 @@ function ProviderLogin({ cfg, color, onDone }) {
         if (s.status === 'complete') {
           if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
           onDone?.();                       // usage tile refetches itself
-        } else if (s.status !== 'pending') {
+        } else if (s.status !== 'pending' && s.status !== 'exchanging') {
+          // 'exchanging' is still live (Claude is mid code-exchange) — keep polling.
           if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
         }
       })
@@ -132,6 +143,34 @@ function ProviderLogin({ cfg, color, onDone }) {
       .finally(() => setBusy(false));
   };
 
+  // Claude-shaped flow only: hand the pasted code to the waiting CLI process.
+  // The server blocks on the exchange, so allow well past NC_API's 10s default.
+  const submitCode = () => {
+    const c = code.trim();
+    if (!c) return;
+    setBusy(true);
+    setState(s => ({ ...(s || {}), status: 'exchanging' }));
+    window.NC_API.post(cfg.submit, { code: c }, 50000)
+      .then(s => {
+        setState(s);
+        setCode('');
+        if (s.status === 'complete') {
+          if (pollRef.current) { clearInterval(pollRef.current); pollRef.current = null; }
+          onDone?.();
+        } else if (s.status === 'exchanging' && !pollRef.current) {
+          pollRef.current = setInterval(poll, 3000);   // still running — let polling finish it
+        }
+      })
+      .catch(e => {
+        // The exchange may still be in flight server-side; poll rather than
+        // declaring failure on a client-side abort.
+        setState(s => ({ ...(s || {}), error: String(e?.message || e) }));
+        if (!pollRef.current) pollRef.current = setInterval(poll, 3000);
+        poll();
+      })
+      .finally(() => setBusy(false));
+  };
+
   if (state?.status === 'complete') {
     return <span className="mono" style={{ fontSize: 10, color, marginTop: 6, display: 'block' }}>signed in ✓ refreshing…</span>;
   }
@@ -147,8 +186,25 @@ function ProviderLogin({ cfg, color, onDone }) {
           {state.code && (
             <span className="mono muted" style={{ fontSize: 10 }}>confirm code <b style={{ color }}>{state.code}</b></span>
           )}
+          {cfg.submit && state.status !== 'complete' && (
+            <div style={{ display: 'flex', gap: 4, marginTop: 2 }}>
+              <input className="mono" value={code} onChange={e => setCode(e.target.value)}
+                     placeholder="paste code from the page"
+                     onKeyDown={e => { if (e.key === 'Enter') submitCode(); }}
+                     style={{ flex: 1, minWidth: 0, fontSize: 10, padding: '2px 5px',
+                              background: 'transparent', color: 'var(--text)',
+                              border: `1px solid ${color}55`, borderRadius: 3 }} />
+              <button className="btn" onClick={submitCode} disabled={busy || !code.trim()}
+                      style={{ fontSize: 10, padding: '2px 7px', borderColor: `${color}55`, color }}>
+                {state.status === 'exchanging' ? '…' : 'submit'}
+              </button>
+            </div>
+          )}
           <span className="mono muted" style={{ fontSize: 9 }}>
-            {state.status === 'pending' ? 'waiting for approval…' : (state.error || state.status)}
+            {state.status === 'exchanging' ? 'exchanging code…'
+              : state.status === 'pending'
+                ? (cfg.submit ? 'approve, then paste the code above' : 'waiting for approval…')
+                : (state.error || state.status)}
           </span>
         </div>
       ) : (

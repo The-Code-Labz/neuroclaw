@@ -1228,6 +1228,50 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // Claude interactive login. AGENTS never need this — the 1-year fallback token
+  // carries them through the ~28d expiry. This restores the *usage panel*, which
+  // reads the credentials file directly and cannot use that token (the reporting
+  // endpoint authenticates it, then permanently rate-limits it: 429, not 401).
+  // Unlike Grok's device flow this needs a code pasted back, hence /submit.
+  // See infra/claude-login.ts.
+  app.post('/api/providers/claude/login/start', async (c) => {
+    try {
+      const { startClaudeLogin } = await import('../infra/claude-login');
+      return c.json(await startClaudeLogin());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/claude/login/status', async (c) => {
+    try {
+      const { getClaudeLoginState } = await import('../infra/claude-login');
+      return c.json(getClaudeLoginState());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/providers/claude/login/submit', async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({} as Record<string, unknown>));
+      const code = typeof body?.code === 'string' ? body.code : '';
+      const { submitClaudeLoginCode } = await import('../infra/claude-login');
+      return c.json(await submitClaudeLoginCode(code));
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/providers/claude/login/cancel', async (c) => {
+    try {
+      const { cancelClaudeLogin } = await import('../infra/claude-login');
+      return c.json(cancelClaudeLogin());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
   app.get('/api/providers/openrouter/usage', async (c) => {
     try {
       // Prepaid credit balance via OpenRouter's REST /credits. Plain HTTP, no PTY.
