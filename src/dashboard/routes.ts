@@ -1511,9 +1511,20 @@ export function registerApiRoutes(app: Hono<any>): void {
   ];
 
   // OpenArt catalog — live via `openart_model_list` (MCP). Filters to
-  // image-capable models only (the endpoint also returns video-only entries).
-  // Falls back to the hand-curated static list above on no-token/failure —
-  // same pattern as fetchHiggsfieldCatalog.
+  // image-capable models only (the endpoint also returns video-only entries
+  // and shot-plan/storyboard tooling like "smart-shot"). Falls back to the
+  // hand-curated static list above on no-token/failure — same pattern as
+  // fetchHiggsfieldCatalog.
+  //
+  // KNOWN CEILING (confirmed live 2026-08-22 via raw openart_model_list dump,
+  // 17 total entries): this MCP tool's own catalog is genuinely narrower than
+  // OpenArt's website model picker — it has NO Recraft, Flux family, Qwen
+  // Image, GPT Image 1.5, or plain "Grok Imagine" (only a video-tagged
+  // "grok-imagine-1-5" entry) at all, regardless of any filter logic on our
+  // side. That's an OpenArt-side gap in what their MCP server exposes, not
+  // fixable here — would need OpenArt to update the tool, or an alternate
+  // (e.g. their site's own model-picker API, if one is ever found to be
+  // usable) data source.
   const OPENART_CATALOG_TTL_MS = 60_000;
   interface OpenArtCatalogEntry { id: string; imageCapable: boolean }
   let openartCatalogCache: { at: number; entries: OpenArtCatalogEntry[] } | null = null;
@@ -1529,11 +1540,30 @@ export function registerApiRoutes(app: Hono<any>): void {
         .map((m) => {
           const mm = m as Record<string, unknown>;
           const id = String(mm.id ?? mm.model ?? mm.model_id ?? '');
-          const modes = Array.isArray(mm.modes) ? (mm.modes as unknown[]).map(String) : [];
-          const capsText = JSON.stringify(mm).toLowerCase();
-          const imageCapable = modes.length
-            ? modes.some(m2 => /image/i.test(m2))
-            : /text2image|image2image|"type":"image"|"category":"image"/i.test(capsText) && !/video-only/i.test(capsText);
+          // `modes` from openart_model_list is an OBJECT keyed by category
+          // (e.g. {image: [...], video: [...]}), NOT an array — a prior version
+          // of this check used Array.isArray(mm.modes), which is always false
+          // here, silently falling through to a fragile whole-object regex
+          // match every time. Handle both shapes defensively.
+          const modesRaw = mm.modes;
+          let imageCapable: boolean;
+          if (modesRaw && typeof modesRaw === 'object' && !Array.isArray(modesRaw)) {
+            const imageModes = (modesRaw as Record<string, unknown>).image;
+            // Require a genuine text2image/image2image entry — excludes
+            // shot-plan/storyboard tooling (e.g. "smart-shot") that also has
+            // an `image` key but a completely different (non prompt+model)
+            // request shape.
+            imageCapable = Array.isArray(imageModes) && imageModes.some((entry) => {
+              const mode = String((entry as Record<string, unknown>)?.mode ?? '');
+              return /^(text2image|image2image)$/i.test(mode);
+            });
+          } else {
+            const modes = Array.isArray(modesRaw) ? (modesRaw as unknown[]).map(String) : [];
+            const capsText = JSON.stringify(mm).toLowerCase();
+            imageCapable = modes.length
+              ? modes.some(m2 => /image/i.test(m2))
+              : /text2image|image2image|"type":"image"|"category":"image"/i.test(capsText) && !/video-only/i.test(capsText);
+          }
           return { id, imageCapable };
         })
         .filter(e => e.id);
