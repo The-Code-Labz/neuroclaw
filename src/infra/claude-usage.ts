@@ -40,10 +40,31 @@ function readClaudeOauthToken(): string | null {
     const parsed = JSON.parse(fs.readFileSync(f, 'utf-8')) as {
       claudeAiOauth?: { accessToken?: string };
     };
-    return parsed.claudeAiOauth?.accessToken ?? null;
+    // The CLI BLANKS these fields in place when the refresh token dies — it does
+    // not delete the file (observed 2026-08-22: accessToken:'', refreshToken:'',
+    // expiresAt:0, while scopes/subscriptionType survived). So an empty string is
+    // the real "logged out" signal, not a missing file. Normalise it to null here
+    // rather than relying on every caller's falsiness check.
+    const t = parsed.claudeAiOauth?.accessToken?.trim();
+    return t && t.length > 0 ? t : null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Component C's long-lived fallback (broker SHARED_CLAUDE_CODE_OAUTH_TOKEN →
+ * CLAUDE_CODE_OAUTH_TOKEN, hydrated at boot). It is what keeps AGENTS running
+ * across the ~28d interactive logout.
+ *
+ * Verified 2026-08-22 that the usage endpoint genuinely AUTHENTICATES it: a
+ * garbage token returns 401, this one returns 429 rate_limit_error — i.e. it
+ * gets past auth and is throttled, it is not rejected. So it is a legitimate
+ * credential here and worth one request before declaring the panel dead.
+ */
+function readLongLivedFallbackToken(): string | null {
+  const t = process.env.CLAUDE_CODE_OAUTH_TOKEN?.trim();
+  return t && t.length > 0 ? t : null;
 }
 
 const HEAL_BACKOFF_MS = 5 * 60_000;
@@ -103,37 +124,64 @@ function toWindow(label: string, w: Window): LimitWindow | null {
 export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<ProviderLimits> {
   if (cache && Date.now() - cache.at < CACHE_TTL_MS) return cache.value;
 
-  let token = readClaudeOauthToken();
-  if (!token) return { ok: false, provider: 'claude', windows: [], error: 'No Claude OAuth token — run `claude` to log in' };
+  // Two credential sources, in descending fidelity:
+  //   1. ~/.claude/.credentials.json — the interactive session. Reports real
+  //      subscription windows, but dies at the ~28d refresh-token boundary.
+  //   2. CLAUDE_CODE_OAUTH_TOKEN — the long-lived fallback (see above).
+  //
+  // Previously this returned a bare "No Claude OAuth token — run `claude` to log
+  // in" the moment (1) went blank. That message was actively misleading: agents
+  // were still running fine on (2), so it read as a total outage when only usage
+  // REPORTING was down. Try (2) before failing, and if it also fails, say plainly
+  // that agents are unaffected.
+  const fallbackToken = readLongLivedFallbackToken();
+  let token: string | null = readClaudeOauthToken();
+  let usingFallback = false;
 
-  let auth = getAnthropicAuthStatus();
+  if (token) {
+    let auth = getAnthropicAuthStatus();
 
-  // Refresh token dead (~28d boundary) → a human genuinely must re-login.
-  if (auth.expired) {
-    return {
-      ok: false, provider: 'claude', windows: [],
-      error: 'Session expired — run `claude auth login` to re-authenticate',
-    };
-  }
-
-  // 8h access token past due but the session is still valid. TRANSIENT and repairable
-  // with no human judgement involved, so repair it rather than surface a chore: drive
-  // one CLI invocation, which refreshes the token and writes it back (verified
-  // 2026-07-27 — stale 2.8h -> fresh in a single command, scopes and refresh token
-  // untouched). Only if that fails do we fall back to telling the operator.
-  if (auth.accessTokenStale) {
-    if (await healStaleAccessToken()) {
-      token = readClaudeOauthToken() ?? token;
-      auth  = getAnthropicAuthStatus();   // resolveAuth() re-reads the file — no cache to bust
+    // 8h access token past due but the session is still valid. TRANSIENT and repairable
+    // with no human judgement involved, so repair it rather than surface a chore: drive
+    // one CLI invocation, which refreshes the token and writes it back (verified
+    // 2026-07-27 — stale 2.8h -> fresh in a single command, scopes and refresh token
+    // untouched). Pointless once the refresh token itself is dead, so skip it then.
+    if (auth.accessTokenStale && !auth.expired) {
+      if (await healStaleAccessToken()) {
+        token = readClaudeOauthToken() ?? token;
+        auth  = getAnthropicAuthStatus();   // resolveAuth() re-reads the file — no cache to bust
+      }
     }
+
+    // Session dead (~28d boundary) or the heal did not take. A human must
+    // eventually re-login — but do NOT fail while the fallback is armed.
+    if (auth.expired || auth.accessTokenStale) {
+      if (fallbackToken) {
+        token = fallbackToken;
+        usingFallback = true;
+      } else if (auth.expired) {
+        return {
+          ok: false, provider: 'claude', windows: [],
+          error: 'Session expired — run `claude auth login` to re-authenticate',
+        };
+      } else {
+        const days = auth.daysUntilReauth;
+        const suffix = days != null ? ` — session valid ${days}d, no re-login needed` : '';
+        return {
+          ok: false, provider: 'claude', windows: [],
+          error: `Access token stale — auto-refresh did not take; run any \`claude\` command${suffix}`,
+        };
+      }
+    }
+  } else if (fallbackToken) {
+    token = fallbackToken;
+    usingFallback = true;
   }
 
-  if (auth.accessTokenStale) {
-    const days = auth.daysUntilReauth;
-    const suffix = days != null ? ` — session valid ${days}d, no re-login needed` : '';
+  if (!token) {
     return {
       ok: false, provider: 'claude', windows: [],
-      error: `Access token stale — auto-refresh did not take; run any \`claude\` command${suffix}`,
+      error: 'No Claude OAuth token — run `claude auth login` to sign in',
     };
   }
 
@@ -149,10 +197,26 @@ export async function fetchClaudeUsage(timeoutMs = DEFAULT_TIMEOUT_MS): Promise<
     return { ok: false, provider: 'claude', windows: [], error: `Network error: ${message}` };
   }
 
+  // On the fallback we are already past the interactive logout, so the useful
+  // signal is NOT "you are broken" — it is "reporting is down, your agents are
+  // not". Say that explicitly; the old wording sent people chasing an outage
+  // that was not happening.
+  const fallbackNote = ' — agents unaffected (running on the long-lived token); run `claude auth login` to restore reporting';
+
   if (res.status === 401 || res.status === 403) {
-    return { ok: false, provider: 'claude', windows: [], error: `Auth error (${res.status}) — token may be expired` };
+    return {
+      ok: false, provider: 'claude', windows: [],
+      error: usingFallback
+        ? `Usage reporting unavailable (${res.status})${fallbackNote}`
+        : `Auth error (${res.status}) — token may be expired`,
+    };
   }
-  if (!res.ok) return { ok: false, provider: 'claude', windows: [], error: `HTTP ${res.status}` };
+  if (!res.ok) {
+    return {
+      ok: false, provider: 'claude', windows: [],
+      error: usingFallback ? `Usage reporting unavailable (HTTP ${res.status})${fallbackNote}` : `HTTP ${res.status}`,
+    };
+  }
 
   let data: UsageResponse;
   try {
