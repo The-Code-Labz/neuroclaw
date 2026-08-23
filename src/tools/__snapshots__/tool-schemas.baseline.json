@@ -3729,6 +3729,65 @@
     ],
     "additionalProperties": false
   },
+  "openart_creation_get": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "history_id": {
+        "type": "string",
+        "description": "The historyId of an OpenArt generation, from openart_video/openart_image, openart_creation_list, or a prior openart_creation_get."
+      }
+    },
+    "required": [
+      "history_id"
+    ],
+    "additionalProperties": false
+  },
+  "openart_creation_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "media_type": {
+        "description": "Filter by media type. Defaults to 'all'.",
+        "type": "string",
+        "enum": [
+          "image",
+          "video",
+          "audio",
+          "all"
+        ]
+      },
+      "limit": {
+        "description": "Page size (default 20, max 50).",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 50
+      },
+      "cursor": {
+        "description": "Pagination cursor from a previous openart_creation_list call (nextCursor).",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project scope (from openart_project_list). Defaults to the default project.",
+        "type": "string"
+      }
+    },
+    "additionalProperties": false
+  },
+  "openart_creation_show": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "history_id": {
+        "type": "string",
+        "description": "The historyId of an OpenArt generation to reopen/show, from openart_video/openart_image, openart_creation_list, or openart_creation_get."
+      }
+    },
+    "required": [
+      "history_id"
+    ],
+    "additionalProperties": false
+  },
   "openart_image": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
@@ -3763,6 +3822,105 @@
       },
       "caption": {
         "description": "Optional caption shown below the image.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "openart_model_cost": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "model": {
+        "description": "Model id from openart_model_list. Required together with mode to price one specific configuration; omit both to list every (model, mode) at its default config, cheapest-first.",
+        "type": "string"
+      },
+      "mode": {
+        "description": "Mode from openart_model_list, e.g. 'text2image' or 'text2video'. Required together with model.",
+        "type": "string"
+      },
+      "params": {
+        "description": "Form values matching openart_model_form_get(model, mode) to price a specific configuration (e.g. resolution \"4k\", duration 10). Omitted fields fall back to defaults. Only used when model+mode are set.",
+        "type": "object",
+        "propertyNames": {
+          "type": "string"
+        },
+        "additionalProperties": {}
+      }
+    },
+    "additionalProperties": false
+  },
+  "openart_project_create": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 100,
+        "description": "Short display name for the new project."
+      },
+      "description": {
+        "description": "Optional description of what the project is for.",
+        "type": "string",
+        "maxLength": 500
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "additionalProperties": false
+  },
+  "openart_project_list": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {},
+    "additionalProperties": false
+  },
+  "openart_video": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Text describing the video to generate, or (for image2video/element2video) the motion/scene to apply to input_image."
+      },
+      "mode": {
+        "description": "Default 'text2video'. 'image2video' animates input_image as the literal FIRST FRAME (same subject/framing) — REQUIRES input_image. 'element2video' uses input_image as a subject/identity reference and generates NEW footage (new scene/background/action) — REQUIRES input_image. When unsure between image2video and element2video, prefer element2video. Not every model supports every mode — check against openart_model_list; a mismatch is rejected before submission.",
+        "type": "string",
+        "enum": [
+          "text2video",
+          "image2video",
+          "element2video"
+        ]
+      },
+      "input_image": {
+        "description": "For image2video/element2video: the source/reference image. Pass a session upload id (from list_uploads), a local file path, a base64/data: URI, or a public https URL. PREFER an upload id or file path for local images (read server-side, never inlined into your context). Ignored for text2video.",
+        "type": "string"
+      },
+      "model": {
+        "description": "OpenArt video model id (NOT displayName), e.g. gemini-omni-flash (default), grok-imagine-1-5, kling-3-omni, byte-plus-seedance-2, byte-plus-seedance-2-fast, byte-plus-seedance-2-mini, byte-plus-seedance-2-5, wan2-7, pixverseV6. Call openart_model_list to see each model's exact supported modes (17 models total, OpenArt-MCP-exposed subset — not full parity with openart.ai's website).",
+        "type": "string"
+      },
+      "aspect_ratio": {
+        "description": "Aspect ratio, model-dependent — commonly '16:9' (default) or '9:16'. Falls back to the model's default if unsupported.",
+        "type": "string"
+      },
+      "duration": {
+        "description": "Clip duration in seconds (model-dependent range, e.g. 3-10 or 3-15). Omit for the model default.",
+        "type": "number"
+      },
+      "video_count": {
+        "description": "Number of video variants to generate (model-dependent max, up to 8). Default 1.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 8
+      },
+      "project_id": {
+        "description": "Target OpenArt project id (from openart_project_list). Omit to use the default project.",
         "type": "string"
       }
     },

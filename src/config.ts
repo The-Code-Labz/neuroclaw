@@ -533,6 +533,7 @@ export const config = {
       clientId: process.env.OPENART_CLIENT_ID?.trim() || '5wUuGDLn4m9MMNwh4FJU',
       mcpUrl:   process.env.OPENART_MCP_URL?.trim()   || 'https://mcp.openart.ai/mcp',
       imageModel: process.env.OPENART_IMAGE_MODEL?.trim() || 'nano-banana-2-lite',
+      videoModel: process.env.OPENART_VIDEO_MODEL?.trim() || 'gemini-omni-flash',
       enabled,
     };
   },

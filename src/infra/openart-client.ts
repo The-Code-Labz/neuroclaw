@@ -103,6 +103,20 @@ function extractStatus(raw: unknown): { status?: string; historyId?: string; res
   return {};
 }
 
+/** Generic JSON-block extractor for OpenArt MCP tool results that aren't the
+ *  submit/wait status envelope (model_cost, project_list, creation_list, ...).
+ *  Same "{json}\n<prose>" leading-brace-match as extractStatus, but returns the
+ *  parsed value untyped — thin wrapper tools shape the response themselves. */
+export function extractOpenArtJson(raw: unknown): unknown {
+  if (raw && typeof raw === 'object') {
+    const o = raw as Record<string, unknown>;
+    if (typeof o.text === 'string') { const j = firstJsonObject(o.text); return j ?? o; }
+    return o;
+  }
+  if (typeof raw === 'string') { const j = firstJsonObject(raw); return j ?? raw; }
+  return raw;
+}
+
 /** Upload a reference image via the presigned-PUT dance and return the
  *  visualReference object OpenArt expects in params.visualReferences[]. */
 async function uploadReference(bytes: Buffer, mime: string, label: string): Promise<Record<string, unknown>> {
@@ -130,23 +144,31 @@ export interface OpenArtRunInput {
 
 /** Submit one generation and poll to a terminal state. Returns the resources on
  *  COMPLETED, or a `{ failed }` reason (e.g. Gemini's NO_IMAGE) so the caller can
- *  decide whether to retry. Throws only on hard/unexpected errors. */
+ *  decide whether to retry. Throws only on hard/unexpected errors.
+ *  `opts.genTool` selects openart_generate_image (default) or openart_generate_video;
+ *  `opts.maxIters` overrides WAIT_MAX_ITERS (video renders often outlast one wait
+ *  window — the MCP tool's own docs say to keep re-waiting on STILL_RUNNING). */
 async function submitAndWait(
   model: string, mode: string, params: Record<string, unknown>,
+  opts: { genTool?: 'openart_generate_image' | 'openart_generate_video'; projectId?: string; maxIters?: number } = {},
 ): Promise<{ resources?: OpenArtResource[]; failed?: string }> {
-  const submitRaw = await openartCall('openart_generate_image', { model, mode, params });
+  const genTool = opts.genTool ?? 'openart_generate_image';
+  const body: Record<string, unknown> = { model, mode, params };
+  if (opts.projectId) body.projectId = opts.projectId;
+  const submitRaw = await openartCall(genTool, body);
   const submit = extractStatus(submitRaw);
   const historyId = submit.historyId;
   if (!historyId) throw new Error(`OpenArt submit returned no historyId: ${JSON.stringify(submitRaw).slice(0, 200)}`);
 
-  for (let i = 0; i < WAIT_MAX_ITERS; i++) {
+  const maxIters = opts.maxIters ?? WAIT_MAX_ITERS;
+  for (let i = 0; i < maxIters; i++) {
     const w = extractStatus(await openartCall('openart_creation_wait', { historyId, timeoutSeconds: WAIT_SECONDS }));
     if (w.status === 'COMPLETED') return { resources: w.resources };
     if (w.status === 'FAILED')    return { failed: w.error || 'unknown error' };
     if (w.status === 'CANCELLED') throw new Error('OpenArt generation was cancelled');
     logger.info('openart: still running, re-waiting', { historyId, iter: i + 1 });
   }
-  throw new Error('OpenArt generation is still running after the wait budget — try again shortly.');
+  throw new Error(`OpenArt generation is still running after the wait budget (historyId ${historyId}) — poll it via openart_creation_get or try again shortly.`);
 }
 
 /** Run one OpenArt image generation/edit end-to-end and return DOWNLOADED bytes
@@ -195,6 +217,153 @@ export async function runOpenArtImage(input: OpenArtRunInput): Promise<Array<{ b
   const out: Array<{ base64: string; mime: string }> = [];
   for (const url of imageUrls) {
     const item = await downloadBytes(url, 'image');
+    out.push({ base64: item.base64, mime: item.mime });
+  }
+  return out;
+}
+
+// ── Video (text2video / image2video / element2video) ───────────────────────
+// Video model forms vary far more than image forms (creationMode discriminated
+// unions, model-specific required fields like Kling's resolution/generateSound).
+// Rather than guess field names, pull the REAL schema from openart_model_form_get
+// per (model, mode) and build params generically off it — same live-schema
+// discipline as getFormParamKeys() above, just deeper (video forms nest a
+// `oneOf` and a `$defs` table that image forms don't).
+
+const WAIT_MAX_ITERS_VIDEO = 6; // 6 × 45s ≈ 270s — clear of the 300s MCP idle-timeout wall, more headroom than image
+
+interface OpenArtVideoForm { properties: Record<string, unknown>; required: string[]; defs: Record<string, unknown> }
+
+const videoFormCache = new Map<string, OpenArtVideoForm>();
+
+/** Resolve a `{ $ref: "#/$defs/__schemaN" }` node against the form's $defs table
+ *  (video forms are emitted with every field behind a $ref, unlike image forms). */
+function derefSchema(defs: Record<string, unknown>, node: unknown): Record<string, unknown> {
+  if (node && typeof node === 'object' && typeof (node as Record<string, unknown>).$ref === 'string') {
+    const key = ((node as Record<string, unknown>).$ref as string).split('/').pop() as string;
+    return derefSchema(defs, defs[key]);
+  }
+  return (node && typeof node === 'object') ? node as Record<string, unknown> : {};
+}
+
+async function getVideoForm(model: string, mode: string): Promise<OpenArtVideoForm> {
+  const key = `${model}:${mode}`;
+  const hit = videoFormCache.get(key);
+  if (hit) return hit;
+  const raw = await openartCall('openart_model_form_get', { model, mode });
+  const obj = extractOpenArtJson(raw) as { jsonSchema?: { allOf?: unknown[]; $defs?: Record<string, unknown> } };
+  const defs = obj?.jsonSchema?.$defs ?? {};
+  const allOf0 = derefSchema(defs, obj?.jsonSchema?.allOf?.[0]);
+
+  // Some video forms wrap the real object schema in a `oneOf` — e.g. gemini's
+  // text2video/element2video discriminate on a `creationMode` const, and
+  // kling-3-omni's image2video branches on whether multiShot is set. Prefer the
+  // branch whose `creationMode` const matches our mode; else fall back to the
+  // branch with the FEWEST required fields (the simpler/base configuration).
+  let chosen: Record<string, unknown> = allOf0;
+  const oneOf = allOf0.oneOf as unknown[] | undefined;
+  if (Array.isArray(oneOf) && oneOf.length > 0) {
+    const branches = oneOf.map(b => derefSchema(defs, b));
+    const wantConst = mode === 'text2video' ? 'text' : mode === 'element2video' ? 'element' : undefined;
+    let match = wantConst
+      ? branches.find(b => derefSchema(defs, (b.properties as Record<string, unknown> | undefined)?.creationMode).const === wantConst)
+      : undefined;
+    if (!match) {
+      match = branches.reduce((a, b) => (((b.required as unknown[] | undefined)?.length ?? 99) < ((a.required as unknown[] | undefined)?.length ?? 99) ? b : a));
+    }
+    chosen = match;
+  }
+
+  const form: OpenArtVideoForm = {
+    properties: (chosen.properties as Record<string, unknown>) ?? {},
+    required:   (chosen.required as string[]) ?? [],
+    defs,
+  };
+  videoFormCache.set(key, form);
+  return form;
+}
+
+export interface OpenArtVideoRunInput {
+  prompt:          string;
+  model:           string;
+  mode:            'text2video' | 'image2video' | 'element2video';
+  aspectRatio?:    string;
+  duration?:       number;
+  videoCount?:     number;
+  referenceBytes?: { buf: Buffer; mime: string }; // required for image2video/element2video
+  projectId?:      string;
+}
+
+/** Build a params object for openart_generate_video from the model+mode's live
+ *  form. Only sets fields the form actually declares (additionalProperties:false
+ *  on every OpenArt form), and fills any other REQUIRED field from the schema's
+ *  own default/const — never a guess. Throws a clear, actionable error if a
+ *  required field has neither (rare; would need a dedicated field mapping). */
+async function buildVideoParams(input: OpenArtVideoRunInput, ref: Record<string, unknown> | undefined): Promise<Record<string, unknown>> {
+  const form = await getVideoForm(input.model, input.mode);
+  const { properties: props, required, defs } = form;
+  const params: Record<string, unknown> = {};
+
+  if ('prompt' in props) params.prompt = input.prompt;
+  if ('videoCount' in props) params.videoCount = input.videoCount ?? 1;
+  if ('duration' in props && input.duration !== undefined) params.duration = input.duration;
+  if ('aspectRatio' in props) {
+    const ar = derefSchema(defs, props.aspectRatio);
+    const enumVals = ar.enum as string[] | undefined;
+    const wanted = input.aspectRatio;
+    params.aspectRatio = (wanted && (!enumVals || enumVals.includes(wanted))) ? wanted : (ar.default ?? '16:9');
+  }
+  if ('creationMode' in props) {
+    const cm = derefSchema(defs, props.creationMode);
+    if (cm.const !== undefined) params.creationMode = cm.const;
+  }
+  if (input.mode === 'image2video' && 'startFrame' in props) {
+    if (!ref) throw new Error('image2video requires a reference image (input_image)');
+    params.startFrame = ref;
+  }
+  if (input.mode === 'element2video' && 'visualReferences' in props) {
+    if (!ref) throw new Error('element2video requires a reference image (input_image)');
+    params.visualReferences = [ref];
+  }
+
+  for (const key of required) {
+    if (key in params) continue;
+    const sub = derefSchema(defs, props[key]);
+    if (sub.default !== undefined) params[key] = sub.default;
+    else if (sub.const !== undefined) params[key] = sub.const;
+    else throw new Error(`OpenArt video model "${input.model}" mode "${input.mode}" requires param "${key}" with no schema default — not auto-fillable yet. Try a different model, or pass it via a future explicit override.`);
+  }
+  return params;
+}
+
+/** Run one OpenArt video generation end-to-end and return DOWNLOADED bytes
+ *  (base64), ready for gallery registration. Never returns an OpenArt URL. */
+export async function runOpenArtVideo(input: OpenArtVideoRunInput): Promise<Array<{ base64: string; mime: string }>> {
+  let ref: Record<string, unknown> | undefined;
+  if (input.mode !== 'text2video') {
+    if (!input.referenceBytes) throw new Error(`${input.mode} requires a reference image (input_image)`);
+    ref = await uploadReference(input.referenceBytes.buf, input.referenceBytes.mime, 'nc-video-ref');
+  }
+
+  const params = await buildVideoParams(input, ref);
+  const res = await submitAndWait(input.model, input.mode, params, {
+    genTool: 'openart_generate_video', projectId: input.projectId, maxIters: WAIT_MAX_ITERS_VIDEO,
+  });
+  if (res.failed) {
+    throw new Error(`OpenArt video generation failed (${res.failed}). ${input.model} declined this prompt/mode — try rephrasing, a different mode, or a different model.`);
+  }
+
+  const resources = res.resources;
+  if (!resources || resources.length === 0) throw new Error('OpenArt completed but returned no video resources.');
+  const videoUrls = resources
+    .filter(r => (r.mediaType ?? 'video') === 'video' && typeof r.url === 'string')
+    .map(r => r.url as string);
+  if (videoUrls.length === 0) throw new Error('OpenArt completed but returned no video resources.');
+
+  // 🔒 bytes-only: download each result → base64 (gallery routing, never a URL).
+  const out: Array<{ base64: string; mime: string }> = [];
+  for (const url of videoUrls) {
+    const item = await downloadBytes(url, 'video');
     out.push({ base64: item.base64, mime: item.mime });
   }
   return out;

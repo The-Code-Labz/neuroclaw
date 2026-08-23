@@ -1049,6 +1049,54 @@ export const openartImageShape = {
 };
 export const openartImageSchema = z.object(openartImageShape);
 
+// ── OpenArt MCP video tool (async: submit→wait→download bytes; gallery-routed) ─
+export const openartVideoShape = {
+  prompt:       z.string().describe('Text describing the video to generate, or (for image2video/element2video) the motion/scene to apply to input_image.'),
+  mode:         z.enum(['text2video', 'image2video', 'element2video']).optional().describe("Default 'text2video'. 'image2video' animates input_image as the literal FIRST FRAME (same subject/framing) — REQUIRES input_image. 'element2video' uses input_image as a subject/identity reference and generates NEW footage (new scene/background/action) — REQUIRES input_image. When unsure between image2video and element2video, prefer element2video. Not every model supports every mode — check against openart_model_list; a mismatch is rejected before submission."),
+  input_image:  z.string().optional().describe('For image2video/element2video: the source/reference image. Pass a session upload id (from list_uploads), a local file path, a base64/data: URI, or a public https URL. PREFER an upload id or file path for local images (read server-side, never inlined into your context). Ignored for text2video.'),
+  model:        z.string().optional().describe('OpenArt video model id (NOT displayName), e.g. gemini-omni-flash (default), grok-imagine-1-5, kling-3-omni, byte-plus-seedance-2, byte-plus-seedance-2-fast, byte-plus-seedance-2-mini, byte-plus-seedance-2-5, wan2-7, pixverseV6. Call openart_model_list to see each model\'s exact supported modes (17 models total, OpenArt-MCP-exposed subset — not full parity with openart.ai\'s website).'),
+  aspect_ratio: z.string().optional().describe("Aspect ratio, model-dependent — commonly '16:9' (default) or '9:16'. Falls back to the model's default if unsupported."),
+  duration:     z.number().optional().describe('Clip duration in seconds (model-dependent range, e.g. 3-10 or 3-15). Omit for the model default.'),
+  video_count:  z.number().int().min(1).max(8).optional().describe('Number of video variants to generate (model-dependent max, up to 8). Default 1.'),
+  project_id:   z.string().optional().describe('Target OpenArt project id (from openart_project_list). Omit to use the default project.'),
+};
+export const openartVideoSchema = z.object(openartVideoShape);
+
+// ── OpenArt MCP thin wrappers (account/cost/creation-history/project) ────────
+export const openartModelCostShape = {
+  model:  z.string().optional().describe('Model id from openart_model_list. Required together with mode to price one specific configuration; omit both to list every (model, mode) at its default config, cheapest-first.'),
+  mode:   z.string().optional().describe("Mode from openart_model_list, e.g. 'text2image' or 'text2video'. Required together with model."),
+  params: z.record(z.string(), z.unknown()).optional().describe('Form values matching openart_model_form_get(model, mode) to price a specific configuration (e.g. resolution "4k", duration 10). Omitted fields fall back to defaults. Only used when model+mode are set.'),
+};
+export const openartModelCostSchema = z.object(openartModelCostShape);
+
+export const openartCreationListShape = {
+  media_type: z.enum(['image', 'video', 'audio', 'all']).optional().describe("Filter by media type. Defaults to 'all'."),
+  limit:      z.number().int().min(1).max(50).optional().describe('Page size (default 20, max 50).'),
+  cursor:     z.string().optional().describe('Pagination cursor from a previous openart_creation_list call (nextCursor).'),
+  project_id: z.string().optional().describe('Project scope (from openart_project_list). Defaults to the default project.'),
+};
+export const openartCreationListSchema = z.object(openartCreationListShape);
+
+export const openartCreationGetShape = {
+  history_id: z.string().describe('The historyId of an OpenArt generation, from openart_video/openart_image, openart_creation_list, or a prior openart_creation_get.'),
+};
+export const openartCreationGetSchema = z.object(openartCreationGetShape);
+
+export const openartCreationShowShape = {
+  history_id: z.string().describe('The historyId of an OpenArt generation to reopen/show, from openart_video/openart_image, openart_creation_list, or openart_creation_get.'),
+};
+export const openartCreationShowSchema = z.object(openartCreationShowShape);
+
+export const openartProjectListShape = {};
+export const openartProjectListSchema = z.object(openartProjectListShape);
+
+export const openartProjectCreateShape = {
+  name:        z.string().min(1).max(100).describe('Short display name for the new project.'),
+  description: z.string().max(500).optional().describe('Optional description of what the project is for.'),
+};
+export const openartProjectCreateSchema = z.object(openartProjectCreateShape);
+
 // ── Higgsfield MCP image tool (async: submit→poll→URL; gallery-routed) ───────
 export const higgsfieldImageShape = {
   prompt:       z.string().describe('Text describing the image to generate, or the edit instruction to apply to input_image.'),

@@ -2865,6 +2865,242 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
     },
   },
   {
+    name:        'openart_video',
+    description: `Generate a video via OpenArt (MCP, OAuth) and save it to Studio › Media.
+
+mode: "text2video" (default, text→video), "image2video" (animate input_image as the literal first frame — REQUIRES input_image), or "element2video" (use input_image as a subject/identity reference and generate NEW footage in a new scene — REQUIRES input_image; prefer this over image2video when unsure). Not every model supports every mode — checked live against openart_model_list before submission, with a clear error on mismatch. Default model gemini-omni-flash (all 3 modes, synchronized audio). Other video models: grok-imagine-1-5, kling-3-omni, byte-plus-seedance-2 / -2-fast / -2-mini / -2-5, wan2-7, pixverseV6 — call openart_model_list for each model's real supported modes (17 models total, OpenArt-MCP-exposed subset — not full parity with openart.ai's website). Params: aspect_ratio, duration, video_count — only the fields the resolved model+mode's real form declares are sent. Subscription-credit provider (no per-call USD). Video renders take ~1-5 min; does NOT post inline — the finished MP4 lands in Studio › Media.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in) and R2 media storage configured.`,
+    schema: S.openartVideoSchema,
+    shape:  S.openartVideoShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      if (!mediaEnabled()) return { ok: false, error: 'Media storage (R2) is not configured — openart_video needs the Media gallery to store output.' };
+
+      const mode: 'text2video' | 'image2video' | 'element2video' = args.mode ?? 'text2video';
+      const model = args.model?.trim() || config.openart.videoModel;
+
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+
+      // Pre-flight mode-vs-model gate against the LIVE model catalog (same
+      // discipline as the Venice resolution-gating fix) — fail fast and
+      // legibly instead of letting OpenArt reject the submit opaquely.
+      try {
+        const catalog = extractOpenArtJson(await openartCall('openart_model_list', {})) as
+          { models?: Array<{ id: string; modes?: { video?: Array<{ mode: string }> } }> };
+        const entry = catalog?.models?.find(m => m.id === model);
+        if (!entry) return { ok: false, error: `Unknown OpenArt model "${model}". Call openart_model_list to see valid ids.` };
+        const videoModes = (entry.modes?.video ?? []).map(m => m.mode);
+        if (!videoModes.includes(mode)) {
+          return { ok: false, error: `Model "${model}" does not support mode "${mode}". It supports: ${videoModes.join(', ') || '(no video modes — image-only model)'}.` };
+        }
+      } catch (err) {
+        return { ok: false, error: `could not verify model/mode against OpenArt's catalog: ${(err as Error).message}` };
+      }
+
+      let referenceBytes: { buf: Buffer; mime: string } | undefined;
+      if (mode !== 'text2video') {
+        if (!args.input_image?.trim()) return { ok: false, error: `mode "${mode}" requires input_image.` };
+        // resolveImageInput('data-url') yields a data: URI for upload-ids/paths/base64,
+        // but passes an https URL THROUGH UNCHANGED — so branch on the result (ASAGI #1).
+        const resolved = await resolveImageInput(args.input_image, ctx, 'data-url');
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        try {
+          if (resolved.value.startsWith('data:')) {
+            const m = resolved.value.match(/^data:([^;]+);base64,(.*)$/);
+            if (!m) return { ok: false, error: 'could not parse resolved data URI for input_image' };
+            referenceBytes = { buf: Buffer.from(m[2], 'base64'), mime: m[1] };
+          } else {
+            const { fetchRemoteBytes } = await import('../system/safe-fetch');
+            const { buf, mime } = await fetchRemoteBytes(resolved.value, {
+              timeoutMs:   20_000,
+              maxBytes:    64 * 1024 * 1024,
+              label:       'video reference input',
+              defaultMime: 'image/png',
+            });
+            referenceBytes = { buf, mime };
+          }
+        } catch (err) {
+          return { ok: false, error: `could not read input_image: ${(err as Error).message}` };
+        }
+      }
+
+      const { runOpenArtVideo } = await import('../infra/openart-client');
+      let items: Array<{ base64: string; mime: string }>;
+      try {
+        items = await runOpenArtVideo({
+          prompt, model, mode,
+          aspectRatio: args.aspect_ratio, duration: args.duration, videoCount: args.video_count,
+          referenceBytes, projectId: args.project_id,
+        });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+
+      const saved: { id: string; url: string }[] = [];
+      for (const item of items) {
+        try {
+          const media = await registerMediaFromBase64(item.base64, {
+            kind: 'video', mimeType: item.mime || 'video/mp4', title: prompt.slice(0, 80),
+            prompt, sourceTool: 'openart_video', agentId: ctx.agentId ?? null, sessionId: ctx.sessionId ?? null,
+          });
+          saved.push({ id: media.id, url: media.url });
+        } catch (err) {
+          return { ok: false, error: `video generated but gallery registration failed: ${(err as Error).message}` };
+        }
+      }
+      logHive('tool_result', `openart_video[${mode}] ${model}: ${saved.length} video`, ctx.agentId ?? undefined, { model, mode }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+      if (!saved.length) return { ok: false, error: 'OpenArt produced no video.' };
+      return {
+        ok: true,
+        model,
+        mode,
+        media: saved,
+        instructions: `Video saved to Studio › Media. Playback URL: ${saved[0].url} — share that link or tell the user to open Studio › Media.`,
+      };
+    },
+  },
+  {
+    name:        'openart_model_cost',
+    description: `Estimate OpenArt credit costs. No args: prices every (model, mode) at its default config, cheapest-first — use for "cheapest model" / "how much does X cost" questions. With model + mode (and optional params matching openart_model_form_get): prices ONE specific configuration before generating. Read-only — never submits a generation. Subscription-credit provider; this returns OpenArt's internal credit cost, not USD.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker.`,
+    schema: S.openartModelCostSchema,
+    shape:  S.openartModelCostShape,
+    handler: async (args) => {
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+      const input: Record<string, unknown> = {};
+      if (args.model?.trim()) input.model = args.model.trim();
+      if (args.mode?.trim()) input.mode = args.mode.trim();
+      if (args.params && Object.keys(args.params).length) input.params = args.params;
+      let raw: unknown;
+      try {
+        raw = await openartCall('openart_model_cost', input);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      return { ok: true, result: extractOpenArtJson(raw) };
+    },
+  },
+  {
+    name:        'openart_creation_list',
+    description: `List past OpenArt generations (image/video/audio) in a project — paginated via cursor/nextCursor. Reopen an item's result with openart_creation_show, or get its raw status with openart_creation_get, using its historyId.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker.`,
+    schema: S.openartCreationListSchema,
+    shape:  S.openartCreationListShape,
+    handler: async (args) => {
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+      const input: Record<string, unknown> = {};
+      if (args.media_type) input.mediaType = args.media_type;
+      if (args.limit !== undefined) input.limit = args.limit;
+      if (args.cursor?.trim()) input.cursor = args.cursor.trim();
+      if (args.project_id?.trim()) input.projectId = args.project_id.trim();
+      let raw: unknown;
+      try {
+        raw = await openartCall('openart_creation_list', input);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      return { ok: true, result: extractOpenArtJson(raw) };
+    },
+  },
+  {
+    name:        'openart_creation_get',
+    description: `Get the read-only status of an OpenArt generation by historyId (from openart_video/openart_image or openart_creation_list): PENDING/RUNNING while generating, then terminal COMPLETED/FAILED/CANCELLED. openart_video/openart_image already wait for their own submissions — use this to check on a generation discovered elsewhere (e.g. via openart_creation_list).
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker.`,
+    schema: S.openartCreationGetSchema,
+    shape:  S.openartCreationGetShape,
+    handler: async (args) => {
+      const historyId = (args.history_id ?? '').trim();
+      if (!historyId) return { ok: false, error: 'history_id is required' };
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+      let raw: unknown;
+      try {
+        raw = await openartCall('openart_creation_get', { historyId });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      return { ok: true, result: extractOpenArtJson(raw) };
+    },
+  },
+  {
+    name:        'openart_creation_show',
+    description: `Reopen an OpenArt generation's result card by historyId — the same widget openart_video/openart_image mount automatically on submit. On this headless MCP transport the "card" resolves to the same status/resource payload as openart_creation_get; prefer openart_creation_get if you only need the raw status.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker.`,
+    schema: S.openartCreationShowSchema,
+    shape:  S.openartCreationShowShape,
+    handler: async (args) => {
+      const historyId = (args.history_id ?? '').trim();
+      if (!historyId) return { ok: false, error: 'history_id is required' };
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+      let raw: unknown;
+      try {
+        raw = await openartCall('openart_creation_show', { historyId });
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      return { ok: true, result: extractOpenArtJson(raw) };
+    },
+  },
+  {
+    name:        'openart_project_list',
+    description: `List the projects in the current OpenArt workspace. Every account has a default project; generations target it unless project_id is passed to openart_video/openart_image. Only a project with canGenerate:true is a valid target.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker.`,
+    schema: S.openartProjectListSchema,
+    shape:  S.openartProjectListShape,
+    handler: async () => {
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+      let raw: unknown;
+      try {
+        raw = await openartCall('openart_project_list', {});
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      return { ok: true, result: extractOpenArtJson(raw) };
+    },
+  },
+  {
+    name:        'openart_project_create',
+    description: `Create a new project in the current OpenArt workspace, then pass its returned id as project_id to openart_video/openart_image. Creating more than one project requires an active OpenArt subscription. Call openart_project_list first to avoid duplicates.
+
+Requires SHARED_OPENART_REFRESH_TOKEN in the broker.`,
+    schema: S.openartProjectCreateSchema,
+    shape:  S.openartProjectCreateShape,
+    handler: async (args) => {
+      const name = (args.name ?? '').trim();
+      if (!name) return { ok: false, error: 'name is required' };
+      const { openartConfigured } = await import('../infra/openart-auth');
+      if (!openartConfigured()) return { ok: false, error: 'OpenArt is not configured (broker SHARED_OPENART_REFRESH_TOKEN missing). Run the one-time OpenArt sign-in.' };
+      const { openartCall, extractOpenArtJson } = await import('../infra/openart-client');
+      const input: Record<string, unknown> = { name };
+      if (args.description?.trim()) input.description = args.description.trim();
+      let raw: unknown;
+      try {
+        raw = await openartCall('openart_project_create', input);
+      } catch (err) {
+        return { ok: false, error: (err as Error).message };
+      }
+      return { ok: true, result: extractOpenArtJson(raw) };
+    },
+  },
+  {
     name:        'higgsfield_image',
     description: `Generate an image via Higgsfield (MCP, OAuth) and display it inline in chat.
 
