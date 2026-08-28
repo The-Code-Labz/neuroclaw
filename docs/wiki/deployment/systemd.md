@@ -32,6 +32,23 @@ SyslogIdentifier=neuroclaw-dashboard
 WantedBy=multi-user.target
 ```
 
+## Drop-ins
+
+The unit is extended by additive drop-ins in
+`/etc/systemd/system/neuroclaw-dashboard.service.d/`. Each is independent —
+delete the file and run `systemctl daemon-reload` to disable it.
+
+| File | Purpose |
+|---|---|
+| `self-update.conf` | Post-update boot canary; auto-reverts to the pre-update SHA after repeated failed boots. See [self-update](../../ops/self-update.md). |
+| `ensure-deps.conf` | Reinstalls `node_modules` before tsx is exec'd, and raises `TimeoutStartSec` to 900 so a cold `npm ci` isn't SIGKILLed. See [dependency self-heal](../../ops/deps-self-heal.md). |
+
+Because `ExecStart` points at `node_modules/.bin/tsx`, an emptied `node_modules`
+makes every start fail with `status=203/EXEC` and trips the start limit within
+~30s. `ensure-deps.conf` exists to make that self-correcting; the reference copy
+of both the script and the drop-in lives in the repo at
+`scripts/ensure-deps.cjs` and `infra/systemd/neuroclaw-dashboard.service.d/`.
+
 ## Reference unit file (hardened production variant)
 
 If you want to tighten the service for a clean production deploy, here is a hardened version. Create `/etc/systemd/system/neuroclaw-dashboard.service`:
