@@ -180,7 +180,7 @@ export async function* streamClaudeCliChat(
   yield* runQuery(opts);
 }
 
-async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, void> {
+async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<string, void, void> {
   const abort = new AbortController();
   // Item C — external stop/runaway interrupt. Link the caller's signal to our
   // internal controller. The already-aborted guard is MANDATORY: if the stop
@@ -215,6 +215,11 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
   let gaveUpKind: 'failures' | 'repeat' | 'soft-timeout' | 'idle' | null = null;
   let gaveUpCmd = '';
   let gaveUpCount = 0;
+  // Tracks whether any real content has already streamed to the caller this
+  // call — used by the native-gateway model-recognition glitch handler below to
+  // decide "safe to silently retry from scratch" vs "must bail gracefully"
+  // (project: minimax_honoka_unrecognized_model).
+  let yieldedAny = false;
   let lastToolResult = '';                       // scrubbed tail of the most recent tool result
   let failedToolCalls = 0;                        // CUMULATIVE is_error count this turn (reporting only)
   let recoverableReadErrors = 0;                  // self-correcting "read-before-write" hits (observability)
@@ -522,7 +527,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       const chunk = extractTextChunk(msg);
       if (chunk) {
         const safe = scrubber.push(chunk);
-        if (safe) yield safe;
+        if (safe) { yieldedAny = true; yield safe; }
       }
 
       // Terminal result message — extract real usage + cost, and log the full
@@ -563,7 +568,7 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       if (err) throw err;
     }
     const tail = scrubber.flush();
-    if (tail) yield tail;
+    if (tail) { yieldedAny = true; yield tail; }
   } catch (err) {
     const elapsedMs = Date.now() - startedAt;
     // Give-up path: we deliberately aborted to bail early. Don't surface an error
@@ -622,6 +627,41 @@ async function* runQuery(opts: ClaudeCliOptions): AsyncGenerator<string, void, v
       yield note;
       return;
     }
+    // Transient native-gateway model-recognition glitch (project:
+    // minimax_honoka_unrecognized_model). On the native-gateway lane (MiniMax/
+    // Kimi via ANTHROPIC_BASE_URL passthrough), the CLI occasionally fails to
+    // recognize an already-working model string mid-session — the JS-level
+    // error is just a generic "invalid_request", but stderr carries the real
+    // tag. This is NOT a bad model config: the identical model string virtually
+    // always succeeds again on the very next call. Distinct from `gaveUp` above
+    // (that's a deliberate abort on genuine non-convergence; this is an
+    // upstream SDK/gateway hiccup we didn't choose to abort for).
+    const glitchStderr = stderrTail();
+    if (!!opts.gateway && /\[claude-code:unrecognized_model\]/.test(glitchStderr)) {
+      if (!yieldedAny && attempt === 0) {
+        // Nothing streamed to the caller yet this call — safe to retry the
+        // whole query transparently, no risk of duplicating delivered output.
+        logger.warn('claude-cli: transient gateway model-recognition glitch — retrying silently', {
+          agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs, stderrTail: glitchStderr,
+        });
+        yield* runQuery(opts, attempt + 1);
+        return;
+      }
+      // Real content already streamed this call — a blind restart would replay
+      // everything from scratch and look like a garbled duplicate. Bail
+      // gracefully instead (same UX as the give-up paths above): session
+      // history is untouched, so the next turn on this same model virtually
+      // always succeeds cleanly.
+      logger.warn('claude-cli: gateway model-recognition glitch mid-turn — reporting back', {
+        agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs, stderrTail: glitchStderr,
+        ...activitySnapshot(),
+      });
+      yield `\n\n---\n🛑 **Stopping — hit a transient gateway hiccup**, not a real failure.\n\n` +
+        `The provider's gateway briefly failed to recognize \`${opts.model}\` mid-turn (a known intermittent glitch that self-resolves on retry). ` +
+        `Your progress so far this turn is preserved — just reply to continue and it should pick back up cleanly.`;
+      return;
+    }
+
     // The abort/death path. Log enough to tell apart: (a) our 900s timer firing,
     // (b) an early subprocess death (elapsed << timeout), (c) a clean SDK error.
     // stderrTail() carries the real reason (MCP-connect failure, boot error)
