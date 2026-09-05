@@ -1009,10 +1009,83 @@
     ],
     "additionalProperties": false
   },
+  "discord_create_category": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "bot": {
+        "type": "string",
+        "description": "Discord bot name or id (from discord_list_bots)."
+      },
+      "guild_id": {
+        "type": "string",
+        "description": "Discord server (guild) id."
+      },
+      "name": {
+        "type": "string",
+        "description": "Category name. Emoji are allowed and render fine (e.g. \"🔧 DEVELOPMENT\")."
+      },
+      "position": {
+        "description": "Sort position among top-level channels (0 = top). Omit to append at the bottom.",
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+      }
+    },
+    "required": [
+      "bot",
+      "guild_id",
+      "name"
+    ],
+    "additionalProperties": false
+  },
+  "discord_delete_empty_category": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "bot": {
+        "type": "string",
+        "description": "Discord bot name or id (from discord_list_bots)."
+      },
+      "guild_id": {
+        "type": "string",
+        "description": "Discord server (guild) id."
+      },
+      "channel_id": {
+        "type": "string",
+        "description": "Category id to retire. MUST be an empty category — the tool refuses non-categories and categories that still contain channels."
+      }
+    },
+    "required": [
+      "bot",
+      "guild_id",
+      "channel_id"
+    ],
+    "additionalProperties": false
+  },
   "discord_list_bots": {
     "$schema": "http://json-schema.org/draft-07/schema#",
     "type": "object",
     "properties": {},
+    "additionalProperties": false
+  },
+  "discord_list_guild_channels": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "bot": {
+        "type": "string",
+        "description": "Discord bot name or id (from discord_list_bots)."
+      },
+      "guild_id": {
+        "type": "string",
+        "description": "Discord server (guild) id. Use discord_list_guilds to find it."
+      }
+    },
+    "required": [
+      "bot",
+      "guild_id"
+    ],
     "additionalProperties": false
   },
   "discord_list_guilds": {
@@ -1025,6 +1098,57 @@
     },
     "required": [
       "bot_id"
+    ],
+    "additionalProperties": false
+  },
+  "discord_move_channels": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "bot": {
+        "type": "string",
+        "description": "Discord bot name or id (from discord_list_bots)."
+      },
+      "moves": {
+        "minItems": 1,
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "channel_id": {
+              "type": "string",
+              "description": "Channel to move."
+            },
+            "parent_id": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Target category id, or null to move the channel out to the top level."
+            },
+            "position": {
+              "description": "Sort position within the target category (0 = first).",
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "channel_id",
+            "parent_id"
+          ],
+          "additionalProperties": false
+        },
+        "description": "Channels to move. Discord only permits ONE reparent per request (error 40009), so this tool issues them sequentially with rate-limit spacing — pass the whole batch in one call rather than looping yourself."
+      }
+    },
+    "required": [
+      "bot",
+      "moves"
     ],
     "additionalProperties": false
   },

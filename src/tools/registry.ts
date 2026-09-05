@@ -301,6 +301,15 @@ function gateCodingEnv(_ctx: ToolContext): GateResult {
     : { allowed: false, reason: 'coding environment not configured (CODINGENV_API_KEY missing)' };
 }
 
+// Resolve a Discord bot by id OR display name. Agents reliably know the bot's
+// name ("Oracle") and rarely its uuid, so every ergonomic discord tool accepts
+// both. Mirrors the inline logic in audio_configure_discord_bot.
+function resolveDiscordBotByNameOrId(ref: string): DiscordBotRow | null {
+  return getDiscordBot(ref)
+      ?? listDiscordBots(true).find(b => b.name.toLowerCase() === ref.toLowerCase())
+      ?? null;
+}
+
 // ── Notebook handlers (shared by notebook_* and notebooklm_* aliases) ───────
 async function nbCreate(args: { title: string; description?: string }, ctx: ToolContext) {
   const { createNotebook } = await import('../system/doc-notebooks');
@@ -4049,6 +4058,94 @@ Requires ABACUS_API_KEY in .env.`,
   },
 
   // ── Audio (TTS + STT) self-setup ─────────────────────────────────────────
+  // ── Discord guild structure (categories + channel organization) ──────────
+  // REST-based (not the gateway client), so these work even when the bot is
+  // mid-reconnect. The Discord API constraints they encode — error 40009,
+  // lock_permissions, and the split rate buckets — live in
+  // src/integrations/discord-guild.ts.
+  {
+    name:        'discord_list_guild_channels',
+    description: 'Read a Discord server\'s channel structure — categories, their channels, and any uncategorized channels, all with ids and positions. ALWAYS call this before reorganizing so you move real channel ids rather than guessing. Requires the bot to be in the guild with Manage Channels (or Administrator).',
+    schema:      S.discordListGuildChannelsSchema,
+    shape:       S.discordListGuildChannelsShape,
+    category:    'retrieval',
+    handler: async (args) => {
+      const bot = resolveDiscordBotByNameOrId(args.bot);
+      if (!bot) return { ok: false, error: `bot "${args.bot}" not found — use discord_list_bots` };
+      const { listGuildChannels, groupByCategory } = await import('../integrations/discord-guild');
+      const r = await listGuildChannels(bot.token, args.guild_id);
+      if (!r.ok) return { ok: false, error: r.error };
+      const grouped = groupByCategory(r.data);
+      return {
+        ok:            true,
+        bot:           bot.name,
+        guild_id:      args.guild_id,
+        total:         r.data.length,
+        categories:    grouped.categories,
+        uncategorized: grouped.uncategorized,
+      };
+    },
+  },
+  {
+    name:        'discord_create_category',
+    description: 'Create a category (channel group) in a Discord server. Returns the new category id — feed it into discord_move_channels as parent_id. Emoji in the name are fine and render correctly.',
+    schema:      S.discordCreateCategorySchema,
+    shape:       S.discordCreateCategoryShape,
+    category:    'action',
+    handler: async (args) => {
+      const bot = resolveDiscordBotByNameOrId(args.bot);
+      if (!bot) return { ok: false, error: `bot "${args.bot}" not found — use discord_list_bots` };
+      const { createCategory } = await import('../integrations/discord-guild');
+      const r = await createCategory(bot.token, args.guild_id, args.name, args.position);
+      if (!r.ok) return { ok: false, error: r.error };
+      return { ok: true, bot: bot.name, category: { id: r.data.id, name: r.data.name, position: r.data.position } };
+    },
+  },
+  {
+    name:        'discord_move_channels',
+    description: 'Move one or more channels into categories (or out to the top level with parent_id=null). Pass the WHOLE batch in a single call: Discord rejects bulk reparenting (error 40009 — "only one channel can have a parent_id modified at a time"), so this tool issues the moves one at a time internally with rate-limit spacing. Existing per-channel permission overwrites are preserved — the tool never syncs permissions to the new category, so a private channel stays private. Individual failures do not abort the batch; check the per-channel results.',
+    schema:      S.discordMoveChannelsSchema,
+    shape:       S.discordMoveChannelsShape,
+    category:    'action',
+    handler: async (args) => {
+      const bot = resolveDiscordBotByNameOrId(args.bot);
+      if (!bot) return { ok: false, error: `bot "${args.bot}" not found — use discord_list_bots` };
+      const { moveChannels } = await import('../integrations/discord-guild');
+      const results = await moveChannels(bot.token, args.moves);
+      const moved  = results.filter(r => r.ok).length;
+      const failed = results.filter(r => !r.ok);
+      return {
+        ok:      failed.length === 0,
+        bot:     bot.name,
+        moved,
+        failed:  failed.length,
+        results,
+        message: failed.length === 0
+          ? `Moved ${moved} channel(s). Permission overwrites preserved.`
+          : `Moved ${moved} of ${results.length}. ${failed.length} failed — see results for per-channel errors.`,
+      };
+    },
+  },
+  {
+    name:        'discord_delete_empty_category',
+    description: 'Retire an EMPTY category left behind by a reorganize. Deliberately restricted: it refuses anything that is not a category, and refuses categories that still contain channels (move them out first). Deleting a content-bearing channel destroys its message history irreversibly and is not supported by this tool.',
+    schema:      S.discordDeleteEmptyCategorySchema,
+    shape:       S.discordDeleteEmptyCategoryShape,
+    category:    'action',
+    handler: async (args) => {
+      const bot = resolveDiscordBotByNameOrId(args.bot);
+      if (!bot) return { ok: false, error: `bot "${args.bot}" not found — use discord_list_bots` };
+      const { listGuildChannels, deleteEmptyCategory } = await import('../integrations/discord-guild');
+      // Re-read live state rather than trusting caller-supplied context: the
+      // emptiness guard is only meaningful against the current tree.
+      const list = await listGuildChannels(bot.token, args.guild_id);
+      if (!list.ok) return { ok: false, error: list.error };
+      const r = await deleteEmptyCategory(bot.token, args.channel_id, list.data);
+      if (!r.ok) return { ok: false, error: r.error };
+      return { ok: true, bot: bot.name, deleted: r.data.deleted };
+    },
+  },
+
   // Lets agents wire up voice in conversation. Pair audio_status (read) with
   // audio_configure_agent / audio_configure_discord_bot (write); use
   // audio_list_voices to pick from valid voices before configuring.

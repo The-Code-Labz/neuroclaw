@@ -415,6 +415,42 @@ export const discordReactShape = {
 };
 export const discordReactSchema = z.object(discordReactShape);
 
+// ── Discord guild structure (categories + channel organization) ───────────
+// REST-based, so these work even when the bot isn't currently connected to the
+// gateway. See src/integrations/discord-guild.ts for the three Discord API
+// constraints these encode (error 40009, lock_permissions, rate buckets).
+
+export const discordListGuildChannelsShape = {
+  bot:      z.string().describe('Discord bot name or id (from discord_list_bots).'),
+  guild_id: z.string().describe('Discord server (guild) id. Use discord_list_guilds to find it.'),
+};
+export const discordListGuildChannelsSchema = z.object(discordListGuildChannelsShape);
+
+export const discordCreateCategoryShape = {
+  bot:      z.string().describe('Discord bot name or id (from discord_list_bots).'),
+  guild_id: z.string().describe('Discord server (guild) id.'),
+  name:     z.string().describe('Category name. Emoji are allowed and render fine (e.g. "🔧 DEVELOPMENT").'),
+  position: z.number().int().optional().describe('Sort position among top-level channels (0 = top). Omit to append at the bottom.'),
+};
+export const discordCreateCategorySchema = z.object(discordCreateCategoryShape);
+
+export const discordMoveChannelsShape = {
+  bot:   z.string().describe('Discord bot name or id (from discord_list_bots).'),
+  moves: z.array(z.object({
+    channel_id: z.string().describe('Channel to move.'),
+    parent_id:  z.string().nullable().describe('Target category id, or null to move the channel out to the top level.'),
+    position:   z.number().int().optional().describe('Sort position within the target category (0 = first).'),
+  })).min(1).describe('Channels to move. Discord only permits ONE reparent per request (error 40009), so this tool issues them sequentially with rate-limit spacing — pass the whole batch in one call rather than looping yourself.'),
+};
+export const discordMoveChannelsSchema = z.object(discordMoveChannelsShape);
+
+export const discordDeleteEmptyCategoryShape = {
+  bot:        z.string().describe('Discord bot name or id (from discord_list_bots).'),
+  guild_id:   z.string().describe('Discord server (guild) id.'),
+  channel_id: z.string().describe('Category id to retire. MUST be an empty category — the tool refuses non-categories and categories that still contain channels.'),
+};
+export const discordDeleteEmptyCategorySchema = z.object(discordDeleteEmptyCategoryShape);
+
 // ── Audio (TTS + STT) self-setup tools ───────────────────────────────────
 // Let agents configure voice in conversation: pick a provider + voice for an
 // agent, flip the per-bot voice toggle, and inspect current state. Designed
