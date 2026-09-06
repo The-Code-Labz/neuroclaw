@@ -28,7 +28,14 @@ export interface StoredSecret {
 }
 
 export interface SecretStorage {
-  list(): Promise<StoredSecret[]>;
+  /**
+   * List all stored secrets (values omitted).
+   *
+   * Implementations may serve this from a short-lived cache and coalesce
+   * concurrent callers. Pass { fresh: true } when you need read-after-write
+   * accuracy rather than a fast, possibly-just-stale answer.
+   */
+  list(opts?: { fresh?: boolean }): Promise<StoredSecret[]>;
   getValue(name: string): Promise<string | null>;
   create(name: string, value: string, opts?: { tags?: string[]; notes?: string }): Promise<void>;
   update(name: string, opts: { value?: string; tags?: string[]; notes?: string }): Promise<void>;

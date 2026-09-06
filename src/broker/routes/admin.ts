@@ -7,6 +7,7 @@
  */
 import { Hono } from 'hono';
 import { randomUUID } from 'crypto';
+import { logger } from '../../utils/logger';
 import { auditLog, getRecentAudit, queryAudit } from '../audit';
 import { parseName, isValidUpperSnake, isAllowedType, normalizeAgentPrefix } from '../nameParser';
 import { getStorage } from '../storage';
@@ -239,11 +240,19 @@ export function buildAdminRoutes(): Hono {
 
     const name = errors.length === 0 ? `${scope}_${service}_${type}` : '';
     let collision = false;
+    let collisionCheckFailed = false;
     if (name) {
-      const all = await getStorage().list();
-      collision = all.some((s) => s.name === name);
+      try {
+        const all = await getStorage().list();
+        collision = all.some((s) => s.name === name);
+      } catch (err) {
+        // Infisical hiccup/timeout — don't hang the request or 502 the client.
+        // Degrade gracefully: allow the name through, flag that we couldn't verify.
+        collisionCheckFailed = true;
+        logger.warn('broker: name/preview collision check failed', { error: (err as Error).message });
+      }
     }
-    return c.json({ name, errors, collision });
+    return c.json({ name, errors, collision, ...(collisionCheckFailed ? { collisionCheckFailed: true } : {}) });
   });
 
   return r;
