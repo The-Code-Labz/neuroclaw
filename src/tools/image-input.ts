@@ -39,6 +39,37 @@ const MIME_EXT: Record<string, string> = {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// The dashboard's own public static-file root — everything served under the
+// `/uploads/*` web route (server.ts) lives on disk here, e.g.
+// `<PUBLIC_UPLOADS_ROOT>/chat/<session>/<file>.png`.
+const PUBLIC_UPLOADS_ROOT = path.resolve(process.cwd(), 'uploads');
+
+/**
+ * send_image_to_user / abacus_image / voidai_image / etc. all return a
+ * server-relative web path like "/uploads/chat/<session>/<file>.png" as their
+ * success `url`. That string is OS-absolute-looking (leading "/") but is NOT
+ * a real filesystem path from root — it's relative to this server's own
+ * `uploads/` directory (process.cwd()/uploads), the same root server.ts's
+ * `/uploads/*` route serves from.
+ *
+ * Without this, an agent that later reuses a previously-returned image URL as
+ * a `path`/`input_image` argument (e.g. "let me re-deliver the file at
+ * /uploads/chat/.../foo.png") hits `path.isAbsolute('/uploads/...')` === true,
+ * resolves to the literal (nonexistent) `/uploads/...` at the real filesystem
+ * root, and fails checkFsBoundary with a confusing "outside EXEC_ROOT
+ * (/home, /tmp)" — even though the real file lives under this server's own
+ * process.cwd(), which normally IS inside the allowed roots. Recognize the
+ * server's own public-URL shape first and resolve it against the real root
+ * instead of falling through to the generic absolute-path branch.
+ */
+function resolvePublicUploadsPath(raw: string): string | null {
+  if (raw !== '/uploads' && !raw.startsWith('/uploads/')) return null;
+  const rel = raw.slice('/uploads/'.length).replace(/^\/+/, '');
+  // path.join collapses '..' segments lexically; still boundary-checked by
+  // the caller afterward, same as every other resolved path.
+  return path.join(PUBLIC_UPLOADS_ROOT, rel);
+}
+
 /** Best-effort mime sniff from magic bytes — used when a bare base64 blob
  *  gives us no extension/mime hint to work with. */
 function sniffMime(buf: Buffer): string {
@@ -72,9 +103,10 @@ async function readLocalBytes(raw: string, ctx: ResolveCtx): Promise<{ buf: Buff
   const ext = path.extname(raw).toLowerCase();
   const looksLikePath = (raw.includes('/') || raw.includes('\\')) && !!IMAGE_EXT_MIME[ext];
   if (looksLikePath) {
-    const resolved = path.isAbsolute(raw)
-      ? path.resolve(raw)
-      : path.resolve(resolveWorkspace(ctx.sessionId ?? null, ctx.agentId ?? null), raw);
+    const resolved = resolvePublicUploadsPath(raw)
+      ?? (path.isAbsolute(raw)
+        ? path.resolve(raw)
+        : path.resolve(resolveWorkspace(ctx.sessionId ?? null, ctx.agentId ?? null), raw));
     checkFsBoundary(resolved); // throws if outside EXEC_ROOT
     const buf = await fsp.readFile(resolved);
     return { buf, mime: IMAGE_EXT_MIME[ext] };
@@ -270,9 +302,10 @@ export async function readLocalImageFile(
   ctx: ResolveCtx,
 ): Promise<{ ok: true; buf: Buffer; mime: string } | { ok: false; error: string }> {
   try {
-    const resolved = path.isAbsolute(rawPath)
-      ? path.resolve(rawPath)
-      : path.resolve(resolveWorkspace(ctx.sessionId ?? null, ctx.agentId ?? null), rawPath);
+    const resolved = resolvePublicUploadsPath(rawPath)
+      ?? (path.isAbsolute(rawPath)
+        ? path.resolve(rawPath)
+        : path.resolve(resolveWorkspace(ctx.sessionId ?? null, ctx.agentId ?? null), rawPath));
 
     checkFsBoundary(resolved);  // throws if outside the allowed roots
 
