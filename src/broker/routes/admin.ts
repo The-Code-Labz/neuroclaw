@@ -30,7 +30,22 @@ export function buildAdminRoutes(): Hono {
   const r = new Hono();
 
   r.post('/list', async (c) => {
-    const all = await getStorage().list();
+    // The secret store is a network dependency and WILL blip. An upstream stall must
+    // degrade into an honest, actionable state — not an unhandled 500 that leaves the
+    // Secrets page stuck on "// loading..." with an opaque abort error.
+    let all: Awaited<ReturnType<ReturnType<typeof getStorage>['list']>>;
+    try {
+      all = await getStorage().list();
+    } catch (err) {
+      const detail = (err as Error).message;
+      logger.warn('broker: admin/list storage unavailable', { error: detail });
+      auditLog({
+        event: 'admin_list', agent: DASHBOARD_AGENT, session_id: 'dashboard',
+        outcome: 'error', detail,
+      });
+      return c.json({ error: 'storage_unavailable', detail }, 503);
+    }
+
     const grouped: Record<string, Array<{
       name: string; scope: string; service: string; type: string;
       tags: string[]; notes: string; created: string; rotated: string; managed: boolean;
@@ -91,8 +106,29 @@ export function buildAdminRoutes(): Hono {
     } catch (err) {
       const msg = (err as Error).message;
       auditLog({ event: 'create', agent: DASHBOARD_AGENT, session_id: 'dashboard', secret_name: name, outcome: 'error', detail: msg });
-      const status = msg.startsWith('secret_already_exists') ? 409 : 500;
-      return c.json({ error: msg }, status);
+
+      // A write that timed out is NOT a write that failed — the request may still be
+      // in flight upstream and land. Saying "failed" invites a retry that then hits
+      // 409 secret_already_exists, which is how a SUCCESSFUL create ends up looking
+      // like two consecutive errors. Be explicit about the ambiguity instead.
+      if (/_timeout_/.test(msg)) {
+        logger.warn('broker: admin/create timed out — write outcome unknown', { name, error: msg });
+        return c.json({
+          error: 'storage_timeout',
+          detail: msg,
+          write_may_have_completed: true,
+          message: 'The secret store did not respond in time. The secret may have been created — refresh the list and check before retrying.',
+        }, 504);
+      }
+
+      if (msg.startsWith('secret_already_exists')) {
+        return c.json({
+          error: msg,
+          message: `${name} already exists. If a previous attempt appeared to fail, it most likely succeeded — use Update to change its value.`,
+        }, 409);
+      }
+
+      return c.json({ error: msg }, 500);
     }
   });
 

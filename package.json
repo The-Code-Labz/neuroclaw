@@ -28,6 +28,7 @@
     "broker:bootstrap": "node bin/nc-broker bootstrap",
     "broker:status": "node bin/nc-broker keyring-status",
     "test:broker": "tsx tests/broker/run-all.ts",
+    "test:broker-bounds": "tsx tests/broker/write-bounds.ts",
     "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
     "test:prompt-tools": "tsx --test src/agent/prompt-tool-names.test.ts",
     "bot:discord": "tsx src/integrations/discord-bot.ts",
