@@ -227,8 +227,8 @@ export const sendImageToUserShape = {
                        .describe('PREFERRED for any image you have on disk. Absolute path, or relative to your workspace. The bytes are read server-side, so they never pass through the tool-call argument (which truncates large payloads and silently corrupts the image). Provide exactly one of path, base64, or url.'),
   base64:    z.string().optional()
                        .describe('Raw base64-encoded image bytes (no data: prefix). ONLY safe for small images (< ~64KB decoded) — larger payloads get truncated in the tool-call argument and are now rejected. If you have a file on disk, or the image is large, use `path` instead. Provide exactly one of path, base64, or url.'),
-  url:       z.string().url().optional()
-                       .describe('Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide exactly one of path, base64, or url.'),
+  url:       z.string().optional()
+                       .describe('Remote http(s) URL of an existing image to display, OR a relative /uploads/... path previously returned by this same tool (re-sending/re-delivering an image you already generated) — both are accepted and archived. Provide exactly one of path, base64, or url.'),
   mime_type: z.enum(['image/png', 'image/jpeg', 'image/gif', 'image/webp']).optional()
                        .describe('MIME type. Required when passing base64. Determines the saved file extension. Defaults to image/png.'),
   alt:       z.string().optional()
@@ -950,8 +950,8 @@ export const sshDownloadSchema = z.object(sshDownloadShape);
 
 export const generateImageShape = {
   prompt:  z.string().describe('What to generate.'),
-  quality: z.enum(['standard', 'hd']).optional()
-             .describe('"standard" uses grok-imagine-image (~5-10s). "hd" uses grok-imagine-image-quality (~10-20s). Defaults to standard.'),
+  quality: z.enum(['standard', 'hd', 'v2']).optional()
+             .describe('"standard" uses grok-imagine-image (~5-10s). "hd" uses grok-imagine-image-quality — the pro tier of the original Grok Imagine, NOT Grok Imagine 2. "v2" uses grok-imagine-image-2.0, the actual Grok Imagine 2 model, for the highest fidelity. Defaults to standard.'),
 };
 export const generateImageSchema = z.object(generateImageShape);
 

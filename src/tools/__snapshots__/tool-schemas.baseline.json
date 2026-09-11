@@ -1715,11 +1715,12 @@
         "description": "What to generate."
       },
       "quality": {
-        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard.",
+        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality — the pro tier of the original Grok Imagine, NOT Grok Imagine 2. \"v2\" uses grok-imagine-image-2.0, the actual Grok Imagine 2 model, for the highest fidelity. Defaults to standard.",
         "type": "string",
         "enum": [
           "standard",
-          "hd"
+          "hd",
+          "v2"
         ]
       }
     },
@@ -2160,11 +2161,12 @@
         "description": "What to generate."
       },
       "quality": {
-        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality (~10-20s). Defaults to standard.",
+        "description": "\"standard\" uses grok-imagine-image (~5-10s). \"hd\" uses grok-imagine-image-quality — the pro tier of the original Grok Imagine, NOT Grok Imagine 2. \"v2\" uses grok-imagine-image-2.0, the actual Grok Imagine 2 model, for the highest fidelity. Defaults to standard.",
         "type": "string",
         "enum": [
           "standard",
-          "hd"
+          "hd",
+          "v2"
         ]
       }
     },
@@ -4754,9 +4756,8 @@
         "type": "string"
       },
       "url": {
-        "description": "Remote http(s) URL of an existing image to display. Use when referencing an image already hosted elsewhere. Provide exactly one of path, base64, or url.",
-        "type": "string",
-        "format": "uri"
+        "description": "Remote http(s) URL of an existing image to display, OR a relative /uploads/... path previously returned by this same tool (re-sending/re-delivering an image you already generated) — both are accepted and archived. Provide exactly one of path, base64, or url.",
+        "type": "string"
       },
       "mime_type": {
         "description": "MIME type. Required when passing base64. Determines the saved file extension. Defaults to image/png.",

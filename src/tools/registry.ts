@@ -964,6 +964,29 @@ async function deliverAndArchive(
   return res;
 }
 
+/** Failure payload for "provider succeeded but every delivery attempt failed".
+ *  Surfaces the underlying send_image_to_user error text, and passes through
+ *  any staged-file URL/instructions it returned — send_image_to_user stages and
+ *  verifies the file even when no live delivery channel is attached, and that
+ *  staged URL is the only artifact the caller gets. Without this, every
+ *  delivery failure collapsed into one content-free generic message that read
+ *  as a provider-side regression (the 2026-09-05 VoidAI health-check false
+ *  alarm: images generated + verified + written to disk, reported as
+ *  "delivery failed" with no further detail). */
+function deliveryFailedResult(label: string, attempts: unknown[]): Record<string, unknown> {
+  const last = attempts[attempts.length - 1];
+  const obj   = last && typeof last === 'object' ? last as Record<string, unknown> : null;
+  const err   = typeof obj?.error === 'string'        ? obj.error        : null;
+  const url   = typeof obj?.url === 'string'          ? obj.url          : null;
+  const instr = typeof obj?.instructions === 'string' ? obj.instructions : null;
+  return {
+    ok:    false,
+    error: `${label} but delivery failed${err ? `: ${err}` : '.'}`,
+    ...(url   ? { url } : {}),
+    ...(instr ? { instructions: instr } : {}),
+  };
+}
+
 // ── The registry ──────────────────────────────────────────────────────────
 
 export const registry: ToolDef[] = [
@@ -1872,9 +1895,19 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
     shape:       S.sendImageToUserShape,
     handler: async (args, ctx) => {
       try {
-        const hasBase64 = !!args.base64 && args.base64.length > 0;
-        const hasUrl    = !!args.url    && args.url.length > 0;
-        const hasPath   = !!args.path   && args.path.length > 0;
+        // A relative /uploads/... value in `url` is a re-delivery of an image
+        // this same tool already staged (agents commonly do this — "resend
+        // the file at /uploads/chat/.../foo.png"). That is not a fetchable
+        // http(s) URL, so route it through the local-file read (same path as
+        // `path`) instead of the URL-passthrough branch, which would either
+        // fail schema validation or 404 trying to fetch a relative string.
+        const effectivePath = args.path
+          || (args.url && (args.url === '/uploads' || args.url.startsWith('/uploads/')) ? args.url : undefined);
+        const effectiveUrl  = effectivePath ? undefined : args.url;
+
+        const hasBase64 = !!args.base64      && args.base64.length > 0;
+        const hasUrl    = !!effectiveUrl     && effectiveUrl.length > 0;
+        const hasPath   = !!effectivePath    && effectivePath.length > 0;
         const provided  = [hasPath, hasBase64, hasUrl].filter(Boolean).length;
         if (provided !== 1) {
           return { ok: false, error: `Provide exactly one of path, base64, or url (got ${provided}).` };
@@ -1890,7 +1923,7 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
           if (hasPath) {
             // Bytes are read server-side — they never traverse the tool-call
             // argument, so there is nothing to truncate.
-            const local = await readLocalImageFile(args.path!, { agentId: ctx.agentId, sessionId: ctx.sessionId });
+            const local = await readLocalImageFile(effectivePath!, { agentId: ctx.agentId, sessionId: ctx.sessionId });
             if (!local.ok) return { ok: false, error: local.error };
             buf  = local.buf;
             mime = local.mime;
@@ -1952,7 +1985,7 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
         } else {
           // URL passthrough — validate http(s) and accept as-is.
           try {
-            const u = new URL(args.url!);
+            const u = new URL(effectiveUrl!);
             if (u.protocol !== 'http:' && u.protocol !== 'https:') {
               return { ok: false, error: `Only http(s) URLs are accepted (got ${u.protocol}).` };
             }
@@ -2062,7 +2095,7 @@ Use this tool when:
 - The user asks you to create, draw, generate, or visualize something.
 - A visual would communicate better than text.
 
-quality "standard" (default, ~5-10s): everyday generations. quality "hd" (~10-20s): detailed or high-fidelity requests.
+quality "standard" (default, ~5-10s): everyday generations. quality "hd" (~10-20s): pro tier of the original Grok Imagine — NOT Grok Imagine 2. quality "v2": Grok Imagine 2 (grok-imagine-image-2.0), highest fidelity.
 
 Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KEY env var. No proxy required.`,
     schema: S.generateImageSchema,
@@ -2074,7 +2107,7 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
 
       let result: { url: string };
       try {
-        result = await generateImage(prompt, args.quality as 'standard' | 'hd' | undefined);
+        result = await generateImage(prompt, args.quality as 'standard' | 'hd' | 'v2' | undefined);
       } catch (err) {
         const msg = (err as Error).message ?? String(err);
         if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed') || msg.includes('connect ECONNREFUSED')) {
@@ -2084,7 +2117,8 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
       }
 
       // Delegate display to send_image_to_user, forwarding ctx for SSE delivery and message persistence.
-      const model = args.quality === 'hd' ? 'grok-imagine-image-quality' : 'grok-imagine-image';
+      const model = args.quality === 'v2' ? 'grok-imagine-image-2.0'
+        : args.quality === 'hd' ? 'grok-imagine-image-quality' : 'grok-imagine-image';
       return deliverAndArchive({ url: result.url, alt: prompt }, ctx, { source: 'generate_image', prompt, model });
     },
   },
@@ -2369,6 +2403,7 @@ Requires ABACUS_API_KEY in .env.`,
       logSpend({ provider: 'abacus_image', model_id: model, input_tokens: 0, output_tokens: 0, compute_points: media.computePoints, agent_id: ctx.agentId ?? null, session_id: ctx.sessionId ?? null });
 
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of media.items) {
         const res = await deliverAndArchive(
           item.base64
@@ -2377,10 +2412,11 @@ Requires ABACUS_API_KEY in .env.`,
           ctx,
           { source: 'abacus_image', prompt, model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `abacus_image[${operation}] ${model}: ${delivered.length} img, ${media.computePoints} pts`, ctx.agentId ?? undefined, { model, operation, computePoints: media.computePoints }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'Abacus produced media but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('Abacus produced media', attempts);
       return {
         ok: true,
         model,
@@ -2441,16 +2477,18 @@ Requires VOIDAI_API_KEY in .env.`,
       };
 
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of result.items) {
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'voidai_image', prompt, model: result.model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `voidai_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('VoidAI produced image(s)', attempts);
       return {
         ok: true,
         model: result.model,
@@ -2510,16 +2548,18 @@ Requires SHARED_KIE_API_KEY in the broker.`,
 
       // 🔒 bytes-only: the primitive returns downloaded base64, never a KIE URL.
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of result.items) {
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'kie_image', prompt, model: result.model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `kie_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'KIE produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('KIE produced image(s)', attempts);
       return {
         ok: true,
         model: result.model,
@@ -2580,16 +2620,18 @@ Requires SHARED_FAL_API_KEY in the broker.`,
 
       // 🔒 bytes-only: the primitive returns downloaded base64, never a fal URL.
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of result.items) {
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'fal_image', prompt, model: result.model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `fal_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'fal produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('fal produced image(s)', attempts);
       return {
         ok: true,
         model: result.model,
@@ -2885,16 +2927,18 @@ Requires SHARED_OPENART_REFRESH_TOKEN in the broker (one-time OAuth sign-in).`,
 
       // 🔒 bytes-only → deliverAndArchive → gallery (identical to kie/fal).
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of items) {
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'openart_image', prompt, model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `openart_image[${operation}] ${model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'OpenArt produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('OpenArt produced image(s)', attempts);
       return {
         ok: true,
         model,
@@ -3182,16 +3226,18 @@ Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker (one-time OAuth sign-in).
       }
 
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of items) {
         const res = await deliverAndArchive(
           { url: item.url, alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'higgsfield_image', prompt, model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `higgsfield_image ${model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'Higgsfield produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('Higgsfield produced image(s)', attempts);
       return {
         ok: true,
         model,
@@ -3344,16 +3390,18 @@ Requires VOIDAI_API_KEY in .env.`,
       };
 
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of result.items) {
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'voidai_gpt_image', prompt, model: result.model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `voidai_gpt_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('VoidAI produced image(s)', attempts);
       return {
         ok: true,
         model: result.model,
@@ -3413,16 +3461,18 @@ Requires VOIDAI_API_KEY in .env.`,
       };
 
       const delivered: string[] = [];
+      const attempts: unknown[] = [];
       for (const item of result.items) {
         const res = await deliverAndArchive(
           { base64: item.base64, mime_type: normalizeMime(item.mime), alt: args.alt ?? prompt, caption: args.caption },
           ctx,
           { source: 'voidai_gemini_pro_image', prompt, model: result.model },
         );
+        attempts.push(res);
         if ((res as { ok: boolean }).ok) delivered.push((res as { url: string }).url);
       }
       logHive('tool_result', `voidai_gemini_pro_image[${operation}] ${result.model}: ${delivered.length} img`, ctx.agentId ?? undefined, { model: result.model, operation }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
-      if (delivered.length === 0) return { ok: false, error: 'VoidAI produced image(s) but delivery failed.' };
+      if (delivered.length === 0) return deliveryFailedResult('VoidAI produced image(s)', attempts);
       return {
         ok: true,
         model: result.model,
@@ -4088,7 +4138,6 @@ Requires ABACUS_API_KEY in .env.`,
     },
   },
 
-  // ── Audio (TTS + STT) self-setup ─────────────────────────────────────────
   // ── Discord guild structure (categories + channel organization) ──────────
   // REST-based (not the gateway client), so these work even when the bot is
   // mid-reconnect. The Discord API constraints they encode — error 40009,
@@ -4177,6 +4226,7 @@ Requires ABACUS_API_KEY in .env.`,
     },
   },
 
+  // ── Audio (TTS + STT) self-setup ─────────────────────────────────────────
   // Lets agents wire up voice in conversation. Pair audio_status (read) with
   // audio_configure_agent / audio_configure_discord_bot (write); use
   // audio_list_voices to pick from valid voices before configuring.
