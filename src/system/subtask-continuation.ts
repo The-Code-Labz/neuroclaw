@@ -22,10 +22,23 @@ import {
 } from '../db';
 import { taskEvents } from './background-tasks';
 import { runEvents, type RunTerminalEvent } from './event-bus';
-import { chatStream } from '../agent/alfred';
-import { postToChannel } from '../integrations/discord-bot';
+import { chatStream, type MetaEvent } from '../agent/alfred';
+import { postToChannel, postMediaToChannel } from '../integrations/discord-bot';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
+
+// Same rationale as run-continuation.ts: this chatStream call has no live SSE
+// onMeta channel, so agent_image/agent_file events must be captured here and
+// flushed to Discord afterward instead of silently vanishing.
+function collectMedia() {
+  const images: Array<{ url: string; alt: string; caption?: string }> = [];
+  const files:  Array<{ url: string; filename: string; mime: string; size: number; caption?: string }> = [];
+  const onMeta = (e: MetaEvent) => {
+    if (e.type === 'agent_image') images.push({ url: e.url, alt: e.alt, caption: e.caption });
+    else if (e.type === 'agent_file') files.push({ url: e.url, filename: e.filename, mime: e.mime, size: e.size, caption: e.caption });
+  };
+  return { images, files, onMeta };
+}
 
 // Coalesce window: when several subtasks finish close together (parallel
 // run_subtask calls in one turn), wait this long after the last completion
@@ -271,6 +284,7 @@ async function runContinuation(sessionId: string): Promise<void> {
   });
 
   let output = '';
+  const media = collectMedia();
   try {
     await chatStream(
       '[subtasks-complete]',
@@ -278,7 +292,7 @@ async function runContinuation(sessionId: string): Promise<void> {
       (chunk) => { output += chunk; },
       agentRecord.system_prompt ?? '',
       agentId,
-      undefined,                 // onMeta
+      media.onMeta,              // onMeta — captures agent_image/agent_file for post-hoc delivery
       undefined,                 // attachments
       continuationContext,       // extraSystemContext
       continuationRunId,
@@ -295,11 +309,17 @@ async function runContinuation(sessionId: string): Promise<void> {
 
   // Deliver to Discord if that's where the user is. Dashboard sessions persist
   // the assistant message via chatStream and surface it on reattach/poll.
-  if (sourceRun?.origin === 'discord' && output.trim()) {
+  if (sourceRun?.origin === 'discord') {
     const target = parseDeliveryTarget(sourceRun);
     if (target) {
-      const res = await postToChannel(target.botId, target.channelId, output, { mentionUserId: target.userId });
-      if (!res.ok) logger.warn('subtask-continuation: discord post failed', { sessionId, err: res.error });
+      if (media.images.length || media.files.length) {
+        const mediaRes = await postMediaToChannel(target.botId, target.channelId, media.images, media.files);
+        if (!mediaRes.ok) logger.warn('subtask-continuation: discord media delivery failed', { sessionId, err: mediaRes.error });
+      }
+      if (output.trim()) {
+        const res = await postToChannel(target.botId, target.channelId, output, { mentionUserId: target.userId });
+        if (!res.ok) logger.warn('subtask-continuation: discord post failed', { sessionId, err: res.error });
+      }
     }
   }
   // Mark delivered so run-continuation's run:terminal listener doesn't fire a

@@ -15,9 +15,24 @@ import {
   getRun, startRun, endRun, getAgentById, type RunRecord,
 } from '../db';
 import { runEvents, type RunTerminalEvent } from './event-bus';
-import { chatStream } from '../agent/alfred';
-import { postToChannel } from '../integrations/discord-bot';
+import { chatStream, type MetaEvent } from '../agent/alfred';
+import { postToChannel, postMediaToChannel } from '../integrations/discord-bot';
 import { logger } from '../utils/logger';
+
+// Collects agent_image/agent_file events that fire during a continuation turn
+// (no live SSE onMeta channel exists for a background continuation), so they
+// can be flushed to Discord afterward instead of silently vanishing — the
+// agent would otherwise get a "no live delivery channel" tool error and fall
+// back to hand-typing a raw markdown image link in its text reply.
+function collectMedia() {
+  const images: Array<{ url: string; alt: string; caption?: string }> = [];
+  const files:  Array<{ url: string; filename: string; mime: string; size: number; caption?: string }> = [];
+  const onMeta = (e: MetaEvent) => {
+    if (e.type === 'agent_image') images.push({ url: e.url, alt: e.alt, caption: e.caption });
+    else if (e.type === 'agent_file') files.push({ url: e.url, filename: e.filename, mime: e.mime, size: e.size, caption: e.caption });
+  };
+  return { images, files, onMeta };
+}
 
 const CONTINUATION_PROMPT =
   '[BACKGROUND TASK COMPLETE] You just finished a background task in this session. ' +
@@ -46,6 +61,7 @@ async function continuationTurn(runId: string): Promise<void> {
   });
 
   let output = '';
+  const media = collectMedia();
   try {
     await chatStream(
       '[bg-continuation]',
@@ -53,7 +69,7 @@ async function continuationTurn(runId: string): Promise<void> {
       (chunk) => { output += chunk; },
       agentRecord.system_prompt ?? '',
       run.initiating_agent_id,
-      undefined,              // onMeta — not needed for continuation
+      media.onMeta,           // onMeta — captures agent_image/agent_file for post-hoc delivery
       undefined,              // attachments
       CONTINUATION_PROMPT,    // extraSystemContext
       continuationRunId,
@@ -69,17 +85,25 @@ async function continuationTurn(runId: string): Promise<void> {
   }
 
   // Discord: post follow-up to same channel (run-delivery already posted the raw answer).
-  if (run.origin === 'discord' && output.trim()) {
+  if (run.origin === 'discord') {
     const target = parseDeliveryTarget(run);
     if (target) {
-      const result = await postToChannel(target.botId, target.channelId, output, {
-        mentionUserId: target.userId,
-        // No replyToMessageId — avoids 404 if the original message was deleted.
-      });
-      if (!result.ok) {
-        logger.warn('run-continuation: discord follow-up failed', {
-          runId, err: result.error,
+      if (media.images.length || media.files.length) {
+        const mediaResult = await postMediaToChannel(target.botId, target.channelId, media.images, media.files);
+        if (!mediaResult.ok) {
+          logger.warn('run-continuation: discord media delivery failed', { runId, err: mediaResult.error });
+        }
+      }
+      if (output.trim()) {
+        const result = await postToChannel(target.botId, target.channelId, output, {
+          mentionUserId: target.userId,
+          // No replyToMessageId — avoids 404 if the original message was deleted.
         });
+        if (!result.ok) {
+          logger.warn('run-continuation: discord follow-up failed', {
+            runId, err: result.error,
+          });
+        }
       }
     }
   }

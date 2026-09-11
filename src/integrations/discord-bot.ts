@@ -2121,6 +2121,81 @@ export async function postToChannel(
   }
 }
 
+/**
+ * Post captured agent_image/agent_file media directly to a Discord channel,
+ * with no live Message to reply to. Used by background continuation flows
+ * (run-continuation.ts, subtask-continuation.ts) whose chatStream call has no
+ * onMeta channel attached — those runs collect the media events into arrays
+ * instead of losing them, then flush them here after the turn completes.
+ * Mirrors postAgentImages()/postAgentFiles()'s fetch + traversal-guard logic,
+ * sending via a plain channel.send() instead of msg.reply().
+ */
+export async function postMediaToChannel(
+  botId:     string | undefined,
+  channelId: string,
+  images:    Array<{ url: string; alt: string; caption?: string }>,
+  files:     Array<{ url: string; filename: string; mime: string; size: number; caption?: string }>,
+): Promise<{ ok: boolean; error?: string }> {
+  if (!images.length && !files.length) return { ok: true };
+  let bot: RunningBot | undefined;
+  if (botId) bot = running.get(botId);
+  if (!bot) {
+    for (const b of running.values()) {
+      if (b.client.isReady()) { bot = b; break; }
+    }
+  }
+  if (!bot || !bot.client.isReady()) {
+    return { ok: false, error: 'no ready Discord bot available' };
+  }
+  const channel = await bot.client.channels.fetch(channelId);
+  if (!channel || !channel.isTextBased()) {
+    return { ok: false, error: `channel ${channelId} not found or not text-based` };
+  }
+  const tc = channel as import('discord.js').TextChannel;
+  const port  = config.dashboard.port;
+  const token = config.dashboard.token;
+
+  const resolveLocal = (url: string): string => {
+    if (!url.startsWith('/')) return url;
+    if (/(^|\/)\.\.(\/|$)/.test(url) || /%2e/i.test(url)) {
+      throw new Error(`Rejected path with traversal sequence: ${url}`);
+    }
+    if (!url.startsWith('/uploads/') && !url.startsWith('/tmp/')) {
+      throw new Error(`Rejected non-uploads local path: ${url}`);
+    }
+    return `http://127.0.0.1:${port}${url}?token=${encodeURIComponent(token)}`;
+  };
+
+  for (const img of images) {
+    try {
+      const res = await fetch(resolveLocal(img.url));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      const ct  = res.headers.get('content-type') || 'image/png';
+      const ext = ct.includes('jpeg') ? 'jpg' : (ct.split('/')[1] ?? 'png').replace(/;.*/, '');
+      const safeName = (img.alt || 'image').slice(0, 40).replace(/[^a-zA-Z0-9_-]/g, '_');
+      await tc.send({ content: img.caption || undefined, files: [{ attachment: buf, name: `${safeName}.${ext}` }] });
+    } catch (err) {
+      logger.warn('discord-bot: postMediaToChannel failed to post image', { url: img.url, err: (err as Error).message });
+    }
+  }
+  for (const file of files) {
+    try {
+      const res = await fetch(resolveLocal(file.url));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > DISCORD_FILE_MAX_BYTES) {
+        await tc.send({ content: `⚠️ \`${file.filename}\` is too large to attach (${(buf.length / 1_048_576).toFixed(1)} MB — Discord limit is 25 MB).` });
+        continue;
+      }
+      await tc.send({ content: file.caption || undefined, files: [{ attachment: buf, name: file.filename }] });
+    } catch (err) {
+      logger.warn('discord-bot: postMediaToChannel failed to post file', { url: file.url, filename: file.filename, err: (err as Error).message });
+    }
+  }
+  return { ok: true };
+}
+
 /** List the Discord guilds a running bot is a member of, with id/name/icon.
  *  Returns null if the bot isn't currently running (no live gateway). */
 export function listBotGuilds(botId: string): Array<{ id: string; name: string; icon_url: string | null; member_count: number | null }> | null {
