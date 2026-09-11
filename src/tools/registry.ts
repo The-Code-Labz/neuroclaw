@@ -928,9 +928,13 @@ async function proxyMcpImageTool(
 // Every generation tool delegates its final display to send_image_to_user.
 // deliverAndArchive() wraps that delegation and, on success, fires a
 // fire-and-forget push of the image to the Supabase 'agent-images' bucket +
-// SQLite index (for the gallery). send_image_to_user itself stays untouched, so
-// direct agent calls (screenshots/passthroughs) are NOT archived — only images
-// a generation tool produced, carrying the ORIGINAL prompt.
+// SQLite index (for the gallery), using the ORIGINAL generation prompt/model.
+// send_image_to_user ALSO auto-archives direct calls now (screenshots,
+// passthroughs, re-displays — anything shown to the user that would otherwise
+// vanish the moment Discord's CDN expires it). __skipAutoArchive tells that
+// generic path to stand down here, since this call already fires its own
+// archive with richer metadata — without it, every wrapped-tool image would
+// get indexed twice.
 async function deliverAndArchive(
   payload: Record<string, unknown>,
   ctx:     ToolContext,
@@ -938,6 +942,7 @@ async function deliverAndArchive(
 ): Promise<unknown> {
   const sendTool = registry.find(t => t.name === 'send_image_to_user');
   if (!sendTool) return { ok: false, error: 'send_image_to_user tool not found in registry' };
+  payload.__skipAutoArchive = true;
   const res = await sendTool.handler(payload, ctx);
   if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
     const agentName = (ctx.agentId ? getAgentById(ctx.agentId)?.name : null) ?? ctx.agentId ?? 'agent';
@@ -1877,6 +1882,7 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
 
         let publicUrl: string;
         let mime: string;
+        let writtenBuf: Buffer | null = null; // captured for auto-archive below, avoids a redundant re-fetch
 
         if (hasPath || hasBase64) {
           let buf: Buffer;
@@ -1938,6 +1944,7 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
           fs.writeFileSync(absPath, buf);
 
           publicUrl = `/uploads/chat/${safeSession}/${filename}`;
+          writtenBuf = buf;
           logger.info('send_image_to_user: wrote verified image', {
             agentId: ctx.agentId, sessionId: ctx.sessionId, source: hasPath ? 'path' : 'base64',
             bytes: buf.length, mime, url: publicUrl,
@@ -2010,6 +2017,30 @@ Always include \`alt\` for accessibility. The image renders live in the dashboar
         logHive('agent_image_sent', `registry: ${senderName} → User: image ${publicUrl}`, sender?.id, {
           url: publicUrl, mime, alt, hasCaption: !!caption,
         });
+
+        // Auto-archive to the gallery unless this call is an internal delegate
+        // from deliverAndArchive() (which already fires its own archive with
+        // the real generation prompt/model — avoid double-indexing the same
+        // image). Direct agent calls (screenshots, passthroughs, re-displays)
+        // were previously NEVER archived at all, so anything shown only via
+        // Discord vanished the moment Discord's CDN expired it. The gallery's
+        // whole purpose is to be the durable record — so by default, capture.
+        if (!(args as Record<string, unknown>).__skipAutoArchive) {
+          void archiveGeneratedImage({
+            source:    args.source_tool ?? 'send_image_to_user (direct)',
+            prompt:    args.prompt ?? alt ?? '',
+            alt,
+            caption:   caption || null,
+            base64:    writtenBuf ? writtenBuf.toString('base64') : null,
+            sourceUrl: writtenBuf ? null : publicUrl, // URL-passthrough case: no local bytes, archive fetches the URL itself
+            mime,
+            agentId:   ctx.agentId ?? null,
+            agentName: senderName,
+            sessionId: ctx.sessionId ?? null,
+            runId:     ctx.runId ?? null,
+            model:     null,
+          }).catch(() => { /* archive is best-effort; never affects delivery */ });
+        }
 
         return {
           ok: true,

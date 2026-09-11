@@ -235,6 +235,10 @@ export const sendImageToUserShape = {
                        .describe('Short description of the image (used as alt text and rendered as a caption in the markdown image tag). Strongly recommended for accessibility.'),
   caption:   z.string().optional()
                        .describe('Optional caption text shown below the image. Plain text — keep it short.'),
+  source_tool: z.string().optional()
+                       .describe('Optional label for what produced this image (e.g. "blender_render", "browserless_screenshot"). Used only for the gallery archive record — has no effect on delivery. Defaults to "send_image_to_user (direct)" if omitted.'),
+  prompt:    z.string().optional()
+                       .describe('Optional: the generation prompt or a short description of what this image is, for gallery searchability. Falls back to `alt` if omitted.'),
 };
 export const sendImageToUserSchema = z.object(sendImageToUserShape);
 
