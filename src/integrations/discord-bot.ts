@@ -1449,6 +1449,26 @@ async function handleMessage(bot: RunningBot, msg: Message): Promise<void> {
   logger.info('discord-bot: agent replied', { botId: bot.row.id, agentId, replyLen: result.reply.length });
 
   if (!result.reply) {
+    // An agent can call send_image_to_user / emit a file and end the turn with
+    // no trailing text at all (some models stop right after tool_use). The
+    // dashboard's live bubble already rendered those via the agent_image/
+    // agent_file SSE events regardless of final text — Discord must not drop
+    // them here just because `reply` came back empty. Post them BEFORE the
+    // early return, not after — the code below this block never runs at all
+    // when `!result.reply`.
+    const hasMedia = result.agentImages.length > 0 || result.agentFiles.length > 0;
+    if (hasMedia) {
+      logger.info('discord-bot: empty reply but images/files present — delivering media only', {
+        botId: bot.row.id, agentId, sessionId: result.sessionId,
+        images: result.agentImages.length, files: result.agentFiles.length,
+      });
+      // Clear the placeholder "▌" streaming message instead of leaving it
+      // stuck mid-stream — there is no text to fill it with.
+      if (activeMsg) await activeMsg.delete().catch(() => {});
+      await postAgentImages(result.agentImages, msg);
+      await postAgentFiles(result.agentFiles, msg);
+      return;
+    }
     if (result.hadBackgroundSpawn) {
       // Agent delegated to a background sub-agent and produced no text itself.
       // Show a holding message — the sub-agent's result will be delivered separately.
