@@ -937,6 +937,32 @@ async function chatStreamClaudeCli(
         await new Promise(r => setTimeout(r, delay));
         continue;
       }
+      // Transient mid-stream drop on Anthropic's backend (server_error/overloaded/unknown)
+      // surfaces as a plain `Error(\`Claude CLI error: ${msg.error}\`)` from
+      // detectError() in claude-cli.ts — not a distinct error class. `unknown` is a
+      // real, first-class SDKAssistantMessageError value (catch-all bucket the SDK
+      // uses when Anthropic's backend returns something it can't classify), not a
+      // logging gap on our side. Confirmed via live incidents (Oracle claude-opus-5,
+      // Kimi gateway kimi-for-coding, Aiba claude-sonnet-5 subscription 2026-09-20):
+      // dies deep into otherwise-successful sessions (hundreds of messages, several
+      // completed tool calls) rather than on the first request — the signature of a
+      // transient upstream hiccup, not a bad request. Retry with the same backoff as
+      // 429s instead of killing the whole turn.
+      if (err instanceof Error && attempt < maxRetries && /Claude CLI error: (server_error|overloaded|unknown)/i.test(err.message)) {
+        const delay = baseMs * Math.pow(2, attempt);
+        attempt++;
+        logger.warn('Claude CLI transient error — backing off', { attempt, delayMs: delay, error: err.message });
+        try {
+          logHive('claude_cli_server_error', 'Claude CLI transient error, retrying with backoff', agentId, {
+            attempt,
+            delayMs: delay,
+          }, activeRunId);
+        } catch {
+          // hive logging is best-effort
+        }
+        await new Promise(r => setTimeout(r, delay));
+        continue;
+      }
       generation?.end({ output: '[error]', metadata: { error: (err as Error).message } });
       if (err instanceof ClaudeCliAuthError) {
         logger.error('Claude CLI auth failed — run `claude` to refresh credentials');
