@@ -2543,13 +2543,30 @@ export function registerApiRoutes(app: Hono<any>): void {
   // unguarded fetch here is a selectable bypass of that guard, not a separate
   // deferred sink. It was also worse than the sinks unit 6 set out to fix: no size
   // cap at all, writing straight to disk via writeFileSync.
-  async function stageImageToTemp(src: string): Promise<string> {
+  async function stageImageToTemp(src: string, sessionId?: string): Promise<string> {
     const dest = path.join(tmpdir(), `nc-studio-edit-${Date.now()}-${Math.random().toString(36).slice(2)}.png`);
     if (src.startsWith('data:')) {
       const b64 = src.split(',')[1] ?? '';
       if (!b64) throw new Error('empty data URI');
       fs.writeFileSync(dest, Buffer.from(b64, 'base64'));
     } else {
+      // The Editor UI's "source image" is very often a URL this server itself
+      // just handed back — e.g. "/uploads/chat/<session>/<file>.png" from a prior
+      // generation/upload, or a raw upload id. That's a local path, not a remote
+      // URL: routing it through fetchRemoteBytes's safeFetch() makes new URL(src)
+      // throw on the relative "/uploads/..." string, surfacing as the generic
+      // SafeFetchError "url rejected: host not permitted" — this was breaking
+      // grok_image_edit/grok_image_compose/gpt_image_edit (the three providers
+      // that need a real local file path) whenever the source was a previously
+      // generated/archived image instead of a fresh upload's https URL.
+      // readLocalBytes() (shared with resolveImageInput) recognizes that exact
+      // shape plus session upload ids and reads the bytes straight off disk.
+      const { readLocalBytes } = await import('../tools/image-input');
+      const local = await readLocalBytes(src, { sessionId: sessionId ?? null });
+      if (local) {
+        fs.writeFileSync(dest, local.buf);
+        return dest;
+      }
       const { fetchRemoteBytes } = await import('../system/safe-fetch');
       const { buf } = await fetchRemoteBytes(src, {
         timeoutMs:   20_000,
@@ -2702,15 +2719,15 @@ export function registerApiRoutes(app: Hono<any>): void {
         const veniceResolutionOk = !!model && liveVeniceEdit.resolutionModels.has(model);
         toolArgs = { prompt, input_image: inputImage, model, ...(resolution && veniceResolutionOk ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'grok_image_edit') {
-        const p = await stageImageToTemp(inputImage); tempFiles.push(p);
+        const p = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };
       } else if (provider === 'grok_image_compose') {
-        const p1 = await stageImageToTemp(inputImage); tempFiles.push(p1);
+        const p1 = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p1);
         if (!secondImage) throw new Error('grok compose requires a second image (second_image).');
-        const p2 = await stageImageToTemp(secondImage); tempFiles.push(p2);
+        const p2 = await stageImageToTemp(secondImage, sessionId); tempFiles.push(p2);
         toolArgs = { image_paths: [p1, p2], prompt };
       } else if (provider === 'gpt_image_edit') {
-        const p = await stageImageToTemp(inputImage); tempFiles.push(p);
+        const p = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };
       } else {
         toolArgs = { operation: 'edit', prompt, input_image: inputImage, model };

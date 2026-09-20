@@ -83,11 +83,19 @@ function sniffMime(buf: Buffer): string {
 export interface ResolveCtx { agentId?: string | null; sessionId?: string | null }
 export type ResolvedImage = { ok: true; value: string } | { ok: false; error: string };
 
-/** Read raw bytes if `raw` is a session upload id (from list_uploads/get_upload)
- *  or a local file path (absolute, or relative to the agent's workspace).
+/** Read raw bytes if `raw` is a session upload id (from list_uploads/get_upload),
+ *  a local file path (absolute, or relative to the agent's workspace), or this
+ *  server's own "/uploads/..." public web path (e.g. an image a tool already
+ *  generated/archived and the caller is now re-feeding into an edit).
  *  Returns null (not an error) if it's neither, so callers fall through to
- *  their own URL/base64 handling. */
-async function readLocalBytes(raw: string, ctx: ResolveCtx): Promise<{ buf: Buffer; mime: string } | null> {
+ *  their own URL/base64 handling.
+ *
+ * Exported so other local-file-staging call sites (e.g. the Studio /api/studio/edit
+ * route's stageImageToTemp, used by grok_image_edit/grok_image_compose/gpt_image_edit)
+ * can share this exact "/uploads/*" + upload-id + workspace-path resolution instead of
+ * re-deriving it and drifting — see resolvePublicUploadsPath's own history of that bug.
+ */
+export async function readLocalBytes(raw: string, ctx: ResolveCtx): Promise<{ buf: Buffer; mime: string } | null> {
   if (UUID_RE.test(raw) && ctx.sessionId) {
     const rec = getUpload(ctx.sessionId, raw);
     if (rec?.path) {
