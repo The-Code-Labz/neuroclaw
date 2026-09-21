@@ -75,13 +75,35 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'grok-4.5':       500_000,
   'grok-build':     256_000,   // grok-build-0.1 (aka grok-code-fast)
   'grok-code':      256_000,
+  // Moonshot / Kimi — native-gateway lane (provider='kimi'). Values are the
+  // context_length Kimi reports on its own /v1/models (verified live
+  // 2026-09-20). Longest-prefix wins, so the specific ids override the
+  // conservative 'kimi' catch-all.
+  'kimi':                      262_144,   // catch-all for unlisted kimi-* ids
+  'kimi-for-coding':         1_048_576,   // "K2.8 Preview"
+  'kimi-for-coding-highspeed': 262_144,   // "K2.7 Code Highspeed"
+  'k3':                      1_048_576,
+  // MiniMax — native-gateway lane (provider='minimax'). M3 advertises "up to 1M
+  // with a GUARANTEED MINIMUM of 512K"; we take the guaranteed floor so we can
+  // never overshoot a real provider limit (overshooting = a hard upstream 400;
+  // undershooting only compacts a little early). Only M3 is verified — the
+  // 'minimax' catch-all is the documented M2-series window and is unconfirmed
+  // for 2.5/2.7.
+  'minimax':      204_800,
+  'minimax-m3':   512_000,
 };
 
 /**
  * Returns the context window size for a model, stripping OpenRouter-style
  * "provider/model-name" prefixes before lookup. Falls back to `fallback`.
+ *
+ * EXPORTED so the Claude-CLI gateway lane can reuse the SAME table rather than
+ * keeping a second, drifting copy: Claude Code assumes a 200k window for any
+ * model id it doesn't recognise and enforces it client-side, so the gateway
+ * child env needs the true window (see applyGatewayEnv in providers/claude-cli).
+ * Pass fallback=0 to mean "unknown — don't assert a window".
  */
-function resolveContextWindow(model: string | undefined, fallback: number): number {
+export function resolveContextWindow(model: string | undefined, fallback: number): number {
   if (!model) return fallback;
   const bare  = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
   const lower = bare.toLowerCase();
