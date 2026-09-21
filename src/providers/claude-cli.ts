@@ -12,18 +12,21 @@ import { getAgentById } from '../db';
 import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 import { recordGiveUp } from '../system/give-up-telemetry';
+import { resolveContextWindow } from '../memory/context-compactor';
 
 /**
- * Upper bound on attempt-0 runtime for a silent retry of a native-gateway
- * `unrecognized_model` rejection to be worth attempting.
+ * Genuine "the prompt no longer fits the model's window" signatures, as the
+ * upstream providers actually word them. Used ONLY on the gateway lane and
+ * ONLY in the error path, to turn a real overflow into an actionable bail
+ * instead of an opaque rethrow.
  *
- * A retry re-runs deterministic work from zero. Measured over 14 days, every
- * real occurrence followed 6.7–30.8 min of successful streaming and 0/6 retries
- * recovered — so retrying after real work is pure waste (~16 min/incident).
- * Only a genuine transient registry miss could fail this fast, so that is the
- * only case still retried. See the handler in runQuery() for the full evidence.
+ * Deliberately narrow. Its predecessor keyed on `[claude-code:unrecognized_model]`,
+ * a notice Claude Code emits on EVERY call for an unknown model id — including
+ * successful ones — so it matched every gateway failure and mislabelled them
+ * all. These phrases only appear when a request was actually refused for size.
  */
-const GATEWAY_GLITCH_RETRY_MAX_MS = 60_000;
+const CONTEXT_OVERFLOW_RE =
+  /context[_ ]length[_ ]exceeded|exceeded model token limit|prompt is too long|maximum context length|input length exceeds|too many tokens/i;
 
 function resolveCliBinary(): string | undefined {
   const cmd = config.claude.cliCommand;
@@ -165,8 +168,31 @@ function buildChildEnv(): Record<string, string | undefined> {
 // Claude Code features (extended-thinking effort, context-management/compaction)
 // that emit params some gateway upstreams (e.g. OpenRouter) reject. Validated in
 // scripts/claude-gateway-spike.ts.
-function applyGatewayEnv(env: Record<string, string | undefined>, target: { baseURL: string; apiKey: string }): Record<string, string | undefined> {
+//
+// CONTEXT WINDOW (project: gateway_unrecognized_model_window). Claude Code only
+// knows the context window of models IT ships support for. For any other id
+// (kimi-for-coding, MiniMax-M3, ...) it prints
+//   [claude-code:unrecognized_model] {"model":"...","query_source":"sdk"}
+// to stderr and then ENFORCES AN ASSUMED 200k WINDOW client-side. Its own
+// notice: "...so auto-compact will keep this session within 200k tokens (the
+// context window it assumes)". Because this lane also sets DISABLE_AUTOCOMPACT
+// /DISABLE_MICROCOMPACT, there is no compaction available to satisfy that
+// ceiling — so the turn dies instead. Measured: kimi-for-coding actually
+// carries 1,048,576, i.e. we were being cut off at ~19% of the real window.
+//
+// Declaring the TRUE window moves the client-side ceiling to the provider's own
+// limit, so the enforcement stops firing. The window comes from the shared
+// MODEL_CTX_WINDOWS table (memory/context-compactor) — one source of truth, so
+// compaction maths and this ceiling can never disagree. Unknown model ⇒ we do
+// NOT assert a window (the var is left unset and Claude Code keeps its own
+// behaviour) rather than invent a number.
+export function applyGatewayEnv(
+  env: Record<string, string | undefined>,
+  target: { baseURL: string; apiKey: string },
+  model?: string,
+): Record<string, string | undefined> {
   const { baseURL, apiKey } = target;
+  const ctxWindow = resolveContextWindow(model, 0);
   return {
     ...env,
     ANTHROPIC_BASE_URL:                       baseURL,
@@ -176,6 +202,7 @@ function applyGatewayEnv(env: Record<string, string | undefined>, target: { base
     DISABLE_AUTOCOMPACT:                      '1',
     DISABLE_MICROCOMPACT:                     '1',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    ...(ctxWindow > 0 ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(ctxWindow) } : {}),
   };
 }
 
@@ -228,9 +255,8 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
   let gaveUpCmd = '';
   let gaveUpCount = 0;
   // Tracks whether any real content has already streamed to the caller this
-  // call — used by the native-gateway model-recognition glitch handler below to
-  // decide "safe to silently retry from scratch" vs "must bail gracefully"
-  // (project: minimax_honoka_unrecognized_model).
+  // call — used by the context-overflow bail below so we only claim "the work
+  // above this line still stands" when something actually reached the user.
   let yieldedAny = false;
   let lastToolResult = '';                       // scrubbed tail of the most recent tool result
   let failedToolCalls = 0;                        // CUMULATIVE is_error count this turn (reporting only)
@@ -508,7 +534,7 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
     // SDK child env, and prepare a scrubber for the streamed deltas.
     const sub = await buildAgentScopedEnv(opts.agentId ?? null, 'claude-cli', buildChildEnv());
     // Gateway mode wins last so its ANTHROPIC_* overrides any broker-injected key.
-    const childEnv = opts.gateway ? applyGatewayEnv(sub.env, opts.gateway) : sub.env;
+    const childEnv = opts.gateway ? applyGatewayEnv(sub.env, opts.gateway, opts.model) : sub.env;
     const scrubber = createStreamScrubber(sub.resolved);
     // Redact broker-resolved secrets AND the gateway key from any logged stderr.
     scrubSecrets = { ...sub.resolved, ...(opts.gateway?.apiKey ? { GATEWAY_KEY: opts.gateway.apiKey } : {}) };
@@ -639,58 +665,45 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
       yield note;
       return;
     }
-    // Native-gateway model-recognition rejection (project:
-    // minimax_honoka_unrecognized_model). On the native-gateway lane (MiniMax/
-    // Kimi via ANTHROPIC_BASE_URL passthrough), the gateway rejects an
-    // already-working model string — the JS-level error is a generic
-    // "invalid_request", but stderr carries the real tag.
+    // CONTEXT OVERFLOW on the gateway lane.
     //
-    // MEASURED BEHAVIOUR (14d, 2026-09-04..18, kimi-for-coding, Jarvis+Lala):
-    //   - 6 silent retries fired, 0 succeeded. Not "virtually always recovers"
-    //     as this comment previously claimed — a 0% recovery rate.
-    //   - EVERY occurrence followed 6.7–30.8 min of successful streaming work.
-    //     It never fires on a fresh/fast call. Verified out-of-band that the
-    //     model string, 240k contexts, 64k max_tokens and 60-tool arrays are
-    //     all accepted on a clean call, so this is not a bad model config; it
-    //     behaves like a plan-level entitlement/throttle surfaced under a
-    //     misleading tag (the payload echoes query_source:"sdk").
+    // This branch REPLACES an `[claude-code:unrecognized_model]` stderr matcher
+    // that used to live here. That matcher was a false positive by construction:
+    // Claude Code prints that line for EVERY request whose model id it doesn't
+    // ship support for, INCLUDING successful ones (verified 2026-09-20 — a call
+    // that exited 0 with correct output still emitted it). It is a diagnostic
+    // notice, not a rejection. Because the check only ran in the error path it
+    // looked meaningful, but it matched on EVERY gateway failure — timeout,
+    // stall, subprocess death, OOM — and relabelled all of them "the provider
+    // rejected your model", masking the real cause and ending the run with
+    // advice that didn't apply. The earlier "plan-level entitlement/throttle"
+    // conclusion recorded above was drawn from that same bad signal.
     //
-    // A retry restarts deterministic work from zero and hits the same wall, so
-    // it just doubles the cost of the failure (~16 min/incident observed).
-    // Therefore: only retry when attempt 0 died FAST, which is the only shape a
-    // genuine transient registry miss could take. All 6 observed retries are
-    // skipped by this gate; a real fresh-call glitch still gets its retry.
-    const glitchStderr = stderrTail();
-    if (!!opts.gateway && /\[claude-code:unrecognized_model\]/.test(glitchStderr)) {
-      const fastFail = elapsedMs < GATEWAY_GLITCH_RETRY_MAX_MS;
-      if (!yieldedAny && attempt === 0 && fastFail) {
-        // Died before streaming anything AND before doing real work — safe and
-        // cheap to retry the whole query transparently.
-        logger.warn('claude-cli: gateway model-recognition glitch on a fast fail — retrying silently', {
-          agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs, stderrTail: glitchStderr,
-        });
-        yield* runQuery(opts, attempt + 1);
-        return;
-      }
-      // Either real content already streamed (a blind restart would replay it
-      // as a garbled duplicate), or the session ran long enough that a retry is
-      // provably futile. Bail gracefully with an HONEST message: the previous
-      // wording told the user to "just reply to continue", which reproduced the
-      // identical failure on the identical session state and drove an
-      // inadvertent retry loop.
-      logger.warn('claude-cli: gateway model-recognition rejection mid-turn — reporting back', {
-        agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs,
-        retrySkipped: !fastFail, stderrTail: glitchStderr,
-        ...activitySnapshot(),
+    // The REAL failure it was mis-detecting is the assumed-200k window
+    // enforcement described on applyGatewayEnv, now fixed at the source by
+    // declaring the true window. What can still legitimately happen is a
+    // genuine overflow of the model's ACTUAL window, and providers report that
+    // honestly (measured on Kimi: a 600k-token prompt returns
+    // "exceeded model token limit: 1048576"). So we key on THAT, not on the
+    // unconditional notice.
+    //
+    // Everything else now falls through to the generic error path below, which
+    // logs the real cause and rethrows — and alfred already handles the genuine
+    // cases better than this branch did (model_not_found → actionable message,
+    // server_error/overloaded/unknown → backoff retry).
+    const errText = err instanceof Error ? err.message : String(err);
+    if (!!opts.gateway && CONTEXT_OVERFLOW_RE.test(`${errText}\n${stderrTail()}`)) {
+      logger.warn('claude-cli: gateway context overflow — reporting back', {
+        agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL,
+        elapsedMs, rawError: errText, ...activitySnapshot(),
       });
-      const mins = Math.max(1, Math.round(elapsedMs / 60000));
-      yield `\n\n---\n🛑 **Stopping — the provider rejected \`${opts.model}\` ${mins} min into this turn.**\n\n` +
-        `This is an upstream gateway rejection, and it is **not** cleared by retrying: the same session state reproduces it, ` +
-        `so replying "continue" will most likely fail again the same way.\n\n` +
-        `Your progress this turn is preserved in the session. What actually helps:\n` +
-        `- **Start a fresh session** for the remaining work (long sessions are what trigger it), or\n` +
-        `- **Switch this agent to another model** for now, or\n` +
-        `- **Wait it out** — it has cleared on its own after a few hours.`;
+      yield `\n\n---\n🛑 **Stopping — this turn outgrew \`${opts.model}\`'s context window.**\n\n` +
+        `The conversation is now larger than the model can accept, so the provider refused the request. ` +
+        `Retrying the same session will hit the same wall.\n\n` +
+        (yieldedAny ? `The work I produced above this line still stands.\n\n` : '') +
+        `What actually helps:\n` +
+        `- **Start a fresh session** (or compact this one) for the remaining work, or\n` +
+        `- **Switch this agent to a larger-context model.**`;
       return;
     }
 
