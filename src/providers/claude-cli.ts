@@ -13,6 +13,18 @@ import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 import { recordGiveUp } from '../system/give-up-telemetry';
 
+/**
+ * Upper bound on attempt-0 runtime for a silent retry of a native-gateway
+ * `unrecognized_model` rejection to be worth attempting.
+ *
+ * A retry re-runs deterministic work from zero. Measured over 14 days, every
+ * real occurrence followed 6.7–30.8 min of successful streaming and 0/6 retries
+ * recovered — so retrying after real work is pure waste (~16 min/incident).
+ * Only a genuine transient registry miss could fail this fast, so that is the
+ * only case still retried. See the handler in runQuery() for the full evidence.
+ */
+const GATEWAY_GLITCH_RETRY_MAX_MS = 60_000;
+
 function resolveCliBinary(): string | undefined {
   const cmd = config.claude.cliCommand;
   if (path.isAbsolute(cmd) && fs.existsSync(cmd)) return cmd;
@@ -627,38 +639,58 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
       yield note;
       return;
     }
-    // Transient native-gateway model-recognition glitch (project:
+    // Native-gateway model-recognition rejection (project:
     // minimax_honoka_unrecognized_model). On the native-gateway lane (MiniMax/
-    // Kimi via ANTHROPIC_BASE_URL passthrough), the CLI occasionally fails to
-    // recognize an already-working model string mid-session — the JS-level
-    // error is just a generic "invalid_request", but stderr carries the real
-    // tag. This is NOT a bad model config: the identical model string virtually
-    // always succeeds again on the very next call. Distinct from `gaveUp` above
-    // (that's a deliberate abort on genuine non-convergence; this is an
-    // upstream SDK/gateway hiccup we didn't choose to abort for).
+    // Kimi via ANTHROPIC_BASE_URL passthrough), the gateway rejects an
+    // already-working model string — the JS-level error is a generic
+    // "invalid_request", but stderr carries the real tag.
+    //
+    // MEASURED BEHAVIOUR (14d, 2026-09-04..18, kimi-for-coding, Jarvis+Lala):
+    //   - 6 silent retries fired, 0 succeeded. Not "virtually always recovers"
+    //     as this comment previously claimed — a 0% recovery rate.
+    //   - EVERY occurrence followed 6.7–30.8 min of successful streaming work.
+    //     It never fires on a fresh/fast call. Verified out-of-band that the
+    //     model string, 240k contexts, 64k max_tokens and 60-tool arrays are
+    //     all accepted on a clean call, so this is not a bad model config; it
+    //     behaves like a plan-level entitlement/throttle surfaced under a
+    //     misleading tag (the payload echoes query_source:"sdk").
+    //
+    // A retry restarts deterministic work from zero and hits the same wall, so
+    // it just doubles the cost of the failure (~16 min/incident observed).
+    // Therefore: only retry when attempt 0 died FAST, which is the only shape a
+    // genuine transient registry miss could take. All 6 observed retries are
+    // skipped by this gate; a real fresh-call glitch still gets its retry.
     const glitchStderr = stderrTail();
     if (!!opts.gateway && /\[claude-code:unrecognized_model\]/.test(glitchStderr)) {
-      if (!yieldedAny && attempt === 0) {
-        // Nothing streamed to the caller yet this call — safe to retry the
-        // whole query transparently, no risk of duplicating delivered output.
-        logger.warn('claude-cli: transient gateway model-recognition glitch — retrying silently', {
+      const fastFail = elapsedMs < GATEWAY_GLITCH_RETRY_MAX_MS;
+      if (!yieldedAny && attempt === 0 && fastFail) {
+        // Died before streaming anything AND before doing real work — safe and
+        // cheap to retry the whole query transparently.
+        logger.warn('claude-cli: gateway model-recognition glitch on a fast fail — retrying silently', {
           agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs, stderrTail: glitchStderr,
         });
         yield* runQuery(opts, attempt + 1);
         return;
       }
-      // Real content already streamed this call — a blind restart would replay
-      // everything from scratch and look like a garbled duplicate. Bail
-      // gracefully instead (same UX as the give-up paths above): session
-      // history is untouched, so the next turn on this same model virtually
-      // always succeeds cleanly.
-      logger.warn('claude-cli: gateway model-recognition glitch mid-turn — reporting back', {
-        agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs, stderrTail: glitchStderr,
+      // Either real content already streamed (a blind restart would replay it
+      // as a garbled duplicate), or the session ran long enough that a retry is
+      // provably futile. Bail gracefully with an HONEST message: the previous
+      // wording told the user to "just reply to continue", which reproduced the
+      // identical failure on the identical session state and drove an
+      // inadvertent retry loop.
+      logger.warn('claude-cli: gateway model-recognition rejection mid-turn — reporting back', {
+        agentId: opts.agentId ?? null, model: opts.model, gateway: opts.gateway?.baseURL, elapsedMs,
+        retrySkipped: !fastFail, stderrTail: glitchStderr,
         ...activitySnapshot(),
       });
-      yield `\n\n---\n🛑 **Stopping — hit a transient gateway hiccup**, not a real failure.\n\n` +
-        `The provider's gateway briefly failed to recognize \`${opts.model}\` mid-turn (a known intermittent glitch that self-resolves on retry). ` +
-        `Your progress so far this turn is preserved — just reply to continue and it should pick back up cleanly.`;
+      const mins = Math.max(1, Math.round(elapsedMs / 60000));
+      yield `\n\n---\n🛑 **Stopping — the provider rejected \`${opts.model}\` ${mins} min into this turn.**\n\n` +
+        `This is an upstream gateway rejection, and it is **not** cleared by retrying: the same session state reproduces it, ` +
+        `so replying "continue" will most likely fail again the same way.\n\n` +
+        `Your progress this turn is preserved in the session. What actually helps:\n` +
+        `- **Start a fresh session** for the remaining work (long sessions are what trigger it), or\n` +
+        `- **Switch this agent to another model** for now, or\n` +
+        `- **Wait it out** — it has cleared on its own after a few hours.`;
       return;
     }
 
