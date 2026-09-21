@@ -66,9 +66,13 @@ function resolveSecondaryWindowLabel(params: {
   return 'Day';
 }
 
+export function codexAuthPath(): string {
+  return path.join(os.homedir(), '.codex', 'auth.json');
+}
+
 function readCodexAuthToken(): string | null {
   try {
-    const authFile = path.join(os.homedir(), '.codex', 'auth.json');
+    const authFile = codexAuthPath();
     if (!fs.existsSync(authFile)) return null;
     const parsed = JSON.parse(fs.readFileSync(authFile, 'utf-8')) as {
       tokens?: string | { access_token?: string } | null;
@@ -76,12 +80,48 @@ function readCodexAuthToken(): string | null {
     // tokens may be a raw string or an object with access_token
     if (typeof parsed.tokens === 'string') return parsed.tokens || null;
     if (typeof parsed.tokens === 'object' && parsed.tokens !== null) {
-      return (parsed.tokens as { access_token?: string }).access_token ?? null;
+      // Blank-in-place is a real logged-out shape (Claude's CLI does exactly
+      // this), so coerce '' to null rather than relying on incidental falsiness.
+      return (parsed.tokens as { access_token?: string }).access_token || null;
     }
     return null;
   } catch {
     return null;
   }
+}
+
+/**
+ * Cheap local read of "is there a credential on disk". Used by the login flow's
+ * exit handler, which must trust the credential FILE rather than the CLI's exit
+ * code — the whole point of the flow is that auth.json exists again.
+ */
+export function codexAuthState(): { ok: boolean; reason?: string } {
+  const file = codexAuthPath();
+  if (!fs.existsSync(file)) return { ok: false, reason: 'no auth.json' };
+  return readCodexAuthToken()
+    ? { ok: true }
+    : { ok: false, reason: 'auth.json present but carries no access token' };
+}
+
+/**
+ * A 401 body distinguishes two very different situations, and conflating them
+ * sends the user down the wrong path:
+ *   - token_revoked  → the token is still within its exp window but was
+ *                      invalidated server-side. Only a fresh sign-in fixes it.
+ *   - expired/other  → normal lifetime end.
+ * Both need the button, but the wording should not claim "expired" when the
+ * token demonstrably is not (verified live: exp ~18h out, code token_revoked).
+ */
+function describeAuthFailure(status: number, body: string): string {
+  const lower = body.toLowerCase();
+  if (lower.includes('token_revoked') || lower.includes('invalidated oauth token')) {
+    return 'Session revoked (signed in elsewhere, or a new login was started) — sign in again';
+  }
+  if (lower.includes('expired')) return 'Session expired — sign in again';
+  if (lower.includes('could not parse your authentication token')) {
+    return 'Stored token rejected — sign in again';
+  }
+  return `Auth error (${status}) — sign in again`;
 }
 
 // ── Main fetcher ───────────────────────────────────────────────────────────
@@ -99,8 +139,8 @@ export async function fetchCodexUsage(
       ok: false,
       provider: 'codex',
       windows: [],
-      error: 'No Codex auth token found — run `codex login`',
-      tokenExpired: false,
+      error: 'Not signed in to Codex — sign in to restore usage reporting',
+      tokenExpired: true,
     };
   }
 
@@ -120,30 +160,49 @@ export async function fetchCodexUsage(
     return { ok: false, provider: 'codex', windows: [], error: `Network error: ${message}` };
   }
 
+  // Read the body ONCE as text. res.json() would consume the stream and leave
+  // nothing to diagnose with, which is exactly how a real failure surfaced as a
+  // bare "Failed to parse response JSON" with no clue what actually came back.
+  let body = '';
+  try {
+    body = await res.text();
+  } catch { /* body unreadable; handled by the branches below */ }
+
   if (res.status === 401 || res.status === 403) {
     return {
       ok: false,
       provider: 'codex',
       windows: [],
-      error: `Auth error (${res.status}) — token may be expired`,
+      error: describeAuthFailure(res.status, body),
       tokenExpired: true,
     };
   }
 
   if (!res.ok) {
-    return {
-      ok: false,
-      provider: 'codex',
-      windows: [],
-      error: `HTTP ${res.status}`,
-    };
+    return { ok: false, provider: 'codex', windows: [], error: `HTTP ${res.status}` };
   }
 
   let data: CodexUsageResponse;
   try {
-    data = (await res.json()) as CodexUsageResponse;
+    data = JSON.parse(body) as CodexUsageResponse;
   } catch {
-    return { ok: false, provider: 'codex', windows: [], error: 'Failed to parse response JSON' };
+    // A 2xx that isn't JSON is almost always an interstitial (bot-wall/login
+    // HTML) or an empty body. Say which, and include a snippet — an unqualified
+    // parse error tells the user nothing they can act on.
+    const snippet = body.trim().slice(0, 80).replace(/\s+/g, ' ');
+    const looksHtml = /^\s*<(?:!doctype|html)/i.test(body);
+    const detail = !body.trim()
+      ? 'empty response body'
+      : looksHtml
+        ? 'received an HTML page instead of JSON (session interstitial?)'
+        : `unexpected response: ${snippet}`;
+    logger.warn('codex-usage: non-JSON 200', { contentType: res.headers.get('content-type'), snippet });
+    return {
+      ok: false,
+      provider: 'codex',
+      windows: [],
+      error: `Usage reporting unavailable — ${detail}`,
+    };
   }
 
   const windows: CodexUsageWindow[] = [];

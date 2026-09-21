@@ -75,7 +75,15 @@ const QUOTA_PROVIDERS = [
   { key: 'claude',      label: 'Claude',      color: '#7dd3fc',     endpoint: '/api/providers/claude/usage',      style: 'windows',
     login: { start: '/api/providers/claude/login/start', status: '/api/providers/claude/login/status',
              submit: '/api/providers/claude/login/submit', label: 'Sign in to Claude' } },
-  { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows' },
+  // Codex can't self-heal either: `codex login status` reports "Logged in"
+  // without refreshing the token, so the dashboard has no way to renew on the
+  // panel's behalf. `confirm` is NOT optional here — starting the device flow
+  // deletes auth.json AND revokes the session server-side, so a click on a
+  // merely-transient error would destroy a working login.
+  { key: 'codex',       label: 'Codex CLI',   color: 'var(--violet)', endpoint: '/api/providers/codex/usage',     style: 'windows',
+    login: { start: '/api/providers/codex/login/start', status: '/api/providers/codex/login/status',
+             label: 'Sign in to Codex',
+             confirm: 'Signing in will end your current Codex session immediately — even if you cancel. Continue?' } },
   { key: 'minimax',     label: 'MiniMax',     color: '#f59e0b',     endpoint: '/api/providers/minimax/usage',     style: 'windows' },
   { key: 'kimi',        label: 'Kimi',        color: '#a78bfa',     endpoint: '/api/providers/kimi/usage',        style: 'windows' },
   // Grok is the one provider that can't self-heal: a logout is terminal (xAI
@@ -126,6 +134,10 @@ function ProviderLogin({ cfg, color, onDone }) {
   }, [cfg.status, onDone]);
 
   const start = () => {
+    // Opt-in guard for flows whose *start* is destructive (Codex revokes the
+    // live session the instant it launches). Grok/Claude omit `confirm` and are
+    // unaffected — their start is safe to abandon.
+    if (cfg.confirm && !window.confirm(cfg.confirm)) return;
     setBusy(true);
     // NC_API's default 10s abort is shorter than the server's URL wait, so pass
     // an explicit timeout — and if the client still gives up, fall back to

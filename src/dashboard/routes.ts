@@ -1228,6 +1228,39 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
   });
 
+  // Codex device login. Same self-completing shape as Grok's (URL + code, no
+  // paste-back) but with one critical difference: STARTING IT IS DESTRUCTIVE.
+  // The CLI deletes ~/.codex/auth.json on launch AND revokes the prior session
+  // server-side, so an abandoned flow leaves the user signed OUT rather than
+  // where they began. The tile therefore confirms before calling /start.
+  // See infra/codex-login.ts.
+  app.post('/api/providers/codex/login/start', async (c) => {
+    try {
+      const { startCodexLogin } = await import('../infra/codex-login');
+      return c.json(await startCodexLogin());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.get('/api/providers/codex/login/status', async (c) => {
+    try {
+      const { getCodexLoginState } = await import('../infra/codex-login');
+      return c.json(getCodexLoginState());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
+  app.post('/api/providers/codex/login/cancel', async (c) => {
+    try {
+      const { cancelCodexLogin } = await import('../infra/codex-login');
+      return c.json(cancelCodexLogin());
+    } catch (err) {
+      return c.json({ status: 'failed', error: (err as Error).message }, 500);
+    }
+  });
+
   // Claude interactive login. AGENTS never need this — the 1-year fallback token
   // carries them through the ~28d expiry. This restores the *usage panel*, which
   // reads the credentials file directly and cannot use that token (the reporting
