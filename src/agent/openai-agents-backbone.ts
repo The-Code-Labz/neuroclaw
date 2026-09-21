@@ -551,6 +551,24 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
       await bridgeBackendEvent({ kind: 'done' }, sink);
       return { text: acc + note, ok: true, toolCalls };
     }
+    // Content-moderation refusal (xAI/hermes bare 403 "I can't help with that
+    // request." — see provider-error.ts REFUSAL_ON_AUTH_RE). Classification
+    // already keeps this off the provider-health cooldown path, but on its
+    // own that leaves the turn producing ZERO text — discord-bot then shows
+    // a bare "*(no response)*" with no explanation of what happened. Fires
+    // only when nothing streamed yet (a refusal happens before any tokens),
+    // so there is no partial progress to lose; treat it as a report-back
+    // completion, same shape as the maxTurns backstop above, not an error.
+    if (acc.length === 0 && toolCalls === 0 && classifyProviderError(err).reason === 'content_blocked') {
+      logger.warn('openai-agents-backbone: content-moderation refusal, reporting back instead of empty reply', {
+        agent: opts.agentName, model: opts.model, message: message.slice(0, 200),
+      });
+      const note = `The request was refused by the model's content filter — nothing was generated. ` +
+        `Try rephrasing, or ask for something else.`;
+      await opts.onChunk(note);
+      await bridgeBackendEvent({ kind: 'done' }, sink);
+      return { text: note, ok: true, toolCalls };
+    }
     // Provider tool-count ceiling (see parseToolLimitError). Fires on the very
     // first LLM call before any tokens/tools stream — acc/toolCalls are still
     // 0, so there is nothing to preserve. Silently retry ONCE with a truncated
