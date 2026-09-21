@@ -36,6 +36,29 @@ const BILLING_RE   = /insufficient|\bcredits?\b|quota.*exceed|billing|top ?up|pa
  */
 const BILLING_ON_AUTH_RE =
   /insufficient (credit|fund|balance|quota)|\bcredits?\b|out of credit|spending[-_ ]?limit|\bbilling\b|top ?up|payment required|usage balance|need a[^.]{0,24}subscription|upgrade[^.]{0,24}(plan|subscription)/i;
+
+/**
+ * Generic moderation-refusal phrasing that ships as a 401/403 on some
+ * providers (confirmed: xAI/hermes returns bare `403 "I can't help with that
+ * request."` for a content-safety refusal — no "content policy"/"safety
+ * filter" wording at all, so BLOCKED_RE below never matches it).
+ *
+ * Without this, a moderation refusal on this status code falls straight
+ * through to 'auth' (see the 401/403 branch), which:
+ *   - sets a 5-minute cooldown on the WHOLE provider (computeCooldownMs),
+ *     degrading every other agent sharing it, over content that was never
+ *     a credential problem;
+ *   - reports the refusal to the user as an empty reply with no explanation,
+ *     since 'auth' carries no distinct message the caller can surface.
+ * 'content_blocked' is request-specific and deliberately does NOT poison
+ * provider health (provider-health.ts computeCooldownMs default: null).
+ *
+ * Kept narrow — only first-person refusal phrasing, not any use of "help"
+ * or "assist" in a message, to avoid swallowing unrelated auth failures that
+ * happen to mention those words.
+ */
+const REFUSAL_ON_AUTH_RE =
+  /\bi (can'?t|cannot|won'?t|will not) (help|assist) with that\b|\bi'?m not able to (help|assist) with that\b/i;
 const RATELIMIT_RE = /rate limit|too many requests|throttl/i;
 const BLOCKED_RE   = /content (policy|filter)|safety (filter|system)|flagged by/i;
 const TIMEOUT_RE   = /timeout|timed out|etimedout|econnreset|socket hang up|network error|enotfound/i;
@@ -98,6 +121,7 @@ export function classifyProviderError(err: unknown): ClassifiedError {
   // payment problem as a credential problem. Mirrors the 429 branch below.
   if (status === 401 || status === 403) {
     if (BILLING_ON_AUTH_RE.test(lower)) return make('billing', { shouldFallback: true });
+    if (REFUSAL_ON_AUTH_RE.test(lower)) return make('content_blocked', { retryable: false });
     return make('auth', { shouldFallback: true });
   }
   if (status === 402)                    return make('billing',         { shouldFallback: true });

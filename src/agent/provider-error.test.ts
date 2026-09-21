@@ -101,6 +101,41 @@ test('401 with credit language -> billing', () => {
   );
 });
 
+// ── 401/403 body inspection: moderation refusals ship as 403 too ───────────
+// Regression guard for the Yui/hermes incident (2026-09-20): xAI's Grok
+// backend returns a bare `403 "I can't help with that request."` for a
+// content-safety refusal, no "content policy"/"safety filter" wording. That
+// fell through to 'auth', triggering a 5-minute cooldown on the WHOLE hermes
+// provider (degrading every other hermes agent) over content that was never
+// a credential problem, and reported the refusal to the user as a silent
+// empty reply instead of a distinct, non-retryable class.
+test('403 with xAI refusal body -> content_blocked, not retryable, no fallback', () => {
+  const c = classifyProviderError({ status: 403, message: '403 "I can\'t help with that request."' });
+  assert.equal(c.reason, 'content_blocked');
+  assert.equal(c.retryable, false);
+  assert.equal(c.shouldFallback, false);
+});
+
+test('403 refusal variants -> content_blocked', () => {
+  for (const msg of [
+    "I cannot help with that request.",
+    "I won't help with that.",
+    "I'm not able to help with that request.",
+    "I'm not able to assist with that.",
+  ]) {
+    assert.equal(classifyProviderError({ status: 403, message: msg }).reason, 'content_blocked');
+  }
+});
+
+// Must not regress: unrelated uses of "help"/"assist" in an auth-shaped body
+// stay auth — the pattern is narrow first-person-refusal phrasing only.
+test('403 "help" in an unrelated auth message stays auth', () => {
+  assert.equal(
+    classifyProviderError({ status: 403, message: 'contact support if you need help resolving this API key issue' }).reason,
+    'auth',
+  );
+});
+
 // The inverse must NOT regress: a bare "insufficient" on a 403 is an auth fault
 // ("insufficient permissions"), not a spend block. BILLING_RE would match it —
 // which is exactly why the 401/403 path uses the narrower BILLING_ON_AUTH_RE.
