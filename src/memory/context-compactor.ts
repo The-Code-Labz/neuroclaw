@@ -22,6 +22,10 @@ import { isTurnFinished } from '../agent/turn-state';
 const MODEL_CTX_WINDOWS: Record<string, number> = {
   // VoidAI / OpenAI
   'gpt-5.1':        1_000_000,
+  // gpt-5.6-* (sol/luna/terra) publish 1,050,000; without this row they fell to
+  // the 'gpt-5' catch-all at 200k. Codex is not a GATEWAY_PROVIDER, so as with
+  // the Anthropic rows this only moves our own trigger point.
+  'gpt-5.6':        1_050_000,
   'gpt-5.5':          272_000,
   'gpt-5.5-pro':      272_000,
   'gpt-5.4-mini':     400_000,
@@ -39,7 +43,24 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'o1':               200_000,
   'o3':               200_000,
   'o4-mini':          200_000,
-  // Anthropic
+  // Anthropic. The 5-generation carries 1M; without these entries every
+  // claude-*-5 id fell through to the 200k `fallback` and compacted at
+  // 200k*triggerRatio = 140k, i.e. ~14% of the real window — the single
+  // largest source of needless history loss on this box (48 of 75 agents).
+  // Values are the context_length the provider publishes (OpenRouter
+  // /api/v1/models, read live 2026-09-22), the same class of source used for
+  // the kimi/minimax rows below.
+  //
+  // SAFETY: overshooting is only dangerous on a GATEWAY lane, where
+  // applyGatewayEnv asserts CLAUDE_CODE_MAX_CONTEXT_TOKENS *and* sets
+  // DISABLE_AUTOCOMPACT (no backstop => a client-side ceiling becomes a hard
+  // 400). GATEWAY_PROVIDERS is claude-gateway|kimi|minimax — provider
+  // 'anthropic' is NOT one, so applyGatewayEnv never runs for these ids, no
+  // ceiling is asserted, and Claude Code's own auto-compact stays enabled as a
+  // backstop. Here the number only moves OUR trigger point.
+  'claude-opus-5':    1_000_000,
+  'claude-sonnet-5':  1_000_000,
+  'claude-fable-5':   1_000_000,
   'claude-opus-4':    200_000,
   'claude-sonnet-4':  200_000,
   'claude-haiku-4':   200_000,
@@ -73,6 +94,7 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'grok-4.20':    1_000_000,   // grok-4.20-*-reasoning / non-reasoning / multi-agent
   'grok-4.3':     1_000_000,
   'grok-4.5':       500_000,
+  'grok-4.6':       500_000,   // published 500k; was taking the grok-4 256k catch-all
   'grok-build':     256_000,   // grok-build-0.1 (aka grok-code-fast)
   'grok-code':      256_000,
   // Moonshot / Kimi — native-gateway lane (provider='kimi'). Values are the

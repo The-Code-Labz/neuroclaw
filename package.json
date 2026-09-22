@@ -32,6 +32,7 @@
     "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
     "test:prompt-tools": "tsx --test src/agent/prompt-tool-names.test.ts",
     "test:gateway-ctx": "tsx --test src/providers/gateway-ctx-window.test.ts",
+    "test:fleet-ctx": "tsx --test src/memory/fleet-ctx-window.test.ts",
     "bot:discord": "tsx src/integrations/discord-bot.ts",
     "bot:discord:watch": "tsx watch src/integrations/discord-bot.ts",
     "pydantic:install": "cd pydantic-agents && python -m venv .venv && .venv/bin/pip install -r requirements.txt",
