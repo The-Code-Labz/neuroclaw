@@ -46,7 +46,8 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   // Anthropic. The 5-generation carries 1M; without these entries every
   // claude-*-5 id fell through to the 200k `fallback` and compacted at
   // 200k*triggerRatio = 140k, i.e. ~14% of the real window — the single
-  // largest source of needless history loss on this box (48 of 75 agents).
+  // largest source of needless history loss on this box (49 of 75 agents:
+  // sonnet-5 x41 + opus-5 x7 + fable-5 x1; 56 counting grok-4.6 x5 + gpt-5.6 x2).
   // Values are the context_length the provider publishes (OpenRouter
   // /api/v1/models, read live 2026-09-22), the same class of source used for
   // the kimi/minimax rows below.
