@@ -79,8 +79,41 @@ async function pingViaOllama(model: string): Promise<{ ok: true } | { ok: false;
   }
 }
 
+// Hybrid thinking models (qwen3, deepseek-r1, gpt-oss, etc.) emit a <think>
+// reasoning block by default. Ollama's OpenAI-compat /v1/chat/completions
+// shim silently ignores `think:false` (verified live 2026-09-23 — the flag
+// is a no-op there), so for these models we bypass the OpenAI SDK client
+// and hit Ollama's native /api/chat endpoint directly, where think:false
+// is honored. Keeps heartbeat pings cheap/fast instead of burning tokens
+// on a reasoning preamble for a 1-token liveness check.
+const OLLAMA_THINKING_MODEL_RE = /(qwen3|deepseek.*r1|-oss-|thinking)/i;
+
 async function pingViaHeartbeatOllama(model: string): Promise<{ ok: true } | { ok: false; reason: string }> {
   try {
+    if (OLLAMA_THINKING_MODEL_RE.test(model)) {
+      const nativeBase = config.heartbeatOllama.baseURL.replace(/\/v1\/?$/, '');
+      await withTimeout(
+        fetch(`${nativeBase}/api/chat`, {
+          method:  'POST',
+          headers: {
+            'Content-Type':  'application/json',
+            ...(config.heartbeatOllama.apiKey ? { Authorization: `Bearer ${config.heartbeatOllama.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model,
+            stream: false,
+            think:  false,
+            options: { num_predict: 1 },
+            messages: [{ role: 'user', content: 'ping' }],
+          }),
+        }).then(res => {
+          if (!res.ok) throw new Error(`heartbeat-ollama native ping HTTP ${res.status}`);
+        }),
+        HEARTBEAT_TIMEOUT_MS,
+        `heartbeat-ollama native ping (${model})`,
+      );
+      return { ok: true };
+    }
     await withTimeout(
       getHeartbeatOllamaClient().chat.completions.create({
         model,
