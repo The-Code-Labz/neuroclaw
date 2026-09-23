@@ -1,6 +1,6 @@
 # Typed-decision decomposer: repair the reasoning-block outage, then restructure
 
-**Status:** C1 SHIPPED 2026-09-23 (`c7b4acef`) — C2/C3 open. REVISED v2 — A.S.A.G.I-reviewed, build-ready. All claims independently re-verified
+**Status:** C1 SHIPPED (`c7b4acef`) · C2 SHIPPED (`09aaa62e`) — C3 open. REVISED v2 — A.S.A.G.I-reviewed, build-ready. All claims independently re-verified
 by the reviewer; 6 corrections folded in, including one that **overrules the author's
 recommendation** and one that **raises severity from a latency bug to a live safety-gate
 degradation**.
@@ -439,3 +439,74 @@ ORPHAN CLOSE    doc-notebooks "preamble</think>\nthe answer"  FAILS · sub-agent
 verification did fall through to the second-chance retry before a later 4/4 clean run.
 The main path is now reliable, not infallible, which is exactly why C3 is telemetry-gated
 rather than shipped alongside C1.
+
+---
+
+## 10. C2 — SHIPPED 2026-09-23 (`09aaa62e`, Oracle)
+
+**Verified:** 16/16 live · 5 new structural tests (4 fail on pristine HEAD) · C1's 20/20
+still pass · tsc 0 errors.
+
+| path | before | after |
+|---|---|---|
+| simple (`"hi"`) | 1 roster-carrying call, ~5 k input tokens, 724 ms | **1 roster-free call, 591 ms avg, 3/3 short-circuit** |
+| complex | 8,626 ms | **6,996 ms, steps=3, all agents resolve** |
+
+Roster measured at **19,828 chars ≈ 4,957 tokens for 74 active agents** — exactly the §C2
+estimate, and it is no longer constructed at all on the simple path (`agentsSkipped: 74`).
+
+### Deltas from the spec as written
+
+1. **🔴 C1's budget fix was DEAD ON ARRIVAL — found while grounding C2.**
+   `config.decomposer` is a getter that **always returns a number**, so the call-site
+   `(config as any).decomposer?.retryMaxTokens ?? 256` could never fire. Effective value
+   stayed **32** — the exact budget C1 measured as structurally unsatisfiable (preamble
+   consumes the whole budget, `finish=length`, zero answer, gate false for **every** input).
+   Same shape for `maxTokens`: effective **900**, while the code comment claimed 1500.
+
+   C1's headline claim still holds — the *main* path was repaired by the strip and was
+   verified 4/4 live. But the **fallback retry it also claimed to fix remained broken**, i.e.
+   a dead safety net. Root cause: the fix edited the call-site fallback, not the source of
+   truth. Defaults corrected in `config.ts`; **both call sites annotated as dead code**;
+   a config-floor test added so a number below the measured floor fails CI rather than
+   silently disabling a gate.
+
+2. **Deviation from R2 — ambiguous Stage 1 falls through to Stage 2, not `false`.**
+   R2 chose `false`, weighing it *only* against `true` (unintended fan-out). Fall-through is
+   a third option R2 did not evaluate, and it dominates both:
+   - cannot cause an unintended fan-out — Stage 2 **is** today's logic, roster and
+     over-decomposition guards intact;
+   - cannot silently disable fan-out system-wide if Stage 1 breaks. Not hypothetical: that is
+     precisely what the `<think>` outage did, and delta 1 above shows a gate default staying
+     broken *through a fix aimed at it*.
+
+   A systematically broken Stage 1 therefore degrades to today's behaviour plus one cheap
+   wasted call — loud in `decomposer.stage1.*` metrics, not silent in production.
+
+3. **Stage 1 is recall-biased by design.** The error directions are asymmetric: a false
+   "yes" costs one Stage-2 call that then returns `isComplex:false`; a false "no" is
+   **unrecoverable**. The prompt therefore instructs "if genuinely torn, answer yes", and
+   Stage 2 remains the precision filter.
+
+4. **Non-determinism observed and handled.** An early run answered the gate differently for
+   `"hi"` and fell through to Stage 2, which correctly returned `isComplex:false`. A later
+   3-run sample short-circuited 3/3. Temperature is 0, but the gate is not perfectly stable —
+   which is the concrete case delta 2's fall-through exists for.
+
+5. **Module-spy verification does not work here.** A `bgChatCompletion` monkey-patch recorded
+   **zero calls while the code ran normally** (tsx ESM bindings are not patchable), producing
+   a confidently wrong "0 calls" reading. Path assertions must come from the decomposer's own
+   structured logs (`stage1 complexity gate`, `stage1 short-circuit`, `task decomposed`).
+
+### New permanent guards (`src/system/decomposer.c2.test.ts`)
+
+Deliberately source/config-level, because both regressions they catch are **silent**: a wrong
+number behind a getter, and a line moved above another line.
+
+- yes/no budget `>= 256` and plan budget `>= 1500` ← would have caught delta 1 immediately
+- gate call precedes `const agentList =` ← guards the ~4,957-token saving
+- `complexityGate` body never references `agentList`/`eligible`/`formatAgentCapabilities`
+- no `startsWith('yes')` predicate reappears ← C1 regression guard
+
+**Still open:** C3 (retire the compensating fallbacks — gated on telemetry per Q5) and the
+§6.8 `review-tier1` fail-open counter.
