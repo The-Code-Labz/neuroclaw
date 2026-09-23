@@ -1,6 +1,6 @@
 # Typed-decision decomposer: repair the reasoning-block outage, then restructure
 
-**Status:** REVISED v2 — A.S.A.G.I-reviewed, build-ready. All claims independently re-verified
+**Status:** C1 SHIPPED 2026-09-23 (`c7b4acef`) — C2/C3 open. REVISED v2 — A.S.A.G.I-reviewed, build-ready. All claims independently re-verified
 by the reviewer; 6 corrections folded in, including one that **overrules the author's
 recommendation** and one that **raises severity from a latency bug to a live safety-gate
 degradation**.
@@ -388,3 +388,54 @@ passes before the fix is not testing the fix.
   framework before a second consumer needs the pattern — that is the one place this design
   could become architecture for its own sake. If the implementation starts growing a registry,
   a schema DSL, or a generic question-runner, it has overshot the spec.
+
+---
+
+## 9. C1 — SHIPPED 2026-09-23 (`c7b4acef`, Oracle)
+
+**Verified:** 20/20 unit · 8/8 live strict · tsc 0 errors. New tests shown failing on
+pristine HEAD first, per §6.
+
+| consumer | before | after |
+|---|---|---|
+| review-service tier1 | bad diff PASSED (ungradable → `failOpen()`) | **FAIL, severity critical, 3 issues, 0 fail-open** |
+| `decomposeTask` | `isComplex` false 3/3, 8.6–14.2 s | **4/4 actionable (`steps≥2`), main path, 2.0–5.2 s** |
+| `evaluateSpawn` | always `catch → shouldSpawn:false` | **real judgment** (`benefit 0.15`, cites the covering agent) |
+
+**Deltas from the spec as written:**
+
+1. **Budgets were a SECOND independent blocker.** Stripping cannot recover an answer
+   that was never generated. Measured, not guessed:
+   `retryComplexityCheck` 32 → 256 (at 32: `finish=length`, zero answer, **for every
+   input**); `evaluateSpawn` 100 → 1024 (512 still preamble-only). §6.6 anticipated
+   this for spawn; it applied to the retry too.
+2. **`extractYesNo` landed in C1, not C2.** One line, and C1 verification #2 tests it.
+   The *prompt restructure* — the part that makes a regression unattributable — stays
+   in C2.
+3. **Canvas bypass audited (§6.5) → confirmed affected, fixed.** It STREAMS, so it can
+   never ride a non-streaming choke point; its JSON-parsing critique consumer is
+   sanitized in `callModelText` (full body already accumulated). The token-by-token UI
+   path is deliberately untouched.
+4. **`skill-forge` / `dream-cycle:plan` / `review-tier2-fallback`** ride `preferMinimax`
+   → were contaminated, now covered by the choke point. `dream:analyze` is `preferGemini`
+   → was never affected.
+5. **`sub-agent-runner` keeps its raw-text fallback on purpose.** It returns PROSE to a
+   parent agent, where showing reasoning beats showing nothing; parsing callers want `''`.
+   A blind swap to the shared contract would have been a silent behaviour change.
+
+**Pristine-HEAD proof** (`git show HEAD:` extraction of both prior copies) — and it
+demonstrates the drift concretely, since the two copies **disagree with each other**:
+
+```
+DANGLING OPEN   doc-notebooks "<think>\nThe user is asking…" FAILS · sub-agent "The user is asking…" FAILS · new "" PASS
+ORPHAN CLOSE    doc-notebooks "preamble</think>\nthe answer"  FAILS · sub-agent ok            · new "the answer" PASS
+2b PREDICATE    startsWith('yes') → false (unreachable)                                        · extractYesNo → true PASS
+```
+
+**Not yet done:** the §6.8 `review-tier1` fail-open counter (Q5 gates C3 removal on it).
+**Still open:** C2 (typed decision graph), C3 (retire fallbacks — gated on telemetry).
+
+**Honest limit — the fallback chain still earns its keep.** One complex decompose during
+verification did fall through to the second-chance retry before a later 4/4 clean run.
+The main path is now reliable, not infallible, which is exactly why C3 is telemetry-gated
+rather than shipped alongside C1.
