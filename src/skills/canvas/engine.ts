@@ -19,6 +19,7 @@ import { getKimiApiClient } from '../../agent/kimi-api-client';
 import { getLiteLlmClient } from '../../agent/litellm-client';
 import { getAbacusClient } from '../../agent/abacus-client';
 import { getSubAgentKimiClient, getSubAgentMinimaxClient } from '../../agent/subagent-clients';
+import { stripReasoningTags } from '../../utils/reasoning-strip';
 import { streamAntigravityChat } from '../../providers/antigravity';
 import { DIRECTIONS } from './directions';
 import {
@@ -189,7 +190,13 @@ async function callModelText(
 ): Promise<string> {
   let out = '';
   for await (const delta of streamModelText(messages, opts)) out += delta;
-  return out;
+  // This path STREAMS, so it bypasses the bgChatCompletion sanitizer (which is
+  // non-streaming by nature). A canvas agent on provider='minimax' emits a
+  // <think> preamble, and the one consumer of this wrapper JSON.parse()s the
+  // result (critique, :427) — so it hit the same contamination as the decomposer.
+  // Safe to strip here because the full body is already accumulated; the
+  // token-by-token UI path above is deliberately left untouched.
+  return stripReasoningTags(out);
 }
 
 /**

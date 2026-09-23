@@ -432,29 +432,12 @@ function reuseGlobalAttachment(contentHash: string): string | null {
 }
 
 /** Remove reasoning / chain-of-thought artifacts from model output.
- *  Handles <think>, <reasoning>, <antThinking>, <thinking>, and tags with attributes,
- *  plus markdown/code-fenced variants. Strips repeatedly until stable. */
-export function stripReasoningTags(text: string): string {
-  let prev = text;
-  for (let i = 0; i < 5; i++) {
-    let next = prev
-      // XML-style tags with optional attributes.
-      .replace(/<think\b[^>]*>[\s\S]*?<\/think\b[^>]*>/gi, '')
-      .replace(/<reasoning\b[^>]*>[\s\S]*?<\/reasoning\b[^>]*>/gi, '')
-      .replace(/<thinking\b[^>]*>[\s\S]*?<\/thinking\b[^>]*>/gi, '')
-      .replace(/<antThinking\b[^>]*>[\s\S]*?<\/antThinking\b[^>]*>/gi, '')
-      // Markdown/code fences sometimes used by reasoning models.
-      .replace(/```\s*thinking\s*[\s\S]*?```/gi, '')
-      .replace(/```\s*reasoning\s*[\s\S]*?```/gi, '')
-      // Special delimiter tokens.
-      .replace(/\<\|begin_of_thought\|\>[\s\S]*?\<\|end_of_thought\|\>/gi, '')
-      .replace(/\<\|start_header_id\|\>reasoning\<\|end_header_id\|\>[\s\S]*?(?=\<\|start_header_id\|\>|$)/gi, '')
-      .trim();
-    if (next === prev) break;
-    prev = next;
-  }
-  return prev;
-}
+ *  Canonical implementation now lives in `utils/reasoning-strip` and is applied
+ *  centrally in `bgChatCompletion`; re-exported here for existing importers.
+ *  The shared version additionally handles dangling-open and orphan-close tags,
+ *  which this local copy missed. */
+import { stripReasoningTags } from '../utils/reasoning-strip';
+export { stripReasoningTags };
 
 /** Best-effort parse of total page count from docuflow stats string and/or raw PDF bytes. */
 function extractPageCount(source: { stats?: string | object | null; base64?: string | null; mime?: string | null }): number | undefined {

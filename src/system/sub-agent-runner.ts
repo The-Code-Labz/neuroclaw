@@ -17,6 +17,7 @@ import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { config }     from '../config';
 import { triageSubAgentModel, type SubAgentProvider, type SubAgentComplexity } from './sub-agent-triage';
 import { getSubAgentKimiClient, getSubAgentMinimaxClient, getSubAgentHermesClient } from '../agent/subagent-clients';
+import { stripReasoningTags } from '../utils/reasoning-strip';
 import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
 import { isPromissory, isCompletionClaim } from '../agent/promissory';
 import type OpenAI from 'openai';
@@ -339,14 +340,20 @@ interface RouteResult { text: string; exhausted: boolean }
 const MIDLOOP_MAX_RETRIES = 2; // §3.2.1: same-route retries after real progress before pausing
 
 // MiniMax (and some reasoning models) emit <think>...</think> before the answer.
-// Keep only the final answer (everything after the last </think>); strip stray
-// tags. Falls back to the original text if stripping would empty the output.
+// Delegates to the shared sanitizer (utils/reasoning-strip), which additionally
+// handles dangling-open and orphan-close tags this local copy missed.
+//
+// This runner bypasses the bgChatCompletion choke point (it builds its own client
+// at :89), so it still sanitizes locally.
+//
+// NOTE the deliberate contract difference: the shared helper returns '' when the
+// whole body was preamble, which is right for callers PARSING structured output
+// (an honest empty beats parsing chain-of-thought as the answer). Here the output
+// is PROSE returned to a parent agent, so showing the reasoning beats showing
+// nothing — the original-text fallback is preserved on purpose.
 function stripThinkBlocks(text: string): string {
-  if (!text || !/<\/?think>/i.test(text)) return text;
-  const close = text.toLowerCase().lastIndexOf('</think>');
-  let out = close >= 0 ? text.slice(close + '</think>'.length) : text;
-  out = out.replace(/<\/?think>/gi, '').trim();
-  return out || text.trim();
+  if (!text) return text;
+  return stripReasoningTags(text) || text.trim();
 }
 
 async function runOnRoute(

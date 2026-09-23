@@ -3,6 +3,8 @@ import { config } from '../config';
 import { getSubAgentMinimaxClient } from './subagent-clients';
 import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 import { classifyProviderError, isInconclusiveError } from './provider-error';
+import { stripReasoningTags, hasReasoningMarkers } from '../utils/reasoning-strip';
+import { logger } from '../utils/logger';
 
 let client:              OpenAI | null = null;
 let bgClient:            OpenAI | null = null;
@@ -140,17 +142,56 @@ export async function bgChatCompletion(
 ): Promise<OpenAI.Chat.Completions.ChatCompletion> {
   if (opts.preferMinimax) {
     const model = opts.minimaxModel || config.subAgent.minimax.model;
-    return await withHealthReport('minimax', () =>
-      getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false }));
+    return sanitizeBgResponse(await withHealthReport('minimax', () =>
+      getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false })), opts);
   }
   if (opts.preferGemini) {
     const model = opts.openrouterModel || config.background.geminiModel;
-    return await withHealthReport('openrouter', () =>
-      getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false }));
+    return sanitizeBgResponse(await withHealthReport('openrouter', () =>
+      getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false })), opts);
   }
   const model = opts.voidaiModel || config.background.voidaiModel;
-  return await withHealthReport('voidai', () =>
-    getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false }));
+  return sanitizeBgResponse(await withHealthReport('voidai', () =>
+    getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false })), opts);
+}
+
+/**
+ * Strip `<think>…</think>` reasoning preambles from background responses.
+ *
+ * Applied HERE, at the choke point, rather than in each consumer — deliberately.
+ * Consumer-side sanitizing plus a shared helper is exactly what this codebase
+ * already had, and it drifted: two sites had a local fix while decomposer,
+ * review-service, skill-forge and dream-cycle never got one, silently disabling
+ * three behaviours (spec 2026-09-23-typed-decision-decomposer §3). A choke point
+ * cannot drift the same way.
+ *
+ * Covers the 14 `bgChatCompletion` consumers. NOT universal — `skills/canvas/engine.ts`
+ * builds its own client and is audited separately; `system/sub-agent-runner.ts` also
+ * bypasses but sanitizes locally.
+ *
+ * No-op when no reasoning markers are present, so non-reasoning lanes (VoidAI
+ * gpt-4.1-nano, gemini-flash-lite) are untouched — including their whitespace.
+ */
+function sanitizeBgResponse(
+  resp: OpenAI.Chat.Completions.ChatCompletion,
+  opts: BgChatOpts,
+): OpenAI.Chat.Completions.ChatCompletion {
+  for (const choice of resp.choices ?? []) {
+    const content = choice.message?.content;
+    if (typeof content !== 'string' || !hasReasoningMarkers(content)) continue;
+
+    const cleaned = stripReasoningTags(content);
+    choice.message.content = cleaned;
+
+    if (!cleaned.trim()) {
+      // Whole body was preamble → the answer was never generated. Raising
+      // max_tokens is the fix; surfacing it beats a caller silently parsing ''.
+      logger.warn('bg: reasoning preamble consumed entire response', {
+        label: opts.label, finish: choice.finish_reason, chars: content.length,
+      });
+    }
+  }
+  return resp;
 }
 
 /**

@@ -2,6 +2,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
+import { extractYesNo } from '../utils/reasoning-strip';
 import { formatAgentCapabilities } from './agent-caps-format';
 import { getLangfuse, estimateTokens } from './langfuse';
 
@@ -55,8 +56,15 @@ function tryRecoverPartialDecomposition(raw: string): DecompositionResult | null
 
 async function retryComplexityCheck(userMessage: string): Promise<boolean> {
   const prompt = `Reply with only "yes" or "no". Is this task complex enough to need multiple specialized agents?\n\nTask: ${userMessage.slice(0, 500)}`;
+  // Budget must cover the model's <think> preamble AND the answer. The old default
+  // of 32 was structurally unsatisfiable on MiniMax-M3: measured 2026-09-23, the
+  // preamble alone consumed the whole budget (finish=length, zero answer emitted),
+  // so this returned false for EVERY input regardless of the task. Observed
+  // completions at 24–54 tokens once unconstrained; 256 leaves real headroom.
+  // Sanitizing cannot fix this case — an answer that was never generated cannot
+  // be recovered by stripping.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const retryMaxTokens = (config as any).decomposer?.retryMaxTokens ?? 32;
+  const retryMaxTokens = (config as any).decomposer?.retryMaxTokens ?? 256;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const model = (config as any).decomposer?.model ?? config.background.model;
   const callArgs = {
@@ -72,9 +80,14 @@ async function retryComplexityCheck(userMessage: string): Promise<boolean> {
   // Native MiniMax-M3 lane — off VoidAI's flaky proxy path.
   const response = await bgChatCompletion(callArgs, { preferMinimax: true, label: 'decomposer:complexity' });
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const answer = ((response as any).choices[0]?.message?.content ?? '').trim().toLowerCase();
-  logger.info('decomposer: second-chance complexity check', { answer });
-  return answer.startsWith('yes');
+  const answer = ((response as any).choices[0]?.message?.content ?? '').trim();
+  // Extraction, NOT startsWith. The old prefix match was unreachable while
+  // <think> preambles went unstripped, and stays brittle afterwards: a correct
+  // "Based on the above, yes" would still be discarded. Unparseable → false,
+  // preserving today's conservative single-agent default.
+  const decision = extractYesNo(answer);
+  logger.info('decomposer: second-chance complexity check', { answer: answer.slice(0, 120), decision });
+  return decision === true;
 }
 
 export interface TaskStep {
@@ -344,7 +357,17 @@ export async function evaluateSpawn(
         { role: 'user'   as const, content: userPrompt   },
       ],
       temperature: 0,
-      max_tokens:  100,
+      // Was 100 — structurally too small on MiniMax-M3, whose <think> preamble
+      // alone can exceed it, so the JSON was never emitted and the parse below
+      // always threw into `catch → shouldSpawn:false`. Sub-agent spawning was
+      // disabled by budget, not by judgment.
+      //
+      // 1024 is MEASURED, not guessed (2026-09-23, real 74-agent roster):
+      //   100 → preamble only, parses=false      512 → finish=length, parses=false
+      //  1024 → finish=stop, completion 460-595, parses=true, shouldSpawn reachable
+      // This call reasons over the whole roster, so its preamble is far larger
+      // than the yes/no retry's — they are not interchangeable budgets.
+      max_tokens:  1024,
       stream:      false,
       // NOTE: `model` above is always overridden by bgChatCompletion (every
       // branch spreads `...args` then sets its own model), so it is inert here.
