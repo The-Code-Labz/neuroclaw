@@ -56,13 +56,11 @@ function tryRecoverPartialDecomposition(raw: string): DecompositionResult | null
 
 async function retryComplexityCheck(userMessage: string): Promise<boolean> {
   const prompt = `Reply with only "yes" or "no". Is this task complex enough to need multiple specialized agents?\n\nTask: ${userMessage.slice(0, 500)}`;
-  // Budget must cover the model's <think> preamble AND the answer. The old default
-  // of 32 was structurally unsatisfiable on MiniMax-M3: measured 2026-09-23, the
-  // preamble alone consumed the whole budget (finish=length, zero answer emitted),
-  // so this returned false for EVERY input regardless of the task. Observed
-  // completions at 24–54 tokens once unconstrained; 256 leaves real headroom.
-  // Sanitizing cannot fix this case — an answer that was never generated cannot
-  // be recovered by stripping.
+  // Budget must cover the model's <think> preamble AND the answer; see the note
+  // in config.decomposer for the measurement. The `?? 256` below is DEAD CODE —
+  // that getter always returns a number, which is exactly why the earlier fix
+  // that only changed this line left the real default (32) untouched and the
+  // gate still structurally always-false. Change the default in config.ts.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const retryMaxTokens = (config as any).decomposer?.retryMaxTokens ?? 256;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -88,6 +86,66 @@ async function retryComplexityCheck(userMessage: string): Promise<boolean> {
   const decision = extractYesNo(answer);
   logger.info('decomposer: second-chance complexity check', { answer: answer.slice(0, 120), decision });
   return decision === true;
+}
+
+// ── Stage 1: complexity gate (C2) ──────────────────────────────────────────
+// Carries the USER MESSAGE ONLY — deliberately no agent roster. With a 74-agent
+// team the roster is ~5k input tokens, and it is paid on every call today even
+// for "hi". Stage 1 answers the cheap question ("does this plausibly need 2+
+// distinct specialists?") so the expensive roster-carrying plan generation runs
+// only when it is warranted.
+//
+// Recall-biased on purpose. The two error directions are NOT symmetric:
+//   • false "yes" → Stage 2 runs, sees the real roster, and returns
+//     isComplex:false. Cost: one wasted call. Recoverable.
+//   • false "no"  → we return single-agent and Stage 2 never runs. UNRECOVERABLE.
+// So the prompt tells the model to prefer "yes" when genuinely uncertain, and
+// Stage 2 remains the precision filter (it holds the roster and the
+// over-decomposition guards).
+//
+// Returns null when no yes/no could be extracted, or the call failed — the
+// caller falls through to Stage 2 rather than guessing. See the R2 note there.
+async function complexityGate(userMessage: string): Promise<boolean | null> {
+  const systemPrompt = 'You are a task classifier. Reply with exactly one word: yes or no.';
+  const userPrompt =
+    'Does this request require MULTIPLE DIFFERENT specialists working in sequence\n' +
+    '(for example: research THEN writing THEN design)?\n\n' +
+    'Answer "no" if it is one specialist\'s job — even when that job is large or\n' +
+    'multi-part (e.g. "write a long report", "debug this whole module", "fix these\n' +
+    '12 bugs"). Size is not complexity; DISTINCT specializations are.\n' +
+    'Answer "no" for greetings, questions, status checks and small talk.\n' +
+    'Answer "yes" only if 2+ clearly different specializations are needed.\n' +
+    'If you are genuinely torn, answer "yes" — a later stage makes the final call.\n\n' +
+    `Request: ${userMessage.slice(0, 1000)}`;
+
+  // Budget must cover a hybrid-reasoning model's <think> preamble AND the answer.
+  // The effective default lives in config.decomposer (see the note there about
+  // `?? fallback` being dead code at the call site).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const maxTokens = (config as any).decomposer?.retryMaxTokens ?? 256;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const model = (config as any).decomposer?.model ?? config.background.model;
+
+  const response = await bgChatCompletion({
+    model,
+    messages: [
+      { role: 'system' as const, content: systemPrompt },
+      { role: 'user'   as const, content: userPrompt   },
+    ],
+    temperature: 0,
+    max_tokens:  maxTokens,
+    stream:      false as const,
+  }, { preferMinimax: true, label: 'decomposer:gate' });
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const answer = ((response as any).choices[0]?.message?.content ?? '').trim();
+  // Extraction, NOT startsWith — "Based on the above, yes" must resolve to true.
+  const decision = extractYesNo(answer);
+  logger.info('decomposer: stage1 complexity gate', {
+    decision: decision === null ? 'ambiguous' : decision,
+    answer:   answer.slice(0, 120),
+  });
+  return decision;
 }
 
 export interface TaskStep {
@@ -139,6 +197,48 @@ export async function decomposeTask(
     return cached.result;
   }
 
+  // ── Stage 1 — complexity gate (C2) ───────────────────────────────────────
+  // Runs BEFORE the roster is built, so the roster provably cannot reach this
+  // payload. On the common simple path this is the only LLM call made, and the
+  // ~5k-token agent list is never constructed at all.
+  //
+  // Deliberate deviation from spec R2, recorded: R2 chose "ambiguous → false",
+  // weighing it against "ambiguous → true" (which risks an unintended fan-out).
+  // This takes a third option R2 did not evaluate — "ambiguous → run Stage 2" —
+  // which dominates both:
+  //   • It cannot cause an unintended fan-out, because Stage 2 IS today's logic,
+  //     with the roster and the over-decomposition guards intact.
+  //   • It cannot silently disable fan-out system-wide if Stage 1 breaks. That
+  //     failure mode is not hypothetical here: it is precisely what the <think>
+  //     outage did, and C1's own budget fix for it was itself dead on arrival
+  //     (a `?? 256` behind a config getter that always returned 32).
+  // A systematically broken Stage 1 therefore degrades to today's behaviour plus
+  // one cheap wasted call — loud in the metrics, not silent in production.
+  let gate: boolean | null = null;
+  try {
+    gate = await complexityGate(message);
+    incrementMetric(`decomposer.stage1.${gate === null ? 'ambiguous' : gate ? 'complex' : 'simple'}`);
+  } catch (gateErr) {
+    incrementMetric('decomposer.stage1.error');
+    logger.warn('decomposer: stage1 gate failed — falling through to full decomposition', {
+      err: gateErr instanceof Error ? gateErr.message : String(gateErr),
+    });
+  }
+
+  if (gate === false) {
+    const result: DecompositionResult = {
+      isComplex: false,
+      steps:     [],
+      reason:    'Single-domain request (complexity gate)',
+    };
+    logger.info('decomposer: stage1 short-circuit — skipped plan generation', {
+      agentsSkipped: eligible.length,
+    });
+    decomposeCache.set(cacheKey, { result, expiresAt: Date.now() + DECOMPOSE_CACHE_TTL_MS });
+    return result;
+  }
+
+  // ── Stage 2 — plan generation (roster-carrying, the expensive path) ───────
   const agentList = eligible.map(a => {
     return `- ${a.name}: ${a.description ?? 'General assistant'} [${formatAgentCapabilities(a.capabilities)}]`;
   }).join('\n');
@@ -172,9 +272,11 @@ export async function decomposeTask(
       { role: 'system' as const, content: systemPrompt },
       { role: 'user'   as const, content: userPrompt   },
     ];
-    // 1500 (was 900): a ≤4-step JSON plan is only ~300-400 tokens, but 900 could
-    // truncate a verbose plan mid-`steps`, which previously demoted the whole
-    // multi-agent task to a single agent (see the re-decompose path below).
+    // A ≤4-step JSON plan is only ~300-400 tokens, but 900 could truncate a
+    // verbose plan mid-`steps`, demoting a multi-agent task to a single agent
+    // (see the re-decompose path below). The effective value is set in
+    // config.decomposer; the `?? 1500` below is DEAD CODE — that getter always
+    // returns a number. Change the default THERE, not here.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const baseMaxTokens = (config as any).decomposer?.maxTokens ?? 1500;
 

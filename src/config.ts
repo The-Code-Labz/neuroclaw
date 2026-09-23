@@ -738,12 +738,23 @@ export const config = {
     return {
       // Model for task decomposition. Falls back to the main voidai model when unset.
       model:          process.env.DECOMPOSER_MODEL?.trim() || undefined,
-      // Token budget for the decomposition LLM call. Hard-coded 350 was too tight
-      // and caused JSON truncation. 900 provides reliable headroom.
-      // See specs/decomposer-json-truncation-fix.md Fix 1.
-      maxTokens:      parseInt(process.env.DECOMPOSER_MAX_TOKENS ?? '900', 10),
-      // Token budget for the second-chance yes/no complexity retry.
-      retryMaxTokens: parseInt(process.env.DECOMPOSER_RETRY_MAX_TOKENS ?? '32', 10),
+      // Token budget for the plan-generation (Stage 2) LLM call. History: 350 was
+      // too tight and caused JSON truncation; 900 still truncated verbose ≤4-step
+      // plans mid-`steps`, which demoted a genuine multi-agent task to a single
+      // agent. 1500 is the value decomposer.ts has documented as required.
+      maxTokens:      parseInt(process.env.DECOMPOSER_MAX_TOKENS ?? '1500', 10),
+      // Token budget for yes/no complexity answers (Stage 1 gate and the
+      // second-chance retry). MUST cover a hybrid-reasoning model's <think>
+      // preamble AND the answer. 32 was structurally unsatisfiable on MiniMax-M3
+      // (measured 2026-09-23: the preamble alone consumed the whole budget,
+      // finish=length, zero answer emitted — so the gate returned false for EVERY
+      // input). Observed completions 24–54 tokens once unconstrained.
+      //
+      // NOTE: this getter always returns a number, so a `?? fallback` at the call
+      // site is DEAD CODE — it can never fire. The effective default lives HERE.
+      // That is exactly how the 32 above survived a fix that only changed the
+      // call-site fallback.
+      retryMaxTokens: parseInt(process.env.DECOMPOSER_RETRY_MAX_TOKENS ?? '256', 10),
     };
   },
   get missionControl() {
