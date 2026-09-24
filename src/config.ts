@@ -213,7 +213,15 @@ export const config = {
       engines: {
         lite:     process.env.TOKEN_OPT_LITE_ENABLED     === 'true',
         headroom: process.env.TOKEN_OPT_HEADROOM_ENABLED === 'true',
-        // rtk reuses the existing global kill-switch in tokenOpt.toolCompression.
+        // rtk DEFAULTS ON (unlike lite/headroom) — it is the long-standing
+        // behaviour and the source of the ~81% tool-output reduction.
+        //
+        // NOTE: this is the *default a NULL agent inherits*, NOT the kill
+        // switch. The master kill switch is tokenOpt.toolCompression, which is
+        // checked first and unconditionally in resolveCompressionOptions().
+        // Previously rtk aliased the kill switch, which meant an explicit
+        // per-agent compress_rtk=1 could survive "compression disabled".
+        rtk:      process.env.TOKEN_OPT_RTK_ENABLED      !== 'false',
       },
       // Roll-up telemetry TTL. Buckets older than this many hours are pruned.
       telemetryTtlHours: Math.max(1, parseInt(process.env.TOKEN_OPT_TELEMETRY_TTL_HOURS ?? '168', 10)),
@@ -899,8 +907,14 @@ export const config = {
   //    kill switch + byte cap. Retrieval results are ALWAYS exempt regardless.
   get tokenOpt() {
     return {
-      // Compress noisy command/tool output before it re-enters model context.
-      // Default ON; flip TOKEN_OPT_TOOL_COMPRESSION=false to disable entirely.
+      // MASTER KILL SWITCH for tool-output compression.
+      // Default ON; TOKEN_OPT_TOOL_COMPRESSION=false disables ALL engines for
+      // ALL agents, unconditionally — it overrides explicit per-agent pins
+      // (compress_lite/headroom/rtk = 1). Checked first in
+      // resolveCompressionOptions() before any agent lookup.
+      //
+      // This is NOT the rtk default. To change what a NULL (inherit) agent
+      // gets for rtk, use TOKEN_OPT_RTK_ENABLED (see config.optimize.engines).
       toolCompression:  process.env.TOKEN_OPT_TOOL_COMPRESSION !== 'false',
       // Per-result byte cap (final backstop; head+tail preserved). Only strings
       // ABOVE this many bytes are ever touched; small results pass untouched.
@@ -911,6 +925,36 @@ export const config = {
       // Lines of context to protect on either side of an error/diagnostic line
       // (stack-trace continuation guard).
       keepVerbatimContext: parseInt(process.env.TOKEN_OPT_KEEP_VERBATIM_CONTEXT ?? '3', 10),
+    };
+  },
+  /**
+   * Local llama.cpp (`llama-server`) on the dedicated GPU box.
+   *
+   * SEPARATE FROM `ollama` ON PURPOSE. OLLAMA_BASE_URL points at Ollama CLOUD
+   * and carries the sub-agent coding tier (SUBAGENT_OLLAMA_MODEL). Repointing
+   * that at a local box would silently move every sub-agent onto consumer
+   * hardware. Keep the two independent so a local outage can't touch cloud
+   * routing.
+   */
+  get localLlm() {
+    return {
+      baseURL:   process.env.LOCAL_LLM_BASE_URL?.trim() || 'http://localhost:8080/v1',
+      // llama-server serves whatever GGUF it was launched with and ignores the
+      // model field, but the OpenAI SDK requires one and it shows up in logs.
+      model:     process.env.LOCAL_LLM_MODEL?.trim()    || 'local',
+      apiKey:    process.env.LOCAL_LLM_API_KEY?.trim()  || 'llamacpp',
+      // Prompt processing on a 12GB card with experts in RAM is measured in tens
+      // of seconds for a large prompt, not the ~2s a cloud call takes. The SDK
+      // default (600s) is too generous to fail fast and 30s is too tight to ever
+      // finish. 180s bounds a wedged box without guillotining honest work.
+      timeoutMs: parseInt(process.env.LOCAL_LLM_TIMEOUT_MS ?? '180000', 10),
+      // Low on purpose: a local box that failed once usually fails again the same
+      // way (OOM, model not loaded, grammar error). Escalating to cloud beats
+      // grinding retries against a box that is genuinely unwell.
+      retryMax:  parseInt(process.env.LOCAL_LLM_RETRY_MAX ?? '1', 10),
+      // Set false for a GGUF whose chat template has no tool support — the model
+      // then runs as a plain-completion worker instead of failing every turn.
+      toolsEnabled: process.env.LOCAL_LLM_TOOLS_ENABLED !== 'false',
     };
   },
   get ollama() {
@@ -1009,6 +1053,54 @@ export const config = {
       prompt:     process.env.VISION_PROMPT?.trim()
                   || 'Describe this image in detail, including text, objects, layout, and any notable visual elements. Be concise but complete — your description is the only context an LLM will see.',
       maxChars:   parseInt(process.env.VISION_MAX_DESCRIPTION_CHARS ?? '2000', 10),
+      // OCR triage — route text-heavy images to the text-safe describer and
+      // let everything else go to a cheap local VLM.
+      //
+      // DEFAULT IS 'shadow' ON PURPOSE. Thresholds below were tuned on 278
+      // images from this box, but 112 of those are AGENT AVATARS, which
+      // escalate at 83.8% and drag the blended rate to 53%. Real traffic
+      // (166 images) sits at 36.1% escalate / 63.9% local. That sample is
+      // still biased toward agent-generated renders with baked-in labels, so
+      // the numbers are directional, not settled. Shadow mode classifies and
+      // logs WITHOUT changing routing (and runs detached, so it costs zero
+      // added latency) — it exists to produce the real-traffic dataset that
+      // justifies flipping to 'route'.
+      triage: {
+        // off | shadow | route
+        mode:  (process.env.VISION_TRIAGE_MODE?.trim() || 'shadow').toLowerCase(),
+        // Stable runtime root. Deliberately NOT the .claude/skills copy: that
+        // path is gitignored and the venv originally lived in a session-scoped
+        // agent workspace, which a long-lived server process must never depend on.
+        root:  process.env.VISION_TRIAGE_ROOT?.trim() || '/opt/ocr-triage',
+        // Local VLM to route to in 'route' mode. Both must be set or routing
+        // is inert — there is no local VL endpoint wired as of 2026-09-23
+        // (the ollama gateway exposes no model listing and no VL model).
+        localProvider: process.env.VISION_TRIAGE_LOCAL_PROVIDER?.trim() || '',
+        localModel:    process.env.VISION_TRIAGE_LOCAL_MODEL?.trim()    || '',
+        // Any OpenAI-compatible endpoint (ollama /v1, vLLM, LM Studio, TGI).
+        // Kept generic so wiring a local VLM later is env-only, no code change.
+        localBaseUrl:  process.env.VISION_TRIAGE_LOCAL_BASE_URL?.trim()  || '',
+        localApiKey:   process.env.VISION_TRIAGE_LOCAL_API_KEY?.trim()   || '',
+        // Detection thresholds. Box count AND char count must both clear:
+        // confidence alone does NOT filter phantoms — single-glyph detections
+        // on pure illustrations were measured at 0.96, 0.97 and 0.99.
+        conf:     parseFloat(process.env.VISION_TRIAGE_CONF ?? '0.80'),
+        minBoxes: parseInt(process.env.VISION_TRIAGE_MIN_BOXES ?? '2', 10),
+        minChars: parseInt(process.env.VISION_TRIAGE_MIN_CHARS ?? '8', 10),
+        // onnxruntime session threads. 2 = 1.2x fan-out; the default -1 in
+        // RapidOCR's config.yaml means "all cores" and measured 5.0x.
+        threads:  parseInt(process.env.VISION_TRIAGE_THREADS ?? '2', 10),
+        // Hard ceiling on the python side. Cold start (interpreter + model
+        // load) is ~840 ms, warm inference ~1.1 s at 2 threads, so 8 s leaves
+        // generous headroom for a large image without ever wedging the path.
+        // Max simultaneous classify processes. Each peaks at ~403 MB RSS and
+        // holds `threads` onnxruntime threads, and describeImages() fans out
+        // with Promise.all — so this is the only thing standing between a
+        // 10-attachment message and 4 GB of concurrent python.
+        maxConcurrent:  parseInt(process.env.VISION_TRIAGE_MAX_CONCURRENT ?? '2', 10),
+        timeoutMs:      parseInt(process.env.VISION_TRIAGE_TIMEOUT_MS ?? '8000', 10),
+        fetchTimeoutMs: parseInt(process.env.VISION_TRIAGE_FETCH_TIMEOUT_MS ?? '5000', 10),
+      },
     };
   },
   get embeddings() {
@@ -1134,19 +1226,21 @@ export const config = {
       hermes: {
         ttsVoice: process.env.HERMES_TTS_VOICE?.trim() || 'default',
       },
-      // Chatterbox TTS — internal instance at chatterbox.internal.neurolearninglabs.com.
-      // No API key required for the internal deployment; CHATTERBOX_API_KEY is optional
-      // for setups that add bearer auth in front of the service.
-      // model_type: base | turbo | multilingual (default: base)
-      chatterbox: {
-        enabled:      (process.env.CHATTERBOX_ENABLED ?? 'true').toLowerCase() !== 'false',
-        baseURL:      process.env.CHATTERBOX_BASE_URL?.trim()       || 'https://chatterbox.internal.neurolearninglabs.com',
-        apiKey:       process.env.CHATTERBOX_API_KEY?.trim()        || '',
-        defaultVoice: process.env.CHATTERBOX_DEFAULT_VOICE?.trim()  || '',
-        modelType:    process.env.CHATTERBOX_MODEL_TYPE?.trim()     || 'base',
-        exaggeration: parseFloat(process.env.CHATTERBOX_EXAGGERATION ?? '0.5'),
-        cfgWeight:    parseFloat(process.env.CHATTERBOX_CFG_WEIGHT    ?? '0.5'),
+      // Piper TTS — self-hosted piper.http_server (Jazz). Replaced Chatterbox as
+      // the agent voice backend: pretrained VITS ONNX synthesises in ~55-88ms
+      // vs Chatterbox's real-time cloning (up to 120s), which is what makes a
+      // 70+ agent fleet viable without an ElevenLabs-scale GPU farm.
+      // No auth — reached over the NetBird mesh by IP.
+      piper: {
+        enabled:      (process.env.PIPER_ENABLED ?? 'true').toLowerCase() !== 'false',
+        baseURL:      process.env.PIPER_BASE_URL?.trim()       || 'http://100.89.249.230:8881',
+        defaultVoice: process.env.PIPER_DEFAULT_VOICE?.trim()  || '',
       },
+      // In-process TTS text normalization (markdown/emoji/symbol strip, romaji ->
+      // English interjections). ON by default: without it espeak literally says
+      // "tilde" for `~` and gives "ara ara" a doubled English ɹ. Set
+      // TTS_NORMALIZE_ENABLED=false to send raw text straight to the provider.
+      normalizeText: (process.env.TTS_NORMALIZE_ENABLED ?? 'true').toLowerCase() !== 'false',
       // Hard cap on uploaded audio (transcription) and on text length (TTS) to avoid runaway spend.
       maxFileMb:    parseInt(process.env.AUDIO_MAX_MB        ?? '25',   10),
       maxTtsChars:   parseInt(process.env.AUDIO_MAX_TTS_CHARS ?? '4000', 10),
@@ -1323,7 +1417,11 @@ export const config = {
     return {
       apiKey:       process.env.LITELLM_API_KEY?.trim()  || '',
       baseURL:      process.env.LITELLM_BASE_URL?.trim() || 'http://localhost:4000/v1',
-      model:        process.env.LITELLM_MODEL?.trim()    || 'gpt-4o',
+      // No hardcoded fallback on purpose — a stale default (previously 'gpt-4o',
+      // before that 'MiniMax-M2.7') silently pins every no-model-set litellm call
+      // to a model that may not exist on this key's registered list, producing a
+      // confusing 400. Empty means: the caller/agent must carry its own model.
+      model:        process.env.LITELLM_MODEL?.trim()    || '',
       enabled:      !!(process.env.LITELLM_API_KEY?.trim() || process.env.LITELLM_BASE_URL?.trim()),
       toolsEnabled:     process.env.LITELLM_TOOLS_ENABLED !== 'false',
       textToolsEnabled: process.env.LITELLM_TEXT_TOOLS_ENABLED === 'true',
