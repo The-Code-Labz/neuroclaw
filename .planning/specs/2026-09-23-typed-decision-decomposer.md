@@ -508,5 +508,72 @@ number behind a getter, and a line moved above another line.
 - `complexityGate` body never references `agentList`/`eligible`/`formatAgentCapabilities`
 - no `startsWith('yes')` predicate reappears ← C1 regression guard
 
-**Still open:** C3 (retire the compensating fallbacks — gated on telemetry per Q5) and the
-§6.8 `review-tier1` fail-open counter.
+---
+
+## 12. Telemetry prerequisite — SHIPPED `ab0dcc07`
+
+The §6.8 counter Q5 gates C3 on. Built **before** C3 because a soak cannot measure a counter
+that does not exist.
+
+**Delta 2 — the gate was unmeasurable, not just missing one counter.** `incrementMetric` was a
+private stub in `decomposer.ts`:
+
+```ts
+function incrementMetric(key: string) { logger.info('metric', { key, ts: Date.now() }); }
+```
+
+A log line. No aggregation, no read path — so "counters read ~0 across a real sample" was only
+checkable by grepping a rotating multi-hundred-MB log, and any other module wanting a counter
+had to reinvent the stub (the same local-copy drift C1 was introduced to end).
+
+Promoted to `src/system/metrics.ts`, mirrored into `analytics_events` — already persistent and
+indexed on **both** `event_type` and `created_at`, which is exactly the shape a
+"zero since `<ts>`" query needs, and it survives restarts. An in-memory counter would reset
+every deploy: useless for a gate measured in days.
+
+**Counter placement.** Instrumented inside `failOpen()` — the one choke point all five
+fail-open paths route through — so a future path is counted automatically rather than omitted
+by whoever adds it. `kind='disabled'` keeps *"review disabled"* (config, not a grading failure)
+out of `review.fail_open.tier1`; counting it would pin the gate above zero forever on a
+non-problem.
+
+**Hard invariant: `incrementMetric` never throws.** `logAnalytics` is an unguarded sqlite
+write. Letting it escape would convert a survivable review fail-open into an exception — the
+precise class of bug that left tier-1 rubber-stamping.
+
+**Delta 3 — `created_at` format drift (found by a failing test, not by reading code).** The
+column differs by database age: `datetime('now')` → `2026-09-24 14:26:30` here, but
+`strftime('%Y-%m-%dT%H:%M:%SZ','now')` → `2026-09-24T14:26:09Z` on a fresh migrate. A raw
+string comparison across the two returns **plausible-but-wrong** counts rather than erroring,
+because `'T'` (84) sorts above `' '` (32) — every ISO row reads as "later" than a space-format
+threshold on the same day. A gate reading "0 this week" off that would be fiction. Both sides
+now normalise through `datetime()`; the guard is source-level because the tempting
+"optimisation" (drop it to restore the index) silently reintroduces the bug.
+
+**Verified:** 16 live — both timestamp formats, never-throws against an unwritable DB, healthy
+review leaves the counter at 0 (§6.8), a forced grading failure increments it, the disabled
+path does not — plus 5 permanent guards, all shown failing on pristine `HEAD`. 25/25 C1+C2
+no-regression, tsc 0 errors.
+
+---
+
+## 13. C3 status — BLOCKED, clock not started
+
+C3 requires both counters at 0 for **≥ 1 full week including weekday peak** (§6.14, Q5).
+
+- Service last started **2026-09-23 11:50**; C1 landed **14:36**, C2 **15:22** — so **neither is
+  live**, and the `decomposer.stage1.*` counters have never emitted in production.
+- The `review.fail_open.tier1` counter did not exist until `ab0dcc07`.
+
+Elapsed qualifying soak: **0 days.** Building C3 now would delete a safety net using zero
+observations of the repair it compensates for — the exact failure §5/C3 exists to prevent.
+
+**The restart is what starts the clock.** After it, the gate becomes a real query:
+
+```sql
+SELECT event_type, COUNT(*) FROM analytics_events
+ WHERE event_type IN ('metric.decomposer.parse_failure.unrecoverable',
+                      'metric.review.fail_open.tier1')
+   AND datetime(created_at) >= datetime('now','-7 days')
+ GROUP BY event_type;   -- both absent/0 → C3 unblocked
+```
