@@ -6,9 +6,50 @@
 
 ---
 
-## 0. BINDING MANDATE (filled in after gate)
+## 0. BINDING MANDATE — A.S.A.G.I, 2026-09-23: APPROVE-WITH-CHANGES
 
-_pending_
+This section overrides the body where they disagree.
+
+- **M1 — D1 must acquire the checkout flock directly.** `gc.pid` alone is not
+  sufficient. D1 shall
+  `exec {FD}>>"$REPO_ROOT/.git/nc-checkout.lock"; flock -w N "$FD"` before its
+  `gc` call, serializing against concurrent agent commits via the system's one
+  concurrency primitive — **without** touching nc-git.sh dispatch,
+  `is_mutation`, or `has_hooks_disable`. (Git's own `refs/heads/main.lock`
+  already prevents low-level corruption; this is defence-in-depth against
+  wasted contention, and it is cheap.)
+
+- **M2 — D1 MUST call raw git directly, never through `nc-git.sh`.** If Q2 is
+  taken and `gc`/`pack-refs` join `is_mutation()`, D1's
+  `-c core.hooksPath=/dev/null gc` invocation would then be **refused** by
+  `has_hooks_disable` (nc-git.sh:488-495), which exists precisely to block
+  hooksPath-disabling mutations. D2/D4 documentation must state this explicitly
+  so a future reader does not "tidy" D1 onto the wrapper and silently break
+  maintenance.
+
+- **M3 — Q2 accepted with that scoping.** Add `gc`/`pack-refs` to
+  `is_mutation()` for audit fidelity on plain (non-hooksPath) wrapper calls
+  only. It does **not** unblock gc (see §2) and is not a prerequisite for D1.
+
+- **M4 — File the anchor-absent finding as its own tracked item** before this
+  spec closes. See `2026-09-23-anchor-absent-branch-delete-bypass.md`. It must
+  not be swallowed by §6's "separate track" scoping.
+
+- **M5 — Q3 ratified.** Weekly cadence stands (~18x margin against the measured
+  ~130-day regrowth).
+
+- **M6 — Evidence correction to §3.** `git push . :main` is currently also
+  refused by git's own `receive.denyDeleteCurrent`, so that table row is real
+  but **redundant** rather than uniquely load-bearing. The §3 conclusion is
+  sustained by `git update-ref -d refs/heads/main <sha>` alone, which is
+  unprotected. Do not cite the push row as the sole justification.
+
+**Gate-verified independently:** §2 confirmed exhaustively (`NC_GIT_UNSAFE=1`,
+`NC_GIT_LOCK_DISABLED=1`, and both stacked → all still refused at txn2); §3
+reproduced in a scratch repo with a byte-identical hook copy; §4's dual-state
+rejection confirmed real (after `NC_GIT_UNSAFE=1 pack-refs`, packed-refs **and**
+the loose ref both held `main`); §6 rating upheld; §8 interim action verified
+safe and still holding.
 
 ---
 
