@@ -5,12 +5,10 @@ import { logger } from '../utils/logger';
 import { extractYesNo } from '../utils/reasoning-strip';
 import { formatAgentCapabilities } from './agent-caps-format';
 import { getLangfuse, estimateTokens } from './langfuse';
-
-// ── Metric stub ────────────────────────────────────────────────────────────
-// Replace with Prometheus/StatsD counters in a follow-up when analytics are wired.
-function incrementMetric(key: string): void {
-  logger.info('metric', { key, ts: Date.now() });
-}
+// Was a private log-line stub here. Promoted to ./metrics so the counters below
+// are actually queryable (they gate removal of the fallbacks in this file) and so
+// other modules stop reinventing it. Same log line, plus a persistent row.
+import { incrementMetric } from './metrics';
 
 // ── Partial JSON recovery ──────────────────────────────────────────────────
 // See specs/decomposer-json-truncation-fix.md Fix 2.

@@ -18,6 +18,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
+import { incrementMetric } from './metrics';
 import {
   AggregateVerdict,
   ReviewerVerdict,
@@ -87,7 +88,28 @@ function aggregate(verdicts: ReviewerVerdict[]): AggregateVerdict {
   return { passed, verdicts, blocking, feedback };
 }
 
-function failOpen(reviewer: ReviewerVerdict['reviewer'], why: string): AggregateVerdict {
+/**
+ * Resolve a review as "passed" because it could not be graded.
+ *
+ * Instrumented HERE rather than at each of the five call sites: this is the one
+ * choke point every fail-open routes through, so a future fail-open path is
+ * counted automatically instead of being silently omitted by whoever adds it.
+ *
+ * `kind` separates a genuine grading failure from review simply being switched
+ * off. Both fail open, but only the former means the safety gate degraded — and
+ * the `review.fail_open.tier1` counter is a removal gate for the decomposer's
+ * compensating fallbacks, so counting a config state as a failure would pin that
+ * gate above zero forever and block it on a non-problem.
+ */
+function failOpen(
+  reviewer: ReviewerVerdict['reviewer'],
+  why: string,
+  kind: 'error' | 'disabled' = 'error',
+): AggregateVerdict {
+  incrementMetric(
+    kind === 'disabled' ? 'review.fail_open.disabled' : `review.fail_open.${reviewer}`,
+    { why, kind },
+  );
   return aggregate([passVerdict(reviewer, `${why} (fail-open)`)]);
 }
 
@@ -289,7 +311,8 @@ function assertGradable(obj: Record<string, unknown>, tier: 'tier1' | 'tier2'): 
  * AggregateVerdict. Never throws — every failure resolves fail-open.
  */
 export async function reviewInput(input: ReviewInput): Promise<AggregateVerdict> {
-  if (!config.review.enabled) return failOpen('tier1', 'review disabled');
+  // 'disabled' — config, not a grading failure. Kept out of the tier1 counter.
+  if (!config.review.enabled) return failOpen('tier1', 'review disabled', 'disabled');
 
   const gate  = preGate(input);
   const start = Date.now();
