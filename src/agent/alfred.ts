@@ -354,7 +354,7 @@ async function chatStreamOpenAI(
 
   const history = getOrCreateOpenAiHistory(sessionId, tiers.stable, agentId);
   const _agentRecordForCompaction = agentRecord;
-  await compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId);
+  await compactOpenAi(history, userMessage, agentId, _agentRecordForCompaction?.name, sessionId, _agentRecordForCompaction?.model);
   // Native multi-modal: when attachments are present, build a content array
   // with text + image_url blocks instead of a plain string. Saved-message
   // log still uses the text body (vision URLs aren't useful in transcripts).
@@ -710,9 +710,10 @@ async function compactOpenAi(
   agentId?: string,
   agentName?: string | null,
   sessionId?: string | null,
+  model?: string | null,
 ): Promise<void> {
   const turns = openAiHistoryToTurns(history);
-  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null });
+  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null, model: model ?? undefined });
   if (!plan) return;
   const safeTo = extendSpliceEndPastToolPair(history, plan.from, plan.to);
   history.splice(plan.from, safeTo - plan.from + 1, { role: 'system', content: plan.replacement.text });
@@ -750,9 +751,10 @@ async function compactAnthropic(
   agentId?: string,
   agentName?: string | null,
   sessionId?: string | null,
+  model?: string | null,
 ): Promise<void> {
   const turns = anthropicHistoryToTurns(history);
-  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null });
+  const plan  = await maybeCompactHistory({ history: turns, newUserText, agentId, agentName: agentName ?? null, sessionId: sessionId ?? null, model: model ?? undefined });
   if (!plan) return;
   const safeTo = extendAnthropicSpliceEnd(history, plan.from, plan.to);
   // Anthropic messages must alternate user/assistant. Splice in as a user message
@@ -808,7 +810,7 @@ async function chatStreamClaudeCli(
   });
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model);
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
@@ -1106,7 +1108,7 @@ async function chatStreamCodexCli(
     : streamCodexCliChat;
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model);
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
@@ -1246,7 +1248,7 @@ async function chatStreamOpencodeCli(
   });
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model);
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
@@ -1364,7 +1366,7 @@ async function chatStreamAntigravityCli(
   });
   const history = getOrCreateAnthropicHistory(sessionId, agentId);
   const agentRecord = agentId ? getAgentById(agentId) : undefined;
-  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId);
+  await compactAnthropic(history, userMessage, agentId, agentRecord?.name, sessionId, agentRecord?.model);
   if (!suppressUserMessage) {
     saveMessage(sessionId, 'user', userMessage);
     logAnalytics('message_sent', { role: 'user', length: userMessage.length }, sessionId);
