@@ -59,6 +59,7 @@ import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../sy
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults, type TaskStep } from '../system/decomposer';
 import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
+import { checkToolCallDrift } from '../system/tool-drift-sniffer';
 import { dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
@@ -520,6 +521,27 @@ function finalizeBackboneTurn(opts: {
   cachedInputTokens?: number;
   suppressUserMessage?: boolean;
 }): void {
+  // Tool-call drift. The model wrote a tool-call-SHAPED string into `content`
+  // instead of emitting a structured call: HTTP 200, zero tool_calls, nothing
+  // errors, and the prose ships to the user as if it were an answer. Invisible
+  // by construction — which is exactly why the check lives HERE, at the single
+  // turn-finalization choke point both backbone call sites pass through, rather
+  // than depending on each caller to remember it.
+  //
+  // Detection + telemetry only. Escalation is deliberately NOT done here: this
+  // runs after the text has already streamed to the user, and there is nothing
+  // to escalate TO until the hybrid router lands a cloud fallback. Making the
+  // failure visible is the whole win for now.
+  try {
+    checkToolCallDrift(opts.assistantText, opts.toolCalls, {
+      agentId:   opts.agentId ?? null,
+      sessionId: opts.sessionId,
+      runId:     opts.activeRunId,
+      provider:  opts.providerKey,
+      model:     opts.model,
+    });
+  } catch { /* a detector must never break the turn it is watching */ }
+
   logSpend({
     provider:      opts.providerKey,
     model_id:      opts.model,
