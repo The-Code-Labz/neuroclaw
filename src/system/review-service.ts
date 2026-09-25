@@ -19,6 +19,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logHive } from './hive-mind';
 import { incrementMetric } from './metrics';
+import { hasReasoningMarkers } from '../utils/reasoning-strip';
 import {
   AggregateVerdict,
   ReviewerVerdict,
@@ -105,11 +106,28 @@ function failOpen(
   reviewer: ReviewerVerdict['reviewer'],
   why: string,
   kind: 'error' | 'disabled' = 'error',
+  err?: unknown,
 ): AggregateVerdict {
+  const diag = err instanceof UngradableError ? err.diag : undefined;
+  // NOTE: the `review.fail_open.<tier>` KEY is deliberately unchanged — it is the
+  // removal gate for the decomposer's compensating fallbacks. Diagnosis is added
+  // as row DATA so the gate query keeps working while the rows become readable.
   incrementMetric(
     kind === 'disabled' ? 'review.fail_open.disabled' : `review.fail_open.${reviewer}`,
-    { why, kind },
+    {
+      why,
+      kind,
+      ...(err ? { error: (err as Error)?.message ?? String(err) } : {}),
+      ...(diag ? { cause: diag.cause, reasoningLeak: diag.reasoningLeak, snippet: diag.snippet } : {}),
+    },
   );
+  // Reasoning markers reaching a reviewer payload mean the CENTRAL strip has a
+  // residual gap — a bug in our pipeline rather than model non-compliance. It
+  // gets its own key so "is the strip still leaking?" is one query instead of
+  // eyeballing snippets across a week of rows.
+  if (diag?.reasoningLeak) {
+    incrementMetric(`review.reasoning_leak.${reviewer}`, { cause: diag.cause, snippet: diag.snippet });
+  }
   return aggregate([passVerdict(reviewer, `${why} (fail-open)`)]);
 }
 
@@ -201,8 +219,7 @@ async function runTier1(input: ReviewInput): Promise<{ escalate: boolean; verdic
   );
 
   const raw = resp.choices[0]?.message?.content ?? '';
-  const obj = safeParse(raw);
-  assertGradable(obj, 'tier1');
+  const obj = gradable(raw, 'tier1');
   const verdict: ReviewerVerdict = {
     reviewer: 'tier1',
     passed:   obj.passed === true,
@@ -262,8 +279,7 @@ async function runTier2(input: ReviewInput): Promise<ReviewerVerdict> {
       );
       raw = resp.choices[0]?.message?.content ?? '';
     }
-    const obj = safeParse(raw);
-    assertGradable(obj, 'tier2');
+    const obj = gradable(raw, 'tier2');
     return {
       reviewer: 'tier2',
       passed:   obj.passed === true,
@@ -276,34 +292,115 @@ async function runTier2(input: ReviewInput): Promise<ReviewerVerdict> {
   }
 }
 
-function safeParse(raw: string): Record<string, unknown> {
-  let s = raw.trim();
-  if (s.startsWith('```')) {
-    s = s.replace(/^```[a-z]*\n?/i, '').replace(/```$/, '').trim();
-  }
-  try {
-    const v = JSON.parse(s);
-    return (v && typeof v === 'object') ? v as Record<string, unknown> : {};
-  } catch {
-    return {};
+/** Max chars of reviewer output retained for diagnosis. See snippetOf(). */
+const SNIPPET_MAX = 200;
+
+/**
+ * A short, whitespace-collapsed head of the reviewer's raw output.
+ *
+ * Deliberately SHORT. The diagnostic signatures we need all live at the very
+ * front — a `<think>` preamble, a "Here is the review:" lead-in, an HTML error
+ * page, a truncation cliff. 200 chars is enough to tell those apart and small
+ * enough that a reviewer quoting the diff under review cannot spill a
+ * meaningful amount of that diff into the analytics table.
+ */
+function snippetOf(raw: string): string {
+  const s = raw.replace(/\s+/g, ' ').trim();
+  return s.length > SNIPPET_MAX ? `${s.slice(0, SNIPPET_MAX)}…` : s;
+}
+
+type UngradableCause = 'empty' | 'unparseable' | 'not_object' | 'missing_field';
+
+type ParseOutcome =
+  | { ok: true;  obj: Record<string, unknown> }
+  | { ok: false; cause: Exclude<UngradableCause, 'missing_field'>; snippet: string };
+
+/**
+ * Carries WHY a response could not be graded, not just THAT it couldn't.
+ *
+ * The diagnosis has to survive as far as failOpen(), because that is the only
+ * place a fail-open becomes a persistent row. The catch sites previously called
+ * `failOpen('tier1', 'tier1 error')` with a CONSTANT string, so the real reason
+ * reached logger.warn and nothing else — a soak week produced a count with no
+ * attached cause.
+ */
+export class UngradableError extends Error {
+  readonly diag: {
+    tier: 'tier1' | 'tier2';
+    cause: UngradableCause;
+    /** Reasoning markers survived into the reviewer payload — see gradable(). */
+    reasoningLeak: boolean;
+    snippet: string;
+  };
+  constructor(diag: UngradableError['diag']) {
+    super(`${diag.tier}: ungradable response (${diag.cause}` +
+          `${diag.reasoningLeak ? ', reasoning-leak' : ''}) — treating as fail-open`);
+    this.name = 'UngradableError';
+    this.diag = diag;
   }
 }
 
-/**
- * Guard against silently failing CLOSED on an ungradable reviewer response.
- *
- * safeParse() returns {} for unparseable/non-JSON output, which made
- * `obj.passed === true` evaluate false — producing a FAILING verdict with zero
- * issues (the "### tier1 (none)" signature). Repeated identically, that trips
- * the self-heal storm breaker and parks an otherwise-fine task at `blocked`
- * permanently. This module's contract is fail-OPEN on every failure; a bad
- * parse is a failure to grade, not a failing grade. Throwing here routes into
- * the existing catch → failOpen() paths in reviewInput().
- */
-function assertGradable(obj: Record<string, unknown>, tier: 'tier1' | 'tier2'): void {
-  if (typeof obj.passed !== 'boolean') {
-    throw new Error(`${tier}: ungradable response (no boolean "passed" field) — treating as fail-open`);
+function parseVerdict(raw: string): ParseOutcome {
+  let s = raw.trim();
+  if (!s) return { ok: false, cause: 'empty', snippet: '' };
+  if (s.startsWith('```')) {
+    s = s.replace(/^```[a-z]*\n?/i, '').replace(/```$/, '').trim();
   }
+  let v: unknown;
+  try {
+    v = JSON.parse(s);
+  } catch {
+    return { ok: false, cause: 'unparseable', snippet: snippetOf(raw) };
+  }
+  // Arrays are typeof 'object'. The previous check let one through as a verdict,
+  // where it then failed the `passed` test and was misattributed to the model
+  // omitting a field rather than returning the wrong shape entirely.
+  if (!v || typeof v !== 'object' || Array.isArray(v)) {
+    return { ok: false, cause: 'not_object', snippet: snippetOf(raw) };
+  }
+  return { ok: true, obj: v as Record<string, unknown> };
+}
+
+/**
+ * Parse + grade-ability guard. Throws UngradableError, which routes into the
+ * existing catch → failOpen() paths in reviewInput().
+ *
+ * WHY FAIL-OPEN AT ALL: an unparseable response made `obj.passed === true`
+ * evaluate false — producing a FAILING verdict with zero issues (the
+ * "### tier1 (none)" signature). Repeated identically, that trips the self-heal
+ * storm breaker and parks an otherwise-fine task at `blocked` permanently. A bad
+ * parse is a failure to grade, not a failing grade.
+ *
+ * WHY THE CAUSES ARE SPLIT: `unparseable` and `missing_field` previously
+ * collapsed into one `{}` return and therefore one indistinguishable error
+ * string. They are opposite problems with opposite fixes:
+ *
+ *   • unparseable / not_object — the text never became JSON. If reasoning
+ *     markers are present, that is a RESIDUAL GAP IN THE CENTRAL <think> STRIP,
+ *     i.e. a bug in our own pipeline.
+ *   • missing_field — the JSON was fine; the model simply did not answer the
+ *     schema. Ordinary non-compliance, fixed by prompting, not plumbing.
+ *
+ * Without the split you learn how OFTEN the safety gate degraded but never WHY —
+ * the exact position that let tier-1 rubber-stamp unnoticed for weeks.
+ */
+export function gradable(raw: string, tier: 'tier1' | 'tier2'): Record<string, unknown> {
+  // Computed from the RAW payload, not the parsed object: the failure mode we
+  // are hunting is a preamble sitting in FRONT of the JSON, which is exactly
+  // what stops it parsing.
+  const reasoningLeak = hasReasoningMarkers(raw);
+  const outcome = parseVerdict(raw);
+  if (!outcome.ok) {
+    throw new UngradableError({ tier, cause: outcome.cause, reasoningLeak, snippet: outcome.snippet });
+  }
+  if (typeof outcome.obj.passed !== 'boolean') {
+    // Snippet of the PARSED object here — the useful signal is which fields it
+    // did return, not the raw text (which by definition parsed fine).
+    throw new UngradableError({
+      tier, cause: 'missing_field', reasoningLeak, snippet: snippetOf(JSON.stringify(outcome.obj)),
+    });
+  }
+  return outcome.obj;
 }
 
 /**
@@ -343,7 +440,7 @@ export async function reviewInput(input: ReviewInput): Promise<AggregateVerdict>
             undefined, { reason: gate.reason, error: (err as Error).message, severity: 'high' }, input.runId);
         }
         logger.warn('review: tier2 failed (fail-open)', { reason: gate.reason, error: (err as Error).message });
-        return failOpen('tier2', `tier2 error: ${gate.reason}`);
+        return failOpen('tier2', `tier2 error: ${gate.reason}`, 'error', err);
       }
     } else {
       // tier1, possibly escalating to tier2.
@@ -352,7 +449,7 @@ export async function reviewInput(input: ReviewInput): Promise<AggregateVerdict>
         t1 = await runTier1(input);
       } catch (err) {
         logger.warn('review: tier1 failed (fail-open)', { error: (err as Error).message });
-        return failOpen('tier1', 'tier1 error');
+        return failOpen('tier1', 'tier1 error', 'error', err);
       }
       if (t1.escalate) {
         try {
@@ -360,7 +457,7 @@ export async function reviewInput(input: ReviewInput): Promise<AggregateVerdict>
           usedTier2 = true;
         } catch (err) {
           logger.warn('review: tier2 (escalated) failed (fail-open)', { error: (err as Error).message });
-          return failOpen('tier2', 'tier2 escalated error');
+          return failOpen('tier2', 'tier2 escalated error', 'error', err);
         }
       } else {
         verdict = t1.verdict;
@@ -376,6 +473,6 @@ export async function reviewInput(input: ReviewInput): Promise<AggregateVerdict>
     return result;
   } catch (err) {
     logger.warn('review: unexpected error (fail-open)', { error: (err as Error).message });
-    return failOpen('tier1', 'unexpected error');
+    return failOpen('tier1', 'unexpected error', 'error', err);
   }
 }
