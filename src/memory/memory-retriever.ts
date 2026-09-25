@@ -1,11 +1,11 @@
 import { touchMemoryAccess, type MemoryIndexRow } from './memory-service';
 import { getMemoryStore } from './memory-store';
 import { embedText } from './embeddings';
-import { rankScore } from './memory-scorer';
+import { rankScore, clamp01 } from './memory-scorer';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-export type RetrievalSource = 'sqlite';
+export type RetrievalSource = 'sqlite' | 'supabase';
 
 export interface RetrievalHit {
   source:   RetrievalSource;
@@ -38,11 +38,17 @@ export interface CategorizedRetrieval {
 
 // ── Source: the active MemoryStore (sqlite or supabase) ──────────────────────
 
-function rowToHit(r: MemoryIndexRow & { similarity?: number }, scoreOverride?: number): RetrievalHit {
+function rowToHit(
+  r: MemoryIndexRow & { similarity?: number },
+  source: RetrievalSource,
+  scoreOverride?: number,
+): RetrievalHit {
   // Strip the raw embedding vector if present — cosine was already computed.
   const { embedding: _emb, ...safeRow } = r as MemoryIndexRow & { embedding?: unknown };
   return {
-    source:    'sqlite',
+    // D5 — was hardcoded 'sqlite' regardless of the active backend, which
+    // mislabelled every Supabase result and actively obstructed diagnosis.
+    source,
     type:      r.type,
     title:     r.title,
     summary:   r.summary ?? '',
@@ -50,7 +56,7 @@ function rowToHit(r: MemoryIndexRow & { similarity?: number }, scoreOverride?: n
       salience:      r.salience,
       importance:    r.importance,
       created_at:    r.created_at,
-      last_accessed: r.last_accessed,
+      type:          r.type,
     }),
     agent_id:   r.agent_id,
     memory_id:  r.id,
@@ -65,23 +71,51 @@ function rowToHit(r: MemoryIndexRow & { similarity?: number }, scoreOverride?: n
  *   2. Lexical pass — `store.searchMemoryIndex` (FTS) adds exact/legacy hits.
  * Merged + de-duplicated by memory id, sorted by composite score.
  */
-async function searchStore(query: string, limit: number): Promise<RetrievalHit[]> {
+// D3 — soft affinity, NOT a hard filter. A hard agent filter would regress
+// deliberately-shared knowledge: the system explicitly tells agents to "prefer
+// reusing existing procedures over re-deriving them" (memory-tools.ts), and
+// procedures/preferences are frequently agent-agnostic. Hard-filtering would
+// trade one regression for another. A bounded multiplicative boost lets a
+// same-agent memory outrank an equally-similar foreign one without making
+// cross-agent recall impossible.
+export const AGENT_AFFINITY_BOOST   = 0.15;
+export const SESSION_AFFINITY_BOOST = 0.10;
+
+export function affinityMultiplier(
+  row: { agent_id: string | null; session_id: string | null },
+  opts?: { agentId?: string | null; sessionId?: string | null },
+): number {
+  let m = 1;
+  if (opts?.agentId   && row.agent_id   === opts.agentId)   m += AGENT_AFFINITY_BOOST;
+  if (opts?.sessionId && row.session_id === opts.sessionId) m += SESSION_AFFINITY_BOOST;
+  return m;
+}
+
+async function searchStore(
+  query: string,
+  limit: number,
+  opts?: { agentId?: string | null; sessionId?: string | null },
+): Promise<RetrievalHit[]> {
   const store = await getMemoryStore();
+  const { config } = await import('../config');
+  const source: RetrievalSource = config.memory.backend === 'supabase' ? 'supabase' : 'sqlite';
   const merged = new Map<string, RetrievalHit>();
 
   const queryEmb = await embedText(query);
   if (queryEmb) {
     const hits = await store.matchByVector(Array.from(queryEmb.vector), limit);
     for (const row of hits) {
-      const baseline = rankScore({ salience: row.salience, importance: row.importance, created_at: row.created_at, last_accessed: row.last_accessed });
-      const blended  = 0.6 * row.similarity + 0.4 * baseline;
-      merged.set(row.id, rowToHit(row, blended));
+      const baseline = rankScore({ salience: row.salience, importance: row.importance, created_at: row.created_at, type: row.type });
+      const blended  = clamp01((0.6 * row.similarity + 0.4 * baseline) * affinityMultiplier(row, opts));
+      merged.set(row.id, rowToHit(row, source, blended));
     }
   }
 
   const lexical = await store.searchMemoryIndex(query, limit);
   for (const r of lexical) {
-    if (!merged.has(r.id)) merged.set(r.id, rowToHit(r));
+    if (merged.has(r.id)) continue;
+    const base = rankScore({ salience: r.salience, importance: r.importance, created_at: r.created_at, type: r.type });
+    merged.set(r.id, rowToHit(r, source, clamp01(base * affinityMultiplier(r, opts))));
   }
 
   return Array.from(merged.values()).sort((a, b) => b.score - a.score).slice(0, limit);
@@ -91,10 +125,11 @@ async function searchStore(query: string, limit: number): Promise<RetrievalHit[]
 
 export async function retrieve(opts: RetrieveOptions): Promise<CategorizedRetrieval> {
   const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
-  const ranked = await searchStore(opts.query, limit);
+  const ranked = await searchStore(opts.query, limit, { agentId: opts.agentId, sessionId: opts.sessionId });
 
-  // Bump salience for the hits we're returning — fire-and-forget so a
-  // (possibly networked) write never blocks recall.
+  // M5 — bumps `last_accessed`, NOT salience (the old comment was wrong). Post-D2
+  // this is an inert usage statistic: `last_accessed` no longer feeds the decay
+  // anchor, so touching a row can no longer make it immortal. Retained as a stat.
   for (const hit of ranked) {
     if (hit.memory_id) void touchMemoryAccess(hit.memory_id).catch(() => { /* best-effort */ });
   }
