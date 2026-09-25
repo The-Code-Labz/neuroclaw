@@ -8,6 +8,7 @@ import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 import { getClient } from './openai-client';
 import { getOllamaClient } from './ollama-client';
+import { getLocalLlmClient } from './local-llm-client';
 import { getOpenRouterClient } from './openrouter-client';
 import { getHermesProxyClient } from './hermes-proxy-client';
 import { getKimiApiClient } from './kimi-api-client';
@@ -58,7 +59,8 @@ import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults, type TaskStep } from '../system/decomposer';
-import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
+import { buildOpenAiTools, buildRetrievedOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
+import { toolRetrievalEnabled } from '../system/tool-retrieval';
 import { dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
@@ -162,6 +164,14 @@ function resolveProviderClient(provider: string | null | undefined): ProviderCli
       return { client: getOpenRouterClient(), key: 'openrouter', label: 'OpenRouter', defaultModel: config.openrouter.model };
     case 'ollama':
       return { client: getOllamaClient(),     key: 'ollama',     label: 'Ollama',     defaultModel: config.ollama.model };
+    // Local llama.cpp on the dedicated GPU box. Distinct from 'ollama' because
+    // they are different runtimes with different failure shapes (llama-server
+    // ignores the model field and needs a 180s prefill budget / retryMax=1).
+    // The old rationale — "OLLAMA_BASE_URL points at Ollama Cloud and carries
+    // the sub-agent coding tier" — expired 2026-09-25: that host is dead and
+    // the sub-agent tier is kimi/minimax/hermes. See config.localLlm docblock.
+    case 'localllm':
+      return { client: getLocalLlmClient(),   key: 'localllm',   label: 'Local (llama.cpp)', defaultModel: config.localLlm.model };
     case 'hermes':
       return { client: getHermesProxyClient(), key: 'hermes', label: 'Hermes/Grok', defaultModel: config.hermes.model };
     case 'kimi-api':
@@ -334,7 +344,15 @@ async function chatStreamOpenAI(
   const toolCtx: ToolContext = { agentId, sessionId, onMeta, runId: activeRunId };
   // Only core tools + meta-tools (search_tools/call_tool) are sent upfront.
   // Non-core tools are reachable via search_tools + call_tool.
-  const tools = (agentRecord && agentRecord.status === 'active') ? buildOpenAiTools(toolCtx) : [];
+  // Tool payload. With TOOL_RETRIEVAL_ENABLED the schema set is narrowed to the
+  // tools relevant to THIS request (~39 -> ~5, ~9.4k -> ~1.2k tokens); meta-tools
+  // still ship, so a retrieval miss costs one extra turn, not a failed task.
+  // Flag off / any failure => identical to buildOpenAiTools(), i.e. full core set.
+  const tools = (agentRecord && agentRecord.status === 'active')
+    ? (toolRetrievalEnabled()
+        ? await buildRetrievedOpenAiTools(toolCtx, userMessage)
+        : buildOpenAiTools(toolCtx))
+    : [];
 
   // ── P0.2: three-tier prompt build ───────────────────────────────────────────
   // Stable prefix (cacheable) + per-turn context + raw user volatile. The

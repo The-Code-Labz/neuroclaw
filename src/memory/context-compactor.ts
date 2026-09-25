@@ -353,6 +353,22 @@ function estimateRangeTokens(slice: HistoryTurn[]): number {
   return estimateHistoryTokens(slice);
 }
 
+// INSTRUCTION PLACEMENT — measured, do not move back into `role: 'system'`.
+// A 5-needle recall benchmark over a real 15.9k-token transcript (2026-09-25):
+//   gemini-3.1-flash-lite  system -> 3.33/5 [4,4,2]   instruction-last -> 4.00/5 [4,4,4]
+//   gemini-2.5-flash-lite  system -> 2.00/5 [2,2,2]   instruction-last -> 3.00/5 [3,3,3]
+//   gemma-3-4b             system -> 1.00/5 (+fabricated content)  instruction-last -> 4.00/5
+// With a long transcript the system-role instruction gets buried and recency wins.
+// Gemma has no native system role at all, which is why it degrades to answering
+// the last user turn instead of summarising. Keeping the instruction in the
+// recency position is model-agnostic and removed the run-to-run variance.
+const SUMMARIZE_INSTRUCTION =
+  'You are compressing the conversation above so an agent can keep working with reduced context. ' +
+  'Output a tight Markdown summary that preserves: open questions, unresolved decisions, established preferences, ' +
+  'concrete commitments / TODOs, and any constraints or rules the user stated. Skip greetings, repetition, and resolved chitchat. ' +
+  'Use short bulleted sections. Aim for 400-800 words. Do not invent — every claim must trace to the transcript above. ' +
+  'Do NOT answer the last question in the transcript; summarise the whole thing.';
+
 async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
   const transcript = turns
     .map(t => `[${t.role}] ${t.text}`)
@@ -367,14 +383,9 @@ async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
       temperature: 0.2,
       messages: [
         {
-          role: 'system',
-          content:
-            'You are compressing a long conversation so an agent can keep working with reduced context. ' +
-            'Output a tight Markdown summary that preserves: open questions, unresolved decisions, established preferences, ' +
-            'concrete commitments / TODOs, and any constraints or rules the user stated. Skip greetings, repetition, and resolved chitchat. ' +
-            'Use short bulleted sections. Aim for 400-800 words. Do not invent.',
+          role: 'user',
+          content: `[TRANSCRIPT]\n${transcript}\n\n[END TRANSCRIPT]\n\n${SUMMARIZE_INSTRUCTION}`,
         },
-        { role: 'user', content: transcript },
       ],
     }, { preferGemini: true, openrouterModel: config.background.geminiModel, label: 'compactor:summarize' });
     return resp.choices[0]?.message?.content?.trim() ?? '';
@@ -425,9 +436,11 @@ async function extractWorkingState(history: HistoryTurn[], keep: number): Promis
       temperature: 0,
       messages: [
         {
-          role: 'system',
+          // Instruction last — same measured reason as SUMMARIZE_INSTRUCTION above.
+          role: 'user',
           content:
-            'You are extracting the active working state from a conversation so an agent can ' +
+            `[TRANSCRIPT]\n${transcript}\n\n[END TRANSCRIPT]\n\n` +
+            'Extract the active working state from the conversation above so an agent can ' +
             'resume without losing its place. Output ONLY this block (no prose, no explanation):\n\n' +
             'Task: <what the agent is currently working on — one sentence>\n' +
             'Last completed: <most recent step finished — one sentence, or "none">\n' +
@@ -435,7 +448,6 @@ async function extractWorkingState(history: HistoryTurn[], keep: number): Promis
             'Blockers: <anything blocking progress, or "none">\n\n' +
             'If there is no active task in progress, output exactly: NO_ACTIVE_TASK',
         },
-        { role: 'user', content: transcript },
       ],
     }, { preferGemini: true, openrouterModel: config.background.geminiModel, label: 'compactor:working-state' });
     const raw = resp.choices[0]?.message?.content?.trim() ?? '';
