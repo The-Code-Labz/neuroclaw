@@ -448,6 +448,8 @@ async function chatStreamOpenAI(
           userMessage,
           assistantText: result.text,
           toolCalls:     result.toolCalls,
+          sentToolCount: result.sentToolCount,
+          sentToolNames: result.sentToolNames,
           inputTokens:   result.usage?.inputTokens  ?? estInput,
           outputTokens:  result.usage?.outputTokens ?? estimateTokens(result.text),
           cachedInputTokens: result.usage?.cachedInputTokens,
@@ -520,6 +522,10 @@ function finalizeBackboneTurn(opts: {
   outputTokens: number;
   cachedInputTokens?: number;
   suppressUserMessage?: boolean;
+  // Tool payload actually sent — lets the drift sniffer require a candidate
+  // call's `name` to be a real tool, and records the count that provoked a hit.
+  sentToolCount?: number;
+  sentToolNames?: string[];
 }): void {
   // Tool-call drift. The model wrote a tool-call-SHAPED string into `content`
   // instead of emitting a structured call: HTTP 200, zero tool_calls, nothing
@@ -539,6 +545,8 @@ function finalizeBackboneTurn(opts: {
       runId:     opts.activeRunId,
       provider:  opts.providerKey,
       model:     opts.model,
+      toolCount: opts.sentToolCount,
+      toolNames: opts.sentToolNames,
     });
   } catch { /* a detector must never break the turn it is watching */ }
 
@@ -1720,6 +1728,8 @@ async function chatStreamPlainOpenAI(
     userMessage,
     assistantText:     text,
     toolCalls:         winResult.toolCalls,
+    sentToolCount:     winResult.sentToolCount,
+    sentToolNames:     winResult.sentToolNames,
     inputTokens:       winResult.usage?.inputTokens  ?? estInput,
     outputTokens:      winResult.usage?.outputTokens ?? estimateTokens(text),
     cachedInputTokens: winResult.usage?.cachedInputTokens,

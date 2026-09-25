@@ -63,6 +63,14 @@ export interface RunBackboneResult {
   ok:        boolean;
   error?:    string;
   toolCalls: number;
+  // The tool payload actually sent this turn. Surfaced so the drift sniffer can
+  // (a) require a candidate call's `name` to be a REAL tool — which removes an
+  // entire class of false positive where an agent quotes call-shaped JSON in
+  // prose — and (b) correlate a drift hit with the tool count that provoked it,
+  // which is the sniffer's own stated diagnostic and was previously undefined
+  // on every call.
+  sentToolCount?: number;
+  sentToolNames?: string[];
   // Real token usage from the SDK run (stream_options.include_usage). Absent if
   // the provider didn't report usage — callers fall back to estimates.
   // cachedInputTokens: provider-reported prompt-cache hits (WS1 metric) —
@@ -100,6 +108,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // many tools were on the wire to decide whether a bare "Invalid request
   // parameters" 400 is plausibly the same overflow class as the named error.
   let sentToolCount = 0;
+  let sentToolNames: string[] = [];
   // Work tool calls = toolCalls MINUS delivery-only tools (`respond`). Used to
   // decide whether the turn actually DID anything, for phantom-call enforcement.
   let workToolCalls = 0;
@@ -266,7 +275,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     }
     await opts.onChunk(note);
     await bridgeBackendEvent({ kind: 'done' }, sink);
-    return { text: acc + note, ok: true, toolCalls };
+    return { text: acc + note, ok: true, toolCalls, sentToolCount, sentToolNames };
   };
   // Routing breadcrumb: makes it obvious in the logs when a turn runs on the
   // Agents SDK backbone (vs the legacy chatStreamOpenAI loop).
@@ -288,6 +297,8 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
       tools = tools.slice(0, toolCap);
     }
     sentToolCount = tools.length;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    sentToolNames = tools.map((t: any) => t?.name).filter((n: unknown): n is string => typeof n === 'string');
     const agent = new Agent({
       name:         opts.agentName || 'agent',
       instructions: opts.systemPrompt,
@@ -492,7 +503,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         reportProviderFailure(opts.providerKey, { reason: 'server_error', httpStatus: null, retryable: true, shouldCompress: false, shouldFallback: true, message: final.trim().slice(0, 300) });
       }
       await bridgeBackendEvent({ kind: 'error', message: final.trim().slice(0, 300), retryable: true }, sink);
-      return { text: final, ok: false, error: final.trim().slice(0, 300), toolCalls };
+      return { text: final, ok: false, error: final.trim().slice(0, 300), toolCalls, sentToolCount, sentToolNames };
     }
     if (opts.providerKey) reportProviderSuccess(opts.providerKey);
     // Real token usage from the SDK run state (populated by stream_options.include_usage).
@@ -529,7 +540,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
       : undefined;
     await bridgeBackendEvent({ kind: 'done' }, sink);
     logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls, usage });
-    return { text: final, ok: true, toolCalls, usage };
+    return { text: final, ok: true, toolCalls, usage, sentToolCount, sentToolNames };
   } catch (err) {
     clearIdle();
     clearAbsolute();
@@ -549,7 +560,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         `Reply to have me continue from here.`;
       await opts.onChunk(note);
       await bridgeBackendEvent({ kind: 'done' }, sink);
-      return { text: acc + note, ok: true, toolCalls };
+      return { text: acc + note, ok: true, toolCalls, sentToolCount, sentToolNames };
     }
     // Content-moderation refusal (xAI/hermes bare 403 "I can't help with that
     // request." — see provider-error.ts REFUSAL_ON_AUTH_RE). Classification
