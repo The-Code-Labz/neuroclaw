@@ -21,6 +21,24 @@
  * llama.cpp with --jinja grammar-constrains the sampler and should make this
  * mechanically impossible. This exists because "should" is not "does", and the
  * cost of being wrong is silent corruption. Keep it on even when confident.
+ *
+ * KNOWN RESIDUAL FALSE POSITIVES
+ * ------------------------------
+ * Until 2026-09-24 this module had ZERO call sites, so its false positives were
+ * free. Wiring it into finalizeBackboneTurn makes them real, so they are stated
+ * rather than discovered later:
+ *
+ * An assistant reply that quotes genuinely call-shaped JSON while making no call
+ * still flags — e.g. an MCP server config block (`"name": "blender"` alongside
+ * `"parameters": {...}`), or a tool-RESULT summarised back to the user. These
+ * are structurally indistinguishable from a real call without knowing the live
+ * tool names, which this module deliberately does not depend on.
+ *
+ * Impact is bounded: it is a WARN + one hive row, escalation is opt-in, and the
+ * check only runs when toolCallCount === 0. If these become noisy, the right fix
+ * is to pass the request's tool names in via DriftContext and require the `name`
+ * value to be one of them — NOT to loosen the patterns, which is how the
+ * falcon-h1-3b reversed-key miss survived undetected in the first place.
  */
 
 import { logger } from '../utils/logger';
@@ -44,11 +62,18 @@ const DRIFT_PATTERNS: Array<{ id: string; re: RegExp }> = [
   // exactly as hard as one that does not, so both orders are matched. Distances
   // are bounded to keep the scan linear and stop two unrelated JSON blobs far
   // apart in one reply from being stitched into a false positive.
-  { id: 'fenced_json_call',     re: /```(?:json|tool_call)?\s*\{[\s\S]{0,400}?["'](?:name|function)["']\s*:[\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:/i },
-  { id: 'fenced_json_call_rev', re: /```(?:json|tool_call)?\s*\{[\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:[\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["']/i },
+  //
+  // VALUE SHAPES ARE CHECKED, not just key presence. Widening the key distance
+  // (above) also widened what counts as a match, and an audit caught a real
+  // regression: the plain data dict `{"id":7,"name":"alice","parameters":null}`
+  // started flagging. A genuine call ALWAYS has a quoted tool-name value and an
+  // arguments value that opens an object or a JSON string — so both are now
+  // required. That kills the regression without losing any real drift shape.
+  { id: 'fenced_json_call',     re: /```(?:json|tool_call)?\s*\{[\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["'][\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:\s*[{"]/i },
+  { id: 'fenced_json_call_rev', re: /```(?:json|tool_call)?\s*\{[\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:\s*[{"][\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["']/i },
   // Bare JSON object with the call shape, either key order.
-  { id: 'bare_json_call',       re: /\{[\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["'][\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:/i },
-  { id: 'bare_json_call_rev',   re: /\{[\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:[\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["']/i },
+  { id: 'bare_json_call',       re: /\{[\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["'][\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:\s*[{"]/i },
+  { id: 'bare_json_call_rev',   re: /\{[\s\S]{0,400}?["'](?:arguments|parameters)["']\s*:\s*[{"][\s\S]{0,400}?["'](?:name|function)["']\s*:\s*["'][\w.-]+["']/i },
 ];
 
 export interface DriftReport {
