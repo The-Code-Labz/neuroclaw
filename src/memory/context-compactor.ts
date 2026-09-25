@@ -86,6 +86,15 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'deepseek':         128_000,
   'qwen':             128_000,
   'phi':              128_000,
+  // gemma-3-* publish 131,072. Without this row they take the 200k DEFAULT
+  // fallback — an OVERSHOOT (a 140k trigger on a model that dies at 131k),
+  // which is the dangerous direction: the trigger never fires before the
+  // provider's own limit. Verified on OpenRouter /v1/models.
+  // Keyed 'gemma-3', NOT bare 'gemma': gemma-1/gemma-2 publish 8,192, so a bare
+  // key would hand them a 131k window — re-introducing the exact overshoot this
+  // row exists to remove. Unlike the deliberately-conservative 'kimi'/'qwen'
+  // catch-alls, a bare 'gemma' would not be undershoot-safe by construction.
+  'gemma-3':          131_072,
   // xAI / Grok. Longest-prefix wins, so the specific ids below override the
   // generic 'grok-4' catch-all. Values are the context_length xAI reports on the
   // Hermes proxy's /v1/models (verified live) — the old single 'grok-4' entry was
@@ -96,6 +105,7 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'grok-4.3':     1_000_000,
   'grok-4.5':       500_000,
   'grok-4.6':       500_000,   // published 500k; was taking the grok-4 256k catch-all
+  'grok-4.7':       500_000,   // published 500k; was taking the grok-4 256k catch-all
   'grok-build':     256_000,   // grok-build-0.1 (aka grok-code-fast)
   'grok-code':      256_000,
   // Moonshot / Kimi — native-gateway lane (provider='kimi'). Values are the
