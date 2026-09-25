@@ -13,8 +13,34 @@
  *
  * Runs against a throwaway DB (DB_PATH is redirected before the module loads, so
  * the real database is never opened).
+ *
+ * 2026-09-25 (Oracle) — DATA-LOSS INCIDENT, fixed here.
+ * This line used to read:
+ *     process.env.DB_PATH = process.env.DB_PATH ?? '/tmp/dual-model-db.test.db';
+ * `??` PRESERVES an already-set DB_PATH. `.env` sets
+ * DB_PATH=/home/neuroclaw-v1/neuroclaw.db and every spawned shell inherits it,
+ * so in this environment the redirect never happened — the test pointed at the
+ * PRODUCTION database and `before()` unlinkSync'd it plus -wal/-shm, destroying
+ * 2.7GB (75 agents, 1,115 sessions, 583k hive rows) and re-seeding 4 agents.
+ * Recovered only because the live process still held the deleted inode open.
+ *
+ * Two changes, both required:
+ *   1. Unconditional assignment — the test owns its DB path, always.
+ *   2. A hard refusal if the resolved path is not an obvious throwaway. Belt
+ *      and braces: assignment alone is enough today, but a future edit that
+ *      reintroduces env-derived paths cannot silently re-arm the landmine.
+ * NEVER make this line conditional again.
  */
-process.env.DB_PATH = process.env.DB_PATH ?? '/tmp/dual-model-db.test.db';
+process.env.DB_PATH = '/tmp/dual-model-db.test.db';
+
+// Refuse to run against anything that is not a throwaway path. This test
+// unlinks its DB file, so a wrong path here is unrecoverable data loss.
+if (!/^\/tmp\/.*\.test\.db$/.test(process.env.DB_PATH)) {
+  throw new Error(
+    `dual-model-db.test: refusing to run — DB_PATH must be a /tmp/*.test.db ` +
+    `throwaway, got ${process.env.DB_PATH}. This test unlinks its DB file.`,
+  );
+}
 process.env.HYBRID_ROUTER_ENABLED = 'true';
 
 import { test, before } from 'node:test';
