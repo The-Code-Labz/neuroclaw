@@ -41,6 +41,33 @@ const ANY_OPEN = new RegExp(`<(?:${TAG_NAMES.join('|')})\\b[^>]*>`, 'i');
 /** Any closer — used for the orphan-close case. */
 const ANY_CLOSE_G = new RegExp(`<\\/(?:${TAG_NAMES.join('|')})\\b[^>]*>`, 'gi');
 
+/**
+ * Minimum `max_tokens` for any call on the reasoning lane (`preferMinimax`).
+ *
+ * Stripping cannot recover an answer that was never generated. On this lane the
+ * model spends a variable preamble BEFORE emitting its answer, so a budget below
+ * that preamble yields `finish_reason:'length'` with a response that is 100%
+ * preamble — sanitized to '' (the DANGLING-OPEN case below). The caller then sees
+ * an empty string and silently no-ops.
+ *
+ * MEASURED 2026-09-25 (MiniMax-M3, 8 samples, 4 distinct prompts, max_tokens=1000):
+ *   completion_tokens  min=27  p50=100  p90=112  max=112
+ *   …of which the actual answer was only 16–36 CHARS (~5–10 tokens).
+ * The preamble — not the answer — is what consumes the budget.
+ *
+ * 256 is ~2.3x the measured p90. Do NOT tune this down toward the observed max:
+ * the length is non-deterministic (a live probe at 120 succeeded while the very
+ * next at 100 returned empty), so a threshold near p90 fails intermittently —
+ * the hardest shape to diagnose, because it looks like a flaky model.
+ *
+ * Three call sites have already shipped this bug: decomposer retry (32),
+ * evaluateSpawn (100), session-namer (20). Import this instead of hand-picking.
+ *
+ * NOTE: applies to content-producing calls only. Deliberate liveness probes that
+ * never read the body (heartbeat/model-catalog use max_tokens:1) are exempt.
+ */
+export const REASONING_LANE_MIN_TOKENS = 256;
+
 /** Cheap probe so the sanitizer is a true no-op for non-reasoning models. */
 export function hasReasoningMarkers(text: string): boolean {
   if (!text) return false;
