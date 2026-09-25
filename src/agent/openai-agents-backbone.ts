@@ -32,6 +32,7 @@ setTracingDisabled(true);
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
 import { isPromissory, isCompletionClaim, isDeliveryOnlyTool } from './promissory';
+import { checkToolCallDrift } from '../system/tool-drift-sniffer';
 
 export interface RunBackboneOpts {
   client:       OpenAI; // openai v4 — cast to v6 at the model constructor (bundled inside @openai/agents-openai)
@@ -93,7 +94,37 @@ function parseToolLimitError(message: string): number | null {
 }
 
 export async function runOpenAiAgentsBackbone(opts: RunBackboneOpts): Promise<RunBackboneResult> {
-  return runOnce(opts);
+  const result = await runOnce(opts);
+  // Tool-call drift detection lives HERE rather than in alfred's
+  // finalizeBackboneTurn, which only runs on a SUCCESSFUL turn (`if (result.ok)`).
+  // That gating left a real hole: text streams to the user DURING the run, so
+  // drift that also tripped a provider-error path was already on screen and was
+  // never logged — the exact failure this detector exists to make visible.
+  //
+  // This wrapper is the one choke point EVERY return path from runOnce crosses,
+  // and crosses exactly once: the internal tool-cap retries recurse INSIDE
+  // runOnce (`return runOnce(opts, cap)`), so a retried turn still yields a
+  // single result here. No double-logging, no ok-gating.
+  //
+  // Chat mode's candidate loop calls this per candidate, so a candidate that
+  // drifted AND failed is now attributed to the model that actually drifted
+  // instead of being discarded silently.
+  //
+  // Detection + telemetry only. Escalation is deliberately NOT done here: the
+  // text has already streamed, and there is nothing to escalate TO until the
+  // hybrid router lands a cloud fallback. Visibility is the whole win for now.
+  try {
+    checkToolCallDrift(result.text, result.toolCalls, {
+      agentId:   opts.ctx.agentId ?? null,
+      sessionId: opts.ctx.sessionId ?? null,
+      runId:     opts.ctx.runId ?? null,
+      provider:  opts.providerKey,
+      model:     opts.model,
+      toolCount: result.sentToolCount,
+      toolNames: result.sentToolNames,
+    });
+  } catch { /* a detector must never break the turn it is watching */ }
+  return result;
 }
 
 // toolCap: set only on the internal retry below — undefined on every normal
@@ -578,7 +609,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         `Try rephrasing, or ask for something else.`;
       await opts.onChunk(note);
       await bridgeBackendEvent({ kind: 'done' }, sink);
-      return { text: note, ok: true, toolCalls };
+      return { text: note, ok: true, toolCalls, sentToolCount, sentToolNames };
     }
     // Provider tool-count ceiling (see parseToolLimitError). Fires on the very
     // first LLM call before any tokens/tools stream — acc/toolCalls are still
@@ -625,6 +656,6 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     }
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
     await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);
-    return { text: acc, ok: false, error: message, toolCalls };
+    return { text: acc, ok: false, error: message, toolCalls, sentToolCount, sentToolNames };
   }
 }

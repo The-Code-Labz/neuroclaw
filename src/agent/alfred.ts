@@ -59,7 +59,6 @@ import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../sy
 import { type BackgroundTask } from '../system/background-tasks';
 import { decomposeTask, mergeResults, type TaskStep } from '../system/decomposer';
 import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
-import { checkToolCallDrift } from '../system/tool-drift-sniffer';
 import { dispatchComposioTool, isComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
 import { chatStreamMcp } from './mcp-backed-agent';
@@ -448,8 +447,6 @@ async function chatStreamOpenAI(
           userMessage,
           assistantText: result.text,
           toolCalls:     result.toolCalls,
-          sentToolCount: result.sentToolCount,
-          sentToolNames: result.sentToolNames,
           inputTokens:   result.usage?.inputTokens  ?? estInput,
           outputTokens:  result.usage?.outputTokens ?? estimateTokens(result.text),
           cachedInputTokens: result.usage?.cachedInputTokens,
@@ -522,33 +519,13 @@ function finalizeBackboneTurn(opts: {
   outputTokens: number;
   cachedInputTokens?: number;
   suppressUserMessage?: boolean;
-  // Tool payload actually sent — lets the drift sniffer require a candidate
-  // call's `name` to be a real tool, and records the count that provoked a hit.
-  sentToolCount?: number;
-  sentToolNames?: string[];
 }): void {
-  // Tool-call drift. The model wrote a tool-call-SHAPED string into `content`
-  // instead of emitting a structured call: HTTP 200, zero tool_calls, nothing
-  // errors, and the prose ships to the user as if it were an answer. Invisible
-  // by construction — which is exactly why the check lives HERE, at the single
-  // turn-finalization choke point both backbone call sites pass through, rather
-  // than depending on each caller to remember it.
-  //
-  // Detection + telemetry only. Escalation is deliberately NOT done here: this
-  // runs after the text has already streamed to the user, and there is nothing
-  // to escalate TO until the hybrid router lands a cloud fallback. Making the
-  // failure visible is the whole win for now.
-  try {
-    checkToolCallDrift(opts.assistantText, opts.toolCalls, {
-      agentId:   opts.agentId ?? null,
-      sessionId: opts.sessionId,
-      runId:     opts.activeRunId,
-      provider:  opts.providerKey,
-      model:     opts.model,
-      toolCount: opts.sentToolCount,
-      toolNames: opts.sentToolNames,
-    });
-  } catch { /* a detector must never break the turn it is watching */ }
+  // Tool-call drift detection used to live here. It moved to
+  // runOpenAiAgentsBackbone (openai-agents-backbone.ts) because THIS helper only
+  // runs on a successful turn — both call sites gate it behind `result.ok` — so
+  // drift that also tripped a provider-error path streamed to the user and was
+  // never logged. The backbone wrapper is the one choke point every return path
+  // crosses regardless of ok. Do not re-add it here: it would double-log.
 
   logSpend({
     provider:      opts.providerKey,
@@ -1728,8 +1705,6 @@ async function chatStreamPlainOpenAI(
     userMessage,
     assistantText:     text,
     toolCalls:         winResult.toolCalls,
-    sentToolCount:     winResult.sentToolCount,
-    sentToolNames:     winResult.sentToolNames,
     inputTokens:       winResult.usage?.inputTokens  ?? estInput,
     outputTokens:      winResult.usage?.outputTokens ?? estimateTokens(text),
     cachedInputTokens: winResult.usage?.cachedInputTokens,
