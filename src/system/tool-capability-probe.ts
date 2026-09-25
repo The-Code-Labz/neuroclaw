@@ -99,7 +99,13 @@ function ttlMs(): number {
 }
 
 function timeoutMs(): number {
-  return Math.max(2_000, parseInt(process.env.TOOL_CAPABILITY_TIMEOUT_MS ?? '30000', 10));
+  // 90s, not 30s. Measured live 2026-09-24 on the LiteLLM fleet: falcon-h1-3b
+  // took 28.9s and gemma-3-4b 23.1s on a WARM box, and an earlier run at a 30s
+  // ceiling timed out both. Small local models are slow, and a probe timeout
+  // yields `unknown`, which the gate refuses — so a tight ceiling makes capable
+  // models look unusable. Slow-but-correct beats fast-but-wrong here: this runs
+  // once per model, not per turn.
+  return Math.max(2_000, parseInt(process.env.TOOL_CAPABILITY_TIMEOUT_MS ?? '90000', 10));
 }
 
 const cache = new Map<string, ToolCapabilityResult>();
