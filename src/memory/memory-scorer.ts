@@ -99,7 +99,9 @@ export function halfLifeDaysFor(type?: string | null): number | null {
 // decay falls back to 1.0 — which is EXACTLY the silent failure this change
 // exists to fix (match_memories omitted created_at, so every row scored as
 // brand new). Returning 1 is the safe direction, but it must never be silent
-// again: a health check reads this counter to detect a D1a regression.
+// again: `src/diagnostics/memory-check.ts` asserts on this counter (WARN) so a
+// silent D1a regression is detectable. Note it is per-process and monotonic —
+// it is a smoke-test signal, not a live gauge.
 let _unresolvedAgeCount = 0;
 export function getUnresolvedAgeCount(): number { return _unresolvedAgeCount; }
 export function resetUnresolvedAgeCount(): void { _unresolvedAgeCount = 0; }

@@ -79,6 +79,14 @@ function rowToHit(
 // same-agent memory outrank an equally-similar foreign one without making
 // cross-agent recall impossible.
 export const AGENT_AFFINITY_BOOST   = 0.15;
+
+// NOTE (gate finding): session affinity is PLUMBING-ONLY today. No production
+// caller of retrieve() passes sessionId — memory-tools.ts (x2) and
+// context-compactor.ts pass agentId only — so this boost is currently inert by
+// default rather than active. It is built and unit-tested, not wired.
+// Trap for whoever wires it: _buildMemoryContextBlockInner memoises on a
+// `agentId:query` cache key. Passing sessionId WITHOUT adding it to that key
+// would serve one session's recall block to another. Fix the key first.
 export const SESSION_AFFINITY_BOOST = 0.10;
 
 export function affinityMultiplier(
