@@ -7,6 +7,8 @@ import { runEvents, agentBus, type RunTerminalEvent } from './system/event-bus';
 import { defaultAnthropicModel } from './system/model-defaults';
 import { JOB_TYPE_TO_EVENT } from './system/inngest-functions';
 import { stripNegationTags } from './system/agent-caps-format';
+// Pure guard module (zero imports) — no cycle back into db.ts.
+import { assertDualModelWrite } from './agent/dual-model';
 
 let db: Database.Database | null = null;
 
@@ -1473,6 +1475,18 @@ function runMigrations(database: Database.Database): void {
   // "never captured" (pre-migration rows / uploads), distinct from the string
   // 'unknown' the backfill script uses when it can't confidently correlate one.
   'ALTER TABLE agent_images ADD COLUMN model TEXT',
+
+  // spec: hybrid-local-cloud-architecture (Item H1) — the SECOND model an agent
+  // may run on. NULL = single-model agent = today's behaviour, byte-identical
+  // (no router, no overhead), which is why this needs no backfill across the
+  // existing agent rows. When set, local_* is the PREFERRED lane and the
+  // existing model/provider become the ESCALATION target — so those columns
+  // keep their current meaning and nothing has to be rewritten.
+  // Writes are gated by assertDualModelWrite() (src/agent/dual-model.ts): three
+  // dispatch planes read agents.model directly and would silently discard a
+  // local_model, so an unsupported pair is REFUSED rather than stored-and-ignored.
+  'ALTER TABLE agents ADD COLUMN local_model TEXT',
+  'ALTER TABLE agents ADD COLUMN local_provider TEXT',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -2639,6 +2653,9 @@ export interface AgentRecord {
   max_turns_soft:      number | null;
   max_turns_hard:      number | null;
   workload_profile:    string;            // 'light' | 'normal' | 'heavy' | 'marathon'
+  // Hybrid local/cloud (Item H1). NULL local_model = single-model agent (default).
+  local_model:         string | null;
+  local_provider:      string | null;     // 'localllm' | 'ollama' | 'litellm'
   // Token-optimization directives (spec 2026-07-10, Component A). Opt-in per
   // agent; default OFF so user-facing/prose agents keep their normal voice.
   optimize_terse:      number;            // 0/1 — minimum-prose output directive (caveman-derived)
@@ -3172,6 +3189,8 @@ export function updateAgentRecord(
     compress_lite?:      boolean | null;
     compress_headroom?:  boolean | null;
     compress_rtk?:       boolean | null;
+    local_model?:        string | null;
+    local_provider?:     string | null;
   },
 ): void {
   const sets: string[] = ["updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"];
@@ -3245,6 +3264,23 @@ export function updateAgentRecord(
   if (fields.compress_lite     !== undefined) { sets.push('compress_lite = ?');     params.push(fields.compress_lite === null ? null : fields.compress_lite ? 1 : 0); }
   if (fields.compress_headroom !== undefined) { sets.push('compress_headroom = ?'); params.push(fields.compress_headroom === null ? null : fields.compress_headroom ? 1 : 0); }
   if (fields.compress_rtk      !== undefined) { sets.push('compress_rtk = ?');      params.push(fields.compress_rtk === null ? null : fields.compress_rtk ? 1 : 0); }
+  // Hybrid local/cloud (Item H1). Validated against the RESULTING triple, not the
+  // incoming fields alone: setting local_model on a supported provider and LATER
+  // flipping provider to codex must not sneak past, or the agent ends up in exactly
+  // the orphaned-config state the guard exists to prevent. Throws on refusal so an
+  // invalid pair cannot be persisted through ANY path, not just the HTTP route.
+  if (fields.local_model !== undefined || fields.local_provider !== undefined || fields.provider !== undefined) {
+    const cur = getDb()
+      .prepare('SELECT provider, local_model, local_provider FROM agents WHERE id = ?')
+      .get(id) as { provider: string | null; local_model: string | null; local_provider: string | null } | undefined;
+    assertDualModelWrite({
+      provider:      fields.provider      !== undefined ? fields.provider      : cur?.provider      ?? null,
+      localModel:    fields.local_model   !== undefined ? fields.local_model   : cur?.local_model   ?? null,
+      localProvider: fields.local_provider!== undefined ? fields.local_provider: cur?.local_provider?? null,
+    });
+  }
+  if (fields.local_model    !== undefined) { sets.push('local_model = ?');    params.push(fields.local_model?.trim() || null); }
+  if (fields.local_provider !== undefined) { sets.push('local_provider = ?'); params.push(fields.local_provider?.trim() || null); }
 
   if (sets.length === 1) return;
   params.push(id);
