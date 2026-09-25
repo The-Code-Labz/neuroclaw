@@ -4,6 +4,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { combineImportance, clamp01, type ImportanceComponents } from './memory-scorer';
 import { logHive } from '../system/hive-mind';
+import { incrementMetric } from '../system/metrics';
 import { searchMemoryIndex } from './memory-service';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
@@ -86,10 +87,32 @@ Entity rules:
 - Skip generic words ("user", "assistant", "memory", "task") unless they're a named project.
 - Empty array is fine when nothing notable was named.
 
-Relationship rules:
-- subject and object MUST appear in the entities list.
+Relationship rules (READ CAREFULLY — relationships that break these are DISCARDED):
+- Build the "entities" array FIRST. Then write relationships using ONLY names
+  copied character-for-character from that array. Do not paraphrase, expand,
+  pluralise, add articles, or introduce a name that is not already in "entities".
+- If you want a relationship about something you did not list, add it to
+  "entities" first, then reference it.
 - verb is a short snake_case relation: uses, depends_on, prefers, replaces, owns, configures, integrates_with, mentions, decides_on, etc.
 - Skip vague relations ("relates_to", "involves") — leave them out instead of guessing.
+- Before you finish: re-read every subject and object and confirm each one is an
+  exact string match to an entry in "entities". Delete any that are not.
+
+Example — CORRECT (every subject/object is verbatim from entities):
+  "entities": [
+    { "name": "NeuroClaw", "entity_type": "project" },
+    { "name": "Piper", "entity_type": "service" }
+  ],
+  "relationships": [
+    { "subject": "NeuroClaw", "verb": "uses", "object": "Piper", "confidence": 0.9 }
+  ]
+
+Example — WRONG (both of these get thrown away):
+  "entities": [ { "name": "Piper", "entity_type": "service" } ],
+  "relationships": [
+    { "subject": "the NeuroClaw system", "verb": "uses", "object": "Piper TTS", "confidence": 0.9 }
+  ]
+  ^ "the NeuroClaw system" is not in entities, and "Piper TTS" != "Piper".
 
 Type guide:
 - episodic     = a specific event, decision, or moment
@@ -138,6 +161,92 @@ function repairTruncatedTail(raw: string): string {
   return raw.slice(0, cut) + '}';
 }
 
+/** Output ceiling for one extraction. Named so the failure log can report the
+ *  budget alongside the tokens actually spent — a truncation is only meaningful
+ *  relative to the cap it hit. */
+const EXTRACT_MAX_TOKENS = 4000;
+
+/**
+ * Structural shape of a completion, not the SDK type.
+ *
+ * `completion_tokens_details.reasoning_tokens` is a PROVIDER EXTENSION that the
+ * OpenAI SDK typings do not carry, so the SDK type would force a cast here
+ * anyway — and that field is the single most diagnostic value we collect.
+ * Every member is optional because providers disagree about what they return.
+ */
+type CompletionLike = {
+  model?: string;
+  choices?: Array<{ finish_reason?: string | null }>;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    completion_tokens_details?: { reasoning_tokens?: number };
+  } | null;
+};
+
+/**
+ * Capture WHY a response ended, so a truncated body is diagnosable.
+ *
+ * Both call sites below do `raw = resp.choices[0]?.message?.content ?? ''` and
+ * then discard `resp`. By the time parsing fails ~30 lines later the completion
+ * is out of scope, so the failure log could only ever report the *body* — never
+ * the cause. That is why 143 truncations/day were uncountable and unexplained:
+ * `unparseable` is the symptom of at least two unrelated faults —
+ *
+ *   finish='length' + high reasoningTokens → thinking ate the budget
+ *                                            (raise the cap / disable thinking)
+ *   finish='stop'   + low  completionTokens → aborted or malformed stream
+ *                                            (provider-side; retry, don't tune)
+ *
+ * — which demand opposite fixes. This is the same diagnostic blindness fixed in
+ * review-service: one message covering causes that are not the same problem.
+ *
+ * `servedModel` is NOT redundant with config. `bgChatCompletion` builds its
+ * request as `{ ...args, model }` with `model` AFTER the spread, so opts.preferGemini
+ * SILENTLY OVERRIDES the `model` this module passes. The configured
+ * MEMORY_EXTRACT_MODEL is therefore dead on this path and reading it would mean
+ * debugging the wrong model. Only the provider's echo is ground truth.
+ *
+ * Pure and total: no throw path, so it is safe on a failure branch.
+ */
+export function describeCompletion(resp: CompletionLike): Record<string, unknown> {
+  const usage = resp?.usage;
+  return {
+    finish:           resp?.choices?.[0]?.finish_reason ?? null,
+    servedModel:      resp?.model ?? null,
+    promptTokens:     usage?.prompt_tokens ?? null,
+    completionTokens: usage?.completion_tokens ?? null,
+    reasoningTokens:  usage?.completion_tokens_details?.reasoning_tokens ?? null,
+    maxTokens:        EXTRACT_MAX_TOKENS,
+  };
+}
+
+/**
+ * Name the likely fault so a week of rows is groupable by CAUSE, not just counted.
+ *
+ * Deliberately refuses to over-claim. A provider that omits `reasoning_tokens`
+ * is indistinguishable from one that spent zero, so those collapse to
+ * `budget_exhausted_reasoning_unknown` rather than being reported as a
+ * non-reasoning truncation — asserting "thinking was not involved" from a field
+ * that is merely ABSENT is how a confident wrong diagnosis gets shipped.
+ */
+export function classifyTruncation(meta: Record<string, unknown>): string {
+  if (meta.transport === 'antigravity-stream') return 'stream_no_usage';
+
+  const finish    = meta.finish;
+  const reasoning = typeof meta.reasoningTokens === 'number' ? meta.reasoningTokens : null;
+
+  if (finish === 'length') {
+    if (reasoning === null)  return 'budget_exhausted_reasoning_unknown';
+    return reasoning > 0 ? 'budget_exhausted_by_reasoning' : 'budget_exhausted_by_content';
+  }
+  // Provider declared the body COMPLETE, yet it does not parse — so the cap was
+  // never the constraint and raising it would fix nothing.
+  if (finish === 'stop')     return 'stopped_early';
+  if (finish == null)        return 'no_finish_reason';
+  return `finish_${String(finish)}`;
+}
+
 export async function extract(input: ExtractInput): Promise<ExtractedMemory | null> {
   const text = input.assistant_text ?? '';
   if (text.length < config.memory.extractMinChars) {
@@ -175,6 +284,9 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   const antigravityModel = config.memory.extractAntigravityModel;
   const fallbackModel    = config.memory.extractModel ?? config.background.model ?? config.voidai.model;
   let raw: string;
+  // Declared out here deliberately: the completion is scoped to the try blocks
+  // below, but the parse failure that needs it happens after them.
+  let respMeta: Record<string, unknown> = { transport: 'unknown' };
 
   if (useAntigravity) {
     try {
@@ -187,12 +299,16 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         chunks.push(chunk);
       }
       raw = chunks.join('').replace(/^```(?:json)?\s*/m, '').replace(/\s*```$/m, '').trim();
+      // Streaming transport yields no usage/finish_reason. Recorded explicitly so
+      // absent fields read as "this transport cannot report them" rather than as
+      // a provider returning nulls — a distinction the log otherwise loses.
+      respMeta = { transport: 'antigravity-stream', servedModel: antigravityModel, chunks: chunks.length };
     } catch (agErr) {
       logger.warn('memory-extractor: antigravity failed, falling back to OpenRouter', { error: (agErr as Error).message });
       try {
         const resp = await bgChatCompletion({
           model:           fallbackModel,
-          max_tokens:      4000,
+          max_tokens:      EXTRACT_MAX_TOKENS,
           temperature:     0.2,
           response_format: { type: 'json_object' },
           messages: [
@@ -201,6 +317,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
           ],
         }, { label: 'memory-extractor', preferGemini: true });
         raw = resp.choices[0]?.message?.content ?? '';
+        respMeta = { transport: 'openrouter-fallback', ...describeCompletion(resp) };
       } catch (fbErr) {
         logger.warn('memory-extractor: fallback LLM call also failed', { error: (fbErr as Error).message });
         return null;
@@ -210,7 +327,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     try {
       const resp = await bgChatCompletion({
         model:           fallbackModel,
-        max_tokens:      4000,
+        max_tokens:      EXTRACT_MAX_TOKENS,
         temperature:     0.2,
         response_format: { type: 'json_object' },
         messages: [
@@ -219,6 +336,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         ],
       }, { label: 'memory-extractor', preferGemini: true });
       raw = resp.choices[0]?.message?.content ?? '';
+      respMeta = { transport: 'openrouter', ...describeCompletion(resp) };
     } catch (err) {
       logger.warn('memory-extractor: LLM call failed', { error: (err as Error).message });
       return null;
@@ -235,12 +353,22 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     } catch {
       try {
         parsed = JSON.parse(repairTruncatedTail(repairJson(raw)));
+        const cause = classifyTruncation(respMeta);
         logger.warn('memory-extractor: recovered JSON after dropping truncated entities/relationships tail', {
-          rawSnippet: raw.slice(-120),
+          rawSnippet: raw.slice(-120), cause, ...respMeta,
         });
+        // Counted too: these are the SAME fault as the unrecoverable branch,
+        // caught late enough to salvage. Measuring only the failures would
+        // understate the real truncation rate by ~30%.
+        incrementMetric('memory_extractor.truncated.recovered', { cause, ...respMeta });
       } catch {
+        const cause = classifyTruncation(respMeta);
         logger.warn('memory-extractor: JSON parse failed, raw response unrecoverable', {
           rawLength: raw.length, rawSnippet: raw.slice(0, 200), rawTail: raw.slice(-120),
+          cause, ...respMeta,
+        });
+        incrementMetric('memory_extractor.truncated.unrecoverable', {
+          cause, rawLength: raw.length, ...respMeta,
         });
         return FORCE_NULL('JSON parse failed');
       }
@@ -271,15 +399,33 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   // prompt and keeps any single memory from blowing up the relationship table.
   const entityNameSet = new Set(entities.map(e => e.name.toLowerCase()));
   const relationships: ExtractedRelationship[] = [];
+  const orphaned: string[] = [];   // dropped for referencing a non-listed entity
   if (Array.isArray(parsed.relationships)) {
     for (const r of parsed.relationships.slice(0, 6)) {
       const subject = String(r?.subject ?? '').trim().slice(0, 80);
       const verb    = String(r?.verb    ?? '').trim().toLowerCase().replace(/\s+/g, '_').slice(0, 40);
       const object  = String(r?.object  ?? '').trim().slice(0, 80);
       if (!subject || !verb || !object) continue;
-      if (!entityNameSet.has(subject.toLowerCase()) || !entityNameSet.has(object.toLowerCase())) continue;
+      if (!entityNameSet.has(subject.toLowerCase()) || !entityNameSet.has(object.toLowerCase())) {
+        orphaned.push(`${subject} -${verb}-> ${object}`);
+        continue;
+      }
       relationships.push({ subject, verb, object, confidence: clamp01(typeof r?.confidence === 'number' ? r.confidence : 0.7) });
     }
+  }
+  // Orphan drops used to be completely silent. Measured 2026-09-25 at ~70-75%
+  // of all emitted relationships across both gemini-3.5-flash and gemma-3-4b —
+  // i.e. most knowledge-graph edges we pay to generate were being thrown away
+  // with no signal. The prompt now spells out the verbatim-match rule with a
+  // worked counter-example; this log is how we tell whether that worked.
+  if (orphaned.length > 0) {
+    logger.warn('memory-extractor: dropped orphaned relationships (subject/object not in entities list)', {
+      dropped:   orphaned.length,
+      kept:      relationships.length,
+      entities:  entities.map(e => e.name),
+      orphaned:  orphaned.slice(0, 6),
+      agent_id:  input.agent_id ?? undefined,
+    });
   }
 
   const memory: ExtractedMemory = {
