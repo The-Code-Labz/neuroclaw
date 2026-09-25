@@ -45,7 +45,7 @@ process.env.HYBRID_ROUTER_ENABLED = 'true';
 
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { unlinkSync } from 'node:fs';
+import { unlinkSync, readFileSync } from 'node:fs';
 
 type DbMod = typeof import('../db');
 let db: DbMod;
@@ -126,4 +126,84 @@ test('with the router OFF the write is refused at the DB layer, not just the rou
     );
     assert.equal(row(id).local_model, null);
   } finally { process.env.HYBRID_ROUTER_ENABLED = prev; }
+});
+
+// ---------------------------------------------------------------------------
+// [ASAGI review] Migrations rewrite agents.provider with RAW SQL, bypassing the
+// guard entirely. migrateDeprecatedProviders() flips gemini/gemini-api →
+// antigravity, and antigravity CANNOT dispatch a local model. So a row that was
+// legitimately configured on a supported plane gets moved onto an unsupported
+// one behind the guard's back — leaving the orphaned "operator thinks it's live,
+// dispatch ignores it" state H1 exists to prevent.
+// ---------------------------------------------------------------------------
+test('[ASAGI] reconcile clears a local_model stranded on an unsupported plane', () => {
+  const d = db.getDb();
+  const id = db.createAgentRecord(`Orphan-${Date.now()}`, { provider: 'anthropic' }).id;
+
+  // Legitimate write through the guarded path.
+  db.updateAgentRecord(id, { local_model: 'gpt-oss-20b', local_provider: 'litellm' });
+  assert.equal(row(id).local_model, 'gpt-oss-20b');
+
+  // Simulate the migration: raw SQL, no guard, lands on an unsupported plane.
+  d.prepare("UPDATE agents SET provider = 'antigravity' WHERE id = ?").run(id);
+  assert.equal(row(id).local_model, 'gpt-oss-20b', 'precondition: raw SQL left it orphaned');
+
+  db.reconcileOrphanedLocalModels(d);
+
+  const after = row(id);
+  assert.equal(after.local_model, null, 'stranded local_model must be cleared');
+  assert.equal(after.local_provider, null, 'local_provider must be cleared with it');
+  assert.equal(after.provider, 'antigravity', 'reconcile must NOT revert the provider change');
+});
+
+test('[ASAGI] reconcile leaves valid pairs on supported planes untouched', () => {
+  const d = db.getDb();
+  const id = db.createAgentRecord(`Keeper-${Date.now()}`, { provider: 'anthropic' }).id;
+  db.updateAgentRecord(id, { local_model: 'gpt-oss-20b', local_provider: 'litellm' });
+
+  db.reconcileOrphanedLocalModels(d);
+
+  const after = row(id);
+  assert.equal(after.local_model, 'gpt-oss-20b', 'a supported pair must survive the sweep');
+  assert.equal(after.local_provider, 'litellm');
+});
+
+test('[ASAGI] reconcile covers every unsupported provider, not just antigravity', () => {
+  const d = db.getDb();
+  for (const p of ['codex', 'opencode', 'antigravity', 'claude-interactive', 'mcp']) {
+    const id = db.createAgentRecord(`Orphan-${p}-${Date.now()}`, { provider: 'anthropic' }).id;
+    db.updateAgentRecord(id, { local_model: 'gpt-oss-20b', local_provider: 'litellm' });
+    d.prepare('UPDATE agents SET provider = ? WHERE id = ?').run(p, id);
+
+    db.reconcileOrphanedLocalModels(d);
+    assert.equal(row(id).local_model, null, `local_model must be cleared on ${p}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// WIRING. The tests above call reconcileOrphanedLocalModels() directly, which
+// proves it WORKS but not that it RUNS. "Correct function, no live call site"
+// is the single most repeated defect in this codebase (enforceTokenBudget,
+// detectToolCallDrift, the four local tool flags, pruneAudioCache — eight now).
+// A behavioural test passes for every one of them, so assert the call site too.
+//
+// Source-level on purpose: initDb() runs once per process, before this file can
+// stage an orphan, so it cannot be observed behaviourally from here.
+// ---------------------------------------------------------------------------
+test('[wiring] reconcile is invoked at boot, AFTER the provider rewrites', () => {
+  const src = readFileSync('src/db.ts', 'utf8')
+    // Strip comments so a mention inside a docblock cannot satisfy the assertion
+    // (this exact mistake produced a green-but-toothless test on 2026-09-24).
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+
+  const migrate = src.indexOf('migrateDeprecatedProviders(db);');
+  const recon   = src.indexOf('reconcileOrphanedLocalModels(db);');
+
+  assert.ok(migrate !== -1, 'migrateDeprecatedProviders(db) call site not found');
+  assert.ok(recon   !== -1, 'reconcileOrphanedLocalModels(db) is never CALLED — guard is dead code');
+  assert.ok(
+    recon > migrate,
+    'reconcile must run AFTER migrateDeprecatedProviders — it exists to clean up that function\'s raw-SQL provider rewrites',
+  );
 });

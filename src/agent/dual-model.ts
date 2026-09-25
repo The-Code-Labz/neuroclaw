@@ -43,6 +43,11 @@ export const DUAL_MODEL_UNSUPPORTED_PROVIDERS = [
   'opencode',
   'antigravity',
   'claude-interactive',
+  // [ASAGI] `mcp` was missing. chatStreamMcp() receives the agentRecord and NO
+  // resolved model — its own comment states behaviour is "fully owned by the
+  // remote process". A local_model here is the purest form of the exact defect
+  // this guard exists to prevent: stored, shown in the UI, never consulted.
+  'mcp',
 ] as const;
 
 /** Providers that can serve the LOCAL half of the pair. */

@@ -168,3 +168,33 @@ test('assertDualModelWrite throws with a machine-readable code, and is silent wh
       () => assertDualModelWrite({ provider: 'codex', localModel: null }), 'clearing never throws');
   });
 });
+
+// ---------------------------------------------------------------------------
+// [ASAGI review] `mcp` was missing from the unsupported list.
+// chatStreamMcp() receives the agentRecord and NO resolved model; its own
+// comment states behaviour is "fully owned by the remote process". A local_model
+// there is stored, rendered in the UI, and never consulted — the exact defect
+// this guard exists to prevent.
+// ---------------------------------------------------------------------------
+test('[ASAGI] mcp provider is refused — it never receives a resolved model', () => {
+  process.env.HYBRID_ROUTER_ENABLED = 'true';
+  const v = checkDualModelWrite({
+    provider: 'mcp',
+    localModel: 'gpt-oss-20b',
+    localProvider: 'litellm',
+  });
+  assert.equal(v.ok, false);
+  assert.equal((v as { code: string }).code, 'provider_unsupported');
+});
+
+test('[ASAGI] mcp appears in the exported unsupported list', () => {
+  assert.ok(
+    (DUAL_MODEL_UNSUPPORTED_PROVIDERS as readonly string[]).includes('mcp'),
+    'mcp must be listed so the UI hides the picker rather than offering a dead control',
+  );
+});
+
+test('[ASAGI] clearing is still permitted on mcp — never strand a row', () => {
+  const v = checkDualModelWrite({ provider: 'mcp', localModel: null, localProvider: null });
+  assert.equal(v.ok, true, 'an mcp agent that somehow holds a local_model must be clearable');
+});

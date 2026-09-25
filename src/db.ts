@@ -8,7 +8,7 @@ import { defaultAnthropicModel } from './system/model-defaults';
 import { JOB_TYPE_TO_EVENT } from './system/inngest-functions';
 import { stripNegationTags } from './system/agent-caps-format';
 // Pure guard module (zero imports) — no cycle back into db.ts.
-import { assertDualModelWrite } from './agent/dual-model';
+import { assertDualModelWrite, DUAL_MODEL_UNSUPPORTED_PROVIDERS } from './agent/dual-model';
 
 let db: Database.Database | null = null;
 
@@ -16,9 +16,14 @@ export function getDb(): Database.Database {
   if (!db) {
     db = new Database(config.db.path);
     db.pragma('journal_mode = WAL');
+    db.pragma('busy_timeout = 5000');
     initSchema(db);
     runMigrations(db);
     migrateDeprecatedProviders(db);
+    // MUST run after the provider rewrites above — those are raw SQL and bypass
+    // the dual-model write guard, so they can strand a local_model on a plane
+    // that will silently discard it. [ASAGI]
+    reconcileOrphanedLocalModels(db);
     seedDefaultData(db);
     // Mark any runs that were left mid-flight from a previous process as dropped.
     // 'running' and 'detached' both indicate the agent loop was still active when
@@ -2180,6 +2185,47 @@ function migrateDeprecatedProviders(database: Database.Database): void {
   }
 
   console.log(`[db] migrateDeprecatedProviders: migrated ${stale} agent(s)`);
+}
+
+/**
+ * [ASAGI] Reconcile orphaned dual-model config (Item H1).
+ *
+ * `checkDualModelWrite()` guards updateAgentRecord(), but migrations rewrite
+ * `agents.provider` with RAW SQL — migrateDeprecatedProviders() flips
+ * gemini/gemini-api → antigravity, and antigravity CANNOT carry a local model.
+ * So an agent legitimately configured on a supported plane can be moved onto an
+ * unsupported one behind the guard's back, leaving exactly the orphaned
+ * "operator believes it is live, dispatch ignores it" state H1 exists to prevent.
+ *
+ * Deliberately standalone and unconditional: migrateDeprecatedProviders() early-
+ * returns when there is nothing stale, so a reconcile nested inside it would skip
+ * the vast majority of boots and miss drift from any OTHER raw-SQL path.
+ *
+ * Clearing (not refusing) is the only correct remedy here — the provider change
+ * already happened and the row must not be left un-dispatchable. Loud by design:
+ * a silent raw-SQL mutation is what made the Venice drift cost hours to find.
+ */
+export function reconcileOrphanedLocalModels(database: Database.Database): void {
+  const unsupported = DUAL_MODEL_UNSUPPORTED_PROVIDERS as readonly string[];
+  const placeholders = unsupported.map(() => '?').join(', ');
+
+  const orphaned = database.prepare(
+    `SELECT name, provider, local_model FROM agents
+      WHERE local_model IS NOT NULL AND provider IN (${placeholders})`
+  ).all(...unsupported) as { name: string; provider: string; local_model: string }[];
+
+  if (orphaned.length === 0) return;
+
+  database.prepare(
+    `UPDATE agents SET local_model = NULL, local_provider = NULL
+      WHERE local_model IS NOT NULL AND provider IN (${placeholders})`
+  ).run(...unsupported);
+
+  console.warn(
+    `[db] reconcileOrphanedLocalModels: CLEARED local_model on ${orphaned.length} agent(s) ` +
+    'whose provider cannot dispatch it (moved by a raw-SQL migration): ' +
+    orphaned.map(a => `${a.name} (${a.provider}, was ${a.local_model})`).join(', ')
+  );
 }
 
 // ── Seed ────────────────────────────────────────────────────────────────────
