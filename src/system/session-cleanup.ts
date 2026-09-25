@@ -10,7 +10,7 @@
  * NEVER deletes: dashboard, cli, terminal, voice, discord, room, unknown
  */
 
-import { getDb, logAudit } from '../db';
+import { getDb, logAudit, pruneAudioCache } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { config } from '../config';
@@ -354,6 +354,13 @@ const HIVE_RETENTION_DAYS = parseInt(process.env.HIVE_RETENTION_DAYS ?? '90', 10
 // Idempotency ledger for Discord TTS posts — keys are only consulted within
 // minutes of synthesis; 30 days is generous.
 const TTS_DELIVERY_RETENTION_DAYS = 30;
+// audio_cache holds multi-MB TTS blobs and was the single largest table in the
+// DB (1.8G of 2.6G). A prune existed but lived ONLY inside the `session_cleanup`
+// maintenance-job case (job-worker.ts), which nothing has ever enqueued — so the
+// TTL never fired and entries reached 30+ days against a 7-day policy. Pruning
+// belongs on this daily retention sweep, which actually runs. Blobs regenerate
+// on demand, so age alone governs (minHits=0 → pure age sweep).
+const AUDIO_CACHE_RETENTION_DAYS = parseInt(process.env.AUDIO_CACHE_TTL_DAYS ?? '7', 10);
 
 let analyticsCleanupTimer: NodeJS.Timeout | null = null;
 
@@ -362,9 +369,9 @@ let analyticsCleanupTimer: NodeJS.Timeout | null = null;
  * Unlike session cleanup, this is purely time-based - data older than
  * the retention period is removed regardless of session state.
  */
-export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number; hiveDeleted: number; ttsDeliveriesDeleted: number } {
+export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number; hiveDeleted: number; ttsDeliveriesDeleted: number; audioCacheDeleted: number } {
   const db = getDb();
-  const result = { analyticsDeleted: 0, spendDeleted: 0, hiveDeleted: 0, ttsDeliveriesDeleted: 0 };
+  const result = { analyticsDeleted: 0, spendDeleted: 0, hiveDeleted: 0, ttsDeliveriesDeleted: 0, audioCacheDeleted: 0 };
 
   // Each sweep is independent — one failing table must not stop the others.
   try {
@@ -402,7 +409,13 @@ export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDelete
     `).run().changes;
   } catch { /* tts_deliveries not created yet — nothing to prune */ }
 
-  if (result.analyticsDeleted > 0 || result.spendDeleted > 0 || result.hiveDeleted > 0 || result.ttsDeliveriesDeleted > 0) {
+  try {
+    result.audioCacheDeleted = pruneAudioCache(AUDIO_CACHE_RETENTION_DAYS, 0);
+  } catch (err) {
+    logger.warn('cleanup: failed to prune audio_cache', { error: err instanceof Error ? err.message : String(err) });
+  }
+
+  if (result.analyticsDeleted > 0 || result.spendDeleted > 0 || result.hiveDeleted > 0 || result.ttsDeliveriesDeleted > 0 || result.audioCacheDeleted > 0) {
     logger.info('cleanup: pruned old analytics/spend/hive/tts-ledger data', result);
     try { logAudit('analytics_pruned', 'system', undefined, result); } catch { /* best-effort */ }
   }
@@ -427,6 +440,7 @@ export function startAnalyticsRetentionCleanup(): void {
     spendRetentionDays: SPEND_RETENTION_DAYS,
     hiveRetentionDays: HIVE_RETENTION_DAYS,
     ttsDeliveryRetentionDays: TTS_DELIVERY_RETENTION_DAYS,
+    audioCacheRetentionDays: AUDIO_CACHE_RETENTION_DAYS,
   });
 }
 
