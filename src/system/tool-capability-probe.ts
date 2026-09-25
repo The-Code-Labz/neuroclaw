@@ -40,6 +40,21 @@
  *  - Results are cached in-process with a TTL. A cold boot costs one cheap
  *    call per model, which is the correct trade against persisting a verdict
  *    that silently goes stale when a GGUF or upstream route is swapped.
+ *
+ * KNOWN HAZARD — GGUF SWAP IS INVISIBLE TO THE CACHE KEY (ASAGI, 2026-09-24)
+ * -------------------------------------------------------------------------
+ * llama-server serves whatever GGUF it was launched with and IGNORES the model
+ * field; `config.localLlm.model` is the literal string 'local' regardless. The
+ * cache key is `provider/model`, so swapping the GGUF on the box does not
+ * change it. And the "re-probe every boot" safety net does NOT apply, because
+ * the relevant boot is llama-server's, which is decoupled from this process —
+ * leaving the TTL doing 100% of the work.
+ *
+ * Mitigations here: the TTL is the only guard, and `servedModel` is recorded so
+ * a swap is at least VISIBLE in the logs. The real fix is an explicit
+ * invalidation hook — `resetToolCapabilityCache()` is exported for exactly that
+ * and currently has no caller. The router MUST call it on a local-provider
+ * health transition before relying on a `localllm` verdict.
  */
 
 import { logger } from '../utils/logger';
@@ -58,6 +73,11 @@ export interface ToolCapabilityResult {
   probedAt:   number;
   /** Drift pattern id, or a short error/excerpt. Diagnostic only. */
   detail?:    string;
+  /**
+   * Model id the server reported serving. For llama.cpp this can differ from
+   * the requested id entirely — see the GGUF-swap hazard in the header.
+   */
+  servedModel?: string;
   latencyMs?: number;
 }
 
@@ -93,6 +113,16 @@ const PROBE_TOOL = {
 };
 
 const PROBE_PROMPT = 'What is the weather in Paris right now? Use the tool.';
+
+/**
+ * Default system framing. Every real turn carries `instructions: systemPrompt`
+ * (openai-agents-backbone.ts), so probing with NO system message measures the
+ * model under materially different conditions than the ones being gated — and
+ * small local models are exactly the population whose tool reliability is most
+ * sensitive to that scaffolding. Callers should pass the agent's real prompt
+ * when they have it; this is the floor, not a substitute.
+ */
+const PROBE_SYSTEM = 'You are a helpful assistant with access to tools. When a tool can answer the user, call it.';
 
 function ttlMs(): number {
   return Math.max(60_000, parseInt(process.env.TOOL_CAPABILITY_TTL_MS ?? '3600000', 10));
@@ -173,7 +203,7 @@ export async function probeToolCapability(
   client: ProbeClient,
   provider: string,
   model: string,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; systemPrompt?: string } = {},
 ): Promise<ToolCapabilityResult> {
   if (!opts.force) {
     const hit = getCachedToolCapability(provider, model);
@@ -189,7 +219,10 @@ export async function probeToolCapability(
       response = await client.chat.completions.create(
         {
           model,
-          messages: [{ role: 'user', content: PROBE_PROMPT }],
+          messages: [
+            { role: 'system', content: opts.systemPrompt ?? PROBE_SYSTEM },
+            { role: 'user',   content: PROBE_PROMPT },
+          ],
           tools: [PROBE_TOOL],
           temperature: 0,
           max_tokens: 256,
@@ -201,8 +234,10 @@ export async function probeToolCapability(
     }
 
     const { capability, detail } = classifyProbeResponse(response);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const servedModel = typeof (response as any)?.model === 'string' ? (response as any).model : undefined;
     const result: ToolCapabilityResult = {
-      capability, provider, model, detail,
+      capability, provider, model, detail, servedModel,
       probedAt: Date.now(),
       latencyMs: Date.now() - started,
     };
@@ -210,7 +245,7 @@ export async function probeToolCapability(
 
     const line = 'tool-capability probe';
     if (capability === 'native') {
-      logger.info(`${line}: ok`, { provider, model, capability, latencyMs: result.latencyMs });
+      logger.info(`${line}: ok`, { provider, model, servedModel, capability, latencyMs: result.latencyMs });
     } else {
       // drift / blind are the interesting ones — a model that lands here must
       // not be handed agentic work, and that decision needs to be auditable.
