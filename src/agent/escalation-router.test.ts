@@ -26,6 +26,7 @@ import {
   peekLane,
   resetSessionRoute,
   _clearAllRoutes,
+  getStallAlarmTurns,
 } from './escalation-router';
 
 // ─── harness ────────────────────────────────────────────────────────────────
@@ -424,5 +425,80 @@ test('state is keyed per (session, agent) — no cross-contamination', () => {
     assert.equal(peekLane('sess-X', 'agent-A'), 'cloud');
     assert.equal(peekLane('sess-X', 'agent-B'), null, 'a sibling agent is unaffected');
     assert.equal(peekLane('sess-Y', 'agent-A'), null, 'the same agent in another session is unaffected');
+  });
+});
+
+// ─── The caller-discipline gap [ASAGI · MAJOR] ──────────────────────────────
+//
+// These tests do not assert that the module is correct. They make its ONE
+// unsurfaceable failure mode visible in the suite, so it is found here rather
+// than in production: a session parked on cloud forever because the dispatch
+// caller never asks it to come home.
+
+test('GAP: a returnable session stays on cloud INDEFINITELY if evaluateReturn is never called', () => {
+  withRouter(() => {
+    pre({ projectedTokens: 7000, localWindow: 8000 });      // P1, size, returnable
+    // Dwell satisfied many times over, payload now trivially small — none of it
+    // matters, because nothing is asking.
+    for (let i = 0; i < 50; i++) pre({ projectedTokens: 10, localWindow: 8000 });
+    assert.equal(peekLane(SS, AG), 'cloud',
+      'this is the documented gap: preflight alone can never bring an agent home');
+    // And the fix is available the moment the caller does its job:
+    const v = ret({ projectedTokens: 10, localWindow: 8000 });
+    assert.equal(v.returnToLocal, true, 'one evaluateReturn call releases it immediately');
+  });
+});
+
+test('ALARM: parking on cloud without ever calling evaluateReturn raises a warning', () => {
+  withRouter(() => {
+    const warnings: string[] = [];
+    // logger.warn writes to process.stderr (logger.ts:149-155), NOT console.warn.
+    // Capturing the wrong sink is how an alarm test passes while the alarm is dead.
+    const orig = process.stderr.write.bind(process.stderr);
+    (process.stderr as NodeJS.WriteStream).write =
+      ((c: string | Uint8Array) => { warnings.push(String(c)); return true; }) as typeof process.stderr.write;
+    try {
+      pre({ projectedTokens: 7000, localWindow: 8000 });
+      for (let i = 0; i < getStallAlarmTurns() + 2; i++) pre({ projectedTokens: 10, localWindow: 8000 });
+    } finally { (process.stderr as NodeJS.WriteStream).write = orig; }
+    const hits = warnings.filter(w => /NEVER been called/i.test(w));
+    assert.equal(hits.length, 1, 'fires exactly once — an alarm every turn is an alarm nobody reads');
+  });
+});
+
+test('ALARM: does NOT fire when the caller IS asking and merely being refused', () => {
+  withRouter(() => {
+    const warnings: string[] = [];
+    // logger.warn writes to process.stderr (logger.ts:149-155), NOT console.warn.
+    // Capturing the wrong sink is how an alarm test passes while the alarm is dead.
+    const orig = process.stderr.write.bind(process.stderr);
+    (process.stderr as NodeJS.WriteStream).write =
+      ((c: string | Uint8Array) => { warnings.push(String(c)); return true; }) as typeof process.stderr.write;
+    try {
+      pre({ projectedTokens: 7000, localWindow: 8000 });
+      for (let i = 0; i < getStallAlarmTurns() + 2; i++) {
+        pre({ projectedTokens: 7000, localWindow: 8000 });
+        ret({ projectedTokens: 7000, localWindow: 8000 });   // asked, correctly refused
+      }
+    } finally { (process.stderr as NodeJS.WriteStream).write = orig; }
+    assert.equal(warnings.filter(w => /NEVER been called/i.test(w)).length, 0,
+      'a caller doing its job but being refused is correct behaviour, not a stall');
+  });
+});
+
+test('ALARM: does NOT fire for a capability pin, where cloud is the CORRECT terminal state', () => {
+  withRouter(() => {
+    const warnings: string[] = [];
+    // logger.warn writes to process.stderr (logger.ts:149-155), NOT console.warn.
+    // Capturing the wrong sink is how an alarm test passes while the alarm is dead.
+    const orig = process.stderr.write.bind(process.stderr);
+    (process.stderr as NodeJS.WriteStream).write =
+      ((c: string | Uint8Array) => { warnings.push(String(c)); return true; }) as typeof process.stderr.write;
+    try {
+      post({ driftDetected: true, toolCalls: 0 });           // capability -> pinned
+      for (let i = 0; i < getStallAlarmTurns() + 2; i++) pre({});
+    } finally { (process.stderr as NodeJS.WriteStream).write = orig; }
+    assert.equal(warnings.filter(w => /NEVER been called/i.test(w)).length, 0,
+      'warning about a deliberate pin trains operators to ignore the alarm');
   });
 });

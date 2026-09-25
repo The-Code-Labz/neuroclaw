@@ -136,14 +136,36 @@ interface SessionRoute {
   turnsOnCloud:    number;
   /** Once true, this session never returns to local. Capability failures only. */
   pinnedToCloud:   boolean;
+  /**
+   * [ASAGI · MAJOR] How many times `evaluateReturn()` has been asked about this
+   * session. Exists solely so the ONE failure mode this module can produce that
+   * its own telemetry would not surface — parked on cloud forever because the
+   * caller never asks to come back — is detectable without a call.
+   */
+  returnChecks:    number;
+  /** One-shot latch so the stall alarm warns once, not every turn. */
+  stallWarned?:    boolean;
   lastTouched:     number;
 }
 
 /**
- * Bounded in-memory store. Session-scoped state does not need to survive a
- * restart — a restart ends the sessions it describes — but it DOES need to not
- * leak. An unbounded Map keyed by session id is a slow memory leak in a process
- * that runs for weeks.
+ * Bounded in-memory store. It must not leak: an unbounded Map keyed by session
+ * id is a slow leak in a process that runs for weeks.
+ *
+ * [ASAGI · MINOR] An earlier version of this docblock justified non-persistence
+ * with "a restart ends the sessions it describes." **That is false**, and the
+ * correction matters. Two shipped paths carry a session id ACROSS a restart:
+ *   - `cron-scheduler.ts:122` — `cfg.sessionId ?? createSession(...)`, so a cron
+ *     job with a configured sessionId reuses it forever.
+ *   - `job-worker.ts:299` — reuses the task's stored `session_id` for
+ *     `agent_task` jobs unless `freshSession` is set.
+ * For those, a restart silently resets a sticky capability pin.
+ *
+ * That is a fail-OPEN reset and is accepted deliberately, not overlooked: the
+ * cost is one drifted turn after a restart, which immediately re-pins. Paying
+ * for durable storage to avoid a single re-detected failure is the worse trade.
+ * The claim being written down honestly is the point — the previous wording
+ * would have made a future reader believe the case could not arise.
  */
 const routes = new Map<string, SessionRoute>();
 
@@ -172,7 +194,7 @@ function getRoute(sessionId: string, agentId: string): SessionRoute {
   let r = routes.get(k);
   if (!r) {
     evict(now);
-    r = { lane: 'local', turnsOnCloud: 0, pinnedToCloud: false, lastTouched: now };
+    r = { lane: 'local', turnsOnCloud: 0, pinnedToCloud: false, returnChecks: 0, lastTouched: now };
     routes.set(k, r);
   }
   r.lastTouched = now;
@@ -199,10 +221,15 @@ export function peekLane(sessionId: string, agentId: string): Lane | null {
 /**
  * Minimum consecutive cloud turns before a return is even considered.
  *
- * This is hysteresis, and it is not optional. Every lane switch runs BOTH prompt
- * caches cold — the stable-prefix split (WS1) assumes a stable model. A router
- * that flaps therefore costs more than either lane alone, which inverts the
- * entire point of the feature.
+ * This is hysteresis, and it is not optional. [ASAGI verified the mechanism and
+ * corrected my overstatement.] The precise fact is narrower than "both caches go
+ * cold simultaneously": the lane being ENTERED is unconditionally cold on first
+ * use this session, while the lane being LEFT merely goes idle against a 5-minute
+ * TTL (`prompt-cache.ts:20`) that a single agentic turn can outlast anyway.
+ *
+ * The narrower fact is still sufficient: every flap pays full cold-cache cost on
+ * the lane it enters, unconditionally. A flapping router therefore costs more
+ * than either lane alone, inverting the entire point of the feature.
  */
 export function getDwellTurns(): number {
   const raw = parseInt(process.env.HYBRID_DWELL_TURNS ?? '3', 10);
@@ -217,6 +244,15 @@ export function getDwellTurns(): number {
  * needs room to actually ANSWER inside the same window. Fitting the prompt
  * exactly leaves zero output budget.
  */
+/**
+ * [ASAGI · MAJOR] After this many cloud turns with `evaluateReturn()` never
+ * called, warn. See `evaluatePreflight`'s cloud branch for why this lives there.
+ */
+export function getStallAlarmTurns(): number {
+  const raw = parseInt(process.env.HYBRID_STALL_ALARM_TURNS ?? '10', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 10;
+}
+
 export function getLocalSafetyFactor(): number {
   const raw = parseFloat(process.env.HYBRID_LOCAL_SAFETY_FACTOR ?? '0.8');
   return Number.isFinite(raw) && raw > 0 && raw <= 1 ? raw : 0.8;
@@ -325,6 +361,41 @@ export function evaluatePreflight(input: PreflightInput): RouteVerdict {
   // "should we leave".
   if (r.lane === 'cloud') {
     r.turnsOnCloud++;
+
+    // [ASAGI · MAJOR] The silent-stall alarm.
+    //
+    // This module can produce exactly one failure its own telemetry would miss:
+    // a session parked on cloud forever because the caller never asks it to come
+    // back. `routeExplain` is only emitted when a phase function runs, so a
+    // never-called `evaluateReturn()` is invisible by construction — the same
+    // shape as every "correct function, no call site" defect in this codebase.
+    //
+    // The alarm lives HERE, not in evaluateReturn, precisely because preflight is
+    // the one function guaranteed to run every turn. A check that depends on the
+    // caller remembering to call it cannot detect the caller forgetting.
+    //
+    // Deliberately NOT fired for a capability pin: cloud is the CORRECT terminal
+    // state there, so warning about it would train operators to ignore the alarm.
+    if (
+      !r.pinnedToCloud &&
+      r.returnChecks === 0 &&
+      r.turnsOnCloud >= getStallAlarmTurns() &&
+      !r.stallWarned
+    ) {
+      r.stallWarned = true;
+      logger.warn(
+        '[hybrid] session parked on cloud and evaluateReturn() has NEVER been called — ' +
+        'the caller is not wired to attempt return; this agent will never go home',
+        {
+          agent: input.agentName ?? input.agentId,
+          sessionId: input.sessionId,
+          turnsOnCloud: r.turnsOnCloud,
+          escalatedBy: r.escalatedBy,
+          class: r.escalationClass,
+        },
+      );
+    }
+
     return decide('cloud', `already escalated (${r.escalatedBy ?? 'unknown'}); return is evaluated separately`);
   }
 
@@ -564,6 +635,10 @@ export function evaluateReturn(input: ReturnInput): ReturnVerdict {
 
   const existing = routes.get(key(input.sessionId, input.agentId));
   if (!existing) return mk(false, 'no route state — nothing to return from');
+  // Counted BEFORE any verdict: the stall alarm asks "did the caller ask?", not
+  // "did the answer happen to be yes". A caller doing its job but being refused
+  // every time is correct behaviour and must not be warned about.
+  existing.returnChecks++;
   if (existing.lane !== 'cloud') return mk(false, 'already on local', existing);
 
   // Sticky: a capability failure is not fixed by a smaller payload. The model
