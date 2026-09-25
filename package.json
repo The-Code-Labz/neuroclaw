@@ -34,6 +34,7 @@
     "test:gateway-ctx": "tsx --test src/providers/gateway-ctx-window.test.ts",
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",
+    "test:drift-wiring": "tsx --test src/agent/drift-wiring.test.ts",
     "test:tool-capability": "tsx --test src/system/tool-capability-probe.test.ts",
     "test:fleet-ctx": "tsx --test src/memory/fleet-ctx-window.test.ts",
     "bot:discord": "tsx src/integrations/discord-bot.ts",
