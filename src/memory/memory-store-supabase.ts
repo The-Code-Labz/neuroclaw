@@ -33,6 +33,49 @@ function toRow(r: Record<string, unknown>): MemoryIndexRow {
   };
 }
 
+/**
+ * D1a — backfill `created_at` on RPC rows.
+ *
+ * `neuroclaw_kb.match_memories` (sql/mem-schema.sql:64-67) does NOT include
+ * `created_at` in its RETURNS TABLE. Without it `toRow` yields '' →
+ * `new Date('')` is NaN → `timeDecayMultiplier` falls back to 1.0 → time is
+ * absent from ranking entirely, and months-old memories compete with today's
+ * on pure cosine. That is the root cause of agents attaching to conversations
+ * from weeks or months ago.
+ *
+ * Changing the RPC (D1b) requires a manual Supabase SQL-editor paste — this
+ * project exposes no exec_sql/migration RPC — so relief must not be blocked on
+ * it. This batch-fetches the missing timestamps by primary key (~20 ids, PK
+ * lookup, one round-trip).
+ *
+ * Guard is per-row "already carries a non-null created_at" (gate M4), so once
+ * D1b lands there is nothing to hydrate, this short-circuits to a no-op, and
+ * the extra query disappears with ZERO code changes. D1b is therefore a pure
+ * optimisation, never a breaking change.
+ */
+async function hydrateCreatedAt(rows: Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
+  const missing = rows.filter(r => r.created_at == null && typeof r.id === 'string');
+  if (missing.length === 0) return rows;              // post-D1b fast path
+  try {
+    const ids = missing.map(r => r.id as string);
+    const { data, error } = await getSupabase()
+      .from('memory_index').select('id, created_at').in('id', ids);
+    if (error) {
+      logger.warn('mem: hydrateCreatedAt failed — decay will fall back to 1.0', { err: error.message });
+      return rows;
+    }
+    const byId = new Map<string, unknown>();
+    for (const r of (data ?? []) as Array<Record<string, unknown>>) byId.set(r.id as string, r.created_at);
+    for (const r of missing) {
+      const ts = byId.get(r.id as string);
+      if (ts != null) r.created_at = ts;
+    }
+  } catch (err) {
+    logger.warn('mem: hydrateCreatedAt threw — decay will fall back to 1.0', { err: (err as Error).message });
+  }
+  return rows;
+}
+
 const COLS = 'id, type, title, summary, tags, importance, salience, agent_id, session_id, created_at, last_accessed, embedding_model';
 
 export const supabaseStore: MemoryStore = {
@@ -136,7 +179,8 @@ export const supabaseStore: MemoryStore = {
         match_count: Math.max(limit, 20),
       });
       if (error) { logger.warn('mem: match_memories failed', { err: error.message }); return []; }
-      return (data ?? [])
+      const rows = await hydrateCreatedAt((data ?? []) as Record<string, unknown>[]);
+      return rows
         .map((r: Record<string, unknown>) => ({ ...toRow(r), similarity: Number(r.similarity ?? 0) }))
         .filter((r: { similarity: number }) => r.similarity >= 0.30)   // parity with sqlite cosine threshold
         .slice(0, limit);

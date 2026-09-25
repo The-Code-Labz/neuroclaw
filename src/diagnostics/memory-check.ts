@@ -17,6 +17,7 @@ import { getDb } from '../db';
 import { indexMemory, listMemoryIndex, searchMemoryIndex } from '../memory/memory-service';
 import { retrieve } from '../memory/memory-retriever';
 import { buildMemoryContextBlock, saveSessionSummaryTool } from '../memory/memory-tools';
+import { getUnresolvedAgeCount } from '../memory/memory-scorer';
 import { maybeCompactHistory, type HistoryTurn } from '../memory/context-compactor';
 import { initialSalience } from '../memory/memory-scorer';
 
@@ -150,6 +151,23 @@ async function main(): Promise<void> {
     getDb().prepare(`DELETE FROM memory_index WHERE title LIKE 'memory-check%' AND created_at > datetime('now','-5 minutes')`).run();
     getDb().prepare(`DELETE FROM memory_index WHERE title LIKE 'Compacted context%' AND created_at > datetime('now','-5 minutes')`).run();
   } catch { /* ignore */ }
+
+  // ── Decay health (D1a regression detector) ────────────────────────────
+  // An unresolvable created_at makes timeDecayMultiplier fall back to 1.0 —
+  // which IS the bug this subsystem was just fixed for: match_memories omits
+  // created_at, so every row scored as brand new and months-old memories
+  // competed with today's on pure cosine. hydrateCreatedAt() backfills it. If
+  // that ever regresses the symptom is silent, so assert on it here.
+  {
+    const unresolved = getUnresolvedAgeCount();
+    if (unresolved === 0) {
+      record('decay: created_at resolved', 'PASS', 'every scored row had a usable age');
+    } else {
+      record('decay: created_at resolved', 'WARN',
+        `${unresolved} row(s) had an unresolvable created_at — decay fell back to 1.0 ` +
+        `(no time weighting). Check hydrateCreatedAt() in memory-store-supabase.ts.`);
+    }
+  }
 
   // ── Summary ───────────────────────────────────────────────────────────
   const counts = { PASS: 0, WARN: 0, FAIL: 0, SKIP: 0 };
