@@ -136,16 +136,142 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
  * child env needs the true window (see applyGatewayEnv in providers/claude-cli).
  * Pass fallback=0 to mean "unknown — don't assert a window".
  */
-export function resolveContextWindow(model: string | undefined, fallback: number): number {
-  if (!model) return fallback;
+export type CtxResolutionKind = 'specific' | 'catch-all' | 'fallback';
+
+export interface CtxResolution {
+  /**
+   * 'specific'    — matched a model-specific row (healthy).
+   * 'catch-all'   — matched only a generic family key from an id that extends
+   *                 past it ('grok-4.7' → 'grok-4'). This is the case that
+   *                 hides: it returns a REAL number, so any check that only
+   *                 asks "did it avoid the fallback?" passes while the window
+   *                 is silently wrong. That is exactly how grok-4.7 ran on
+   *                 the 256k 'grok-4' catch-all for 3 days instead of its
+   *                 real 500k while fleet-ctx-window.test.ts kept PASSing.
+   * 'fallback'    — no key matched at all; returned the caller's fallback.
+   */
+  kind:   CtxResolutionKind;
+  /** Winning table key, or null on fallback. */
+  key:    string | null;
+  /** Resolved window (the fallback value when kind === 'fallback'). */
+  window: number;
+}
+
+/**
+ * Keys that serve as family catch-alls rather than model-specific rows. A
+ * match against one of these only counts as weak when the looked-up id is
+ * LONGER than the key — an exact match ('grok-4' → 'grok-4') means the table
+ * row IS the best available knowledge and is not drift. When a new catch-all
+ * row is added to MODEL_CTX_WINDOWS it must be added here too; an omission is
+ * itself visible, as ids extending past the new catch-all stop warning.
+ *
+ * KNOWN LIMIT — this is an allowlist of keys we have RECOGNISED as generic; it
+ * cannot detect a key that looks model-specific but later becomes an accidental
+ * catch-all for a longer live id. Real example: 'claude-haiku-4' is absent here
+ * (it reads as a specific row), so the live 'claude-haiku-4-5-20251001' matches
+ * it as a plain prefix and classifies 'specific' — never warned, despite being
+ * structurally the identical risk shape. It is deliberately NOT added: Haiku 4.5
+ * really is 200k, so the inherited value is correct and a warning would be pure
+ * noise. The detector narrows this blind spot; it does not close it.
+ *
+ * FALSE POSITIVES ARE ACCEPTED BY DESIGN. 'gemma-3' is listed even though every
+ * gemma-3 variant publishes the same 131,072 — so 'gemma-3-4b' will warn while
+ * its inherited window is right. That trade is deliberate: a false positive
+ * costs one verification, a false negative costs days of silent wrong-window
+ * compaction (the bug that produced this file). Fail toward warning.
+ */
+const CTX_WINDOW_CATCH_ALL_KEYS: ReadonlySet<string> = new Set([
+  'grok-4', 'gpt-5', 'gpt-4',
+  'kimi', 'minimax',
+  'llama3', 'mistral', 'mixtral', 'deepseek', 'qwen', 'phi',
+  'gemma-3',
+]);
+
+/**
+ * Pure classifier behind resolveContextWindow(). Exposed so diagnostics can
+ * probe fleet health WITHOUT polluting the runtime counter below.
+ */
+export function classifyContextWindow(model: string | undefined, fallback: number): CtxResolution {
+  if (!model) return { kind: 'fallback', key: null, window: fallback };
   const bare  = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
   const lower = bare.toLowerCase();
   let best = '';
   for (const key of Object.keys(MODEL_CTX_WINDOWS)) {
     if (lower.startsWith(key) && key.length > best.length) best = key;
   }
-  return best ? MODEL_CTX_WINDOWS[best] : fallback;
+  if (!best) return { kind: 'fallback', key: null, window: fallback };
+  const weakCatchAll = CTX_WINDOW_CATCH_ALL_KEYS.has(best) && lower.length > best.length;
+  return { kind: weakCatchAll ? 'catch-all' : 'specific', key: best, window: MODEL_CTX_WINDOWS[best] };
 }
+
+export function resolveContextWindow(model: string | undefined, fallback: number): number {
+  if (!model) return fallback;
+  const res = classifyContextWindow(model, fallback);
+  if (res.kind !== 'specific') recordWeakCtxResolution(model, res);
+  return res.window;
+}
+
+// ── Weak-resolution observability (runtime fleet-drift detector) ────────────
+// MODEL_CTX_WINDOWS is a static table; the live fleet drifts faster than it
+// (grok-4.6 → grok-4.7 x5 took 3 days to notice). resolveContextWindow()
+// records every weak lookup here — BOTH the true fallback and the catch-all,
+// which is the one that hides because it returns a real number. Consumed by
+// src/diagnostics/memory-check.ts, which WARNs against the live agents table.
+// Per-process and monotonic — same contract as getUnresolvedAgeCount() in
+// memory-scorer.ts: a smoke-test signal, not a live gauge. The consumer ships
+// in the same commit as this counter by deliberate policy (unresolvedAgeCount
+// originally shipped incrementing into the void — a getter without a reader
+// is dead telemetry).
+//
+// UNBOUNDED BY DESIGN, bounded in practice by the CALLERS. The Map is never
+// evicted, so cardinality is exactly "distinct model ids seen this process".
+// Every caller was enumerated and all are DB/config-sourced, never raw user
+// text: maybeCompactHistory (5 alfred.ts call sites, all passing
+// agentRecord?.model) and applyGatewayEnv in providers/claude-cli (opts.model,
+// tracing to agentRecord?.model || r.defaultModel). Both read agents.model,
+// currently 12 distinct values. The only growth vector is an operator
+// repeatedly writing novel strings into agents.model — admin-only, and it
+// would show up in this very counter. Add an eviction policy before wiring
+// any caller that can pass an attacker- or user-supplied model id.
+
+export interface WeakCtxResolution {
+  /** Bare (provider-stripped, lowercased) model id, as first seen. */
+  model: string;
+  /** 'catch-all' = generic family key; 'fallback' = no key matched at all. */
+  kind:  'catch-all' | 'fallback';
+  /** The winning catch-all key, or null for a true fallback. */
+  key:   string | null;
+  /** How many times this id resolved weakly in this process. */
+  count: number;
+}
+
+const _weakCtxResolutions = new Map<string, WeakCtxResolution>();
+
+function recordWeakCtxResolution(model: string, res: CtxResolution): void {
+  const bare = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
+  const id = bare.toLowerCase();
+  const prev = _weakCtxResolutions.get(id);
+  if (prev) { prev.count++; return; }
+  _weakCtxResolutions.set(id, {
+    model: id,
+    kind:  res.kind === 'catch-all' ? 'catch-all' : 'fallback',
+    key:   res.kind === 'catch-all' ? res.key : null,
+    count: 1,
+  });
+}
+
+export function getWeakCtxResolutionCount(): number {
+  let n = 0;
+  for (const r of _weakCtxResolutions.values()) n += r.count;
+  return n;
+}
+
+/** Offending ids + counts, most-observed first. */
+export function getWeakCtxResolutions(): WeakCtxResolution[] {
+  return [..._weakCtxResolutions.values()].sort((a, b) => b.count - a.count);
+}
+
+export function resetWeakCtxResolutions(): void { _weakCtxResolutions.clear(); }
 
 // ── Generic history slice (caller-provided projection) ──────────────────────
 

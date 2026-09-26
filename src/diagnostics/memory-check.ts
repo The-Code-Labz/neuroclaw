@@ -18,7 +18,7 @@ import { indexMemory, listMemoryIndex, searchMemoryIndex } from '../memory/memor
 import { retrieve } from '../memory/memory-retriever';
 import { buildMemoryContextBlock, saveSessionSummaryTool } from '../memory/memory-tools';
 import { getUnresolvedAgeCount } from '../memory/memory-scorer';
-import { maybeCompactHistory, type HistoryTurn } from '../memory/context-compactor';
+import { maybeCompactHistory, classifyContextWindow, getWeakCtxResolutionCount, getWeakCtxResolutions, type HistoryTurn } from '../memory/context-compactor';
 import { initialSalience } from '../memory/memory-scorer';
 
 type Status = 'PASS' | 'WARN' | 'FAIL' | 'SKIP';
@@ -166,6 +166,58 @@ async function main(): Promise<void> {
       record('decay: created_at resolved', 'WARN',
         `${unresolved} row(s) had an unresolvable created_at — decay fell back to 1.0 ` +
         `(no time weighting). Check hydrateCreatedAt() in memory-store-supabase.ts.`);
+    }
+  }
+
+  // ── Context-window drift health ───────────────────────────────────────
+  // MODEL_CTX_WINDOWS is a static prefix table; the live fleet drifts faster
+  // than it (grok-4.6 → grok-4.7 x5 took 3 days to notice). The FLEET list in
+  // fleet-ctx-window.test.ts is a point-in-time snapshot and is therefore
+  // always late. This check probes the LIVE agents table: any model that
+  // resolves to a generic catch-all key (a real number, so "did it avoid the
+  // fallback?" assertions pass while the real window is silently wrong) or to
+  // the raw fallback is named here with its live agent count. The runtime
+  // counter below is the same signal for models compaction actually looked up
+  // (e.g. ids with provider prefixes that never appear in the agents table).
+  {
+    let fleet: Array<{ model: string; n: number }> = [];
+    let fleetOk = true;
+    try {
+      fleet = getDb().prepare(
+        `SELECT model, COUNT(*) AS n FROM agents
+         WHERE model IS NOT NULL AND model != ''
+         GROUP BY model ORDER BY n DESC`,
+      ).all() as Array<{ model: string; n: number }>;
+    } catch (err) {
+      fleetOk = false;
+      record('ctx-window: fleet resolution', 'FAIL', (err as Error).message);
+    }
+    if (fleetOk) {
+      const weak = fleet
+        .map(f => ({ ...f, res: classifyContextWindow(f.model, 0) }))
+        .filter(f => f.res.kind !== 'specific');
+      if (fleet.length === 0) {
+        record('ctx-window: fleet resolution', 'WARN', 'agents table has no models — probe inconclusive');
+      } else if (weak.length === 0) {
+        record('ctx-window: fleet resolution', 'PASS', `${fleet.length} live model id(s), all resolve to model-specific rows`);
+      } else {
+        const detail = weak.map(w =>
+          w.res.kind === 'catch-all'
+            ? `${w.model} -> ${w.res.key} catch-all (${w.n} agent${w.n === 1 ? '' : 's'})`
+            : `${w.model} -> fallback (${w.n} agent${w.n === 1 ? '' : 's'})`,
+        ).join(', ');
+        record('ctx-window: fleet resolution', 'WARN',
+          `${weak.length} of ${fleet.length} live model id(s) resolve weakly: ${detail}`);
+      }
+    }
+
+    const observed = getWeakCtxResolutions();
+    if (observed.length === 0) {
+      record('ctx-window: runtime weak resolutions', 'PASS', 'none observed this process');
+    } else {
+      record('ctx-window: runtime weak resolutions', 'WARN',
+        `${getWeakCtxResolutionCount()} weak lookup(s): ` +
+        observed.map(o => `${o.model} -> ${o.key ?? 'fallback'} (${o.kind}, x${o.count})`).join(', '));
     }
   }
 

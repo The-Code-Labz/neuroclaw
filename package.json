@@ -40,6 +40,7 @@
     "test:dual-model-db": "tsx --test src/agent/dual-model-db.test.ts",
     "test:escalation": "tsx --test src/agent/escalation-router.test.ts",
     "test:fleet-ctx": "tsx --test src/memory/fleet-ctx-window.test.ts",
+    "test:ctx-drift": "tsx --test src/memory/ctx-window-drift.test.ts",
     "bot:discord": "tsx src/integrations/discord-bot.ts",
     "bot:discord:watch": "tsx watch src/integrations/discord-bot.ts",
     "pydantic:install": "cd pydantic-agents && python -m venv .venv && .venv/bin/pip install -r requirements.txt",
