@@ -44,6 +44,7 @@ import {
   type HistoryTurn,
 } from '../memory/context-compactor';
 import { config } from '../config';
+import { resolveWorkspace } from '../system/workspace';
 import {
   saveMessage, deleteLastUserMessage, logAnalytics, createSession,
   getAgentByName, getAgentById, getAllAgents,
@@ -412,23 +413,38 @@ async function chatStreamOpenAI(
   // ── OpenAI Agents SDK backbone (Phase 3b) ──────────────────────────────────
   // When this provider is flagged, run the turn on @openai/agents instead of
   // the legacy loop below. Non-flagged providers fall through unchanged.
+  // Records a per-model gate rejection so the retired-loop handler below can
+  // report the ACTUAL reason. Without this the handler can only see "not routed"
+  // and always blames OPENAI_AGENTS_PROVIDERS — which is wrong (and actively
+  // harmful) whenever the provider IS enabled and the per-model gate is what
+  // refused. That false remediation was being ingested by the memory extractor
+  // and fed back to agents as fact.
+  let perModelGateRejection: { model: string } | null = null;
   {
     const backboneResolver = resolveProviderClient(agentRecord?.provider);
     if (agentRecord && agentRecord.status === 'active' && backboneEnabled(backboneResolver.key)) {
       const backboneModel = resolveAgentModel(
         agentRecord, userMessage, backboneResolver.key, backboneResolver.defaultModel,
       );
-      // Per-model gate for `litellm` only. LiteLLM is a multi-upstream proxy:
-      // some models emit native OpenAI tool_calls (backbone-ready), others (e.g.
-      // literouter/claude-*) ignore the tools array and need the legacy text-tool
-      // harness. Route only allowlisted native-tool models to the backbone; let
-      // the rest fall through to the legacy loop. Non-litellm providers are
-      // unaffected (gate is always open for them).
+      // Per-model gate for `litellm` only. LiteLLM is a multi-upstream proxy and
+      // tool-call capability is a property of the MODEL, not of LiteLLM: some emit
+      // native OpenAI tool_calls (backbone-ready), others are tool-BLIND (ignore the
+      // array and FABRICATE results) or DRIFT (tool-call-shaped TEXT with a 200 and
+      // an empty tool_calls array). Only measured-native models route here.
+      //
+      // A refused model HARD-FAILS the turn -- it does NOT fall through. The legacy
+      // text-tool harness that used to catch it was deleted in Phase 4.3. Hard-fail
+      // is the SAFE outcome: routing a blind model would silently fabricate tool
+      // results. Non-litellm providers are unaffected (gate is always open).
       const litellmGateOk = backboneResolver.key !== 'litellm'
         || config.openaiAgents.litellmNativeModels.some((m) => backboneModel.includes(m));
       if (!litellmGateOk) {
-        logger.info('openai-agents-backbone: litellm model not on native-tools allowlist — using legacy loop', {
-          agent: agentRecord.name, model: backboneModel,
+        perModelGateRejection = { model: backboneModel };
+        logger.warn('openai-agents-backbone: litellm model not on the native-tools allowlist — no route available', {
+          agent: agentRecord.name,
+          model: backboneModel,
+          allowlist: config.openaiAgents.litellmNativeModels,
+          envVar: 'OPENAI_AGENTS_LITELLM_NATIVE_MODELS',
         });
       }
       if (litellmGateOk) {
@@ -494,27 +510,54 @@ async function chatStreamOpenAI(
   // via the guard above (which returns on success). Reaching this point means the
   // provider/model was NOT routed to the backbone — either its resolver key is not
   // in OPENAI_AGENTS_PROVIDERS, or it is a non-native `litellm` model that fell
-  // through the per-model gate. No live agent is in that state (all are on a backbone
-  // provider, a CLI path, or the Claude SDK gateways), so this is a safety net, not a
-  // hot path. Surface a clear, actionable error instead of the old hand-rolled loop
+  // through the per-model gate.
+  //
+  // This IS a live path, not a theoretical safety net. A previous version of this
+  // comment claimed "no live agent is in that state" — that was false and it is what
+  // stopped anyone from treating a real outage as real: `litellm` agents pinned to a
+  // tool-BLIND local model (measured: bumblebee/gemma-3-4b, bumblebee/qwen-abliterated)
+  // are correctly refused by the per-model gate and land here on every turn. The gate
+  // is right to refuse them; there is simply no fallback left, because the text-tool
+  // harness those models need was deleted in Phase 4.3.
+  // Surface a clear, actionable error instead of the old hand-rolled loop
   // (sentinel-peek / 6-format text-tool parser / per-provider param-stripping /
   // VoidAI→CLI fallbacks — all deleted in Phase 4.3).
   const resolver = resolveProviderClient(agentRecord?.provider);
+
+  // Two DISTINCT causes reach this point. Reporting the wrong one is not a cosmetic
+  // bug: the remediation text is surfaced to the user AND ingested by the memory
+  // extractor, so a wrong fix becomes a stored "fact" that outvotes the right one.
+  const gateReason = perModelGateRejection
+    ? 'per_model_allowlist'
+    : 'provider_not_enabled';
+  const offendingModel = perModelGateRejection?.model ?? agentRecord?.model ?? '(unknown)';
+
+  const remediation = perModelGateRejection
+    ? `model '${offendingModel}' is not on OPENAI_AGENTS_LITELLM_NATIVE_MODELS `
+      + `(current: ${config.openaiAgents.litellmNativeModels.join(', ') || '(empty)'}). `
+      + `'${resolver.key}' IS already enabled — do NOT add it to OPENAI_AGENTS_PROVIDERS, that is not the gate that refused. `
+      + `Only add a model here if it emits NATIVE OpenAI tool_calls; tool-blind models will silently fabricate tool results. `
+      + `Safer fix: point this agent at a measured-native model.`
+    : `provider '${resolver.key}' is not in OPENAI_AGENTS_PROVIDERS `
+      + `(current: ${config.openaiAgents.providers.join(', ') || '(empty)'}).`;
+
   logger.error('chatStreamOpenAI: provider not routed to the agent backbone (legacy loop retired)', {
     agentId,
     agentName: agentRecord?.name,
     provider:  resolver.key,
     status:    agentRecord?.status,
+    reason:    gateReason,
+    model:     offendingModel,
   });
   logHive(
     'llm_error',
-    `${resolver.label} is not on the OpenAI Agents backbone — add '${resolver.key}' to OPENAI_AGENTS_PROVIDERS or move the agent to a claude-gateway model`,
+    `${resolver.label} turn could not run (${gateReason}): ${remediation}`,
     agentId,
-    { provider: resolver.key, model: agentRecord?.model },
+    { provider: resolver.key, model: offendingModel, reason: gateReason },
     activeRunId,
   );
-  if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `${resolver.label} is not routed to the agent backbone` });
-  await onChunk(`*(${resolver.label} isn't enabled on the agent backbone. Add '${resolver.key}' to OPENAI_AGENTS_PROVIDERS, or switch this agent to the claude-gateway provider.)*`);
+  if (ownsRun) endRun(activeRunId, { status: 'error', error_text: `${resolver.label} not routed to the agent backbone (${gateReason})` });
+  await onChunk(`*(This agent has no working route: ${remediation})*`);
   return;
 }
 
@@ -938,6 +981,15 @@ async function chatStreamClaudeCli(
         signal,       // external stop/runaway interrupt (Item C — gateway/anthropic plane)
         gateway:      gwTarget ? { baseURL: gwTarget.baseURL, apiKey: gwTarget.apiKey } : undefined,
         execEnabled:  !!agentRecord?.exec_enabled,
+        // BUG FIX: opts.cwd was never threaded through, so the SDK's own native
+        // Bash/Read/Write/Edit/Grep/Glob tools (mounted whenever execEnabled is
+        // true) fell back to `process.cwd()` — the app repo root — even though
+        // prompt-builder.ts advertises $WORKSPACE_DIR as this agent's scoped
+        // workspace via this same resolveWorkspace() call. That mismatch is what
+        // produced "File does not exist ... current working directory is
+        // /home/neuroclaw-v1" for files the agent correctly believed lived under
+        // its own nclaw-workspaces/<session>/<agent>/ dir.
+        cwd:          config.workspace.enabled ? resolveWorkspace(sessionId ?? null, agentId ?? null) : undefined,
         maxTurns:     null,   // unlimited — null/undefined both mean no cap
         onUsage:      (u) => {
           if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;

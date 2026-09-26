@@ -660,12 +660,29 @@ export const config = {
         .map((s) => s.trim())
         .filter(Boolean),
       // Per-model gate for the `litellm` provider only. LiteLLM is a multi-upstream
-      // proxy: some models expose native OpenAI tool_calls (e.g. MiniMax-M2.7) and
-      // are backbone-ready, while others (e.g. literouter/claude-* — confirmed live)
-      // ignore the tools array entirely and require the legacy text-tool harness the
-      // backbone can't reproduce. When `litellm` is in `providers`, only models whose
-      // name CONTAINS one of these entries route to the backbone; the rest stay on the
-      // legacy loop. Empty list = no litellm model routes to the backbone (safe default).
+      // proxy, and tool-call capability is a property of the MODEL, not of LiteLLM —
+      // so provider-level enablement is necessary but not sufficient. Only models whose
+      // name CONTAINS one of these entries route to the backbone.
+      //
+      // MEASURED 2026-09-25 against the live instance (probeToolCapability, force):
+      //   bumblebee/gpt-oss-20b       -> native  (clean tool_calls; backbone-ready)
+      //   bumblebee/qwen-abliterated  -> BLIND   (empty response, no tool_calls)
+      //   bumblebee/gemma-3-4b        -> BLIND   (fabricated a fake weather report
+      //                                  as if it had called the tool — silent
+      //                                  corruption, the worst failure mode)
+      //
+      // DO NOT add a model here to "fix" a failing agent. The gate refusing a model is
+      // usually CORRECT. Allowlisting a blind model does not make it work — it routes a
+      // model that invents tool results onto the backbone. Probe first, add only on a
+      // `native` verdict.
+      //
+      // NOTE: the old comment cited `literouter/claude-*` as the blind case; that
+      // upstream no longer exists on this instance. `MiniMax-M2.7` was likewise stale
+      // (not registered on this key). Both removed rather than left as false examples.
+      //
+      // There is NO fallback below this gate: the legacy text-tool harness was deleted
+      // in Phase 4.3, so a refused model hard-fails the turn. Empty list = no litellm
+      // model routes to the backbone.
       litellmNativeModels: (process.env.OPENAI_AGENTS_LITELLM_NATIVE_MODELS ?? '')
         .split(',')
         .map((s) => s.trim())
@@ -827,9 +844,11 @@ export const config = {
       // the guard. Set SUB_AGENT_BLOCKED_PARENT_PROVIDERS='' to disable.
       blockedParentProviders: (process.env.SUB_AGENT_BLOCKED_PARENT_PROVIDERS ?? 'hermes')
         .split(',').map(s => s.trim().toLowerCase()).filter(Boolean),
-      // Ollama Cloud model for the (legacy) coding sub-agent route.
-      // Retained for back-compat; the live routes are subAgent.kimi/.minimax below.
-      ollamaModel:        process.env.SUBAGENT_OLLAMA_MODEL?.trim() || 'kimi-k2.6:cloud',
+      // 2026-09-25 (Oracle): removed `ollamaModel` (SUBAGENT_OLLAMA_MODEL).
+      // It was kept "for back-compat" but had ZERO consumers — SubAgentProvider
+      // is 'kimi' | 'minimax' | 'hermes' and the Ollama Cloud host it named is
+      // dead. A config field nothing reads, naming a host that 404s, is not
+      // back-compat; it is a false trail for the next reader.
       // Native coding sub-agent route — Kimi for Coding (Moonshot), OpenAI-compatible.
       // The /coding endpoint gates by client identity, so a recognized coding-agent
       // User-Agent is required (plain requests get 403). Same key as the main Kimi agents.
@@ -930,11 +949,17 @@ export const config = {
   /**
    * Local llama.cpp (`llama-server`) on the dedicated GPU box.
    *
-   * SEPARATE FROM `ollama` ON PURPOSE. OLLAMA_BASE_URL points at Ollama CLOUD
-   * and carries the sub-agent coding tier (SUBAGENT_OLLAMA_MODEL). Repointing
-   * that at a local box would silently move every sub-agent onto consumer
-   * hardware. Keep the two independent so a local outage can't touch cloud
-   * routing.
+   * SEPARATE FROM `ollama` ON PURPOSE — but note the original reason has expired.
+   *
+   * It used to be "OLLAMA_BASE_URL points at Ollama Cloud and carries the
+   * sub-agent coding tier". Both halves are now false: that host is dead
+   * (removed 2026-09-25) and the sub-agent tier moved to kimi/minimax/hermes.
+   *
+   * They stay separate because they are different RUNTIMES with different
+   * failure shapes: llama-server ignores the model field, needs a 180s timeout
+   * for large-prompt prefill on a 12GB card, and wants retryMax=1 (a box that
+   * OOM'd once OOMs again). Ollama negotiates models, defaults to a small
+   * numCtx, and tolerates retries. One env var cannot tune both correctly.
    */
   get localLlm() {
     return {
@@ -961,7 +986,18 @@ export const config = {
     return {
       baseURL:      process.env.OLLAMA_BASE_URL?.trim() || 'http://localhost:11434/v1',
       model:        process.env.OLLAMA_MODEL?.trim()   || 'llama3.2',
-      enabled:      true, // no key required; offline server fails at chat time
+      // OPT-IN, gated on an explicitly configured base URL.
+      //
+      // Was hardcoded `true` ("no key required; offline server fails at chat
+      // time"). That reasoning holds for CHAT but not for the model-catalog
+      // refresher, which polls /v1/models hourly regardless of whether any agent
+      // uses the provider. With the old cloud host dead that produced a 404 WARN
+      // every hour (179 in 7 days) for a provider with 0 agents; falling back to
+      // the localhost default would merely swap it for an hourly ECONNREFUSED.
+      //
+      // Requiring an explicit URL makes "unconfigured" mean "off" instead of
+      // "poll a guess". A real local server still works — set OLLAMA_BASE_URL.
+      enabled:      !!process.env.OLLAMA_BASE_URL?.trim(),
       // Set OLLAMA_TOOLS_ENABLED=false to strip the tools array from requests.
       // Useful for local models that don't support function calling and fail
       // with premature close when they receive a tools payload.
@@ -1036,7 +1072,10 @@ export const config = {
         minimax: {
           baseURL: process.env.MINIMAX_ANTHROPIC_BASE_URL?.trim() || '',
           apiKey:  process.env.MINIMAX_ANTHROPIC_KEY?.trim()      || '',
-          model:   process.env.MINIMAX_ANTHROPIC_MODEL?.trim()    || 'MiniMax-M2.7',
+          // Default tracks the live model. Was 'MiniMax-M2.7' (stale: not registered
+          // on this key) -- same silent-wrong-model-pin class already removed from
+          // config.litellm.model. This is the NATIVE gateway lane, not LiteLLM.
+          model:   process.env.MINIMAX_ANTHROPIC_MODEL?.trim()    || 'MiniMax-M3',
         },
       },
     };
@@ -1423,8 +1462,10 @@ export const config = {
       // confusing 400. Empty means: the caller/agent must carry its own model.
       model:        process.env.LITELLM_MODEL?.trim()    || '',
       enabled:      !!(process.env.LITELLM_API_KEY?.trim() || process.env.LITELLM_BASE_URL?.trim()),
-      toolsEnabled:     process.env.LITELLM_TOOLS_ENABLED !== 'false',
-      textToolsEnabled: process.env.LITELLM_TEXT_TOOLS_ENABLED === 'true',
+      // `toolsEnabled` / `textToolsEnabled` removed 2026-09-25: ZERO consumers. They
+      // gated the legacy text-tool harness, deleted in Phase 4.3. Keeping them was a
+      // trap -- LITELLM_TOOLS_ENABLED=false read as "tools off" while the full tool
+      // array was still sent. Per-model routing is OPENAI_AGENTS_LITELLM_NATIVE_MODELS.
     };
   },
   get kestra() {
