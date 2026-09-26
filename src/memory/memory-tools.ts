@@ -7,7 +7,7 @@ import {
   indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
 import { initialSalience, clamp01 } from './memory-scorer';
-import { retrieve, type CategorizedRetrieval } from './memory-retriever';
+import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
 
 // ── In-memory prefetch cache for memory context blocks ───────────────────────
 // Reduces time-to-first-chunk by caching retrieval results across turns.
@@ -107,8 +107,11 @@ export async function searchMemoryTool(opts: {
   query:    string;
   limit?:   number;
   agentId?: string | null;
-}): Promise<CategorizedRetrieval> {
-  return retrieve({ query: opts.query, limit: opts.limit, agentId: opts.agentId });
+}): Promise<AgentFacingRetrieval> {
+  // toAgentFacing drops the duplicated `raw` ranked list. search_memory is
+  // COMPRESSION_EXEMPT — this payload reaches the model byte-identical, so the
+  // duplicate was pure token cost with no added information.
+  return toAgentFacing(await retrieve({ query: opts.query, limit: opts.limit, agentId: opts.agentId }));
 }
 
 // ── write_vault_note ─────────────────────────────────────────────────────────
@@ -210,7 +213,7 @@ export async function retrieveRelevantMemoryTool(opts: {
   query:    string;
   limit?:   number;
   agentId?: string | null;
-}): Promise<CategorizedRetrieval> {
+}): Promise<AgentFacingRetrieval> {
   return searchMemoryTool(opts);
 }
 

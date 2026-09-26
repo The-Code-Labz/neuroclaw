@@ -15,8 +15,12 @@ export interface RetrievalHit {
   score:    number;             // composite 0–1
   agent_id?: string | null;
   memory_id?: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  raw:      any;
+  // NOTE: there is deliberately NO per-hit `raw` DB row here. It used to carry
+  // a full memory_index row per hit and had ZERO consumers anywhere in src/
+  // (grep-verified 2026-09-26) while `search_memory` is COMPRESSION_EXEMPT —
+  // its output reaches the model byte-identical. 20 hits x a full row was the
+  // single largest slice of an ~11.7k-token memory call. Do not re-add it
+  // without a consumer; add explicit named fields instead.
 }
 
 export interface RetrieveOptions {
@@ -33,7 +37,39 @@ export interface CategorizedRetrieval {
   procedures:  RetrievalHit[];     // procedural
   insights:    RetrievalHit[];     // insight + semantic-as-rule
   preferences: RetrievalHit[];     // preference
-  raw:         RetrievalHit[];     // full ranked list
+  raw:         RetrievalHit[];     // full ranked list (IN-PROCESS ONLY — see AgentFacingRetrieval)
+}
+
+/**
+ * Agent-facing projection of CategorizedRetrieval — what `search_memory`
+ * actually returns to the model.
+ *
+ * WHY THIS EXISTS: `search_memory` is in COMPRESSION_EXEMPT_TOOLS, so its
+ * result reaches the model byte-identical — no rtk/lite/headroom engine ever
+ * touches it. Payload SHAPE is therefore the only lever on its token cost.
+ *
+ * `raw` is the full ranked list, and categorize()'s switch has a `default`
+ * branch, so every hit already appears in exactly one of the four category
+ * arrays. The union of the four IS raw (pinned by an invariant test). Emitting
+ * both duplicates the entire result set for zero added information.
+ *
+ * `raw` REMAINS on CategorizedRetrieval for in-process callers that need the
+ * ranked ordering (context-compactor.ts, diagnostics/memory-check.ts). It is
+ * dropped only here, at the tool boundary.
+ */
+export interface AgentFacingRetrieval {
+  query:       string;
+  total:       number;
+  memory:      RetrievalHit[];
+  procedures:  RetrievalHit[];
+  insights:    RetrievalHit[];
+  preferences: RetrievalHit[];
+}
+
+/** Strip the duplicated ranked list before the result crosses to the model. */
+export function toAgentFacing(r: CategorizedRetrieval): AgentFacingRetrieval {
+  const { raw: _raw, ...lean } = r;
+  return lean;
 }
 
 // ── Source: the active MemoryStore (sqlite or supabase) ──────────────────────
@@ -43,8 +79,6 @@ function rowToHit(
   source: RetrievalSource,
   scoreOverride?: number,
 ): RetrievalHit {
-  // Strip the raw embedding vector if present — cosine was already computed.
-  const { embedding: _emb, ...safeRow } = r as MemoryIndexRow & { embedding?: unknown };
   return {
     // D5 — was hardcoded 'sqlite' regardless of the active backend, which
     // mislabelled every Supabase result and actively obstructed diagnosis.
@@ -60,7 +94,6 @@ function rowToHit(
     }),
     agent_id:   r.agent_id,
     memory_id:  r.id,
-    raw:        safeRow,
   };
 }
 
