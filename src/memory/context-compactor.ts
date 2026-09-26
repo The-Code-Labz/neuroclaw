@@ -164,11 +164,27 @@ export interface CtxResolution {
  * row IS the best available knowledge and is not drift. When a new catch-all
  * row is added to MODEL_CTX_WINDOWS it must be added here too; an omission is
  * itself visible, as ids extending past the new catch-all stop warning.
+ *
+ * KNOWN LIMIT — this is an allowlist of keys we have RECOGNISED as generic; it
+ * cannot detect a key that looks model-specific but later becomes an accidental
+ * catch-all for a longer live id. Real example: 'claude-haiku-4' is absent here
+ * (it reads as a specific row), so the live 'claude-haiku-4-5-20251001' matches
+ * it as a plain prefix and classifies 'specific' — never warned, despite being
+ * structurally the identical risk shape. It is deliberately NOT added: Haiku 4.5
+ * really is 200k, so the inherited value is correct and a warning would be pure
+ * noise. The detector narrows this blind spot; it does not close it.
+ *
+ * FALSE POSITIVES ARE ACCEPTED BY DESIGN. 'gemma-3' is listed even though every
+ * gemma-3 variant publishes the same 131,072 — so 'gemma-3-4b' will warn while
+ * its inherited window is right. That trade is deliberate: a false positive
+ * costs one verification, a false negative costs days of silent wrong-window
+ * compaction (the bug that produced this file). Fail toward warning.
  */
 const CTX_WINDOW_CATCH_ALL_KEYS: ReadonlySet<string> = new Set([
   'grok-4', 'gpt-5', 'gpt-4',
   'kimi', 'minimax',
   'llama3', 'mistral', 'mixtral', 'deepseek', 'qwen', 'phi',
+  'gemma-3',
 ]);
 
 /**
@@ -206,6 +222,17 @@ export function resolveContextWindow(model: string | undefined, fallback: number
 // in the same commit as this counter by deliberate policy (unresolvedAgeCount
 // originally shipped incrementing into the void — a getter without a reader
 // is dead telemetry).
+//
+// UNBOUNDED BY DESIGN, bounded in practice by the CALLERS. The Map is never
+// evicted, so cardinality is exactly "distinct model ids seen this process".
+// Every caller was enumerated and all are DB/config-sourced, never raw user
+// text: maybeCompactHistory (5 alfred.ts call sites, all passing
+// agentRecord?.model) and applyGatewayEnv in providers/claude-cli (opts.model,
+// tracing to agentRecord?.model || r.defaultModel). Both read agents.model,
+// currently 12 distinct values. The only growth vector is an operator
+// repeatedly writing novel strings into agents.model — admin-only, and it
+// would show up in this very counter. Add an eviction policy before wiring
+// any caller that can pass an attacker- or user-supplied model id.
 
 export interface WeakCtxResolution {
   /** Bare (provider-stripped, lowercased) model id, as first seen. */
