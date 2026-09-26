@@ -635,7 +635,7 @@ async function refreshLiteLlm(): Promise<{ added: number; updated: number; missi
 
 // The claude-gateway plane drives models through LiteLLM's Anthropic /v1/messages
 // endpoint, which registers a DIFFERENT (much smaller) model set than the OpenAI
-// chat-completions endpoint — e.g. void/* and the metered claude-literouter models
+// chat-completions endpoint — e.g. void/* and some metered upstream models
 // 404/403/500 on /v1/messages even though they list on /models. There's no metadata
 // route with our restricted key, so probe each chat model against /v1/messages
 // (max_tokens:1) and keep only those returning 200. Runs in the scheduled catalog

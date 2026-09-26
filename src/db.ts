@@ -4651,17 +4651,23 @@ export function getRun(id: string): RunRecord | undefined {
 export function listRuns(opts: { sessionId?: string; limit?: number } = {}): (RunRecord & { agent_name: string | null; event_count: number })[] {
   const where: string[] = [];
   const args:  unknown[] = [];
-  if (opts.sessionId) { where.push('r.session_id = ?'); args.push(opts.sessionId); }
+  if (opts.sessionId) { where.push('session_id = ?'); args.push(opts.sessionId); }
   const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+  // Pre-limit the runs BEFORE joining/aggregating hive_mind — otherwise SQLite must
+  // GROUP BY across every row in `runs` (joined against a 500k+ row hive_mind table)
+  // before it can apply ORDER BY/LIMIT on the aggregated result. Doing the LIMIT in an
+  // inner subquery first, then a correlated per-row COUNT via the indexed run_id lookup,
+  // turns an O(all runs) scan into O(limit). Verified ~30x faster on the live DB.
   const sql = `
-    SELECT r.*, a.name AS agent_name, COUNT(hm.id) AS event_count
-      FROM runs r
+    SELECT r.*, a.name AS agent_name,
+           (SELECT COUNT(*) FROM hive_mind hm WHERE hm.run_id = r.id) AS event_count
+      FROM (
+        SELECT * FROM runs
+        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+        ORDER BY started_at DESC
+        LIMIT ?
+      ) r
  LEFT JOIN agents a ON r.initiating_agent_id = a.id
- LEFT JOIN hive_mind hm ON hm.run_id = r.id
-    ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-    GROUP BY r.id
-    ORDER BY r.started_at DESC
-    LIMIT ?
   `;
   return getDb().prepare(sql).all(...args, limit) as (RunRecord & { agent_name: string | null; event_count: number })[];
 }

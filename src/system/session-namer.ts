@@ -2,6 +2,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { getSessionById, getSessionMessages, updateSessionTitle } from '../db';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { REASONING_LANE_MIN_TOKENS } from '../utils/reasoning-strip';
 
 // Only sessions a human actually reads get auto-titled. Machinery sources
 // (comms/spawn/step/sentinel/cron/agent_task/unknown) are skipped so the titler
@@ -50,7 +51,13 @@ Title:`;
       model,
       messages: [{ role: 'user', content: prompt }],
       temperature: 0.3,
-      max_tokens: 20,
+      // A title is only ~5-10 tokens, but this is the `preferMinimax` reasoning
+      // lane: the model emits a variable preamble FIRST. The former budget of 20
+      // sat below the measured minimum (27), so the response was 100% preamble,
+      // sanitized to '' by stripReasoningTags, and the `!generated` guard below
+      // silently returned — the session kept its `Chat <timestamp>` fallback.
+      // 25 such no-ops in 24h (metric: bg reasoning preamble consumed, 2026-09-25).
+      max_tokens: REASONING_LANE_MIN_TOKENS,
     }, { preferMinimax: true, label: 'session-namer' });
 
     const generated = completion.choices[0]?.message?.content?.trim() ?? '';
