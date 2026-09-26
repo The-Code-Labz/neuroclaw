@@ -104,10 +104,29 @@ export function stripReasoningTags(text: string): string {
   }
 
   // 2. Orphan close — keep only what follows the last unmatched closer.
+  //
+  // STRUCTURED-OUTPUT GUARD (2026-09-26): "everything before the closer is
+  // preamble" holds for prose, but is DESTRUCTIVE when the response is JSON and
+  // a bare closer lands inside it. Observed in production on review-tier1:
+  //
+  //   {"</think>escalate": false,…  → sliced to  escalate": false,…  (lost `{"`)
+  //   {"escal</think>ate": false,…  → sliced to  ate": false,…       (lost `{"escal`)
+  //
+  // Both then failed JSON.parse and fell open — while reporting reasoningLeak:false,
+  // because the markers WERE removed. The diagnostic detects leaks, not over-strips,
+  // so this read as "not a C1 problem" for a full day.
+  //
+  // When the discarded head is the START of structured output, the closer is an
+  // artifact embedded in the answer, not a boundary before it: drop the tags in
+  // place and keep the payload. Prose is unaffected — its head does not begin
+  // with `{`/`[`, so it still slices.
   const closes = [...prev.matchAll(ANY_CLOSE_G)];
   if (closes.length) {
     const last = closes[closes.length - 1];
-    prev = prev.slice((last.index ?? 0) + last[0].length).trim();
+    const head = prev.slice(0, last.index ?? 0);
+    prev = /^\s*[{[]/.test(head)
+      ? prev.replace(ANY_CLOSE_G, '').trim()
+      : prev.slice((last.index ?? 0) + last[0].length).trim();
   }
 
   // 3. Dangling open — the answer was never generated; drop the partial preamble.

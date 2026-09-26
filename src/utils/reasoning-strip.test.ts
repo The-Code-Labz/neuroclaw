@@ -103,3 +103,40 @@ test('no decision present → null, so callers pick their own default', () => {
 
 test('word-boundary — does not match inside another word', () =>
   assert.equal(extractYesNo('yesterday the nobody left'), null));
+
+// ── structured-output guard (2026-09-26 review-tier1 over-strip) ────────────
+// These reproduce production rows from metric.review.fail_open.tier1 byte for
+// byte. They FAIL on pristine HEAD: the orphan-close rule sliced away the JSON
+// opening, so the payload was unparseable — while reasoningLeak reported false,
+// because the markers really were removed. A leak detector cannot see an
+// over-strip, which is why this survived a full day as "not a C1 problem".
+
+test('OVER-STRIP — bare closer after `{"` must not eat the JSON opening', () => {
+  const out = stripReasoningTags('{"</think>escalate": false, "passed": true}');
+  assert.equal(out, '{"escalate": false, "passed": true}');
+  assert.doesNotThrow(() => JSON.parse(out));
+});
+
+test('OVER-STRIP — bare closer mid-key must not eat the head', () => {
+  const out = stripReasoningTags('{"escal</think>ate": false, "passed": true}');
+  assert.equal(out, '{"escalate": false, "passed": true}');
+  assert.doesNotThrow(() => JSON.parse(out));
+});
+
+test('OVER-STRIP — applies to arrays too', () =>
+  assert.equal(stripReasoningTags('[{"a</think>": 1}]'), '[{"a": 1}]'));
+
+test('OVER-STRIP — multiple embedded closers all removed in place', () => {
+  const out = stripReasoningTags('{"a</think>": 1, "b</think>": 2}');
+  assert.equal(out, '{"a": 1, "b": 2}');
+  assert.doesNotThrow(() => JSON.parse(out));
+});
+
+test('OVER-STRIP guard does NOT change prose orphan-close behaviour', () => {
+  // Head is not structured output, so the closer is still a preamble boundary.
+  assert.equal(stripReasoningTags('Let me think</think>The answer is 42'), 'The answer is 42');
+  assert.equal(stripReasoningTags('preamble</think>a</think>b'), 'b');
+});
+
+test('OVER-STRIP guard preserves the normal balanced+JSON path', () =>
+  assert.equal(stripReasoningTags('<think>r</think>{"passed":true}'), '{"passed":true}'));

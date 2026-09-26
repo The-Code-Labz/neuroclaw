@@ -152,7 +152,12 @@ export const config = {
       provider:    process.env.BG_PROVIDER?.trim()      || 'openrouter',
       model:       process.env.BG_MODEL?.trim()         || 'google/gemini-2.5-flash-lite',
       // Default VoidAI model for the "rest" of the background tasks.
-      voidaiModel: process.env.BG_VOIDAI_MODEL?.trim()  || 'gpt-4.1-nano',
+      // NOT gpt-4.1-nano: that id exists on openrouter/abacus/omniroute but NOT on
+      // VoidAI, so the default lane returned `404 Model does not exist` for every
+      // call (verified live 2026-09-26). Latent only because all 25 bgChatCompletion
+      // call sites currently pass preferMinimax/preferGemini — the first consumer to
+      // omit a lane flag would have hit a silent 404. gpt-4.1-mini verified working.
+      voidaiModel: process.env.BG_VOIDAI_MODEL?.trim()  || 'gpt-4.1-mini',
       // Gemini model for preferGemini callers (extractor, profiler).
       geminiModel: process.env.BG_GEMINI_MODEL?.trim()  || 'google/gemini-2.5-flash-lite',
     };
