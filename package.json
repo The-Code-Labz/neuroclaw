@@ -45,7 +45,8 @@
     "pydantic:install": "cd pydantic-agents && python -m venv .venv && .venv/bin/pip install -r requirements.txt",
     "pydantic:run": "cd pydantic-agents && ./run-all.sh",
     "docs": "typedoc",
-    "docs:check": "tsx scripts/docs-freshness.ts"
+    "docs:check": "tsx scripts/docs-freshness.ts",
+    "test:litellm-gate": "tsx --test src/agent/litellm-gate.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
