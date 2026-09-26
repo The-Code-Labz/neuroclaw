@@ -178,7 +178,16 @@ export async function retrieve(opts: RetrieveOptions): Promise<CategorizedRetrie
   return categorize(opts.query, ranked);
 }
 
-function categorize(query: string, ranked: RetrievalHit[]): CategorizedRetrieval {
+/**
+ * Exported for the invariant test ONLY.
+ *
+ * toAgentFacing() drops `raw` on the premise that the union of the four
+ * category arrays IS `raw` — which holds only because the switch below has a
+ * `default` branch that catches every unrecognised type. If someone adds a
+ * `case` that breaks WITHOUT pushing, hits silently vanish from the model's
+ * view. memory-payload.test.ts pins that.
+ */
+export function categorize(query: string, ranked: RetrievalHit[]): CategorizedRetrieval {
   const memory:      RetrievalHit[] = [];
   const procedures:  RetrievalHit[] = [];
   const insights:    RetrievalHit[] = [];

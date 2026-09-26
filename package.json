@@ -47,7 +47,8 @@
     "pydantic:run": "cd pydantic-agents && ./run-all.sh",
     "docs": "typedoc",
     "docs:check": "tsx scripts/docs-freshness.ts",
-    "test:litellm-gate": "tsx --test src/agent/litellm-gate.test.ts"
+    "test:litellm-gate": "tsx --test src/agent/litellm-gate.test.ts",
+    "test:mem-payload": "tsx --test src/memory/memory-payload.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",
