@@ -149,3 +149,105 @@ export function rankScore(opts: {
   const decay = timeDecayMultiplier(opts.created_at, opts.type);
   return clamp01(opts.salience * 0.6 * decay + opts.importance * 0.4 * decay);
 }
+
+// ── Lexical relevance (D5) ───────────────────────────────────────────────────
+// WHY THIS EXISTS: the vector pass scores `0.6*similarity + 0.4*baseline`, but
+// the lexical pass historically scored `1.0*baseline` — NO query-relevance term
+// at all. Both were then merged and sorted on the same list. Those are
+// incomparable scales: a keyword hit with high stored salience and a
+// decay-exempt type mathematically outranks a strong semantic match, which is
+// exactly the "relevance isn't ranked right" symptom.
+//
+// The stores DO compute relevance and then discard it:
+//   • sqlite FTS branch ORDERs BY bm25 but SELECTs only `mi.*` — the rank is
+//     never returned, and the retriever's re-sort destroys that ordering.
+//   • sqlite LIKE fallback orders by salience/importance — no relevance.
+//   • supabase filters by Postgres FTS then orders by SALIENCE only (no
+//     ts_rank) — on the live backend the lexical pass is a pure popularity
+//     contest among rows that happen to match.
+// Surfacing a real rank means changing the store interface AND adding a
+// supabase RPC (PostgREST can't project ts_rank through .textSearch). That's a
+// migration. This computes relevance in-process instead: backend-agnostic,
+// no schema change, and uniform across all three paths above.
+
+const LEX_STOPWORDS = new Set([
+  'the','and','for','are','but','not','you','your','with','this','that','from',
+  'have','has','had','was','were','what','when','where','which','who','how',
+  'why','can','will','would','should','could','did','does','done','about',
+  'into','than','then','they','them','there','their','been','being','its',
+]);
+
+/** Cheap suffix normaliser. FTS5 and Postgres `websearch` both STEM; a raw
+ *  token comparison would score a legitimately-stemmed match at 0 relevance
+ *  and bury it. This closes the common cases; LEXICAL_MATCH_FLOOR covers the
+ *  rest. */
+function lexStem(t: string): string {
+  if (t.length > 5 && t.endsWith('ing')) return t.slice(0, -3);
+  if (t.length > 4 && t.endsWith('ed'))  return t.slice(0, -2);
+  if (t.length > 4 && t.endsWith('es'))  return t.slice(0, -2);
+  if (t.length > 3 && t.endsWith('s') && !t.endsWith('ss')) return t.slice(0, -1);
+  return t;
+}
+
+export function lexTokens(s: string): Set<string> {
+  const out = new Set<string>();
+  for (const raw of (s.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).slice(0, 200)) {
+    if (LEX_STOPWORDS.has(raw)) continue;
+    out.add(lexStem(raw));
+  }
+  return out;
+}
+
+// A row returned by the lexical pass ALREADY matched the store's FTS query.
+// That match is itself evidence of relevance, so relevance can never be 0 —
+// otherwise stemming/synonym matches our tokenizer misses would be buried
+// below unrelated high-salience rows, trading one ranking bug for another.
+export const LEXICAL_MATCH_FLOOR = 0.35;
+// Title hits are the strongest lexical signal. Bounded so a title match lifts
+// a partial body match without letting a 1-word title dominate.
+export const LEXICAL_TITLE_BOOST = 0.25;
+
+/**
+ * Query-relevance for a lexically-matched row, on the SAME 0..1 scale as
+ * cosine similarity so `0.6*relevance + 0.4*baseline` is directly comparable
+ * to the vector pass's blend.
+ *
+ * Coverage (|Q∩T| / |Q|), NOT Jaccard: Jaccard penalises long summaries — a
+ * detailed row that fully answers the query would score LOW purely for having
+ * more tokens than the query. Coverage asks the right question: how much of
+ * what was asked does this row actually contain.
+ */
+export function lexicalRelevanceFor(
+  q: Set<string>,
+  row: { title: string; summary?: string | null; tags?: string | null },
+): number {
+  // Caller MUST have checked q.size > 0. With no query tokens relevance is
+  // UNKNOWABLE, not zero — and returning any number here would be wrong in
+  // both directions (0 buries every lexical hit; 1 inflates them to >=0.6 via
+  // the blend, ABOVE most vector hits). The caller skips blending entirely in
+  // that case and falls back to baseline-only, i.e. pre-D5 behaviour.
+  if (q.size === 0) return LEXICAL_MATCH_FLOOR;
+
+  const titleTok = lexTokens(row.title ?? '');
+  const bodyTok  = lexTokens(`${row.summary ?? ''} ${row.tags ?? ''}`);
+
+  let bodyHits = 0, titleHits = 0;
+  for (const t of q) {
+    if (titleTok.has(t)) { titleHits++; bodyHits++; continue; }
+    if (bodyTok.has(t))  bodyHits++;
+  }
+
+  const coverage  = bodyHits  / q.size;
+  const titleCov  = titleHits / q.size;
+  return clamp01(Math.max(LEXICAL_MATCH_FLOOR, coverage * (1 + LEXICAL_TITLE_BOOST * titleCov)));
+}
+
+/** Convenience wrapper: tokenises the query per call. The hot path uses
+ *  lexicalRelevanceFor() with tokens hoisted out of the row loop — otherwise
+ *  the query is re-tokenised once per hit. */
+export function lexicalRelevance(
+  query: string,
+  row: { title: string; summary?: string | null; tags?: string | null },
+): number {
+  return lexicalRelevanceFor(lexTokens(query), row);
+}

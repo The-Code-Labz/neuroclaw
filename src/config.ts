@@ -183,6 +183,10 @@ export const config = {
       preinjectEnabled:    (process.env.MEMORY_PREINJECT_ENABLED ?? 'true').toLowerCase() !== 'false',
       preinjectMax:        parseInt(process.env.MEMORY_PREINJECT_MAX ?? '5', 10),
       preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.45'),
+      // D5 — blend query relevance into the LEXICAL pass so its scores are on
+      // the same scale as the vector pass before the two are merged+sorted.
+      // Set false to restore the pre-D5 baseline-only lexical score.
+      lexicalRelevanceEnabled: (process.env.MEMORY_LEXICAL_RELEVANCE_ENABLED ?? 'true').toLowerCase() !== 'false',
       // Bulk-import parallelism. The importer fans out N exchanges through the
       // extractor concurrently — each in-flight worker = one outstanding LLM
       // call. Higher = faster imports until VoidAI rate-limits push back. Set

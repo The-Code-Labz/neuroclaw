@@ -1,7 +1,7 @@
 import { touchMemoryAccess, type MemoryIndexRow } from './memory-service';
 import { getMemoryStore } from './memory-store';
 import { embedText } from './embeddings';
-import { rankScore, clamp01 } from './memory-scorer';
+import { rankScore, clamp01, lexTokens, lexicalRelevanceFor } from './memory-scorer';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -101,7 +101,11 @@ function rowToHit(
  * Two-pass recall over the active store:
  *   1. Vector pass — `store.matchByVector` returns rows with raw cosine ≥ 0.30;
  *      each is blended with the salience/importance/recency baseline (0.6/0.4).
- *   2. Lexical pass — `store.searchMemoryIndex` (FTS) adds exact/legacy hits.
+ *   2. Lexical pass — `store.searchMemoryIndex` (FTS) adds exact/legacy hits,
+ *      blended 0.6/0.4 against query relevance (D5) using the SAME shape as
+ *      the vector pass. Before D5 this pass scored `1.0*baseline` with no
+ *      relevance term, so a popular keyword hit outranked a strong semantic
+ *      match once the two lists were merged.
  * Merged + de-duplicated by memory id, sorted by composite score.
  */
 // D3 — soft affinity, NOT a hard filter. A hard agent filter would regress
@@ -153,10 +157,25 @@ async function searchStore(
   }
 
   const lexical = await store.searchMemoryIndex(query, limit);
+  // D5 — hoisted out of the loop: re-tokenising the query per hit is pure waste.
+  // Empty set (blank / stopword-only / punctuation query) means relevance is
+  // unknowable, so we fall back to the pre-D5 baseline-only score rather than
+  // invent a number. That matters on sqlite: a query FTS can't parse falls
+  // through to `LIKE '%%'`, which matches EVERY row — blending a fabricated
+  // relevance there would promote arbitrary high-salience rows.
+  const lexRelOn = config.memory.lexicalRelevanceEnabled;
+  const qTokens  = lexRelOn ? lexTokens(query) : new Set<string>();
+  const blendLex = lexRelOn && qTokens.size > 0;
   for (const r of lexical) {
     if (merged.has(r.id)) continue;
     const base = rankScore({ salience: r.salience, importance: r.importance, created_at: r.created_at, type: r.type });
-    merged.set(r.id, rowToHit(r, source, clamp01(base * affinityMultiplier(r, opts))));
+    // Same 0.6/0.4 shape as the vector pass above — that symmetry is the whole
+    // point: the two passes are merged and sorted on one list below, so their
+    // scores have to mean the same thing.
+    const scored = blendLex
+      ? clamp01((0.6 * lexicalRelevanceFor(qTokens, r) + 0.4 * base) * affinityMultiplier(r, opts))
+      : clamp01(base * affinityMultiplier(r, opts));
+    merged.set(r.id, rowToHit(r, source, scored));
   }
 
   return Array.from(merged.values()).sort((a, b) => b.score - a.score).slice(0, limit);
