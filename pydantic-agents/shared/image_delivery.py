@@ -157,3 +157,39 @@ def image_tool_result(source_path: str, text: str):
     except Exception as exc:  # noqa: BLE001 — degrade to text on ANY failure
         logger.warning("image_tool_result: falling back to text-only: %s", exc)
         return text
+
+
+def images_tool_result(source_paths: list[str], text: str):
+    """Batch variant of ``image_tool_result`` — returns ``[text, Image, Image, ...]``
+    for callers that legitimately produce multiple images from one call (e.g. a
+    provider that batch-generates server-side, such as Grok Imagine's web UI).
+
+    Each path is loaded independently; a single unreadable/corrupt file is
+    skipped rather than aborting the whole batch. Falls back to plain ``text``
+    only if EVERY path fails to load.
+    """
+    try:
+        from fastmcp.utilities.types import Image  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("images_tool_result: FastMCP Image unavailable, falling back to text-only: %s", exc)
+        return text
+
+    blocks: list = [text]
+    dirs_pruned: set[str] = set()
+    for source_path in source_paths:
+        try:
+            data = Path(source_path).read_bytes()
+            ext = Path(source_path).suffix.lstrip(".").lower() or "png"
+            if ext == "jpg":
+                ext = "jpeg"
+            blocks.append(Image(data=data, format=ext))
+            parent = str(Path(source_path).parent)
+            if parent not in dirs_pruned:
+                _prune_output_dir(Path(source_path).parent, _RETAIN_RECENT)
+                dirs_pruned.add(parent)
+        except Exception as exc:  # noqa: BLE001 — skip this one image, keep the rest
+            logger.warning("images_tool_result: skipping unreadable image %s: %s", source_path, exc)
+
+    if len(blocks) == 1:  # every path failed to load
+        return text
+    return blocks

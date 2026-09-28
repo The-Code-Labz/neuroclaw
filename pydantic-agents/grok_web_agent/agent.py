@@ -1,4 +1,5 @@
-"""Grok web agent — generates images via grok.com (Aurora model) and answers
+"""Grok web agent — generates images via grok.com's Grok Imagine (Grok Imagine /
+Grok Imagine 2 / Grok Imagine Quality tiers — there is no "Aurora" model) and answers
 live-web/X-grounded search queries, exposed as FastMCP.
 
 Drives grok.com with Playwright so image generation uses the web-tier quota (no
@@ -9,11 +10,15 @@ Tools:
   grok_web_setup_complete()                — close setup browser, save session profile
   grok_web_import_cookies(cookies_path)    — import Cookie-Editor JSON export (VPS setup)
   grok_web_load_storage_state(path)        — import cookies from a Playwright storage_state.json
-  grok_web_generate_image(prompt)          — text → image file via grok.com Aurora
+  grok_web_generate_image(prompt)          — text → image file via grok.com Grok Imagine
+  grok_web_generate_image_batch(prompt)    — text → the FULL server-side batch (8-16+ candidates)
   grok_web_search(query)                   — live web/X-grounded search → answer + cited sources
+  grok_web_remember_image(image_path, label) — store image under a named label
+  grok_web_recall_image(label)             — retrieve stored image path (omit for last generated)
 
 Return format:
-  generate_image: "path: /abs/path/image.png\\ndescription: <prompt>"
+  generate_image:       "path: /abs/path/image.png\\ndescription: <prompt>"
+  generate_image_batch:  "paths: [p1, p2, ...]\\ndescription: <prompt>"
   search:         "answer: <text>\\nsources:\\n- [title](url)\\n..."
   "Error: <reason>"
 """
@@ -32,7 +37,7 @@ from dotenv import load_dotenv
 from fastmcp import FastMCP
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
 
-from shared.image_delivery import image_tool_result
+from shared.image_delivery import image_tool_result, images_tool_result
 
 load_dotenv()
 
@@ -125,6 +130,14 @@ _setup_context:    Optional[BrowserContext] = None
 _gen_playwright: Optional[Playwright]    = None
 _gen_context:    Optional[BrowserContext] = None
 _gen_lock = asyncio.Lock()
+
+# Session memory — module-level, shared across all callers (single-user setup).
+# Moved here from grok_image_agent: this server protects a real stateful
+# resource (the logged-in browser session), so "recall the last thing I
+# generated" is a genuinely useful bookmark on top of it.
+_memory: dict[str, str] = {}
+_last_image: Optional[str] = None
+_memory_lock = asyncio.Lock()
 
 mcp = FastMCP("grok-web-agent")
 
@@ -267,8 +280,20 @@ async def _dismiss_overlays(page: Page) -> None:
 
 # ── Prompt submission ──────────────────────────────────────────────────────────
 
-async def _submit_prompt(page: Page, text: str) -> None:
-    """Type a prompt into the Grok Imagine input and send it."""
+async def _submit_prompt(
+    page: Page, text: str, extra_send_selectors: Optional[list[str]] = None
+) -> None:
+    """Type a prompt into the Grok Imagine input and send it.
+
+    extra_send_selectors: page-specific submit-button selectors to try BEFORE
+    the generic chat/_SEND_SELECTORS list. Needed for the post-upload edit
+    composer on grok.com/imagine, whose submit control is
+    `button[aria-label="Edit"]` — not "Submit"/"Send" like the chat composer.
+    Without this, `_submit_prompt` silently falls back to pressing Enter,
+    which this editor's ProseMirror box does NOT treat as submit (confirmed
+    live 2026-09-27: Enter leaves the prompt sitting in the box untouched and
+    the canvas idle for the full 300s watcher timeout — see grok_web_edit_image).
+    """
     await _dismiss_overlays(page)
     # Ensure Image mode is selected (not Agent/Video)
     try:
@@ -284,17 +309,37 @@ async def _submit_prompt(page: Page, text: str) -> None:
     await page.keyboard.press("Control+a")
     await page.keyboard.press("Delete")
     await page.keyboard.type(text, delay=15)
-    # Try dedicated send button first, fall back to Enter
+
+    async def _try_click_enabled(selectors: list[str], deadline: float) -> bool:
+        """Poll `selectors` in order until one exists AND is enabled, or deadline passes."""
+        loop = asyncio.get_running_loop()
+        while loop.time() < deadline:
+            for sel in selectors:
+                try:
+                    btn = await page.query_selector(sel)
+                    if btn and await btn.is_enabled():
+                        await btn.click()
+                        return True
+                except Exception:
+                    pass
+            await asyncio.sleep(0.5)
+        return False
+
+    # extra_send_selectors are page-context-specific (e.g. aria-label="Edit" on
+    # the post-upload editor) and must NOT be mixed into the same poll as the
+    # generic chat _SEND_SELECTORS: a generic selector like
+    # `button[type="submit"]` or `[class*="send"] button` can match some
+    # unrelated, already-enabled control elsewhere on a richer page (e.g. the
+    # edit page's Share/Segments panels) and get clicked first, silently
+    # submitting nothing while `sent=True` short-circuits the real button.
+    # Give the specific selector the full window on its own before ever
+    # falling back to the generic list.
+    loop = asyncio.get_running_loop()
     sent = False
-    for sel in _SEND_SELECTORS:
-        try:
-            btn = await page.wait_for_selector(sel, timeout=2_000)
-            if btn:
-                await btn.click()
-                sent = True
-                break
-        except Exception:
-            pass
+    if extra_send_selectors:
+        sent = await _try_click_enabled(extra_send_selectors, loop.time() + 10)
+    if not sent:
+        sent = await _try_click_enabled(_SEND_SELECTORS, loop.time() + 3)
     if not sent:
         await page.keyboard.press("Enter")
 
@@ -515,6 +560,233 @@ async def _wait_for_and_save_image(page: Page) -> str:
     return os.path.abspath(path)
 
 
+async def _wait_for_and_save_image_batch(page: Page) -> list[str]:
+    """Batch variant of `_wait_for_and_save_image`.
+
+    Grok Imagine's web UI batch-generates N candidates per prompt server-side
+    (confirmed: `mediaGenInput.numOfImages: 8` committed via WebSocket before
+    the DOM even renders a result — see routes.ts comment for the full trace).
+    Rather than grabbing the first candidate and discarding the rest (which was
+    the original, incorrect assumption), this waits for the full batch to land
+    and returns every candidate's saved path.
+
+    Detects "batch settled" by requiring the count of new large data:image
+    srcs (above the pre-submit baseline) to stay unchanged across two
+    consecutive 2s polls, once `_result_ready()` is true — images render
+    progressively, so a single snapshot right at result-ready can undercount.
+
+    NOTE: this is the text-to-image (grok_web_generate_image) capture path —
+    inline base64 data: URIs only. grok_web_edit_image does NOT use this: its
+    post-upload UI serves results as hosted assets.grok.com URLs instead (no
+    data: URIs at all — confirmed live 2026-09-27), so it has its own capture
+    function, `_wait_for_and_save_edit_result`, below.
+
+    Returns:
+        List of absolute paths to saved files (length >= 1 on success).
+        Raises asyncio.TimeoutError after 300s if nothing ever appears.
+    """
+    async def _all_big_srcs() -> list[str]:
+        """Every large main-feed data: image src currently rendered, newest first."""
+        try:
+            return await page.evaluate(
+                """() => {
+                    const out = [];
+                    for (const im of document.querySelectorAll('img[src^="data:image"]')) {
+                        const r = im.getBoundingClientRect();
+                        if (r.width < 200 || im.naturalWidth < 400) continue;
+                        out.push({top: r.top + window.scrollY, s: im.src});
+                    }
+                    out.sort((a, b) => a.top - b.top);
+                    return out.map(o => o.s);
+                }"""
+            )
+        except Exception:
+            return []
+
+    async def _result_ready() -> bool:
+        try:
+            return await page.evaluate(
+                """() => [...document.querySelectorAll('button')]
+                    .some(b => /enhance|think harder/i.test(b.innerText || ''))"""
+            )
+        except Exception:
+            return False
+
+    baseline = set(await _all_big_srcs())
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 300
+    refusal_text: Optional[str] = None
+    stable_new: list[str] = []
+    prev_count = -1
+
+    while loop.time() < deadline:
+        # Refusal detection — same phrases as the single-image path.
+        try:
+            text_els = await page.query_selector_all(
+                '[class*="message"] p, [class*="response"] p, article p'
+            )
+            for el in text_els:
+                txt = await el.inner_text()
+                if txt and any(w in txt.lower() for w in (
+                    "i can't", "i'm unable", "i cannot", "i'm not able",
+                    "can't generate", "cannot generate", "unable to generate",
+                    "not able to create", "can't create",
+                )):
+                    refusal_text = txt
+                    break
+        except Exception:
+            pass
+        if refusal_text:
+            break
+
+        try:
+            await page.evaluate("window.scrollTo(0, 0)")
+        except Exception:
+            pass
+
+        if await _result_ready():
+            current = [s for s in await _all_big_srcs() if s not in baseline]
+            if current and len(current) == prev_count:
+                stable_new = current
+                break
+            prev_count = len(current)
+
+        await asyncio.sleep(2)
+    else:
+        raise asyncio.TimeoutError()
+
+    if refusal_text:
+        return [f"REFUSAL:{refusal_text}"]
+
+    if not stable_new:
+        raise asyncio.TimeoutError()
+
+    paths: list[str] = []
+    for src in stable_new:
+        try:
+            data = base64.b64decode(src.split(",", 1)[1])
+        except Exception:
+            continue
+        if len(data) < _MIN_IMAGE_BYTES:
+            continue
+        if data[:4] == b"\x89PNG":
+            ext = "png"
+        elif data[:3] == b"\xff\xd8\xff":
+            ext = "jpg"
+        elif data[:4] == b"RIFF":
+            ext = "webp"
+        else:
+            ext = "png"
+        path = os.path.join(OUTPUT_DIR, f"{uuid.uuid4().hex}.{ext}")
+        Path(path).write_bytes(data)
+        paths.append(os.path.abspath(path))
+
+    if not paths:
+        raise asyncio.TimeoutError()
+    return paths
+
+
+# Path segment that marks a real generated/edited-result asset on
+# assets.grok.com, as opposed to the raw uploaded source (hosted at
+# `.../<uuid>/content`) or the user's own avatar
+# (`.../<id>/<hash>-profile-picture.webp`). Confirmed live 2026-09-27.
+_EDIT_ASSET_MARKER = "/generated/"
+
+
+async def _generated_asset_urls(page: Page) -> set[str]:
+    """Every assets.grok.com "generated" image URL currently in the DOM.
+
+    On the post-upload Precise Edit canvas this includes BOTH the individual
+    auto-detected segment thumbnails (already present immediately after
+    upload, before any edit is submitted) AND the actual edit result once one
+    lands — both are served from the same `/generated/<uuid>/image.jpg` path
+    pattern. Callers MUST diff against a pre-submit baseline (see
+    `_wait_for_and_save_edit_result`) or every call would incorrectly return
+    the original image's segment crops instead of the edit.
+    """
+    try:
+        return set(await page.evaluate(
+            """(marker) => [...document.querySelectorAll('img[src*="assets.grok.com"]')]
+                .map(im => im.src)
+                .filter(s => s.includes(marker))""",
+            _EDIT_ASSET_MARKER,
+        ))
+    except Exception:
+        return set()
+
+
+async def _wait_for_and_save_edit_result(
+    page: Page, ctx: BrowserContext, baseline: set[str]
+) -> list[str]:
+    """Capture the result of a grok_web_edit_image submission.
+
+    Unlike text-to-image generation (inline base64 `data:` URIs — see
+    `_wait_for_and_save_image_batch`), the post-upload Precise Edit UI serves
+    results as HOSTED URLs (`https://assets.grok.com/users/<id>/generated/
+    <uuid>/image.jpg`) — confirmed live 2026-09-27 via DOM dump; there are no
+    `data:image` srcs in this UI at all, which is why reusing the generate-flow
+    capture function for edits always timed out (it was polling for a src
+    pattern that can never appear here).
+
+    `baseline` must be `_generated_asset_urls(page)` captured right after
+    upload, BEFORE the edit is submitted — see note on that function for why.
+
+    Done detection: `button[aria-label="Regenerate"]` appears once an edit
+    result lands. This UI never renders the generate-flow's "Enhance"/"Think
+    Harder" buttons, so that heuristic does not apply here.
+
+    Returns:
+        List of absolute paths to saved files (length >= 1 on success).
+        Raises asyncio.TimeoutError after 300s if nothing new ever appears.
+    """
+    async def _ready() -> bool:
+        try:
+            return await page.evaluate(
+                '() => !!document.querySelector(\'button[aria-label="Regenerate"]\')'
+            )
+        except Exception:
+            return False
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 300
+    stable_new: list[str] = []
+    prev_count = -1
+
+    while loop.time() < deadline:
+        if await _ready():
+            current = [u for u in await _generated_asset_urls(page) if u not in baseline]
+            if current and len(current) == prev_count:
+                stable_new = current
+                break
+            prev_count = len(current)
+        await asyncio.sleep(2)
+    else:
+        raise asyncio.TimeoutError()
+
+    if not stable_new:
+        raise asyncio.TimeoutError()
+
+    paths: list[str] = []
+    for url in stable_new:
+        try:
+            resp = await ctx.request.get(url)
+            if not resp.ok:
+                continue
+            data = await resp.body()
+        except Exception:
+            continue
+        if len(data) < _MIN_IMAGE_BYTES:
+            continue
+        path = os.path.join(OUTPUT_DIR, f"{uuid.uuid4().hex}.jpg")
+        Path(path).write_bytes(data)
+        paths.append(os.path.abspath(path))
+
+    if not paths:
+        raise asyncio.TimeoutError()
+    return paths
+
+
 # ── Text/search response capture ───────────────────────────────────────────────
 
 _REFUSAL_PHRASES = (
@@ -538,6 +810,52 @@ async def _wait_for_stop_button_gone(page: Page, timeout: float = 5.0) -> None:
             return
         except Exception:
             pass
+
+
+async def _stop_generation_if_active(page: Page) -> None:
+    """Best-effort UI stop-click — kept as a first attempt, but NOT relied on.
+
+    Confirmed insufficient: after this ran and returned, the container still
+    had live established HTTPS connections to Grok/CDN edges an hour later,
+    with no call in flight (checked /proc/net/tcp directly). Grok Imagine's
+    continuous generation is driven by something (SSE/WebSocket/long-poll)
+    that a DOM button click does not reliably tear down — the button may
+    reflect only the single render we already captured, not the underlying
+    feed connection. Real termination happens in `_close_gen_page()` below,
+    which closes the page/tab outright.
+    """
+    for sel in _STOP_SELECTORS:
+        try:
+            btn = await page.query_selector(sel)
+            if btn and await btn.is_visible():
+                await btn.click()
+                # Give the click a moment to register before we move on.
+                try:
+                    await page.wait_for_selector(sel, state="hidden", timeout=5000)
+                except Exception:
+                    pass
+                return
+        except Exception:
+            pass
+
+
+async def _close_gen_page(page: Page) -> None:
+    """Forcibly close the page/tab used for a generation — the real stop.
+
+    Grok Imagine's continuous-feed generation survives a UI stop-click and
+    even survives page.goto() navigation away from /imagine — confirmed live:
+    established TCP connections to Grok/CDN edge IPs persisted for an hour
+    after a call returned with nothing in flight. Closing the page tears down
+    its network connections at the socket level, which is unconditional
+    regardless of what mechanism (SSE/WebSocket/long-poll) is actually behind
+    the continuous generation. `_get_or_open_page()` opens a fresh page next
+    call, so this never breaks the persistent-profile (login/cookies) reuse —
+    only the tab itself is recycled, not the browser context or session.
+    """
+    try:
+        await page.close()
+    except Exception:
+        pass
 
 
 async def _wait_for_text_response(page: Page) -> str:
@@ -706,7 +1024,7 @@ async def grok_web_import_cookies(
 
 @mcp.tool(output_schema=None)
 async def grok_web_generate_image(prompt: str) -> str:
-    """Generate an image via grok.com (Aurora model) using the web UI quota.
+    """Generate an image via grok.com's Grok Imagine using the web UI quota.
 
     No xAI API key or API rate limits — uses your logged-in X session.
     Requires a saved session: call grok_web_setup or grok_web_import_cookies first.
@@ -755,8 +1073,24 @@ async def grok_web_generate_image(prompt: str) -> str:
                 await _reset_gen_context()
                 return "Error: image generation timed out after 300s"
 
+            # We have our image — the feed keeps rendering more variations
+            # unattended (confirmed: live connections to Grok/CDN edges
+            # persisted an hour after a call returned). Try the UI stop
+            # click first (harmless, occasionally helps immediately), then
+            # unconditionally close the page — that's what actually kills
+            # the underlying connection driving continuous generation.
+            try:
+                await _stop_generation_if_active(page)
+            except Exception:
+                pass
+            await _close_gen_page(page)
+
             if result.startswith("REFUSAL:"):
                 return result[8:]
+
+            async with _memory_lock:
+                global _last_image
+                _last_image = result
 
             return image_tool_result(result, f"path: {result}\ndescription: {prompt}")
 
@@ -765,6 +1099,256 @@ async def grok_web_generate_image(prompt: str) -> str:
         except Exception as exc:
             await _reset_gen_context()
             return f"Error: {exc}"
+
+
+@mcp.tool(output_schema=None)
+async def grok_web_generate_image_batch(prompt: str) -> str:
+    """Generate a full batch of images via grok.com's Grok Imagine web UI.
+
+    Grok Imagine's web tier batch-generates multiple candidates per prompt by
+    design (server-committed before any client-side hook could intercept it —
+    there is no way to request just one image from this surface). Use this
+    when you want the whole batch to pick from. For a single guaranteed image,
+    use the direct-API tools instead (grok_image_edit/grok_image_compose, or
+    xAI · Grok Imagine in Studio) — those are strictly one-image-per-call.
+
+    Args:
+        prompt: Description of the images to generate.
+
+    Returns:
+        "paths: [p1, p2, ...]\\ndescription: <prompt>" on success (plus inline
+        image blocks for every candidate).
+        "Error: <reason>" on failure.
+    """
+    if not _profile_exists():
+        return (
+            "Error: no session profile found — "
+            "run grok_web_setup or grok_web_import_cookies first"
+        )
+
+    async with _gen_lock:
+        try:
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+
+            await page.goto(_GROK_URL, wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+
+            if any(x in page.url for x in (
+                "x.com/i/oauth2", "twitter.com/login", "x.com/login", "accounts.x.com"
+            )):
+                return "Error: session expired — run grok_web_setup or grok_web_load_storage_state"
+
+            watcher_task = asyncio.create_task(_wait_for_and_save_image_batch(page))
+            await asyncio.sleep(0.5)
+
+            await _submit_prompt(page, prompt)
+
+            try:
+                results = await asyncio.wait_for(watcher_task, timeout=300)
+            except asyncio.TimeoutError:
+                watcher_task.cancel()
+                await _reset_gen_context()
+                return "Error: image generation timed out after 300s"
+
+            try:
+                await _stop_generation_if_active(page)
+            except Exception:
+                pass
+            await _close_gen_page(page)
+
+            if len(results) == 1 and results[0].startswith("REFUSAL:"):
+                return results[0][8:]
+
+            async with _memory_lock:
+                global _last_image
+                _last_image = results[0]
+
+            return images_tool_result(results, f"paths: {results}\ndescription: {prompt}")
+
+        except FileNotFoundError:
+            return "Error: Playwright Chromium not installed — run: playwright install chromium"
+        except Exception as exc:
+            await _reset_gen_context()
+            return f"Error: {exc}"
+
+
+# Attachment control on grok.com/imagine — confirmed live 2026-09-27. Uploading
+# drops the page into a "Precise Edit / Segments" canvas that auto-detects
+# objects in the image, BUT (also confirmed live) selecting a segment is NOT
+# required: typing a whole-image edit into the same bottom composer and
+# clicking its submit button (aria-label="Edit") edits the entire image
+# directly — verified end-to-end with screenshots (dragon fire orange→blue,
+# fully rendered within ~10s, no segment ever clicked). Segments exist for
+# users who want to scope an edit to one detected object; grok_web_edit_image
+# deliberately skips that entirely and always does a whole-image edit.
+_ATTACH_SELECTORS = [
+    'button[aria-label*="ttach"]',
+    '[data-testid*="attach"]',
+    'button[aria-label*="pload"]',
+    '[data-testid*="upload"]',
+]
+
+
+async def _upload_image(page: Page, image_path: str) -> None:
+    """Attach a local image file to the Grok Imagine composer before submit."""
+    file_input = None
+    for sel in _ATTACH_SELECTORS:
+        try:
+            el = await page.wait_for_selector(sel, timeout=2_000)
+        except Exception:
+            continue
+        if not el:
+            continue
+        tag = await el.evaluate("e => e.tagName.toLowerCase()")
+        if tag == "input":
+            file_input = el
+        else:
+            await el.click()
+            # File inputs are routinely kept hidden (class="hidden") and
+            # revealed only via a proxy button click — set_input_files works
+            # fine on a hidden input, so wait for "attached", not "visible".
+            file_input = await page.wait_for_selector(
+                'input[type="file"]', timeout=5_000, state="attached"
+            )
+        break
+    if file_input is None:
+        # Generic fallback: confirmed live 2026-09-27 — grok.com/imagine keeps
+        # 3 hidden `input[type="file"].hidden` elements mounted at all times,
+        # no visible attach button gating them. Must wait for "attached", not
+        # the Playwright default "visible", or this always times out even
+        # though the element genuinely exists.
+        file_input = await page.wait_for_selector(
+            'input[type="file"]', timeout=3_000, state="attached"
+        )
+    await file_input.set_input_files(image_path)
+    await asyncio.sleep(1)  # let the upload register before typing/submitting
+
+
+@mcp.tool(output_schema=None)
+async def grok_web_edit_image(prompt: str, image_path: str) -> str:
+    """Edit an existing image using a prompt via grok.com's Grok Imagine web UI
+    (whole-image edit via the post-upload "Precise Edit" composer), using your
+    logged-in X session instead of the xAI API.
+
+    Uploading routes into a segment-detection canvas, but this tool does NOT
+    select a segment — it types the prompt into the same composer and submits
+    a whole-image edit directly (confirmed live: no segment click needed).
+
+    Like grok_web_generate_image, the web tier may return more than one
+    candidate per edit — this tool captures and returns whatever the batch
+    watcher sees (usually 1, possibly more), instead of assuming exactly one.
+
+    For a guaranteed single edited image with no session/browser dependency,
+    prefer grok_image_edit (direct xAI API) instead.
+
+    Args:
+        prompt: Description of the change to make.
+        image_path: Absolute path to the source image on disk.
+
+    Returns:
+        "paths: [p1, ...]\\ndescription: <prompt>" on success (plus inline
+        image blocks). "Error: <reason>" on failure — including if grok.com's
+        attach control can't be found (UI may have changed since this was
+        written; needs a selector update, not a retry).
+    """
+    if not os.path.exists(image_path):
+        return "Error: image_path not found"
+    if not _profile_exists():
+        return (
+            "Error: no session profile found — "
+            "run grok_web_setup or grok_web_import_cookies first"
+        )
+
+    async with _gen_lock:
+        try:
+            _, ctx = await _get_gen_context()
+            page = await _get_or_open_page(ctx)
+
+            await page.goto(_GROK_URL, wait_until="domcontentloaded")
+            await asyncio.sleep(2)
+
+            if any(x in page.url for x in (
+                "x.com/i/oauth2", "twitter.com/login", "x.com/login", "accounts.x.com"
+            )):
+                return "Error: session expired — run grok_web_setup or grok_web_load_storage_state"
+
+            try:
+                await _upload_image(page, image_path)
+            except Exception as exc:
+                return f"Error: could not find attachment control — Grok UI may have changed ({exc})"
+
+            # Must capture BEFORE submit — the segment-detection pass already
+            # populates several assets.grok.com/.../generated/ URLs for the
+            # ORIGINAL image's auto-detected object crops, and the edit result
+            # lands under that exact same path pattern (confirmed live
+            # 2026-09-27). Without this baseline, every call would incorrectly
+            # return the source image's segment thumbnails instead of the edit.
+            baseline = await _generated_asset_urls(page)
+
+            watcher_task = asyncio.create_task(
+                _wait_for_and_save_edit_result(page, ctx, baseline)
+            )
+            await asyncio.sleep(0.5)
+
+            # aria-label="Edit" is this composer's submit button — plain Enter
+            # does NOT submit it (confirmed live: leaves the prompt sitting in
+            # the box, canvas idle). Must be clicked explicitly.
+            await _submit_prompt(page, prompt, extra_send_selectors=['button[aria-label="Edit"]'])
+
+            try:
+                results = await asyncio.wait_for(watcher_task, timeout=300)
+            except asyncio.TimeoutError:
+                watcher_task.cancel()
+                await _reset_gen_context()
+                return "Error: image generation timed out after 300s"
+
+            try:
+                await _stop_generation_if_active(page)
+            except Exception:
+                pass
+            await _close_gen_page(page)
+
+            if len(results) == 1 and results[0].startswith("REFUSAL:"):
+                return results[0][8:]
+
+            async with _memory_lock:
+                global _last_image
+                _last_image = results[0]
+
+            return images_tool_result(results, f"paths: {results}\ndescription: {prompt}")
+
+        except FileNotFoundError:
+            return "Error: Playwright Chromium not installed — run: playwright install chromium"
+        except Exception as exc:
+            await _reset_gen_context()
+            return f"Error: {exc}"
+
+
+@mcp.tool()
+async def grok_web_remember_image(image_path: str, label: str) -> str:
+    """Store an image path under a named label for later retrieval."""
+    try:
+        async with _memory_lock:
+            _memory[label] = image_path
+        return f"Remembered '{label}': {image_path}"
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
+
+
+@mcp.tool()
+async def grok_web_recall_image(label: str = "") -> str:
+    """Retrieve a stored image path. Omit label to get the last generated image."""
+    try:
+        if label:
+            if label not in _memory:
+                return f"Error: no image remembered as '{label}'"
+            return _memory[label]
+        if _last_image is None:
+            return "Error: no image in memory yet"
+        return _last_image
+    except Exception as e:
+        return f"Error: {type(e).__name__}: {e}"
 
 
 @mcp.tool()
