@@ -89,7 +89,8 @@ import { performBackup, listBackups, getBackupStatus } from '../system/db-backup
 import { synthesize, resolveAgentVoice, type TtsProvider } from '../audio/tts';
 import { enqueueJob, getCachedAudio, buildAudioCacheKey } from '../db';
 import { transcribe } from '../audio/transcribe';
-import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices, listChatterboxVoices } from '../audio/voices';
+import { listVoidAIVoices, listElevenLabsVoices, listAllVoices, listKokoroVoices, listPiperVoices, loadedPiperVoice } from '../audio/voices';
+import { normalizeForTts } from '../audio/tts-normalize';
 import { sessionQueueManager } from '../system/session-queue-manager';
 import {
   listCronJobs, getCronJob, getCronJobBySlug,
@@ -8087,10 +8088,18 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         return c.json({ error: (err as Error).message }, 502);
       }
     }
-    if (provider === 'chatterbox') {
+    if (provider === 'piper') {
       try {
-        const voices = await listChatterboxVoices();
-        return c.json({ voices, available: config.audio.chatterbox.enabled });
+        const [voices, loaded] = await Promise.all([listPiperVoices(), loadedPiperVoice()]);
+        return c.json({
+          voices,
+          available: config.audio.piper.enabled,
+          // What the server will ACTUALLY say. piper.http_server loads one model
+          // at startup and ignores per-request voice selection, so `voices` is an
+          // inventory of installed models, not a set of selectable options.
+          loadedVoice: loaded,
+          singleModel: true,
+        });
       } catch (err) {
         return c.json({ error: (err as Error).message }, 502);
       }
@@ -8101,6 +8110,83 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     } catch (err) {
       return c.json({ error: (err as Error).message }, 502);
     }
+  });
+
+  // Normalization preview — the debugging surface for TTS text normalization.
+  // Returns the exact string the provider will be asked to say, and optionally
+  // the espeak phonemes Piper will actually articulate.
+  //
+  // The phoneme path uses Piper's GET /info as an oracle: it reports the LAST
+  // utterance the server synthesized. That is shared mutable state on a threaded
+  // server, so a concurrent agent synthesis can clobber it between our POST and
+  // our GET. We do NOT lock (that would stall the fleet for an operator tool) —
+  // instead we verify /info.last.text against what we sent and report the read as
+  // unreliable rather than showing someone else's phonemes as yours.
+  app.post('/api/audio/normalize-preview', async (c) => {
+    let body: { text?: string; voice?: string; phonemes?: boolean };
+    try { body = await c.req.json() as typeof body; } catch { return c.json({ error: 'invalid JSON' }, 400); }
+
+    const original = body.text ?? '';
+    if (!original.trim()) return c.json({ error: 'text is required' }, 400);
+
+    const max = config.audio.maxTtsChars;
+    if (original.length > max) return c.json({ error: `text exceeds ${max} chars` }, 413);
+
+    const enabled    = config.audio.normalizeText;
+    const voiceId    = body.voice?.trim() || undefined;
+    // Mirror synthesize() exactly — if this diverges the preview lies.
+    const normalized = enabled ? normalizeForTts(original, { voiceId }) : original;
+
+    const out: Record<string, unknown> = {
+      original,
+      normalized,
+      changed: normalized !== original,
+      enabled,
+    };
+
+    if (body.phonemes) {
+      if (!config.audio.piper.enabled) {
+        out.phonemeError = 'piper is disabled (PIPER_ENABLED=true) — phonemes unavailable';
+      } else {
+        try {
+          const p = config.audio.piper;
+          const synthRes = await fetch(`${p.baseURL}/synthesize`, {
+            method:  'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body:    JSON.stringify(voiceId ? { text: normalized, voice: voiceId } : { text: normalized }),
+            signal:  AbortSignal.timeout(30_000),
+          });
+          if (!synthRes.ok) throw new Error(`synthesize HTTP ${synthRes.status}`);
+          // Drain the audio so the connection closes before we read /info.
+          await synthRes.arrayBuffer();
+
+          const infoRes = await fetch(`${p.baseURL}/info`, {
+            headers: { 'Accept': 'application/json' },
+            signal:  AbortSignal.timeout(5_000),
+          });
+          if (!infoRes.ok) throw new Error(`info HTTP ${infoRes.status}`);
+          const info = await infoRes.json() as {
+            last?: { phonemes?: string[]; text?: string; synthesize_seconds?: number };
+            voice?: { name?: string };
+          };
+
+          if (info.last?.text !== normalized) {
+            // Another caller synthesized between our two requests.
+            out.phonemeError = 'phoneme read raced a concurrent synthesis — retry';
+          } else {
+            out.phonemes          = (info.last?.phonemes ?? []).join('');
+            out.phonemeArray      = info.last?.phonemes ?? [];
+            out.synthesizeSeconds = info.last?.synthesize_seconds ?? null;
+            // The voice that produced these phonemes, which may not be the one asked for.
+            out.phonemeVoice      = info.voice?.name ?? null;
+          }
+        } catch (err) {
+          out.phonemeError = (err as Error).message;
+        }
+      }
+    }
+
+    return c.json(out);
   });
 
   app.post('/api/audio/transcribe', async (c) => {
@@ -8142,7 +8228,7 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     if (!text) return c.json({ error: 'text is required' }, 400);
 
     // Resolve voice config: explicit body fields > agent's stored config > env defaults.
-    let provider: 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox' = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : body.provider === 'kokoro' ? 'kokoro' : body.provider === 'chatterbox' ? 'chatterbox' : 'voidai';
+    let provider: TtsProvider = body.provider === 'elevenlabs' ? 'elevenlabs' : body.provider === 'hermes' ? 'hermes' : body.provider === 'kokoro' ? 'kokoro' : body.provider === 'piper' ? 'piper' : 'voidai';
     let voiceId = body.voice?.trim() || '';
     if (body.agentId) {
       const agent = getAgentById(body.agentId);

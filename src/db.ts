@@ -2812,7 +2812,7 @@ export interface AgentRecord {
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
   tts_enabled:         number;            // 0/1
-  tts_provider:        string;            // 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox'
+  tts_provider:        string;            // 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'piper'
   tts_voice:           string | null;     // provider-specific voice id (e.g. 'alloy' or an ElevenLabs voice_id)
   spawn_exempt:        number;            // 0/1 — skips evaluateSpawn() LLM gate when spawning
   avatar_url:          string | null;
@@ -3453,8 +3453,15 @@ export function updateAgentRecord(
   }
   if (fields.tts_enabled  !== undefined) { sets.push('tts_enabled = ?');  params.push(fields.tts_enabled ? 1 : 0); }
   if (fields.tts_provider !== undefined) {
-    const providers: string[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'chatterbox'];
+    // Keep this list in sync with KNOWN_TTS_PROVIDERS in src/audio/tts.ts. A
+    // provider missing here is SILENTLY coerced to voidai, so an agent correctly
+    // configured for it loses that setting on the next unrelated edit — which is
+    // exactly what happened to the 10 piper agents while 'piper' was absent.
+    const providers: string[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'piper'];
     const p = providers.includes(fields.tts_provider) ? fields.tts_provider : 'voidai';
+    if (p !== fields.tts_provider) {
+      logger.warn('agents: unknown tts_provider coerced to voidai', { requested: fields.tts_provider, id });
+    }
     sets.push('tts_provider = ?'); params.push(p);
   }
   if (fields.tts_voice    !== undefined) { sets.push('tts_voice = ?');    params.push(fields.tts_voice); }

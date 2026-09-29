@@ -160,7 +160,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [ttsVoice,    setTtsVoice]    = React.useState('');
   const [voiceProvider, setVoiceProvider] = React.useState('default');
   const [geminiVoice,   setGeminiVoice]   = React.useState('Zephyr');
-  const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], kokoro: [], chatterbox: [], elevenlabsAvailable: false, kokoroAvailable: false, chatterboxAvailable: false });
+  const [voiceCatalog, setVoiceCatalog] = React.useState({ voidai: [], elevenlabs: [], kokoro: [], piper: [], elevenlabsAvailable: false, kokoroAvailable: false, piperAvailable: false, piperLoadedVoice: null, piperSingleModel: false });
   // MCP-backed agent fields
   const [mcpServers,   setMcpServers]   = React.useState([]);
   const [mcpServerId,  setMcpServerId]  = React.useState('');
@@ -322,7 +322,7 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     }).catch(()=>{});
     // Voice catalog (VoidAI static + ElevenLabs from /v1/voices when keyed).
     // Voice catalog (VoidAI static + ElevenLabs + Kokoro from API when keyed).
-    window.NC_API.get('/api/audio/voices').then(v => setVoiceCatalog(v || { voidai: [], elevenlabs: [], kokoro: [], chatterbox: [], elevenlabsAvailable: false, kokoroAvailable: false, chatterboxAvailable: false })).catch(()=>{});
+    window.NC_API.get('/api/audio/voices').then(v => setVoiceCatalog(v || { voidai: [], elevenlabs: [], kokoro: [], piper: [], elevenlabsAvailable: false, kokoroAvailable: false, piperAvailable: false, piperLoadedVoice: null, piperSingleModel: false })).catch(()=>{});
     // MCP server catalog for MCP-backed agent creation.
     window.NC_API.get('/api/mcp/servers').then(r => setMcpServers(r?.servers || [])).catch(()=>{});
   }, [open, agent, fetchAllCatalogs]);
@@ -831,8 +831,8 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                 <option value="kokoro" disabled={!voiceCatalog.kokoroAvailable}>
                   Kokoro {!voiceCatalog.kokoroAvailable && '(set KOKORO_API_KEY)'}
                 </option>
-                <option value="chatterbox" disabled={!voiceCatalog.chatterboxAvailable}>
-                  Chatterbox {!voiceCatalog.chatterboxAvailable && '(set CHATTERBOX_ENABLED=true)'}
+                <option value="piper" disabled={!voiceCatalog.piperAvailable}>
+                  Piper (self-hosted) {!voiceCatalog.piperAvailable && '(set PIPER_ENABLED=true)'}
                 </option>
               </select>
             </div>
@@ -840,10 +840,19 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
               <label>Voice <span className="muted" style={{ fontSize: 10 }}>(blank = use env default)</span></label>
               <select className="nc-select" value={ttsVoice} onChange={e => setTtsVoice(e.target.value)}>
                 <option value="">(default)</option>
-                {(ttsProvider === 'elevenlabs' ? voiceCatalog.elevenlabs : ttsProvider === 'kokoro' ? voiceCatalog.kokoro : ttsProvider === 'chatterbox' ? voiceCatalog.chatterbox : voiceCatalog.voidai).map(v => (
+                {(ttsProvider === 'elevenlabs' ? voiceCatalog.elevenlabs : ttsProvider === 'kokoro' ? voiceCatalog.kokoro : ttsProvider === 'piper' ? voiceCatalog.piper : voiceCatalog.voidai).map(v => (
                   <option key={v.id} value={v.id}>{v.name}</option>
                 ))}
               </select>
+              {/* The Piper server loads ONE model at startup and ignores per-request
+                  voice selection, so a pick here does not change what is spoken.
+                  Say so rather than letting the picker imply 30 working voices. */}
+              {ttsProvider === 'piper' && voiceCatalog.piperSingleModel && (
+                <span className="muted" style={{ fontSize: 10, display: 'block', marginTop: 4 }}>
+                  ⚠ single-model server — Piper agents currently all speak as{' '}
+                  <code>{voiceCatalog.piperLoadedVoice || 'the loaded model'}</code>
+                </span>
+              )}
             </div>
           </div>
         )}

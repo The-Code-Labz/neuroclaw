@@ -68,7 +68,7 @@ export async function listElevenLabsVoices(force = false): Promise<VoiceOption[]
 }
 
 let kokoroCache:      { fetchedAt: number; voices: VoiceOption[] } | null = null;
-let chatterboxCache:  { fetchedAt: number; voices: VoiceOption[] } | null = null;
+let piperCache:       { fetchedAt: number; voices: VoiceOption[] } | null = null;
 
 export async function listKokoroVoices(force = false): Promise<VoiceOption[]> {
   const k = config.audio.kokoro;
@@ -95,43 +95,104 @@ export async function listKokoroVoices(force = false): Promise<VoiceOption[]> {
   return voices;
 }
 
-// Chatterbox TTS — internal service. Voice profiles are user-uploaded and
-// managed via POST/PATCH/DELETE /api/voices. The listing is cached the same
-// as ElevenLabs (5 min TTL) to keep the dashboard picker snappy.
-export async function listChatterboxVoices(force = false): Promise<VoiceOption[]> {
-  const cb = config.audio.chatterbox;
-  if (!cb.enabled) return [];
+// Piper TTS — self-hosted piper.http_server (piper1-gpl).
+//
+// GET /voices returns a MAP keyed by model name, where each value is the full
+// model config INCLUDING a ~2 KB phoneme_id_map. Measured: 30 voices = 73 KB.
+// Never proxy that raw to the browser — we project it down to {id,name,labels}
+// (~2 KB) here, which is the whole reason this function exists rather than a
+// pass-through.
+//
+// IMPORTANT — this lists what is INSTALLED ON DISK, not what the running server
+// can synthesize. piper.http_server loads exactly ONE model at startup
+// (`--model`) and silently ignores any per-request voice selection, so a voice
+// appearing here is NOT a promise it can be used. See `loadedPiperVoice()` and
+// the PIPER_SINGLE_MODEL note in tts.ts.
+export async function listPiperVoices(force = false): Promise<VoiceOption[]> {
+  const p = config.audio.piper;
+  if (!p.enabled) return [];
 
   const now = Date.now();
-  if (!force && chatterboxCache && now - chatterboxCache.fetchedAt < ELEVEN_CACHE_TTL_MS) {
-    return chatterboxCache.voices;
+  if (!force && piperCache && now - piperCache.fetchedAt < ELEVEN_CACHE_TTL_MS) {
+    return piperCache.voices;
   }
 
-  const headers: Record<string, string> = { 'Accept': 'application/json' };
-  if (cb.apiKey) headers['Authorization'] = `Bearer ${cb.apiKey}`;
-
-  const res = await fetch(`${cb.baseURL}/api/voices`, { headers });
+  const res = await fetch(`${p.baseURL}/voices`, {
+    headers: { 'Accept': 'application/json' },
+    signal:  AbortSignal.timeout(10_000),
+  });
   if (!res.ok) {
-    if (chatterboxCache) return chatterboxCache.voices;
-    throw new Error(`chatterbox voices: HTTP ${res.status}`);
+    if (piperCache) return piperCache.voices;
+    throw new Error(`piper voices: HTTP ${res.status}`);
   }
 
-  // Response schema is undocumented — handle both array and {voices:[]} shapes.
+  // Measured shape: { "en_US-oracle-medium": { audio:{sample_rate}, espeak:{voice},
+  // num_speakers, phoneme_id_map:{...}, ... }, ... }. Tolerate an array or a
+  // {voices:[]} envelope too in case a future server version changes it.
   const body = await res.json().catch(() => null) as
-    | Array<{ name?: string; display_name?: string; voice_name?: string }>
-    | { voices?: Array<{ name?: string; display_name?: string; voice_name?: string }> }
+    | Record<string, PiperVoiceConfig>
+    | Array<{ name?: string }>
+    | { voices?: Array<{ name?: string }> }
     | null;
 
-  const rawList = Array.isArray(body) ? body : (body as { voices?: typeof body })?.voices ?? [];
-  const voices: VoiceOption[] = (rawList as Array<{ name?: string; display_name?: string; voice_name?: string }>)
-    .map(v => ({
-      id:   v.name ?? v.voice_name ?? '',
-      name: v.display_name ?? v.name ?? v.voice_name ?? '',
-    }))
-    .filter(v => v.id);
+  let voices: VoiceOption[];
+  if (body && !Array.isArray(body) && !('voices' in body)) {
+    voices = Object.entries(body as Record<string, PiperVoiceConfig>).map(([id, cfg]) => ({
+      id,
+      name: prettifyPiperName(id),
+      labels: {
+        language:    cfg?.espeak?.voice ?? '',
+        sample_rate: String(cfg?.audio?.sample_rate ?? ''),
+        speakers:    String(cfg?.num_speakers ?? 1),
+      },
+    }));
+  } else {
+    const rawList = Array.isArray(body) ? body : (body as { voices?: Array<{ name?: string }> })?.voices ?? [];
+    voices = rawList.map(v => ({ id: v.name ?? '', name: prettifyPiperName(v.name ?? '') })).filter(v => v.id);
+  }
 
-  chatterboxCache = { fetchedAt: now, voices };
+  voices.sort((a, b) => a.id.localeCompare(b.id));
+  piperCache = { fetchedAt: now, voices };
   return voices;
+}
+
+interface PiperVoiceConfig {
+  audio?:        { sample_rate?: number };
+  espeak?:       { voice?: string };
+  num_speakers?: number;
+}
+
+/** "en_US-oracle-v2-medium" -> "Oracle v2 (en_US, medium)". Cosmetic only. */
+function prettifyPiperName(id: string): string {
+  const m = /^([a-z]{2}_[A-Z]{2})-(.+)-([a-z]+)$/.exec(id);
+  if (!m) return id;
+  const [, locale, stem, quality] = m;
+  const label = stem.replace(/[-_]/g, ' ').replace(/\b\w/g, ch => ch.toUpperCase());
+  return `${label} (${locale}, ${quality})`;
+}
+
+/**
+ * The model the running Piper server actually has loaded, read from GET /info.
+ *
+ * This is the ONLY reliable answer to "what voice will I get", because
+ * piper.http_server ignores per-request voice selection. Returns null when the
+ * server is unreachable or disabled — callers must treat null as "unknown",
+ * never as "matches".
+ */
+export async function loadedPiperVoice(): Promise<string | null> {
+  const p = config.audio.piper;
+  if (!p.enabled) return null;
+  try {
+    const res = await fetch(`${p.baseURL}/info`, {
+      headers: { 'Accept': 'application/json' },
+      signal:  AbortSignal.timeout(5_000),
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => null) as { voice?: { name?: string } } | null;
+    return body?.voice?.name?.trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 /** Return the picker payload for all providers in a single call (used by /api/audio/voices). */
@@ -139,26 +200,36 @@ export async function listAllVoices(): Promise<{
   voidai: VoiceOption[];
   elevenlabs: VoiceOption[];
   kokoro: VoiceOption[];
-  chatterbox: VoiceOption[];
+  piper: VoiceOption[];
   elevenlabsAvailable: boolean;
   kokoroAvailable: boolean;
-  chatterboxAvailable: boolean;
+  piperAvailable: boolean;
+  /** Model the Piper server actually has loaded; null = unknown/unreachable. */
+  piperLoadedVoice: string | null;
+  /** True when Piper ignores per-request voice selection (single-model server). */
+  piperSingleModel: boolean;
 }> {
-  const elevenAvailable      = config.audio.elevenlabs.enabled;
-  const kokoroAvailable      = config.audio.kokoro.enabled;
-  const chatterboxAvailable  = config.audio.chatterbox.enabled;
-  const [ elevenlabs, kokoro, chatterbox ] = await Promise.all([
-    elevenAvailable     ? listElevenLabsVoices().catch(() => [] as VoiceOption[])   : Promise.resolve([] as VoiceOption[]),
-    kokoroAvailable     ? listKokoroVoices().catch(() => [] as VoiceOption[])       : Promise.resolve([] as VoiceOption[]),
-    chatterboxAvailable ? listChatterboxVoices().catch(() => [] as VoiceOption[])   : Promise.resolve([] as VoiceOption[]),
+  const elevenAvailable = config.audio.elevenlabs.enabled;
+  const kokoroAvailable = config.audio.kokoro.enabled;
+  const piperAvailable  = config.audio.piper.enabled;
+  const [ elevenlabs, kokoro, piper, piperLoadedVoice ] = await Promise.all([
+    elevenAvailable ? listElevenLabsVoices().catch(() => [] as VoiceOption[]) : Promise.resolve([] as VoiceOption[]),
+    kokoroAvailable ? listKokoroVoices().catch(() => [] as VoiceOption[])     : Promise.resolve([] as VoiceOption[]),
+    piperAvailable  ? listPiperVoices().catch(() => [] as VoiceOption[])      : Promise.resolve([] as VoiceOption[]),
+    piperAvailable  ? loadedPiperVoice()                                      : Promise.resolve(null),
   ]);
   return {
-    voidai:              listVoidAIVoices(),
+    voidai: listVoidAIVoices(),
     elevenlabs,
     kokoro,
-    chatterbox,
-    elevenlabsAvailable:  elevenAvailable,
-    kokoroAvailable:      kokoroAvailable,
-    chatterboxAvailable:  chatterboxAvailable,
+    piper,
+    elevenlabsAvailable: elevenAvailable,
+    kokoroAvailable,
+    piperAvailable,
+    piperLoadedVoice,
+    // Measured against piper1-gpl http_server: every request returns the model
+    // loaded at startup regardless of the body's voice field. Surfaced so the UI
+    // can say so instead of implying 30 selectable voices.
+    piperSingleModel: piperAvailable,
   };
 }

@@ -1,7 +1,7 @@
 {
   "name": "neuroclaw-v1",
   "version": "1.1.0",
-  "description": "NeuroClaw v1 — multi-agent registry, delegation, task assignment, and local dashboard",
+  "description": "NeuroClaw v1 \u2014 multi-agent registry, delegation, task assignment, and local dashboard",
   "type": "commonjs",
   "bin": {
     "nclaw": "dist/cli-code.js",
@@ -57,7 +57,8 @@
     "test:secret-conc": "tsx --test src/broker/secret-resolve-concurrency.test.ts",
     "test:lexical-rank": "tsx --test src/memory/memory-lexical-rank.test.ts",
     "test:ssrf-unit8": "tsx --test src/system/ssrf-unit8.test.ts",
-    "test:nb-authz": "tsx --test tests/notebook-mutation-authz.test.ts"
+    "test:nb-authz": "tsx --test tests/notebook-mutation-authz.test.ts",
+    "test:piper": "tsx --test src/audio/piper-migration.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",

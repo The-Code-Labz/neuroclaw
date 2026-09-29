@@ -10,14 +10,22 @@
 // Default model is eleven_turbo_v2_5 — cheap and fast; swap to a higher-fidelity
 // model via ELEVENLABS_MODEL when quality matters more than latency.
 
+// Piper: self-hosted piper.http_server. POST /synthesize returns WAV bytes
+// directly in ~60-90ms, which is what makes a 70+ agent fleet viable. Replaced
+// Chatterbox (real-time cloning, up to 120s/request) as the agent backend.
+// CAVEAT: the server loads ONE model at startup and IGNORES per-request voice
+// selection — see synthesizePiper.
+
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { fetchRetry } from './retry';
 import { pcmToWav } from '../agent/abacus-media';
+import { normalizeForTts } from './tts-normalize';
+import { loadedPiperVoice } from './voices';
 
-export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'chatterbox';
+export type TtsProvider = 'voidai' | 'elevenlabs' | 'hermes' | 'kokoro' | 'piper';
 
-const KNOWN_TTS_PROVIDERS: TtsProvider[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'chatterbox'];
+const KNOWN_TTS_PROVIDERS: TtsProvider[] = ['voidai', 'elevenlabs', 'hermes', 'kokoro', 'piper'];
 
 /**
  * Fallback provider used when a caller passes none and when an agent has no
@@ -82,7 +90,16 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   const max = config.audio.maxTtsChars;
   const truncated = text.length > max ? text.slice(0, max) : text;
 
-  const normalized = await maybeNormalize(truncated, req.agentName);
+  // In-process normalization FIRST (pure string work, no network), then the
+  // optional remote hook so an LLM-assisted normalizer can still layer on top.
+  // Gated by TTS_NORMALIZE_ENABLED. Before this wiring the rules module existed
+  // with zero callers and the remote URL was unset, so NO normalization ran at
+  // all — agents literally said "tilde" for `~`.
+  const preNormalized = config.audio.normalizeText
+    ? normalizeForTts(truncated, { voiceId: req.voiceId })
+    : truncated;
+
+  const normalized = await maybeNormalize(preNormalized, req.agentName);
   // Normalization can EXPAND text (e.g. "$5" → "five dollars", abbreviation
   // expansion), so re-clamp to the cap. Without this, a near-cap input can be
   // pushed back over maxTtsChars and reach the provider (cost / HTTP 413 risk).
@@ -94,7 +111,7 @@ export async function synthesize(req: TtsRequest): Promise<TtsResult> {
   if (provider === 'elevenlabs') return synthesizeElevenLabs(finalText, req, format);
   if (provider === 'hermes')     return synthesizeHermes(finalText, req, format);
   if (provider === 'kokoro')     return synthesizeKokoro(finalText, req, format);
-  if (provider === 'chatterbox') return synthesizeChatterbox(finalText, req, format);
+  if (provider === 'piper')      return synthesizePiper(finalText, req, format);
   return synthesizeVoidAI(finalText, req, format);
 }
 
@@ -229,166 +246,91 @@ async function synthesizeKokoro(
   return { buffer: buf, mimeType: FORMAT_MIME[format], provider: 'kokoro', voiceId: voice, model };
 }
 
-// ── Chatterbox concurrency gate ────────────────────────────────────────────
-// Chatterbox generates audio in real time (up to 120s per request). Running
-// multiple requests concurrently overwhelms the service. The semaphore limits
-// in-flight calls to 1 and queues the rest in FIFO order.
+// ── Piper ──────────────────────────────────────────────────────────────────
+// Self-hosted piper.http_server (piper1-gpl). POST /synthesize {text} -> WAV
+// bytes in one hop. No auth; reached over the NetBird mesh by IP.
 //
-// All callers (job worker ticks, Discord voice path, dashboard /api/audio/speak)
-// share this module-level instance because the whole app is one Node.js process.
-class AsyncSemaphore {
-  private queue: Array<() => void> = [];
-  private active = 0;
-
-  constructor(private readonly limit: number) {}
-
-  /** Number of callers waiting for the slot (excludes the active caller). */
-  get queueDepth(): number { return this.queue.length; }
-
-  /** Number of callers currently holding the slot (0 or 1 for limit=1). */
-  get activeCount(): number { return this.active; }
-
-  acquire(timeoutMs?: number): Promise<void> {
-    if (this.active < this.limit) {
-      this.active++;
-      return Promise.resolve();
-    }
-    return new Promise((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const entry = () => { this.active++; if (timer) clearTimeout(timer); resolve(); };
-      if (timeoutMs !== undefined) {
-        timer = setTimeout(() => {
-          const idx = this.queue.indexOf(entry);
-          if (idx !== -1) this.queue.splice(idx, 1);
-          reject(new Error(`AsyncSemaphore: acquire timed out after ${timeoutMs}ms`));
-        }, timeoutMs);
-      }
-      this.queue.push(entry);
-    });
-  }
-
-  release(): void {
-    if (this.active <= 0) return; // defensive: ignore spurious double-release
-    this.active--;
-    this.queue.shift()?.();
-  }
-}
-
-const chatterboxSem = new AsyncSemaphore(1);
-
-// Chatterbox TTS — internal service at chatterbox.internal.neurolearninglabs.com.
-// Two-step synthesis: POST /api/generate → JSON with audio URL → GET audio bytes.
-// No API key required for the internal instance; CHATTERBOX_API_KEY is optional
-// for deployments that add bearer auth in front of the service.
+// NO CONCURRENCY GATE — deliberate. Chatterbox needed a semaphore(1) because it
+// cloned in real time (up to 120s). Piper is a threaded server: measured 5
+// parallel requests at 1.14s wall vs 0.70s for one, so parallelism costs ~1.6x
+// latency, not 5x. Serialising here would make the fleet SLOWER for no benefit.
 //
-// Key differences from other providers:
-//  • Two-step: generate then fetch audio (not direct streaming bytes)
-//  • Extra creative controls: exaggeration, cfg_weight, seed, model_type
-//  • No response_format selection — returns whatever the model produces (usually WAV)
-//  • Timeout is higher (120s) because the model generates in real time
-async function synthesizeChatterbox(
+// ⚠ SINGLE-MODEL SERVER — the important caveat.
+// piper.http_server loads exactly one voice at startup (`--model`) and has no
+// per-request voice selection. Measured against this deployment: `voice`,
+// `model`, `voice_id`, `model_name`, `speaker`, `name`, `voice_name`, `model_id`
+// and the query-string forms were ALL ignored — every request returned
+// en_US-lessac-medium, and an unknown voice returned HTTP 200 with default-voice
+// audio rather than an error. That silent-fallback is exactly the shape that
+// hides misconfiguration, so we send the voice field anyway (forward-compatible
+// if the server gains multi-model support) and WARN when the loaded model does
+// not match what the caller asked for. Never assume the request was honoured.
+const PIPER_VOICE_MISMATCH_LOG_MS = 10 * 60 * 1000;
+let lastPiperMismatchLog = 0;
+
+async function synthesizePiper(
   text:   string,
   req:    TtsRequest,
   format: NonNullable<TtsRequest['format']>,
 ): Promise<TtsResult> {
-  const cb = config.audio.chatterbox;
-  if (!cb.enabled) throw new Error('tts: Chatterbox is disabled (set CHATTERBOX_ENABLED=true)');
+  const p = config.audio.piper;
+  if (!p.enabled) throw new Error('tts: Piper is disabled (set PIPER_ENABLED=true)');
 
-  // Chatterbox hard-limits text to 5000 characters regardless of the global
-  // AUDIO_MAX_TTS_CHARS setting. Clamp here so we never send a payload that
-  // will deterministically fail with HTTP 422.
-  const CHATTERBOX_MAX_CHARS = 5000;
-  let safeText = text;
-  if (text.length > CHATTERBOX_MAX_CHARS) {
-    logger.warn('tts (chatterbox): text truncated to 5000 chars', { original: text.length });
-    safeText = text.slice(0, CHATTERBOX_MAX_CHARS);
+  const requestedVoice = req.voiceId?.trim() || p.defaultVoice || '';
+
+  const res = await fetchRetry(`${p.baseURL}/synthesize`, {
+    method:  'POST',
+    headers: { 'Content-Type': 'application/json', 'Accept': 'audio/wav' },
+    // `voice` is sent for forward compatibility; this server version ignores it.
+    body:    JSON.stringify(requestedVoice ? { text, voice: requestedVoice } : { text }),
+    timeoutMs: 30_000,
+  }, 2);  // idempotent — safe to retry once
+
+  if (!res.ok) {
+    const detail = await safeReadError(res);
+    throw new Error(`tts (piper): HTTP ${res.status} ${detail}`);
   }
 
-  // Log when a caller has to wait. activeCount > 0 means the slot is held,
-  // so this caller will enter the queue. queueDepth is pre-enqueue (callers
-  // already waiting before this one), so the actual queue after enqueue is
-  // queueDepth + 1.
-  if (chatterboxSem.activeCount > 0) {
-    logger.info('tts (chatterbox): semaphore busy, queued', { depth: chatterboxSem.queueDepth + 1 });
+  const buf = Buffer.from(await res.arrayBuffer());
+  // A 44-byte body is a WAV header with no samples — synthesis silently produced
+  // nothing.
+  // Piper answers 200 on a bad request, so size is the only real success signal.
+  if (buf.length <= 44) {
+    throw new Error(`tts (piper): empty audio (${buf.length} bytes) — check the text and the loaded model`);
   }
-  await chatterboxSem.acquire(600_000);  // 10 min max queue wait; fail-safe if release() is never called
-  try {
-    const voiceKey  = req.voiceId?.trim() || cb.defaultVoice || undefined;
-    const modelType = req.model?.trim()   || cb.modelType;
 
-    // ── Step 1: generate ──────────────────────────────────────────────────
-    const genBody: Record<string, unknown> = {
-      text: safeText,
-      model_type:  modelType,
-      exaggeration: cb.exaggeration,
-      cfg_weight:   cb.cfgWeight,
-      seed:         0,
-    };
-    if (voiceKey) genBody.voice_key = voiceKey;
-
-    const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
-    if (cb.apiKey) headers['Authorization'] = `Bearer ${cb.apiKey}`;
-
-    const genRes = await fetchRetry(`${cb.baseURL}/api/generate`, {
-      method:    'POST',
-      headers,
-      body:      JSON.stringify(genBody),
-      timeoutMs: 120_000,  // model generates in real time — give it room
-    }, 1);  // no retries — generation is not idempotent; job-worker handles retry
-
-    if (!genRes.ok) {
-      const detail = await safeReadError(genRes);
-      throw new Error(`tts (chatterbox): generate HTTP ${genRes.status} ${detail}`);
+  // Report the voice the server ACTUALLY used, not the one we asked for, so
+  // X-Voice-Id on /api/audio/speak and the audio cache key never claim a voice
+  // that was not rendered. Rate-limited because every fleet synthesis with a
+  // per-agent voice would otherwise log.
+  let effectiveVoice = requestedVoice;
+  const loaded = await loadedPiperVoice();
+  if (loaded) {
+    effectiveVoice = loaded;
+    if (requestedVoice && loaded !== requestedVoice) {
+      const now = Date.now();
+      if (now - lastPiperMismatchLog > PIPER_VOICE_MISMATCH_LOG_MS) {
+        lastPiperMismatchLog = now;
+        logger.warn('tts (piper): voice ignored by single-model server', {
+          requested: requestedVoice,
+          served:    loaded,
+          hint:      'piper.http_server loads one --model at startup; run one instance per voice or switch to a multi-model server',
+        });
+      }
     }
-
-    const genJson = await genRes.json().catch(() => null) as Record<string, unknown> | null;
-    if (!genJson) throw new Error('tts (chatterbox): generate returned non-JSON body');
-
-    // ── Step 2: fetch audio ───────────────────────────────────────────────
-    // The response schema is undocumented — try common field names in priority order.
-    const rawUrl =
-      (genJson.audio_url   as string | undefined) ||
-      (genJson.url         as string | undefined) ||
-      (genJson.file_url    as string | undefined);
-
-    let audioUrl: string;
-    if (rawUrl) {
-      // Relative paths are relative to the service root (e.g. "/api/audio/abc.wav").
-      audioUrl = rawUrl.startsWith('http') ? rawUrl : `${cb.baseURL}${rawUrl.startsWith('/') ? '' : '/'}${rawUrl}`;
-    } else {
-      // Fall back to constructing the URL from the filename / generation_id field.
-      const filename =
-        (genJson.filename      as string | undefined) ||
-        (genJson.generation_id as string | undefined);
-      if (!filename) throw new Error('tts (chatterbox): generate response missing audio URL or filename field');
-      audioUrl = `${cb.baseURL}/api/audio/${encodeURIComponent(filename)}`;
-    }
-
-    const fetchHeaders: Record<string, string> = {};
-    if (cb.apiKey) fetchHeaders['Authorization'] = `Bearer ${cb.apiKey}`;
-
-    const audioRes = await fetchRetry(audioUrl, { headers: fetchHeaders, timeoutMs: 30_000 });
-    if (!audioRes.ok) {
-      const detail = await safeReadError(audioRes);
-      throw new Error(`tts (chatterbox): audio fetch HTTP ${audioRes.status} ${detail}`);
-    }
-
-    const buf = Buffer.from(await audioRes.arrayBuffer());
-
-    // Detect mime type from Content-Type; fall back to caller's requested format.
-    const ct = audioRes.headers.get('content-type') ?? '';
-    const mimeType =
-      ct.includes('wav')  ? 'audio/wav'
-      : ct.includes('ogg')  ? 'audio/ogg'
-      : ct.includes('mpeg') || ct.includes('mp3') ? 'audio/mpeg'
-      : FORMAT_MIME[format];
-
-    return { buffer: buf, mimeType, provider: 'chatterbox', voiceId: voiceKey ?? '', model: modelType };
-  } finally {
-    chatterboxSem.release();
   }
+
+  // Piper always returns WAV (measured: RIFF, 16-bit mono 22050 Hz) regardless
+  // of the caller's requested format. Report the real mime rather than the
+  // requested one — lying here produces a file the browser cannot decode.
+  const ct = res.headers.get('content-type') ?? '';
+  const mimeType = ct.includes('wav') || !ct ? 'audio/wav' : ct.split(';')[0].trim();
+  if (format !== 'wav') {
+    logger.debug('tts (piper): returns WAV; requested format ignored', { requested: format });
+  }
+
+  return { buffer: buf, mimeType, provider: 'piper', voiceId: effectiveVoice, model: 'piper' };
 }
-
 async function safeReadError(res: Response): Promise<string> {
   try {
     const t = (await res.text()).slice(0, 240);
@@ -442,18 +384,18 @@ export function resolveAgentVoice(agent: { tts_provider?: string | null; tts_voi
   // An agent with no explicit provider inherits TTS_PROVIDER, so clearing the
   // column is how you hand an agent back to the system-wide default.
   const provider: TtsProvider =
-    raw === 'elevenlabs'  ? 'elevenlabs'
-    : raw === 'hermes'    ? 'hermes'
-    : raw === 'kokoro'    ? 'kokoro'
-    : raw === 'chatterbox' ? 'chatterbox'
-    : raw === 'voidai'    ? 'voidai'
+    raw === 'elevenlabs' ? 'elevenlabs'
+    : raw === 'hermes'   ? 'hermes'
+    : raw === 'kokoro'   ? 'kokoro'
+    : raw === 'piper'    ? 'piper'
+    : raw === 'voidai'   ? 'voidai'
     : defaultTtsProvider();
   const voiceId =
     (agent.tts_voice && agent.tts_voice.trim()) ||
-    (provider === 'elevenlabs'  ? config.audio.elevenlabs.defaultVoiceId
-    : provider === 'hermes'     ? config.audio.hermes.ttsVoice
-    : provider === 'kokoro'     ? config.audio.kokoro.defaultVoiceId
-    : provider === 'chatterbox' ? config.audio.chatterbox.defaultVoice
+    (provider === 'elevenlabs' ? config.audio.elevenlabs.defaultVoiceId
+    : provider === 'hermes'    ? config.audio.hermes.ttsVoice
+    : provider === 'kokoro'    ? config.audio.kokoro.defaultVoiceId
+    : provider === 'piper'     ? config.audio.piper.defaultVoice
     : config.audio.voidai.ttsVoice);
   return { provider, voiceId };
 }
