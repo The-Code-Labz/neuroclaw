@@ -267,7 +267,7 @@ async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
 
 interface DedupStats { merged: number; scanned: number; capped: boolean }
 
-interface DedupCandidate { row: MemoryIndexRow; tokens: Set<string> }
+export interface DedupCandidate { row: MemoryIndexRow; tokens: Set<string> }
 
 /**
  * Blocking key for the exact-duplicate pass: normalised title.
@@ -287,7 +287,7 @@ interface DedupCandidate { row: MemoryIndexRow; tokens: Set<string> }
  * still caught, but only within the bounded all-pairs window below — widening
  * THAT is a separate change (it needs real blocking, e.g. MinHash/LSH).
  */
-function dedupBlockKey(m: MemoryIndexRow): string {
+export function dedupBlockKey(m: MemoryIndexRow): string {
   return (m.title ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
@@ -301,7 +301,7 @@ function dedupBlockKey(m: MemoryIndexRow): string {
  * is now fed whole types rather than 1000 rows — a linear membership test inside
  * a quadratic loop is what made the old scope cap load-bearing.
  */
-async function dedupePairs(
+export async function dedupePairs(
   store:   Awaited<ReturnType<typeof getMemoryStore>>,
   cands:   DedupCandidate[],
   budget:  number,
@@ -355,7 +355,7 @@ async function dedupePairs(
   return deleted;
 }
 
-const toCandidates = (rows: MemoryIndexRow[]): DedupCandidate[] =>
+export const toCandidates = (rows: MemoryIndexRow[]): DedupCandidate[] =>
   rows.map(m => ({ row: m, tokens: tokenize(m.title + ' ' + (m.summary ?? '')) }));
 
 /**
