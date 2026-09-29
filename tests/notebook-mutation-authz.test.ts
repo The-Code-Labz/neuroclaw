@@ -26,6 +26,7 @@ const DURABLE = 'dashboard-notebooks';
 
 const notebooks = new Map<string, Record<string, unknown>>();
 let deletedNotebookIds: string[] = [];
+let sourceDeletes = 0;
 
 function seed(id: string, sessionId: string) {
   notebooks.set(id, { id, session_id: sessionId, title: `nb-${id}`, description: null });
@@ -60,10 +61,24 @@ const stubSupabase = {
         }),
       };
     }
-    // doc_notebook_sources and anything else: inert.
+    // doc_notebook_sources and anything else.
+    //
+    // NOTE: .eq() must be BOTH awaitable and chainable. deleteNotebookSource
+    // chains .delete().eq('notebook_id',..).eq('attachment_id',..); an eq() that
+    // only returned a Promise made the second .eq() a TypeError, so the call
+    // failed with ok:false for a STUB reason and the authz test passed against
+    // an unguarded tree. That is the "test never demonstrated the bug" trap.
+    const chainable = (result: Record<string, unknown>) => {
+      const node: any = Promise.resolve(result);
+      node.eq = () => chainable(result);
+      node.select = () => chainable(result);
+      node.maybeSingle = async () => result;
+      return node;
+    };
     return {
-      select: (_c?: string) => ({ eq: async () => ({ data: [], error: null }) }),
-      delete: () => ({ eq: async () => ({ error: null }) }),
+      select: (_c?: string) => chainable({ data: [], error: null }),
+      delete: () => { sourceDeletes++; return chainable({ error: null }); },
+      update: (_p: Record<string, unknown>) => chainable({ error: null }),
     };
   },
 } as unknown as import('@supabase/supabase-js').SupabaseClient;
@@ -131,7 +146,24 @@ test('notebook mutation authz', async (t) => {
     assert.ok(deletedNotebookIds.includes('nb-operator'), 'delete must actually run');
   });
 
-  await t.test('6. authorize helper has no DURABLE carve-out', async () => {
+  await t.test('6. deleteNotebookSource is ALSO gated (the missed 3rd door)', async () => {
+    // Found by A.S.A.G.I at the unit-3 gate. deleteNotebookSource cascades into
+    // deleteDocChunks() exactly like deleteNotebook, and is exercised far more
+    // often. Guarding delete/update but not this is "1 of 3 doors" = 0 doors.
+    const nbRemove = findTool(registry as any, 'notebook_delete_source');
+    notebooks.clear(); deletedNotebookIds = []; sourceDeletes = 0;
+    seed('nb-operator', DURABLE);
+    const r: any = await nbRemove.handler(
+      { notebook_id: 'nb-operator', attachment_id: 'att-1' }, ctx(OTHER));
+    assert.strictEqual(r.ok, false, 'foreign session must not remove a source from an operator notebook');
+    // Assert on the AUTHZ error specifically. ok:false alone is not proof — an
+    // unrelated stub/runtime failure also yields ok:false.
+    assert.match(String(r.error), /different session/,
+      `expected an authz denial, got: ${r.error}`);
+    assert.strictEqual(sourceDeletes, 0, 'no source delete statement may run');
+  });
+
+  await t.test('7. authorize helper has no DURABLE carve-out', async () => {
     // Pinned explicitly: a future refactor that "unifies" this with
     // authorizeAttachmentAccess would silently re-open case 2.
     const denied = authorizeNotebookMutation(DURABLE, { callerSessionId: OTHER });

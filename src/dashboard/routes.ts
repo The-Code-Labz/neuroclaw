@@ -3304,7 +3304,12 @@ except Exception as e:
   // Remove a source from a notebook. The attachment and its chunks remain intact
   // for other notebooks / single-doc RAG; only the membership row is deleted.
   app.delete('/api/notebooks/:id/sources/:attachment_id', async (c) => {
-    const r = await deleteNotebookSource({ notebookId: c.req.param('id'), attachmentId: c.req.param('attachment_id') });
+    // operator: true — /api/* is token-gated, same rationale as the sibling
+    // DELETE /api/notebooks/:id route above.
+    const r = await deleteNotebookSource({
+      notebookId: c.req.param('id'), attachmentId: c.req.param('attachment_id'),
+      caller: { operator: true },
+    });
     return c.json(r.ok ? { ok: true, removed: r.data } : { ok: false, error: r.error }, r.ok ? 200 : 400);
   });
 

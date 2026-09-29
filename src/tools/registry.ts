@@ -457,7 +457,10 @@ async function nbDeleteSource(args: { notebook_id?: string; attachment_id: strin
   const { deleteNotebookSource, resolveNotebookId } = await import('../system/doc-notebooks');
   const nbId = await resolveNotebookId(args.notebook_id, ctx.sessionId ?? null);
   if (!nbId) return { ok: false, error: 'no notebook_id given and no active notebook — call notebook_use first' };
-  const r = await deleteNotebookSource({ notebookId: nbId, attachmentId: args.attachment_id });
+  const r = await deleteNotebookSource({
+    notebookId: nbId, attachmentId: args.attachment_id,
+    caller: { callerSessionId: ctx.sessionId ?? null },
+  });
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'delete source failed' };
   return { ok: true, notebook_id: r.data.notebook_id, attachment_id: r.data.attachment_id };
 }

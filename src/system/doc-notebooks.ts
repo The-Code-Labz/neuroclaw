@@ -355,6 +355,7 @@ export async function deleteNotebook(
 export async function deleteNotebookSource(input: {
   notebookId: string;
   attachmentId: string;
+  caller?: NotebookMutationCaller;
 }): Promise<Result<{ notebook_id: string; attachment_id: string }>> {
   try {
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
@@ -362,6 +363,18 @@ export async function deleteNotebookSource(input: {
     const attachmentId = (input.attachmentId ?? '').trim();
     if (!notebookId) return { ok: false, error: 'notebook_id required' };
     if (!attachmentId) return { ok: false, error: 'attachment_id required' };
+
+    // Same gate as deleteNotebook/updateNotebook. Found by A.S.A.G.I at the
+    // unit-3 gate: this was the THIRD destructive door and it was left open,
+    // which is the exact "guarded 1 of 3 doors" pattern that already bit the
+    // SSRF work. Blast radius is identical to deleteNotebook — the tail of this
+    // function cascades into deleteDocChunks() when the attachment becomes
+    // unreferenced — and it is exercised far more often, since sources are
+    // added/removed much more frequently than whole notebooks are deleted.
+    const existing = await getNotebook(notebookId);
+    if (!existing) return { ok: false, error: `notebook "${notebookId}" not found` };
+    const auth = authorizeNotebookMutation(existing.session_id, input.caller);
+    if (!auth.ok) return { ok: false, error: auth.error };
 
     const sb = getSupabase();
     const { error } = await sb.from(SRC_TABLE)
