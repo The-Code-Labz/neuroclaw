@@ -119,7 +119,19 @@ export const config = {
       // even though the work eventually lands. Default is generous; the peer
       // turn is NEVER cancelled on timeout — only this await gives up, so the
       // caller can recover the result later via get_agent_message_status.
-      timeoutMs: parseInt(process.env.MESSAGE_AGENT_TIMEOUT_MS ?? '600000', 10),
+      //
+      // Sized off the live corpus, not a guess. Duration of the 166 hand-offs
+      // that completed in the 30 days to 2026-09-29:
+      //     <1m  42 | 1-3m 49 | 3-5m 21 | 5-10m 34 | 10-15m 14 | 15-20m 3 | 30m+ 3
+      // The old 10-minute ceiling sat directly ON the shoulder of that curve:
+      // it cut off the top 12%, and 21 of the 24 observed timeouts went on to
+      // SUCCEED (answers of 1,053-17,201 chars), mostly landing at 10-14 min.
+      // 15 minutes clears the 10-15m band and returns ~96% of hand-offs inline.
+      // Raising it is safe precisely because nothing is cancelled on timeout —
+      // and past this ceiling handoff-continuation now hands the late answer
+      // back instead of dropping it, so the remaining ~4% degrade to a
+      // follow-up turn rather than to silence.
+      timeoutMs: parseInt(process.env.MESSAGE_AGENT_TIMEOUT_MS ?? '900000', 10),
       // Recipients matched here (case-insensitive, exact name) get the longer
       // heavyTimeoutMs instead — for agents known to run long orchestration
       // turns as their normal mode of operation.

@@ -136,6 +136,20 @@ export function completeHandoffRecord(id: string, response: string): void {
   `).run(response, new Date().toISOString(), id);
 }
 
+/**
+ * Mark a hand-off orphaned — no recoverable peer output. Extracted so the
+ * primary sweep and the parent-cascade write the SAME terminal status; when
+ * the cascade used 'failed' instead, handoff_recovery and agent_messages
+ * disagreed about what happened to the same hand-off.
+ */
+export function orphanHandoffRecord(id: string, error: string): void {
+  getDb().prepare(`
+    UPDATE handoff_recovery
+    SET status = 'orphaned', error = ?, completed_at = ?
+    WHERE id = ? AND status = 'running'
+  `).run(error, new Date().toISOString(), id);
+}
+
 export function failHandoffRecord(id: string, error: string): void {
   getDb().prepare(`
     UPDATE handoff_recovery
@@ -315,8 +329,30 @@ function deliverRecoveredResult(
   if (record.parent_handoff_id) {
     const parent = getHandoffRecord(record.parent_handoff_id);
     if (parent && parent.status === 'running' && Date.now() - parent.heartbeat_at > staleAfterMs) {
-      const parentResponse = harvestResponse(parent) ?? text;
-      completeHandoffRecord(parent.id, parentResponse);
+      // The parent's OWN harvest decides whether the parent is an orphan — the
+      // child's verdict is not transitive. Inheriting `isOrphan` unconditionally
+      // produced two observed defects on the live corpus (2026-08-28, 2026-09-06):
+      //   1. A parent WITH recoverable output was marked status='done' in
+      //      handoff_recovery but status='failed' in agent_messages, and fired a
+      //      spurious orphan alert to the user — contradictory terminal state.
+      //   2. The child's orphan text was forwarded verbatim, so the caller saw
+      //      "Hand-off to Tim produced no recoverable peer output" on a hand-off
+      //      it had addressed to Alfred. Wrong agent named, in the row the
+      //      caller actually reads.
+      // Only when the parent has nothing of its own is it genuinely forwarding
+      // the child's outcome, and only then does the child's verdict apply.
+      const parentHarvest  = harvestResponse(parent);
+      const parentIsOrphan = parentHarvest === null ? isOrphan : false;
+      // When the parent IS an orphan, phrase the failure against the PARENT's
+      // own target. Forwarding the child's text verbatim named the wrong agent
+      // in the row the caller reads (observed: a Yoimiya->Alfred hand-off whose
+      // recorded failure read "Hand-off to Tim ...").
+      const parentResponse = parentHarvest
+        ?? (parentIsOrphan
+          ? `Hand-off to ${agentName(parent.target_agent_id)} produced no recoverable peer output`
+          : text);
+      if (parentIsOrphan) orphanHandoffRecord(parent.id, parentResponse);
+      else completeHandoffRecord(parent.id, parentResponse);
 
       // Leave a breadcrumb in the intermediate agent's own work session.
       try {
@@ -334,7 +370,7 @@ function deliverRecoveredResult(
         });
       }
 
-      deliverRecoveredResult(parent, parentResponse, isOrphan, staleAfterMs);
+      deliverRecoveredResult(parent, parentResponse, parentIsOrphan, staleAfterMs);
     }
   }
 }
@@ -365,11 +401,7 @@ function recoverOneHandoff(record: HandoffRecord, staleAfterMs: number): void {
     deliverRecoveredResult(record, response, false, staleAfterMs);
   } else {
     const error = `Hand-off to ${targetName} produced no recoverable peer output`;
-    getDb().prepare(`
-      UPDATE handoff_recovery
-      SET status = 'orphaned', error = ?, completed_at = ?
-      WHERE id = ? AND status = 'running'
-    `).run(error, new Date().toISOString(), record.id);
+    orphanHandoffRecord(record.id, error);
 
     logHive(
       'handoff_orphaned',

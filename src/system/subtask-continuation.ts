@@ -226,9 +226,32 @@ function parseDeliveryTarget(run: RunRecord | null): { botId?: string; channelId
   }
 }
 
+/**
+ * Guard wrapper. The claim/release MUST live here, not inside the body:
+ * every throw path in the body used to leak `inFlight` PERMANENTLY, and
+ * because the body returns early on `inFlight.has(sessionId)`, one leaked
+ * entry silences auto-continuation for that session for the rest of the
+ * process lifetime — the session "goes dark" until a restart. Live throw
+ * paths that could do it: startRun/endRun under SQLITE_BUSY (concurrent
+ * agents share one DB file) and JSON.parse of a malformed
+ * runs.delivery_target. run-continuation.ts already used .finally() for the
+ * identical guard; this path did not.
+ *
+ * The has-check stays OUTSIDE the try on purpose — if it lived inside, a
+ * caller that bailed because someone else held the claim would release that
+ * other invocation's claim on the way out.
+ */
 async function runContinuation(sessionId: string): Promise<void> {
   if (inFlight.has(sessionId)) return;
+  inFlight.add(sessionId);
+  try {
+    await runContinuationBody(sessionId);
+  } finally {
+    inFlight.delete(sessionId);
+  }
+}
 
+async function runContinuationBody(sessionId: string): Promise<void> {
   const results = recentSubtaskResults(sessionId);
   if (results.length === 0) return; // nothing to report
 
@@ -248,8 +271,6 @@ async function runContinuation(sessionId: string): Promise<void> {
     return;
   }
   const { attemptNo, spinGuard, streak } = round;
-
-  inFlight.add(sessionId);
 
   const resultsBlock = results.map((r, i) =>
     `Subtask ${i + 1} [${r.status}] "${r.title}":\n${r.output || '(no output)'}`,
@@ -303,7 +324,6 @@ async function runContinuation(sessionId: string): Promise<void> {
   } catch (err) {
     endRun(continuationRunId, { status: 'error', error_text: String(err) });
     logger.warn('subtask-continuation: chatStream failed', { sessionId, continuationRunId, err: String(err) });
-    inFlight.delete(sessionId);
     return;
   }
 
@@ -329,7 +349,6 @@ async function runContinuation(sessionId: string): Promise<void> {
   logHive('subtask_continuation', `proactive continuation fired (attempt ${attemptNo}, unproductive streak ${streak}${spinGuard ? ' → spin-guard: wrap-up' : ''}, ${results.length} result(s))`, agentId, {
     sessionId, continuationRunId, origin: sourceRun?.origin ?? 'unknown', resultCount: results.length, attemptNo, spinGuard, unproductiveStreak: streak,
   });
-  inFlight.delete(sessionId);
 }
 
 // Decide whether to fire now, defer (siblings still running), or park the

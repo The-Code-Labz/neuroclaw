@@ -1784,9 +1784,44 @@ export const registry: ToolDef[] = [
         // writes the real outcome the moment it lands, so a caller that got
         // timedOut:true can recover it via get_agent_message_status instead of
         // re-asking blind (which would spawn a duplicate overlapping turn).
+        //
+        // Measured 2026-09-29 (30d): 24 of 173 hand-offs timed out, and 21 of
+        // those 24 LATER SUCCEEDED with real answers. Writing the row is not
+        // enough — nothing read it, so the caller went dark and re-asked. When
+        // the await has already given up, hand the answer back through
+        // handoff-continuation (persists into the caller's session, then fires
+        // one follow-up turn). No-ops when the await won the race.
+        let awaitGaveUp = false;
+        const lateDeliver = (response: string, ok: boolean) => {
+          if (!awaitGaveUp || !msgRecord) return;
+          // Dynamic import, matching the pattern used throughout this file:
+          // handoff-continuation pulls in alfred.chatStream, and alfred imports
+          // tools/adapters/openai which imports this module — a static import
+          // would close that cycle at module-eval time.
+          void import('../system/handoff-continuation')
+            .then(({ deliverLateHandoff }) => deliverLateHandoff({
+              messageId:       msgRecord.id,
+              callerSessionId: ctx.sessionId ?? null,
+              callerAgentId:   ctx.agentId ?? null,
+              callerRunId:     ctx.runId ?? null,
+              peerAgentId:     recipient.id,
+              peerName:        recipient.name,
+              response,
+              ok,
+            }))
+            .catch(() => { /* detached: never surface as an unhandled rejection */ });
+        };
+
         const persisted = turnPromise.then(
-          ({ response }) => { if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded'); },
-          (err) => { if (msgRecord) updateAgentMessageResponse(msgRecord.id, err instanceof Error ? err.message : String(err), 'failed'); },
+          ({ response }) => {
+            if (msgRecord) updateAgentMessageResponse(msgRecord.id, response, 'responded');
+            lateDeliver(response, true);
+          },
+          (err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msgRecord) updateAgentMessageResponse(msgRecord.id, msg, 'failed');
+            lateDeliver(`${recipient.name} could not complete the hand-off: ${msg}`, false);
+          },
         );
 
         const timeoutMs = config.messageAgent.heavyAgents.includes(recipient.name.toLowerCase())
@@ -1795,7 +1830,13 @@ export const registry: ToolDef[] = [
         const TIMEOUT = Symbol('message_agent_timeout');
         const winner = await Promise.race([
           turnPromise,
-          new Promise<typeof TIMEOUT>((resolve) => { setTimeout(() => resolve(TIMEOUT), timeoutMs); }),
+          // Flag flips INSIDE the timer callback, not in the branch below: the
+          // branch runs a microtask later, and if the peer settled in that gap
+          // the late-delivery hook would see awaitGaveUp=false and drop the
+          // answer the caller was just told it would not get.
+          new Promise<typeof TIMEOUT>((resolve) => {
+            setTimeout(() => { awaitGaveUp = true; resolve(TIMEOUT); }, timeoutMs).unref?.();
+          }),
         ]);
 
         if (winner === TIMEOUT) {

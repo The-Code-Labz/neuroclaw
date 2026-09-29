@@ -179,6 +179,8 @@ export type HiveAction =
   // Durable synchronous agent hand-off recovery (src/system/handoff-recovery.ts)
   | 'handoff_recovered'
   | 'handoff_orphaned'
+  // Late hand-off delivery (src/system/handoff-continuation.ts)
+  | 'handoff_late_delivered'
   // SSH machine connections (see src/system/ssh-connect.ts, pending-confirmation.ts)
   | 'ssh_confirm_requested'
   | 'ssh_confirm_resolved'
