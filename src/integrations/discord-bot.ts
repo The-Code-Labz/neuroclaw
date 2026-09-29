@@ -54,6 +54,7 @@ import { persistUpload } from '../system/session-uploads';
 import { listSkills } from '../skills/skill-loader';
 import { agentBus, type AgentEvent } from '../system/event-bus';
 import { startPlaceholderMonitor } from '../system/discord-placeholder-monitor';
+import { flushGapMs, shouldPaintProgress, progressLabel } from './discord-stream-pacing';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -579,6 +580,12 @@ async function streamChatResponse(
   discordContext?: DiscordTurnContext,
   documents?: Array<{ name: string; data: string; mime_type?: string }>,
   onChunk?: (token: string) => void,
+  // Perceived-latency feed. /api/chat already emits `tool_start` on the SSE
+  // stream (routes.ts) but this loop used to drop it on the floor. Surfacing it
+  // lets liveEditLoop replace a frozen ▌ with what the agent is actually doing
+  // during the pre-first-token window (spawn + prefill + tool calls), which on
+  // a tool-heavy turn can be tens of seconds of apparent hang.
+  onActivity?: (tool: string) => void,
 ): Promise<ChatStreamResult> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
@@ -651,7 +658,7 @@ async function streamChatResponse(
         buf = buf.slice(nl + 2);
         const dataLine = event.split('\n').find(l => l.startsWith('data: '));
         if (!dataLine) continue;
-        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string; filename?: string; mime?: string; size?: number };
+        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string; filename?: string; mime?: string; size?: number; tool?: string };
         try {
           evt = JSON.parse(dataLine.slice(6));
         } catch {
@@ -667,6 +674,10 @@ async function streamChatResponse(
         } else if (evt.type === 'chunk' && typeof evt.content === 'string') {
           assembled += evt.content;
           onChunk?.(evt.content);
+        } else if (evt.type === 'tool_start' && typeof evt.tool === 'string') {
+          // Liveness only — never affects assembled output or the return value.
+          // Wrapped so a throwing consumer can't kill the stream read loop.
+          try { onActivity?.(evt.tool); } catch { /* best-effort */ }
         } else if (evt.type === 'agent_image' && typeof evt.url === 'string') {
           capturedImages.push({ url: evt.url, alt: evt.alt || '', caption: evt.caption || '' });
         } else if (evt.type === 'agent_file' && typeof evt.url === 'string') {
@@ -764,6 +775,26 @@ async function liveEditLoop(
   let deliveryBroken = false;
   const MAX_FLUSH_FAILURES = 5;
 
+  // ── Perceived latency ──
+  // Two separate problems, both about WHEN the user sees something rather than
+  // how fast the model is:
+  //
+  //  1. The flush loop slept FLUSH_INTERVAL_MS *before* its first flush, so the
+  //     first token sat in the buffer up to 750ms after arriving. We now poll
+  //     fast until the first content commits, then settle into the steady
+  //     cadence. This costs ZERO extra Discord calls: doFlush() early-returns
+  //     while liveBuffer === lastFlushed, and both start ''.
+  //
+  //  2. Between the ▌ placeholder (posted in ms) and the first token there is a
+  //     multi-second window — process spawn + prefill, plus every tool call on
+  //     a tool-using turn — where the message never changes. A static cursor is
+  //     indistinguishable from a hung bot. The existing "still working" notice
+  //     is gated at DISCORD_SOFT_TIMEOUT_MS (90s) so it never fires in a normal
+  //     turn. We now show liveness from ~1.2s, labelled with the real tool when
+  //     the SSE stream tells us one started.
+  let firstContentFlushed = false;
+  const turnStartedAt = Date.now();
+
   // Single flush step — called serially by the loop below so there is never
   // more than one in-flight Discord edit at a time.
   const doFlush = async () => {
@@ -806,6 +837,10 @@ async function liveEditLoop(
       }
       activeMsg     = opened;
       flushFailures = 0;
+      // Real content reached the user. Latch here too: the split path resets
+      // lastFlushed to '' below, so anything keyed off lastFlushed would wrongly
+      // re-enter fast-poll mode on every split.
+      firstContentFlushed = true;
       liveBuffer  = liveBuffer.slice(cut).trimStart(); // tokens may have arrived during the awaits above
       lastFlushed = '';                      // reset — avoids a spurious empty-edit on the next tick
     } else {
@@ -820,6 +855,10 @@ async function liveEditLoop(
         await activeMsg.edit({ content: snapshot + '▌' });
         lastFlushed   = snapshot;
         flushFailures = 0;
+        // This edit replaces the whole message content, so it also clears any
+        // progress label we painted during the pre-first-token window — no
+        // residue, no separate cleanup edit needed.
+        if (snapshot.length > 0) firstContentFlushed = true;
       } catch (e) {
         flushFailures++;
         logger.warn('discord-bot: live edit failed', { agentId, attempt: flushFailures, err: e instanceof Error ? e.message : String(e) });
@@ -842,9 +881,15 @@ async function liveEditLoop(
   // means: we always wait for the current edit to resolve, then wait the
   // configured gap, then flush whatever accumulated — no silent drops, no races.
   const FLUSH_INTERVAL_MS = 750; // ~1.3 edits/sec — well within Discord's 5/sec per-route limit
+  // Pre-first-token poll. The gap before the first flush is pure dead air added
+  // on top of TTFT, so poll tight until content commits, then back off to the
+  // steady cadence. Safe on rate limits: while the buffer is empty doFlush()
+  // early-returns without touching Discord, so this makes no extra API calls —
+  // it only shortens the wait between "token arrived" and "token displayed".
+  const FIRST_TOKEN_POLL_MS = 100;
   const flushLoopDone = (async () => {
     while (true) {
-      await new Promise<void>(r => setTimeout(r, FLUSH_INTERVAL_MS));
+      await new Promise<void>(r => setTimeout(r, flushGapMs(firstContentFlushed, FLUSH_INTERVAL_MS, FIRST_TOKEN_POLL_MS)));
       await doFlush();
       // Bail immediately once delivery is known-broken — the self-heal re-send
       // after the loop delivers the full reply as fresh chunks.
@@ -853,6 +898,44 @@ async function liveEditLoop(
       if (streamDone && liveBuffer === lastFlushed) break;
     }
   })();
+
+  // ── Pre-first-token liveness ──
+  // Fills the gap between the ▌ placeholder and the first token. Only ever
+  // edits while the buffer is EMPTY — the moment real content exists, doFlush()
+  // owns the message and this goes quiet permanently (firstContentFlushed is a
+  // latch, never reset). Every write is best-effort: this is cosmetic, so a
+  // failed progress edit must never influence deliveryBroken / flushFailures,
+  // which are delivery-integrity state for actual content.
+  const PROGRESS_AFTER_MS  = parseInt(process.env.DISCORD_PROGRESS_AFTER_MS ?? '1200', 10);
+  const PROGRESS_REFRESH_MS = parseInt(process.env.DISCORD_PROGRESS_REFRESH_MS ?? '4000', 10);
+  const PROGRESS_MIN_GAP_MS = 1500;   // floor between edits even when tools fire rapidly
+  let currentTool: string | null = null;
+  let lastProgressAt = 0;
+
+  const renderProgress = (force: boolean) => {
+    const now     = Date.now();
+    const elapsed = now - turnStartedAt;
+    if (!shouldPaintProgress({
+      firstContentFlushed, deliveryBroken, streamDone,
+      bufferLen: liveBuffer.length,
+      elapsedMs: elapsed,
+      lastProgressAt, now, force,
+      afterMs:   PROGRESS_AFTER_MS,
+      refreshMs: PROGRESS_REFRESH_MS,
+      minGapMs:  PROGRESS_MIN_GAP_MS,
+    })) return;
+    lastProgressAt = now;
+    activeMsg.edit({ content: progressLabel(currentTool, elapsed) })
+      .catch(() => { /* cosmetic — never fails a turn */ });
+  };
+
+  // 1s tick is cheap because renderProgress only calls Discord when its own
+  // threshold + gap allow, so a normal ~5s window costs ~1-2 extra edits total.
+  const progressTimer = setInterval(() => {
+    if (firstContentFlushed || deliveryBroken || streamDone) { clearInterval(progressTimer); return; }
+    renderProgress(false);
+  }, 1000);
+  if (typeof progressTimer.unref === 'function') progressTimer.unref();
 
   // Fix 2 — pre-timeout soft threshold. At 90s elapsed, if the stream is still
   // open AND nothing has been flushed yet, drop a durable "still working"
@@ -865,6 +948,10 @@ async function liveEditLoop(
     // wipe the live token stream. Once the user is seeing tokens flow they
     // don't need a "still working" notice.
     if (liveBuffer.length === 0) {
+      // Take ownership from the progress ticker so the two don't alternate
+      // messages every few seconds. At 90s the durable notice is the right
+      // statement; a second-by-second counter no longer adds anything.
+      clearInterval(progressTimer);
       activeMsg.edit({
         content: `*(⏳ Still working on it — I'll post the answer here when done)*`,
       }).catch(() => { /* best-effort */ });
@@ -882,10 +969,16 @@ async function liveEditLoop(
       discordCtx,
       documents,
       (token) => { liveBuffer += token; },
+      // Activity feed — label the pre-first-token window with the real tool.
+      // force=true so a tool change shows promptly (still floored at
+      // PROGRESS_MIN_GAP_MS) instead of waiting out the refresh interval.
+      (tool) => { currentTool = tool; renderProgress(true); },
     );
     clearTimeout(softTimer);
+    clearInterval(progressTimer);
   } catch (err) {
     clearTimeout(softTimer);
+    clearInterval(progressTimer);
     // Signal the flush loop to exit on its next iteration (≤750ms).
     streamDone = true;
 
