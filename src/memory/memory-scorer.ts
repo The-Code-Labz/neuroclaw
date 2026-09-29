@@ -182,11 +182,18 @@ const LEX_STOPWORDS = new Set([
  *  and bury it. This closes the common cases; LEXICAL_MATCH_FLOOR covers the
  *  rest. */
 function lexStem(t: string): string {
-  if (t.length > 5 && t.endsWith('ing')) return t.slice(0, -3);
-  if (t.length > 4 && t.endsWith('ed'))  return t.slice(0, -2);
-  if (t.length > 4 && t.endsWith('es'))  return t.slice(0, -2);
-  if (t.length > 3 && t.endsWith('s') && !t.endsWith('ss')) return t.slice(0, -1);
-  return t;
+  let s = t;
+  if      (s.length > 5 && s.endsWith('ing')) s = s.slice(0, -3);
+  else if (s.length > 4 && s.endsWith('ed'))  s = s.slice(0, -2);
+  else if (s.length > 3 && s.endsWith('s') && !s.endsWith('ss')) s = s.slice(0, -1);
+  // Undo consonant doubling introduced by -ing/-ed: running -> runn -> run.
+  // Without this the two sides never converge and a real match scores 0.
+  if (s.length > 3 && /([bdfglmnprt])\1$/.test(s)) s = s.slice(0, -1);
+  // Collapse a trailing 'e' LAST so both sides land on the same stem:
+  // caches -> cache -> cach, and cache -> cach. Stripping 'es' directly would
+  // give cach vs cache and silently miss.
+  if (s.length > 3 && s.endsWith('e')) s = s.slice(0, -1);
+  return s;
 }
 
 export function lexTokens(s: string): Set<string> {
@@ -203,8 +210,10 @@ export function lexTokens(s: string): Set<string> {
 // otherwise stemming/synonym matches our tokenizer misses would be buried
 // below unrelated high-salience rows, trading one ranking bug for another.
 export const LEXICAL_MATCH_FLOOR = 0.35;
-// Title hits are the strongest lexical signal. Bounded so a title match lifts
-// a partial body match without letting a 1-word title dominate.
+// Title hits are the strongest lexical signal, so they get their own weight in
+// the relevance sum: body coverage carries (1 - this), title coverage carries
+// this. A body-only perfect match therefore tops out below a title match,
+// which is the intended ordering.
 export const LEXICAL_TITLE_BOOST = 0.25;
 
 /**
@@ -239,7 +248,13 @@ export function lexicalRelevanceFor(
 
   const coverage  = bodyHits  / q.size;
   const titleCov  = titleHits / q.size;
-  return clamp01(Math.max(LEXICAL_MATCH_FLOOR, coverage * (1 + LEXICAL_TITLE_BOOST * titleCov)));
+  // WEIGHTED SUM, not `coverage * (1 + boost*titleCov)` clamped to 1. The
+  // multiplicative form is dead exactly where it matters most: at full
+  // coverage it yields 1.25, clamps to 1, and becomes indistinguishable from
+  // a body-only match — so the title signal vanished for every strong hit.
+  // This form is bounded by construction and monotonic in BOTH terms.
+  const rel = (1 - LEXICAL_TITLE_BOOST) * coverage + LEXICAL_TITLE_BOOST * titleCov;
+  return clamp01(Math.max(LEXICAL_MATCH_FLOOR, rel));
 }
 
 /** Convenience wrapper: tokenises the query per call. The hot path uses
