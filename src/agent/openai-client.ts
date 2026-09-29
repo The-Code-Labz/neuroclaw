@@ -5,6 +5,7 @@ import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } fro
 import { classifyProviderError, isInconclusiveError } from './provider-error';
 import { stripReasoningTags, hasReasoningMarkers } from '../utils/reasoning-strip';
 import { logger } from '../utils/logger';
+import { logSpend } from '../system/model-spend';
 
 let client:              OpenAI | null = null;
 let bgClient:            OpenAI | null = null;
@@ -142,17 +143,69 @@ export async function bgChatCompletion(
 ): Promise<OpenAI.Chat.Completions.ChatCompletion> {
   if (opts.preferMinimax) {
     const model = opts.minimaxModel || config.subAgent.minimax.model;
-    return sanitizeBgResponse(await withHealthReport('minimax', () =>
-      getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false })), opts);
+    return finishBgResponse(await withHealthReport('minimax', () =>
+      getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false })), opts, 'minimax', model);
   }
   if (opts.preferGemini) {
     const model = opts.openrouterModel || config.background.geminiModel;
-    return sanitizeBgResponse(await withHealthReport('openrouter', () =>
-      getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false })), opts);
+    return finishBgResponse(await withHealthReport('openrouter', () =>
+      getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false })), opts, 'openrouter', model);
   }
   const model = opts.voidaiModel || config.background.voidaiModel;
-  return sanitizeBgResponse(await withHealthReport('voidai', () =>
-    getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false })), opts);
+  return finishBgResponse(await withHealthReport('voidai', () =>
+    getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false })), opts, 'voidai', model);
+}
+
+/**
+ * Post-call pipeline for every background response: sanitize, then meter.
+ *
+ * Both steps belong HERE for the same reason, spelled out in sanitizeBgResponse:
+ * 14 consumers share this function, and anything done per-consumer drifts. Spend
+ * logging is the proof — the background plane wrote ZERO rows to model_spend for
+ * its entire life, because instrumentation lived at the ~20 interactive call
+ * sites and nobody added a 15th here. Result: the single largest line on the
+ * OpenRouter bill (gemini-2.5-flash-lite) was invisible in our own ledger while
+ * every cheaper interactive path was visible, so cost decisions were made on
+ * inference instead of measurement.
+ *
+ * Metering is strictly best-effort and never observable by the caller: logSpend
+ * already swallows its own errors, and the extra try/catch here guards the usage
+ * destructuring. A metering failure must not fail a background task.
+ */
+function finishBgResponse(
+  resp: OpenAI.Chat.Completions.ChatCompletion,
+  opts: BgChatOpts,
+  provider: string,
+  model: string,
+): OpenAI.Chat.Completions.ChatCompletion {
+  const clean = sanitizeBgResponse(resp, opts);
+  try {
+    const usage = resp.usage;
+    // No usage block → nothing to meter. Log a zero-token row anyway: call COUNT
+    // is itself the signal that distinguishes "a few huge calls" (dream-cycle,
+    // compactor) from "thousands of tiny ones" (per-turn extractor), and that
+    // distinction is the whole reason this instrumentation exists.
+    const input  = usage?.prompt_tokens     ?? 0;
+    const output = usage?.completion_tokens ?? 0;
+    logSpend({
+      provider,
+      // Logged verbatim as sent to the provider — model_spend joins model_catalog
+      // on (provider, model_id), so any normalisation here silently zeroes cost.
+      model_id: model,
+      input_tokens:  input,
+      output_tokens: output,
+      cached_input_tokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
+      // opts.label is the task identity. All 14 consumers already pass one, so
+      // this is complete attribution today — but fall back rather than drop the
+      // row, since an unlabelled future caller still costs real money.
+      caller: opts.label ?? 'bg:unlabelled',
+    });
+  } catch (err) {
+    logger.warn('bg: spend metering failed', {
+      label: opts.label, provider, error: (err as Error).message,
+    });
+  }
+  return clean;
 }
 
 /**

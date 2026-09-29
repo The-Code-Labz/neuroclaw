@@ -13,7 +13,9 @@ import { logger } from '../utils/logger';
 import { getHermesProxyClient } from '../agent/hermes-proxy-client';
 import { getOpenRouterClient } from '../agent/openrouter-client';
 import { logHive } from '../system/hive-mind';
+import { logSpend } from '../system/model-spend';
 import { shrinkDataUriIfLarge } from './image-utils';
+import { triageImage, applyRoute, getLocalVisionClient, type TriageResult } from './ocr-triage';
 
 export interface ImageAttachment {
   /** Public URL or data: URI. data: URIs work for VoidAI/OpenAI vision endpoints. */
@@ -43,6 +45,49 @@ export interface DescribeOptions {
 }
 
 /**
+ * Emit one `vision_triage` hive row per triaged image.
+ *
+ * This is the point of shadow mode. Every row carries the decision, the
+ * evidence behind it, and the provider actually used — so the escalation rate
+ * on REAL traffic can be measured before anyone flips the mode to 'route'.
+ * The thresholds currently in config were tuned on a sample where 112 of 278
+ * images were agent avatars; this table is how that gets corrected.
+ *
+ * Best-effort throughout: telemetry must never break the vision path.
+ */
+function recordTriage(
+  tri:      TriageResult | null,
+  provider: string,
+  model:    string,
+  opts:     DescribeOptions,
+  rerouted: boolean,
+): void {
+  if (!tri) return;   // no opinion — nothing worth recording
+  try {
+    logHive('vision_triage', `${tri.route}/${tri.reason}`, undefined, {
+      agentName:     opts.agentName ?? null,
+      mode:          config.vision.triage.mode,
+      route:         tri.route,
+      reason:        tri.reason,
+      rerouted,                        // did the decision actually change the call?
+      provider,                        // provider ultimately used
+      model,
+      boxesTotal:    tri.boxes_total   ?? null,
+      boxesStrong:   tri.boxes_strong  ?? null,
+      charsStrong:   tri.chars_strong  ?? null,
+      textCoverage:  tri.text_coverage ?? null,
+      maxConf:       tri.max_conf      ?? null,
+      // Kinds only, never values — a critical hit is by definition something
+      // sensitive (invite links, emails, IPs). Logging the kind is enough to
+      // audit the rule; logging the value would leak user content into hive.
+      criticalKinds: (tri.critical ?? []).map(c => c.kind),
+      ocrMs:         tri.ms      ?? null,
+      totalMs:       tri.totalMs ?? null,
+    });
+  } catch { /* telemetry is best-effort — never break the vision path */ }
+}
+
+/**
  * Describe an image as text. Returns a string suitable for inlining into
  * the agent's user message. On failure returns a short placeholder so the
  * agent at least sees "an image was attached but couldn't be processed"
@@ -51,14 +96,16 @@ export interface DescribeOptions {
 export async function describeImage(att: ImageAttachment, opts: DescribeOptions = {}): Promise<string> {
   // Resolve the effective provider for THIS call. The per-call override (the
   // agent's vision_provider) wins; otherwise fall back to the global default.
-  const provider = opts.provider ?? config.vision.provider;
+  // `let`, not `const` — OCR triage may redirect this to the cheap local VLM
+  // before the call is made (route mode only; see ocr-triage.ts).
+  let provider = opts.provider ?? config.vision.provider;
   if (provider !== 'openrouter' && provider !== 'hermes') {
     logger.warn('vision-service: unknown vision provider, falling back to openrouter/gemini', { provider });
   }
   // Per-provider model resolution. Hermes (grok via the xAI proxy) uses its own
   // model — used for the allowlist agents whose images Gemini refuses. Everything
   // else describes via OpenRouter/Gemini, the universal describer.
-  const model =
+  let model =
     opts.model ??
     (provider === 'hermes' ? config.vision.hermesModel : config.vision.openrouterModel);
   const startedAt = Date.now();
@@ -74,29 +121,113 @@ export async function describeImage(att: ImageAttachment, opts: DescribeOptions 
     // with a 413. shrinkDataUriIfLarge resizes + recompresses anything over the
     // cap (and is a no-op for small images and remote URLs).
     const imageUrl = await shrinkDataUriIfLarge(att.url);
+
+    // ── OCR triage ────────────────────────────────────────────────────────
+    // Classify BEFORE describing so the decision can redirect the call.
+    // Triage runs on the already-shrunk image deliberately: detection caps the
+    // longest edge at 1600 px anyway, so the downscale costs nothing in
+    // accuracy and saves re-fetching a remote URL.
+    //
+    // shadow mode is DETACHED — it observes and logs without ever sitting in
+    // the latency path, which is what makes it safe to leave on by default
+    // while the real-traffic dataset accumulates. route mode must await,
+    // because the answer decides where the request goes.
+    const triageCfg = config.vision.triage;
+    // Remembers what we redirected AWAY from, so a local outage can fall back.
+    let reroutedTo: { from: { provider: string; model: string } } | null = null;
+    if (triageCfg.mode === 'route') {
+      const tri    = await triageImage(imageUrl);
+      const routed = applyRoute(tri, provider);
+      if (routed && getLocalVisionClient()) {
+        reroutedTo = { from: { provider, model } };
+        provider   = routed.provider;
+        model      = routed.model;
+      }
+      recordTriage(tri, provider, model, opts, reroutedTo !== null);
+    } else if (triageCfg.mode === 'shadow') {
+      void triageImage(imageUrl)
+        .then(tri => recordTriage(tri, provider, model, opts, false))
+        .catch(() => { /* shadow telemetry must never surface an error */ });
+    }
+
     // Route to the correct OpenAI-compatible client. Hermes uses its own proxy
+    // client; a triage-selected local VLM uses the generic OpenAI-compatible
     // client; everything else uses the OpenRouter (Gemini) client.
-    const llm = provider === 'hermes' ? getHermesProxyClient() : getOpenRouterClient();
-    const resp = await llm.chat.completions.create({
-      model,
-      // 6000 tokens lets the model emit exhaustive descriptions for
-      // text-heavy screenshots (Discord/IDE/web UIs) before the post-call
-      // slice cap (VISION_MAX_DESCRIPTION_CHARS) cuts off any overflow.
-      max_tokens: 6000,
-      temperature: 0.2,
-      messages: [
-        { role: 'system', content: config.vision.prompt },
-        {
-          role:    'user',
-          content: [
-            { type: 'text', text: `${att.name ? `Filename: ${att.name}\n` : ''}${focusLine}` },
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            { type: 'image_url', image_url: { url: imageUrl } } as any,
-          ],
-        },
-      ],
-    });
+    const pickClient = (p: string) =>
+      (p === triageCfg.localProvider && triageCfg.localProvider ? getLocalVisionClient() : null)
+      ?? (p === 'hermes' ? getHermesProxyClient() : getOpenRouterClient());
+
+    const call = (p: string, m: string) =>
+      pickClient(p).chat.completions.create({
+        model: m,
+        // 6000 tokens lets the model emit exhaustive descriptions for
+        // text-heavy screenshots (Discord/IDE/web UIs) before the post-call
+        // slice cap (VISION_MAX_DESCRIPTION_CHARS) cuts off any overflow.
+        max_tokens: 6000,
+        temperature: 0.2,
+        messages: [
+          { role: 'system', content: config.vision.prompt },
+          {
+            role:    'user',
+            content: [
+              { type: 'text', text: `${att.name ? `Filename: ${att.name}\n` : ''}${focusLine}` },
+              // eslint-disable-next-line @typescript-eslint/no-explicit-any
+              { type: 'image_url', image_url: { url: imageUrl } } as any,
+            ],
+          },
+        ],
+      });
+
+    let resp;
+    try {
+      resp = await call(provider, model);
+    } catch (err) {
+      // A triage reroute is an OPTIMISATION, never a dependency. If the local
+      // VLM is unreachable, every cheap image would otherwise degrade to the
+      // "(failed to describe image ...)" placeholder — i.e. a local outage
+      // silently blinds the agent on the majority of traffic. Verified: with a
+      // dead endpoint this path turns a hard failure into a normal Gemini
+      // description. Only retries when we actually rerouted, so the default
+      // path keeps its existing single-attempt semantics.
+      if (!reroutedTo) throw err;
+      logger.warn('vision-service: local VLM failed, falling back', {
+        from: provider, to: reroutedTo.from.provider, err: (err as Error).message,
+      });
+      provider = reroutedTo.from.provider;
+      model    = reroutedTo.from.model;
+      resp     = await call(provider, model);
+    }
     const text = resp.choices[0]?.message?.content ?? '';
+    // ── Metering ──────────────────────────────────────────────────────────
+    // Vision was the last unmetered paid path: this service has never written a
+    // model_spend row, so the Gemini-3.5-Flash line on the OpenRouter invoice
+    // had zero corresponding rows in the ledger. Same failure shape as the
+    // background lane — instrumented everywhere except the path that costs
+    // money. Logged from the single post-call point both the primary and the
+    // triage-fallback attempt converge on, so a reroute can't slip past it.
+    //
+    // agent_id stays null deliberately: DescribeOptions only carries agentName,
+    // and agent_id feeds the per-agent budget hard-stop (spendForAgentWindow) —
+    // resolving a name to an id here would start charging preprocess vision
+    // against that agent's cap, which is a behaviour change, not instrumentation.
+    // The agent is still attributable via the vision_describe hive row below.
+    try {
+      const u = resp.usage;
+      if (u) {
+        logSpend({
+          provider,
+          model_id:      model,
+          input_tokens:  u.prompt_tokens     ?? 0,
+          output_tokens: u.completion_tokens ?? 0,
+          // Gemini reports implicit prompt-cache hits here; absent on most
+          // OpenAI-compatible proxies, hence the optional chain.
+          cached_input_tokens:
+            (u as { prompt_tokens_details?: { cached_tokens?: number } })
+              .prompt_tokens_details?.cached_tokens ?? 0,
+          caller:        'vision:describe',
+        });
+      }
+    } catch { /* metering is best-effort — never break the vision path */ }
     try {
       logHive('vision_describe', `${provider}/${model}`, undefined, {
         agentName: opts.agentName ?? null, provider, model,

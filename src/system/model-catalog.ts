@@ -6,6 +6,7 @@ import { getAnthropicClient } from '../agent/anthropic-client';
 import { ANTIGRAVITY_MODELS, MODEL_DISPLAY_NAMES, fetchAntigravityModels, slugifyAntigravityModel } from '../providers/antigravity';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { setCatalogContextWindows } from '../memory/context-compactor';
 
 // Live model catalog. Refreshed hourly from each provider's /v1/models endpoint
 // (when available) or seeded from a hardcoded list. Tier is auto-classified by
@@ -29,6 +30,8 @@ export interface ModelCatalogRow {
   cost_per_1k_input:   number | null;
   cost_per_1k_output:  number | null;
   price_overridden:    number;
+  /** 1 = context_window was learned from an overflow error, pinned vs refresh. */
+  ctx_window_observed: number;
   chat_capable:        number;
   media_type:          string | null;   // 'image'|'video'|'audio'|null(chat)
 }
@@ -39,6 +42,36 @@ export interface ModelMeta {
   chatCapable?: boolean;
   mediaType?:   'image' | 'video' | 'audio' | null;
   tier?:        ModelTier;
+  /**
+   * Max INPUT tokens the serving backend declares, from the provider's own
+   * metadata (LiteLLM /model/info → model_info.max_input_tokens). Feeds
+   * model_catalog.context_window, which the compactor prefers over its static
+   * table.
+   *
+   * Omit/null when the provider doesn't say — NEVER guess. A too-HIGH value is
+   * the dangerous direction twice over: it pushes the compaction trigger past
+   * the real wall so compaction can never fire, and on the gateway lane it is
+   * asserted as CLAUDE_CODE_MAX_CONTEXT_TOKENS with autocompact disabled,
+   * turning a soft compaction into a hard 400.
+   */
+  contextWindow?: number | null;
+  /**
+   * Provider-DECLARED price, USD per MILLION tokens (the unit the cost_per_1k_*
+   * columns actually hold despite their name — every query divides by 1e6).
+   *
+   * Set only from a provider that publishes exact rates (OpenRouter's
+   * /v1/models.pricing). When present these outrank priceFor()'s regex table,
+   * which is a maintained guess and goes stale silently: it priced
+   * google/gemini-3.5-flash at 0.075/0.30 via /gemini-3.*flash/ while OpenRouter
+   * actually bills 1.50/9.00 — 20x low on input, 30x on output, on the single
+   * most expensive path we have (vision). A declared rate is a fact; a pattern
+   * match is a hope.
+   *
+   * Omit when the provider doesn't say — NEVER default to 0, which would read as
+   * "free" and hide real spend instead of merely mis-scaling it.
+   */
+  costInput?:  number | null;
+  costOutput?: number | null;
 }
 
 // ── Known prices (USD per 1K tokens) ────────────────────────────────────────
@@ -239,7 +272,27 @@ async function refreshAntigravity(): Promise<{ added: number; updated: number; m
   return upsertSeen('antigravity', modelIds, false, tierOverrides);
 }
 
-export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promise<{ added: number; updated: number; missing: number }> {
+// opts.probeGateway — opt into the claude-gateway /v1/messages INFERENCE probe.
+// Off by default and never set by the hourly scheduler: that probe bills on metered
+// routes and cold-loads lazy backends (see refreshGatewayModels). Human-initiated
+// only, via POST /api/models/refresh?provider=claude-gateway&probe=1.
+export async function refreshCatalog(
+  provider: ModelProvider = 'voidai',
+  opts: { probeGateway?: boolean } = {},
+): Promise<{ added: number; updated: number; missing: number }> {
+  const result = await dispatchRefresh(provider, opts);
+  // Re-publish the live window tier after EVERY refresh, for every provider —
+  // this is the step that makes a backend reconfiguration self-propagating:
+  // change num_ctx upstream, update the provider's metadata, and within one
+  // refresh cycle the compactor is using the new number with no code change.
+  hydrateContextWindows();
+  return result;
+}
+
+async function dispatchRefresh(
+  provider: ModelProvider,
+  opts: { probeGateway?: boolean },
+): Promise<{ added: number; updated: number; missing: number }> {
   if (provider === 'antigravity') return refreshAntigravity();
   if (provider === 'voidai')      return refreshVoidAi();
   if (provider === 'anthropic')   return refreshAnthropic();
@@ -250,7 +303,7 @@ export async function refreshCatalog(provider: ModelProvider = 'voidai'): Promis
   if (provider === 'openrouter')  return refreshOpenRouter();
   if (provider === 'ollama')      return refreshOllama();
   if (provider === 'litellm')       return refreshLiteLlm();
-  if (provider === 'claude-gateway') return refreshGatewayModels();
+  if (provider === 'claude-gateway') return refreshGatewayModels(opts.probeGateway === true);
   if (provider === 'abacus')        return refreshAbacus();
   if (provider === 'omniroute')     return refreshOmniRoute();
   if (provider === 'hermes')        return refreshHermes();
@@ -494,12 +547,42 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
   }
 
   let modelIds: string[] = [];
+  // OpenRouter publishes EXACT per-token rates in the same payload as the ids.
+  // We were discarding them and falling back to priceFor()'s regex table, which
+  // had gemini-3.5-flash at 0.075/0.30 against a real 1.50/9.00 — so every cost
+  // figure for the vision path read ~20x low. Read what the biller tells us.
+  const meta: Record<string, ModelMeta> = {};
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const result: any = await getOpenRouterClient().models.list();
     const data = Array.isArray(result?.data) ? result.data : Array.isArray(result) ? result : [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     modelIds = data.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean);
+    // pricing.prompt / .completion are USD per SINGLE token, as decimal STRINGS
+    // ("0.00000015"). Scale to per-million to match the column's real unit.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const m of data as any[]) {
+      const id = String(m?.id ?? m?.model ?? '');
+      if (!id) continue;
+      const perM = (v: unknown): number | undefined => {
+        const n = typeof v === 'string' ? parseFloat(v) : typeof v === 'number' ? v : NaN;
+        // Reject non-finite AND negative. OpenRouter uses "-1" on a handful of
+        // dynamically-priced entries to mean "not quotable" — treated as absent
+        // so those fall through to the regex table rather than booking as free.
+        return Number.isFinite(n) && n >= 0 ? n * 1_000_000 : undefined;
+      };
+      const input  = perM(m?.pricing?.prompt);
+      const output = perM(m?.pricing?.completion);
+      if (input === undefined || output === undefined) continue;
+      // context_length is OpenRouter's declared window — same field the
+      // compactor wants, and we were dropping it too.
+      const ctx = Number(m?.context_length);
+      meta[id] = {
+        costInput:  input,
+        costOutput: output,
+        ...(Number.isFinite(ctx) && ctx > 0 ? { contextWindow: Math.floor(ctx) } : {}),
+      };
+    }
   } catch (err) {
     logger.warn('model-catalog: OpenRouter /v1/models failed', { error: (err as Error).message });
     // Fallback to known models (including free tier)
@@ -520,7 +603,9 @@ async function refreshOpenRouter(): Promise<{ added: number; updated: number; mi
     ];
   }
 
-  return upsertSeen('openrouter', modelIds);
+  // meta is empty on the fallback path (the fetch failed), so those ids keep the
+  // existing priceFor() behaviour rather than being priced from a stale cache.
+  return upsertSeen('openrouter', modelIds, false, {}, meta);
 }
 
 // Abacus AI (RouteLLM) — OpenAI-compatible; /v1/models is the standard list
@@ -606,6 +691,52 @@ async function refreshOllama(): Promise<{ added: number; updated: number; missin
   }
 }
 
+/**
+ * Declared context windows from LiteLLM's /model/info.
+ *
+ * WHY a second call instead of /models: /models is the OpenAI-compatible
+ * listing and carries no window metadata at all. /model/info is LiteLLM's own
+ * admin view and exposes model_info.max_input_tokens — the number the serving
+ * backend was configured with.
+ *
+ * max_input_tokens (not max_tokens): the compactor budgets the PROMPT. On
+ * self-hosted Ollama routes the two are usually configured identically, but
+ * where they differ, output budget is the wrong ceiling to compact against.
+ *
+ * Returns {} on any failure — never throws, never shrinks the catalog.
+ */
+async function fetchLiteLlmModelInfo(headers: Record<string, string>): Promise<Record<string, ModelMeta>> {
+  try {
+    const res = await fetch(`${config.litellm.baseURL}/model/info`, {
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      logger.debug('model-catalog: LiteLLM /model/info unavailable', { status: res.status });
+      return {};
+    }
+    const body = await res.json() as {
+      data?: Array<{ model_name?: string; model_info?: { max_input_tokens?: number | null } }>;
+    };
+    const out: Record<string, ModelMeta> = {};
+    let declared = 0;
+    for (const row of body?.data ?? []) {
+      const name = String(row?.model_name ?? '').trim();
+      if (!name) continue;
+      const win = row?.model_info?.max_input_tokens;
+      if (typeof win === 'number' && Number.isFinite(win) && win > 0) {
+        out[name] = { contextWindow: Math.floor(win) };
+        declared++;
+      }
+    }
+    logger.debug('model-catalog: LiteLLM declared context windows', { declared, seen: body?.data?.length ?? 0 });
+    return out;
+  } catch (err) {
+    logger.debug('model-catalog: LiteLLM /model/info failed', { error: (err as Error).message });
+    return {};
+  }
+}
+
 async function refreshLiteLlm(): Promise<{ added: number; updated: number; missing: number }> {
   if (!config.litellm.enabled) return { added: 0, updated: 0, missing: 0 };
   try {
@@ -626,28 +757,82 @@ async function refreshLiteLlm(): Promise<{ added: number; updated: number; missi
     if (modelIds.length === 0) {
       return upsertSeen('litellm', [config.litellm.model].filter(Boolean));
     }
-    return upsertSeen('litellm', modelIds);
+    // Enrich with declared context windows. Separate endpoint and STRICTLY
+    // best-effort: /models is what defines availability, /model/info only adds
+    // metadata. A failure here must degrade to "no declared window" (static
+    // table) rather than shrinking the catalog.
+    const meta = await fetchLiteLlmModelInfo(headers);
+    return upsertSeen('litellm', modelIds, false, {}, meta);
   } catch (err) {
     logger.warn('model-catalog: LiteLLM refresh failed', { error: (err as Error).message });
     return upsertSeen('litellm', [config.litellm.model].filter(Boolean));
   }
 }
 
+// Cold-start backends to EXCLUDE from the /v1/messages probe below.
+//
+// The probe is a real inference POST, and that is not free for a dynamically
+// loaded backend: it forces the upstream to LOAD the model into memory. The
+// bumblebee/* and optimus/* routes are Ollama-backed on a local box, so probing
+// them at CONC=12 cold-loads the ENTIRE local model set — every hour, and again
+// on every boot. That is the "random models keep loading" symptom.
+//
+// It also produces no usable signal for them. MEASURED 2026-09-25: four
+// consecutive runs over the identical 8-model list returned onMessages
+// 1, 1, 2, 2 — and each run burned the full 15s timeout. A capability check is
+// deterministic; this was measuring which models happened to finish loading
+// inside the timeout. Nothing was learned, and 8 models were loaded to learn it.
+//
+// Skipping costs nothing: these models are reachable via provider='litellm'
+// (their real lane) and the claude-gateway plane has zero agents on it.
+// Comma-separated prefix list; add a prefix here when a new local/lazy-loaded
+// backend is registered on LiteLLM.
+const GATEWAY_PROBE_SKIP_PREFIXES = (process.env.GATEWAY_PROBE_SKIP_PREFIXES ?? 'bumblebee/,optimus/')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+// HARD BILLING GUARD — ids matching this are NEVER sent an inference probe, even
+// when probing is explicitly enabled. The skip-prefix list above is about
+// cold-loads; this one is about money, so it is not overridable by accident.
+//
+// This is not hypothetical. The catalog still holds the receipts: a model only
+// enters the gateway catalog by returning HTTP 200 to the billable probe POST
+// below, and these rows did, on the probe's own hourly cadence —
+//   literouter/claude-opus-4.6-cheap:metered:full-context   18:45, 19:45, 20:45
+//   lightrouter/claude-opus-4.7-cheap:metered:full-context  2026-07-13
+//   literouter/claude-sonnet-4.6-cheap:metered:full-context 2026-08-01
+// i.e. metered Claude Opus/Sonnet inference, once an hour, forever, to populate
+// a catalog that (see below) nothing reads. They are dormant only because
+// LiteLLM stopped listing them — re-register one and the billing resumes.
+const GATEWAY_PROBE_BILLABLE_RE = new RegExp(
+  process.env.GATEWAY_PROBE_BILLABLE_PATTERN ?? '(:metered|^literouter/|^lightrouter/)',
+);
+
 // The claude-gateway plane drives models through LiteLLM's Anthropic /v1/messages
 // endpoint, which registers a DIFFERENT (much smaller) model set than the OpenAI
 // chat-completions endpoint — e.g. void/* and some metered upstream models
-// 404/403/500 on /v1/messages even though they list on /models. There's no metadata
-// route with our restricted key, so probe each chat model against /v1/messages
-// (max_tokens:1) and keep only those returning 200. Runs in the scheduled catalog
-// refresh; the dashboard reads the stored result (no probing on dropdown open).
-async function refreshGatewayModels(): Promise<{ added: number; updated: number; missing: number }> {
+// 404/403/500 on /v1/messages even though they list on /models.
+//
+// Availability comes from the `/models` GET — a free listing, and enough to answer
+// "which models exist". The /v1/messages inference probe answers a strictly
+// narrower question ("does this model accept the Anthropic agentic wire shape"),
+// and it is NOT free: it bills on metered routes and cold-loads lazy backends.
+// So it is now OPT-IN (`probe`), never on the hourly schedule. Rationale:
+//   - ZERO agents run provider='claude-gateway' (measured 2026-09-25); the only
+//     consumer of this catalog is one dashboard dropdown.
+//   - The probe was non-deterministic anyway: four consecutive runs over the
+//     identical 8-model list returned 1, 1, 2, 2 — it was measuring which models
+//     finished loading inside the 15s timeout, not capability.
+// Trade-off accepted: list-only can catalog a model that 404s on /v1/messages.
+// On a plane with no agents that is a stale dropdown entry; the alternative was
+// billable inference every hour. Pass probe=true to validate before relying on one.
+async function refreshGatewayModels(probe = false): Promise<{ added: number; updated: number; missing: number }> {
   if (!config.litellm.enabled) return { added: 0, updated: 0, missing: 0 };
   const base   = config.litellm.baseURL.replace(/\/$/, '');
   const apiKey = config.litellm.apiKey;
   const fallback = [config.claude.gateway.model].filter(Boolean);
 
-  // Candidate set = the chat-capable models on the OpenAI /models listing.
-  let candidates: string[] = [];
+  // Step 1 — the free listing. Always runs; this is the availability signal.
+  let listed: string[] = [];
   try {
     const headers: Record<string, string> = {};
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
@@ -655,12 +840,36 @@ async function refreshGatewayModels(): Promise<{ added: number; updated: number;
     if (res.ok) {
       const data = await res.json() as { data?: Array<{ id?: string; model?: string }> };
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      candidates = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
+      listed = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
+    } else {
+      logger.warn('model-catalog: gateway /models failed', { status: res.status });
     }
   } catch (err) {
     logger.warn('model-catalog: gateway candidate list failed', { error: (err as Error).message });
   }
-  if (candidates.length === 0) return upsertSeen('claude-gateway', fallback);
+
+  // Step 2 — default path: catalog the listing as-is. No inference, no cost.
+  if (!probe) {
+    logger.info('model-catalog: claude-gateway list-only refresh (probe disabled)', { listed: listed.length });
+    return upsertSeen('claude-gateway', listed.length > 0 ? listed : fallback);
+  }
+
+  // Step 3 — opt-in validation only. Drop billable ids (money) and cold-start
+  // backends (load), in that order so the billing guard is never bypassed.
+  const billable   = listed.filter(id => GATEWAY_PROBE_BILLABLE_RE.test(id));
+  const candidates = listed.filter(id => !GATEWAY_PROBE_BILLABLE_RE.test(id)
+                                      && !GATEWAY_PROBE_SKIP_PREFIXES.some(p => id.startsWith(p)));
+  const skipped = listed.length - candidates.length - billable.length;
+  if (billable.length > 0) {
+    logger.warn('model-catalog: gateway probe refused on billable models', { refused: billable });
+  }
+  if (candidates.length === 0) {
+    // Log rather than return silently: with every listed model skipped, the
+    // probe line below never prints, and a missing log reads like a broken
+    // refresh instead of a deliberate skip.
+    logger.info('model-catalog: claude-gateway probe skipped (no probeable candidates)', { skipped, billable: billable.length, listed: listed.length });
+    return upsertSeen('claude-gateway', listed.length > 0 ? listed : fallback);
+  }
 
   // Representative agentic probe — NOT a plain "hi". The real claude-gateway
   // traffic (Claude Agent SDK over /v1/messages) carries tool definitions and
@@ -698,8 +907,12 @@ async function refreshGatewayModels(): Promise<{ added: number; updated: number;
     const results = await Promise.all(chunk.map(async (m) => ({ m, ok: await onMessages(m) })));
     for (const { m, ok } of results) if (ok) working.push(m);
   }
-  logger.info('model-catalog: claude-gateway /v1/messages probe', { probed: candidates.length, onMessages: working.length });
-  return upsertSeen('claude-gateway', working.length > 0 ? working : fallback);
+  logger.info('model-catalog: claude-gateway /v1/messages probe', { probed: candidates.length, skipped, billable: billable.length, onMessages: working.length });
+  // Billable ids are kept as listed-but-unvalidated rather than dropped: we chose
+  // not to test them (our cost guard, not their failure), so removing them from the
+  // catalog would punish a model for a decision we made on its behalf.
+  const keep = [...working, ...billable];
+  return upsertSeen('claude-gateway', keep.length > 0 ? keep : fallback);
 }
 
 // subscriptionProvider: true means the provider is billed via a flat subscription
@@ -722,8 +935,8 @@ function upsertSeen(
 
   const insert = db.prepare(`
     INSERT INTO model_catalog (id, provider, model_id, tier, tier_overridden, is_available, last_seen_at,
-                               cost_per_1k_input, cost_per_1k_output, chat_capable, media_type)
-    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                               cost_per_1k_input, cost_per_1k_output, chat_capable, media_type, context_window)
+    VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       is_available       = 1,
       last_seen_at       = excluded.last_seen_at,
@@ -735,7 +948,16 @@ function upsertSeen(
       cost_per_1k_input  = CASE WHEN price_overridden = 1 THEN cost_per_1k_input  ELSE excluded.cost_per_1k_input  END,
       cost_per_1k_output = CASE WHEN price_overridden = 1 THEN cost_per_1k_output ELSE excluded.cost_per_1k_output END,
       chat_capable       = excluded.chat_capable,
-      media_type         = excluded.media_type
+      media_type         = excluded.media_type,
+      -- Precedence: OBSERVED (learned from a real overflow) > declared > keep.
+      -- ctx_window_observed pins a value we measured from the backend's own
+      -- error, which outranks what it CLAIMS — those disagree exactly when the
+      -- declaration is stale, which is the case worth surviving a refresh.
+      -- COALESCE, not a bare overwrite: a transient /model/info hiccup returns
+      -- null, and reverting to null would drop us back onto the static
+      -- catch-all guess (10x too high for these models) until the next refresh.
+      context_window     = CASE WHEN ctx_window_observed = 1 THEN context_window
+                                ELSE COALESCE(excluded.context_window, context_window) END
   `);
   for (const modelId of modelIds) {
     const id = `${provider}:${modelId}`;
@@ -743,12 +965,27 @@ function upsertSeen(
     const manualTier = m.tier ?? tierOverrides[modelId];
     const tier = manualTier ?? classifyTier(modelId);
     const tierOverridden = manualTier ? 1 : 0;
-    const price = subscriptionProvider ? { input: 0, output: 0 } : priceFor(modelId, tier);
+    // Price precedence: subscription (flat-rate, genuinely 0 per token)
+    // > provider-declared > priceFor() regex guess. Both declared values must be
+    // present and finite; a half-declared pair would silently mix a real input
+    // rate with a guessed output rate, which is harder to spot than either being
+    // wrong on its own. Negative is rejected as malformed, 0 accepted (free tier).
+    const declared =
+      Number.isFinite(m.costInput as number)  && (m.costInput  as number) >= 0 &&
+      Number.isFinite(m.costOutput as number) && (m.costOutput as number) >= 0
+        ? { input: m.costInput as number, output: m.costOutput as number }
+        : null;
+    const price = subscriptionProvider ? { input: 0, output: 0 } : (declared ?? priceFor(modelId, tier));
     // Metadata wins over the name-regex when the provider gave us a model_type.
     const chatCapable = (m.chatCapable ?? isChatCapable(modelId)) ? 1 : 0;
     const mediaType = m.mediaType ?? null;
+    // Only a positive integer counts as a declaration; 0/NaN/negative mean
+    // "the provider didn't say" and must stay NULL so the static table is used.
+    const ctxWindow = Number.isFinite(m.contextWindow) && (m.contextWindow as number) > 0
+      ? Math.floor(m.contextWindow as number)
+      : null;
     const before = db.prepare('SELECT id FROM model_catalog WHERE id = ?').get(id);
-    insert.run(id, provider, modelId, tier, tierOverridden, now, price.input, price.output, chatCapable, mediaType);
+    insert.run(id, provider, modelId, tier, tierOverridden, now, price.input, price.output, chatCapable, mediaType, ctxWindow);
     if (before) updated++; else added++;
   }
 
@@ -770,6 +1007,96 @@ function upsertSeen(
   logAudit('model_catalog_refresh', 'model_catalog', undefined, { provider, added, updated, missing, total_seen: modelIds.length });
   logger.info('model-catalog: refresh complete', { provider, added, updated, missing, total: modelIds.length });
   return { added, updated, missing };
+}
+
+// ── Live context-window plumbing ────────────────────────────────────────────
+
+/**
+ * Push every known context window into the compactor's live tier.
+ *
+ * Call after any refresh that can change a window, and once on boot. Cheap
+ * (one indexed SELECT over ~1.3k rows, then a Map rebuild) and idempotent.
+ *
+ * Provider-GENERIC by design: the static table exists precisely because this
+ * column was always NULL, so every provider that starts publishing a window
+ * benefits with no further code. Only rows with a non-null window participate;
+ * everything else keeps falling through to the static table exactly as before.
+ */
+export function hydrateContextWindows(): number {
+  try {
+    const rows = getDb().prepare(`
+      SELECT model_id, context_window FROM model_catalog
+      WHERE context_window IS NOT NULL AND context_window > 0 AND is_available = 1
+    `).all() as { model_id: string; context_window: number }[];
+    setCatalogContextWindows(rows.map(r => [r.model_id, r.context_window] as [string, number]));
+    logger.debug('model-catalog: hydrated context windows', { count: rows.length });
+    return rows.length;
+  } catch (err) {
+    // Never let this break a refresh — an empty live tier degrades to the
+    // static table, which is the pre-existing behaviour.
+    logger.warn('model-catalog: context-window hydration failed', { error: (err as Error).message });
+    return 0;
+  }
+}
+
+/**
+ * Parse the TRUE window out of an overflow error.
+ *
+ * A declared value is a CLAIM; this is a MEASUREMENT. They diverge exactly when
+ * the declaration is stale — e.g. num_ctx was raised on Ollama but LiteLLM's
+ * model_info was not updated — and that divergence is the dangerous direction:
+ * a too-high declared window means compaction never fires and the turn dies at
+ * the wall instead. One error teaches the real number and it stops recurring.
+ *
+ * MEASURED on this fleet: the same model reported 16384 on 2026-09-25 and 49152
+ * on 2026-09-26, so the served window genuinely moves and no static config can
+ * track it.
+ */
+const OBSERVED_CTX_RE = /available context size(?:\s+is)?\s*\(?\s*(\d{3,9})\s*tokens?/i;
+
+export function parseObservedContextWindow(message: string): number | null {
+  const m = OBSERVED_CTX_RE.exec(message ?? '');
+  if (!m) return null;
+  const n = Number(m[1]);
+  // Sanity floor/ceiling: below ~512 is certainly not a window (it is a chunk
+  // size or a token count from some other sentence), and above 10M is not a
+  // real serving config. Writing either would be worse than learning nothing.
+  if (!Number.isFinite(n) || n < 512 || n > 10_000_000) return null;
+  return Math.floor(n);
+}
+
+/**
+ * Persist an observed window and pin it against the hourly refresh.
+ *
+ * No-op unless the row already exists and the value actually changes, so a
+ * repeated overflow does not churn the row or re-log.
+ */
+export function recordObservedContextWindow(provider: string, modelId: string, tokens: number): boolean {
+  if (!provider || !modelId || !Number.isFinite(tokens) || tokens <= 0) return false;
+  try {
+    const db = getDb();
+    const id = `${provider}:${modelId}`;
+    const row = db.prepare('SELECT context_window FROM model_catalog WHERE id = ?')
+      .get(id) as { context_window: number | null } | undefined;
+    if (!row) return false;                              // unknown model — nothing to correct
+    if (row.context_window === Math.floor(tokens)) return false;  // already learned
+    db.prepare(`
+      UPDATE model_catalog
+         SET context_window = ?, ctx_window_observed = 1, updated_at = datetime('now')
+       WHERE id = ?
+    `).run(Math.floor(tokens), id);
+    logger.warn('model-catalog: learned observed context window', {
+      provider, model: modelId, declared: row.context_window, observed: Math.floor(tokens),
+    });
+    logAudit('model_ctx_window_observed', 'model_catalog', id, {
+      declared: row.context_window, observed: Math.floor(tokens),
+    });
+    hydrateContextWindows();   // take effect immediately, not at the next refresh
+    return true;
+  } catch (err) {
+    logger.warn('model-catalog: failed to record observed context window', { error: (err as Error).message });
+    return false;
+  }
 }
 
 // ── Public read API ─────────────────────────────────────────────────────────
@@ -897,6 +1224,11 @@ export function setTierOverride(provider: string, modelId: string, tier: ModelTi
 let refreshTimer: NodeJS.Timeout | null = null;
 
 export function startCatalogRefresh(): void {
+  // Publish the live window tier from what the DB ALREADY holds, before any
+  // network call. runAll() is async and the first turn can beat it; without
+  // this, a boot-time compaction would silently use the static table for the
+  // models we already know the real window for.
+  hydrateContextWindows();
   // Run immediately, then every hour.
   void runAll();
   refreshTimer = setInterval(() => { void runAll(); }, 60 * 60 * 1000);

@@ -739,6 +739,20 @@ function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_handoff_recovery_poll    ON handoff_recovery(status, heartbeat_at);
     CREATE INDEX IF NOT EXISTS idx_handoff_recovery_target  ON handoff_recovery(target_session_id);
     CREATE INDEX IF NOT EXISTS idx_handoff_recovery_parent  ON handoff_recovery(parent_handoff_id);
+
+    -- Dream-cycle idempotency watermark. One row per session, advanced ONLY after
+    -- a session's analysis succeeds. Without it the nightly cycle re-sends every
+    -- active session's ENTIRE transcript to the LLM every night, so a long-lived
+    -- session's cost grows with its length, forever. See src/memory/dream-cycle.ts.
+    CREATE TABLE IF NOT EXISTS dream_session_analysis (
+      session_id             TEXT PRIMARY KEY REFERENCES sessions(id),
+      last_message_id        TEXT,
+      last_message_at        TEXT,
+      analyzed_message_count INTEGER NOT NULL DEFAULT 0,
+      runs                   INTEGER NOT NULL DEFAULT 0,
+      last_analyzed_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_dream_session_analysis_at ON dream_session_analysis(last_analyzed_at);
   `);
 
   logger.info('Database schema initialized');
@@ -759,6 +773,13 @@ function runMigrations(database: Database.Database): void {
     'ALTER TABLE agents ADD COLUMN chat_mode INTEGER DEFAULT 0',
     'ALTER TABLE sessions ADD COLUMN chat_mode INTEGER',
     "ALTER TABLE agents ADD COLUMN model_tier TEXT DEFAULT 'pinned'",
+    // MISNOMER, kept for compatibility: despite the "_1k" name these hold USD
+    // per MILLION tokens (claude-opus-5 = 15.0 in / 60.0 out = $15/M, $60/M),
+    // because that is the unit every upstream price list publishes. Every cost
+    // query MUST divide tokens by 1_000_000, not 1_000 — dividing by 1k inflated
+    // reported spend 1000x (opus showed $109,253 for ~$109 of real usage).
+    // Renaming the column is a separate migration; until then trust this note
+    // over the column name.
     'ALTER TABLE model_catalog ADD COLUMN cost_per_1k_input REAL',
     'ALTER TABLE model_catalog ADD COLUMN cost_per_1k_output REAL',
     // WS1: provider-reported prompt-cache hits per call. Lets the usage page
@@ -770,7 +791,24 @@ function runMigrations(database: Database.Database): void {
     // per-call reported compute points (resp.usage.compute_points_used) into the
     // durable spend ledger and sum them over the billing cycle. See abacus-usage.ts.
     'ALTER TABLE model_spend ADD COLUMN compute_points INTEGER DEFAULT 0',
+    // Background-lane attribution. Until this, the bg plane wrote NO rows at all:
+    // 14 consumers shared bgChatCompletion() and none of them logged, so the
+    // provider actually carrying most of the OpenRouter bill (gemini-2.5-flash-lite,
+    // $13.89 of a $20.73 month) was invisible in the ledger while every
+    // interactive path was visible. Logging is now done at the bgChatCompletion
+    // choke point, and `caller` holds that call's opts.label (e.g. 'dream:analyze',
+    // 'memory-extractor') so per-task cost is attributable.
+    //
+    // Deliberately NOT agent_id: that column keys the per-agent budget guard
+    // (spendForAgentWindow / idx_model_spend_agent_window), and stuffing a task
+    // label into it would silently charge background work against an agent's cap.
+    'ALTER TABLE model_spend ADD COLUMN caller TEXT',
     'ALTER TABLE model_catalog ADD COLUMN price_overridden INTEGER NOT NULL DEFAULT 0',
+    // 1 = context_window was LEARNED from a real overflow error rather than
+    // declared by the provider. Pins it against the hourly refresh (same shape
+    // as price_overridden): a measurement outranks a declaration, and the two
+    // only disagree when the declaration is stale.
+    'ALTER TABLE model_catalog ADD COLUMN ctx_window_observed INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE agents ADD COLUMN area_id TEXT',
     "ALTER TABLE agents ADD COLUMN skills TEXT DEFAULT '[]'",
     'ALTER TABLE agents ADD COLUMN last_heartbeat_at TEXT',
@@ -1175,6 +1213,14 @@ function runMigrations(database: Database.Database): void {
   'ALTER TABLE sessions ADD COLUMN archived_at TEXT',
   'ALTER TABLE sessions ADD COLUMN archived_message_count INTEGER DEFAULT 0',
 
+  // Exact archive watermark. archived_message_count alone was only ever read as
+  // a boolean "is this session dirty" gate, so ANY new message made the archiver
+  // re-extract the session's ENTIRE transcript from message one — one LLM call
+  // per 6k window, every sweep, forever. This column records WHERE extraction
+  // stopped so a sweep only pays for genuinely new turns.
+  // See src/memory/session-archiver.ts.
+  'ALTER TABLE sessions ADD COLUMN archived_message_id TEXT',
+
   // kimi-api provider: chat_capable flag on model_catalog lets triage skip
   // embedding-only or non-chat models (default 1 = chat-capable so existing
   // rows stay valid without a data migration).
@@ -1495,6 +1541,19 @@ function runMigrations(database: Database.Database): void {
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
+  }
+
+  // Background-lane attribution index. MUST live here, after the alters loop —
+  // model_spend's own CREATE TABLE/INDEX block runs earlier in this function, so
+  // an index on `caller` declared up there would reference a column that does
+  // not exist yet and be silently skipped on every existing database.
+  // (caller, created_at) not (caller) alone: every consuming query is
+  // "this caller, this window", so the window must be in the index or it
+  // degenerates into a scan of that caller's full history.
+  try {
+    database.exec('CREATE INDEX IF NOT EXISTS idx_model_spend_caller ON model_spend(caller, created_at)');
+  } catch (err) {
+    console.warn('[db] model_spend.caller index failed:', (err as Error).message);
   }
 
   // spec: uploaded-document-handling-overhaul — Stage-1 correctness (A.S.A.G.I review).

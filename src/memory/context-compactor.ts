@@ -136,10 +136,17 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
  * child env needs the true window (see applyGatewayEnv in providers/claude-cli).
  * Pass fallback=0 to mean "unknown — don't assert a window".
  */
-export type CtxResolutionKind = 'specific' | 'catch-all' | 'fallback';
+export type CtxResolutionKind = 'catalog' | 'specific' | 'catch-all' | 'fallback';
 
 export interface CtxResolution {
   /**
+   * 'catalog'     — the LIVE window the serving backend itself declares (or
+   *                 that we OBSERVED from an overflow error), injected from
+   *                 model_catalog.context_window. Outranks every static row
+   *                 below: the table under it is a hand-maintained guess, this
+   *                 is what the backend reported. This tier is what makes a
+   *                 hardware change a non-event — bump num_ctx upstream and the
+   *                 hourly refresh carries it, no code edit.
    * 'specific'    — matched a model-specific row (healthy).
    * 'catch-all'   — matched only a generic family key from an id that extends
    *                 past it ('grok-4.7' → 'grok-4'). This is the case that
@@ -191,10 +198,52 @@ const CTX_WINDOW_CATCH_ALL_KEYS: ReadonlySet<string> = new Set([
  * Pure classifier behind resolveContextWindow(). Exposed so diagnostics can
  * probe fleet health WITHOUT polluting the runtime counter below.
  */
+// ── Live catalog tier (INJECTED, not read from the DB here) ────────────────
+// Populated by model-catalog.hydrateContextWindows() from
+// model_catalog.context_window — the value the provider declares via
+// /model/info, or one we observed from an overflow error.
+//
+// INJECTION rather than a direct getDb() read, deliberately, for three reasons:
+//   1. HOT PATH. classifyContextWindow runs on every compaction check and on
+//      every gateway child-env build. A Map lookup is free; a query is not.
+//   2. PURITY. The two test files that pin this table (ctx-window-drift,
+//      fleet-ctx-window) call it directly with no DB. An empty map means they
+//      exercise exactly the old behaviour, so the static table stays honestly
+//      covered instead of being shadowed by whatever the live DB happens to hold.
+//   3. BLAST RADIUS. applyGatewayEnv asserts this number as
+//      CLAUDE_CODE_MAX_CONTEXT_TOKENS with autocompact DISABLED, so a wrong
+//      value is a hard 400, not a soft compaction. An explicit feed is
+//      auditable; an ambient DB read is not.
+//
+// Keyed by BARE lowercased id (provider prefix stripped) to match the lookup
+// below — 'bumblebee/qwen3-8b' and 'qwen3-8b' must resolve identically.
+const _catalogWindows = new Map<string, number>();
+
+/** Replace the live catalog tier wholesale. Called after each catalog refresh. */
+export function setCatalogContextWindows(entries: Iterable<[string, number]>): void {
+  _catalogWindows.clear();
+  for (const [model, window] of entries) {
+    if (!model || !Number.isFinite(window) || window <= 0) continue;
+    const bare = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
+    _catalogWindows.set(bare.toLowerCase(), Math.floor(window));
+  }
+}
+
+/** How many models currently carry a live window. Diagnostics/tests. */
+export function getCatalogContextWindowCount(): number {
+  return _catalogWindows.size;
+}
+
 export function classifyContextWindow(model: string | undefined, fallback: number): CtxResolution {
   if (!model) return { kind: 'fallback', key: null, window: fallback };
   const bare  = model.includes('/') ? model.slice(model.indexOf('/') + 1) : model;
   const lower = bare.toLowerCase();
+  // Live catalog first — an exact id match from the serving backend beats any
+  // prefix guess. No prefix matching here ON PURPOSE: a catalog entry is a
+  // claim about one specific model id, and prefix-extending it would recreate
+  // the exact catch-all failure documented below with worse consequences.
+  const live = _catalogWindows.get(lower);
+  if (live !== undefined) return { kind: 'catalog', key: lower, window: live };
   let best = '';
   for (const key of Object.keys(MODEL_CTX_WINDOWS)) {
     if (lower.startsWith(key) && key.length > best.length) best = key;
@@ -207,7 +256,10 @@ export function classifyContextWindow(model: string | undefined, fallback: numbe
 export function resolveContextWindow(model: string | undefined, fallback: number): number {
   if (!model) return fallback;
   const res = classifyContextWindow(model, fallback);
-  if (res.kind !== 'specific') recordWeakCtxResolution(model, res);
+  // 'catalog' is the STRONGEST tier (the backend's own number), so it is not
+  // weak — without this it would be recorded as a fallback and the drift
+  // detector would warn loudest about the models it just resolved correctly.
+  if (res.kind !== 'specific' && res.kind !== 'catalog') recordWeakCtxResolution(model, res);
   return res.window;
 }
 

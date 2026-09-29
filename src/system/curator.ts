@@ -66,11 +66,19 @@ export async function runMemorySweep(): Promise<SweepResult> {
     // Parallelise across sessions (each archive is internally sequential).
     const limit = Math.max(1, config.curator.concurrency);
     let idx = 0;
+    // Set once any session reports the memory write cap is spent. Every remaining
+    // session would refuse identically, so continuing only burns DB reads. The
+    // unreached sessions stay dirty and are carried into `pending` below —
+    // the sweep defers work, it never drops it.
+    let budgetExhausted = false;
+    let reached = 0;
     const worker = async (): Promise<void> => {
-      while (idx < batch.length) {
+      while (idx < batch.length && !budgetExhausted) {
         const i = idx++;
+        reached++;
         try {
-          const r = await archiveSessionMemories(batch[i].id);
+          const r = await archiveSessionMemories(batch[i].id, { budgeted: true });
+          if (r.reason === 'write_budget') budgetExhausted = true;
           if (r.skipped) continue;   // archived elsewhere or session gone — not work, not failure
           if (r.ok) {
             result.sessionsProcessed++;
@@ -87,6 +95,14 @@ export async function runMemorySweep(): Promise<SweepResult> {
       }
     };
     await Promise.all(Array.from({ length: Math.min(limit, batch.length) }, worker));
+
+    if (budgetExhausted) {
+      const deferred = Math.max(0, batch.length - reached);
+      result.pending += deferred;
+      logger.info('curator: sweep stopped early — memory write budget spent', {
+        reached, deferred, pending: result.pending,
+      });
+    }
 
     try {
       logHive('memory_sweep_completed',

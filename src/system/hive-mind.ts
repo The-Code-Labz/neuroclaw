@@ -47,10 +47,12 @@ export type HiveAction =
   | 'spawn_evaluated'
   | 'background_task_complete'
   | 'background_task_failed'
+  | 'jobs_swept'   // orphaned-job-sweeper: unclaimable pending jobs terminated
   | 'agent_message_sent'
   | 'agent_message_timeout'
   | 'agent_task_assigned'
   | 'claude_cli_throttled'
+  | 'claude_cli_server_error'
   | 'memory_extracted'
   | 'memory_skipped'
   | 'memory_write_dropped'
@@ -164,6 +166,7 @@ export type HiveAction =
   | 'sentinel_reset_agentless'
   | 'agent_file_sent'
   | 'vision_describe'
+  | 'vision_triage'
   | 'tool_loop_break'
   | 'agy_respond'
   // Autonomous Mission Control loop (see src/system/autonomous-loop.ts)

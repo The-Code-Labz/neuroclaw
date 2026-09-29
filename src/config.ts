@@ -732,6 +732,25 @@ export const config = {
       // FAIL-based give-up below is the primary stop condition for healthy turns.
       // 0 or negative = fully unlimited (SDK accepts maxTurns: null).
       maxTurns: parseInt(process.env.OPENAI_AGENTS_MAX_TURNS ?? '200', 10),
+      // Per-provider override for `litellm` ONLY, mirroring streamIdleMsHermes.
+      // litellm on this deployment serves SELF-HOSTED models (bumblebee/*,
+      // optimus/*) — a step there costs electricity, not tokens, so the
+      // token-economy argument for a low cap does not apply here. 0 = unlimited.
+      //
+      // READ BEFORE CHANGING. maxTurns was never a cost control (see above:
+      // "must NOT double as a work limiter") — it is a LOOP backstop. With it
+      // unlimited the ONLY bound left on a pathological litellm loop is
+      // absoluteMaxMs (25m). That bites harder here than on a cloud provider:
+      // the local inference box serves ONE request at a time, so a looping turn
+      // holds the single GPU seat and blocks every other local agent for the
+      // full 25 minutes. MEASURED 2026-09-26: Kuroka on bumblebee/qwen-abliterated
+      // burned 200 steps / 10 tool calls in 6m23s (~1.9s/step) — unlimited would
+      // have been ~790 steps before the wall-clock ceiling caught it.
+      // Falls back to maxTurns when unset.
+      maxTurnsLitellm: parseInt(
+        process.env.OPENAI_AGENTS_MAX_TURNS_LITELLM ?? process.env.OPENAI_AGENTS_MAX_TURNS ?? '200',
+        10,
+      ),
       // Give-up condition (primary), mirroring CLAUDE_MAX_FAILED_TOOL_CALLS on
       // the claude-cli plane: bail early and report back once this many tool
       // calls have FAILED this turn. 0 disables.
@@ -752,6 +771,20 @@ export const config = {
       // without loosening the watchdog for every other provider. Falls back to
       // streamIdleMs when unset.
       streamIdleMsHermes: parseInt(process.env.OPENAI_AGENTS_STREAM_IDLE_MS_HERMES ?? '240000', 10),
+      // litellm gets a SHORTER leash than the 120s default — the opposite of
+      // hermes above, for a concrete reason: litellm here sits behind Cloudflare,
+      // which 524s the connection after ~100s of origin silence. At 120s the
+      // generic watchdog is ABOVE that ceiling, so it could never fire first on
+      // this path — Cloudflare always won and we surfaced an opaque `error code:
+      // 524` instead of our own attributable abort. 75s puts the decision back on
+      // our side. Safe because these are SELF-HOSTED models generating at ~24
+      // tok/s with reasoning content streaming as it goes: 75s of TOTAL silence
+      // from a local model is dead, not thinking. See config.litellm.timeoutMs for
+      // the pre-header half of this bound and the measurements behind both.
+      // Falls back to streamIdleMs when unset.
+      streamIdleMsLitellm: parseInt(
+        process.env.OPENAI_AGENTS_STREAM_IDLE_MS_LITELLM ?? '75000', 10,
+      ),
       // Absolute backstop ceiling (project: Jarvis long-run triage), mirroring the
       // claude plane's timeoutMs. The streamIdleMs watchdog above only catches
       // SILENCE — a runaway loop that keeps streaming tokens or firing fast tools
@@ -1498,6 +1531,35 @@ export const config = {
       // confusing 400. Empty means: the caller/agent must carry its own model.
       model:        process.env.LITELLM_MODEL?.trim()    || '',
       enabled:      !!(process.env.LITELLM_API_KEY?.trim() || process.env.LITELLM_BASE_URL?.trim()),
+      // --- Hung-request bounds (2026-09-28, Oracle). READ BEFORE TUNING. ---
+      // litellm on this deployment fronts a SINGLE-SEAT local GPU (llama-swap ->
+      // llama.cpp on bumblebee) and sits BEHIND CLOUDFLARE. Both facts matter:
+      //
+      //   MEASURED 2026-09-28:
+      //     cold model swap, no contention .......... 42-55s to first chunk
+      //     2 concurrent reqs, DIFFERENT models ..... 90.1s / 125.1s -> `error code: 524`
+      //
+      //   Cloudflare returns 524 when the origin sends nothing for ~100s. It severs
+      //   OUR connection but the ORIGIN KEEPS WORKING — verified: the model from a
+      //   524'd probe was still `state:"ready"` and resident in VRAM afterwards.
+      //   That orphaned work holds the one GPU seat, so the NEXT request queues
+      //   behind it, also exceeds ~100s, also 524s. That is the cascade.
+      //
+      // timeoutMs bounds the PRE-HEADER wait only — cold swap + queue. This is NOT
+      // a mid-stream bound: openai SDK v4 `fetchWithTimeout` does
+      // `fetch(...).finally(() => clearTimeout(timeout))`, so the timer is cleared
+      // the instant response HEADERS arrive. Mid-stream silence is caught ONLY by
+      // openaiAgents.streamIdleMsLitellm. Keep this ABOVE a legit cold swap (55s)
+      // and BELOW Cloudflare's ~100s ceiling, so we fail with an attributable
+      // timeout instead of an opaque 524.
+      timeoutMs:    parseInt(process.env.LITELLM_TIMEOUT_MS ?? '90000', 10),
+      // retryMax MUST stay 0 here. The openai SDK default is 2, and it retries on
+      // 5xx — which INCLUDES Cloudflare 524. A 524 means the GPU seat is already
+      // occupied by orphaned work, so the SDK's "helpful" retry fires 2 MORE
+      // requests into a saturated single-seat backend: 3x the queued work for one
+      // logical call, and the direct amplifier of the cascade above. On a local
+      // box a retry buys nothing a human re-send would not.
+      retryMax:     parseInt(process.env.LITELLM_RETRY_MAX ?? '0', 10),
       // `toolsEnabled` / `textToolsEnabled` removed 2026-09-25: ZERO consumers. They
       // gated the legacy text-tool harness, deleted in Phase 4.3. Keeping them was a
       // trap -- LITELLM_TOOLS_ENABLED=false read as "tools off" while the full tool

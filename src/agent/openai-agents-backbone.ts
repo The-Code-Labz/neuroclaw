@@ -15,6 +15,11 @@ import { logger } from '../utils/logger';
 import { classifyProviderError, isInconclusiveError } from './provider-error';
 import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
 import { recordGiveUp } from '../system/give-up-telemetry';
+import { parseObservedContextWindow, recordObservedContextWindow } from '../system/model-catalog';
+// classifyContextWindow, NOT resolveContextWindow: the latter feeds the weak-
+// resolution drift detector, and a metering sanity check must not skew the
+// signal that tells us which models still lack a declared window.
+import { classifyContextWindow } from '../memory/context-compactor';
 import { trimHistoryForHermes } from './hermes-guard';
 
 // Without this the SDK tries to export OpenAI tracing spans and warns/errors
@@ -180,9 +185,25 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // hermes (Grok) has slower pre-tool-call decision latency than other
   // OpenAI-compat providers — give it a longer idle leash than the default so
   // genuine "thinking before an image-gen tool_call" isn't mistaken for a hang.
+  // litellm goes the OTHER way — a SHORTER leash. It fronts a single-seat local
+  // GPU behind Cloudflare, which 524s after ~100s of origin silence; at the 120s
+  // default this watchdog sat ABOVE that ceiling and could never fire first, so
+  // every mid-stream stall surfaced as an opaque `error code: 524` rather than our
+  // own attributable abort. See config.openaiAgents.streamIdleMsLitellm.
   const idleMs = opts.providerKey === 'hermes'
     ? config.openaiAgents.streamIdleMsHermes
-    : config.openaiAgents.streamIdleMs;
+    : opts.providerKey === 'litellm'
+      ? config.openaiAgents.streamIdleMsLitellm
+      : config.openaiAgents.streamIdleMs;
+  // litellm here serves SELF-HOSTED models, where a step costs electricity
+  // rather than tokens — so it gets its own step budget (0 = unlimited).
+  // Declared in OUTER scope on purpose: the MaxTurnsExceeded branch in the
+  // catch below must report the EFFECTIVE cap. Reading the global there would
+  // print "200-step limit" to a user whose provider was actually capped at
+  // something else — a misleading message pointing at the wrong env var.
+  const effectiveMaxTurns = opts.providerKey === 'litellm'
+    ? config.openaiAgents.maxTurnsLitellm
+    : config.openaiAgents.maxTurns;
   const armIdle = () => {
     if (idleMs <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);
@@ -355,7 +376,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // maxTurns is only a pathological-loop backstop (0/negative = unlimited —
     // the SDK treats null as no cap); the give-up condition above is the real
     // stop signal, delivered through the abort signal.
-    const maxTurns = config.openaiAgents.maxTurns > 0 ? config.openaiAgents.maxTurns : null;
+    const maxTurns = effectiveMaxTurns > 0 ? effectiveMaxTurns : null;
     const stream = await run(agent, input, { stream: true, maxTurns, signal: abort.signal });
 
     // Inactivity watchdog policy: the idle timer catches genuine MODEL silence
@@ -562,13 +583,44 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     const forcedIn  = num(forcedUsageRaw?.inputTokens);
     const forcedOut = num(forcedUsageRaw?.outputTokens);
     const mainOk = u && typeof u.inputTokens === 'number' && typeof u.outputTokens === 'number';
-    const usage = (mainOk || forcedIn > 0 || forcedOut > 0)
+    const rawUsage = (mainOk || forcedIn > 0 || forcedOut > 0)
       ? {
           inputTokens:  num(u?.inputTokens)  + forcedIn,
           outputTokens: num(u?.outputTokens) + forcedOut,
           ...(cachedRaw > 0 ? { cachedInputTokens: cachedRaw } : {}),
         }
       : undefined;
+    // ── Plausibility guard ────────────────────────────────────────────────
+    // Observed on the live ledger: one litellm turn logged 62.7M input tokens
+    // against a 49k-context model, where every other call on it sat near 19k.
+    // The logged output (1,854,908) matches sum(1..1925) to within 0.06% — the
+    // signature of a CUMULATIVE per-chunk usage counter being ACCUMULATED.
+    // LiteLLM re-sends running totals on every stream chunk; the SDK adds each
+    // one, so an n-chunk reply lands at ~n²/2 tokens. Costs nothing on a local
+    // model, but it dwarfs real paid spend and poisons every token chart.
+    //
+    // We do NOT clamp to the ceiling — a clamped number is a fabricated
+    // measurement. Dropping usage entirely makes the caller fall back to
+    // estimateTokens() on the real text, which is an honest approximation, and
+    // leaves the defect loud in the logs instead of smoothed into a plausible
+    // shape. Ceiling is deliberately generous (full context re-sent on EVERY
+    // step) so it only ever fires on physical impossibility, never on a big
+    // legitimate run.
+    let usage = rawUsage;
+    if (rawUsage) {
+      const ctxWindow = classifyContextWindow(opts.model, 200_000).window;
+      const steps     = effectiveMaxTurns > 0 ? effectiveMaxTurns : 200;
+      const ceiling   = ctxWindow * steps;
+      if (rawUsage.inputTokens > ceiling || rawUsage.outputTokens > ceiling) {
+        logger.error('openai-agents-backbone: implausible usage from SDK run state — discarding (caller will estimate)', {
+          agent: opts.agentName, provider: opts.providerKey, model: opts.model,
+          inputTokens: rawUsage.inputTokens, outputTokens: rawUsage.outputTokens,
+          ceiling, ctxWindow, steps,
+          hint: 'likely cumulative per-chunk usage being accumulated — check the provider stream_options/include_usage shape',
+        });
+        usage = undefined;
+      }
+    }
     await bridgeBackendEvent({ kind: 'done' }, sink);
     logger.info('openai-agents-backbone: turn done', { agent: opts.agentName, ok: true, chars: final.length, toolCalls, usage });
     return { text: final, ok: true, toolCalls, usage, sentToolCount, sentToolNames };
@@ -584,10 +636,10 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // partial progress is real and the user can say "continue".
     if (/max turns \(\d+\) exceeded/i.test(message)) {
       logger.warn('openai-agents-backbone: hit maxTurns backstop', {
-        agent: opts.agentName, maxTurns: config.openaiAgents.maxTurns, toolCalls,
+        agent: opts.agentName, maxTurns: effectiveMaxTurns, provider: opts.providerKey, toolCalls,
       });
       const note = `\n\n---\n🛑 **Stopping early to report back** — I hit the ` +
-        `${config.openaiAgents.maxTurns}-step limit for a single turn before finishing.\n\n` +
+        `${effectiveMaxTurns}-step limit for a single turn before finishing.\n\n` +
         `Reply to have me continue from here.`;
       await opts.onChunk(note);
       await bridgeBackendEvent({ kind: 'done' }, sink);
@@ -637,6 +689,27 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // just fail again identically).
     const status = (err as { status?: number } | undefined)?.status;
     const fallbackCap = config.openaiAgents.providerToolCapFallback;
+    // LEARN the real context window from the overflow itself, BEFORE the
+    // tool-cap retry below can early-return past this point. The backend states
+    // its true size in the error ("available context size (16384 tokens)"),
+    // which is authoritative in a way its DECLARED metadata is not — the two
+    // diverge precisely when the declaration is stale, and a too-high
+    // declaration is the failure that lands here, because it pushes the
+    // compaction trigger past the real wall so compaction never fires.
+    //
+    // This MUST sit above the retry branch. Measured 2026-09-26: 16 of 22
+    // observed overflows for bumblebee/qwen-abliterated arrived via that retry
+    // path, and when the trimmed retry SUCCEEDS the error never reaches the
+    // terminal handler — so hooking only the terminal path silently misses the
+    // most common overflow in production.
+    //
+    // No classifier gate needed: parseObservedContextWindow only matches the
+    // "available context size (N tokens)" phrasing, which is itself the
+    // overflow signal. Best-effort, never throws.
+    if (opts.providerKey && opts.model) {
+      const observed = parseObservedContextWindow(message);
+      if (observed) recordObservedContextWindow(opts.providerKey, opts.model, observed);
+    }
     if (
       limitMax === null && toolCap === undefined && acc.length === 0 && toolCalls === 0 &&
       status === 400 && sentToolCount > fallbackCap
@@ -652,7 +725,11 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // ...unless WE aborted it (runaway hard-stop / stop-stream). That says
     // nothing about the provider and must not cool down a healthy one.
     if (opts.providerKey && !isInconclusiveError(err)) {
-      reportProviderFailure(opts.providerKey, classifyProviderError(err), extractRetryAfterMs(err));
+      const classified = classifyProviderError(err);
+      reportProviderFailure(opts.providerKey, classified, extractRetryAfterMs(err));
+      // NOTE: context-window learning is deliberately NOT here — it was hoisted
+      // above the tool-cap retry branch so both the retried and the terminal
+      // overflow path teach. Do not re-add it here; that would double-write.
     }
     // Emit a terminal error event (bridged to onMeta). Never throw mid-stream.
     await bridgeBackendEvent({ kind: 'error', message, retryable: false }, sink);

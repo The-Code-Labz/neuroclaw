@@ -20,6 +20,18 @@ export interface SpendInput {
   compute_points?: number;
   agent_id?:     string | null;
   session_id?:   string | null;
+  /**
+   * Non-interactive task label. Two producers today:
+   *   - bgChatCompletion opts.label — 'dream:analyze', 'memory-extractor',
+   *     'decomposer:gate', etc.
+   *   - 'vision:describe' from the vision preprocessor.
+   * Null for interactive agent turns.
+   *
+   * Separate from agent_id on purpose: agent_id feeds the per-agent budget guard
+   * (spendForAgentWindow), so a task label in there would charge background work
+   * against some agent's cap.
+   */
+  caller?:       string | null;
 }
 
 export function logSpend(input: SpendInput): void {
@@ -27,8 +39,8 @@ export function logSpend(input: SpendInput): void {
     const tier = input.tier ?? classifyTier(input.model_id);
     getDb().prepare(`
       INSERT INTO model_spend
-        (id, provider, model_id, tier, input_tokens, output_tokens, cached_input_tokens, cost_usd, compute_points, agent_id, session_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (id, provider, model_id, tier, input_tokens, output_tokens, cached_input_tokens, cost_usd, compute_points, agent_id, session_id, caller)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       randomUUID(),
       input.provider,
@@ -41,6 +53,7 @@ export function logSpend(input: SpendInput): void {
       input.compute_points ?? 0,
       input.agent_id ?? null,
       input.session_id ?? null,
+      input.caller ?? null,
     );
   } catch (err) {
     logger.warn('model-spend: insert failed', { error: (err as Error).message });
@@ -168,8 +181,8 @@ export function spendByTierLastHour(): SpendBreakdown[] {
            COALESCE(SUM(s.input_tokens + s.output_tokens), 0) as total_tokens,
            COUNT(*) as call_count,
            COALESCE(SUM(
-             (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
-             (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+             (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+             (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
            ), 0) as est_cost_usd
     FROM model_spend s
     LEFT JOIN model_catalog c
@@ -212,8 +225,8 @@ export function spendByModelLastHour(limit = 20): SpendByModel[] {
            COALESCE(SUM(s.input_tokens + s.output_tokens), 0) as total_tokens,
            COUNT(*) as call_count,
            COALESCE(SUM(
-             (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
-             (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+             (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+             (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
            ), 0) as est_cost_usd
     FROM model_spend s
     LEFT JOIN model_catalog c
@@ -237,8 +250,8 @@ export function spendForSessionWithCost(sessionId: string): SpendCostTotals {
       COALESCE(SUM(s.output_tokens), 0) as output_tokens,
       COUNT(*) as call_count,
       COALESCE(SUM(
-        (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
-        (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+        (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+        (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
       ), 0) as est_cost_usd
     FROM model_spend s
     LEFT JOIN model_catalog c
@@ -256,8 +269,8 @@ export function spendLastHourWithCost(): SpendCostTotals {
       COALESCE(SUM(s.output_tokens), 0) as output_tokens,
       COUNT(*) as call_count,
       COALESCE(SUM(
-        (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
-        (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+        (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+        (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
       ), 0) as est_cost_usd
     FROM model_spend s
     LEFT JOIN model_catalog c
@@ -267,8 +280,24 @@ export function spendLastHourWithCost(): SpendCostTotals {
   return row;
 }
 
+/**
+ * SQLite stores created_at via datetime('now') → 'YYYY-MM-DD HH:MM:SS' (space
+ * separator, no zone). A JS `new Date().toISOString()` cutoff is
+ * 'YYYY-MM-DDTHH:MM:SS.sssZ' — and these are compared as TEXT, byte by byte.
+ * At index 10 the row has ' ' (0x20) and the cutoff has 'T' (0x54), so any row
+ * from the cutoff's own day sorts BELOW it and is dropped. Measured on the live
+ * ledger: an ISO cutoff matched 0 rows where datetime('now','-24 hours')
+ * matched 178. That silently emptied the usage page.
+ *
+ * Fix: build the cutoff with SQLite's own datetime() so both sides are the same
+ * format. Passing the modifier as a bound parameter keeps it injection-safe.
+ */
+function hoursModifier(hours: number): string {
+  return `-${Math.max(0, Math.floor(hours))} hours`;
+}
+
 export function spendByProvider(hours: number): ProviderUsageRow[] {
-  const cutoff = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  const cutoff = hoursModifier(hours);
   return getDb().prepare(`
     SELECT
       s.provider,
@@ -277,20 +306,20 @@ export function spendByProvider(hours: number): ProviderUsageRow[] {
       COALESCE(SUM(s.output_tokens), 0) AS output_tokens,
       COUNT(*) AS call_count,
       COALESCE(SUM(
-        (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
-        (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+        (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+        (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
       ), 0) AS est_cost_usd
     FROM model_spend s
     LEFT JOIN model_catalog c
       ON c.provider = s.provider AND c.model_id = s.model_id
-    WHERE s.created_at > ?
+    WHERE s.created_at > datetime('now', ?)
     GROUP BY s.provider
     ORDER BY total_tokens DESC
   `).all(cutoff) as ProviderUsageRow[];
 }
 
 export function spendByProviderAndAgent(hours: number): ProviderAgentRow[] {
-  const cutoff = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+  const cutoff = hoursModifier(hours);
   return getDb().prepare(`
     SELECT
       s.provider,
@@ -300,8 +329,59 @@ export function spendByProviderAndAgent(hours: number): ProviderAgentRow[] {
       COUNT(*) AS call_count
     FROM model_spend s
     LEFT JOIN agents a ON a.id = s.agent_id
-    WHERE s.created_at > ?
+    WHERE s.created_at > datetime('now', ?)
     GROUP BY s.provider, s.agent_id
     ORDER BY s.provider, total_tokens DESC
   `).all(cutoff) as ProviderAgentRow[];
+}
+
+export interface CallerUsageRow {
+  caller:        string;
+  provider:      string;
+  model_id:      string;
+  total_tokens:  number;
+  input_tokens:  number;
+  output_tokens: number;
+  call_count:    number;
+  est_cost_usd:  number;
+}
+
+/**
+ * Per-background-task spend. This is the question the ledger could not answer
+ * before: which of the 14 bgChatCompletion consumers is actually spending?
+ *
+ * Grouped by model as well as caller because a caller's lane can be retargeted
+ * (openrouterModel / voidaiModel overrides), and a migration's whole point is
+ * comparing the same task's cost across two models — collapsing that into one
+ * row would hide exactly the delta we want to read.
+ *
+ * Rows with caller IS NULL are interactive agent turns and are excluded, so
+ * this is strictly the non-interactive plane: the background lane plus
+ * 'vision:describe' (the preprocessor is triggered by a user turn but is its own
+ * billed call against its own model, so it belongs here rather than folded into
+ * the agent's row).
+ */
+export function spendByCaller(hours: number): CallerUsageRow[] {
+  const cutoff = hoursModifier(hours);
+  return getDb().prepare(`
+    SELECT
+      s.caller,
+      s.provider,
+      s.model_id,
+      COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS total_tokens,
+      COALESCE(SUM(s.input_tokens),  0) AS input_tokens,
+      COALESCE(SUM(s.output_tokens), 0) AS output_tokens,
+      COUNT(*) AS call_count,
+      COALESCE(SUM(
+        (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+        (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
+      ), 0) AS est_cost_usd
+    FROM model_spend s
+    LEFT JOIN model_catalog c
+      ON c.provider = s.provider AND c.model_id = s.model_id
+    WHERE s.created_at > datetime('now', ?)
+      AND s.caller IS NOT NULL
+    GROUP BY s.caller, s.provider, s.model_id
+    ORDER BY est_cost_usd DESC, total_tokens DESC
+  `).all(cutoff) as CallerUsageRow[];
 }

@@ -2,6 +2,8 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { indexMemory } from '../memory/memory-service';
+import { checkMemoryWriteBudget, recordMemoryWrite } from '../memory/memory-pipeline';
+import { getMemoryStore } from '../memory/memory-store';
 
 const THROTTLE_N = 5;
 const VALID_DIMENSIONS = new Set(['preference', 'domain', 'pattern', 'goal']);
@@ -48,6 +50,18 @@ export async function update(input: UserProfilerInput): Promise<void> {
     turnCounters.set(input.sessionId, count);
     if (count % THROTTLE_N !== 0) return;
 
+    // This writer indexes up to 4 rows per sampled turn and went through
+    // config.memory's caps untouched (it calls indexMemory directly, not
+    // ingestExchange). Checked before the extraction call so an exhausted budget
+    // costs nothing instead of paying for rows we then refuse to store.
+    const budget = await checkMemoryWriteBudget(input.sessionId);
+    if (!budget.allowed) {
+      logger.debug('user-profiler: write budget exhausted — skipping', {
+        reason: budget.reason, observed: budget.observed, cap: budget.cap,
+      });
+      return;
+    }
+
     const model = config.voidai.decomposerModel ?? config.voidai.model;
     let dimensions: UserDimension[] = [];
     try {
@@ -79,10 +93,20 @@ export async function update(input: UserProfilerInput): Promise<void> {
     for (const d of dimensions.slice(0, 4)) {
       if (!d.value?.trim()) continue;
       if (!VALID_DIMENSIONS.has(d.dimension)) continue;
+      const title = `[${d.dimension}] ${d.value.slice(0, 100)}`;
       try {
+        // This writer had no duplicate check of any kind, while the profiler
+        // re-derives the same stable traits every 5th turn forever — which is
+        // why the corpus carries dozens of byte-identical `[domain] …` rows.
+        // Exact title+type match only; semantic dedup is a separate change.
+        const dup = await (await getMemoryStore()).findDuplicateId({
+          type: 'user_model', title, agentId: input.agentId ?? null, withinHours: 7 * 24,
+        });
+        if (dup) continue;
+
         await indexMemory({
           type:       'user_model',
-          title:      `[${d.dimension}] ${d.value.slice(0, 100)}`,
+          title,
           summary:    d.value,
           tags:       [d.dimension],
           importance: 0.6,
@@ -90,6 +114,7 @@ export async function update(input: UserProfilerInput): Promise<void> {
           agent_id:   input.agentId ?? null,
           session_id: input.sessionId,
         });
+        recordMemoryWrite(input.sessionId);
       } catch (err) {
         logger.debug('user-profiler: indexMemory failed', { error: String(err) });
       }

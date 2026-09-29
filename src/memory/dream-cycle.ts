@@ -42,7 +42,14 @@ export interface DreamCycleResult {
   completedAt: string;
   durationMs:  number;
   scope: {
+    /** Sessions that actually cost an LLM call this run. */
     sessionsAnalyzed: number;
+    /** Selected by the lookback window but skipped — no new content, or the
+     *  call failed. The gap between this and sessionsAnalyzed is the waste the
+     *  idempotency watermark removes. */
+    sessionsSkipped:  number;
+    /** New messages actually sent to the model (excludes context re-sends). */
+    newMessagesRead:  number;
     messagesScanned:  number;
     memoriesScanned:  number;
     tasksScanned:     number;
@@ -68,7 +75,7 @@ export interface DreamCycleResult {
 }
 
 interface SessionRow { id: string; title: string | null; created_at: string }
-interface MessageRow { session_id: string; role: string; content: string; agent_id: string | null; created_at: string }
+export interface MessageRow { id: string; session_id: string; role: string; content: string; agent_id: string | null; created_at: string }
 interface AnalysisOut {
   decisions:  string[];
   patterns:   string[];
@@ -83,9 +90,104 @@ const SAFE_DEFAULT_ANALYSIS: AnalysisOut = { decisions: [], patterns: [], proced
 interface GatherBundle {
   sessions: SessionRow[];
   messagesBySession: Map<string, MessageRow[]>;
+  watermarks: Map<string, Watermark>;
   memories: MemoryIndexRow[];
   tasks: { id: string; title: string; status: string; agent_id: string | null; created_at: string }[];
   comms: { from_name: string; to_name: string; content: string; response: string | null; created_at: string }[];
+}
+
+// ── Per-session idempotency watermark ───────────────────────────────────────
+//
+// The cycle selects sessions by recency, so a session you keep using is
+// re-selected EVERY night. Without a watermark its entire transcript is re-sent
+// to the LLM each time, meaning a long-lived session's nightly cost grows with
+// its total length rather than with what actually changed. The watermark marks
+// how far analysis has already read, so each run only pays for new turns.
+//
+// It is advanced ONLY after a successful analysis. A failed or skipped session
+// keeps its old watermark and is retried in full on the next run — never
+// silently dropped.
+
+export interface Watermark {
+  last_message_id:        string | null;
+  last_message_at:        string | null;
+  analyzed_message_count: number;
+  runs:                   number;
+}
+
+/** Messages already covered by the watermark that we resend purely as context,
+ *  so the model can interpret a short new exchange that refers back. */
+export const CONTEXT_TAIL_MESSAGES = 4;
+/** Below this many NEW messages a session is not worth an LLM call at all. */
+export const MIN_NEW_MESSAGES = 2;
+
+function readWatermarks(sessionIds: string[]): Map<string, Watermark> {
+  const out = new Map<string, Watermark>();
+  if (sessionIds.length === 0) return out;
+  const db = getDb();
+  const placeholders = sessionIds.map(() => '?').join(',');
+  const rows = db.prepare(`
+    SELECT session_id, last_message_id, last_message_at, analyzed_message_count, runs
+    FROM dream_session_analysis
+    WHERE session_id IN (${placeholders})
+  `).all(...sessionIds) as (Watermark & { session_id: string })[];
+  for (const r of rows) {
+    out.set(r.session_id, {
+      last_message_id:        r.last_message_id,
+      last_message_at:        r.last_message_at,
+      analyzed_message_count: r.analyzed_message_count ?? 0,
+      runs:                   r.runs ?? 0,
+    });
+  }
+  return out;
+}
+
+function advanceWatermark(sessionId: string, last: MessageRow & { id?: string }, totalAnalyzed: number): void {
+  try {
+    getDb().prepare(`
+      INSERT INTO dream_session_analysis
+        (session_id, last_message_id, last_message_at, analyzed_message_count, runs, last_analyzed_at)
+      VALUES (?, ?, ?, ?, 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+      ON CONFLICT(session_id) DO UPDATE SET
+        last_message_id        = excluded.last_message_id,
+        last_message_at        = excluded.last_message_at,
+        analyzed_message_count = excluded.analyzed_message_count,
+        runs                   = dream_session_analysis.runs + 1,
+        last_analyzed_at       = excluded.last_analyzed_at
+    `).run(sessionId, last.id ?? null, last.created_at ?? null, totalAnalyzed);
+  } catch (err) {
+    // Non-fatal: worst case this session is re-analyzed next run (today's
+    // behaviour). Never let bookkeeping fail the cycle.
+    logger.warn('dream-cycle: failed to advance watermark', { sessionId, error: (err as Error).message });
+  }
+}
+
+export interface MessageSlice {
+  fresh:   MessageRow[];   // never-analyzed messages — the reason to spend a call
+  context: MessageRow[];   // already-analyzed tail, resent for interpretability
+}
+
+/** Split a session's messages into already-seen context and genuinely new turns. */
+export function sliceNewMessages(msgs: MessageRow[], wm: Watermark | undefined): MessageSlice {
+  if (!wm || (!wm.last_message_id && !wm.last_message_at)) {
+    return { fresh: msgs, context: [] };   // first ever analysis of this session
+  }
+  // Prefer exact id position — immune to same-second created_at collisions.
+  let cut = wm.last_message_id ? msgs.findIndex(m => m.id === wm.last_message_id) : -1;
+  if (cut === -1 && wm.last_message_at) {
+    // Watermark message was pruned/deleted. Fall back to the timestamp; `>` may
+    // drop a message sharing the boundary second, which is an acceptable loss
+    // versus re-sending the whole transcript.
+    cut = -1;
+    for (let i = 0; i < msgs.length; i++) {
+      if (msgs[i].created_at <= wm.last_message_at) cut = i; else break;
+    }
+  }
+  if (cut === -1) return { fresh: msgs, context: [] };   // nothing recognisable — re-read in full
+  return {
+    fresh:   msgs.slice(cut + 1),
+    context: msgs.slice(Math.max(0, cut + 1 - CONTEXT_TAIL_MESSAGES), cut + 1),
+  };
 }
 
 function gather(lookbackHours: number): GatherBundle {
@@ -103,10 +205,10 @@ function gather(lookbackHours: number): GatherBundle {
   if (sessions.length > 0) {
     const placeholders = sessions.map(() => '?').join(',');
     const rows = db.prepare(`
-      SELECT session_id, role, content, agent_id, created_at
+      SELECT id, session_id, role, content, agent_id, created_at
       FROM messages
       WHERE session_id IN (${placeholders})
-      ORDER BY created_at ASC
+      ORDER BY created_at ASC, rowid ASC
     `).all(...sessions.map(s => s.id)) as MessageRow[];
     for (const r of rows) {
       const arr = messagesBySession.get(r.session_id) ?? [];
@@ -133,7 +235,9 @@ function gather(lookbackHours: number): GatherBundle {
     ORDER BY created_at DESC
   `).all() as GatherBundle['comms'];
 
-  return { sessions, messagesBySession, memories, tasks, comms };
+  const watermarks = readWatermarks(sessions.map(s => s.id));
+
+  return { sessions, messagesBySession, watermarks, memories, tasks, comms };
 }
 
 // ── Step 2: per-session LLM analysis ────────────────────────────────────────
@@ -158,12 +262,48 @@ Output ONE JSON object exactly matching:
 
 Respond with ONLY the JSON. No prose, no code fences.`;
 
-async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<AnalysisOut> {
-  if (msgs.length < 2) return SAFE_DEFAULT_ANALYSIS;
-  const transcript = msgs
-    .map(m => `[${m.role}${m.agent_id ? ' · ' + m.agent_id.slice(0, 8) : ''}] ${m.content}`)
-    .join('\n\n')
-    .slice(0, 64000);
+const TRANSCRIPT_BUDGET_CHARS = 64000;
+
+function renderMessage(m: MessageRow): string {
+  return `[${m.role}${m.agent_id ? ' · ' + m.agent_id.slice(0, 8) : ''}] ${m.content}`;
+}
+
+interface AnalysisResult {
+  analysis: AnalysisOut;
+  /** True only when the LLM returned a parseable answer. Gates the watermark. */
+  ok:       boolean;
+  /** The NEW messages actually included in the prompt — the watermark advances
+   *  to the last of these, never past content the model never saw. */
+  covered:  MessageRow[];
+}
+
+const SKIPPED: AnalysisResult = { analysis: SAFE_DEFAULT_ANALYSIS, ok: false, covered: [] };
+
+async function analyzeSession(session: SessionRow, slice: MessageSlice): Promise<AnalysisResult> {
+  const contextRendered = slice.context.map(renderMessage);
+  let budget = TRANSCRIPT_BUDGET_CHARS - contextRendered.join('\n\n').length;
+
+  // Fit as many NEW messages as the budget allows. An over-long batch spills
+  // into the next run rather than being silently dropped. The first message is
+  // always admitted (truncated if huge) so a single oversized message can never
+  // stall the session forever.
+  const covered:        MessageRow[] = [];
+  const freshRendered:  string[]     = [];
+  for (const m of slice.fresh) {
+    const rendered = renderMessage(m);
+    if (covered.length > 0 && budget - (rendered.length + 2) < 0) break;
+    budget -= rendered.length + 2;
+    covered.push(m);
+    freshRendered.push(rendered.slice(0, TRANSCRIPT_BUDGET_CHARS));
+  }
+
+  if (covered.length < MIN_NEW_MESSAGES) return SKIPPED;
+
+  const transcript = (contextRendered.length > 0
+    ? ['--- earlier turns, already analyzed — context only ---', ...contextRendered,
+       '--- new since last analysis — extract from here ---', ...freshRendered]
+    : freshRendered
+  ).join('\n\n').slice(0, TRANSCRIPT_BUDGET_CHARS);
 
   const model = config.dream.model ?? config.background.model ?? config.voidai.model;
   try {
@@ -180,14 +320,20 @@ async function analyzeSession(session: SessionRow, msgs: MessageRow[]): Promise<
     const raw = resp.choices[0]?.message?.content ?? '';
     const parsed = JSON.parse(raw) as Partial<AnalysisOut>;
     return {
-      decisions:  Array.isArray(parsed.decisions)  ? parsed.decisions.slice(0, 20).map(String)  : [],
-      patterns:   Array.isArray(parsed.patterns)   ? parsed.patterns.slice(0, 20).map(String)   : [],
-      procedures: Array.isArray(parsed.procedures) ? parsed.procedures.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
-      insights:   Array.isArray(parsed.insights)   ? parsed.insights.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
+      ok: true,
+      covered,
+      analysis: {
+        decisions:  Array.isArray(parsed.decisions)  ? parsed.decisions.slice(0, 20).map(String)  : [],
+        patterns:   Array.isArray(parsed.patterns)   ? parsed.patterns.slice(0, 20).map(String)   : [],
+        procedures: Array.isArray(parsed.procedures) ? parsed.procedures.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
+        insights:   Array.isArray(parsed.insights)   ? parsed.insights.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
+      },
     };
   } catch (err) {
+    // ok:false — the watermark stays put so this session is retried in full
+    // next run. A failed call must never look like "analyzed, nothing found".
     logger.warn('dream-cycle: session analysis failed', { sessionId: session.id, error: (err as Error).message });
-    return SAFE_DEFAULT_ANALYSIS;
+    return SKIPPED;
   }
 }
 
@@ -554,6 +700,8 @@ function formatPlanBody(p: PlanOut): string {
 function formatDailyLog(scope: DreamCycleResult['scope'], output: DreamCycleResult['output']): string {
   return [
     `Sessions analyzed: ${scope.sessionsAnalyzed}`,
+    `Sessions skipped (no new content): ${scope.sessionsSkipped}`,
+    `New messages read: ${scope.newMessagesRead}`,
     `Messages scanned: ${scope.messagesScanned}`,
     `Memories scanned: ${scope.memoriesScanned}`,
     `Tasks scanned: ${scope.tasksScanned}`,
@@ -581,7 +729,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
       startedAt:   new Date().toISOString(),
       completedAt: new Date().toISOString(),
       durationMs:  0,
-      scope:  { sessionsAnalyzed: 0, messagesScanned: 0, memoriesScanned: 0, tasksScanned: 0, commsScanned: 0 },
+      scope:  { sessionsAnalyzed: 0, sessionsSkipped: 0, newMessagesRead: 0, messagesScanned: 0, memoriesScanned: 0, tasksScanned: 0, commsScanned: 0 },
       output: { decisionsExtracted: 0, patternsDetected: 0, proceduresCreated: 0, insightsCreated: 0, plansCreated: 0, memoriesPromoted: 0, memoriesMerged: 0, memoriesPruned: 0 },
       vaultPaths: { procedures: [], insights: [], log: null, plan: null },
       errors: ['dream cycle is already running'],
@@ -594,7 +742,7 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
   const errors: string[] = [];
   const result: DreamCycleResult = {
     ok: true, startedAt, completedAt: '', durationMs: 0,
-    scope:  { sessionsAnalyzed: 0, messagesScanned: 0, memoriesScanned: 0, tasksScanned: 0, commsScanned: 0 },
+    scope:  { sessionsAnalyzed: 0, sessionsSkipped: 0, newMessagesRead: 0, messagesScanned: 0, memoriesScanned: 0, tasksScanned: 0, commsScanned: 0 },
     output: { decisionsExtracted: 0, patternsDetected: 0, proceduresCreated: 0, insightsCreated: 0, plansCreated: 0, memoriesPromoted: 0, memoriesMerged: 0, memoriesPruned: 0 },
     vaultPaths: { procedures: [], insights: [], log: null, plan: null },
     errors,
@@ -608,7 +756,6 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     const bundle = gather(config.dream.lookbackHours);
     let totalMessages = 0;
     for (const arr of bundle.messagesBySession.values()) totalMessages += arr.length;
-    result.scope.sessionsAnalyzed = bundle.sessions.length;
     result.scope.messagesScanned  = totalMessages;
     result.scope.memoriesScanned  = bundle.memories.length;
     result.scope.tasksScanned     = bundle.tasks.length;
@@ -619,14 +766,36 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     const aggPatterns:  string[] = [];
     const aggProcedures: { title: string; body: string; tags?: string[] }[] = [];
     const aggInsights:   { title: string; body: string; tags?: string[] }[] = [];
+    let analyzedSessions = 0;
+    let skippedSessions  = 0;
+    let newMessagesRead  = 0;
     for (const s of bundle.sessions) {
-      const msgs = bundle.messagesBySession.get(s.id) ?? [];
-      const a = await analyzeSession(s, msgs);
-      aggDecisions.push(...a.decisions);
-      aggPatterns.push(...a.patterns);
-      aggProcedures.push(...a.procedures);
-      aggInsights.push(...a.insights);
+      const msgs  = bundle.messagesBySession.get(s.id) ?? [];
+      const slice = sliceNewMessages(msgs, bundle.watermarks.get(s.id));
+
+      // Nothing new since the last successful analysis — no LLM call at all.
+      // This is the whole point of the guard: an idle-but-recent session used
+      // to be re-summarized in full every night.
+      if (slice.fresh.length < MIN_NEW_MESSAGES) { skippedSessions++; continue; }
+
+      const r = await analyzeSession(s, slice);
+      if (!r.ok) { skippedSessions++; continue; }
+
+      aggDecisions.push(...r.analysis.decisions);
+      aggPatterns.push(...r.analysis.patterns);
+      aggProcedures.push(...r.analysis.procedures);
+      aggInsights.push(...r.analysis.insights);
+
+      analyzedSessions++;
+      newMessagesRead += r.covered.length;
+      const last = r.covered[r.covered.length - 1];
+      const wm   = bundle.watermarks.get(s.id);
+      if (last) advanceWatermark(s.id, last, (wm?.analyzed_message_count ?? 0) + r.covered.length);
     }
+    // Report what was actually spent on, not what was merely in the window.
+    result.scope.sessionsAnalyzed = analyzedSessions;
+    result.scope.sessionsSkipped  = skippedSessions;
+    result.scope.newMessagesRead  = newMessagesRead;
     result.output.decisionsExtracted = aggDecisions.length;
     result.output.patternsDetected   = aggPatterns.length;
 
@@ -754,6 +923,8 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     logger.info('dream-cycle: complete', {
       durationMs:        result.durationMs,
       sessionsAnalyzed:  result.scope.sessionsAnalyzed,
+      sessionsSkipped:   result.scope.sessionsSkipped,
+      newMessagesRead:   result.scope.newMessagesRead,
       proceduresCreated: result.output.proceduresCreated,
       insightsCreated:   result.output.insightsCreated,
       memoriesPromoted:  result.output.memoriesPromoted,

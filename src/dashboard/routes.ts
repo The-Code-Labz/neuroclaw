@@ -66,7 +66,7 @@ import {
   listCatalog, refreshCatalog, setTierOverride, setPriceOverride,
   MODEL_PROVIDERS, type ModelTier, type ModelProvider,
 } from '../system/model-catalog';
-import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent, logSpend } from '../system/model-spend';
+import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent, spendByCaller, logSpend } from '../system/model-spend';
 import { defaultAnthropicModel } from '../system/model-defaults';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import {
@@ -4656,9 +4656,13 @@ except Exception as e:
 
   app.post('/api/models/refresh', async (c) => {
     const provider = (c.req.query('provider') ?? 'voidai') as ModelProvider;
+    // probe=1 opts into the claude-gateway /v1/messages INFERENCE probe, which is
+    // off by default because it bills on metered routes and cold-loads lazy
+    // backends. Human-initiated only — the hourly scheduler never sets it.
+    const probeGateway = ['1', 'true', 'yes'].includes((c.req.query('probe') ?? '').toLowerCase());
     try {
-      const result = await refreshCatalog(provider);
-      return c.json({ ok: true, provider, ...result });
+      const result = await refreshCatalog(provider, { probeGateway });
+      return c.json({ ok: true, provider, probed: probeGateway, ...result });
     } catch (err) {
       return c.json({ ok: false, error: (err as Error).message }, 500);
     }
@@ -6469,6 +6473,13 @@ except Exception as e:
       return c.json({
         byProvider:      spendByProvider(hours),
         byProviderAgent: spendByProviderAndAgent(hours),
+        // Background plane, broken out per task label. byProviderAgent cannot
+        // show this: background calls carry agent_id NULL by design (a task
+        // label in that column would charge bg work against an agent's budget
+        // cap), so they all collapse into a single 'unknown' agent row there.
+        // This is the view that answers "which of the 14 bg consumers is
+        // spending", which is the question the ledger could not answer at all.
+        byCaller:        spendByCaller(hours),
       });
     } catch (e) {
       console.error('Analytics usage:', e);
