@@ -17,6 +17,8 @@ import './page-photopea.jsx';
 import './page-gallery.jsx';
 import './page-media.jsx';
 import './page-backlot.jsx';
+import './page-tts.jsx';
+import './page-stt.jsx';
 
 const Studio = () => (
   <SubTabs pageId="studio" tabs={[
@@ -35,6 +37,8 @@ const Studio = () => (
     { id: 'gallery',     label: 'Gallery',     render: () => <Gallery/> },
     { id: 'media',       label: 'Media',       render: () => <Media/> },
     { id: 'backlot',     label: 'Backlot',     render: () => <Backlot/> },
+    { id: 'tts',         label: 'Speech',      render: () => <TtsStudio/> },
+    { id: 'stt',         label: 'Transcribe',  render: () => <SttStudio/> },
   ]}/>
 );
 
