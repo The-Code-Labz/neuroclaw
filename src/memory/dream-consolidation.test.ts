@@ -29,6 +29,16 @@ import type { MemoryIndexRow } from './memory-service';
 
 const SRC = readFileSync('src/memory/dream-cycle.ts', 'utf8');
 
+/** Strip comments before asserting on source.
+ *  MANDATORY here, not hygiene: these fixes are heavily commented and the
+ *  comments QUOTE the very tokens under test (the prune comment contains the
+ *  literal "order:'asc'"). Without stripping, an assertion passes on the prose
+ *  explaining the fix even after the fix itself is reverted — verified by
+ *  mutation: flipping prune to order:'desc' left the suite fully green. */
+function stripComments(src: string): string {
+  return src.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, ' ');
+}
+
 /** Extract a function body robustly.
  *  NOT `indexOf('\n}')` from the name: these signatures span multiple lines and
  *  end with `): Promise<X> {`, so that lands on the PARAMETER-object close and
@@ -209,8 +219,8 @@ test('rows already consumed by an earlier pass are skipped', async () => {
 // ── scope wiring (the two defects) ───────────────────────────────────────────
 
 test('prune fetches OLDEST-first — it selects for age', () => {
-  const body = bodyOf(SRC, 'async function prune()');
-  assert.ok(body.includes('isStale'), 'sanity: extracted the real body, not a signature');
+  const body = stripComments(bodyOf(SRC, 'async function prune()'));
+  assert.ok(body.includes('isStale'), 'sanity: extracted the real body (code, not comments)');
   assert.match(
     body, /order:\s*'asc'/,
     "prune must fetch order:'asc'. Newest-first (the store default) hands an " +
@@ -222,18 +232,18 @@ test('prune fetches OLDEST-first — it selects for age', () => {
 
 test('dedupe fetches its own candidates per TYPE — never a pre-fetched slice', () => {
   assert.match(
-    SRC, /async function dedupe\(\)\s*:\s*Promise<DedupStats>/,
+    stripComments(SRC), /async function dedupe\(\)\s*:\s*Promise<DedupStats>/,
     'dedupe() must take NO parameters. Accepting a caller-supplied row list is ' +
     'the original defect: it was handed the newest-1000 across all types, a ' +
     '1.7-day window dominated by whichever type wrote most that day.',
   );
-  const body = bodyOf(SRC, 'async function dedupe()');
+  const body = stripComments(bodyOf(SRC, 'async function dedupe()'));
   assert.match(body, /listMemoryIndex\(\{\s*type/, 'dedupe must fetch PER TYPE');
   assert.match(body, /countByType\(\)/, 'dedupe must enumerate types rather than sampling globally');
 });
 
 test('the pairwise scan uses a Set for skip membership, not an array scan', () => {
-  const body = bodyOf(SRC, 'async function dedupePairs');
+  const body = stripComments(bodyOf(SRC, 'async function dedupePairs'));
   assert.ok(body.includes('skip.has('), 'skip membership must be a Set lookup');
   assert.ok(
     !body.includes('.includes('),
