@@ -1,5 +1,9 @@
 """Tests for grok_image_agent.agent — credential resolver, mime detection,
-memory tools, vision pipeline, generation pipeline, and edit/compose tools."""
+vision pipeline, generation pipeline, and edit/compose tools.
+
+Note: remember/recall-last-image bookmark tools live on grok_web_agent now
+(see test_grok_web_agent.py), not here — this server is a stateless REST
+client with no session to protect."""
 
 from __future__ import annotations
 
@@ -14,16 +18,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import grok_image_agent.agent as agent_mod
-
-
-@pytest.fixture(autouse=True)
-def reset_memory():
-    """Reset module-level memory state between every test."""
-    agent_mod._memory.clear()
-    agent_mod._last_image = None
-    yield
-    agent_mod._memory.clear()
-    agent_mod._last_image = None
 
 
 # ── Credential resolver ────────────────────────────────────────────────────────
@@ -104,315 +98,89 @@ def test_get_mime_empty_file_returns_none(tmp_path):
     f.write_bytes(b"")
     assert agent_mod._get_mime(str(f)) is None
 
-
-# ── Memory tools ───────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_remember_and_recall_by_label(tmp_path):
-    img_path = str(tmp_path / "logo.png")
-    result = await agent_mod.grok_remember_image(img_path, "logo")
-    assert "Remembered 'logo'" in result
-    recalled = await agent_mod.grok_recall_image("logo")
-    assert recalled == img_path
+# ── Format gate ────────────────────────────────────────────────────────────────
+#
+# xAI's /images/edits endpoint accepts JPG/PNG/WebP/ICO and REFUSES GIF — probed
+# live 2026-09-29, a valid 512x512 GIF came back 400 invalid_image with the
+# message "Downloaded response does not contain a valid JPG, PNG, WebP, or ICO
+# image." A prior build sniffed GIF as supported, which turned a local, fixable
+# condition into an opaque HTTP 400 in the dashboard logs.
 
 
-@pytest.mark.asyncio
-async def test_recall_last_image():
-    agent_mod._last_image = "/fake/path/generated.png"
-    result = await agent_mod.grok_recall_image("")
-    assert result == "/fake/path/generated.png"
+def test_get_mime_webp(tmp_path):
+    f = tmp_path / "img.webp"
+    f.write_bytes(b"RIFF" + b"\x00" * 4 + b"WEBP" + b"\x00" * 100)
+    assert agent_mod._get_mime(str(f)) == "image/webp"
 
 
-@pytest.mark.asyncio
-async def test_recall_unknown_label():
-    result = await agent_mod.grok_recall_image("nonexistent")
-    assert result == "Error: no image remembered as 'nonexistent'"
+def test_get_mime_gif_is_not_supported(tmp_path):
+    """GIF must NOT sniff as supported — xAI rejects it."""
+    for magic in (b"GIF87a", b"GIF89a"):
+        f = tmp_path / f"img_{magic.decode()}.gif"
+        f.write_bytes(magic + b"\x00" * 100)
+        assert agent_mod._get_mime(str(f)) is None
 
 
-@pytest.mark.asyncio
-async def test_recall_no_memory_yet():
-    result = await agent_mod.grok_recall_image("")
-    assert result == "Error: no image in memory yet"
+def test_gif_error_names_the_format_and_the_fix(tmp_path):
+    f = tmp_path / "anim.gif"
+    f.write_bytes(b"GIF89a" + b"\x00" * 100)
+    with pytest.raises(ValueError) as exc:
+        agent_mod._load_data_uri(str(f))
+    msg = str(exc.value)
+    assert "GIF" in msg, "error must name the offending format"
+    assert "PNG" in msg and "JPEG" in msg, "error must name what IS accepted"
 
 
-@pytest.mark.asyncio
-async def test_recall_no_memory_with_label():
-    result = await agent_mod.grok_recall_image("missing")
-    assert result == "Error: no image remembered as 'missing'"
-
-
-# ── Vision helper ──────────────────────────────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_describe_missing_file_raises():
-    client = AsyncMock()
-    with pytest.raises(ValueError, match="image not found"):
-        await agent_mod._describe_image_from_path(client, "/nonexistent/img.png")
-
-
-@pytest.mark.asyncio
-async def test_describe_bad_mime_raises(tmp_path):
+def test_unknown_type_error_names_accepted_formats(tmp_path):
     f = tmp_path / "doc.pdf"
     f.write_bytes(b"%PDF-1.4" + b"\x00" * 100)
-    client = AsyncMock()
     with pytest.raises(ValueError, match="unsupported file type"):
-        await agent_mod._describe_image_from_path(client, str(f))
+        agent_mod._load_data_uri(str(f))
 
 
-@pytest.mark.asyncio
-async def test_describe_success_returns_description(tmp_path):
-    f = tmp_path / "img.png"
-    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
-    client = AsyncMock()
-    client.chat.completions.create.return_value = MagicMock(
-        choices=[MagicMock(message=MagicMock(content="A blue square on white"))]
-    )
-    result = await agent_mod._describe_image_from_path(client, str(f))
-    assert result == "A blue square on white"
-
-
-@pytest.mark.asyncio
-async def test_describe_calls_grok_43(tmp_path):
-    f = tmp_path / "img.png"
-    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)
-    client = AsyncMock()
-    client.chat.completions.create.return_value = MagicMock(
-        choices=[MagicMock(message=MagicMock(content="description"))]
-    )
-    await agent_mod._describe_image_from_path(client, str(f))
-    call_kwargs = client.chat.completions.create.call_args.kwargs
-    assert call_kwargs["model"] == "grok-4.3"
-    content = call_kwargs["messages"][0]["content"]
-    types = [part["type"] for part in content]
-    assert "text" in types
-    assert "image_url" in types
-
-
-# ── Generation helper ──────────────────────────────────────────────────────────
-
-@pytest.mark.asyncio
-async def test_generate_saves_b64_to_disk(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 50
-    b64 = base64.b64encode(png_bytes).decode()
-    client = AsyncMock()
-    client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=b64, url=None)]
-    )
-    saved = await agent_mod._generate_and_save(client, "a blue square", "standard")
-    assert saved.endswith(".png")
-    assert Path(saved).read_bytes() == png_bytes
-    client.images.generate.assert_called_once_with(
-        model="grok-imagine-image", prompt="a blue square", n=1
-    )
-
-
-@pytest.mark.asyncio
-async def test_generate_uses_hd_model(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 50
-    client = AsyncMock()
-    client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=base64.b64encode(png_bytes).decode(), url=None)]
-    )
-    await agent_mod._generate_and_save(client, "a prompt", "hd")
-    assert (
-        client.images.generate.call_args.kwargs["model"] == "grok-imagine-image-quality"
-    )
-
-
-@pytest.mark.asyncio
-async def test_generate_no_data_raises(tmp_path, monkeypatch):
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    client = AsyncMock()
-    client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=None, url=None)]
-    )
-    with pytest.raises(ValueError, match="No image data"):
-        await agent_mod._generate_and_save(client, "prompt", "standard")
-
-
-# ── grok_image_edit ────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_edit_no_credentials(monkeypatch):
-    monkeypatch.setattr(agent_mod, "resolve_xai_credentials", lambda: None)
-    result = await agent_mod.grok_image_edit("make it red", "/any/path.png")
-    assert result.startswith("Error: no xAI credentials")
-
-
-@pytest.mark.asyncio
-async def test_edit_missing_file(monkeypatch):
-    monkeypatch.setattr(
-        agent_mod,
-        "resolve_xai_credentials",
-        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
-    )
-    with patch("grok_image_agent.agent.AsyncOpenAI"):
-        result = await agent_mod.grok_image_edit("make it red", "/nonexistent/img.png")
-    assert "image not found" in result
-
-
-@pytest.mark.asyncio
-async def test_edit_success_returns_path_and_updates_last(tmp_path, monkeypatch):
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
-    src = tmp_path / "source.png"
-    src.write_bytes(png_bytes)
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        agent_mod,
-        "resolve_xai_credentials",
-        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
-    )
-
-    out_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
-    mock_client = AsyncMock()
-    mock_client.chat.completions.create.return_value = MagicMock(
-        choices=[MagicMock(message=MagicMock(content="a png image"))]
-    )
-    mock_client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=out_b64, url=None)]
-    )
-
-    with patch("grok_image_agent.agent.AsyncOpenAI", return_value=mock_client):
-        result = await agent_mod.grok_image_edit("make it red", str(src))
-
-    assert result.startswith("path:")
-    assert "description: make it red" in result
-    assert agent_mod._last_image is not None
-
-
-@pytest.mark.asyncio
-async def test_edit_generation_prompt_contains_description(tmp_path, monkeypatch):
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
-    src = tmp_path / "source.png"
-    src.write_bytes(png_bytes)
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        agent_mod,
-        "resolve_xai_credentials",
-        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
-    )
-
-    out_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
-    mock_client = AsyncMock()
-    mock_client.chat.completions.create.return_value = MagicMock(
-        choices=[MagicMock(message=MagicMock(content="a blue circle on white"))]
-    )
-    mock_client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=out_b64, url=None)]
-    )
-
-    with patch("grok_image_agent.agent.AsyncOpenAI", return_value=mock_client):
-        await agent_mod.grok_image_edit("add a red border", str(src))
-
-    gen_prompt = mock_client.images.generate.call_args.kwargs["prompt"]
-    assert "a blue circle on white" in gen_prompt
-    assert "add a red border" in gen_prompt
-
-
-# ── grok_image_compose ─────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_compose_no_credentials(monkeypatch):
-    monkeypatch.setattr(agent_mod, "resolve_xai_credentials", lambda: None)
-    result = await agent_mod.grok_image_compose("merge", ["/a.png", "/b.png"])
-    assert result.startswith("Error: no xAI credentials")
-
-
-@pytest.mark.asyncio
-async def test_compose_two_images_uses_ordinals(tmp_path, monkeypatch):
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
-    img1 = tmp_path / "a.png"
-    img2 = tmp_path / "b.png"
-    img1.write_bytes(png_bytes)
-    img2.write_bytes(png_bytes)
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        agent_mod,
-        "resolve_xai_credentials",
-        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
-    )
-
-    out_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
-    mock_client = AsyncMock()
-    mock_client.chat.completions.create.return_value = MagicMock(
-        choices=[MagicMock(message=MagicMock(content="desc"))]
-    )
-    mock_client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=out_b64, url=None)]
-    )
-
-    with patch("grok_image_agent.agent.AsyncOpenAI", return_value=mock_client):
-        result = await agent_mod.grok_image_compose(
-            "merge them", [str(img1), str(img2)]
-        )
-
-    assert result.startswith("path:")
-    gen_prompt = mock_client.images.generate.call_args.kwargs["prompt"]
-    assert "First image:" in gen_prompt
-    assert "Second image:" in gen_prompt
-    assert "merge them" in gen_prompt
-
-
-@pytest.mark.asyncio
-async def test_compose_first_image_error_returns_early(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        agent_mod,
-        "resolve_xai_credentials",
-        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
-    )
-    with patch("grok_image_agent.agent.AsyncOpenAI"):
-        result = await agent_mod.grok_image_compose(
-            "merge", ["/nonexistent/a.png", "/nonexistent/b.png"]
-        )
-    assert "image not found" in result
-
-
-@pytest.mark.asyncio
-async def test_compose_updates_last_image(tmp_path, monkeypatch):
-    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
-    img1 = tmp_path / "a.png"
-    img2 = tmp_path / "b.png"
-    img1.write_bytes(png_bytes)
-    img2.write_bytes(png_bytes)
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        agent_mod,
-        "resolve_xai_credentials",
-        lambda: agent_mod.XaiCredentials("tok", "https://api.x.ai/v1"),
-    )
-
-    out_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 50).decode()
-    mock_client = AsyncMock()
-    mock_client.chat.completions.create.return_value = MagicMock(
-        choices=[MagicMock(message=MagicMock(content="desc"))]
-    )
-    mock_client.images.generate.return_value = MagicMock(
-        data=[MagicMock(b64_json=out_b64, url=None)]
-    )
-
-    with patch("grok_image_agent.agent.AsyncOpenAI", return_value=mock_client):
-        await agent_mod.grok_image_compose("merge", [str(img1), str(img2)])
-
-    assert agent_mod._last_image is not None
-
-
-# ── Grok Imagine quality tiers (regression: the silent 'v2' downgrade) ───────
+# ── Minimum pixel gate ─────────────────────────────────────────────────────────
 #
-# The TypeScript side advertised quality='v2' (Grok Imagine 2) while its image
-# service only branched on 'hd', so 'v2' silently rendered on Imagine 1 standard
-# and the gallery recorded grok-imagine-image-2.0 anyway. This sidecar had the
-# same two-tier ternary. These tests pin the mapping and pin the rejection of an
-# unknown tier — coercing an unknown quality to standard is the bug, not the fix.
+# xAI: "Image has 64 total pixels (8x8), which is below the minimum of 512
+# pixels." Checked locally so a thumbnail fails with that reason, not a 400.
+
+
+def _png(tmp_path, name, size):
+    from PIL import Image
+
+    p = tmp_path / name
+    Image.new("RGB", size, (10, 20, 30)).save(p)
+    return str(p)
+
+
+def test_tiny_image_rejected_locally(tmp_path):
+    path = _png(tmp_path, "tiny.png", (8, 8))
+    with pytest.raises(ValueError, match="too small"):
+        agent_mod._load_data_uri(path)
+
+
+def test_image_at_or_above_minimum_is_accepted(tmp_path):
+    path = _png(tmp_path, "ok.png", (32, 32))  # 1024 px > 512
+    uri = agent_mod._load_data_uri(path)
+    assert uri.startswith("data:image/png;base64,")
+
+
+def test_min_pixel_check_is_best_effort_on_undecodable(tmp_path):
+    """A valid-magic but undecodable file must not be blocked locally —
+    xAI stays the authority rather than a local decode quirk killing an edit."""
+    f = tmp_path / "weird.png"
+    f.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 200)
+    uri = agent_mod._load_data_uri(str(f))  # must not raise
+    assert uri.startswith("data:image/png;base64,")
+
+
+# ── Quality → model mapping ────────────────────────────────────────────────────
 #
-# Model ids verified live against xAI GET /v1/models on 2026-09-29.
+# REGRESSION: the shipped build read `"...-quality" if quality == "hd" else
+# "...image"`, so EVERY non-hd tier — including "v2" — rendered on Imagine 1
+# standard while the dashboard logged the model the operator had picked.
 
 
-def test_quality_models_covers_all_three_live_xai_models():
+def test_quality_models_covers_all_three_tiers():
     assert agent_mod.QUALITY_MODELS == {
         "standard": "grok-imagine-image",
         "hd": "grok-imagine-image-quality",
@@ -420,89 +188,127 @@ def test_quality_models_covers_all_three_live_xai_models():
     }
 
 
-def test_v2_model_id_uses_a_dot_not_hyphens():
-    """grok-imagine-image-2-0 is a hard 404 on xAI — that spelling is Venice's."""
+def test_v2_model_id_uses_a_dot_not_a_hyphen():
+    """'grok-imagine-image-2-0' is a hard 404 on xAI — that hyphenated spelling
+    is Venice's namespace, a different provider. Never copy an id across."""
     assert agent_mod.IMAGE_MODEL_V2 == "grok-imagine-image-2.0"
-    assert "grok-imagine-image-2-0" not in agent_mod.QUALITY_MODELS.values()
+    assert "2-0" not in agent_mod.IMAGE_MODEL_V2
 
 
+def _mock_http(status=200, payload=None, captured=None):
+    """Patch httpx.AsyncClient so the POST body can be asserted."""
+    resp = MagicMock()
+    resp.is_error = status >= 400
+    resp.status_code = status
+    resp.json = MagicMock(return_value=payload if payload is not None else {})
+    resp.text = json.dumps(payload) if payload is not None else ""
+
+    async def post(url, json=None, headers=None):
+        if captured is not None:
+            captured["url"] = url
+            captured["json"] = json
+        return resp
+
+    client = MagicMock()
+    client.post = post
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=False)
+    return client
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "quality,expected_model",
+    "quality,expected",
     [
         ("standard", "grok-imagine-image"),
         ("hd", "grok-imagine-image-quality"),
         ("v2", "grok-imagine-image-2.0"),
     ],
 )
-def test_generate_sends_the_model_matching_the_requested_quality(
-    quality, expected_model, tmp_path, monkeypatch
-):
-    """The decisive assertion: v2 must reach the API as Imagine 2, not Imagine 1."""
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    client = MagicMock()
-    img = MagicMock()
-    img.b64_json = base64.b64encode(b"\x89PNG fake").decode()
-    img.url = None
-    client.images.generate = AsyncMock(return_value=MagicMock(data=[img]))
-
-    asyncio.run(agent_mod._generate_and_save(client, "a cube", quality))
-
-    assert client.images.generate.await_args.kwargs["model"] == expected_model
+async def test_each_quality_sends_its_own_model(tmp_path, quality, expected):
+    captured: dict = {}
+    creds = agent_mod.XaiCredentials(bearer="t", base_url="https://api.x.ai/v1")
+    payload = {"data": [{"b64_json": base64.b64encode(b"img").decode()}]}
+    with patch.object(agent_mod, "OUTPUT_DIR", str(tmp_path)), patch.object(
+        agent_mod.httpx, "AsyncClient", lambda **kw: _mock_http(200, payload, captured)
+    ):
+        await agent_mod._edit_image_via_api(creds, "p", ["data:image/png;base64,AA"], quality)
+    assert captured["json"]["model"] == expected
+    assert captured["url"].endswith("/images/edits")
 
 
-def test_unknown_quality_falls_back_to_standard_in_the_low_level_helper(
-    tmp_path, monkeypatch
-):
-    """_generate_and_save is defensive; the TOOLS are what reject bad input."""
-    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
-    client = MagicMock()
-    img = MagicMock()
-    img.b64_json = base64.b64encode(b"\x89PNG fake").decode()
-    img.url = None
-    client.images.generate = AsyncMock(return_value=MagicMock(data=[img]))
-
-    asyncio.run(agent_mod._generate_and_save(client, "a cube", "nonsense"))
-
-    assert client.images.generate.await_args.kwargs["model"] == "grok-imagine-image"
+# ── HTTP error surfacing ───────────────────────────────────────────────────────
+#
+# raise_for_status() discards the response BODY, where xAI puts the only useful
+# part: {"code":"invalid_image","error":"..."}. A bare "400 Bad Request" in the
+# logs is undiagnosable — it cost a full live-probe session to find the cause.
 
 
-def test_edit_rejects_unknown_quality_before_spending_a_vision_call(tmp_path):
-    img = tmp_path / "in.png"
-    img.write_bytes(b"\x89PNG" + b"\x00" * 32)
-    result = asyncio.run(
-        agent_mod.grok_image_edit("brighter", str(img), quality="ultra")
+@pytest.mark.asyncio
+async def test_http_error_includes_api_reason_and_model(tmp_path):
+    creds = agent_mod.XaiCredentials(bearer="t", base_url="https://api.x.ai/v1")
+    body = {"code": "invalid_image", "error": "Invalid PNG image."}
+    with patch.object(agent_mod, "OUTPUT_DIR", str(tmp_path)), patch.object(
+        agent_mod.httpx, "AsyncClient", lambda **kw: _mock_http(400, body)
+    ):
+        with pytest.raises(RuntimeError) as exc:
+            await agent_mod._edit_image_via_api(
+                creds, "p", ["data:image/png;base64,AA"], "v2"
+            )
+    msg = str(exc.value)
+    assert "Invalid PNG image." in msg, "the API's own reason must reach the caller"
+    assert "invalid_image" in msg, "the API error code must reach the caller"
+    assert "grok-imagine-image-2.0" in msg, "the model actually sent must be named"
+    assert "400" in msg
+
+
+# ── Quality validation ─────────────────────────────────────────────────────────
+
+
+def _fn(tool):
+    """FastMCP returns a FunctionTool (with .fn) in some versions and the plain
+    function in others — unwrap either so these tests pin behaviour, not the
+    decorator's packaging."""
+    return getattr(tool, "fn", tool)
+
+
+
+@pytest.mark.asyncio
+async def test_edit_rejects_unknown_quality_instead_of_downgrading():
+    out = await _fn(agent_mod.grok_image_edit)(
+        prompt="p", image_path="/nonexistent.png", quality="ultra"
     )
-    assert result.startswith("Error: unknown quality")
-    for tier in ("standard", "hd", "v2"):
-        assert tier in result
+    assert "unknown quality" in str(out)
+    assert "'v2'" in str(out), "the error must list the valid tiers"
 
 
-def test_compose_rejects_unknown_quality(tmp_path):
-    a = tmp_path / "a.png"
-    b = tmp_path / "b.png"
-    for p in (a, b):
-        p.write_bytes(b"\x89PNG" + b"\x00" * 32)
-    result = asyncio.run(
-        agent_mod.grok_image_compose("blend", [str(a), str(b)], quality="ultra")
+@pytest.mark.asyncio
+async def test_compose_rejects_unknown_quality_instead_of_downgrading():
+    out = await _fn(agent_mod.grok_image_compose)(
+        prompt="p", image_paths=["/nonexistent.png"], quality="HD"  # wrong case
     )
-    assert result.startswith("Error: unknown quality")
+    assert "unknown quality" in str(out)
 
 
-def test_quality_rejection_happens_before_credential_resolution(tmp_path, monkeypatch):
-    """A typo must not be reported as a credentials problem."""
-    called = {"n": 0}
+# ── Source-of-truth guard ──────────────────────────────────────────────────────
 
-    def _boom():
-        called["n"] += 1
-        return None
 
-    monkeypatch.setattr(agent_mod, "resolve_xai_credentials", _boom)
-    img = tmp_path / "in.png"
-    img.write_bytes(b"\x89PNG" + b"\x00" * 32)
-
-    result = asyncio.run(
-        agent_mod.grok_image_edit("brighter", str(img), quality="ultra")
+def test_edit_path_posts_real_image_not_a_description():
+    """This server must send the SOURCE IMAGE to /images/edits. A prior revert
+    replaced this with vision-describe-then-regenerate, which silently turned
+    every edit into a fresh generation that merely resembled the input."""
+    src = Path(agent_mod.__file__).read_text()
+    assert "/images/edits" in src
+    assert "_describe_image_from_path" not in src, (
+        "vision-describe pipeline is a regression — edits must send real image data"
     )
 
-    assert result.startswith("Error: unknown quality")
-    assert called["n"] == 0
+
+def test_no_raise_for_status_swallowing_the_body():
+    src = Path(agent_mod.__file__).read_text()
+    code = "\n".join(
+        ln for ln in src.splitlines() if not ln.lstrip().startswith("#")
+    )
+    assert "raise_for_status" not in code, (
+        "raise_for_status() discards the API's error body — surface it instead"
+    )
