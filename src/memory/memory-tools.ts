@@ -2,6 +2,7 @@
 // All paths are wrapped so a vault outage cannot crash the chat loop.
 
 import { config } from '../config';
+import { logger } from '../utils/logger';
 import { logHive } from '../system/hive-mind';
 import {
   indexMemory, listMemoryIndex, type MemoryIndexRow,
@@ -41,6 +42,15 @@ function _buildMemoryContextBlockInner(opts: {
   if (!cfg.preinjectEnabled) return Promise.resolve('');
   const limit = opts.limit ?? cfg.preinjectMax;
   if (limit <= 0 || !opts.query.trim()) return Promise.resolve('');
+  // Relevance floor. cfg.preinjectMinScore was declared but had ZERO consumers
+  // (grep-verified 2026-09-27) — every retrieved row was injected regardless of
+  // score. Measured the same day, this is currently a SAFETY NET rather than an
+  // active filter: real retrievals score 0.568–0.957 and an off-topic query
+  // ("dinner recipe pasta") already returns zero hits, because the D5 lexical-
+  // relevance pass upstream does the real work. It is wired anyway so the knob
+  // means what it says, and so a future scorer change cannot silently start
+  // injecting weak matches. Set MEMORY_PREINJECT_MIN_SCORE=0 to disable.
+  const minScore = Number.isFinite(cfg.preinjectMinScore) ? cfg.preinjectMinScore : 0;
   return retrieve({ query: opts.query, agentId: opts.agentId ?? null, limit })
     .then((result) => {
       if (result.total === 0) return '';
@@ -51,21 +61,40 @@ function _buildMemoryContextBlockInner(opts: {
         { label: 'Preferences', key: 'preferences' },
         { label: 'Other',       key: 'memory' },
       ];
+      let kept = 0, dropped = 0;
       for (const g of groupBy) {
-        const arr = (result[g.key] as Array<{ title: string; summary: string; vault_path?: string | null }> | undefined) ?? [];
+        const all = (result[g.key] as Array<{ title: string; summary: string; score?: number }> | undefined) ?? [];
+        const arr = minScore > 0 ? all.filter(h => (h.score ?? 1) >= minScore) : all;
+        dropped += all.length - arr.length;
         if (arr.length === 0) continue;
+        kept += arr.length;
         lines.push('');
         lines.push(`### ${g.label}`);
         for (const h of arr) {
           lines.push(`- **${h.title}** — ${(h.summary || '').slice(0, 160)}`);
         }
       }
+      // Everything scored below the floor — emit nothing rather than a header
+      // advertising memories that aren't there.
+      if (kept === 0) return '';
+      if (dropped > 0) {
+        logger.debug('memory: preinject dropped low-scoring hits', { kept, dropped, minScore });
+      }
       lines.push('');
       lines.push('Cite these by title when they apply. Prefer reusing existing procedures over re-deriving them. ' +
         'Call `search_memory` / `write_vault_note` for things this preview missed.');
       return lines.join('\n');
     })
-    .catch(() => '');
+    .catch((err) => {
+      // Was a bare `.catch(() => '')`. A retrieval OUTAGE and "no relevant
+      // memories" both produced an empty block, so a broken memory backend
+      // looked exactly like a working one with nothing to say. Degrade the
+      // same way (never break the chat turn) but say so.
+      logger.warn('memory: preinject retrieval failed — injecting no memory block', {
+        agentId: opts.agentId ?? null, error: (err as Error)?.message ?? String(err),
+      });
+      return '';
+    });
 }
 
 /**
