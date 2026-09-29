@@ -111,7 +111,7 @@ import {
 import { execRemoteWithSecrets } from '../system/render-node-exec';
 import { describeImage } from '../vision/vision-service';
 import { promises as fspUploads } from 'fs';
-import { generateImage } from '../image/image-service';
+import { generateImage, type ImageQuality } from '../image/image-service';
 import { generateVoidaiImage } from '../image/voidai-image';
 import { generateVoidaiGptImage } from '../image/voidai-gpt-image';
 import { runMediaJob } from '../infra/media-jobs';
@@ -2154,9 +2154,9 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
       const prompt = (args.prompt ?? '').trim();
       if (!prompt) return { ok: false, error: 'prompt is required' };
 
-      let result: { url: string };
+      let result: { url: string; model: string };
       try {
-        result = await generateImage(prompt, args.quality as 'standard' | 'hd' | 'v2' | undefined);
+        result = await generateImage(prompt, args.quality as ImageQuality | undefined);
       } catch (err) {
         const msg = (err as Error).message ?? String(err);
         if (msg.includes('ECONNREFUSED') || msg.includes('fetch failed') || msg.includes('connect ECONNREFUSED')) {
@@ -2166,9 +2166,11 @@ Uses xAI credentials from ~/.hermes/auth.json (xai-oauth pool) or the XAI_API_KE
       }
 
       // Delegate display to send_image_to_user, forwarding ctx for SSE delivery and message persistence.
-      const model = args.quality === 'v2' ? 'grok-imagine-image-2.0'
-        : args.quality === 'hd' ? 'grok-imagine-image-quality' : 'grok-imagine-image';
-      return deliverAndArchive({ url: result.url, alt: prompt }, ctx, { source: 'generate_image', prompt, model });
+      // Archive the model the service ACTUALLY called (result.model), never a
+      // second mapping derived from args.quality here. The old code re-derived
+      // it, so when the service had no 'v2' branch, quality:'v2' rendered on
+      // Imagine 1 standard while the gallery recorded grok-imagine-image-2.0.
+      return deliverAndArchive({ url: result.url, alt: prompt }, ctx, { source: 'generate_image', prompt, model: result.model });
     },
   },
   {
@@ -3560,7 +3562,13 @@ Requires VOIDAI_API_KEY in .env.`,
   },
   {
     name:        'grok_image_edit',
-    description: 'Edit an image using a natural-language prompt via Grok vision + image generation. Proxies to the grok_image_edit MCP server (uses the logged-in X session).',
+    description: `Edit an image using a natural-language prompt via Grok vision + image generation.
+
+Uses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY) — NOT a browser session. Proxies to the grok-image-agent sidecar on port 7112, which mounts ~/.hermes read-only and runs no browser at all.
+
+For the browser-session Grok instead, use grok_web_generate_image (grok.com via the logged-in X cookie jar). These are two separate backends; do not treat them as interchangeable.
+
+quality "standard" (default) = grok-imagine-image, "hd" = grok-imagine-image-quality (pro tier of Grok Imagine 1), "v2" = grok-imagine-image-2.0 (Grok Imagine 2 — a different model family, not a tier of the first).`,
     schema:      S.grokImageEditSchema,
     shape:       S.grokImageEditShape,
     handler: async (args, ctx) =>
@@ -3569,7 +3577,13 @@ Requires VOIDAI_API_KEY in .env.`,
   },
   {
     name:        'grok_image_compose',
-    description: 'Composite or blend multiple images guided by a prompt via Grok. Proxies to the grok_image_edit MCP server (uses the logged-in X session).',
+    description: `Composite or blend multiple images guided by a prompt via Grok.
+
+Uses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY) — NOT a browser session. Proxies to the grok-image-agent sidecar on port 7112, which mounts ~/.hermes read-only and runs no browser at all.
+
+For the browser-session Grok instead, use grok_web_generate_image (grok.com via the logged-in X cookie jar). These are two separate backends; do not treat them as interchangeable.
+
+quality "standard" (default) = grok-imagine-image, "hd" = grok-imagine-image-quality (pro tier of Grok Imagine 1), "v2" = grok-imagine-image-2.0 (Grok Imagine 2 — a different model family, not a tier of the first).`,
     schema:      S.grokImageComposeSchema,
     shape:       S.grokImageComposeShape,
     handler: async (args, ctx) =>

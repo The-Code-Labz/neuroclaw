@@ -46,6 +46,26 @@ _memory_lock = asyncio.Lock()
 
 mcp = FastMCP("grok-image-agent")
 
+# xAI's three live image models (verified against GET /v1/models, 2026-09-29).
+# Grok Imagine 1 ships two tiers; Grok Imagine 2 is a SEPARATE model family, not
+# a quality tier of the first — "hd" and "v2" are not the same axis.
+#
+# The 2.0 id uses a DOT. "grok-imagine-image-2-0" is a hard 404 on xAI
+# (verified) — that hyphenated spelling belongs to Venice's namespace
+# (grok-imagine-image-2-0-edit), a different provider. Never copy an id across.
+#
+# xAI DOES validate model ids (404 on unknown), so a stale id fails loudly here
+# rather than silently substituting a default.
+IMAGE_MODEL = "grok-imagine-image"                  # Imagine 1, standard
+IMAGE_MODEL_HD = "grok-imagine-image-quality"       # Imagine 1, pro tier
+IMAGE_MODEL_V2 = "grok-imagine-image-2.0"           # Imagine 2
+
+QUALITY_MODELS: dict[str, str] = {
+    "standard": IMAGE_MODEL,
+    "hd": IMAGE_MODEL_HD,
+    "v2": IMAGE_MODEL_V2,
+}
+
 
 @dataclass
 class XaiCredentials:
@@ -142,15 +162,24 @@ async def _describe_image_from_path(client: AsyncOpenAI, image_path: str) -> str
     return content
 
 
+def _bad_quality(quality: str) -> str:
+    """Error string for an unrecognised quality tier.
+
+    Rejected rather than coerced to 'standard': a caller asking for 'v2' and
+    silently getting Imagine 1 is the exact bug this module had on the
+    TypeScript side, and it is invisible in the output.
+    """
+    valid = ", ".join(f"'{k}'" for k in QUALITY_MODELS)
+    return f"Error: unknown quality {quality!r} — valid options are {valid}"
+
+
 async def _generate_and_save(client: AsyncOpenAI, prompt: str, quality: str) -> str:
     """Call grok image generation and save the result to OUTPUT_DIR.
 
     Returns the absolute path to the saved PNG.
     Raises ValueError if the API returns no image data.
     """
-    model = (
-        "grok-imagine-image-quality" if quality == "hd" else "grok-imagine-image"
-    )
+    model = QUALITY_MODELS.get(quality, IMAGE_MODEL)
     resp = await client.images.generate(model=model, prompt=prompt, n=1)
     image_obj = resp.data[0]
     path = os.path.join(OUTPUT_DIR, f"{uuid.uuid4().hex}.png")
@@ -177,9 +206,17 @@ async def grok_image_edit(
 ) -> str:
     """Edit an image using a natural-language prompt via Grok vision + image generation.
 
-    quality: 'standard' (default) or 'hd'
+    Uses the xAI DIRECT API (~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY).
+    This is NOT the browser-session Grok — that is grok_web_generate_image on the
+    separate grok-web-agent sidecar.
+
+    quality: 'standard' (default, grok-imagine-image), 'hd'
+        (grok-imagine-image-quality — pro tier of Grok Imagine 1), or 'v2'
+        (grok-imagine-image-2.0 — Grok Imagine 2, a different model family).
     Returns: 'path: /abs/path/image.png\\ndescription: <prompt>' or 'Error: ...'
     """
+    if quality not in QUALITY_MODELS:
+        return _bad_quality(quality)
     try:
         creds = resolve_xai_credentials()
         if not creds:
@@ -221,11 +258,19 @@ async def grok_image_compose(
 ) -> str:
     """Composite or blend multiple images guided by a natural-language prompt.
 
+    Uses the xAI DIRECT API (~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY).
+    This is NOT the browser-session Grok — that is grok_web_generate_image on the
+    separate grok-web-agent sidecar.
+
     image_paths: ordered list of absolute paths (order matters — referenced as
                  'First image', 'Second image', etc. in the generation prompt).
-    quality: 'standard' (default) or 'hd'
+    quality: 'standard' (default, grok-imagine-image), 'hd'
+        (grok-imagine-image-quality — pro tier of Grok Imagine 1), or 'v2'
+        (grok-imagine-image-2.0 — Grok Imagine 2, a different model family).
     Returns: 'path: /abs/path/image.png\\ndescription: <prompt>' or 'Error: ...'
     """
+    if quality not in QUALITY_MODELS:
+        return _bad_quality(quality)
     try:
         creds = resolve_xai_credentials()
         if not creds:

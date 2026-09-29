@@ -58,7 +58,8 @@
     "test:lexical-rank": "tsx --test src/memory/memory-lexical-rank.test.ts",
     "test:ssrf-unit8": "tsx --test src/system/ssrf-unit8.test.ts",
     "test:nb-authz": "tsx --test tests/notebook-mutation-authz.test.ts",
-    "test:piper": "tsx --test src/audio/piper-migration.test.ts"
+    "test:piper": "tsx --test src/audio/piper-migration.test.ts",
+    "test:grok-image-models": "tsx --test src/image/grok-image-models.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",

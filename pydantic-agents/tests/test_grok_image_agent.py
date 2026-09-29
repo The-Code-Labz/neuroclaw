@@ -399,3 +399,110 @@ async def test_compose_updates_last_image(tmp_path, monkeypatch):
         await agent_mod.grok_image_compose("merge", [str(img1), str(img2)])
 
     assert agent_mod._last_image is not None
+
+
+# ── Grok Imagine quality tiers (regression: the silent 'v2' downgrade) ───────
+#
+# The TypeScript side advertised quality='v2' (Grok Imagine 2) while its image
+# service only branched on 'hd', so 'v2' silently rendered on Imagine 1 standard
+# and the gallery recorded grok-imagine-image-2.0 anyway. This sidecar had the
+# same two-tier ternary. These tests pin the mapping and pin the rejection of an
+# unknown tier — coercing an unknown quality to standard is the bug, not the fix.
+#
+# Model ids verified live against xAI GET /v1/models on 2026-09-29.
+
+
+def test_quality_models_covers_all_three_live_xai_models():
+    assert agent_mod.QUALITY_MODELS == {
+        "standard": "grok-imagine-image",
+        "hd": "grok-imagine-image-quality",
+        "v2": "grok-imagine-image-2.0",
+    }
+
+
+def test_v2_model_id_uses_a_dot_not_hyphens():
+    """grok-imagine-image-2-0 is a hard 404 on xAI — that spelling is Venice's."""
+    assert agent_mod.IMAGE_MODEL_V2 == "grok-imagine-image-2.0"
+    assert "grok-imagine-image-2-0" not in agent_mod.QUALITY_MODELS.values()
+
+
+@pytest.mark.parametrize(
+    "quality,expected_model",
+    [
+        ("standard", "grok-imagine-image"),
+        ("hd", "grok-imagine-image-quality"),
+        ("v2", "grok-imagine-image-2.0"),
+    ],
+)
+def test_generate_sends_the_model_matching_the_requested_quality(
+    quality, expected_model, tmp_path, monkeypatch
+):
+    """The decisive assertion: v2 must reach the API as Imagine 2, not Imagine 1."""
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    client = MagicMock()
+    img = MagicMock()
+    img.b64_json = base64.b64encode(b"\x89PNG fake").decode()
+    img.url = None
+    client.images.generate = AsyncMock(return_value=MagicMock(data=[img]))
+
+    asyncio.run(agent_mod._generate_and_save(client, "a cube", quality))
+
+    assert client.images.generate.await_args.kwargs["model"] == expected_model
+
+
+def test_unknown_quality_falls_back_to_standard_in_the_low_level_helper(
+    tmp_path, monkeypatch
+):
+    """_generate_and_save is defensive; the TOOLS are what reject bad input."""
+    monkeypatch.setattr(agent_mod, "OUTPUT_DIR", str(tmp_path))
+    client = MagicMock()
+    img = MagicMock()
+    img.b64_json = base64.b64encode(b"\x89PNG fake").decode()
+    img.url = None
+    client.images.generate = AsyncMock(return_value=MagicMock(data=[img]))
+
+    asyncio.run(agent_mod._generate_and_save(client, "a cube", "nonsense"))
+
+    assert client.images.generate.await_args.kwargs["model"] == "grok-imagine-image"
+
+
+def test_edit_rejects_unknown_quality_before_spending_a_vision_call(tmp_path):
+    img = tmp_path / "in.png"
+    img.write_bytes(b"\x89PNG" + b"\x00" * 32)
+    result = asyncio.run(
+        agent_mod.grok_image_edit("brighter", str(img), quality="ultra")
+    )
+    assert result.startswith("Error: unknown quality")
+    for tier in ("standard", "hd", "v2"):
+        assert tier in result
+
+
+def test_compose_rejects_unknown_quality(tmp_path):
+    a = tmp_path / "a.png"
+    b = tmp_path / "b.png"
+    for p in (a, b):
+        p.write_bytes(b"\x89PNG" + b"\x00" * 32)
+    result = asyncio.run(
+        agent_mod.grok_image_compose("blend", [str(a), str(b)], quality="ultra")
+    )
+    assert result.startswith("Error: unknown quality")
+
+
+def test_quality_rejection_happens_before_credential_resolution(tmp_path, monkeypatch):
+    """A typo must not be reported as a credentials problem."""
+    called = {"n": 0}
+
+    def _boom():
+        called["n"] += 1
+        return None
+
+    monkeypatch.setattr(agent_mod, "resolve_xai_credentials", _boom)
+    img = tmp_path / "in.png"
+    img.write_bytes(b"\x89PNG" + b"\x00" * 32)
+
+    result = asyncio.run(
+        agent_mod.grok_image_edit("brighter", str(img), quality="ultra")
+    )
+
+    assert result.startswith("Error: unknown quality")
+    assert called["n"] == 0
