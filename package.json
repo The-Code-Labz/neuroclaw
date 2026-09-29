@@ -40,6 +40,8 @@
     "test:tool-capability": "tsx --test src/system/tool-capability-probe.test.ts",
     "test:dual-model": "tsx --test src/agent/dual-model.test.ts",
     "test:dual-model-db": "tsx --test src/agent/dual-model-db.test.ts",
+    "test:fk-pragma-restore": "tsx --test src/db-fk-pragma-restore.test.ts",
+    "test:run-steps": "tsx --test src/system/run-steps.test.ts",
     "test:escalation": "tsx --test src/agent/escalation-router.test.ts",
     "test:fleet-ctx": "tsx --test src/memory/fleet-ctx-window.test.ts",
     "test:ctx-drift": "tsx --test src/memory/ctx-window-drift.test.ts",

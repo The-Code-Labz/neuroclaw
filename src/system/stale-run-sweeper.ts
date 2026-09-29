@@ -14,6 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { getDetachedTaskLifecycleRuntime } from './detached-task-runtime';
 import { TASK_SWEEP_CONFIG } from '../config/task-sweep-config';
+import { runStepsSweepTick } from './run-steps';
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -277,6 +278,13 @@ export function startStaleRunSweeper(): void {
       logger.warn('stale-run-sweeper: tick failed', { err: String(err) }));
     runDeliveryRetrySweep().catch(err =>
       logger.warn('delivery-retry: sweep failed', { err: String(err) }));
+    // Traces tab Phase A (spec §6.2/§3.2): same tick as the run-heartbeat
+    // sweep, so a `done` run can never be shown with an `incomplete` step
+    // still hanging off it — and the run_steps seq-counter Map is evicted
+    // without trusting any endRun call site.
+    try { runStepsSweepTick(); } catch (err) {
+      logger.warn('run-steps-sweeper: tick failed', { err: String(err) });
+    }
   }, TICK_MS);
   if (typeof timer.unref === 'function') timer.unref();
   logger.info('stale-run-sweeper: started', { tickMs: TICK_MS, staleMs: config.dashboard.runStaleMs });

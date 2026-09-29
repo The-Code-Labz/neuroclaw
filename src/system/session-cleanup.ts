@@ -16,6 +16,7 @@ import { logger } from '../utils/logger';
 import { config } from '../config';
 import { archiveSessionMemories } from '../memory/session-archiver';
 import { getMemoryStore } from '../memory/memory-store';
+import { pruneOldRunSteps } from './run-steps';
 
 /** Sources cleanup is allowed to delete (agent-machinery bloat). Everything
  *  else — dashboard, cli, terminal, voice, discord, room, unknown — is never
@@ -369,9 +370,9 @@ let analyticsCleanupTimer: NodeJS.Timeout | null = null;
  * Unlike session cleanup, this is purely time-based - data older than
  * the retention period is removed regardless of session state.
  */
-export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number; hiveDeleted: number; ttsDeliveriesDeleted: number; audioCacheDeleted: number } {
+export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDeleted: number; hiveDeleted: number; ttsDeliveriesDeleted: number; audioCacheDeleted: number; runStepsDeleted: number } {
   const db = getDb();
-  const result = { analyticsDeleted: 0, spendDeleted: 0, hiveDeleted: 0, ttsDeliveriesDeleted: 0, audioCacheDeleted: 0 };
+  const result = { analyticsDeleted: 0, spendDeleted: 0, hiveDeleted: 0, ttsDeliveriesDeleted: 0, audioCacheDeleted: 0, runStepsDeleted: 0 };
 
   // Each sweep is independent — one failing table must not stop the others.
   try {
@@ -415,7 +416,16 @@ export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDelete
     logger.warn('cleanup: failed to prune audio_cache', { error: err instanceof Error ? err.message : String(err) });
   }
 
-  if (result.analyticsDeleted > 0 || result.spendDeleted > 0 || result.hiveDeleted > 0 || result.ttsDeliveriesDeleted > 0 || result.audioCacheDeleted > 0) {
+  // Traces tab Phase A (spec §7): run_steps is high-volume — prune on this
+  // existing daily pass rather than adding a new cron. pruneOldRunSteps()
+  // already deletes in bounded batches internally.
+  try {
+    result.runStepsDeleted = pruneOldRunSteps();
+  } catch (err) {
+    logger.warn('cleanup: failed to prune run_steps', { error: err instanceof Error ? err.message : String(err) });
+  }
+
+  if (result.analyticsDeleted > 0 || result.spendDeleted > 0 || result.hiveDeleted > 0 || result.ttsDeliveriesDeleted > 0 || result.audioCacheDeleted > 0 || result.runStepsDeleted > 0) {
     logger.info('cleanup: pruned old analytics/spend/hive/tts-ledger data', result);
     try { logAudit('analytics_pruned', 'system', undefined, result); } catch { /* best-effort */ }
   }
