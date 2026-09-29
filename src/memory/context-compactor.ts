@@ -115,7 +115,15 @@ const MODEL_CTX_WINDOWS: Record<string, number> = {
   'kimi':                      262_144,   // catch-all for unlisted kimi-* ids
   'kimi-for-coding':         1_048_576,   // "K2.8 Preview"
   'kimi-for-coding-highspeed': 262_144,   // "K2.7 Code Highspeed"
+  // K3 family. 2026-09-29: Kimi retired the kimi-k2.x ids on /coding in favour
+  // of k3 / k3-256k (verified live against api.kimi.com/coding/v1/models —
+  // limit.context). 'k3-256k' MUST keep its own row: it starts with 'k3', so
+  // without it longest-prefix hands a 256k model the 1M window, which
+  // applyGatewayEnv asserts as CLAUDE_CODE_MAX_CONTEXT_TOKENS with autocompact
+  // DISABLED — a hard upstream 400, not a soft over-compaction. 'k3' is also a
+  // catch-all key below so a future k3-* variant warns instead of inheriting 1M.
   'k3':                      1_048_576,
+  'k3-256k':                   262_144,
   // MiniMax — native-gateway lane (provider='minimax'). M3 advertises "up to 1M
   // with a GUARANTEED MINIMUM of 512K"; we take the guaranteed floor so we can
   // never overshoot a real provider limit (overshooting = a hard upstream 400;
@@ -189,7 +197,7 @@ export interface CtxResolution {
  */
 const CTX_WINDOW_CATCH_ALL_KEYS: ReadonlySet<string> = new Set([
   'grok-4', 'gpt-5', 'gpt-4',
-  'kimi', 'minimax',
+  'kimi', 'k3', 'minimax',
   'llama3', 'mistral', 'mixtral', 'deepseek', 'qwen', 'phi',
   'gemma-3',
 ]);

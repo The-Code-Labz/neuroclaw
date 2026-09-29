@@ -28,7 +28,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveContextWindow } from '../memory/context-compactor';
+import { resolveContextWindow, classifyContextWindow } from '../memory/context-compactor';
 import { applyGatewayEnv } from './claude-cli';
 
 /** The window Claude Code assumes — and enforces — for an id it doesn't know. */
@@ -42,6 +42,7 @@ const GATEWAY_MODELS = [
   'kimi-for-coding-highspeed',
   'kimi-k2.6',
   'k3',
+  'k3-256k',
   'MiniMax-M3',
   'MiniMax-M2.7',
 ];
@@ -75,6 +76,30 @@ test('longest-prefix wins so specific ids override the catch-alls', () => {
   );
   // 'MiniMax-M3' must NOT fall back to the conservative 'minimax' catch-all.
   assert.ok(resolveContextWindow('MiniMax-M3', 0) > resolveContextWindow('MiniMax-M2.7', 0));
+});
+
+// 2026-09-29 rename regression. 'k3-256k' starts with 'k3', so before it had its
+// own row longest-prefix handed a 262,144-token model the 1,048,576 window. That
+// is the OVERSHOOT direction, which applyGatewayEnv turns into a hard upstream
+// 400 (it asserts the number as CLAUDE_CODE_MAX_CONTEXT_TOKENS with autocompact
+// DISABLED, so there is no compaction available to stay under the real wall).
+// It also resolved as kind 'specific', so the drift detector stayed silent —
+// the same way grok-4.7 ran on the grok-4 catch-all for three days.
+test('k3-256k does not inherit the 1M k3 window (overshoot = hard 400)', () => {
+  assert.equal(resolveContextWindow('k3-256k', 0), 262_144);
+  assert.ok(
+    resolveContextWindow('k3-256k', 0) < resolveContextWindow('k3', 0),
+    'k3-256k must resolve BELOW k3 — inheriting the 1M window overshoots a 256k model',
+  );
+  assert.equal(applyGatewayEnv({}, TARGET, 'k3-256k').CLAUDE_CODE_MAX_CONTEXT_TOKENS, '262144');
+});
+
+test('unknown k3-* variants warn as catch-all instead of silently taking 1M', () => {
+  // 'k3' is registered as a family catch-all, so an id extending past it is
+  // reported as WEAK rather than passing as 'specific' with a wrong number.
+  assert.equal(classifyContextWindow('k3-future-variant', 0).kind, 'catch-all');
+  // ...while the exact 'k3' row is the best knowledge we have, not drift.
+  assert.equal(classifyContextWindow('k3', 0).kind, 'specific');
 });
 
 test('applyGatewayEnv declares the true window on the child env', () => {

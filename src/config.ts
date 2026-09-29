@@ -936,7 +936,7 @@ export const config = {
       kimi: {
         baseURL:   process.env.SUBAGENT_KIMI_BASE_URL?.trim()   || 'https://api.kimi.com/coding/v1',
         apiKey:    process.env.KIMI_ANTHROPIC_KEY?.trim()       || '',
-        model:     process.env.SUBAGENT_KIMI_MODEL?.trim()      || 'kimi-for-coding',
+        model:     process.env.SUBAGENT_KIMI_MODEL?.trim()      || 'k3-256k',
         userAgent: process.env.SUBAGENT_KIMI_USER_AGENT?.trim() || 'claude-code/1.0.0',
         // Whether this family may be used for sub-agent routing. Explicit env
         // wins; otherwise defaults to enabled only when a key is present, so a
@@ -1148,7 +1148,13 @@ export const config = {
         kimi: {
           baseURL: process.env.KIMI_ANTHROPIC_BASE_URL?.trim() || 'https://api.moonshot.ai/anthropic',
           apiKey:  process.env.KIMI_ANTHROPIC_KEY?.trim()      || '',
-          model:   process.env.KIMI_ANTHROPIC_MODEL?.trim()    || 'kimi-k2.6',
+          // 2026-09-29: 'kimi-k2.6' is a DEAD id. Kimi's /coding endpoint now
+          // serves only kimi-for-coding, kimi-for-coding-highspeed, k3, k3-256k
+          // — and it does NOT validate the model field: '' and
+          // 'totally-fake-model-9000' both return 200 and echo the id straight
+          // back. So a stale default never errors, it SILENTLY serves whatever
+          // the upstream default is. Defaults here must be a live id.
+          model:   process.env.KIMI_ANTHROPIC_MODEL?.trim()    || 'k3-256k',
         },
         minimax: {
           baseURL: process.env.MINIMAX_ANTHROPIC_BASE_URL?.trim() || '',
@@ -1506,7 +1512,7 @@ export const config = {
     return {
       apiKey:  process.env.KIMI_API_KEY?.trim()      ?? '',
       baseURL: process.env.KIMI_API_BASE_URL?.trim() || 'https://api.kimi.com/coding/v1',
-      model:   process.env.KIMI_API_MODEL?.trim()    || 'kimi-for-coding',
+      model:   process.env.KIMI_API_MODEL?.trim()    || 'k3-256k',
       enabled: !!(process.env.KIMI_API_KEY?.trim()),
     };
   },

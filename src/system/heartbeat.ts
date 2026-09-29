@@ -332,7 +332,13 @@ const PREFERRED_POLLINATIONS = [
   'openai',
 ];
 const HEARTBEAT_CHEAP_POLLINATIONS_FALLBACK = 'openai-fast';
-const PREFERRED_KIMI_API = ['kimi-for-coding'];
+// 2026-09-29: k3-256k first. Heartbeat pings run on a schedule, and
+// 'kimi-for-coding' (K2.8 Preview) defaults to MAX thinking effort — so every
+// liveness ping was billing max-effort reasoning tokens. k3-256k defaults to
+// 'high' and costs about half of k3 (1M) for identical output under 256k.
+// Ordered list: firstAvailable() walks it in order, so this still falls back to
+// kimi-for-coding if k3-256k ever drops out of the catalog.
+const PREFERRED_KIMI_API = ['k3-256k', 'kimi-for-coding'];
 
 function firstAvailable(provider: string, candidates: string[]): string | null {
   try {

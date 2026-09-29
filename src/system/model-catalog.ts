@@ -512,9 +512,25 @@ async function refreshNativeGateway(provider: 'kimi' | 'minimax'): Promise<{ add
     }
     const data = await res.json() as { data?: Array<{ id?: string; model?: string }> };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const modelIds = (data?.data ?? []).map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
+    const rows: any[] = (data?.data ?? []) as any[];
+    const modelIds = rows.map((m: any) => String(m?.id ?? m?.model ?? '')).filter(Boolean).filter(isChatCapable);
     if (modelIds.length === 0) return upsertSeen(provider, fallback, true);
-    return upsertSeen(provider, modelIds, true /* subscription */);
+    // Kimi's /coding listing DECLARES the real window (context_length, mirrored
+    // as limit.context). We were dropping it, so every kimi row landed with
+    // context_window NULL and the compactor fell back to its hand-maintained
+    // static table — the tier that goes stale on a vendor rename (2026-09-29:
+    // kimi-k2.x → k3/k3-256k). Reading the declaration makes the catalog tier
+    // authoritative, so a future rename needs no code edit. Omitted when absent
+    // — never guessed: too HIGH is asserted as CLAUDE_CODE_MAX_CONTEXT_TOKENS
+    // with autocompact off, i.e. a hard 400.
+    const meta: Record<string, ModelMeta> = {};
+    for (const m of rows) {
+      const id = String(m?.id ?? m?.model ?? '');
+      if (!id) continue;
+      const declared = Number(m?.context_length ?? m?.limit?.context ?? NaN);
+      if (Number.isFinite(declared) && declared > 0) meta[id] = { contextWindow: Math.floor(declared) };
+    }
+    return upsertSeen(provider, modelIds, true /* subscription */, {}, meta);
   } catch (err) {
     logger.warn(`model-catalog: ${provider} refresh failed`, { error: (err as Error).message });
     return upsertSeen(provider, fallback, true);
