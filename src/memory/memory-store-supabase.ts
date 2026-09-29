@@ -164,7 +164,7 @@ export const supabaseStore: MemoryStore = {
   },
 
   async listMemoryIndex(opts): Promise<MemoryIndexRow[]> {
-    let q = getSupabase().from('memory_index').select(COLS).order('created_at', { ascending: false }).limit(opts.limit ?? 50);
+    let q = getSupabase().from('memory_index').select(COLS).order('created_at', { ascending: opts.order === 'asc' }).limit(opts.limit ?? 50);
     if (opts.type)      q = q.eq('type', opts.type);
     if (opts.sessionId) q = q.eq('session_id', opts.sessionId);
     const { data, error } = await q;

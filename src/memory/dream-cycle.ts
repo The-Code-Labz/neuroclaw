@@ -31,7 +31,7 @@ import {
 } from './memory-service';
 import { getMemoryStore } from './memory-store';
 import { writeVaultNoteTool } from './memory-tools';
-import { initialSalience, clamp01 } from './memory-scorer';
+import { initialSalience, clamp01, decayClassFor } from './memory-scorer';
 import * as SkillForge from '../system/skill-forge';
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -265,21 +265,59 @@ async function transform(memories: MemoryIndexRow[]): Promise<TransformStats> {
 
 // ── Step 4: semantic dedupe ─────────────────────────────────────────────────
 
-interface DedupStats { merged: number }
+interface DedupStats { merged: number; scanned: number; capped: boolean }
 
-async function dedupe(memories: MemoryIndexRow[]): Promise<DedupStats> {
-  const store = await getMemoryStore();
-  const candidates = memories
-    .map(m => ({ row: m, tokens: tokenize(m.title + ' ' + (m.summary ?? '')) }));
+interface DedupCandidate { row: MemoryIndexRow; tokens: Set<string> }
 
-  const skipSet: string[] = [];  // tracks both dropped IDs and winner IDs (skip guards)
-  let deletedCount = 0;
-  for (let i = 0; i < candidates.length; i++) {
-    const a = candidates[i];
-    if (skipSet.includes(a.row.id)) continue;
-    for (let j = i + 1; j < candidates.length; j++) {
-      const b = candidates[j];
-      if (skipSet.includes(b.row.id)) continue;
+/**
+ * Blocking key for the exact-duplicate pass: normalised title.
+ *
+ * WHY a blocking key exists at all. The pairwise scan below is O(n^2), which is
+ * why the previous implementation had to be fed a hardcoded 1000-row slice.
+ * Measured on the live corpus (2026-09-28, 81,308 rows) that slice spanned
+ * **1.7 days** — dream-cycle alone writes ~370 rows/night — i.e. the nightly
+ * semantic dedupe had a NARROWER reach than the 7-day write-time exact dedupe
+ * it was meant to backstop. Duplicates spread over weeks were never co-resident
+ * in the window, so they were structurally uncatchable. Observed consequence:
+ * "[domain] software development" x42 spanning Jul 8 -> Sep 25, surviving every
+ * nightly run; `memoriesMerged` logged 1 and 12 on the two runs before this fix.
+ *
+ * Grouping by title is O(n), so the exact channel (measured 21.3% of the corpus)
+ * can be swept across a FULL type at once. Rows whose titles have drifted are
+ * still caught, but only within the bounded all-pairs window below — widening
+ * THAT is a separate change (it needs real blocking, e.g. MinHash/LSH).
+ */
+function dedupBlockKey(m: MemoryIndexRow): string {
+  return (m.title ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * The pairwise keep/drop core, unchanged in behaviour and factored out so the
+ * exact-title pass and the near-dupe window pass share one proven implementation.
+ *
+ * `skip` is shared ACROSS passes: a row dropped by the title pass must not be
+ * revisited by the window pass, or the second pass folds rows into an already
+ * deleted winner. It is a Set (was an array with .includes()) because the scan
+ * is now fed whole types rather than 1000 rows — a linear membership test inside
+ * a quadratic loop is what made the old scope cap load-bearing.
+ */
+async function dedupePairs(
+  store:   Awaited<ReturnType<typeof getMemoryStore>>,
+  cands:   DedupCandidate[],
+  budget:  number,
+  skip:    Set<string>,
+  dryRun:  boolean,
+): Promise<number> {
+  if (budget <= 0) return 0;
+  let deleted = 0;
+  for (let i = 0; i < cands.length; i++) {
+    if (deleted >= budget) break;
+    const a = cands[i];
+    if (skip.has(a.row.id)) continue;
+    for (let j = i + 1; j < cands.length; j++) {
+      if (deleted >= budget) break;
+      const b = cands[j];
+      if (skip.has(b.row.id)) continue;
       if (a.row.type !== b.row.type) continue;
       if (jaccard(a.tokens, b.tokens) < 0.65) continue;
       // Keep the row with higher (salience+importance); merge other into it.
@@ -287,31 +325,123 @@ async function dedupe(memories: MemoryIndexRow[]): Promise<DedupStats> {
       const bScore = (b.row.salience ?? 0) + (b.row.importance ?? 0);
       const keep = aScore >= bScore ? a : b;
       const drop = keep === a ? b : a;
-      const newSalience = clamp01((keep.row.salience ?? 0) + 0.05);
-      await store.updateMemory(keep.row.id, { salience: newSalience });
-      await store.deleteMemory(drop.row.id);
-      skipSet.push(drop.row.id);
-      deletedCount++;
-      // Also protect the winner so it cannot be selected as `drop` in a later pair.
-      if (!skipSet.includes(keep.row.id)) skipSet.push(keep.row.id);
+
+      if (!dryRun) {
+        // Salience bump ONLY for types that still decay. For decay-EXEMPT types
+        // (procedural/preference/user_model — 47.8% of the live corpus, and
+        // `procedural` alone is 42.2%) nothing ever erodes the bump, so a
+        // recurring merge target ratchets monotonically to 1.0 and can never
+        // come back down. That is the same shape as a previously-fixed defect
+        // where retrieval re-animated rows into immortality; widening this
+        // scan's reach would have amplified it by ~50x, so the guard ships
+        // WITH the widening rather than after it. Re-derivation is still
+        // recorded — as the surviving row plus the merge count in telemetry —
+        // just not as an unopposed monotonic channel on undecaying rows.
+        if (decayClassFor(keep.row.type) !== 'exempt') {
+          await store.updateMemory(keep.row.id, { salience: clamp01((keep.row.salience ?? 0) + 0.05) });
+        }
+        await store.deleteMemory(drop.row.id);
+      }
+
+      skip.add(drop.row.id);
+      skip.add(keep.row.id);   // protect the winner from being dropped in a later pair
+      deleted++;
       // If the OUTER row (a) was the one dropped, stop comparing it against later
       // rows — it no longer exists. Continuing would fold subsequent rows into a
       // deleted winner (lost salience) or inflate the merge count via no-op deletes.
       if (drop === a) break;
     }
   }
-  return { merged: deletedCount };
+  return deleted;
+}
+
+const toCandidates = (rows: MemoryIndexRow[]): DedupCandidate[] =>
+  rows.map(m => ({ row: m, tokens: tokenize(m.title + ' ' + (m.summary ?? '')) }));
+
+/**
+ * Sweeps each memory type independently: an exact-title pass across the whole
+ * type, then the historical all-pairs near-dupe pass over the newest
+ * `pairWindow` rows of that type.
+ *
+ * Fetching per TYPE (rather than newest-N across all types) is what lets the
+ * scan reach back through a type's real history: the old global slice was
+ * dominated by whichever type wrote most that day.
+ *
+ * `maxMerges` bounds DELETIONS, not work. With ~16.8k exact duplicates present
+ * when this landed, an uncapped first run would delete them all in one night;
+ * the cap makes it converge over several observable nights instead.
+ */
+async function dedupe(): Promise<DedupStats> {
+  const cfg = config.dream.dedup;
+  if (!cfg.enabled) return { merged: 0, scanned: 0, capped: false };
+
+  const store = await getMemoryStore();
+  const skip = new Set<string>();
+  let merged = 0, scanned = 0, capped = false;
+
+  let types: Array<{ type: string; n: number }>;
+  try {
+    types = await store.countByType();
+  } catch (err) {
+    logger.warn('dream: dedupe countByType failed — skipping step', { error: (err as Error).message });
+    return { merged: 0, scanned: 0, capped: false };
+  }
+
+  for (const { type } of types) {
+    if (merged >= cfg.maxMerges) { capped = true; break; }
+    let rows: MemoryIndexRow[];
+    try {
+      rows = await store.listMemoryIndex({ type, limit: cfg.scanLimit });
+    } catch (err) {
+      logger.warn('dream: dedupe fetch failed for type — skipping', { type, error: (err as Error).message });
+      continue;
+    }
+    if (rows.length < 2) continue;
+    scanned += rows.length;
+
+    // Pass 1 — exact title blocks, across the whole fetched type.
+    const blocks = new Map<string, MemoryIndexRow[]>();
+    for (const m of rows) {
+      const k = dedupBlockKey(m);
+      if (!k) continue;                     // untitled rows have no usable block
+      const arr = blocks.get(k) ?? [];
+      arr.push(m);
+      blocks.set(k, arr);
+    }
+    for (const group of blocks.values()) {
+      if (group.length < 2) continue;       // singleton block — nothing to compare
+      if (merged >= cfg.maxMerges) { capped = true; break; }
+      merged += await dedupePairs(store, toCandidates(group), cfg.maxMerges - merged, skip, cfg.dryRun);
+    }
+
+    // Pass 2 — near-dupes (drifted titles) over the newest slice only. This is
+    // the quadratic pass, so its window stays bounded independently of the
+    // exact-title scan above.
+    if (merged < cfg.maxMerges) {
+      const window = toCandidates(rows.slice(0, Math.max(0, cfg.pairWindow)));
+      merged += await dedupePairs(store, window, cfg.maxMerges - merged, skip, cfg.dryRun);
+    }
+  }
+
+  if (merged >= cfg.maxMerges) capped = true;
+  if (cfg.dryRun && merged > 0) {
+    logger.warn('dream: dedupe DRY RUN — no rows deleted', { wouldMerge: merged, scanned, capped });
+  }
+  return { merged, scanned, capped };
 }
 
 // ── Step 5: prune ───────────────────────────────────────────────────────────
 
-interface PruneStats { pruned: number }
+interface PruneStats { pruned: number; scanned: number; capped: boolean }
 
 async function prune(): Promise<PruneStats> {
   // Conservative: only delete rows that are
   //   (a) low importance (< 0.4)
   //   (b) low salience (< 0.2)
   //   (c) stale: created > 7d ago, last_accessed null or > 7d ago
+  const cfg = config.dream.prune;
+  if (!cfg.enabled) return { pruned: 0, scanned: 0, capped: false };
+
   const store = await getMemoryStore();
   const cutoffMs = Date.now() - 7 * 24 * 3_600_000;
   const isStale = (ts: string | null): boolean => {
@@ -319,18 +449,39 @@ async function prune(): Promise<PruneStats> {
     const t = Date.parse(ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z');
     return Number.isFinite(t) ? t < cutoffMs : true;
   };
-  const rows = await store.listMemoryIndex({ limit: 10000 });
-  let pruned = 0;
+
+  // order:'asc' — OLDEST first. This step selects for AGE, so fetching
+  // newest-first (the previous behaviour, and still the store default) handed it
+  // precisely the rows least likely to qualify. Measured 2026-09-28: the newest
+  // 10,000 rows spanned 2026-09-21 -> 2026-09-29, i.e. 7.77 days against a 7-day
+  // staleness cutoff, so only a ~0.77-day sliver of the fetch was even ELIGIBLE
+  // before the importance/salience/last_accessed filters ran. `memoriesPruned:0`
+  // on every observed run. It also degraded over time: as write volume rises the
+  // newest-N window covers less wall-clock, so the step drifted further from
+  // ever firing. Oldest-first makes the fetch and the predicate agree.
+  let rows: MemoryIndexRow[];
+  try {
+    rows = await store.listMemoryIndex({ limit: cfg.scanLimit, order: 'asc' });
+  } catch (err) {
+    logger.warn('dream: prune fetch failed — skipping step', { error: (err as Error).message });
+    return { pruned: 0, scanned: 0, capped: false };
+  }
+
+  let pruned = 0, capped = false;
   for (const m of rows) {
+    if (pruned >= cfg.maxPrunes) { capped = true; break; }
     if ((m.importance ?? 0) < 0.4
         && (m.salience ?? 0) < 0.2
         && isStale(m.created_at)
         && isStale(m.last_accessed)) {
-      await store.deleteMemory(m.id);
+      if (!cfg.dryRun) await store.deleteMemory(m.id);
       pruned++;
     }
   }
-  return { pruned };
+  if (cfg.dryRun && pruned > 0) {
+    logger.warn('dream: prune DRY RUN — no rows deleted', { wouldPrune: pruned, scanned: rows.length, capped });
+  }
+  return { pruned, scanned: rows.length, capped };
 }
 
 // ── Step 6: next-day plan ───────────────────────────────────────────────────
@@ -537,8 +688,10 @@ export async function runDreamCycle(): Promise<DreamCycleResult> {
     if (trans.promoted > 0) try { logHive('memories_promoted', `dream: ${trans.promoted} memories promoted (episodic → semantic/procedural)`, undefined, trans); } catch { /* best-effort */ }
 
     // ── Step 4: dedupe ─────────────────────────────────────────────
-    const refreshedAfterTransform = await listMemoryIndex({ limit: 1000 });
-    const dedup = await dedupe(refreshedAfterTransform);
+    // Fetches per-type internally; it must NOT be handed the same newest-N
+    // slice transform() uses, because that slice is exactly the 1.7-day window
+    // that made this step unable to see cross-week duplicates.
+    const dedup = await dedupe();
     result.output.memoriesMerged = dedup.merged;
     if (dedup.merged > 0) try { logHive('memories_merged', `dream: ${dedup.merged} duplicate memories merged (semantic Jaccard)`, undefined, dedup); } catch { /* best-effort */ }
 

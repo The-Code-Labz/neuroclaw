@@ -168,7 +168,7 @@ export async function listEmbeddedMemoryIndex(opts: { limit?: number } = {}): Pr
   return (await getMemoryStore()).listEmbeddedMemoryIndex({ limit: opts.limit ?? 400 });
 }
 
-export async function listMemoryIndex(opts: { limit?: number; type?: string; sessionId?: string } = {}): Promise<MemoryIndexRow[]> {
+export async function listMemoryIndex(opts: { limit?: number; type?: string; sessionId?: string; order?: 'asc' | 'desc' } = {}): Promise<MemoryIndexRow[]> {
   return (await getMemoryStore()).listMemoryIndex(opts);
 }
 

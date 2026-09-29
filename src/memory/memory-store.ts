@@ -25,7 +25,10 @@ export interface MemoryStore {
   getMemoryIndexById(id: string): Promise<MemoryIndexRow | null>;
   searchMemoryIndex(query: string, limit: number): Promise<MemoryIndexRow[]>;          // lexical / FTS
   listEmbeddedMemoryIndex(opts: { limit: number }): Promise<EmbeddedMemoryRow[]>;       // candidate set for cosine
-  listMemoryIndex(opts: { limit?: number; type?: string; sessionId?: string }): Promise<MemoryIndexRow[]>;
+  // order: 'desc' (default) = newest first. 'asc' = OLDEST first — required by
+  // any consumer that filters for age (prune), which otherwise fetches the
+  // newest N rows and then asks which of them are old. See dream-cycle prune().
+  listMemoryIndex(opts: { limit?: number; type?: string; sessionId?: string; order?: 'asc' | 'desc' }): Promise<MemoryIndexRow[]>;
   matchByVector(queryVector: number[], limit: number): Promise<Array<MemoryIndexRow & { similarity: number }>>; // vector recall (raw cosine ≥0.30)
 
   // ── dashboard / dedup helpers (replace raw memory_index SQL elsewhere) ──────

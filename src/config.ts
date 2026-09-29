@@ -134,6 +134,33 @@ export const config = {
       runTime:       process.env.DREAM_RUN_TIME?.trim() || '03:00',
       lookbackHours: parseInt(process.env.DREAM_LOOKBACK_HOURS ?? '24', 10),
       model:         process.env.DREAM_MODEL?.trim() || undefined,
+
+      // ── Consolidation scope (see dream-cycle.ts steps 4/5) ────────────────
+      // Both dedupe and prune DELETE rows, so every knob here is a bound on
+      // destruction, not just on work. Measured on the live corpus 2026-09-28
+      // (81,308 rows, 2026-05-01 -> 2026-09-29): the previous hardcoded scopes
+      // made both steps structurally unable to fire (dedupe saw a 1.7-DAY
+      // window; prune fetched the NEWEST 10k then filtered for >7d old). The
+      // per-run caps exist so repairing that scope converges over several
+      // nights instead of deleting ~17k rows on the first one.
+      dedup: {
+        enabled:    process.env.DREAM_DEDUP_ENABLED !== 'false',
+        // Rows fetched PER TYPE. Was an implicit 1000 across all types.
+        scanLimit:  parseInt(process.env.DREAM_DEDUP_SCAN_LIMIT ?? '20000', 10),
+        // All-pairs near-dupe window (O(n^2)) — kept at the historical 1000 so
+        // widening the exact-title pass does not also widen a quadratic scan.
+        pairWindow: parseInt(process.env.DREAM_DEDUP_PAIR_WINDOW ?? '1000', 10),
+        maxMerges:  parseInt(process.env.DREAM_DEDUP_MAX_MERGES ?? '500', 10),
+        // Report what WOULD be merged without deleting. Use for the first run
+        // after a scope change, before trusting the caps.
+        dryRun:     process.env.DREAM_DEDUP_DRY_RUN === 'true',
+      },
+      prune: {
+        enabled:   process.env.DREAM_PRUNE_ENABLED !== 'false',
+        scanLimit: parseInt(process.env.DREAM_PRUNE_SCAN_LIMIT ?? '10000', 10),
+        maxPrunes: parseInt(process.env.DREAM_PRUNE_MAX ?? '500', 10),
+        dryRun:    process.env.DREAM_PRUNE_DRY_RUN === 'true',
+      },
     };
   },
   get background() {

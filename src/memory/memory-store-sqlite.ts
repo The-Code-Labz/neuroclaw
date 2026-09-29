@@ -148,10 +148,14 @@ export const sqliteStore: MemoryStore = {
     if (opts.type)      { where.push('type = ?');       args.push(opts.type); }
     if (opts.sessionId) { where.push('session_id = ?'); args.push(opts.sessionId); }
     args.push(limit);
+    // Literal, not a bound param: SQLite cannot parameterise a sort direction.
+    // The value is narrowed to one of two constants here, never interpolated
+    // from caller input.
+    const dir = opts.order === 'asc' ? 'ASC' : 'DESC';
     return getDb().prepare(`
       SELECT * FROM memory_index
       ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
-      ORDER BY created_at DESC
+      ORDER BY created_at ${dir}
       LIMIT ?
     `).all(...args) as MemoryIndexRow[];
   },
