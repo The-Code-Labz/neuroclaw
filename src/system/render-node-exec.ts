@@ -22,6 +22,14 @@
 //     remote disk only for the lifetime of one command, on our own trusted node.
 //   • Local temp env file is deleted right after upload; values live in JS only
 //     inside the withSecrets callback.
+//   • The remote command's own stdout/stderr IS still handed back to the
+//     caller (that's the tool's whole point). If the command echoes an
+//     injected value back — deliberately or by accident (env dump, crash
+//     trace) — it is scrubbed with the same literal-value scrubOutput()
+//     bash_run/run_skill_script use, applied to stdout/stderr/error inside
+//     this file's withSecrets closures, before RemoteExecResult is returned.
+//     Injected values are never assumed to "not reach the agent" merely
+//     because they were placed in a shredded remote file.
 //
 // This is the P2 "true first domino" from the OpenMontage Phase 1 spec: until a
 // remote process can authenticate to our providers, no pipeline tool can run.
@@ -31,6 +39,7 @@ import { promises as fsp } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { agentStore, broker } from '../broker';
+import { scrubOutput } from '../broker/scrubber';
 import { sshRunCommand, sshUpload } from './ssh-connect';
 import { runDetachedOnRenderNode, type DetachedRunResult } from './render-node-detached';
 import { logger } from '../utils/logger';
@@ -110,6 +119,31 @@ function sq(s: string): string {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
+/**
+ * Defense-in-depth: the remote command's own stdout/stderr/error IS returned
+ * to the caller (that's the tool's whole point) — unlike the SSH machine
+ * credential, injected provider secrets are never assumed to be unreachable
+ * just because they only ever touched a shredded remote file. If the command
+ * echoes one back (accidental `env`, a crash trace, a deliberate probe),
+ * scrub it with the same literal-value scrubOutput() bash_run (broker/index.ts)
+ * and run_skill_script (skill-runner.ts) use, before RemoteExecResult /
+ * DetachedRunResult ever leaves the withSecrets closure. Exported for direct
+ * unit testing — do not inline this logic separately at each call site again.
+ */
+export function scrubRemoteSecretLeak<T extends { stdout: string; stderr: string; error?: string }>(
+  result: T, resolvedSecrets: Record<string, string>, machine: string,
+): T {
+  const so = scrubOutput(result.stdout, resolvedSecrets);
+  const se = scrubOutput(result.stderr, resolvedSecrets);
+  const errScrub = result.error ? scrubOutput(result.error, resolvedSecrets) : undefined;
+  if (so.triggered || se.triggered || errScrub?.triggered) {
+    logger.warn('render-node-exec: secret value leaked into remote output, scrubbed', {
+      machine, secretCount: Object.keys(resolvedSecrets).length,
+    });
+  }
+  return { ...result, stdout: so.scrubbed, stderr: se.scrubbed, error: errScrub?.scrubbed ?? result.error };
+}
+
 function ssh(command: string, opts: RemoteExecOpts, timeoutMs: number) {
   return sshRunCommand({
     machineRef: MACHINE(), command,
@@ -165,7 +199,8 @@ async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<Rem
         () => broker.withSecrets(secretNames, async (env) => {
           const envVars: Record<string, string> = {};
           for (const n of secretNames) envVars[n] = env[n] ?? '';
-          return runDetached(envVars);
+          const out = await runDetached(envVars);
+          return scrubRemoteSecretLeak(out, env, machine);
         }),
       );
     }
@@ -233,14 +268,19 @@ async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<Rem
         logger.info('render-node-exec: remote command complete', {
           machine, ok: r.ok, exitCode: r.exitCode, secrets: secretNames.length,
         });
+        const scrubbed = scrubRemoteSecretLeak(
+          { stdout: r.stdout, stderr: r.stderr, error: r.ok ? undefined : (r.error || r.stderr || 'command failed') },
+          env, machine,
+        );
         return {
-          ok: r.ok, machine, exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr,
-          error: r.ok ? undefined : (r.error || r.stderr || 'command failed'), injectedSecrets: secretNames,
+          ok: r.ok, machine, exitCode: r.exitCode, stdout: scrubbed.stdout, stderr: scrubbed.stderr,
+          error: scrubbed.error, injectedSecrets: secretNames,
         };
       } catch (err) {
         await fsp.rm(localEnv, { force: true }).catch(() => undefined);
         await ssh(`rm -rf ${sq(remoteDir)}`, opts, 20_000).catch(() => undefined);
-        return { ok: false, machine, exitCode: null, stdout: '', stderr: '', error: (err as Error).message, injectedSecrets: secretNames };
+        const msg = scrubOutput((err as Error).message, env).scrubbed;
+        return { ok: false, machine, exitCode: null, stdout: '', stderr: '', error: msg, injectedSecrets: secretNames };
       }
     }),
   );
