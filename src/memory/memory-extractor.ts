@@ -246,6 +246,7 @@ export function classifyTruncation(meta: Record<string, unknown>): string {
   if (finish == null)        return 'no_finish_reason';
   return `finish_${String(finish)}`;
 }
+
 /**
  * Causes worth RETRYING: the provider aborted before producing anything.
  *
@@ -468,36 +469,98 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     }
   }
 
-  // Drop relationships whose subject/object aren't in the extracted entity
-  // list — keeps the graph well-formed. The 6-relationship cap matches the
-  // prompt and keeps any single memory from blowing up the relationship table.
-  const entityNameSet = new Set(entities.map(e => e.name.toLowerCase()));
+  // REPAIR, don't discard. This used to hard-drop any relationship whose
+  // subject/object wasn't verbatim in `entities`. Measured against production
+  // traffic 2026-09-25: ~16% of extractions lost at least one edge that way,
+  // 69 edges in a single boot window, including obviously-good ones like
+  // "Lala Satalin Deviluke -handles-> 3D modeling". The model names a real
+  // thing and merely forgets to also list it under `entities` — the knowledge
+  // is sound, the bookkeeping isn't, so throwing the edge away is the wrong
+  // trade. Prompt tightening helped but did not close it (models keep doing
+  // this), so repair at parse time instead:
+  //   1. exact match           -> use as-is
+  //   2. near-miss variant     -> resolve to the entity it meant, so we don't
+  //                               fragment the graph into "Piper"/"Piper TTS"
+  //   3. genuinely missing     -> promote it to an entity (capped)
+  //   4. unrepairable          -> drop, and say so
+  // Model is asked for <=8 entities and <=6 relationships, so the true worst
+  // case is 8 + (6 x 2 novel endpoints) = 20. 16 covers every real case
+  // measured (the widest, an 8-entity team roster, needed 14) while still
+  // bounding how many nodes one memory can add. At 12 it clipped 2 good edges.
+  const MAX_ENTITIES = 16;
+
+  // Strip articles/punctuation so "the NeuroClaw system" can find "NeuroClaw system".
+  const normEntity = (s: string) =>
+    s.toLowerCase().replace(/^(?:the|a|an)\s+/, '').replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+
+  const entityIndex = new Map<string, string>();   // any spelling -> canonical name
+  for (const e of entities) {
+    entityIndex.set(e.name.toLowerCase(), e.name);
+    const n = normEntity(e.name);
+    if (n) entityIndex.set(n, e.name);
+  }
+
+  const repaired: string[] = [];    // resolved to an existing entity
+  const promoted: string[] = [];    // added as a new entity
+  const unrepairable: string[] = [];
+
+  /** Canonical entity name for a relationship endpoint, or null if hopeless. */
+  const resolveEndpoint = (raw: string): string | null => {
+    const hit = entityIndex.get(raw.toLowerCase());
+    if (hit) return hit;
+    const norm = normEntity(raw);
+    if (!norm) return null;
+    const aliased = entityIndex.get(norm);
+    if (aliased) { repaired.push(`${raw} -> ${aliased}`); entityIndex.set(raw.toLowerCase(), aliased); return aliased; }
+    // Near-miss: one name fully contains the other at a word boundary
+    // ("Piper TTS" vs "Piper"). Min length 3 so stopword-ish fragments
+    // ("ai", "3d") can't collapse two genuinely distinct entities together.
+    if (norm.length >= 3) {
+      for (const e of entities) {
+        const en = normEntity(e.name);
+        if (en.length < 3) continue;
+        if (norm.startsWith(en + ' ') || norm.endsWith(' ' + en)
+         || en.startsWith(norm + ' ') || en.endsWith(' ' + norm)) {
+          repaired.push(`${raw} -> ${e.name}`);
+          entityIndex.set(raw.toLowerCase(), e.name);
+          return e.name;
+        }
+      }
+    }
+    if (entities.length >= MAX_ENTITIES) { unrepairable.push(raw); return null; }
+    entities.push({ name: raw });          // the model treated it as an entity; so do we
+    entityIndex.set(raw.toLowerCase(), raw);
+    entityIndex.set(norm, raw);
+    promoted.push(raw);
+    return raw;
+  };
+
+  // The 6-relationship cap matches the prompt and keeps any single memory from
+  // blowing up the relationship table.
   const relationships: ExtractedRelationship[] = [];
-  const orphaned: string[] = [];   // dropped for referencing a non-listed entity
+  const dropped: string[] = [];
   if (Array.isArray(parsed.relationships)) {
     for (const r of parsed.relationships.slice(0, 6)) {
-      const subject = String(r?.subject ?? '').trim().slice(0, 80);
-      const verb    = String(r?.verb    ?? '').trim().toLowerCase().replace(/\s+/g, '_').slice(0, 40);
-      const object  = String(r?.object  ?? '').trim().slice(0, 80);
-      if (!subject || !verb || !object) continue;
-      if (!entityNameSet.has(subject.toLowerCase()) || !entityNameSet.has(object.toLowerCase())) {
-        orphaned.push(`${subject} -${verb}-> ${object}`);
-        continue;
-      }
+      const rawSubject = String(r?.subject ?? '').trim().slice(0, 80);
+      const verb       = String(r?.verb    ?? '').trim().toLowerCase().replace(/\s+/g, '_').slice(0, 40);
+      const rawObject  = String(r?.object  ?? '').trim().slice(0, 80);
+      if (!rawSubject || !verb || !rawObject) continue;
+      const subject = resolveEndpoint(rawSubject);
+      const object  = resolveEndpoint(rawObject);
+      if (!subject || !object) { dropped.push(`${rawSubject} -${verb}-> ${rawObject}`); continue; }
+      if (subject.toLowerCase() === object.toLowerCase()) continue;   // self-loop after aliasing
       relationships.push({ subject, verb, object, confidence: clamp01(typeof r?.confidence === 'number' ? r.confidence : 0.7) });
     }
   }
-  // Orphan drops used to be completely silent. Measured 2026-09-25 at ~70-75%
-  // of all emitted relationships across both gemini-3.5-flash and gemma-3-4b —
-  // i.e. most knowledge-graph edges we pay to generate were being thrown away
-  // with no signal. The prompt now spells out the verbatim-match rule with a
-  // worked counter-example; this log is how we tell whether that worked.
-  if (orphaned.length > 0) {
-    logger.warn('memory-extractor: dropped orphaned relationships (subject/object not in entities list)', {
-      dropped:   orphaned.length,
+  // Telemetry is how we found this in the first place — these drops were
+  // completely silent before. Keep it: `dropped` should now be ~always 0, and
+  // a non-zero trend means the repair itself has regressed.
+  if (repaired.length || promoted.length || dropped.length) {
+    logger.info('memory-extractor: relationship endpoint repair', {
       kept:      relationships.length,
-      entities:  entities.map(e => e.name),
-      orphaned:  orphaned.slice(0, 6),
+      repaired:  repaired.slice(0, 6),
+      promoted:  promoted.slice(0, 6),
+      dropped:   dropped.slice(0, 6),
       agent_id:  input.agent_id ?? undefined,
     });
   }

@@ -31,6 +31,83 @@ export async function isDuplicateMemory(memory: ExtractedMemory, agentId: string
   return !!dup;
 }
 
+// ── Write-rate caps ──────────────────────────────────────────────────────────
+// config.memory.perSessionMax / perHourMax were declared but had ZERO consumers
+// anywhere in src/ (grep-verified 2026-09-27), so the auto-extractor ran
+// completely unthrottled. Measured on the live store the same day: 80,616 rows
+// total, 1,500 written in 24h, 422 in the last hour — against a declared
+// perHourMax of 200, i.e. 2.1x over a cap that was never enforced. That growth
+// rate is the bloat; these two checks are what stop it.
+//
+// The check runs BEFORE extract() on purpose: extraction is an LLM call, so
+// refusing early saves the spend as well as the row.
+//
+// Scope note: perHourMax is checked against the STORE (authoritative, correct
+// across processes); perSessionMax uses an in-process counter, which is exact
+// because a session is handled by one process.
+
+const _sessionWrites = new Map<string, { n: number; ts: number }>();
+const SESSION_WRITE_TTL_MS = 6 * 3600_000;
+
+/** Cached store stats — the budget check runs per ingest, the store does not
+ *  need to be asked that often. Short TTL so a cap releases promptly. */
+let _statsCache: { lastHour: number; ts: number } | null = null;
+const STATS_TTL_MS = 30_000;
+
+function _pruneSessionWrites(): void {
+  const cutoff = Date.now() - SESSION_WRITE_TTL_MS;
+  for (const [k, v] of _sessionWrites) if (v.ts < cutoff) _sessionWrites.delete(k);
+}
+
+/** Record a successful write against the session budget.
+ *  Exported because the other automated writers (session-archiver, user-profiler)
+ *  call indexMemory() directly instead of going through ingestExchange(). If they
+ *  did not report their writes, the in-process session counter would under-count
+ *  and the per-session cap would read as permanently unspent for them. */
+export function recordMemoryWrite(sessionId: string | null | undefined): void {
+  if (!sessionId) return;
+  const e = _sessionWrites.get(sessionId);
+  if (e) { e.n++; e.ts = Date.now(); }
+  else _sessionWrites.set(sessionId, { n: 1, ts: Date.now() });
+  if (_statsCache) _statsCache.lastHour++;   // keep the cache honest between refreshes
+}
+
+/**
+ * Is there budget left to extract and store another memory?
+ *
+ * Fails OPEN on a stats outage — a throttle must never become an outage. A
+ * refusal is logged at info (not warn): being at the cap is the system working.
+ */
+export async function checkMemoryWriteBudget(
+  sessionId: string | null | undefined,
+): Promise<{ allowed: boolean; reason?: string; observed?: number; cap?: number }> {
+  const cfg = config.memory;
+
+  if (cfg.perSessionMax > 0 && sessionId) {
+    _pruneSessionWrites();
+    const n = _sessionWrites.get(sessionId)?.n ?? 0;
+    if (n >= cfg.perSessionMax) {
+      return { allowed: false, reason: 'per_session_cap', observed: n, cap: cfg.perSessionMax };
+    }
+  }
+
+  if (cfg.perHourMax > 0) {
+    try {
+      if (!_statsCache || Date.now() - _statsCache.ts > STATS_TTL_MS) {
+        const stats = await (await getMemoryStore()).getStats();
+        _statsCache = { lastHour: stats.lastHour, ts: Date.now() };
+      }
+      if (_statsCache.lastHour >= cfg.perHourMax) {
+        return { allowed: false, reason: 'per_hour_cap', observed: _statsCache.lastHour, cap: cfg.perHourMax };
+      }
+    } catch {
+      // Stats unavailable — do NOT block writes on a stats read failure.
+    }
+  }
+
+  return { allowed: true };
+}
+
 // ── Public entry: ingest a chat exchange ─────────────────────────────────────
 
 export interface IngestExchange {
@@ -54,6 +131,21 @@ export interface IngestResult {
  * `ingestExchangeAsync()` wrapper kicks it off as fire-and-forget.
  */
 export async function ingestExchange(input: IngestExchange): Promise<IngestResult> {
+  // Budget first — before the extractor's LLM call, so being over the cap
+  // costs nothing rather than paying for a memory we then refuse to store.
+  const budget = await checkMemoryWriteBudget(input.session_id);
+  if (!budget.allowed) {
+    logger.info('memory-pipeline: write budget exhausted — skipping extraction', {
+      reason: budget.reason, observed: budget.observed, cap: budget.cap,
+      agentId: input.agent_id ?? null, sessionId: input.session_id ?? null,
+    });
+    try {
+      logHive('memory_skipped', `memory-pipeline: ${budget.reason} (${budget.observed}/${budget.cap})`,
+        input.agent_id ?? undefined, { reason: budget.reason, observed: budget.observed, cap: budget.cap });
+    } catch { /* best-effort */ }
+    return { ok: false, reason: budget.reason };
+  }
+
   let extracted: ExtractedMemory | null = null;
   try {
     extracted = await extract(input);
@@ -94,6 +186,7 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
     return { ok: false, reason: queued ? 'index_error_queued' : 'index_error' };
   }
 
+  recordMemoryWrite(input.session_id);
   try { logHive('memory_extracted', `memory-pipeline: ${extracted.type}: ${extracted.title}`, input.agent_id ?? undefined, { memory_id: row.id, importance: extracted.importance }); } catch { /* best-effort */ }
   return { ok: true, memory_id: row.id };
 }
