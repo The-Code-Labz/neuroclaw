@@ -126,11 +126,24 @@ test('a title match outranks a body-only match at equal coverage', () => {
   assert.ok(inTitle > inBody, `title(${inTitle}) should outrank body(${inBody})`);
 });
 
-test('stemmed query terms still match', () => {
+test('stemmed query terms still match — and converge FULLY', () => {
   // FTS5 and Postgres websearch both stem; a raw token compare would score
   // these 0 and the floor would hide the miss.
+  //
+  // `> FLOOR` ALONE IS TOO WEAK. It only requires that SOME term converged:
+  // a half-fixed stemmer (one rule right, one wrong) converges 1 of these 2
+  // terms, scores 0.5, clears 0.35, and passes green. Measured: that is
+  // exactly what an incomplete revert produces. So assert the SETS converge —
+  // both sides must land on identical stems, and the failure names them.
+  const qs = [...lexTokens('running caches')].sort();
+  const rs = [...lexTokens('run cache')].sort();
+  assert.deepEqual(qs, rs, `stems did not converge: query=[${qs}] row=[${rs}]`);
+
   const r = lexicalRelevanceFor(lexTokens('running caches'), row('run cache', 'how to run the cache'));
   assert.ok(r > LEXICAL_MATCH_FLOOR, `stemmed match should beat the floor, got ${r}`);
+  // Both terms are in the TITLE, so full convergence means full coverage on
+  // both terms of the blend. Anything less means a stem silently missed.
+  assert.equal(r, 1, `full title convergence should score 1, got ${r}`);
 });
 
 test('stopwords do not depress coverage', () => {
