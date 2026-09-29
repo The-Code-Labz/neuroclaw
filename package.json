@@ -32,7 +32,7 @@
     "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
     "test:prompt-tools": "tsx --test src/agent/prompt-tool-names.test.ts",
     "test:gateway-ctx": "tsx --test src/providers/gateway-ctx-window.test.ts",
-    "test:discord-pacing": "tsx --test src/integrations/discord-stream-pacing.test.ts",
+    "test:discord-pacing": "tsx --test src/integrations/discord-stream-pacing.test.ts src/integrations/discord-activity-log.test.ts",
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",

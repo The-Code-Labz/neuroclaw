@@ -54,7 +54,11 @@ import { persistUpload } from '../system/session-uploads';
 import { listSkills } from '../skills/skill-loader';
 import { agentBus, type AgentEvent } from '../system/event-bus';
 import { startPlaceholderMonitor } from '../system/discord-placeholder-monitor';
-import { flushGapMs, shouldPaintProgress, progressLabel } from './discord-stream-pacing';
+import {
+  flushGapMs, shouldPaintProgress, progressLabel,
+  activityStart, activityDone, renderActivity, prettyToolName,
+  type ActivityEntry, type ActivityEvent,
+} from './discord-stream-pacing';
 
 const RELOAD_INTERVAL_SEC = 30;
 
@@ -585,7 +589,7 @@ async function streamChatResponse(
   // lets liveEditLoop replace a frozen ▌ with what the agent is actually doing
   // during the pre-first-token window (spawn + prefill + tool calls), which on
   // a tool-heavy turn can be tens of seconds of apparent hang.
-  onActivity?: (tool: string) => void,
+  onActivity?: (ev: ActivityEvent) => void,
 ): Promise<ChatStreamResult> {
   const url = `http://127.0.0.1:${config.dashboard.port}/api/chat`;
   const controller = new AbortController();
@@ -658,7 +662,7 @@ async function streamChatResponse(
         buf = buf.slice(nl + 2);
         const dataLine = event.split('\n').find(l => l.startsWith('data: '));
         if (!dataLine) continue;
-        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string; filename?: string; mime?: string; size?: number; tool?: string };
+        let evt: { type?: string; content?: string; message?: string; error?: string; sessionId?: string; runId?: string; url?: string; alt?: string; caption?: string; filename?: string; mime?: string; size?: number; tool?: string; agentName?: string };
         try {
           evt = JSON.parse(dataLine.slice(6));
         } catch {
@@ -677,7 +681,20 @@ async function streamChatResponse(
         } else if (evt.type === 'tool_start' && typeof evt.tool === 'string') {
           // Liveness only — never affects assembled output or the return value.
           // Wrapped so a throwing consumer can't kill the stream read loop.
-          try { onActivity?.(evt.tool); } catch { /* best-effort */ }
+          try { onActivity?.({ phase: 'start', kind: 'tool', label: prettyToolName(evt.tool) }); } catch { /* best-effort */ }
+        } else if (evt.type === 'tool_done' && typeof evt.tool === 'string') {
+          // The completion edge. routes.ts has always emitted this (from
+          // mcp_call_done) and the dashboard has always consumed it; Discord
+          // dropped it, which is why a tool could only ever appear as running.
+          try { onActivity?.({ phase: 'done', kind: 'tool', label: prettyToolName(evt.tool) }); } catch { /* best-effort */ }
+        } else if (evt.type === 'step_start' && typeof evt.agentName === 'string') {
+          // Orchestrator decomposition — a genuinely different unit of work from
+          // a tool call, so it gets its own row. Deliberately NOT wiring
+          // `agent_message`: message_agent is itself a tool, so it already
+          // arrives as tool_start and a second row would double-report it.
+          try { onActivity?.({ phase: 'start', kind: 'step', label: `@${evt.agentName}` }); } catch { /* best-effort */ }
+        } else if (evt.type === 'step_done' && typeof evt.agentName === 'string') {
+          try { onActivity?.({ phase: 'done', kind: 'step', label: `@${evt.agentName}` }); } catch { /* best-effort */ }
         } else if (evt.type === 'agent_image' && typeof evt.url === 'string') {
           capturedImages.push({ url: evt.url, alt: evt.alt || '', caption: evt.caption || '' });
         } else if (evt.type === 'agent_file' && typeof evt.url === 'string') {
@@ -909,7 +926,9 @@ async function liveEditLoop(
   const PROGRESS_AFTER_MS  = parseInt(process.env.DISCORD_PROGRESS_AFTER_MS ?? '1200', 10);
   const PROGRESS_REFRESH_MS = parseInt(process.env.DISCORD_PROGRESS_REFRESH_MS ?? '4000', 10);
   const PROGRESS_MIN_GAP_MS = 1500;   // floor between edits even when tools fire rapidly
-  let currentTool: string | null = null;
+  const PROGRESS_MAX_LINES  = parseInt(process.env.DISCORD_PROGRESS_MAX_LINES ?? '6', 10);
+  const PROGRESS_MAX_CHARS  = 1200;   // well under Discord's 2000 ceiling; an over-length edit is rejected outright
+  const activityLog: ActivityEntry[] = [];
   let lastProgressAt = 0;
 
   const renderProgress = (force: boolean) => {
@@ -925,8 +944,27 @@ async function liveEditLoop(
       minGapMs:  PROGRESS_MIN_GAP_MS,
     })) return;
     lastProgressAt = now;
-    activeMsg.edit({ content: progressLabel(currentTool, elapsed) })
-      .catch(() => { /* cosmetic — never fails a turn */ });
+    activeMsg.edit({
+      content: renderActivity(activityLog, elapsed, {
+        maxLines: PROGRESS_MAX_LINES,
+        maxChars: PROGRESS_MAX_CHARS,
+      }),
+    }).catch(() => { /* cosmetic — never fails a turn */ });
+  };
+
+  /**
+   * Fold one activity edge into the log, then repaint.
+   *
+   * Mutating the log is unconditional; only the PAINT is gated. Keeping the
+   * record accurate even while the gates suppress drawing means the first paint
+   * after the threshold shows real history rather than starting blank — and
+   * that a `done` arriving post-first-token still resolves its row correctly
+   * for any subsequent render.
+   */
+  const noteActivity = (ev: ActivityEvent) => {
+    if (ev.phase === 'start') activityStart(activityLog, ev.kind, ev.label);
+    else                      activityDone(activityLog, ev.kind, ev.label);
+    renderProgress(true);
   };
 
   // 1s tick is cheap because renderProgress only calls Discord when its own
@@ -972,7 +1010,7 @@ async function liveEditLoop(
       // Activity feed — label the pre-first-token window with the real tool.
       // force=true so a tool change shows promptly (still floored at
       // PROGRESS_MIN_GAP_MS) instead of waiting out the refresh interval.
-      (tool) => { currentTool = tool; renderProgress(true); },
+      noteActivity,
     );
     clearTimeout(softTimer);
     clearInterval(progressTimer);
