@@ -246,6 +246,69 @@ export function classifyTruncation(meta: Record<string, unknown>): string {
   if (finish == null)        return 'no_finish_reason';
   return `finish_${String(finish)}`;
 }
+/**
+ * Causes worth RETRYING: the provider aborted before producing anything.
+ *
+ * Everything else is deterministic — the model emitted a body that does not
+ * parse, so a retry spends another LLM call to arrive at the same failure.
+ * Retrying those would convert one lost memory into three paid calls and one
+ * lost memory.
+ *
+ * Evidence — production `metric.memory_extractor.truncated.*`, 2026-09-25..28:
+ *
+ *   finish_error    55x   completionTokens min=0 max=0        -> ABORT. retry.
+ *                         (rawLength varied 14..744, so bytes DID arrive on the
+ *                          wire while usage reported nothing: a killed stream.)
+ *   stopped_early   17x   completionTokens 620..2704, rt=0    -> model completed.
+ *   budget_*        11x   only ever in the RECOVERED bucket   -> raise the cap.
+ *
+ * This deliberately EXCLUDES `stopped_early`, contradicting the doc comment
+ * above it, which reasoned from "finish=stop + LOW completionTokens -> aborted
+ * stream". That precondition does not hold in production: every observed
+ * stopped_early generated 620+ completion tokens with zero reasoning tokens,
+ * i.e. the model really did produce a full body. Retrying a deterministic
+ * malformed response is exactly the "burn budget for the same result" case.
+ */
+const TRANSIENT_CAUSES = new Set(['finish_error']);
+
+/**
+ * A retryable provider fault, as opposed to "nothing here worth remembering".
+ *
+ * Exists because those two outcomes were indistinguishable to callers: both
+ * were `null`, so the job layer recorded a COMPLETED job and the exchange was
+ * dropped permanently. Throwing is what lets job-worker's failJob() re-pend the
+ * job (bounded by max_attempts, default 3).
+ */
+export class TransientExtractionError extends Error {
+  /** Not named `cause` — Error.cause (ES2022) already owns that field. */
+  readonly faultCause: string;
+  readonly meta: Record<string, unknown>;
+
+  constructor(faultCause: string, meta: Record<string, unknown>) {
+    super(`memory-extractor: transient provider fault (${faultCause}) — retryable`);
+    this.name       = 'TransientExtractionError';
+    this.faultCause = faultCause;
+    this.meta       = meta;
+  }
+}
+
+/**
+ * Structural check, NOT a bare `instanceof`.
+ *
+ * If this class ever ends up duplicated across two module instances the
+ * `instanceof` silently returns false, retries stop engaging, and nothing looks
+ * broken — the exact silent-degradation shape that let tier-1 review
+ * rubber-stamp for weeks. The name check is the cheap insurance.
+ */
+export function isTransientExtractionError(err: unknown): err is TransientExtractionError {
+  return err instanceof TransientExtractionError
+    || (err instanceof Error && err.name === 'TransientExtractionError');
+}
+
+/** Exported for test/ops so the retry policy is inspectable, not folklore. */
+export function isTransientCause(cause: string): boolean {
+  return TRANSIENT_CAUSES.has(cause);
+}
 
 export async function extract(input: ExtractInput): Promise<ExtractedMemory | null> {
   const text = input.assistant_text ?? '';
@@ -370,6 +433,17 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         incrementMetric('memory_extractor.truncated.unrecoverable', {
           cause, rawLength: raw.length, ...respMeta,
         });
+        // A provider ABORT is not "nothing worth remembering" — it is a memory
+        // we failed to capture. Returning null here reported SUCCESS to the job
+        // layer (job completes -> no retry), so a recoverable hiccup became
+        // permanent, silent data loss ~12x/day. Throw instead: job-worker's
+        // failJob() re-pends the job, bounded by max_attempts.
+        if (isTransientCause(cause)) {
+          incrementMetric('memory_extractor.transient_fault', {
+            cause, rawLength: raw.length, ...respMeta,
+          });
+          throw new TransientExtractionError(cause, { rawLength: raw.length, ...respMeta });
+        }
         return FORCE_NULL('JSON parse failed');
       }
     }

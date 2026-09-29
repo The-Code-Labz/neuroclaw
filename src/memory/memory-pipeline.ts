@@ -6,11 +6,18 @@ import {
   indexMemory, type MemoryIndexInput, type MemoryIndexRow,
 } from './memory-service';
 import { getMemoryStore } from './memory-store';
-import { extract, type ExtractInput, type ExtractedMemory } from './memory-extractor';
+import {
+  extract, isTransientExtractionError,
+  type ExtractInput, type ExtractedMemory,
+} from './memory-extractor';
 import { initialSalience } from './memory-scorer';
 
 // Orchestrates: extractor → dedupe → memory index (+ graph).
-// Wrapped in try/catch — never throws into the chat path.
+//
+// Throws ONLY TransientExtractionError, and only so the job queue can retry.
+// The chat path is unaffected: it calls ingestExchangeAsync(), which merely
+// enqueues — the "never throws into the chat path" guarantee is held by that
+// enqueue boundary, not by swallowing faults here.
 
 // ── Dedupe (same title + type + agent within last 7 days) ────────────────────
 
@@ -51,6 +58,17 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
   try {
     extracted = await extract(input);
   } catch (err) {
+    // Do NOT flatten a transient provider fault into {ok:false}: returning
+    // normally tells job-worker the job COMPLETED, so the retry budget is never
+    // spent and the exchange is lost for good. Re-throw so failJob() re-pends it.
+    // Safe for the other two callers: memory-importer already catches (counts a
+    // skip), and chat only ever enqueues.
+    if (isTransientExtractionError(err)) {
+      logger.warn('memory-pipeline: transient extractor fault — surfacing for job retry', {
+        cause: err.faultCause, sessionId: input.session_id ?? null,
+      });
+      throw err;
+    }
     logger.warn('memory-pipeline: extract threw', { error: (err as Error).message });
     return { ok: false, reason: 'extractor_error' };
   }

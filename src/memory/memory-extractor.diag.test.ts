@@ -10,7 +10,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { describeCompletion, classifyTruncation } from './memory-extractor';
+import {
+  describeCompletion, classifyTruncation, isTransientCause,
+  TransientExtractionError, isTransientExtractionError,
+} from './memory-extractor';
 
 // ---------------------------------------------------------------------------
 // describeCompletion — runs ON a failure branch, so it must never throw
@@ -182,4 +185,79 @@ test('observed production signatures classify correctly', () => {
     classifyTruncation({ transport: 'openrouter', finish: 'stop', completionTokens: 18, maxTokens: 4000 }),
     'stopped_early',
   );
+});
+
+// ---------------------------------------------------------------------------
+// Retry policy — which faults are worth another LLM call
+//
+// Before this, EVERY unrecoverable parse failure returned null, which the job
+// layer reads as "nothing memorable here" -> job COMPLETE -> no retry. A
+// recoverable provider abort therefore became permanent, silent data loss at
+// ~12/day. These guard the two halves of the fix: transient faults must throw,
+// deterministic ones must NOT (or a retry buys three paid calls and the same
+// failure).
+// ---------------------------------------------------------------------------
+
+test('a provider ABORT is retryable — the case that was silently dropping memories', () => {
+  // Production shape, n=55: finish=error with completionTokens exactly 0 at
+  // both bounds, while rawLength varied 14..744. Bytes reached us; usage
+  // reported nothing. That is a killed stream, and it is worth another call.
+  const meta = { transport: 'openrouter', finish: 'error', completionTokens: 0,
+                 reasoningTokens: 0, maxTokens: 4000 };
+  assert.equal(classifyTruncation(meta), 'finish_error');
+  assert.equal(isTransientCause('finish_error'), true);
+});
+
+test('stopped_early is NOT retryable — the model completed, so a retry repeats it', () => {
+  // Guards an evidence-based exclusion that reads like a bug. classifyTruncation's
+  // own neighbouring comment reasons from "finish=stop + LOW completionTokens ->
+  // aborted stream", which invites someone to add this to the transient set.
+  // Production disagrees: all 17 observed stopped_early rows generated 620..2704
+  // completion tokens with reasoningTokens=0, i.e. a full body really was
+  // produced. Retrying that is the "burn budget for the same result" case.
+  assert.equal(
+    classifyTruncation({ transport: 'openrouter', finish: 'stop', completionTokens: 786,
+                         reasoningTokens: 0, maxTokens: 4000 }),
+    'stopped_early',
+  );
+  assert.equal(isTransientCause('stopped_early'), false);
+});
+
+test('budget exhaustion is NOT retryable — the cap is the fix, not another call', () => {
+  for (const c of ['budget_exhausted_by_content', 'budget_exhausted_by_reasoning',
+                   'budget_exhausted_reasoning_unknown']) {
+    assert.equal(isTransientCause(c), false, `${c} must not retry`);
+  }
+});
+
+test('the transient set fails CLOSED for anything unrecognised', () => {
+  // A new provider emitting an unfamiliar finish_reason must not silently opt
+  // into retries; widening the set has to be a deliberate, evidenced edit.
+  for (const c of ['no_finish_reason', 'stream_no_usage', 'finish_content_filter',
+                   'finish_tool_calls', '', 'FINISH_ERROR']) {
+    assert.equal(isTransientCause(c), false, `${c} must not retry`);
+  }
+});
+
+test('TransientExtractionError keeps its diagnosis on a field Error does not own', () => {
+  // ES2022 Error already defines `cause`; naming the field `cause` would have
+  // it shadowed/overwritten and the log line would lose the reason.
+  const e = new TransientExtractionError('finish_error', { rawLength: 744 });
+  assert.equal(e.faultCause, 'finish_error');
+  assert.equal((e.meta as Record<string, unknown>).rawLength, 744);
+  assert.match(e.message, /finish_error/);
+});
+
+test('the transient guard is structural, not a bare instanceof', () => {
+  // If this class is ever duplicated across two module instances, instanceof
+  // returns false, the pipeline stops re-throwing, retries quietly stop
+  // engaging, and NOTHING looks broken — the same silent degradation that let
+  // tier-1 review rubber-stamp for weeks. The name check is the insurance.
+  const duplicated = Object.assign(new Error('x'), { name: 'TransientExtractionError' });
+  assert.equal(isTransientExtractionError(duplicated), true);
+  assert.equal(isTransientExtractionError(new TransientExtractionError('finish_error', {})), true);
+  // Must stay narrow: an ordinary failure still becomes {ok:false}, not a retry.
+  assert.equal(isTransientExtractionError(new Error('boom')), false);
+  assert.equal(isTransientExtractionError(null), false);
+  assert.equal(isTransientExtractionError('finish_error'), false);
 });
