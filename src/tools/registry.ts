@@ -332,13 +332,18 @@ async function nbUse(args: { notebook_id: string }, ctx: ToolContext) {
 }
 async function nbUpdate(args: { notebook_id: string; title?: string; description?: string }, ctx: ToolContext) {
   const { updateNotebook } = await import('../system/doc-notebooks');
-  const r = await updateNotebook({ notebookId: args.notebook_id, title: args.title, description: args.description });
+  const r = await updateNotebook({
+    notebookId: args.notebook_id, title: args.title, description: args.description,
+    caller: { callerSessionId: ctx.sessionId ?? null },
+  });
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'update failed' };
   return { ok: true, notebook: { id: r.data.id, title: r.data.title, description: r.data.description, updated_at: r.data.updated_at } };
 }
-async function nbDelete(args: { notebook_id: string }, _ctx: ToolContext) {
+// ctx is now USED, not discarded: `_ctx` meant nbDelete had a principal available
+// and threw it away, which is how "any agent can delete any notebook" happened.
+async function nbDelete(args: { notebook_id: string }, ctx: ToolContext) {
   const { deleteNotebook } = await import('../system/doc-notebooks');
-  const r = await deleteNotebook(args.notebook_id);
+  const r = await deleteNotebook(args.notebook_id, { callerSessionId: ctx.sessionId ?? null });
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'delete failed' };
   return { ok: true, notebook_id: r.data.id };
 }

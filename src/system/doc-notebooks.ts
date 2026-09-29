@@ -14,10 +14,18 @@
 // so multi-doc retrieval is one RPC) and an ephemeral per-session active pointer
 // (SQLite). doc_chunks is NEVER modified — single-doc RAG cannot regress.
 //
-// SCOPE (ASAGI §2): notebooks are GLOBAL in this single-operator deployment.
-// session_id is provenance only, NOT an access-control gate — same as KB/memory.
+// SCOPE (ASAGI §2): notebooks are GLOBAL FOR READ in this single-operator
+// deployment. session_id is provenance only, NOT a read gate — same as KB/memory.
 // The attachment-ownership check on add_source STAYS (protects the ephemeral
 // upload, not the notebook).
+//
+// MUTATION IS NOT READ (2026-09-28). The §2 decision answers "who may SEE a
+// notebook", and global read is what makes cross-session recall work at all.
+// It does not answer "who may DESTROY one", and delete/update were left with no
+// principal at all — deleteNotebook(notebookId) took an id and nothing else, so
+// any agent could delete any notebook and cascade its doc_chunks (expensive to
+// rebuild: re-parse + re-embed). authorizeNotebookMutation() below closes that
+// WITHOUT touching read paths.
 //
 // HARD CONTRACT: flag-gated (DOC_NOTEBOOKS_ENABLED). Every function fails soft.
 
@@ -209,14 +217,55 @@ export async function getNotebook(notebookId: string): Promise<NotebookRow | nul
   } catch { return null; }
 }
 
+/** Caller principal for a DESTRUCTIVE notebook operation (delete/update).
+ *  `operator: true` is asserted only by the token-gated HTTP routes, which are
+ *  already authenticated as the operator at routes.ts:868. Tools pass their
+ *  ctx.sessionId instead and get ownership-scoped access. */
+export interface NotebookMutationCaller {
+  callerSessionId?: string | null;
+  operator?: boolean;
+}
+
+/** Fail-closed authorization for DESTRUCTIVE notebook operations.
+ *
+ *  Deliberately does NOT reuse authorizeAttachmentAccess's DURABLE_SESSIONS
+ *  carve-out. That carve-out exists so operator-owned content stays readable
+ *  from any session (it is what lets an agent read a stored textbook in a later
+ *  conversation). Applied to deletion it inverts: measured 2026-09-28, 2 of the
+ *  3 live notebooks are owned by 'dashboard-notebooks', so a durable carve-out
+ *  would have left the operator's OWN notebooks destroyable by any agent while
+ *  protecting only the one session-owned notebook. The carve-out is a read
+ *  affordance; for a destructive op it is the worst case, not the safe one.
+ *
+ *  Absent principal => DENY. A caller that cannot name itself must not be able
+ *  to cascade-delete embeddings. */
+export function authorizeNotebookMutation(
+  ownerSessionId: string | null | undefined,
+  caller: NotebookMutationCaller | undefined,
+): { ok: true } | { ok: false; error: string } {
+  if (caller?.operator === true) return { ok: true };
+  const callerSessionId = caller?.callerSessionId;
+  if (!callerSessionId) {
+    return { ok: false, error: 'notebook mutation requires a session principal' };
+  }
+  if (ownerSessionId && ownerSessionId === callerSessionId) return { ok: true };
+  return { ok: false, error: 'notebook belongs to a different session' };
+}
+
 /** Update a notebook's title and/or description. */
 export async function updateNotebook(input: {
   notebookId: string; title?: string; description?: string;
+  caller?: NotebookMutationCaller;
 }): Promise<Result<NotebookRow>> {
   try {
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
     const notebookId = (input.notebookId ?? '').trim();
     if (!notebookId) return { ok: false, error: 'notebook_id required' };
+
+    const existing = await getNotebook(notebookId);
+    if (!existing) return { ok: false, error: `notebook "${notebookId}" not found` };
+    const auth = authorizeNotebookMutation(existing.session_id, input.caller);
+    if (!auth.ok) return { ok: false, error: auth.error };
 
     const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
     const title = (input.title ?? '').trim();
@@ -254,10 +303,21 @@ export function useNotebook(sessionId: string | null, notebookId: string): void 
  * touched — parsed+embedded content persists for single-doc RAG and any other
  * notebook that references the same attachment (no-data-loss design, §2/§8).
  */
-export async function deleteNotebook(notebookId: string): Promise<Result<{ id: string }>> {
+export async function deleteNotebook(
+  notebookId: string,
+  caller?: NotebookMutationCaller,
+): Promise<Result<{ id: string }>> {
   try {
     if (!docNotebooksEnabled()) return { ok: false, error: 'notebooks disabled' };
     if (!notebookId) return { ok: false, error: 'notebook_id required' };
+
+    // Authorize BEFORE any destructive statement. This cascades into doc_chunks
+    // deletion, which is not recoverable without a re-parse + re-embed.
+    const existing = await getNotebook(notebookId);
+    if (!existing) return { ok: false, error: `notebook "${notebookId}" not found` };
+    const auth = authorizeNotebookMutation(existing.session_id, caller);
+    if (!auth.ok) return { ok: false, error: auth.error };
+
     const sb = getSupabase();
 
     // Capture attachment IDs before deleting membership rows so we can garbage

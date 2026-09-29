@@ -50,7 +50,9 @@
     "test:litellm-gate": "tsx --test src/agent/litellm-gate.test.ts",
     "test:mem-payload": "tsx --test src/memory/memory-payload.test.ts",
     "test:secret-conc": "tsx --test src/broker/secret-resolve-concurrency.test.ts",
-    "test:lexical-rank": "tsx --test src/memory/memory-lexical-rank.test.ts"
+    "test:lexical-rank": "tsx --test src/memory/memory-lexical-rank.test.ts",
+    "test:ssrf-unit8": "tsx --test src/system/ssrf-unit8.test.ts",
+    "test:nb-authz": "tsx --test tests/notebook-mutation-authz.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",

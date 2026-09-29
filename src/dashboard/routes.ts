@@ -3290,7 +3290,9 @@ except Exception as e:
   });
 
   app.delete('/api/notebooks/:id', async (c) => {
-    const r = await deleteNotebook(c.req.param('id'));
+    // operator: true — /api/* is already token-gated (routes.ts auth middleware),
+    // so reaching this handler means the caller IS the operator.
+    const r = await deleteNotebook(c.req.param('id'), { operator: true });
     return c.json(r.ok ? { ok: true } : { ok: false, error: r.error }, r.ok ? 200 : 400);
   });
 
@@ -7201,6 +7203,21 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
     //                  multi-modal LLM sees the image directly (OpenAI/VoidAI path).
     let nativeAttachments: typeof attachments = [];
     if (attachments.length > 0) {
+      // SSRF guard for chat attachments. `att.url` comes straight off the
+      // /api/chat request body and was previously handed to a bare fetch() with
+      // no address validation, no timeout and no size cap. The second site below
+      // then base64s the response INTO the model context, which makes it a READ
+      // SSRF (the body of an internal service gets described back to the caller),
+      // not a blind one. safeFetch blocks loopback/private/link-local/CGNAT and
+      // re-validates every redirect hop.
+      const { fetchRemoteBytes } = await import('../system/safe-fetch');
+      // Disk-persist path: sized like the other media sinks.
+      const ATTACH_PERSIST_MAX_BYTES = 32 * 1024 * 1024;
+      // Context path: deliberately smaller. base64 inflates by 4/3, so this is
+      // ~13 MB of prompt per image; a media-store-sized 100 MB cap here would be
+      // ~133 MB of context, which no vision backend accepts anyway.
+      const ATTACH_CONTEXT_MAX_BYTES = 10 * 1024 * 1024;
+      const ATTACH_TIMEOUT_MS = 20_000;
       // Persist images into the session workspace so they're revisitable later
       // via list_uploads / analyze_image (vision still runs on them below).
       try {
@@ -7211,7 +7228,14 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
             const comma = att.url.indexOf(',');
             if (comma >= 0) buf = Buffer.from(att.url.slice(comma + 1), 'base64');
           } else {
-            try { const r = await fetch(att.url); if (r.ok) buf = Buffer.from(await r.arrayBuffer()); } catch { /* non-fatal */ }
+            try {
+              ({ buf } = await fetchRemoteBytes(att.url, {
+                timeoutMs:   ATTACH_TIMEOUT_MS,
+                maxBytes:    ATTACH_PERSIST_MAX_BYTES,
+                label:       'chat attachment',
+                defaultMime: 'image/png',
+              }));
+            } catch { /* non-fatal — blocked, oversized, or unreachable */ }
           }
           if (buf) await persistUpload({ sessionId, source: 'web', name: att.name ?? 'image', mime: att.mime_type ?? 'image/png', bytes: buf });
         }
@@ -7221,32 +7245,52 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
       // Convert Discord CDN (and other external) URLs to base64 data URIs so
       // the LLM backend can process the image bytes directly without making
       // outbound fetches that may be blocked, rate-limited, or expired.
+      // Returns null when the URL is REJECTED BY POLICY (loopback/private/etc).
+      // The old code fell back to `return att` on every failure, handing the raw
+      // URL to the model backend. That is fine for an external backend, which
+      // cannot reach 127.0.0.1 — but we now ship a local LLM client, and a
+      // self-hosted backend on this box CAN, which would re-open the SSRF one hop
+      // downstream. So a policy rejection drops the attachment entirely, while a
+      // merely transient failure (404/timeout/oversize) keeps the old fallback.
       const toDataUri = async (att: { url: string; mime_type?: string; name?: string }) => {
         if (att.url.startsWith('data:')) return att; // already a data URI
         try {
-          const res = await fetch(att.url);
-          if (!res.ok) return att; // fall back to original URL on fetch failure
-          const buf = await res.arrayBuffer();
-          const mime = att.mime_type ?? res.headers.get('content-type') ?? 'image/png';
-          const b64 = Buffer.from(buf).toString('base64');
-          return { ...att, url: `data:${mime};base64,${b64}` };
-        } catch {
-          return att; // fall back to original URL
+          const { buf, mime } = await fetchRemoteBytes(att.url, {
+            timeoutMs:   ATTACH_TIMEOUT_MS,
+            maxBytes:    ATTACH_CONTEXT_MAX_BYTES,
+            label:       'chat attachment',
+            defaultMime: 'image/png',
+          });
+          const b64 = buf.toString('base64');
+          return { ...att, url: `data:${att.mime_type ?? mime};base64,${b64}` };
+        } catch (err) {
+          if ((err as Error)?.name === 'SafeFetchError') {
+            logger.warn('chat: attachment URL rejected by SSRF policy — dropping', {
+              sessionId, name: att.name ?? null,
+            });
+            return null;
+          }
+          return att; // transient failure — fall back to the original URL
         }
       };
       if (mode === 'preprocess') {
         try {
           // Forward the user's question into the describer so it knows what to
           // focus on (e.g. "what does it say?" → describer prioritizes text).
-          const fetchedAtts = await Promise.all(attachments.map(toDataUri));
-          const descriptions = await describeImages(fetchedAtts, {
+          // Keep the surviving attachments' ORIGINAL indices: the label below
+          // reads attachments[i], so a naive filter would desync names from
+          // descriptions once any attachment is dropped by the SSRF policy.
+          const converted = await Promise.all(attachments.map(toDataUri));
+          const keptIdx = converted.flatMap((v, i) => (v === null ? [] : [i]));
+          const fetchedAtts = keptIdx.map((i) => converted[i]!);
+          const descriptions = fetchedAtts.length === 0 ? [] : await describeImages(fetchedAtts, {
             userPrompt: rawMessage,
             provider:   agent.vision_provider ?? undefined,
             agentName:  agent.name,
             mode,
           });
           const block = descriptions
-            .map((d, i) => `[Image ${i + 1}${attachments[i].name ? ` "${attachments[i].name}"` : ''}: ${d}]`)
+            .map((d, i) => `[Image ${i + 1}${attachments[keptIdx[i]].name ? ` "${attachments[keptIdx[i]].name}"` : ''}: ${d}]`)
             .join('\n');
           message = (rawMessage ? `${block}\n\n${rawMessage}` : block).trim();
         } catch (err) {
@@ -7257,7 +7301,8 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
         // Native: download images server-side and encode as base64 data URIs so
         // the LLM backend doesn't need to fetch Discord CDN (which may be
         // inaccessible or have expired tokens).
-        nativeAttachments = await Promise.all(attachments.map(toDataUri));
+        nativeAttachments = (await Promise.all(attachments.map(toDataUri)))
+          .filter((a): a is NonNullable<typeof a> => a !== null);
       }
     }
 
