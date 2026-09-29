@@ -51,6 +51,19 @@ OUTPUT_DIR  = os.getenv("GROK_WEB_OUTPUT_DIR")  or os.path.join(_AGENT_DIR, "out
 os.makedirs(PROFILE_DIR, exist_ok=True)
 os.makedirs(OUTPUT_DIR,  exist_ok=True)
 
+# /tmp is bind-mounted READ-ONLY here (Studio stages source images there for
+# grok_web_edit_image to read — see docker-compose.yml). Playwright's
+# launch_persistent_context() writes its own scratch artifacts (mkdtemp'd
+# "playwright-artifacts-*" dirs) into $TMPDIR, which resolves to /tmp unless
+# overridden — so the read-only mount makes EVERY browser launch fail with
+# EROFS. Redirect Playwright's temp writes to a writable path next to
+# OUTPUT_DIR, without touching the read-only mount used for staged-image reads.
+#
+# Order matters: this must run BEFORE any Playwright import/launch.
+_PW_TMP_DIR = os.path.join(os.path.dirname(OUTPUT_DIR) or _AGENT_DIR, "pw-tmp")
+os.makedirs(_PW_TMP_DIR, exist_ok=True)
+os.environ.setdefault("TMPDIR", _PW_TMP_DIR)
+
 _GROK_URL      = "https://grok.com/imagine"
 _GROK_CHAT_URL = "https://grok.com/"
 
@@ -1301,7 +1314,22 @@ async def grok_web_edit_image(prompt: str, image_path: str) -> str:
             except asyncio.TimeoutError:
                 watcher_task.cancel()
                 await _reset_gen_context()
-                return "Error: image generation timed out after 300s"
+                # grok.com moderates uploads, and a refused source is NOT
+                # surfaced as a refusal anywhere in the DOM: the composer simply
+                # clears and no result is ever produced — externally identical
+                # to a hang. Confirmed live 2026-09-29: an explicit source image
+                # burned the full 300s here while a neutral one completed in
+                # ~40s on the same session, same code path. Name the likely
+                # cause instead of making the caller re-diagnose it from
+                # scratch (the original message cost a full probe session).
+                return (
+                    "Error: no edit result after 300s. The session is probably fine — "
+                    "grok.com silently drops moderated source images or prompts "
+                    "(the composer clears and nothing renders), which is "
+                    "indistinguishable from a hang here. Try a different source image "
+                    "or prompt; if a plainly neutral image ALSO fails, the Precise "
+                    "Edit UI selectors have changed and need updating — not a retry."
+                )
 
             try:
                 await _stop_generation_if_active(page)

@@ -195,6 +195,18 @@ services:
       - grok-web-profile:/data/profile
       - grok-web-outputs:/data/outputs
       - /root/.grok:/root/.grok:ro
+      # REQUIRED by grok_web_edit_image. Studio's Edit route calls
+      # stageImageToTemp(), which writes the source image to the host's
+      # os.tmpdir() (== /tmp) and passes that path in; without this mount the
+      # container cannot see the file and every edit fails "image_path not
+      # found". grok-image-agent mounts it for exactly the same reason.
+      #
+      # This line was present on the RUNNING container but absent from this
+      # file (lost in the 2026-09-29 07:07-07:09 hard resets) — so the next
+      # `docker compose up -d` would have silently broken Studio edits with no
+      # code change to blame. Verified live before restoring: the running
+      # container can read host /tmp read-only.
+      - /tmp:/tmp:ro
     shm_size: "1gb"
     healthcheck:
       test: ["CMD-SHELL", "curl -sS -o /dev/null -m 3 http://127.0.0.1:7113/mcp || exit 1"]
