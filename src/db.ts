@@ -3229,10 +3229,16 @@ export function getAgentByName(name: string): AgentRecord | undefined {
 
 let _agentsCache: AgentRecord[] | null = null;
 let _agentsCacheTs = 0;
+let _agentsLiteCache: AgentRecordLite[] | null = null;
+let _agentsLiteCacheTs = 0;
 const AGENTS_CACHE_TTL_MS = 2_000;
 
 export function invalidateAgentsCache(): void {
   _agentsCache = null;
+  // MUST clear the lite cache too. It keeps its own timestamp, so nulling only
+  // _agentsCache would leave the list/boot/SSE paths serving a roster missing a
+  // just-created agent for up to the full TTL.
+  _agentsLiteCache = null;
 }
 
 export function getAllAgents(): AgentRecord[] {
@@ -3243,6 +3249,35 @@ export function getAllAgents(): AgentRecord[] {
     .all() as AgentRecord[];
   _agentsCacheTs = now;
   return _agentsCache;
+}
+
+/** An agent row with `system_prompt` absent — not blank, absent. */
+export type AgentRecordLite = Omit<AgentRecord, 'system_prompt'>;
+
+/**
+ * Roster view for transport. Identical to getAllAgents() minus `system_prompt`.
+ *
+ * WHY: system_prompt is capped at 32 000 chars each and measured 704 740 bytes
+ * of an 831 570-byte /api/agents payload (84.7%) across a 77-agent roster — and
+ * it was shipped on four paths that never render prompt bodies: GET /api/agents,
+ * GET /api/boot, buildStateSnapshot() (every dashboard tab on connect) and
+ * broadcastState('agents') (every agent mutation). The editor hydrates the full
+ * record from GET /api/agents/:id instead.
+ *
+ * CRITICAL: builds NEW objects. getAllAgents() memoises rows for 2 s and hands
+ * out the same objects BY REFERENCE to every caller — including the agent
+ * runtime, which reads system_prompt to actually run the agent. Stripping via
+ * `delete row.system_prompt` or a mutating Object.assign would pull prompts out
+ * from under the runtime and every agent would answer with an empty system
+ * prompt: a total behavioural failure with a clean HTTP 200 and nothing logged.
+ * Guarded by src/db/agents-lite.test.ts.
+ */
+export function getAllAgentsLite(): AgentRecordLite[] {
+  const now = Date.now();
+  if (_agentsLiteCache && now - _agentsLiteCacheTs < AGENTS_CACHE_TTL_MS) return _agentsLiteCache;
+  _agentsLiteCache = getAllAgents().map(({ system_prompt: _omit, ...rest }) => rest);
+  _agentsLiteCacheTs = now;
+  return _agentsLiteCache;
 }
 
 export function createAgentRecord(
@@ -6036,13 +6071,82 @@ export function failJob(id: string, error: string): void {
   );
 }
 
+/**
+ * Recover jobs whose worker died mid-run.
+ *
+ * MUST split on the retry budget. claimNextJob() bumps `attempts` at claim time
+ * and only ever selects `attempts < max_attempts`, so a job whose worker died on
+ * its FINAL allowed attempt already sits at attempts == max_attempts. Blanket-
+ * requeuing it to 'pending' produces a row that is simultaneously unclaimable
+ * (fails claimNextJob's filter) and un-failable (nothing else terminates a
+ * pending row) — it leaks forever, invisible to every failure view while still
+ * inflating queue depth. That is exactly how 5 production rows stranded for up
+ * to 110 days. failJob() has always guarded this correctly; this path did not.
+ *
+ * Returns the number of jobs made claimable again (NOT including terminations),
+ * which keeps the caller's "recovered N stale claimed job(s)" log honest.
+ */
 export function recoverStaleClaims(staleAfterMs = 60_000): number {
   const cutoff = new Date(Date.now() - staleAfterMs).toISOString();
-  const result = getDb().prepare(`
-    UPDATE job_queue SET status = 'pending', claimed_at = NULL
-    WHERE status = 'claimed' AND claimed_at < ?
-  `).run(cutoff);
-  return result.changes;
+  const db = getDb();
+  let requeued = 0;
+  let terminated = 0;
+  // One IMMEDIATE transaction so a concurrent claim can't interleave between
+  // the two statements and see a row in neither set.
+  db.transaction(() => {
+    const dead = db.prepare(`
+      UPDATE job_queue
+         SET status       = 'failed',
+             completed_at = ?,
+             error        = COALESCE(error, 'stale claim recovered with retry budget exhausted — worker died on the final attempt')
+       WHERE status = 'claimed' AND claimed_at < ? AND attempts >= max_attempts
+    `).run(new Date().toISOString(), cutoff);
+    terminated = dead.changes;
+
+    const live = db.prepare(`
+      UPDATE job_queue SET status = 'pending', claimed_at = NULL
+       WHERE status = 'claimed' AND claimed_at < ? AND attempts < max_attempts
+    `).run(cutoff);
+    requeued = live.changes;
+  }).immediate();
+
+  if (terminated > 0) {
+    logger.warn('recoverStaleClaims: terminated stale claim(s) with no retry budget left', { terminated });
+  }
+  return requeued;
+}
+
+/**
+ * Backstop for the unclaimable dead state: status = 'pending' AND
+ * attempts >= max_attempts. Used by orphaned-job-sweeper.
+ *
+ * SAFETY: `max_attempts` is written once at enqueue and never UPDATEd, so a row
+ * matching this predicate is provably unclaimable and provably not running.
+ * There is no heartbeat, timeout or grace period to tune, and no window in which
+ * this could terminate live work — the row is 'pending', not 'claimed'.
+ *
+ * Preserves any existing `error` via COALESCE so forensic evidence from the
+ * original failure survives; only rows that never recorded one get the
+ * diagnostic message.
+ */
+export function failExhaustedPendingJobs(): { swept: number; ids: string[] } {
+  const db = getDb();
+  let ids: string[] = [];
+  db.transaction(() => {
+    ids = (db.prepare(`
+      SELECT id FROM job_queue WHERE status = 'pending' AND attempts >= max_attempts
+    `).all() as { id: string }[]).map(r => r.id);
+    if (ids.length === 0) return;
+    db.prepare(`
+      UPDATE job_queue
+         SET status       = 'failed',
+             completed_at = ?,
+             claimed_at   = NULL,
+             error        = COALESCE(error, 'orphaned-job-sweeper: pending with retry budget exhausted — unclaimable, terminated')
+       WHERE status = 'pending' AND attempts >= max_attempts
+    `).run(new Date().toISOString());
+  }).immediate();
+  return { swept: ids.length, ids };
 }
 
 // Heartbeat a job's claim so a still-RUNNING job (e.g. TTS behind a busy synth

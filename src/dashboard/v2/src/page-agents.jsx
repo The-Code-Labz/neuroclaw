@@ -70,6 +70,13 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
   const [exec,    setExec]    = React.useState(false);
   const [chatMode,setChatMode]= React.useState(false);
   const [prompt,  setPrompt]  = React.useState('');
+  // GET /api/agents is a LITE roster — it no longer carries system_prompt (it was
+  // 85% of an 831 KB payload). The prompt is hydrated from GET /api/agents/:id
+  // when the editor opens. Until that lands the textarea must be disabled and
+  // Save must be blocked: this form PATCHes system_prompt unconditionally, so
+  // saving mid-hydration would overwrite a real prompt with ''.
+  const [promptLoading, setPromptLoading] = React.useState(false);
+  const [promptErr,     setPromptErr]     = React.useState('');
   const [caps,    setCaps]    = React.useState('');
   // Two separate catalog slots — one per provider. The dropdown displays
   // whichever matches the currently selected provider. Both are fetched on
@@ -258,7 +265,11 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setTier(agent._raw?.model_tier || 'pinned');
       setExec(!!agent._raw?.exec_enabled);
       setChatMode(!!agent._raw?.chat_mode);
-      setPrompt(agent._raw?.system_prompt || '');
+      // NOT from the list payload — it's lite now and has no system_prompt.
+      // Start empty + loading, then hydrate from the single-agent endpoint.
+      setPrompt('');
+      setPromptErr('');
+      setPromptLoading(true);
       try { setCaps((JSON.parse(agent._raw?.capabilities || '[]') || []).join(', ')); } catch { setCaps(''); }
       try { setPickedSkills(JSON.parse(agent._raw?.skills || '[]') || []); } catch { setPickedSkills([]); }
       setVisionMode(agent._raw?.vision_mode || 'auto');
@@ -297,6 +308,9 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
       setOptimizeTerse(false); setOptimizeLeanCode(false);
       setCompressLite(false); setCompressHeadroom(false); setCompressRtk(false);
       setPendingAvatarUrl(null);
+      // New agent: nothing to hydrate, so never block the form.
+      setPromptErr('');
+      setPromptLoading(false);
     }
     setErr(null);
     fetchAllCatalogs();
@@ -312,6 +326,33 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
     // MCP server catalog for MCP-backed agent creation.
     window.NC_API.get('/api/mcp/servers').then(r => setMcpServers(r?.servers || [])).catch(()=>{});
   }, [open, agent, fetchAllCatalogs]);
+
+  // Hydrate system_prompt from the single-agent endpoint. The roster list is
+  // lite (no system_prompt), so this is the ONLY source for the editor.
+  //
+  // On failure we deliberately leave promptLoading true — that keeps Save
+  // disabled. Falling back to '' and letting the user save would PATCH an empty
+  // system_prompt over a real one, silently lobotomising the agent with a clean
+  // HTTP 200. A blocked form is a far better failure than a wiped prompt.
+  React.useEffect(() => {
+    if (!open || !agent?.id) return;
+    let cancelled = false;   // ignore a late response after the editor moved on
+    window.NC_API.get(`/api/agents/${agent.id}`)
+      .then((full) => {
+        if (cancelled) return;
+        if (typeof full?.system_prompt !== 'string' && full?.system_prompt !== null) {
+          throw new Error('response carried no system_prompt field');
+        }
+        setPrompt(full.system_prompt || '');
+        setPromptLoading(false);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setPromptErr(e?.message || 'failed to load system prompt');
+        // promptLoading stays true on purpose — see note above.
+      });
+    return () => { cancelled = true; };
+  }, [open, agent?.id]);
 
   const refreshCatalog = async () => {
     if (provider === 'ollama') {
@@ -386,6 +427,15 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
 
   if (!open) return null;
   const save = async () => {
+    // Hard guard. `body.system_prompt` below is sent UNCONDITIONALLY, so saving
+    // before hydration lands would PATCH '' over a real prompt. promptLoading
+    // stays true when the hydration fetch failed, so this also covers that case.
+    if (promptLoading) {
+      setErr(promptErr
+        ? `Can't save — the system prompt didn't load (${promptErr}). Close and reopen the editor; saving now would erase it.`
+        : 'Still loading this agent\'s system prompt — give it a second.');
+      return;
+    }
     const body = {
       name: name.trim(),
       description: desc.trim(),
@@ -853,7 +903,23 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
             // Retrieval results (memory, KB, uploads, vision) are always exempt from compression.
           </div>
         </div>
-        <div className="field" style={{ marginTop: 10 }}><label>System prompt</label><textarea className="nc-input" rows={6} value={prompt} onChange={e => setPrompt(e.target.value)}/></div>
+        {/* Disabled while hydrating: typing into it mid-fetch would be clobbered
+            when the response lands, and an empty value here is a wipe risk. */}
+        <div className="field" style={{ marginTop: 10 }}>
+          <label>
+            System prompt
+            {promptLoading && !promptErr && <span style={{ opacity: 0.6, fontWeight: 400 }}> — loading…</span>}
+            {promptErr && <span style={{ color: 'var(--nc-danger, #e5534b)', fontWeight: 400 }}> — failed to load: {promptErr}. Reopen the editor; saving is blocked to protect the existing prompt.</span>}
+          </label>
+          <textarea
+            className="nc-input"
+            rows={6}
+            value={prompt}
+            disabled={promptLoading}
+            placeholder={promptLoading ? (promptErr ? 'Could not load the existing prompt — saving is disabled.' : 'Loading the existing prompt…') : ''}
+            onChange={e => setPrompt(e.target.value)}
+          />
+        </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 }}>
           <button className="nc-btn ghost" onClick={onClose}>Cancel</button>
           <button className="nc-btn primary" onClick={save} disabled={busy}>{busy ? 'Saving…' : 'Save'}</button>

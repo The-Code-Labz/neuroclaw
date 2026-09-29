@@ -5,7 +5,7 @@ import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { VENICE_EDIT_RESOLUTION_MODELS } from '../tools/image-input';
 import {
-  getDb, createSession, getAllAgents, getAgentById, getAgentByName,
+  getDb, createSession, getAllAgents, getAllAgentsLite, getAgentById, getAgentByName,
   createAgentRecord, updateAgentRecord, deactivateAgent, activateAgent, deleteAgentHard,
   getSessions, getSessionsWithPreviews, searchSessions, getSessionById, getSessionMessages, updateSessionTitle, mergeSessions, setSessionChatMode, setSessionPinned, setSessionStatus,
   getAgentMessages, createAgentMessage, updateAgentMessageResponse,
@@ -240,7 +240,9 @@ async function broadcastState(event: object): Promise<void> {
 // Wire existing event buses to broadcast incremental updates.
 // Module-level so listeners are registered once per process lifetime.
 agentBus.on('agent', () => {
-  broadcastState({ type: 'agents', agents: getAllAgents() }).catch(() => {});
+  // Lite: fires on EVERY agent mutation, and no SSE consumer renders prompt
+  // bodies. Do not swap back to getAllAgents() — see getAllAgentsLite().
+  broadcastState({ type: 'agents', agents: getAllAgentsLite() }).catch(() => {});
 });
 hiveEvents.on('event', (evt: import('../system/hive-mind').HiveEvent) => {
   broadcastState({ type: 'hive_event', event: evt }).catch(() => {});
@@ -277,7 +279,9 @@ async function getCachedCoreStatus() {
 async function buildStateSnapshot() {
   const db = getDb();
   const core     = await getCachedCoreStatus();
-  const agents   = getAllAgents();
+  // Lite: every dashboard tab receives this snapshot on connect. It carries
+  // status/temporary/role, which is all the counts and the roster view need.
+  const agents   = getAllAgentsLite();
   const sessions = getSessionsWithPreviews(100);
   const tasks    = getTasks();
   const hive     = getHiveEvents(120);
@@ -1071,7 +1075,9 @@ export function registerApiRoutes(app: Hono<any>): void {
     return c.json({
       status:        buildStatusPayload(),
       core,
-      agents:        getAllAgents(),
+      // Lite: this is the literal cold-start payload. Prompt bodies made it
+      // ~4x bigger for a view that never renders them.
+      agents:        getAllAgentsLite(),
       sessions:      getSessionsWithPreviews(100),
       tasks:         getTasks(),
       hive:          getHiveEvents(120),
@@ -3949,7 +3955,25 @@ except Exception as e:
   });
 
   // ── Agents ───────────────────────────────────────────────────────────────
-  app.get('/api/agents', (c) => c.json(getAllAgents()));
+  // Lite roster. The editor hydrates the full record (with system_prompt) from
+  // GET /api/agents/:id — see getAllAgentsLite() for why this must not revert.
+  app.get('/api/agents', (c) => c.json(getAllAgentsLite()));
+
+  /**
+   * Full single-agent record, INCLUDING system_prompt.
+   *
+   * This is the hydration counterpart to the lite list above and is load-bearing,
+   * not a convenience: the agent editor previously read system_prompt straight
+   * out of the list payload. With the list gone lite, the editor MUST fetch here
+   * before it can show or save a prompt — otherwise it opens with an empty
+   * textarea and its PATCH (which always sends system_prompt) would overwrite a
+   * real prompt with ''. Do not remove without reverting the lite list.
+   */
+  app.get('/api/agents/:id', (c) => {
+    const agent = getAgentById(c.req.param('id'));
+    if (!agent) return c.json({ error: 'agent not found' }, 404);
+    return c.json(agent);
+  });
 
   app.post('/api/agents', async (c) => {
     let body: { name?: string; description?: string; system_prompt?: string; model?: string; role?: string; capabilities?: string[]; provider?: string; exec_enabled?: boolean; chat_mode?: boolean; model_tier?: string; skills?: string[]; mcp_server_id?: string; mcp_tool_name?: string; mcp_input_field?: string; optimize_terse?: boolean; optimize_lean_code?: boolean; compress_lite?: boolean | null; compress_headroom?: boolean | null; compress_rtk?: boolean | null };

@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import type { Context } from 'hono';
 import { serve } from '@hono/node-server';
 import type { HttpBindings } from '@hono/node-server';
@@ -32,6 +33,7 @@ import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
 import { startStaleRunSweeper } from '../system/stale-run-sweeper';
+import { startOrphanedJobSweeper } from '../system/orphaned-job-sweeper';
 import { startRunDelivery } from '../system/run-delivery';
 import { startRunContinuation } from '../system/run-continuation';
 import { startSubtaskContinuation } from '../system/subtask-continuation';
@@ -167,6 +169,25 @@ function startServer(): void {
   // TODO [LiveKit]: Initialise a LiveKit room server connection here
 
   const app = new Hono<{ Bindings: HttpBindings }>();
+
+  // Origin-side compression for JSON API responses.
+  //
+  // The origin was shipping every API body uncompressed — verified by requesting
+  // `Accept-Encoding: gzip, br` and getting back bytes identical to disk with no
+  // Content-Encoding header. Cloudflare was papering over it at the edge, which
+  // means every origin→edge hop carried full uncompressed weight. Measured after:
+  // /api/boot 293 KB → 61 KB, /api/sessions 65 KB → 14.8 KB.
+  //
+  // Scoped to /api/* deliberately — static assets are already immutable+brotli
+  // at the edge, so compressing them here would just burn CPU per hop.
+  //
+  // SAFE FOR SSE, verified in the middleware source (hono 4.12.15), not assumed.
+  // All 17 streaming endpoints use streamSSE(), which sets BOTH
+  // `Transfer-Encoding: chunked` and `Content-Type: text/event-stream`. compress()
+  // bails early on any response that already has Transfer-Encoding, and its
+  // COMPRESSIBLE_CONTENT_TYPE_REGEX carries an explicit `text/(?!event-stream)`
+  // negative lookahead. Two independent guards — realtime cannot get buffered.
+  app.use('/api/*', compress());
 
   // Singleton guard for MCP probe interval
   let mcpProbeTimer: NodeJS.Timeout | null = null;
@@ -735,6 +756,13 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
     if (reviews > 0) logger.info(`startup: re-fired holdout verdict for ${reviews} stranded 'review' task(s)`);
   }).catch((err: unknown) => logger.warn('startup: review recovery failed', { err: (err as Error).message }));
   startJobWorker();
+  // Backstop for the unclaimable dead state (status='pending' AND
+  // attempts>=max_attempts). Both writers that could create it are now guarded
+  // at the source (recoverStaleClaims, the quota-fallback requeue); this clears
+  // rows those bugs already produced and catches any FUTURE writer within one
+  // tick. Sweeps immediately on boot, then every 5 min. Needs no liveness check
+  // — see the SAFETY note in orphaned-job-sweeper.ts.
+  startOrphanedJobSweeper();
   // Notebook async-ingestion worker (spec: notebook-rag-v2 §4.4). Idles unless
   // NOTEBOOK_ASYNC_INGEST_ENABLED (+ master flag) is on — safe to always start.
   startNotebookIngestWorker();

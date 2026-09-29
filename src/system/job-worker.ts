@@ -21,13 +21,35 @@ import { config } from '../config';
 
 async function requeueJobWithoutAttemptIncrement(jobId: string): Promise<void> {
   const { getDb } = await import('../db');
-  getDb().prepare(
+  const db = getDb();
+  // Budget guard lives IN the WHERE clause, not in a read-then-write: two
+  // writers could otherwise both pass a separate SELECT check. claimNextJob()
+  // bumped `attempts` at claim time, so a job that 429s on its final allowed
+  // attempt already sits at attempts == max_attempts. Requeuing that row to
+  // 'pending' strands it in the unclaimable dead state — the worker can never
+  // re-claim it (claimNextJob selects attempts < max_attempts) and nothing ever
+  // marks it failed, so it leaks silently and forever.
+  const requeued = db.prepare(
     `UPDATE job_queue
      SET claimed_at = NULL,
          status     = 'pending'
-     WHERE id = ?`
+     WHERE id = ? AND attempts < max_attempts`
   ).run(jobId);
-  logger.info('job-worker: job requeued for quota fallback (attempts unchanged)', { jobId });
+  if (requeued.changes > 0) {
+    logger.info('job-worker: job requeued for quota fallback (attempts unchanged)', { jobId });
+    return;
+  }
+  // Retry budget already spent. Terminate rather than leak: a visible 'failed'
+  // row is strictly better than an invisible permanently-pending one.
+  db.prepare(
+    `UPDATE job_queue
+     SET status       = 'failed',
+         completed_at = ?,
+         claimed_at   = NULL,
+         error        = COALESCE(error, 'quota 429 with retry budget exhausted — terminated instead of requeued')
+     WHERE id = ?`
+  ).run(new Date().toISOString(), jobId);
+  logger.warn('job-worker: quota 429 but retry budget exhausted — failed instead of requeued', { jobId });
 }
 
 function isQuotaError(err: unknown): boolean {
