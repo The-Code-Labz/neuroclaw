@@ -37,6 +37,7 @@ import { resolveCredentialForName, resolveByNameForName } from '../../src/broker
 import { buildSubprocessEnv, buildAgentScopedEnv } from '../../src/broker/subprocessSecrets';
 import { bashRun } from '../../src/system/exec-tools';
 import { runSkillScript } from '../../src/system/skill-runner';
+import { scrubRemoteSecretLeak } from '../../src/system/render-node-exec';
 import { bashRunSchema, secretsListSchema, runSkillScriptSchema } from '../../src/tools/schemas';
 import { buildSecretsBlock } from '../../src/agent/secretsBlock';
 
@@ -961,6 +962,103 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const r = runSkillScriptSchema.parse({ skill_name: 'demo', script: 'go.sh' });
       assert.equal(r.secrets, undefined);
       assert.equal(r.purpose, undefined);
+    });
+  });
+
+  await suite('render-node-exec — scrubRemoteSecretLeak (openmontage_exec live gap, 2026-09-29)', async () => {
+    // openmontage_exec injects allowlisted provider secrets into a REMOTE
+    // process env and returns that process's own stdout/stderr verbatim as
+    // the tool result (not just a trace preview) — the same shape of risk as
+    // bash_run/run_skill_script, but render-node-exec.ts had zero scrub calls
+    // until this fix. scrubRemoteSecretLeak() is the single choke point both
+    // execRemoteWithSecretsUnlimited() branches (sync + detached) now funnel
+    // through — exercise it directly since a real render-node SSH connection
+    // isn't available in this test environment.
+    await it('scrubs a leaked secret out of stdout and stderr', () => {
+      const secrets = { SHARED_FAL_API_KEY: 'fal-live-abc123XYZ' };
+      const out = scrubRemoteSecretLeak(
+        { stdout: 'key=fal-live-abc123XYZ', stderr: 'err also has fal-live-abc123XYZ in it' },
+        secrets, 'render-node',
+      );
+      assert.ok(!out.stdout.includes('fal-live-abc123XYZ'));
+      assert.ok(!out.stderr.includes('fal-live-abc123XYZ'));
+      assert.ok(out.stdout.includes('***SHARED_FAL_API_KEY***'));
+      assert.ok(out.stderr.includes('***SHARED_FAL_API_KEY***'));
+    });
+
+    await it('scrubs a leaked secret out of the error field too', () => {
+      const secrets = { SHARED_KOKORO_API_KEY: 'kokoro-tok-9988' };
+      const out = scrubRemoteSecretLeak(
+        { stdout: '', stderr: '', error: 'command failed: bad key kokoro-tok-9988' },
+        secrets, 'render-node',
+      );
+      assert.ok(!out.error!.includes('kokoro-tok-9988'));
+      assert.ok(out.error!.includes('***SHARED_KOKORO_API_KEY***'));
+    });
+
+    await it('no leak present — output passes through unchanged', () => {
+      const secrets = { SHARED_FAL_API_KEY: 'fal-live-abc123XYZ' };
+      const out = scrubRemoteSecretLeak(
+        { stdout: 'normal output', stderr: '', error: undefined },
+        secrets, 'render-node',
+      );
+      assert.equal(out.stdout, 'normal output');
+      assert.equal(out.error, undefined);
+    });
+
+    await it('no secrets injected for this call — behaves exactly as before (empty map, no-op)', () => {
+      const out = scrubRemoteSecretLeak({ stdout: 'plain', stderr: 'plain-err' }, {}, 'render-node');
+      assert.equal(out.stdout, 'plain');
+      assert.equal(out.stderr, 'plain-err');
+    });
+  });
+
+  await suite('scrub-at-source guard — the three registry tools that inject broker-secret VALUES must self-scrub (2026-09-29)', async () => {
+    // Regression guard for the exact class of bug found in this task: a
+    // registry tool resolves broker/provider secret VALUES, hands them to a
+    // subprocess (local or remote), and returns that subprocess's own
+    // stdout/stderr as the tool result. If literal-value scrubOutput() is
+    // ever removed from one of these three call sites, this test fails loudly
+    // instead of the gap sitting silent until an agent finds it first.
+    const read = (p: string) => fs.readFileSync(path.join(process.cwd(), p), 'utf8');
+
+    await it('bash_run (broker/index.ts) scrubs stdout AND stderr with scrubOutput before returning', () => {
+      const src = read('src/broker/index.ts');
+      assert.match(src, /scrubOutput\(stdout,\s*env\)/);
+      assert.match(src, /scrubOutput\(stderr,\s*env\)/);
+    });
+
+    await it('run_skill_script (skill-runner.ts) scrubs stdout AND stderr with scrubOutput before returning', () => {
+      const src = read('src/system/skill-runner.ts');
+      assert.match(src, /scrubOutput\(stdout,\s*sub\.resolved\)/);
+      assert.match(src, /scrubOutput\(stderr,\s*sub\.resolved\)/);
+    });
+
+    await it('openmontage_exec (render-node-exec.ts) routes both call sites through scrubRemoteSecretLeak', () => {
+      const src = read('src/system/render-node-exec.ts');
+      // The generic helper definition is `scrubRemoteSecretLeak<T ...>(`, so
+      // the literal `scrubRemoteSecretLeak(` substring only matches call
+      // sites: detached-with-secrets branch (1) + sync secrets-path branch
+      // (1) = 2. Dropping either call site regresses this to 1 or 0.
+      const calls = src.match(/scrubRemoteSecretLeak\(/g) ?? [];
+      assert.equal(calls.length, 2, `expected 2 call sites, got ${calls.length}`);
+    });
+
+    await it('render-node-exec detached-with-secrets branch catches a throw and scrubs it before returning', () => {
+      // Regression guard for the throw-path asymmetry Oracle caught in review:
+      // the sync branch already scrubbed its catch, but a throw out of
+      // runDetached()/sshUpload in the detached branch had no try/catch and
+      // would propagate the raw env-file body (which contains secret VALUES)
+      // unscrubbed. Pin the try/catch + scrubOutput call so it can't be
+      // quietly dropped later.
+      const src = read('src/system/render-node-exec.ts');
+      const detachedSecretsBranch = src.slice(
+        src.indexOf('broker.withSecrets(secretNames, async (env) => {\n          const envVars'),
+        src.indexOf('return {\n      ok: res.ok'),
+      );
+      assert.match(detachedSecretsBranch, /try\s*\{/);
+      assert.match(detachedSecretsBranch, /catch\s*\(err\)/);
+      assert.match(detachedSecretsBranch, /scrubOutput\(\(err as Error\)\.message,\s*env\)/);
     });
   });
 
