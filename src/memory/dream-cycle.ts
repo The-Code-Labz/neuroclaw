@@ -33,6 +33,12 @@ import { getMemoryStore } from './memory-store';
 import { writeVaultNoteTool } from './memory-tools';
 import { initialSalience, clamp01, decayClassFor } from './memory-scorer';
 import * as SkillForge from '../system/skill-forge';
+import { incrementMetric } from '../system/metrics';
+import { parseLlmJson } from '../utils/json-repair';
+// Reused rather than re-derived: `classifyTruncation` encodes production
+// evidence about which finish/token shapes mean WHICH fault, and a second copy
+// here would drift from that evidence the first time either is tuned.
+import { describeCompletion, classifyTruncation } from './memory-extractor';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -263,6 +269,10 @@ Output ONE JSON object exactly matching:
 Respond with ONLY the JSON. No prose, no code fences.`;
 
 const TRANSCRIPT_BUDGET_CHARS = 64000;
+/** Output ceiling for one session analysis. Named so the truncation log can
+ *  report the budget alongside the tokens actually spent — a truncation is only
+ *  meaningful relative to the cap it hit. */
+const ANALYSIS_MAX_TOKENS = 4000;
 
 function renderMessage(m: MessageRow): string {
   return `[${m.role}${m.agent_id ? ' · ' + m.agent_id.slice(0, 8) : ''}] ${m.content}`;
@@ -309,7 +319,7 @@ async function analyzeSession(session: SessionRow, slice: MessageSlice): Promise
   try {
     const resp = await bgChatCompletion({
       model,
-      max_tokens:      4000,
+      max_tokens:      ANALYSIS_MAX_TOKENS,
       temperature:     0.2,
       response_format: { type: 'json_object' },
       messages: [
@@ -317,22 +327,72 @@ async function analyzeSession(session: SessionRow, slice: MessageSlice): Promise
         { role: 'user',   content: `Session: ${session.title ?? session.id}\n\n${transcript}` },
       ],
     }, { preferGemini: true, openrouterModel: config.background.geminiModel, label: 'dream:analyze' });
-    const raw = resp.choices[0]?.message?.content ?? '';
-    const parsed = JSON.parse(raw) as Partial<AnalysisOut>;
-    return {
-      ok: true,
-      covered,
-      analysis: {
-        decisions:  Array.isArray(parsed.decisions)  ? parsed.decisions.slice(0, 20).map(String)  : [],
-        patterns:   Array.isArray(parsed.patterns)   ? parsed.patterns.slice(0, 20).map(String)   : [],
-        procedures: Array.isArray(parsed.procedures) ? parsed.procedures.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
-        insights:   Array.isArray(parsed.insights)   ? parsed.insights.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
-      },
+    const raw      = resp.choices[0]?.message?.content ?? '';
+    const respMeta = { transport: 'openrouter', ...describeCompletion(resp, ANALYSIS_MAX_TOKENS) };
+
+    // Was a bare `JSON.parse(raw)`. Truncated output ("Unterminated string in
+    // JSON at position N") threw, and the catch below discarded the entire
+    // analysis — ~14% of sessions nightly.
+    const parsedJson = parseLlmJson(raw);
+    if (!parsedJson) {
+      const cause = classifyTruncation(respMeta);
+      logger.warn('dream-cycle: session analysis unparseable', {
+        sessionId: session.id, cause,
+        rawLength: raw.length, rawTail: raw.slice(-120), ...respMeta,
+      });
+      incrementMetric('dream_cycle.analysis.unparseable', { cause, ...respMeta });
+      return SKIPPED;
+    }
+
+    const parsed = parsedJson.value as Partial<AnalysisOut>;
+    const analysis = {
+      decisions:  Array.isArray(parsed.decisions)  ? parsed.decisions.slice(0, 20).map(String)  : [],
+      patterns:   Array.isArray(parsed.patterns)   ? parsed.patterns.slice(0, 20).map(String)   : [],
+      procedures: Array.isArray(parsed.procedures) ? parsed.procedures.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
+      insights:   Array.isArray(parsed.insights)   ? parsed.insights.slice(0, 10).filter(p => p && typeof p === 'object').map(p => ({ title: String(p.title ?? '').slice(0, 120), body: String(p.body ?? '').slice(0, 4000), tags: Array.isArray(p.tags) ? p.tags.slice(0, 6).map(String) : [] })).filter(p => p.title && p.body) : [],
     };
+
+    if (parsedJson.mode !== 'clean') {
+      const cause     = classifyTruncation(respMeta);
+      const recovered = analysis.decisions.length + analysis.patterns.length
+                      + analysis.procedures.length + analysis.insights.length;
+
+      // Nothing survived the cut. Advancing the watermark here would mark the
+      // session analyzed while extracting zero findings — strictly worse than
+      // the retry it replaces — so fall back to the pre-existing behaviour.
+      if (recovered === 0) {
+        logger.warn('dream-cycle: session analysis recovered nothing usable', {
+          sessionId: session.id, mode: parsedJson.mode, cause,
+          droppedChars: parsedJson.droppedChars, rawLength: raw.length, ...respMeta,
+        });
+        incrementMetric('dream_cycle.analysis.recovered_empty', { cause, ...respMeta });
+        return SKIPPED;
+      }
+
+      // Advancing the watermark on a PARTIAL result is deliberate, and is the
+      // point of the fix. The watermark's contract is "never past content the
+      // model never saw" — and the model DID see every covered message; it ran
+      // out of room to write its findings down. What is lost is part of the
+      // OUTPUT, not unread INPUT.
+      //
+      // Holding it back instead re-sends the same transcript every night and
+      // re-truncates at the same place. Measured over 7 days of logs that retry
+      // never once succeeded (one session failed 5x, one 4x, three 3x), and
+      // because the unanalyzed backlog keeps growing it gets *less* likely to.
+      logger.warn('dream-cycle: session analysis recovered from truncation', {
+        sessionId: session.id, mode: parsedJson.mode, cause,
+        droppedChars: parsedJson.droppedChars, recovered, ...respMeta,
+      });
+      incrementMetric('dream_cycle.analysis.recovered', { cause, ...respMeta });
+    }
+
+    return { ok: true, covered, analysis };
   } catch (err) {
-    // ok:false — the watermark stays put so this session is retried in full
-    // next run. A failed call must never look like "analyzed, nothing found".
-    logger.warn('dream-cycle: session analysis failed', { sessionId: session.id, error: (err as Error).message });
+    // Now reached only when the CALL itself throws — parse failures are handled
+    // above with their own diagnostics. ok:false still holds the watermark so
+    // the session is retried in full: a failed call must never look like
+    // "analyzed, nothing found".
+    logger.warn('dream-cycle: session analysis call failed', { sessionId: session.id, error: (err as Error).message });
     return SKIPPED;
   }
 }
@@ -646,6 +706,12 @@ Output a single JSON object:
 
 Respond with ONLY the JSON. No prose, no code fences.`;
 
+/** Output ceiling for plan generation. Deliberately NOT shared with
+ *  ANALYSIS_MAX_TOKENS: the two calls request different budgets, and reporting
+ *  a borrowed constant is how a 3000-token overrun gets diagnosed as a
+ *  4000-token one. */
+const PLAN_MAX_TOKENS = 3000;
+
 interface PlanOut {
   title:         string;
   summary:       string;
@@ -661,7 +727,7 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
   try {
     const resp = await bgChatCompletion({
       model,
-      max_tokens:      3000,
+      max_tokens:      PLAN_MAX_TOKENS,
       temperature:     0.3,
       response_format: { type: 'json_object' },
       messages: [
@@ -669,8 +735,28 @@ async function generatePlan(input: { decisions: string[]; patterns: string[]; pr
         { role: 'user',   content: userMsg },
       ],
     }, { preferMinimax: true, label: 'dream:plan' });
-    const raw = resp.choices[0]?.message?.content ?? '';
-    const p = JSON.parse(raw) as Partial<PlanOut>;
+    const raw      = resp.choices[0]?.message?.content ?? '';
+    const respMeta = { transport: 'minimax', ...describeCompletion(resp, PLAN_MAX_TOKENS) };
+
+    const parsedJson = parseLlmJson(raw);
+    if (!parsedJson) {
+      const cause = classifyTruncation(respMeta);
+      logger.warn('dream-cycle: plan generation unparseable', {
+        cause, rawLength: raw.length, rawTail: raw.slice(-120), ...respMeta,
+      });
+      incrementMetric('dream_cycle.plan.unparseable', { cause, ...respMeta });
+      return null;
+    }
+    if (parsedJson.mode !== 'clean') {
+      // No watermark gating here: every field below already falls back to a
+      // default, so a partial plan is strictly better than no plan at all.
+      const cause = classifyTruncation(respMeta);
+      logger.warn('dream-cycle: plan generation recovered from truncation', {
+        mode: parsedJson.mode, cause, droppedChars: parsedJson.droppedChars, ...respMeta,
+      });
+      incrementMetric('dream_cycle.plan.recovered', { cause, ...respMeta });
+    }
+    const p = parsedJson.value as Partial<PlanOut>;
     return {
       title:         String(p.title   ?? `Plan — ${new Date().toLocaleDateString('en-US', { timeZone: 'America/Los_Angeles' })}`).slice(0, 120),
       summary:       String(p.summary ?? '').slice(0, 600),

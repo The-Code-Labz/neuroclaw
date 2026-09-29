@@ -209,7 +209,15 @@ type CompletionLike = {
  *
  * Pure and total: no throw path, so it is safe on a failure branch.
  */
-export function describeCompletion(resp: CompletionLike): Record<string, unknown> {
+export function describeCompletion(
+  resp: CompletionLike,
+  /** The cap THIS call actually requested. Defaulted for extraction's own call
+   *  sites, but required from anywhere else: a truncation is only meaningful
+   *  relative to the budget it hit, so reporting a borrowed constant would make
+   *  a 3000-token overrun look like a 4000-token one and send the reader after
+   *  the wrong fix. */
+  maxTokens: number = EXTRACT_MAX_TOKENS,
+): Record<string, unknown> {
   const usage = resp?.usage;
   return {
     finish:           resp?.choices?.[0]?.finish_reason ?? null,
@@ -217,7 +225,7 @@ export function describeCompletion(resp: CompletionLike): Record<string, unknown
     promptTokens:     usage?.prompt_tokens ?? null,
     completionTokens: usage?.completion_tokens ?? null,
     reasoningTokens:  usage?.completion_tokens_details?.reasoning_tokens ?? null,
-    maxTokens:        EXTRACT_MAX_TOKENS,
+    maxTokens,
   };
 }
 
