@@ -1753,6 +1753,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     // every edit silently ran on Imagine 1 standard.
     { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'True image-to-image edit via the xAI API key (real source image sent to /images/edits). No browser session needed. Source must be PNG/JPEG/WebP, min 512 total pixels — GIF is rejected.' },
     { id: 'grok_image_compose', label: 'xAI · Grok Imagine Compose (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Blend two images via the xAI API key. No browser session needed.' },
+    // ── The OTHER Grok: browser session, not the API key ──────────────────────
+    // Separate backend from the three entries above — grok-web-agent (:7113),
+    // which mounts /root/.grok cookies and drives grok.com through Playwright.
+    // Neither of these was selectable in Studio at all (while the equivalent
+    // gemini_web_* provider was), so the web-session half of the xAPI/web split
+    // had no UI — the only Grok on offer was the API one.
+    //
+    // No `models`/`qualityMap`: the grok.com web tier exposes no model or tier
+    // selector (verified live). Listing a fake model here would send a quality
+    // the sidecar ignores — the same silent lie as the old 'grok-edit' stubs.
+    { id: 'grok_web_generate_image_batch', label: 'Grok Web · Imagine batch (X session)', tier: 2, models: [], requiresSession: true, argHint: 'returns the whole candidate batch (~12), not 1 image', note: 'Browser-session Grok via the grok-web sidecar. Grok Imagine’s web tier commits a batch of candidates server-side — there is no way to request exactly one. For a single image use the xAI direct-API providers instead. Requires a provisioned grok.com session.' },
+    { id: 'grok_web_edit_image', label: 'Grok Web · Imagine Edit (X session)', tier: 2, mode: 'edit', models: [], requiresSession: true, note: 'True image-to-image edit through grok.com’s Precise Edit composer, using the logged-in X session instead of the API key. grok.com moderates uploads: a refused source produces no result and surfaces as a timeout, not a refusal message. Requires a provisioned grok.com session.' },
   ];
 
   const STUDIO_IMAGE_PROVIDER_IDS = new Set(STUDIO_IMAGE_PROVIDERS.map(p => p.id));
@@ -2083,6 +2095,15 @@ export function registerApiRoutes(app: Hono<any>): void {
       case 'grok_image_edit':
       case 'grok_image_compose':
         return mcpServers.some(s => s.name === 'grok_image_edit' && s.enabled);
+      // The browser-session Grok is a SEPARATE MCP server ('grok_web', :7113)
+      // from the xAPI one ('grok_image_edit', :7112). Gating these on the xAPI
+      // server would report them healthy while the sidecar holding the cookies
+      // was down — and `default: return false` below means omitting them
+      // entirely makes both permanently unselectable in Studio.
+      case 'grok_web_generate_image':
+      case 'grok_web_generate_image_batch':
+      case 'grok_web_edit_image':
+        return mcpServers.some(s => s.name === 'grok_web' && s.enabled);
       default:
         return false;
     }
@@ -2240,7 +2261,12 @@ export function registerApiRoutes(app: Hono<any>): void {
         // tool has no real model selector.
         const styleMap: Record<string, 'auto' | 'vivid' | 'natural'> = { auto: 'auto', vivid: 'vivid', natural: 'natural' };
         toolArgs = { prompt, style: styleMap[model || ''] ?? rawStyle };
-      } else if (provider === 'gemini_image_generate' || provider === 'gemini_web_generate_image') {
+      } else if (provider === 'gemini_image_generate' || provider === 'gemini_web_generate_image'
+              || provider === 'grok_web_generate_image_batch') {
+        // Prompt-only, deliberately. These browser-session tools expose no
+        // model/quality selector; passing one would be silently ignored by the
+        // upstream UI. (Explicit rather than relying on the `{ prompt }`
+        // default, so a future edit to the default can't quietly change them.)
         toolArgs = { prompt };
       } else if (provider === 'kie_image') {
         toolArgs = { prompt, model, aspect_ratio: aspectRatio, output_format: 'png' };
@@ -2605,10 +2631,22 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'True image-to-image edit via the xAI API key (real source image sent to /images/edits). No browser session needed. Source must be PNG/JPEG/WebP, min 512 total pixels — GIF is rejected.' },
     { id: 'grok_image_compose', label: 'xAI · Grok Imagine Compose (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, supportsCompose: true, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Blend two images via the xAI API key. No browser session needed.' },
     // Real image-conditioned edit via the logged-in ChatGPT browser session
-    // (uploads actual image bytes, unlike Grok's vision-describe-then-regenerate
-    // roundtrip — see gpt_image_edit tool). Was never added to this manifest,
-    // so it was reachable by agents but invisible in Studio. 2026-08-09.
+    // (uploads actual image bytes). Was never added to this manifest, so it was
+    // reachable by agents but invisible in Studio. 2026-08-09.
+    // NOTE: this comment used to contrast against "Grok's vision-describe-then-
+    // regenerate roundtrip" — stale since 2026-09-29: grok_image_edit now posts
+    // the real source image to xAI /images/edits, and grok_web_edit_image below
+    // uploads the real bytes to grok.com. Both are true edits now.
     { id: 'gpt_image_edit', label: 'ChatGPT · GPT Image (session)', tier: 2, models: ['gpt-image-edit'], requiresSession: true, note: 'Requires a provisioned ChatGPT web session.' },
+    // ── The OTHER Grok: browser session, not the API key ──────────────────────
+    // grok-web-agent (:7113) — /root/.grok cookies + Playwright, a different
+    // backend from the two xAPI entries above. The Edit tab previously offered
+    // only the API Grok, so the web-session half of the xAPI/web split was
+    // unreachable from Studio despite the sidecar serving it all along.
+    //
+    // No `models`/`qualityMap` on purpose — grok.com's web tier has no model or
+    // tier selector; sending one would be silently ignored upstream.
+    { id: 'grok_web_edit_image', label: 'Grok Web · Imagine Edit (X session)', tier: 2, models: [], requiresSession: true, note: 'True image-to-image edit through grok.com’s Precise Edit composer via the logged-in X session. grok.com moderates uploads: a refused source yields no result and surfaces as a timeout rather than a refusal. Requires a provisioned grok.com session.' },
   ];
   const STUDIO_EDIT_PROVIDER_IDS = new Set(STUDIO_EDIT_PROVIDERS.map(p => p.id));
 
@@ -2812,6 +2850,17 @@ export function registerApiRoutes(app: Hono<any>): void {
         const p2 = await stageImageToTemp(secondImage, sessionId); tempFiles.push(p2);
         toolArgs = { image_paths: [p1, p2], prompt, ...(grokEditQuality(provider, model) ?? {}) };
       } else if (provider === 'gpt_image_edit') {
+        const p = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p);
+        toolArgs = { image_path: p, prompt };
+      } else if (provider === 'grok_web_edit_image') {
+        // Browser-session Grok. Same staged-file contract as the xAPI edit, but
+        // NO quality/model: grok.com's web tier exposes no tier selector, so
+        // sending one would be silently dropped upstream.
+        //
+        // The staged file must be readable INSIDE the grok-web-agent container,
+        // which is why docker-compose mounts the host's /tmp read-only there —
+        // stageImageToTemp writes to os.tmpdir() (== /tmp). Without that mount
+        // this fails with "image_path not found" on every call.
         const p = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };
       } else {

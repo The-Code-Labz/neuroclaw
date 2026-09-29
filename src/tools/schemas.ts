@@ -1298,17 +1298,40 @@ export const gptImageEditShape = {
 };
 export const gptImageEditSchema = z.object(gptImageEditShape);
 
+// quality MUST stay in lockstep with these tools' own descriptions and with
+// the sidecar's _QUALITY_MODELS table. 'v2' was added to the descriptions and
+// to the Python sidecar but missed here, so an agent passing quality:'v2' was
+// rejected at zod validation with a schema error, even though the tool
+// documented v2 as supported. (Studio's Edit tab calls tool.handler directly
+// and bypasses zod, so this only ever bit agents — silently, and only for the
+// newest model.) See grok-web/grok-image tests for the drift guard.
 export const grokImageEditShape = {
   prompt:     z.string().describe('Natural-language edit instruction.'),
   image_path: z.string().describe('Absolute path to the image to edit.'),
-  quality:    z.enum(['standard', 'hd']).optional().describe("Output quality. Default 'standard'."),
+  quality:    z.enum(['standard', 'hd', 'v2']).optional().describe("Output quality. Default 'standard'."),
 };
 export const grokImageEditSchema = z.object(grokImageEditShape);
+
+// ── grok-web (browser session) — distinct backend from the xAPI tools above ──
+// No `quality`/`model` field on purpose: the grok.com web tier exposes no model
+// or tier selector at all (verified live against the Imagine UI). Advertising
+// one would be silently ignored upstream — the same class of lie as the v2 gap
+// fixed directly above.
+export const grokWebEditImageShape = {
+  prompt:     z.string().describe('Description of the change to make to the image.'),
+  image_path: z.string().describe('Absolute path to the source image on disk.'),
+};
+export const grokWebEditImageSchema = z.object(grokWebEditImageShape);
+
+export const grokWebGenerateBatchShape = {
+  prompt: z.string().describe('What to generate. Returns the whole candidate batch, not one image.'),
+};
+export const grokWebGenerateBatchSchema = z.object(grokWebGenerateBatchShape);
 
 export const grokImageComposeShape = {
   prompt:      z.string().describe('Instruction guiding how to composite/blend the images.'),
   image_paths: z.array(z.string()).describe('Ordered absolute paths; referenced as "First image", "Second image", etc.'),
-  quality:     z.enum(['standard', 'hd']).optional().describe("Output quality. Default 'standard'."),
+  quality:     z.enum(['standard', 'hd', 'v2']).optional().describe("Output quality. Default 'standard'."),
 };
 export const grokImageComposeSchema = z.object(grokImageComposeShape);
 

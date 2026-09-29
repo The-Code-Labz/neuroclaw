@@ -836,6 +836,57 @@ async function deliverMcpImage(
   return null;
 }
 
+// ── MULTI-image MCP delivery ────────────────────────────────────────────────
+// deliverMcpImage() above uses `.find()` — the FIRST image block only. That is
+// correct for the single-result tools, but it silently destroys a batch:
+// grok.com's web tier commits a batch of candidates server-side (12 observed
+// live, 2026-09-29), and routing that through the singular helper would deliver
+// one and drop the rest with no error and nothing in the logs — making the
+// batch tool look like a slower, costlier grok_web_generate_image.
+//
+// Returns `urls` (every delivered image) AND `url` (the first) so consumers
+// that only understand one image still work. Studio's gen/edit routes read
+// `result.urls` first, so they light up the whole batch.
+async function deliverMcpImages(
+  raw: unknown,
+  ctx: ToolContext,
+  meta: { source: string; alt: string; label: string; model?: string | null },
+): Promise<{ ok: true; source: string; url: string; urls: string[]; count: number; instructions: string } | null> {
+  const arr: Array<{ type?: string; data?: string; mimeType?: string }> | null =
+    Array.isArray(raw)
+      ? (raw as Array<{ type?: string; data?: string; mimeType?: string }>)
+      : (raw && typeof raw === 'object' && Array.isArray((raw as { content?: unknown[] }).content)
+          ? (raw as { content: Array<{ type?: string; data?: string; mimeType?: string }> }).content
+          : null);
+  if (!arr) return null;
+  const blocks = arr.filter(b => b?.type === 'image' && typeof b?.data === 'string' && (b.data as string).length > 0);
+  if (blocks.length === 0) return null;
+
+  const urls: string[] = [];
+  for (const img of blocks) {
+    try {
+      const res = await deliverAndArchive(
+        { base64: img.data, mime_type: typeof img.mimeType === 'string' ? img.mimeType : 'image/jpeg', alt: meta.alt },
+        ctx,
+        { source: meta.source, prompt: meta.alt, model: meta.model ?? null },
+      );
+      if (res && typeof res === 'object' && (res as { ok?: boolean }).ok) {
+        urls.push((res as { url: string }).url);
+      }
+    } catch { /* one bad candidate must not sink the rest of the batch */ }
+  }
+  if (urls.length === 0) return null;
+
+  logHive('tool_result', `${meta.label}: delivered ${urls.length}/${blocks.length} inline (image blocks)`,
+    ctx.agentId ?? undefined, { label: meta.label }, ctx.runId ?? undefined, ctx.sessionId ?? undefined);
+  return {
+    ok: true, source: meta.label, url: urls[0], urls, count: urls.length,
+    instructions: urls.length === blocks.length
+      ? `All ${urls.length} image(s) already delivered inline. Reference them in your reply.`
+      : `${urls.length} of ${blocks.length} image(s) delivered inline; ${blocks.length - urls.length} failed to archive.`,
+  };
+}
+
 // ── Image-wrapper delivery helper ───────────────────────────────────────────
 // The curated image wrappers (gpt_image_*, grok_image_*, gemini_image_*) proxy
 // to their MCP server via callRegisteredTool. Those servers save the result to
@@ -2355,6 +2406,91 @@ Requires VENICE_API_KEY in .env.`,
       if (text.startsWith('Error')) return { ok: false, error: text };
       return { ok: true, source: 'grok_web/grok_web_generate_image', result: text || raw,
         instructions: 'Image was generated on the grok-web sidecar but no inline bytes were returned. Rebuild the grok-web-agent container (Task 7) to get inline delivery + gallery archiving.' };
+    },
+  },
+  {
+    name:        'grok_web_generate_image_batch',
+    description: `Generate a whole BATCH of image candidates via grok.com (Grok Imagine) using the logged-in X web session — no xAI API key.
+
+Grok Imagine's web tier batch-generates several candidates per prompt by design; the batch size is committed server-side and there is no way to ask this surface for exactly one (12 candidates observed live). Use this when you want the full set to choose from.
+
+For a guaranteed SINGLE image, use the direct-API tools instead — grok_image_edit / grok_image_compose (xAPI sidecar :7112), or generate_image. Those are one-image-per-call.
+
+⚠️ Browser-session backend: proxies to the grok-web sidecar (:7113, mounts /root/.grok cookies + Playwright). Requires a provisioned grok.com session (grok_web_import_cookies / grok_web_load_storage_state). This is a DIFFERENT backend from the xAPI Grok tools — do not treat them as interchangeable.`,
+    schema:      S.grokWebGenerateBatchSchema,
+    shape:       S.grokWebGenerateBatchShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      if (!prompt) return { ok: false, error: 'prompt is required' };
+
+      let raw: unknown;
+      try {
+        raw = await callTool('http://127.0.0.1:7113/mcp', 'grok_web_generate_image_batch', { prompt });
+      } catch (err) {
+        return { ok: false, error: `grok-web-agent (7113) call failed: ${(err as Error).message.slice(0, 200)}` };
+      }
+
+      // Plural delivery: the singular helper would keep 1 and silently bin the rest.
+      const viaBlocks = await deliverMcpImages(raw, ctx, {
+        source: 'grok_web_generate_image_batch', alt: prompt,
+        label: 'grok_web/grok_web_generate_image_batch', model: 'grok-imagine-web',
+      });
+      if (viaBlocks) return viaBlocks;
+
+      let text = '';
+      if (Array.isArray(raw)) {
+        text = (raw as Array<{ type?: string; text?: string }>)
+          .map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
+      } else if (typeof raw === 'string') {
+        text = raw.trim();
+      }
+      if (text.startsWith('Error')) return { ok: false, error: text };
+      return { ok: true, source: 'grok_web/grok_web_generate_image_batch', result: text || raw,
+        instructions: 'Batch ran on the grok-web sidecar but returned no inline bytes — the container predates inline image-block delivery; rebuild it.' };
+    },
+  },
+  {
+    name:        'grok_web_edit_image',
+    description: `Edit an existing image via grok.com's Grok Imagine web UI (whole-image edit through the post-upload "Precise Edit" composer), using the logged-in X session instead of the xAI API.
+
+Verified live as a TRUE image-to-image edit — the source image's composition, pose and lighting are preserved and only the requested change is applied.
+
+⚠️ Browser-session backend: proxies to the grok-web sidecar (:7113, mounts /root/.grok cookies + Playwright). The source file must be readable INSIDE that container — it mounts the host's /tmp read-only, so stage the image there (Studio's stageImageToTemp already does).
+
+⚠️ grok.com applies content moderation to uploads. A refused source is not reported as a refusal — the composer simply clears and no result is ever produced, which surfaces here as a timeout. A timeout on an otherwise healthy session usually means the source or prompt was refused, not that the tool is broken.
+
+The web tier may return more than one candidate; all of them are delivered. For a guaranteed single edit with no session/browser dependency, use grok_image_edit (direct xAI API, :7112) — a DIFFERENT backend, not interchangeable with this one.`,
+    schema:      S.grokWebEditImageSchema,
+    shape:       S.grokWebEditImageShape,
+    handler: async (args, ctx) => {
+      const prompt = (args.prompt ?? '').trim();
+      const imagePath = (args.image_path ?? '').trim();
+      if (!prompt)    return { ok: false, error: 'prompt is required' };
+      if (!imagePath) return { ok: false, error: 'image_path is required' };
+
+      let raw: unknown;
+      try {
+        raw = await callTool('http://127.0.0.1:7113/mcp', 'grok_web_edit_image', { prompt, image_path: imagePath });
+      } catch (err) {
+        return { ok: false, error: `grok-web-agent (7113) call failed: ${(err as Error).message.slice(0, 200)}` };
+      }
+
+      const viaBlocks = await deliverMcpImages(raw, ctx, {
+        source: 'grok_web_edit_image', alt: prompt,
+        label: 'grok_web/grok_web_edit_image', model: 'grok-imagine-web',
+      });
+      if (viaBlocks) return viaBlocks;
+
+      let text = '';
+      if (Array.isArray(raw)) {
+        text = (raw as Array<{ type?: string; text?: string }>)
+          .map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
+      } else if (typeof raw === 'string') {
+        text = raw.trim();
+      }
+      if (text.startsWith('Error')) return { ok: false, error: text };
+      return { ok: true, source: 'grok_web/grok_web_edit_image', result: text || raw,
+        instructions: 'Edit ran on the grok-web sidecar but returned no inline bytes — the container predates inline image-block delivery; rebuild it.' };
     },
   },
   {

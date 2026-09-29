@@ -525,6 +525,14 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
       'mcp__gpt_image__chatgpt_image_generate',
       'mcp__gpt_image__chatgpt_image_edit',
       'mcp__grok_web__grok_web_generate_image',
+      // Same reasoning as the line above — these two now have archiving
+      // wrappers (grok_web_generate_image_batch / grok_web_edit_image in
+      // registry.ts). Left unblocked, an agent calling the raw sidecar tool
+      // gets the image inline but nothing reaches the Gallery, and the
+      // returned /data/outputs path 404s because the sidecar's output volume
+      // is not mounted into the dashboard.
+      'mcp__grok_web__grok_web_generate_image_batch',
+      'mcp__grok_web__grok_web_edit_image',
       'mcp__gemini_web__gemini_generate_image',
       'mcp__gemini_web__gemini_edit_image',
       'mcp__grok_image_edit__grok_image_edit',

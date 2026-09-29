@@ -724,11 +724,16 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
                           API credentials) read-only, NO browser. Tools: generate_image,
                           grok_image_edit, grok_image_compose.
                 · web   — grok-web-agent sidecar :7113, mounts /root/.grok cookie jar
-                          + Playwright. Tool: grok_web_generate_image.
+                          + Playwright. Tools: grok_web_generate_image,
+                          grok_web_generate_image_batch, grok_web_edit_image.
               The three xAPI tools were previously labelled "(X session)" / "Aurora",
-              and the one genuinely session-based tool was missing from this list
+              and the genuinely session-based tools were missing from this list
               entirely — so picking the right Grok was impossible from this screen.
               Verified against pydantic-agents/docker-compose.yml (credential mounts).
+
+              NOTE on the web tier: it batch-generates by design (~12 candidates
+              per prompt, committed server-side) and exposes no model/quality
+              selector. Pick an xAPI tool when exactly one image is wanted.
             */}
             {[
               ['generate_image',          'Grok Imagine (xAPI · direct) — no cookies'],
@@ -736,7 +741,9 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
               ['abacus_image',            'Abacus Flux — no cookies'],
               ['grok_image_edit',         'Grok Imagine edit (xAPI · direct) — no cookies'],
               ['grok_image_compose',      'Grok Imagine compose (xAPI · direct) — no cookies'],
-              ['grok_web_generate_image', 'Grok web image (X session cookies)'],
+              ['grok_web_generate_image', 'Grok web image — 1 of batch (X session cookies)'],
+              ['grok_web_generate_image_batch', 'Grok web image — full batch ~12 (X session cookies)'],
+              ['grok_web_edit_image',     'Grok web image edit (X session cookies)'],
               ['gpt_image_generate',      'GPT image (ChatGPT session)'],
               ['gpt_image_edit',          'GPT image edit (ChatGPT session)'],
               ['gemini_image_generate',   'Gemini image (Gemini session)'],

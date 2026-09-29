@@ -74,6 +74,11 @@ const RETRY_SAFE_MUTATE = new Set<string>([
   'generate_image_venice',
   'gemini_web_generate_image',
   'grok_web_generate_image',
+  // Browser-session Grok. Both are retry-safe for the same reason as the
+  // single-image tool above: they create NEW media and mutate nothing the
+  // caller owns, so a retry duplicates output rather than corrupting state.
+  'grok_web_generate_image_batch',
+  'grok_web_edit_image',
 ]);
 
 export function getSideEffect(name: string, category?: ToolCategory): SideEffect {
