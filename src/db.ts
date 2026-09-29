@@ -19,6 +19,17 @@ export function getDb(): Database.Database {
     db.pragma('busy_timeout = 5000');
     initSchema(db);
     runMigrations(db);
+    // [ASAGI] Backstop for the dormant FK-pragma-restore bug: each migration
+    // site now restores foreign_keys via `finally` (withForeignKeysSuspended),
+    // but a silent `logger.warn` is exactly what let this go unnoticed for as
+    // long as it did. Escalate loudly (error, not warn) if enforcement is
+    // somehow still off after every migration has had a chance to restore it,
+    // and force it back on rather than leaving the process to run unguarded.
+    const fkAfterMigrations = db.pragma('foreign_keys', { simple: true }) as number;
+    if (!fkAfterMigrations) {
+      logger.error('[db] foreign_keys enforcement is OFF after runMigrations() completed — forcing back ON. This should be unreachable; investigate which migration failed to restore it.');
+      db.pragma('foreign_keys = ON');
+    }
     migrateDeprecatedProviders(db);
     // MUST run after the provider rewrites above — those are raw SQL and bypass
     // the dual-model write guard, so they can strand a local_model on a plane
@@ -36,7 +47,7 @@ export function getDb(): Database.Database {
   return db;
 }
 
-function initSchema(database: Database.Database): void {
+export function initSchema(database: Database.Database): void {
   database.exec(`
     CREATE TABLE IF NOT EXISTS agents (
       id                  TEXT PRIMARY KEY,
@@ -744,7 +755,29 @@ function initSchema(database: Database.Database): void {
   logger.info('Database schema initialized');
 }
 
-function runMigrations(database: Database.Database): void {
+/**
+ * Run a migration body with FK enforcement suspended, and ALWAYS restore
+ * whatever the pragma's value was BEFORE we touched it — even if `fn` throws.
+ *
+ * [ASAGI] Previously each of the 3 call sites below did
+ * `pragma('foreign_keys = OFF')` ... exec(...) ... `pragma('foreign_keys = ON')`,
+ * with the re-enable on the happy path only. Any migration failure — thrown or
+ * caught by an outer try/catch that only `logger.warn`s — left FK enforcement
+ * OFF for the rest of the process lifetime, silently. Restoring the PRIOR value
+ * (rather than hardcoding ON) matters too: this helper must not assume the
+ * caller wanted enforcement on if it genuinely wasn't before.
+ */
+export function withForeignKeysSuspended(database: Database.Database, fn: () => void): void {
+  const priorFk = database.pragma('foreign_keys', { simple: true }) as number;
+  database.pragma('foreign_keys = OFF');
+  try {
+    fn();
+  } finally {
+    database.pragma(`foreign_keys = ${priorFk ? 'ON' : 'OFF'}`);
+  }
+}
+
+export function runMigrations(database: Database.Database): void {
   const alters = [
     "ALTER TABLE agents ADD COLUMN role TEXT DEFAULT 'agent'",
     "ALTER TABLE agents ADD COLUMN capabilities TEXT DEFAULT '[]'",
@@ -1926,7 +1959,7 @@ function runMigrations(database: Database.Database): void {
   } catch { /* treat as missing — tasks table not yet created */ }
 
   if (!hasFailureCount) {
-    database.pragma('foreign_keys = OFF');
+    withForeignKeysSuspended(database, () => {
     database.exec(`
       CREATE TABLE tasks_v2 (
         id                  TEXT PRIMARY KEY,
@@ -1982,8 +2015,8 @@ function runMigrations(database: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_tasks_agent_status  ON tasks(agent_id, status);
       CREATE INDEX IF NOT EXISTS idx_tasks_archon_id     ON tasks(archon_task_id) WHERE archon_task_id IS NOT NULL;
     `);
-    database.pragma('foreign_keys = ON');
     logger.info('Tasks migration: added failure_count/last_error, extended status CHECK to include failed');
+    });
   }
 
   // v3.2: extend runs.status CHECK to include 'paused' | 'detached' | 'dropped' | 'stopped'.
@@ -1994,7 +2027,7 @@ function runMigrations(database: Database.Database): void {
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'"
     ).get() as { sql: string } | undefined;
     if (row && !row.sql.includes("'paused'")) {
-      database.pragma('foreign_keys = OFF');
+      withForeignKeysSuspended(database, () => {
       database.exec(`
         CREATE TABLE runs_v2 (
           id                  TEXT PRIMARY KEY,
@@ -2038,8 +2071,8 @@ function runMigrations(database: Database.Database): void {
         CREATE INDEX IF NOT EXISTS idx_runs_status    ON runs(status);
         CREATE INDEX IF NOT EXISTS idx_runs_heartbeat ON runs(status, last_heartbeat_at);
       `);
-      database.pragma('foreign_keys = ON');
       logger.info('Runs migration: extended status CHECK to include paused/detached/dropped/stopped');
+      });
     }
   } catch (err) {
     logger.warn('runs status-check migration skipped', { err: String(err) });
@@ -2054,7 +2087,7 @@ function runMigrations(database: Database.Database): void {
       "SELECT sql FROM sqlite_master WHERE type='table' AND name='tasks'"
     ).get() as { sql: string } | undefined;
     if (tasksRow && !tasksRow.sql.includes("'blocked'")) {
-      database.pragma('foreign_keys = OFF');
+      withForeignKeysSuspended(database, () => {
       database.exec(`
         CREATE TABLE tasks_v3 (
           id                  TEXT PRIMARY KEY,
@@ -2115,8 +2148,8 @@ function runMigrations(database: Database.Database): void {
         CREATE INDEX IF NOT EXISTS idx_tasks_agent_status  ON tasks(agent_id, status);
         CREATE INDEX IF NOT EXISTS idx_tasks_archon_id     ON tasks(archon_task_id) WHERE archon_task_id IS NOT NULL;
       `);
-      database.pragma('foreign_keys = ON');
       logger.info('Tasks migration: extended status CHECK to include blocked/cancelled; added sweep metadata columns');
+      });
     }
   } catch (err) {
     logger.warn('tasks status-extension migration skipped', { err: String(err) });
