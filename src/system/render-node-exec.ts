@@ -199,8 +199,19 @@ async function execRemoteWithSecretsUnlimited(opts: RemoteExecOpts): Promise<Rem
         () => broker.withSecrets(secretNames, async (env) => {
           const envVars: Record<string, string> = {};
           for (const n of secretNames) envVars[n] = env[n] ?? '';
-          const out = await runDetached(envVars);
-          return scrubRemoteSecretLeak(out, env, machine);
+          const started = Date.now();
+          try {
+            const out = await runDetached(envVars);
+            return scrubRemoteSecretLeak(out, env, machine);
+          } catch (err) {
+            // A genuine throw out of sshUpload/sshRunCommand (not a known
+            // fail()-shaped result) would otherwise propagate the env-file
+            // body — which literally contains secret VALUES — unscrubbed
+            // through this closure. Same choke point as the sync catch below.
+            const msg = scrubOutput((err as Error).message, env).scrubbed;
+            return { ok: false, machine, exitCode: null, stdout: '', stderr: '', error: msg,
+              durationMs: Date.now() - started, injectedSecrets: secretNames };
+          }
         }),
       );
     }

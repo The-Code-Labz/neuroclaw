@@ -1043,6 +1043,23 @@ async function suite(name: string, fn: () => Promise<void>): Promise<void> {
       const calls = src.match(/scrubRemoteSecretLeak\(/g) ?? [];
       assert.equal(calls.length, 2, `expected 2 call sites, got ${calls.length}`);
     });
+
+    await it('render-node-exec detached-with-secrets branch catches a throw and scrubs it before returning', () => {
+      // Regression guard for the throw-path asymmetry Oracle caught in review:
+      // the sync branch already scrubbed its catch, but a throw out of
+      // runDetached()/sshUpload in the detached branch had no try/catch and
+      // would propagate the raw env-file body (which contains secret VALUES)
+      // unscrubbed. Pin the try/catch + scrubOutput call so it can't be
+      // quietly dropped later.
+      const src = read('src/system/render-node-exec.ts');
+      const detachedSecretsBranch = src.slice(
+        src.indexOf('broker.withSecrets(secretNames, async (env) => {\n          const envVars'),
+        src.indexOf('return {\n      ok: res.ok'),
+      );
+      assert.match(detachedSecretsBranch, /try\s*\{/);
+      assert.match(detachedSecretsBranch, /catch\s*\(err\)/);
+      assert.match(detachedSecretsBranch, /scrubOutput\(\(err as Error\)\.message,\s*env\)/);
+    });
   });
 
   await suite('subprocessSecrets — buildAgentScopedEnv', async () => {
