@@ -3562,7 +3562,7 @@ Requires VOIDAI_API_KEY in .env.`,
   },
   {
     name:        'grok_image_edit',
-    description: `Edit an image using a natural-language prompt via Grok vision + image generation.
+    description: `Edit an image using a natural-language prompt via Grok's direct image-edit endpoint (true image-to-image: your actual source image is sent, not a text description of it).
 
 Uses the xAI DIRECT API (credentials from ~/.hermes/auth.json xai-oauth pool, or XAI_API_KEY) — NOT a browser session. Proxies to the grok-image-agent sidecar on port 7112, which mounts ~/.hermes read-only and runs no browser at all.
 

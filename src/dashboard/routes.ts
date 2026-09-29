@@ -1751,7 +1751,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // `models` lists the real xAI ids so the quality tier is selectable at all;
     // the previous 'grok-edit'/'grok-compose' placeholders mapped to nothing, so
     // every edit silently ran on Imagine 1 standard.
-    { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Vision-describe then regenerate, via the xAI API key. No browser session needed.' },
+    { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'True image-to-image edit via the xAI API key (real source image sent to /images/edits). No browser session needed. Source must be PNG/JPEG/WebP, min 512 total pixels — GIF is rejected.' },
     { id: 'grok_image_compose', label: 'xAI · Grok Imagine Compose (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Blend two images via the xAI API key. No browser session needed.' },
   ];
 
@@ -2602,7 +2602,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // xAI DIRECT API (grok-image-agent :7112, ~/.hermes credentials, no browser).
     // Previously mislabelled "Aurora … (session)" with requiresSession:true and
     // placeholder model ids — see the matching note in STUDIO_IMAGE_PROVIDERS.
-    { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Vision-describe then regenerate, via the xAI API key. No browser session needed.' },
+    { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'True image-to-image edit via the xAI API key (real source image sent to /images/edits). No browser session needed. Source must be PNG/JPEG/WebP, min 512 total pixels — GIF is rejected.' },
     { id: 'grok_image_compose', label: 'xAI · Grok Imagine Compose (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, supportsCompose: true, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Blend two images via the xAI API key. No browser session needed.' },
     // Real image-conditioned edit via the logged-in ChatGPT browser session
     // (uploads actual image bytes, unlike Grok's vision-describe-then-regenerate
