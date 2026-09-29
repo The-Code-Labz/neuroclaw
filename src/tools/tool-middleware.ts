@@ -17,6 +17,7 @@
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { logToolCall } from '../system/hive-mind';
+import { startRunStep, finishRunStep, type RunStepStatus } from '../system/run-steps';
 import { getAgentById } from '../db';
 import type { ToolContext } from './context';
 import type { MetaEvent } from '../agent/alfred';
@@ -416,98 +417,134 @@ export async function invokeTool(params: {
   let lastError: unknown;
   let lastOutcome: ToolOutcome = 'success';
   let sawInternalRetry = false;
+  let attemptsMade = 0;
+  let suppressedByBreaker = false;
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    lastResult = undefined;
-    lastError = undefined;
-    let inFlightId: string | undefined;
+  // Traces tab Phase A (spec: 2026-09-28-traces-tab-run-steps). One span per
+  // invokeTool call — covers the whole retry loop, not per attempt. Guarded
+  // (never throws) and settled in the `finally` below regardless of which of
+  // the function's several exit points is taken, so a throw between insert
+  // and finish can never leave a permanent 'running' row outside of an actual
+  // process crash (which the stale-row sweeper in run-steps.ts handles).
+  const stepId = startRunStep({
+    runId: ctx.runId, sessionId: ctx.sessionId, agentId: ctx.agentId,
+    toolName: name, category, args: params.args,
+  });
 
-    try {
-      // Spend-breaker: count EACH attempt against the daily ceiling (F5).
-      if (estCost > 0) {
-        const gate = checkSpendBreaker({ userId, tool: name, estUsd: estCost });
-        if (!gate.allowed) {
-          lastOutcome = 'rate_limited';
-          lastError = new Error(`Studio spend breaker: ${gate.reason ?? 'rate_limited'}`);
-          break;
+  try {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      attemptsMade = attempt;
+      lastResult = undefined;
+      lastError = undefined;
+      let inFlightId: string | undefined;
+
+      try {
+        // Spend-breaker: count EACH attempt against the daily ceiling (F5).
+        if (estCost > 0) {
+          const gate = checkSpendBreaker({ userId, tool: name, estUsd: estCost });
+          if (!gate.allowed) {
+            lastOutcome = 'rate_limited';
+            lastError = new Error(`Studio spend breaker: ${gate.reason ?? 'rate_limited'}`);
+            break;
+          }
+          inFlightId = gate.inFlightId;
         }
-        inFlightId = gate.inFlightId;
-      }
 
-      lastResult = await run();
-      lastOutcome = classifyOutcome(lastResult);
-      if (
-        lastResult &&
-        typeof lastResult === 'object' &&
-        (lastResult as { retriedInternally?: boolean }).retriedInternally === true
-      ) {
-        sawInternalRetry = true;
-      }
+        lastResult = await run();
+        lastOutcome = classifyOutcome(lastResult);
+        if (
+          lastResult &&
+          typeof lastResult === 'object' &&
+          (lastResult as { retriedInternally?: boolean }).retriedInternally === true
+        ) {
+          sawInternalRetry = true;
+        }
 
-      if (lastOutcome === 'success') {
+        if (lastOutcome === 'success') {
+          if (inFlightId) releaseSpendBreaker(inFlightId);
+          return maybeCompressToolResult(name, category, lastResult, ctx);
+        }
+      } catch (err) {
+        lastError = err;
+        lastOutcome = classifyOutcome(undefined, err);
+        if (err && typeof err === 'object' && (err as { retriedInternally?: boolean }).retriedInternally === true) {
+          sawInternalRetry = true;
+        }
+      } finally {
         if (inFlightId) releaseSpendBreaker(inFlightId);
+      }
+
+      // The provider helper already exhausted its own retry budget — do not stack
+      // another 3 boundary attempts on top (F4).
+      if (sawInternalRetry) {
+        logger.info('tool-boundary: skipping retry — provider already retried internally', { tool: name, attempt });
+        break;
+      }
+
+      // No more attempts.
+      if (attempt >= maxAttempts) break;
+
+      // Permanent failures and unsafe mutating transients are not retried.
+      if (lastOutcome === 'permanent' || !retrySafe) break;
+
+      // Spaced backoff: 30s → 60s → 120s + jitter. rate_limited honors Retry-After.
+      let delayMs = RETRY_DELAYS_MS[attempt - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
+      if (lastOutcome === 'rate_limited') {
+        const retryAfter = parseRetryAfterMs(lastError, lastResult);
+        if (retryAfter !== undefined && retryAfter > 0) delayMs = retryAfter;
+      }
+      delayMs += Math.floor(Math.random() * RETRY_JITTER_MS);
+
+      logger.warn('tool-boundary: retryable outcome, backing off', {
+        tool: name, attempt, outcome: lastOutcome, retrySafe, delayMs,
+      });
+      await delay(delayMs);
+    }
+
+    // Settled failure: feed the tool phase into the self-heal storm-breaker.
+    if (lastOutcome !== 'success') {
+      const rawError =
+        lastError instanceof Error
+          ? lastError.message
+          : lastResult && typeof lastResult === 'object'
+            ? String((lastResult as { error?: string }).error ?? '')
+            : String(lastError ?? '');
+      const decision = onToolFailed({
+        toolName: name,
+        error: rawError || `${name} settled as ${lastOutcome}`,
+        outcome: lastOutcome,
+        runId: ctx.runId ?? undefined,
+      });
+      if (decision.suppress) {
+        suppressedByBreaker = true;
+        lastResult = {
+          ok: false,
+          error: `Self-heal storm-breaker suppressed repeated ${lastOutcome} failures for ${name}. Try again shortly.`,
+        };
         return maybeCompressToolResult(name, category, lastResult, ctx);
       }
-    } catch (err) {
-      lastError = err;
-      lastOutcome = classifyOutcome(undefined, err);
-      if (err && typeof err === 'object' && (err as { retriedInternally?: boolean }).retriedInternally === true) {
-        sawInternalRetry = true;
-      }
-    } finally {
-      if (inFlightId) releaseSpendBreaker(inFlightId);
     }
 
-    // The provider helper already exhausted its own retry budget — do not stack
-    // another 3 boundary attempts on top (F4).
-    if (sawInternalRetry) {
-      logger.info('tool-boundary: skipping retry — provider already retried internally', { tool: name, attempt });
-      break;
-    }
-
-    // No more attempts.
-    if (attempt >= maxAttempts) break;
-
-    // Permanent failures and unsafe mutating transients are not retried.
-    if (lastOutcome === 'permanent' || !retrySafe) break;
-
-    // Spaced backoff: 30s → 60s → 120s + jitter. rate_limited honors Retry-After.
-    let delayMs = RETRY_DELAYS_MS[attempt - 1] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
-    if (lastOutcome === 'rate_limited') {
-      const retryAfter = parseRetryAfterMs(lastError, lastResult);
-      if (retryAfter !== undefined && retryAfter > 0) delayMs = retryAfter;
-    }
-    delayMs += Math.floor(Math.random() * RETRY_JITTER_MS);
-
-    logger.warn('tool-boundary: retryable outcome, backing off', {
-      tool: name, attempt, outcome: lastOutcome, retrySafe, delayMs,
-    });
-    await delay(delayMs);
-  }
-
-  // Settled failure: feed the tool phase into the self-heal storm-breaker.
-  if (lastOutcome !== 'success') {
-    const rawError =
-      lastError instanceof Error
-        ? lastError.message
-        : lastResult && typeof lastResult === 'object'
-          ? String((lastResult as { error?: string }).error ?? '')
-          : String(lastError ?? '');
-    const decision = onToolFailed({
+    if (lastError) throw lastError;
+    return maybeCompressToolResult(name, category, lastResult, ctx);
+  } finally {
+    const status: RunStepStatus = suppressedByBreaker
+      ? 'blocked'
+      : lastOutcome === 'success' ? 'success'
+      : lastOutcome === 'rate_limited' ? 'rate_limited'
+      : 'error';
+    const resultErrorField = lastResult && typeof lastResult === 'object'
+      ? (lastResult as { error?: string }).error
+      : undefined;
+    const errorText: string | undefined = status === 'success' ? undefined :
+      lastError instanceof Error ? lastError.message : (resultErrorField || undefined);
+    finishRunStep(stepId, {
       toolName: name,
-      error: rawError || `${name} settled as ${lastOutcome}`,
-      outcome: lastOutcome,
-      runId: ctx.runId ?? undefined,
+      status,
+      attempts: attemptsMade,
+      retriedInternally: sawInternalRetry,
+      output: lastResult,
+      error: errorText,
     });
-    if (decision.suppress) {
-      const suppressed = {
-        ok: false,
-        error: `Self-heal storm-breaker suppressed repeated ${lastOutcome} failures for ${name}. Try again shortly.`,
-      };
-      return maybeCompressToolResult(name, category, suppressed, ctx);
-    }
   }
-
-  if (lastError) throw lastError;
-  return maybeCompressToolResult(name, category, lastResult, ctx);
 }

@@ -52,6 +52,7 @@ import { execRemoteWithSecrets, renderNodePing } from '../system/render-node-exe
 import { markTurnDone, startTurn, clearTurn } from '../agent/turn-state';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
+import { getRunSteps, listTraceSummaries } from '../system/run-steps';
 import { broadcastIntroduction } from '../system/herald';
 import { extractCapabilitiesFromPrompt } from '../agent/capability-extractor';
 import { taskEvents, getTasksBySession, type BackgroundTask } from '../system/background-tasks';
@@ -6894,6 +6895,27 @@ except Exception as e:
     const run = getRun(c.req.param('id'));
     if (!run) return c.json({ error: 'run not found' }, 404);
     return c.json({ run, events: getRunHiveEvents(run.id) });
+  });
+
+  // ── Traces tab Phase A (spec: 2026-09-28-traces-tab-run-steps) ────────────
+  // Deliberately NOT inlined into /api/runs/:id above — that endpoint is
+  // already consumed elsewhere and a large steps array would bloat every
+  // existing caller (spec §5). Same /api/* dashboard-token guard as /api/runs.
+  app.get('/api/runs/:id/steps', (c) => {
+    const run = getRun(c.req.param('id'));
+    if (!run) return c.json({ error: 'run not found' }, 404);
+    return c.json({ steps: getRunSteps(run.id) });
+  });
+  app.get('/api/traces', (c) => {
+    return c.json({
+      runs: listTraceSummaries({
+        agent:  c.req.query('agent')  ?? undefined,
+        status: c.req.query('status') ?? undefined,
+        tool:   c.req.query('tool')   ?? undefined,
+        since:  c.req.query('since')  ?? undefined,
+        limit:  intQuery(c.req.query('limit'), 100),
+      }),
+    });
   });
 
   app.get('/api/config', (c) => {

@@ -1525,6 +1525,38 @@ export function runMigrations(database: Database.Database): void {
   // local_model, so an unsupported pair is REFUSED rather than stored-and-ignored.
   'ALTER TABLE agents ADD COLUMN local_model TEXT',
   'ALTER TABLE agents ADD COLUMN local_provider TEXT',
+
+  // Traces tab Phase A (spec: 2026-09-28-traces-tab-run-steps). Per-tool-call
+  // span, dual-written alongside the existing hive_mind tool_call event — see
+  // src/system/run-steps.ts for the writer. `run_id` is deliberately NOT a
+  // FK (many calls have no active run: cron/MCP/sub-agent work) and `seq` is
+  // an in-process monotonic counter, NOT wall-clock — `created_at`-style
+  // whole-second timestamps elsewhere in this DB cannot order same-second
+  // tool calls, which is the reason a waterfall couldn't be built on hive_mind.
+  `CREATE TABLE IF NOT EXISTS run_steps (
+    id             TEXT PRIMARY KEY,
+    run_id         TEXT,
+    session_id     TEXT,
+    agent_id       TEXT REFERENCES agents(id),
+    seq            INTEGER NOT NULL,
+    tool_name      TEXT NOT NULL,
+    category       TEXT,
+    status         TEXT NOT NULL DEFAULT 'running'
+                   CHECK(status IN ('running','success','error','rate_limited','blocked')),
+    attempts       INTEGER NOT NULL DEFAULT 1,
+    retried_internally INTEGER NOT NULL DEFAULT 0,
+    input_preview  TEXT,
+    output_preview TEXT,
+    error_text     TEXT,
+    started_at_ms  INTEGER NOT NULL,
+    ended_at_ms    INTEGER,
+    duration_ms    INTEGER
+  )`,
+  'CREATE INDEX IF NOT EXISTS idx_run_steps_run     ON run_steps(run_id, seq)',
+  'CREATE INDEX IF NOT EXISTS idx_run_steps_started ON run_steps(started_at_ms DESC)',
+  'CREATE INDEX IF NOT EXISTS idx_run_steps_tool    ON run_steps(tool_name, started_at_ms DESC)',
+  `CREATE INDEX IF NOT EXISTS idx_run_steps_open    ON run_steps(status, started_at_ms)
+                                                     WHERE status = 'running'`,
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }

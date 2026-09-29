@@ -269,7 +269,7 @@ export interface ToolTraceCtx {
  * execution time and are never model-visible), but a user could paste a key into
  * a prompt-style arg — so scrub the common shapes before they hit the feed.
  */
-function redactTracePreview(s: string): string {
+export function redactTracePreview(s: string): string {
   return s
     .replace(/\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|GOCSPX-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b/g, '‹redacted›')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, '$1‹redacted›');
