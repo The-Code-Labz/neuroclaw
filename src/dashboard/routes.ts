@@ -103,6 +103,7 @@ import {
   listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
 } from '../db';
 import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage } from '../image/image-archive';
+import type { ImageQuality } from '../image/image-service';
 import { registry } from '../tools/registry';
 import type { ToolContext } from '../tools/context';
 import { homedir, tmpdir } from 'os';
@@ -1700,7 +1701,10 @@ export function registerApiRoutes(app: Hono<any>): void {
     degraded?:       boolean;
     note?:           string;
     argHint?:        string;
-    qualityMap?:     Record<string, 'standard' | 'hd'>;
+    // Maps a selectable model id -> the `quality` arg the tool expects. Typed
+    // from ImageQuality so a new xAI tier can't be added here without the
+    // service learning it (the 'v2' drift that shipped Imagine 2 as Imagine 1).
+    qualityMap?:     Record<string, ImageQuality>;
     // ── Capability metadata (drives which extra controls the UI shows) ──
     resolutions?:    string[];   // resolution tiers this provider honors (generate)
     supportsSafety?: boolean;    // fal-style content-filter tolerance (1..6)
@@ -1713,7 +1717,12 @@ export function registerApiRoutes(app: Hono<any>): void {
 
   const STUDIO_IMAGE_PROVIDERS: StudioProviderMeta[] = [
     { id: 'abacus_image', label: 'Abacus AI', tier: 1, modelsSource: 'abacus', models: ABACUS_IMAGE_MODELS, requiresSession: false, argHint: 'up to 4 images', supportsCount: true, resolutions: ['1K', '2K', '4K'] },
-    { id: 'generate_image', label: 'xAI · Grok Imagine', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality'], requiresSession: false, argHint: '1 image per prompt', qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd' } },
+    // xAI direct API (~/.hermes xai-oauth pool) — NOT the grok.com web session.
+    // Three live models verified against GET /v1/models 2026-09-29: Grok Imagine 1
+    // in two tiers, plus Grok Imagine 2 as a SEPARATE family (not an 'hd' tier).
+    // Every entry in `models` MUST have a qualityMap key — an unmapped model
+    // sends no quality and silently renders on standard.
+    { id: 'generate_image', label: 'xAI · Grok Imagine (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, argHint: '1 image per prompt', qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' } },
     { id: 'generate_image_venice', label: 'Venice', tier: 1, modelsSource: 'venice', models: STATIC_VENICE_IMAGE_MODELS, requiresSession: false, argHint: 'supports width/height/negative prompt', supportsNegative: true },
     { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
@@ -1732,8 +1741,18 @@ export function registerApiRoutes(app: Hono<any>): void {
     { id: 'gpt_image_generate', label: 'ChatGPT · GPT Image (session)', tier: 2, models: ['auto', 'vivid', 'natural'], requiresSession: true, note: 'Requires a provisioned ChatGPT browser session.' },
     { id: 'gemini_image_generate', label: 'Gemini · Nano Banana (session)', tier: 2, models: ['gemini-generate'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
     { id: 'gemini_web_generate_image', label: 'Gemini Web · Imagen (session)', tier: 2, models: ['imagen-3'], requiresSession: true, note: 'Requires a provisioned Gemini browser session.' },
-    { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, mode: 'edit', models: ['grok-edit'], requiresSession: true, note: 'Edit-only via Grok web session. Generation is covered by xAI · Grok Imagine.' },
-    { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, mode: 'edit', models: ['grok-compose'], requiresSession: true, note: 'Compose/blend via Grok web session. Generation is covered by xAI · Grok Imagine.' },
+    // These two run on the xAI DIRECT API (grok-image-agent sidecar :7112, which
+    // mounts ~/.hermes read-only and runs no browser). They were previously
+    // labelled "Aurora … (session)" with requiresSession:true — flatly wrong, and
+    // it made agents and operators pick the wrong Grok. The browser-session Grok
+    // is grok_web_generate_image on the separate grok-web-agent sidecar (:7113,
+    // mounts /root/.grok cookies + Playwright).
+    //
+    // `models` lists the real xAI ids so the quality tier is selectable at all;
+    // the previous 'grok-edit'/'grok-compose' placeholders mapped to nothing, so
+    // every edit silently ran on Imagine 1 standard.
+    { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Vision-describe then regenerate, via the xAI API key. No browser session needed.' },
+    { id: 'grok_image_compose', label: 'xAI · Grok Imagine Compose (direct API)', tier: 1, mode: 'edit', models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Blend two images via the xAI API key. No browser session needed.' },
   ];
 
   const STUDIO_IMAGE_PROVIDER_IDS = new Set(STUDIO_IMAGE_PROVIDERS.map(p => p.id));
@@ -2524,7 +2543,25 @@ export function registerApiRoutes(app: Hono<any>): void {
     supportsCompose?: boolean; // Grok blend (2 images)
     resolutions?:    string[];
     resolutionModels?: string[]; // subset of `models` that actually accept `resolution` (Venice edit)
+    // Maps a selectable model id -> the `quality` arg the tool expects (xAI Grok).
+    // Providers that take a literal `model` arg leave this unset.
+    qualityMap?:     Record<string, ImageQuality>;
     note?:           string;
+  }
+
+  /**
+   * Translate a selected model id into the `quality` arg the Grok sidecar takes.
+   *
+   * Returns `{ quality }` or undefined (omit the arg, let the tool default). An
+   * UNRECOGNISED model returns undefined rather than guessing: sending a bogus
+   * quality would be rejected by the sidecar, and silently coercing it would
+   * reintroduce the "asked for Imagine 2, got Imagine 1" class of bug.
+   */
+  function grokEditQuality(providerId: string, model?: string): { quality: ImageQuality } | undefined {
+    if (!model) return undefined;
+    const meta = STUDIO_EDIT_PROVIDERS.find(p => p.id === providerId);
+    const quality = meta?.qualityMap?.[model];
+    return quality ? { quality } : undefined;
   }
 
   const STUDIO_EDIT_PROVIDERS: StudioEditProviderMeta[] = [
@@ -2562,8 +2599,11 @@ export function registerApiRoutes(app: Hono<any>): void {
     // tool takes NO `operation` field. resolutions is advisory only — only
     // resolutionModels (now derived live) actually accept the field.
     { id: 'venice_image_edit', label: 'Venice · Edit', tier: 1, modelsSource: 'venice-edit', models: STATIC_VENICE_EDIT_MODELS, requiresSession: false, resolutions: ['1K', '2K', '4K'], resolutionModels: [...VENICE_EDIT_RESOLUTION_MODELS] },
-    { id: 'grok_image_edit', label: 'Grok · Aurora Edit (session)', tier: 2, models: ['grok-edit'], requiresSession: true, note: 'Requires a provisioned Grok web session.' },
-    { id: 'grok_image_compose', label: 'Grok · Aurora Compose (session)', tier: 2, models: ['grok-compose'], requiresSession: true, supportsCompose: true, note: 'Blend two images — requires a provisioned Grok web session.' },
+    // xAI DIRECT API (grok-image-agent :7112, ~/.hermes credentials, no browser).
+    // Previously mislabelled "Aurora … (session)" with requiresSession:true and
+    // placeholder model ids — see the matching note in STUDIO_IMAGE_PROVIDERS.
+    { id: 'grok_image_edit', label: 'xAI · Grok Imagine Edit (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Vision-describe then regenerate, via the xAI API key. No browser session needed.' },
+    { id: 'grok_image_compose', label: 'xAI · Grok Imagine Compose (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, supportsCompose: true, qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' }, note: 'Blend two images via the xAI API key. No browser session needed.' },
     // Real image-conditioned edit via the logged-in ChatGPT browser session
     // (uploads actual image bytes, unlike Grok's vision-describe-then-regenerate
     // roundtrip — see gpt_image_edit tool). Was never added to this manifest,
@@ -2760,13 +2800,17 @@ export function registerApiRoutes(app: Hono<any>): void {
         const veniceResolutionOk = !!model && liveVeniceEdit.resolutionModels.has(model);
         toolArgs = { prompt, input_image: inputImage, model, ...(resolution && veniceResolutionOk ? { resolution } : {}), ...(aspectRatio ? { aspect_ratio: aspectRatio } : {}) };
       } else if (provider === 'grok_image_edit') {
+        // The Grok sidecar takes `quality`, not a literal `model` — translate the
+        // selected model id via qualityMap. Previously no quality was sent at
+        // all, so every Edit-tab run silently used Imagine 1 standard no matter
+        // what the operator picked.
         const p = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p);
-        toolArgs = { image_path: p, prompt };
+        toolArgs = { image_path: p, prompt, ...(grokEditQuality(provider, model) ?? {}) };
       } else if (provider === 'grok_image_compose') {
         const p1 = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p1);
         if (!secondImage) throw new Error('grok compose requires a second image (second_image).');
         const p2 = await stageImageToTemp(secondImage, sessionId); tempFiles.push(p2);
-        toolArgs = { image_paths: [p1, p2], prompt };
+        toolArgs = { image_paths: [p1, p2], prompt, ...(grokEditQuality(provider, model) ?? {}) };
       } else if (provider === 'gpt_image_edit') {
         const p = await stageImageToTemp(inputImage, sessionId); tempFiles.push(p);
         toolArgs = { image_path: p, prompt };

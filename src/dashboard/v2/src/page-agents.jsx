@@ -718,12 +718,25 @@ const AgentEditor = ({ open, agent, onClose, onSaved }) => {
         <div className="field" style={{ marginTop: 10 }}>
           <label>Extra upfront tools <span className="muted" style={{ fontSize: 10 }}>(image-gen tools shown to this agent directly, not hidden behind search_tools)</span></label>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, padding: 8, border: '1px solid var(--border)', borderRadius: 6 }}>
+            {/*
+              There are TWO separate Grok backends and they are not interchangeable:
+                · xAPI  — grok-image-agent sidecar :7112, mounts ~/.hermes (xai-oauth
+                          API credentials) read-only, NO browser. Tools: generate_image,
+                          grok_image_edit, grok_image_compose.
+                · web   — grok-web-agent sidecar :7113, mounts /root/.grok cookie jar
+                          + Playwright. Tool: grok_web_generate_image.
+              The three xAPI tools were previously labelled "(X session)" / "Aurora",
+              and the one genuinely session-based tool was missing from this list
+              entirely — so picking the right Grok was impossible from this screen.
+              Verified against pydantic-agents/docker-compose.yml (credential mounts).
+            */}
             {[
-              ['generate_image',          'Grok Aurora (direct) — no cookies'],
+              ['generate_image',          'Grok Imagine (xAPI · direct) — no cookies'],
               ['generate_image_venice',   'Venice — no cookies'],
               ['abacus_image',            'Abacus Flux — no cookies'],
-              ['grok_image_edit',         'Grok image edit (X session)'],
-              ['grok_image_compose',      'Grok image compose (X session)'],
+              ['grok_image_edit',         'Grok Imagine edit (xAPI · direct) — no cookies'],
+              ['grok_image_compose',      'Grok Imagine compose (xAPI · direct) — no cookies'],
+              ['grok_web_generate_image', 'Grok web image (X session cookies)'],
               ['gpt_image_generate',      'GPT image (ChatGPT session)'],
               ['gpt_image_edit',          'GPT image edit (ChatGPT session)'],
               ['gemini_image_generate',   'Gemini image (Gemini session)'],
