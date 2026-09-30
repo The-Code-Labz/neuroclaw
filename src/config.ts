@@ -241,6 +241,18 @@ export const config = {
       // the same scale as the vector pass before the two are merged+sorted.
       // Set false to restore the pre-D5 baseline-only lexical score.
       lexicalRelevanceEnabled: (process.env.MEMORY_LEXICAL_RELEVANCE_ENABLED ?? 'true').toLowerCase() !== 'false',
+      // Max chars of the LEXICAL search query sent to the store. Bounds the
+      // SUPABASE path specifically: PostgREST `.textSearch()` is a GET, so the
+      // query rides in the URL and an unbounded one 414s ("URI too long") —
+      // observed since 2026-09-20 whenever a long paste reached recall. The
+      // VECTOR half survives (match_memories is an RPC = POST), so the failure
+      // is silent: hybrid search quietly degrades to vector-only on exactly the
+      // longest, most context-rich messages. 512 is ~2x the extractor's own
+      // 240-char recall cap and, even at worst-case 3x URL-encoding expansion
+      // (~1.5KB) plus ~250 bytes of fixed overhead, sits far under any server
+      // limit. FTS relevance over more than a few hundred chars is meaningless
+      // anyway — this is not a precision loss.
+      lexicalQueryMaxChars: Math.max(32, parseInt(process.env.MEMORY_LEXICAL_QUERY_MAX_CHARS ?? '512', 10)),
       // Bulk-import parallelism. The importer fans out N exchanges through the
       // extractor concurrently — each in-flight worker = one outstanding LLM
       // call. Higher = faster imports until VoidAI rate-limits push back. Set
@@ -811,6 +823,53 @@ export const config = {
       // Falls back to streamIdleMs when unset.
       streamIdleMsLitellm: parseInt(
         process.env.OPENAI_AGENTS_STREAM_IDLE_MS_LITELLM ?? '75000', 10,
+      ),
+      // PRE-FIRST-EVENT budget for litellm, held SEPARATE from the mid-stream idle
+      // above. These are two different waits and one number cannot serve both:
+      //
+      //   - Mid-stream silence: the box already owns the GPU seat and is emitting
+      //     `reasoning_content` deltas continuously (verified on the wire — every
+      //     unmapped raw chunk re-arms the watchdog, so a thinking model never goes
+      //     idle). 75s of TOTAL silence there means dead, not thinking. Stays tight.
+      //   - Pre-first-event: the request is QUEUED for a single-seat local GPU and
+      //     may need a cold model swap first. Nothing streams yet, so the watchdog
+      //     reads legitimate WAITING as silence. Measured time-to-first-streamed-byte
+      //     through litellm, uncontended:
+      //         warm                        1.0s
+      //         cold swap -> gemma-4-12b   55.3s
+      //         cold swap -> qwen-ablit.   16.4s
+      //     Queue that behind another agent's turn on the one seat and it exceeds 75s
+      //     while the model is perfectly healthy. Every observed abort on this path
+      //     logged `chars:0, toolCalls:0` — it fired BEFORE anything arrived, never
+      //     mid-reply, confirming the tight bound was cutting the queue wait.
+      //
+      // 2026-09-29 — WALL LIFTED 95s -> 180s. This was capped at 95s ONLY because
+      // LITELLM_BASE_URL resolved through Cloudflare, which 524s after ~100s of
+      // origin silence: anything higher lost the race and surfaced an opaque
+      // `error code: 524` instead of our own attributable abort. Internal DNS now
+      // resolves litellm.neurolearninglabs.com to the services box on NetBird
+      // (100.89.46.32, Traefik, valid LE cert) — Cloudflare is OUT of the path and
+      // the ~100s ceiling with it. Verified end-to-end, same warm model, same minute:
+      //     via Cloudflare  http=524  killed at 125.3s
+      //     via NetBird     http=200  completed 189.3s / 4000 tok
+      //     via NetBird     http=200  124.1s ttfb==total (fully buffered silence)
+      // The ceiling is gone because Traefik has NO `respondingTimeouts` block
+      // configured at all (defaults => unlimited response duration).
+      //
+      // 180s is sized off the MEASURED worst case, not padding: a cold swap to the
+      // 20B model plus generation legitimately took 124.1s of TOTAL silence. 95s
+      // would have cut that healthy request. 180s covers a cold swap QUEUED behind
+      // another agent's turn on the one seat.
+      // Do NOT reduce this on the assumption Cloudflare is still in front — check
+      // `dig +short litellm.neurolearninglabs.com` first. If it ever resolves back
+      // to a Cloudflare IP (104.21.* / 172.67.*), this MUST drop to 95s or the
+      // proxy wins the race again.
+      //
+      // Still bounded above by absoluteMaxMs (25m), so this cannot run away.
+      // Resolves to the per-provider idle budget when unset, so NO other provider
+      // changes behaviour (notably hermes keeps its 240s first-tool_call leash).
+      streamFirstEventMsLitellm: parseInt(
+        process.env.OPENAI_AGENTS_STREAM_FIRST_EVENT_MS_LITELLM ?? '180000', 10,
       ),
       // Absolute backstop ceiling (project: Jarvis long-run triage), mirroring the
       // claude plane's timeoutMs. The streamIdleMs watchdog above only catches
@@ -1585,7 +1644,7 @@ export const config = {
       // openaiAgents.streamIdleMsLitellm. Keep this ABOVE a legit cold swap (55s)
       // and BELOW Cloudflare's ~100s ceiling, so we fail with an attributable
       // timeout instead of an opaque 524.
-      timeoutMs:    parseInt(process.env.LITELLM_TIMEOUT_MS ?? '90000', 10),
+      timeoutMs:    parseInt(process.env.LITELLM_TIMEOUT_MS ?? '210000', 10),
       // retryMax MUST stay 0 here. The openai SDK default is 2, and it retries on
       // 5xx — which INCLUDES Cloudflare 524. A 524 means the GPU seat is already
       // occupied by orphaned work, so the SDK's "helpful" retry fires 2 MORE

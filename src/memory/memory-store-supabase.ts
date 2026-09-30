@@ -5,6 +5,7 @@
 import { randomUUID } from 'crypto';
 import { getSupabase } from '../db/supabase';
 import { enqueueJob } from '../db';
+import { config } from '../config';
 import { logger } from '../utils/logger';
 import type {
   MemoryIndexRow, MemoryIndexInput, AttachGraphInput, MemoryRelationshipRow,
@@ -78,6 +79,42 @@ async function hydrateCreatedAt(rows: Record<string, unknown>[]): Promise<Record
 
 const COLS = 'id, type, title, summary, tags, importance, salience, agent_id, session_id, created_at, last_accessed, embedding_model';
 
+/**
+ * Normalise + BOUND a lexical query before it becomes a PostgREST URL.
+ *
+ * Why this lives at the STORE boundary and not in retrieve():
+ *   - The constraint is a transport fact of THIS adapter. `.textSearch()` is a
+ *     GET, so the query rides in the URL and an unbounded one 414s. The sqlite
+ *     store has no URL at all and its own buildFtsQuery() sanitiser.
+ *   - There are TWO entry points into searchMemoryIndex — searchStore() via
+ *     retrieve(), and a direct call from memory-extractor.ts. Clamping here
+ *     covers both and cannot be bypassed by a future caller.
+ *   - The VECTOR half must NOT be clamped: match_memories is an RPC (POST), it
+ *     has no URL limit, and embedText logged zero failures over 48h. Truncating
+ *     the embedded text would degrade recall to fix a problem it doesn't have.
+ *
+ * Punctuation strip mirrors memory-extractor.ts's proven recall-query cleanup.
+ * A leading '-' is additionally dropped per token because it is websearch's
+ * NEGATION operator — a pasted bullet list would otherwise silently exclude its
+ * own terms. Mid-word hyphens are KEPT ("claude-sonnet-5" stays one token).
+ * Truncation is at a word boundary so the tail is never a half-word, which
+ * websearch would match as a different lexeme.
+ */
+export function sanitizeLexicalQuery(raw: string, maxChars: number): { q: string; truncated: boolean } {
+  const cleaned = (raw ?? '')
+    .replace(/[\[\]\(\)"'`*\\,;:^+~]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .map(t => t.replace(/^-+/, ''))
+    .filter(Boolean)
+    .join(' ');
+  if (cleaned.length <= maxChars) return { q: cleaned, truncated: false };
+  const cut = cleaned.slice(0, maxChars);
+  const lastSpace = cut.lastIndexOf(' ');
+  return { q: (lastSpace > 0 ? cut.slice(0, lastSpace) : cut).trim(), truncated: true };
+}
+
 export const supabaseStore: MemoryStore = {
   async indexMemory(input: MemoryIndexInput): Promise<MemoryIndexRow> {
     const id = randomUUID();
@@ -146,8 +183,13 @@ export const supabaseStore: MemoryStore = {
   },
 
   async searchMemoryIndex(query, limit): Promise<MemoryIndexRow[]> {
-    const q = (query ?? '').trim();
+    const { q, truncated } = sanitizeLexicalQuery(query, config.memory.lexicalQueryMaxChars);
     if (!q) return [];
+    if (truncated) {
+      logger.debug('mem: lexical query truncated for URL safety', {
+        rawChars: (query ?? '').length, sentChars: q.length, cap: config.memory.lexicalQueryMaxChars,
+      });
+    }
     try {
       const { data, error } = await getSupabase().from('memory_index')
         .select(COLS).textSearch('content_search', q, { type: 'websearch' })
