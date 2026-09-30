@@ -278,17 +278,34 @@ _DIALOG_CLOSE_SELECTORS = [
 ]
 
 
-async def _dismiss_overlays(page: Page) -> None:
+async def _dismiss_overlays(page: Page, use_escape: bool = True) -> None:
     """Clear intermittent overlays (onboarding "What's new" modal, dialogs) that
-    intercept pointer events on grok.com/imagine and otherwise block submit."""
+    intercept pointer events on grok.com/imagine and otherwise block submit.
+
+    use_escape=False omits the Escape keypress and dismisses via close-button
+    selectors only. MANDATORY on the post-upload "Precise Edit" canvas: Escape
+    is not scoped to modals there — it TEARS DOWN the edit composer itself and
+    drops the page back to the plain generate composer (measured live
+    2026-09-29, A/B on the same session and image):
+
+        after upload    Edit=DISABLED  Submit=ABSENT   input @y=595 w=627
+        after Escape    Edit=ABSENT    Submit=ABSENT   input @y=200 w=740  <-- editor gone
+        after typing    Edit=ABSENT    Submit=enabled  input @y=200 w=740
+
+    The uploaded source image is dropped with it, so the prompt then submits a
+    FROM-SCRATCH generation that ignores the source entirely — and because that
+    still emits new assets.grok.com/generated/ URLs, the edit watcher accepts
+    them and returns a confident, wrong "edit". No error is raised anywhere.
+    """
     # Two passes: a modal sometimes re-renders right after the first dismissal.
     for _ in range(2):
         cleared = False
-        try:
-            await page.keyboard.press("Escape")
-            await asyncio.sleep(0.3)
-        except Exception:
-            pass
+        if use_escape:
+            try:
+                await page.keyboard.press("Escape")
+                await asyncio.sleep(0.3)
+            except Exception:
+                pass
         for sel in _ONBOARD_DISMISS_SELECTORS + _DIALOG_CLOSE_SELECTORS:
             try:
                 el = await page.query_selector(sel)
@@ -306,7 +323,10 @@ async def _dismiss_overlays(page: Page) -> None:
 # ── Prompt submission ──────────────────────────────────────────────────────────
 
 async def _submit_prompt(
-    page: Page, text: str, extra_send_selectors: Optional[list[str]] = None
+    page: Page,
+    text: str,
+    extra_send_selectors: Optional[list[str]] = None,
+    preserve_composer: bool = False,
 ) -> None:
     """Type a prompt into the Grok Imagine input and send it.
 
@@ -318,16 +338,35 @@ async def _submit_prompt(
     which this editor's ProseMirror box does NOT treat as submit (confirmed
     live 2026-09-27: Enter leaves the prompt sitting in the box untouched and
     the canvas idle for the full watcher timeout — see grok_web_edit_image).
+
+    preserve_composer: set True when the caller has already put the page into a
+    special composer state that must survive (the post-upload Precise Edit
+    canvas). It suppresses the three generate-flow behaviours that silently
+    destroy that state or defeat its purpose:
+
+      1. Escape (see _dismiss_overlays) — closes the edit canvas outright.
+      2. The `button:text-is("Image")` mode click — a generate-mode control
+         that has no meaning once an image is attached.
+      3. The generic _SEND_SELECTORS / Enter fallback. This is the dangerous
+         one: with the editor torn down, `button[aria-label="Submit"]` IS
+         present and enabled, so the fallback happily clicks it and submits a
+         brand-new GENERATION from the prompt alone. That emits new
+         assets.grok.com/generated/ URLs, which the edit watcher accepts as
+         the result — the caller gets a plausible image back that never saw
+         the source. Failing loudly is strictly better than returning a
+         confident wrong answer, so with preserve_composer=True an
+         unreachable specific submit control raises instead.
     """
-    await _dismiss_overlays(page)
-    # Ensure Image mode is selected (not Agent/Video)
-    try:
-        img_tab = await page.wait_for_selector('button:text-is("Image")', timeout=3_000)
-        if img_tab:
-            await img_tab.click()
-            await asyncio.sleep(0.3)
-    except Exception:
-        pass
+    await _dismiss_overlays(page, use_escape=not preserve_composer)
+    if not preserve_composer:
+        # Ensure Image mode is selected (not Agent/Video)
+        try:
+            img_tab = await page.wait_for_selector('button:text-is("Image")', timeout=3_000)
+            if img_tab:
+                await img_tab.click()
+                await asyncio.sleep(0.3)
+        except Exception:
+            pass
     inp = await _find_input(page)
     # ProseMirror doesn't support fill() — use click + select-all + type
     await inp.click(force=True)
@@ -363,6 +402,18 @@ async def _submit_prompt(
     sent = False
     if extra_send_selectors:
         sent = await _try_click_enabled(extra_send_selectors, loop.time() + 10)
+    if not sent and preserve_composer:
+        # Do NOT fall through to the generic list here — see the
+        # preserve_composer note on this function. The generic fallback would
+        # click the generate composer's Submit and return a from-scratch image
+        # dressed up as an edit. Raise so the caller reports a real failure.
+        raise RuntimeError(
+            "edit composer submit control never became clickable "
+            f"(tried {extra_send_selectors!r}). The Precise Edit canvas was "
+            "torn down or its selectors changed — refusing to fall back to the "
+            "generate composer, which would return a new image that ignores "
+            "the source. Needs a selector update, not a retry."
+        )
     if not sent:
         sent = await _try_click_enabled(_SEND_SELECTORS, loop.time() + 3)
     if not sent:
@@ -1322,7 +1373,19 @@ async def grok_web_edit_image(prompt: str, image_path: str) -> str:
             # aria-label="Edit" is this composer's submit button — plain Enter
             # does NOT submit it (confirmed live: leaves the prompt sitting in
             # the box, canvas idle). Must be clicked explicitly.
-            await _submit_prompt(page, prompt, extra_send_selectors=['button[aria-label="Edit"]'])
+            #
+            # preserve_composer=True is REQUIRED, not defensive: the upload
+            # above is the only thing that puts the page into the Precise Edit
+            # state, and _submit_prompt's default generate-flow housekeeping
+            # (Escape / "Image" mode click / generic-Submit fallback) tears
+            # that state down and silently degrades this into a from-scratch
+            # generation. See _dismiss_overlays for the measured A/B.
+            await _submit_prompt(
+                page,
+                prompt,
+                extra_send_selectors=['button[aria-label="Edit"]'],
+                preserve_composer=True,
+            )
 
             try:
                 results = await asyncio.wait_for(watcher_task, timeout=_IMAGE_WAIT_TIMEOUT_S)
