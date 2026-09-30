@@ -10,6 +10,7 @@ import { findMcpBackedAgentTool } from './mcp-backed-agent-adapter';
 import { findMcpRegistryTool } from './mcp-registry-adapter';
 import { dispatchComposioTool, buildComposioOpenAiTools } from './composio';
 import { META_TOOL_NAMES, buildMetaChatCompletionTools, dispatchMetaTool } from '../meta-tools';
+import { retrieveTools } from '../../system/tool-retrieval';
 import type { ToolContext } from '../context';
 import { logger } from '../../utils/logger';
 import { logAnalytics } from '../../db';
@@ -30,6 +31,63 @@ export function buildOpenAiTools(ctx: ToolContext): ChatCompletionTool[] {
     },
   }));
   return [...coreTools, ...buildMetaChatCompletionTools()];
+}
+
+/**
+ * buildOpenAiTools, narrowed to the core tools relevant to THIS request.
+ *
+ * WHY THIS EXISTS AS A SEPARATE FUNCTION: alfred.ts has called it since the
+ * tool-retrieval feature landed, but it was never written — the import resolved
+ * to `undefined`, so `TOOL_RETRIEVAL_ENABLED=true` turned every Alfred turn on
+ * the OpenAI path into "buildRetrievedOpenAiTools is not a function". It stayed
+ * invisible because the flag is unset by default, and CommonJS resolves a
+ * missing named import to undefined rather than failing at link time.
+ *
+ * CONTRACT (from the call site, and from retrieveTools' own docs): this can only
+ * ever make the payload SMALLER. Retrieval off, an embedding failure, an empty
+ * query, no cache — every one of those returns `retrieved:false` and we ship the
+ * identical full core set. Capability is never reduced, only payload.
+ *
+ * Meta-tools are appended unconditionally and are deliberately excluded from
+ * scoring: they are the escape hatch. A retrieval miss then costs one extra turn
+ * (search_tools -> call_tool) instead of failing the task.
+ */
+export async function buildRetrievedOpenAiTools(
+  ctx: ToolContext,
+  query: string,
+): Promise<ChatCompletionTool[]> {
+  const full = buildOpenAiTools(ctx);
+  const meta = buildMetaChatCompletionTools();
+
+  try {
+    // Score only the core tools. Meta-tools ship either way, so handing them to
+    // the retriever would spend candidate slots on tools already guaranteed.
+    const core = full.filter(t => !META_TOOL_NAMES.has(t.function.name));
+    const outcome = await retrieveTools(
+      core.map(t => ({ name: t.function.name, description: t.function.description ?? '' })),
+      query,
+    );
+    if (!outcome.retrieved) return full;
+
+    const kept = core.filter(t => outcome.names.has(t.function.name));
+    // Defensive: a retrieval that somehow keeps nothing would leave the model
+    // with meta-tools alone. That is a capability cut, which this layer is not
+    // allowed to make — fall back rather than ship it.
+    if (kept.length === 0) {
+      logger.warn('buildRetrievedOpenAiTools: retrieval kept 0 core tools, using full set', {
+        reason: outcome.reason,
+      });
+      return full;
+    }
+    return [...kept, ...meta];
+  } catch (err) {
+    // retrieveTools already swallows its own failures; this catches anything
+    // thrown outside it (e.g. schema conversion). Same fail-safe either way.
+    logger.warn('buildRetrievedOpenAiTools: failed, using full core set', {
+      err: (err as Error).message,
+    });
+    return full;
+  }
 }
 
 /**

@@ -128,9 +128,14 @@ registerBuiltin('usage', {
         s.provider,
         COALESCE(SUM(s.input_tokens + s.output_tokens), 0) AS total_tokens,
         COUNT(*) AS call_count,
+        -- NOTE: cost_per_1k_* is a MISNOMER — the columns hold per-MILLION-token
+        -- USD rates (that is what every provider refresh writes, and what the
+        -- seven cost queries in model-spend.ts divide by). Dividing by 1000 here
+        -- reported costs 1000x high: /usage showed $2,054,674 for Anthropic
+        -- against a true $2,054. Keep this divisor at 1e6.
         COALESCE(SUM(
-          (s.input_tokens  / 1000.0) * COALESCE(c.cost_per_1k_input,  0) +
-          (s.output_tokens / 1000.0) * COALESCE(c.cost_per_1k_output, 0)
+          (s.input_tokens  / 1000000.0) * COALESCE(c.cost_per_1k_input,  0) +
+          (s.output_tokens / 1000000.0) * COALESCE(c.cost_per_1k_output, 0)
         ), 0) AS est_cost_usd
       FROM model_spend s
       LEFT JOIN model_catalog c

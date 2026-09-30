@@ -27,7 +27,15 @@ export interface ModelCatalogRow {
   last_seen_at:        string | null;
   created_at:          string;
   updated_at:          string;
+  /**
+   * MISNOMER, kept for schema compatibility: these hold USD per MILLION tokens,
+   * not per 1k. Every provider refresh writes per-million rates (OpenRouter's
+   * published pricing, the name-based fallback table, manual overrides), so any
+   * cost query MUST divide token counts by 1e6. Dividing by 1e3 reads 1000x
+   * high — that was a live bug in /usage until 2026-09-29.
+   */
   cost_per_1k_input:   number | null;
+  /** USD per MILLION output tokens. See cost_per_1k_input. */
   cost_per_1k_output:  number | null;
   price_overridden:    number;
   /** 1 = context_window was learned from an overflow error, pinned vs refresh. */
