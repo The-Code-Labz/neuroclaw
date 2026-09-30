@@ -7,7 +7,7 @@ import { logHive } from '../system/hive-mind';
 import {
   indexMemory, listMemoryIndex, type MemoryIndexRow,
 } from './memory-service';
-import { initialSalience, clamp01 } from './memory-scorer';
+import { initialSalience, clamp01, isKnownMemoryType } from './memory-scorer';
 import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
 
 // ── In-memory prefetch cache for memory context blocks ───────────────────────
@@ -165,11 +165,48 @@ export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ 
   }
   const importance = clamp01(input.importance ?? 0.7);
 
+  // Normalise unrecognised types. This is the guard for callers that reach this
+  // function WITHOUT passing through writeVaultNoteSchema at all:
+  //   dream-cycle.ts:892/915/969/991  and  self-heal/failure-memory.ts:189
+  // invoke writeVaultNoteTool() as a plain TypeScript function, so zod never runs
+  // and `type: string` is the only constraint. Today they all pass valid literals,
+  // which makes this defence-in-depth rather than a live filter — an honest
+  // description of what it is, not a claim that it currently catches anything.
+  //
+  // It is NOT the guard for the agent-facing tool path. An earlier version of this
+  // comment claimed the claude-sdk adapter skips zod because adapters/claude-sdk.ts:102
+  // calls `t.handler(args as never, ctx)`. That is false: tool() feeds
+  // createSdkMcpServer -> McpServer.registerTool, whose CallToolRequest handler
+  // calls validateToolInput() and parses the shape, so z.enum(...).catch('insight')
+  // DOES fire there — verified against the installed sdk.mjs. Every tool plane
+  // (claude-sdk, openai, http-mcp, meta-tools) therefore coerces before arriving
+  // here.
+  //
+  // Coercion target is 'insight': every unmapped type observed in the live corpus
+  // is conclusion-shaped, and 'insight' is decay class 'full', so normalising can
+  // never promote a row into the permanent tier. Unknown types were already
+  // treated as 'full' by decayClassFor's fallback, so decay behaviour is unchanged
+  // — what changes is that the stored value is a modelled category and the
+  // coercion is observable instead of silent.
+  const type = isKnownMemoryType(input.type) ? input.type : 'insight';
+  if (type !== input.type) {
+    try {
+      // Expected to be silent in normal operation: every schema-validated plane
+      // coerces upstream, and the direct callers pass valid literals. An entry here
+      // means a direct caller started emitting an unmapped type — which is exactly
+      // the signal worth having, so it is logged rather than swallowed.
+      logHive('memory_type_coerced',
+        `unmapped memory type '${input.type}' coerced to 'insight': ${input.title}`,
+        input.agent_id ?? undefined,
+        { requested_type: input.type, stored_type: type, source: 'direct_caller' });
+    } catch { /* best-effort — never fail a write over telemetry */ }
+  }
+
   // Local index
   let row: MemoryIndexRow;
   try {
     row = await indexMemory({
-      type:       input.type,
+      type,
       title:      input.title,
       summary:    input.summary,
       tags:       input.tags ?? [],
@@ -182,7 +219,7 @@ export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ 
     return { ok: false, error: `index_error: ${(err as Error).message}` };
   }
 
-  try { logHive('memory_extracted', `agent wrote ${input.type}: ${input.title}`, input.agent_id ?? undefined, { memory_id: row.id, source: 'agent_tool' }); } catch { /* best-effort */ }
+  try { logHive('memory_extracted', `agent wrote ${type}: ${input.title}`, input.agent_id ?? undefined, { memory_id: row.id, source: 'agent_tool' }); } catch { /* best-effort */ }
   return { ok: true, memory_id: row.id };
 }
 

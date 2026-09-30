@@ -57,6 +57,7 @@ export type HiveAction =
   | 'memory_skipped'
   | 'memory_write_dropped'
   | 'memory_capped'
+  | 'memory_type_coerced'   // write_vault_note: unmapped `type` normalised at the boundary
   | 'memory_graph_attached'
   | 'memory_provider_fallback'
   | 'triage_llm_used'

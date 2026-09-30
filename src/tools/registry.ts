@@ -1125,7 +1125,7 @@ export const registry: ToolDef[] = [
   {
     name:        'write_vault_note',
     core:        true,
-    description: 'Persist a structured memory: indexes locally and mirrors to NeuroVault. Use for procedures, insights, decisions, or preferences worth keeping. Do NOT save raw chat — write the distilled lesson.',
+    description: 'Persist a structured memory: indexes locally and mirrors to NeuroVault. Use for standing procedures, lessons, durable facts, or preferences worth keeping. Do NOT save raw chat — write the distilled lesson. Read the `type` field description before choosing: "procedural" and "preference" are PERMANENT and never age out, so reserve them for instructions you would follow again; a record of something you did is "episodic".',
     schema:      S.writeVaultNoteSchema,
     shape:       S.writeVaultNoteShape,
     gate:        gateMcp,

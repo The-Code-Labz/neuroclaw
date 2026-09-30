@@ -86,6 +86,24 @@ export function decayClassFor(type?: string | null): DecayClass {
   return DECAY_CLASS_BY_TYPE[type] ?? 'full';
 }
 
+/**
+ * Is `type` a category this system actually models? DECAY_CLASS_BY_TYPE is the
+ * single source of truth: a type absent from it lands in 'full' via decayClassFor's
+ * fallback — the safe direction, but the stored string is then decoration rather
+ * than a modelled category, and nothing surfaces that.
+ *
+ * Write boundaries use this to normalise unrecognised types instead of
+ * accumulating them silently. Measured 2026-09-30 on 81,602 live rows: 42 rows
+ * across 9 unmapped types — decision(13), correction(8), strategic(8),
+ * reference(5), conceptual(2), infrastructure(2), recommendation(2), advice(1),
+ * philosophical(1). All conclusion-shaped, which is why 'insight' is the
+ * normalisation target (and 'insight' is itself 'full', so coercion never
+ * promotes a row toward immortality).
+ */
+export function isKnownMemoryType(type?: string | null): boolean {
+  return !!type && Object.prototype.hasOwnProperty.call(DECAY_CLASS_BY_TYPE, type);
+}
+
 /** Half-life in days, or null when the type is exempt from decay entirely. */
 export function halfLifeDaysFor(type?: string | null): number | null {
   switch (decayClassFor(type)) {

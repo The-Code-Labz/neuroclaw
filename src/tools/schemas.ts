@@ -182,7 +182,22 @@ export const deployToGithubSchema = z.object(deployToGithubShape);
 
 export const writeVaultNoteShape = {
   title:      z.string().describe('4-8 words.'),
-  type:       z.string().describe('episodic | semantic | procedural | preference | insight | project | session_summary'),
+  type:       z.enum(['episodic', 'semantic', 'procedural', 'preference', 'insight', 'project', 'session_summary'])
+                .catch('insight')
+                .describe(
+                  'Retention class, not just a label — this choice decides whether the memory ever ages out. '
+                  + 'PERMANENT (never decays, so use sparingly): "procedural" = a standing rule or repeatable '
+                  + 'procedure stated as an instruction you would follow again ("always X before Y", "use the Z '
+                  + 'wrapper"); "preference" = a durable stated preference. '
+                  + 'AGES OUT: "episodic" = something that happened — an incident, a fix you performed, a session '
+                  + 'event, anything phrased in past tense ("fixed X", "merged Y", "X was failing"); "insight" = a '
+                  + 'conclusion or lesson drawn; "semantic" = a durable fact about the world or system; "project" = '
+                  + 'project state; "session_summary" = a session recap. '
+                  + 'THE TEST: could another agent follow this sentence as an instruction next week, or is it a '
+                  + 'report of what already happened? Instruction -> procedural. Report -> episodic, even when the '
+                  + 'report is about a fix. "I fixed the timeout by raising the budget" is episodic; "raise the '
+                  + 'budget when you hit the timeout" is procedural.',
+                ),
   summary:    z.string().describe('1-2 sentence distilled lesson.'),
   content:    z.string().optional().describe('Optional richer body.'),
   tags:       z.array(z.string()).optional(),
