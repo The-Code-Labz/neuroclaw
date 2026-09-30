@@ -184,7 +184,7 @@ function repairTruncatedTail(raw: string): string {
  * cut position of a realistic response: 60.6% land before `components`, so this
  * is the common case, not an edge one.
  */
-function reachedComponents(v: unknown): boolean {
+export function reachedComponents(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
   const c = (v as { components?: unknown }).components;
   return !!c && typeof c === 'object';

@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 
 import {
   describeCompletion, classifyTruncation, isTransientCause,
-  TransientExtractionError, isTransientExtractionError,
+  TransientExtractionError, isTransientExtractionError, reachedComponents,
 } from './memory-extractor';
 import { readFileSync } from 'node:fs';
 import { repairTruncatedJson } from '../utils/json-repair';
@@ -427,4 +427,65 @@ test('the two recovery kinds stay separately countable', () => {
     extractorCode.indexOf("truncated.recovered'"),
     extractorCode.indexOf('truncated.recovered_structural'),
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// The retry-preserving completeness gate
+//
+// Measured: 60.6% of cut positions land BEFORE `components`. Accepting those
+// sent them to `importance < threshold`, which RETURNS rather than throws, so
+// the job completed and never retried -- reintroducing the permanent-silent-loss
+// bug the TransientExtractionError throw exists to prevent. These pin the
+// distinction, because both gates reject a husk and only one preserves a retry.
+// ---------------------------------------------------------------------------
+
+test('reachedComponents accepts a complete body and rejects an early cut', () => {
+  assert.equal(reachedComponents({ title: 't', components: { relevance: 0.9 } }), true);
+  assert.equal(reachedComponents({ title: 't' }), false, 'no components -> unfinished');
+  assert.equal(reachedComponents({ title: 't', components: null }), false);
+  // A non-object components block cannot be scored, so it is not a usable body.
+  assert.equal(reachedComponents({ title: 't', components: 'oops' }), false);
+  // Total on junk: it runs on a failure branch, so it must never throw.
+  for (const junk of [null, undefined, 0, '', 'x', [], true]) {
+    assert.doesNotThrow(() => reachedComponents(junk));
+    assert.equal(reachedComponents(junk), false, `accepted junk: ${JSON.stringify(junk)}`);
+  }
+  // An empty components object is still a REACHED body: it scores 0.30 and the
+  // importance gate then drops it -- correct, because the response DID finish
+  // writing the body. Only an ABSENT block means "cut off early".
+  assert.equal(reachedComponents({ title: 't', components: {} }), true);
+});
+
+test('an early-cut recovery keeps the retry instead of reporting success', () => {
+  // The same husk sample as above: structurally recoverable, body incomplete.
+  const earlyCut =
+    '{"memorable":true,"type":"insight","title":"Half-written lesson",'
+    + '"summary":"It began to say something.","content":"And then it stop';
+  const r = repairTruncatedJson(earlyCut);
+  assert.ok(r, 'premise: it IS structurally recoverable');
+  assert.equal(
+    reachedComponents(r!.value), false,
+    'must be refused here, where the fallthrough still throws for a transient cause',
+  );
+});
+
+test('acceptance is gated on `usable`, not merely on a non-null recovery', () => {
+  // `if (!rescue)` would accept every early cut and hand it to the importance
+  // gate, whose FORCE_NULL silently completes the job. The gate must consult
+  // reachedComponents.
+  assert.match(extractorCode, /const usable = !!rescue && reachedComponents\(rescue\.value\)/,
+    'the completeness gate must be part of the acceptance predicate');
+  assert.match(extractorCode, /if \(!usable\) \{/,
+    'the fallthrough must branch on !usable, not !rescue');
+  assert.ok(!/if \(!rescue\) \{/.test(extractorCode),
+    'a bare !rescue branch would swallow the retry for 60.6% of cuts');
+});
+
+test('the unrecoverable signal distinguishes partial from structureless', () => {
+  // Same disposition (retry), different diagnosis: a rising `partial` share
+  // means responses die EARLY (provider) rather than run long (token cap).
+  assert.match(extractorCode, /const partial = !!rescue;/);
+  assert.match(extractorCode, /incrementMetric\('memory_extractor\.truncated\.unrecoverable', \{\s*\n?\s*cause, partial,/,
+    'the unrecoverable metric must carry `partial`');
 });
