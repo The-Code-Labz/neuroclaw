@@ -1,15 +1,113 @@
 # Memory: decouple retention from type, repair procedural classification
 
-Status: DRAFT — awaiting A.S.A.G.I gate
+Status: GATED — A.S.A.G.I APPROVE-WITH-CHANGES (8 binding items, see §0)
 Author: Oracle
 Date: 2026-09-29
 Grounded against: `main` (verified file:line below, not recalled)
 
 ---
 
-## 0. Binding mandate (filled after gate)
+## 0. Binding mandate — A.S.A.G.I gate, 2026-09-29: APPROVE-WITH-CHANGES
 
-_(reserved for A.S.A.G.I's required changes — overrides the body)_
+**This section overrides the body where they conflict.** Verdict earned by independent
+re-derivation against live `neuroclaw_kb.memory_index` (paginated full-corpus scans, not
+samples) + file:line read of every citation in `main`.
+
+**Order is DECIDED, not open:** D1 → D2 → D3 → D4 (duplicates-only) → D5 deferred.
+
+### M0 — Order confirmed
+D1 → D2 → D3 → D4(duplicates-only scope) → D5 deferred. Q1 is CLOSED: D3 lands before
+any `type` mutation. Rationale: D3-first makes D4 "set an independent decay flag on N
+rows," leaving `type='procedural'` intact for every other consumer — strictly safer, and
+it is the entire point of the spec's title.
+
+### M1 — D1 test shape (§7.1 is unachievable as written)
+`memory-extractor.ts` classification is LLM-driven; a single deterministic assertion
+against a live model call WILL flake. Discriminating test = **prompt-content snapshot**
+(the type-guide text itself) **+ ≥5 recorded-transcript fixtures** run through the real
+classifier with a **majority-of-N pass bar**. Not a bare pass/fail unit test.
+D2's dedupe is pure code — a normal discriminating test is required there.
+
+### M2 — Name the FOURTH writer surface (do not ship silently)
+D1's mandate document MUST explicitly name `dream-cycle.ts:449-458` as a fourth writer
+surface, with measured volume (`memoriesPromoted` in nightly logs). Either fix in this
+pass or carry as a tracked follow-up. It may not be absent from the document.
+
+> ORACLE ADDENDUM (verified 2026-09-29, `dream-cycle.ts:452-458`): this surface is worse
+> than a writer — it is a **duplicate-to-immortal converter**:
+> ```ts
+> const newType = group.length >= 3 ? 'procedural' : 'semantic';
+> await store.updateMemory(head.id, { type: newType, salience: newSalience });
+> if (newType === 'procedural') SkillForge.generateFromMemory(head).catch(() => {});
+> ```
+> **3+ near-identical memories are PROMOTED into the decay-exempt tier**, and each
+> promotion also spawns a SkillForge generation. So duplication does not merely bloat
+> the exempt tier — it *manufactures* it. This is a feedback loop with C2 (the dedupe
+> gap): dupes accumulate → 3+ triggers promotion → immortal + a forged skill.
+> D2's dedupe therefore also starves this path, which raises D2's value above its
+> §3 framing.
+
+### M3 — D2 scope
+`dream-cycle.ts:890` ships with BOTH intra-batch AND existing-title dedupe before write.
+
+### M4 — Q2 RULED: stored per-row decay-class column, NOT a boolean
+Values `{exempt, slow, full}` to match the existing three-tier `DECAY_CLASS_BY_TYPE`
+(`memory-scorer.ts:66-81`). A boolean cannot express the existing `slow` tier without
+smuggling in a second field later, and is not auditable/backfillable the way a column is
+— which §7.4's reversibility requirement demands anyway.
+`decayClassFor()` reads the column when present, falls back to today's type-derived table
+when absent → backward compatible for unmigrated rows.
+
+### M5 — Q5 RULED: constrain `write_vault_note.type` (live gap, not hypothetical)
+`memory-tools.ts:150` `type: string` and `schemas.ts` `z.string()` are unconstrained, and
+agents ARE already emitting undocumented types: `type='plan'` (63 rows) and
+`type='decision'` (13 rows) exist in the corpus. Either enum-constrain `type`, or decouple
+the decay signal so an unrecognized type cannot silently land in the exempt tier by
+construction.
+
+> ORACLE CORRECTION to M5's evidence: `plan` IS in `DECAY_CLASS_BY_TYPE` (mapped `'full'`,
+> `memory-scorer.ts:79`). Only `decision` falls through to the `?? 'full'` default
+> (`:86`). The ruling stands — both fail *toward* decay, which is correct design — but the
+> claim "neither appears in the explicit map" is inaccurate for `plan`.
+
+### M6 — D4 scope + reversibility (Q3 RULED)
+Scope = the **8,588 duplicate rows + a sampled remainder for calibration**, NOT the full
+34,111 in one pass. A title with 13–18 copies cannot represent 13–18 independent standing
+rules by construction, so the duplicate set carries near-zero false-positive risk on
+"this should not be exempt"; a full-corpus pass mixes in unknown numbers of genuine
+standing rules with no cheap prior. Full-34k reclassification, if ever done, is a
+**separate later gate** after the duplicate pass's accuracy read is in hand.
+
+Any UPDATE MUST log the pre-change `type`/decay-class **per row** in an audit column or
+table BEFORE mutation. No bare `UPDATE...SET`. §7.4 as written does not say this and
+without it a "reversible" UPDATE is not reversible.
+
+Accuracy rubric (§7.3 needs one or the read is vibes with a sample size): judged against
+**D1's own procedural redefinition**, applied by a reviewer **blind to the row's current
+type**.
+
+### M7 — Correct the growth-rate claim
+"~650/day" is a burst-inflated point estimate, not a stable rate. Restate as a range with
+the 2026-09-26 burst (1,233) called out as an outlier.
+
+### M8 — R3 is NOT REPRODUCIBLE — correct or remove it
+The tags-as-Python-repr-string claim does not hold against the live corpus
+(**0 of 81,585 rows**). Remove it, or mark "unverified — not reproduced against live
+corpus, do not treat as confirmed."
+
+### Measurement deltas (spec body vs independent re-derivation)
+| Metric | Spec | Verified | Note |
+|---|---|---|---|
+| corpus | 81,481 | 81,581 | grew in the interval |
+| `procedural` | 34,072 / 41.8% | 34,111 / 41.81% | match |
+| exempt tier | ~47% | **44.99%** | correct downward |
+| dupe rows | 8,588 / 25.2% | **8,588 / 25.2%** | EXACT — case-insensitive normalization confirmed correct |
+| top dupes | 18/18/17/15/13 | identical | exact |
+| importance=0.7 | 19.4% | 19.33% | match |
+| proc/insight title overlap | ~50 | **44** | consistent |
+
+Everything else — problem framing, C1/C2/C3 split, D1–D5 definitions, R1/R2/R4 — is
+grounded and checks out against `main`.
 
 ---
 
