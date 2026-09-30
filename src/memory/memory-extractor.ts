@@ -6,6 +6,7 @@ import { combineImportance, clamp01, type ImportanceComponents } from './memory-
 import { logHive } from '../system/hive-mind';
 import { incrementMetric } from '../system/metrics';
 import { searchMemoryIndex } from './memory-service';
+import { repairTruncatedJson } from '../utils/json-repair';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -434,26 +435,76 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         // understate the real truncation rate by ~30%.
         incrementMetric('memory_extractor.truncated.recovered', { cause, ...respMeta });
       } catch {
-        const cause = classifyTruncation(respMeta);
-        logger.warn('memory-extractor: JSON parse failed, raw response unrecoverable', {
-          rawLength: raw.length, rawSnippet: raw.slice(0, 200), rawTail: raw.slice(-120),
-          cause, ...respMeta,
-        });
-        incrementMetric('memory_extractor.truncated.unrecoverable', {
-          cause, rawLength: raw.length, ...respMeta,
-        });
-        // A provider ABORT is not "nothing worth remembering" — it is a memory
-        // we failed to capture. Returning null here reported SUCCESS to the job
-        // layer (job completes -> no retry), so a recoverable hiccup became
-        // permanent, silent data loss ~12x/day. Throw instead: job-worker's
-        // failJob() re-pends the job, bounded by max_attempts.
-        if (isTransientCause(cause)) {
-          incrementMetric('memory_extractor.transient_fault', {
+        // TIER 4 — shape-AGNOSTIC structural recovery.
+        //
+        // Tier 3 knows exactly ONE shape: it cuts at `,"entities":` or
+        // `,"relationships":`, so it only fires when the response happened to be
+        // cut off inside those two trailing arrays. Measured against production
+        // traffic 2026-09-29: 12 truncations/day land there and recover, while
+        // 27/day are cut off SOMEWHERE ELSE (observed: mid-string inside
+        // `reasoning`) and this branch discarded every one of them. The walker
+        // below replays every position at which the document could legally close
+        // and lets JSON.parse arbitrate, so it does not care WHERE the cut fell.
+        //
+        // Called on `raw`, NOT on repairJson(raw), deliberately: repairJson takes
+        // the slice up to the LAST `}`, which in a TRUNCATED body is an INNER
+        // brace — the `components` object — so composing them would silently
+        // discard `confidence`. repairTruncatedJson does its own leading-prose /
+        // fence skip via indexOf('{'), so those cases stay covered without the
+        // data loss.
+        //
+        // WHY NO EXTRA QUALITY GATE IS NEEDED (and what would break it):
+        // A partial object could in principle be stored as a title-only husk —
+        // strictly worse than the retry it replaces. It cannot happen here, and
+        // the reason is the key order in SYSTEM_PROMPT:
+        //     memorable, type, title, summary, content, tags, COMPONENTS,
+        //     confidence, reasoning, entities, relationships
+        // `components` sits AFTER summary/content, and combineImportance({}) is
+        // 0.30 against MEMORY_IMPORTANCE_THRESHOLD 0.5. So a prefix that stopped
+        // short of `components` scores 0.30 and is dropped by the existing gate
+        // ~30 lines below, while any prefix that DID reach `components`
+        // necessarily carries title, summary and content complete.
+        // That safety is emergent from prompt ORDER, not from a check — moving
+        // `components` above `summary` would start admitting husks. Pinned by
+        // 'SYSTEM_PROMPT keeps components after summary/content' in
+        // memory-extractor.diag.test.ts; do not reorder without reading it.
+        const rescue = repairTruncatedJson(raw);
+        if (!rescue) {
+          const cause = classifyTruncation(respMeta);
+          logger.warn('memory-extractor: JSON parse failed, raw response unrecoverable', {
+            rawLength: raw.length, rawSnippet: raw.slice(0, 200), rawTail: raw.slice(-120),
+            cause, ...respMeta,
+          });
+          incrementMetric('memory_extractor.truncated.unrecoverable', {
             cause, rawLength: raw.length, ...respMeta,
           });
-          throw new TransientExtractionError(cause, { rawLength: raw.length, ...respMeta });
+          // A provider ABORT is not "nothing worth remembering" — it is a memory
+          // we failed to capture. Returning null here reported SUCCESS to the job
+          // layer (job completes -> no retry), so a recoverable hiccup became
+          // permanent, silent data loss ~12x/day. Throw instead: job-worker's
+          // failJob() re-pends the job, bounded by max_attempts.
+          if (isTransientCause(cause)) {
+            incrementMetric('memory_extractor.transient_fault', {
+              cause, rawLength: raw.length, ...respMeta,
+            });
+            throw new TransientExtractionError(cause, { rawLength: raw.length, ...respMeta });
+          }
+          return FORCE_NULL('JSON parse failed');
         }
-        return FORCE_NULL('JSON parse failed');
+
+        parsed = rescue.value as typeof parsed;
+        const cause = classifyTruncation(respMeta);
+        logger.warn('memory-extractor: recovered JSON by structural repair', {
+          droppedChars: rescue.droppedChars, rawLength: raw.length,
+          rawTail: raw.slice(-120), cause, ...respMeta,
+        });
+        // Distinct metric from the tier-3 recovery on purpose: these two answer
+        // different questions. tier-3 counts "cut off in the trailing arrays",
+        // this counts "cut off anywhere else" — collapsing them would hide which
+        // half of the fault is growing.
+        incrementMetric('memory_extractor.truncated.recovered_structural', {
+          cause, droppedChars: rescue.droppedChars, ...respMeta,
+        });
       }
     }
   }
