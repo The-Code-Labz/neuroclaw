@@ -16,10 +16,30 @@ cd /home/nclaw-worktrees/<your-task-name>         # node_modules + .env are syml
 scripts/agent-worktree.sh rm <your-task-name>     # after your branch is merged
 ```
 
+Retiring worktrees is now a bulk operation, not N manual commands:
+
+```bash
+scripts/agent-worktree.sh prune                   # DRY-RUN: lists what is safe to retire and why each keep is kept
+scripts/agent-worktree.sh prune --yes --branches  # actually retire them + delete the merged branch refs
+```
+
+`prune` only touches a worktree when all four hold: **0 commits ahead of main,
+0 uncommitted changes, branch merged into main, and no activity in the last
+hour.** Anything else is listed as KEEP with the reason. `rm` resolves a
+worktree by name across *every* root — it used to assume `/home/nclaw-worktrees`
+only, which is why worktrees created elsewhere could never be retired by the
+tool and simply accumulated.
+
 Rules:
 - One worktree per agent/task. Never two agents in the same working directory.
 - `git add <specific files>` only — never `git add -A`/`git add .` (it sweeps other agents' WIP).
 - Leave `/home/neuroclaw-v1`'s branch on `main`. Don't `git checkout`/`switch` it.
+- **Scratch files go in `/.scratch/`, never the repo root.** Probe scripts, page
+  dumps, test images, one-off JSON — drop them in `.scratch/` (gitignored
+  wholesale) so they cannot clutter `git status` or be swept into a commit. An
+  unreadable `git status` is not cosmetic: it is how agents lose track of their
+  own changes. Root-level media, archives and `_*`-prefixed files are ignored by
+  class now, but `.scratch/` is the habit that actually keeps the tree clean.
 - `scripts/agent-worktree.sh list` shows who's where. `origin` is
   `The-Code-Labz/neuroclaw-private-backup` and is pushed automatically every 6 hours
   (`startGitBackupScheduler`), so local commits are no longer the only copy.

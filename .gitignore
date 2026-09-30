@@ -142,3 +142,52 @@ compression-telemetry.json
 # SDD orchestration scratch (ledgers, briefs, review packages) — never repo content
 .superpowers/
 _persistent
+
+# ---------- Root-level scratch: ignore by CLASS, not by filename ----------
+# Everything above this line was added one filename at a time, after the fact —
+# a denylist of past mistakes. That pattern never catches the NEXT scratch file,
+# which is why a `git status` in the deploy tree listed 41 untracked artifacts
+# (probe images, wavs, a tarball, full-page HTML/CSS/JS dumps, and two files
+# literally named EOF and PYEOF from mis-typed heredocs). Unreadable `git status`
+# is not cosmetic: it is how agents lose track of their own changes and how
+# `git add -A` sweeps someone else's WIP into a commit.
+#
+# These are ROOT-ANCHORED (leading /) on purpose. A bare `*.png` would also
+# ignore legitimate assets inside src/; anchoring means only the repo root is
+# affected, where exactly 17 tracked files live and none of them are media.
+#
+# Deliberately NOT an allowlist (`/*` + `!` exceptions): that would silently
+# hide a genuinely new top-level directory, and invisible work is a worse
+# failure than visible clutter.
+
+# Binary/media artifacts — none of these belong at the repo root
+/*.png
+/*.jpg
+/*.jpeg
+/*.gif
+/*.webp
+/*.bmp
+/*.svg
+/*.wav
+/*.mp3
+/*.mp4
+/*.pdf
+
+# Archives and dumps
+/*.tar
+/*.tar.gz
+/*.tgz
+/*.zip
+
+# Heredoc leakage: `cat <<'EOF' > f` typed wrong creates a file named EOF
+/EOF
+/PYEOF
+/HEREDOC
+
+# Underscore prefix = throwaway, by convention (covers _zoom1.png, _deliverables/, …)
+/_*
+
+# Designated scratch dir. Put probe scripts, dumps and one-off artifacts HERE
+# instead of the repo root — it is ignored wholesale, so nothing you drop in it
+# can ever clutter `git status` or be swept into a commit.
+/.scratch/
