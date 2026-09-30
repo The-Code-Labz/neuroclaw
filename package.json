@@ -53,6 +53,7 @@
     "docs:check": "tsx scripts/docs-freshness.ts",
     "test:litellm-gate": "tsx --test src/agent/litellm-gate.test.ts",
     "test:mem-payload": "tsx --test src/memory/memory-payload.test.ts",
+    "test:mem-extract-diag": "tsx --test src/memory/memory-extractor.diag.test.ts",
     "test:json-repair": "tsx --test src/utils/json-repair.test.ts",
     "test:secret-conc": "tsx --test src/broker/secret-resolve-concurrency.test.ts",
     "test:lexical-rank": "tsx --test src/memory/memory-lexical-rank.test.ts",

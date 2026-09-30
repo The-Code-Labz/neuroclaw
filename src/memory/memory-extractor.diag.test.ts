@@ -14,6 +14,32 @@ import {
   describeCompletion, classifyTruncation, isTransientCause,
   TransientExtractionError, isTransientExtractionError,
 } from './memory-extractor';
+import { readFileSync } from 'node:fs';
+import { repairTruncatedJson } from '../utils/json-repair';
+import { combineImportance } from './memory-scorer';
+
+// Repo-relative: node:test runs from the repo root. Used only for the wiring
+// invariants below, which cannot be reached behaviourally — the tier cascade is
+// inline in extract() behind a live LLM call.
+const extractorSrc = readFileSync('src/memory/memory-extractor.ts', 'utf8');
+
+/**
+ * Strip comments before asserting on source.
+ *
+ * Non-negotiable here: the tier-4 block is documented with a long comment that
+ * NAMES the very identifiers these tests look for. Asserting on raw source
+ * would match the prose explaining the fix instead of the fix, so the test
+ * would pass with the code deleted — exactly the dead-assertion trap that has
+ * already shipped twice in this repo (drift-wiring, dream prune scope).
+ */
+function stripComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .filter(l => !l.trim().startsWith('//'))
+    .join('\n');
+}
+const extractorCode = stripComments(extractorSrc);
 
 // ---------------------------------------------------------------------------
 // describeCompletion — runs ON a failure branch, so it must never throw
@@ -260,4 +286,145 @@ test('the transient guard is structural, not a bare instanceof', () => {
   assert.equal(isTransientExtractionError(new Error('boom')), false);
   assert.equal(isTransientExtractionError(null), false);
   assert.equal(isTransientExtractionError('finish_error'), false);
+});
+
+
+// ---------------------------------------------------------------------------
+// TIER 4 — shape-agnostic truncation recovery
+//
+// Tier 3 (repairTruncatedTail) only understands a cut inside the two trailing
+// arrays. Measured 2026-09-29: that recovered 12 truncations/day and discarded
+// 27 whose cut landed elsewhere. These guard the replacement and, more
+// importantly, the reason it is SAFE without an extra quality gate.
+// ---------------------------------------------------------------------------
+
+/** The production signature tier 3 could not express: cut mid-string inside
+ *  `reasoning`, which is AFTER components/confidence in the prompt shape. */
+const CUT_IN_REASONING =
+  '{"memorable":true,"type":"procedural","title":"Piper TTS needs a voice file",'
+  + '"summary":"Piper fails without an explicit voice path.",'
+  + '"content":"Setting TTS_PROVIDER=piper alone is insufficient; the voice model must exist on disk.",'
+  + '"tags":["piper","tts","config"],'
+  + '"components":{"relevance":0.9,"recurrence":0.3,"usefulness":0.9,"user_emphasis":0.2,"correction_weight":0.4},'
+  + '"confidence":0.85,'
+  + '"reasoning":"The user hit a concrete failure and the fix genera';
+
+test('tier 4 recovers the production shape tier 3 is structurally blind to', () => {
+  // Tier 3 first, to prove the premise rather than assert it: its regex looks
+  // for `,"entities":` / `,"relationships":`, neither of which is present, so
+  // it cannot help here. If this ever starts passing, tier 4 is redundant.
+  assert.equal(
+    /,\s*"(entities|relationships)"\s*:/.test(CUT_IN_REASONING), false,
+    'premise broken: this sample now contains a tier-3 cut point',
+  );
+
+  const r = repairTruncatedJson(CUT_IN_REASONING);
+  assert.ok(r, 'tier 4 must recover this; discarding it is the 27/day bug');
+  const v = r!.value as Record<string, unknown>;
+
+  // Every substantive field survives — that is the whole value of the fix.
+  assert.equal(v.memorable, true);
+  assert.equal(v.type, 'procedural');
+  assert.equal(v.title, 'Piper TTS needs a voice file');
+  assert.match(String(v.summary), /explicit voice path/);
+  assert.match(String(v.content), /must exist on disk/);
+  assert.deepEqual(v.tags, ['piper', 'tts', 'config']);
+  assert.equal(v.confidence, 0.85);
+  assert.ok(v.components, 'components must survive or the importance gate drops it');
+
+  // Only the truncated prose is lost, and it is never stored.
+  assert.equal(v.reasoning, undefined);
+});
+
+test('a recovered prefix passes the importance gate ONLY via real components', () => {
+  const r = repairTruncatedJson(CUT_IN_REASONING);
+  const v = r!.value as { components?: Record<string, number> };
+  // 0.9*.30 + 0.9*.30 + 0.3*.15 + 0.2*.15 + 0.4*.10 = 0.655
+  assert.ok(
+    combineImportance(v.components ?? {}) > 0.6,
+    'a recovery carrying real components must clear even the 0.6 config default',
+  );
+});
+
+test('a prefix that stops before `components` cannot become a husk memory', () => {
+  // THE safety property. A title-only husk is strictly worse than the retry it
+  // replaces, and this is the case that would produce one.
+  const earlyCut =
+    '{"memorable":true,"type":"insight","title":"Some half-written lesson",'
+    + '"summary":"It started to say something.","content":"And then it stop';
+
+  const r = repairTruncatedJson(earlyCut);
+  assert.ok(r, 'it still parses — which is exactly why the gate has to catch it');
+  const v = r!.value as Record<string, unknown>;
+  assert.equal(v.title, 'Some half-written lesson');
+  assert.equal(v.components, undefined, 'premise: the cut landed before components');
+
+  // combineImportance defaults relevance/usefulness to 0.5 and the rest to 0,
+  // so an absent components block scores exactly 0.30. Both shipped thresholds
+  // (config default 0.6, .env 0.5) sit above it, so extract()'s existing
+  // `importance < threshold` gate discards this with no tier-4-specific check.
+  assert.equal(combineImportance({}), 0.3);
+  assert.ok(combineImportance({}) < 0.5, 'husk must fall under the .env threshold');
+  assert.ok(combineImportance({}) < 0.6, 'husk must fall under the config default');
+});
+
+test('SYSTEM_PROMPT keeps `components` after summary/content (tier 4 depends on it)', () => {
+  // Load-bearing COUPLING, not style. Tier 4 ships no husk check because a
+  // prefix reaching `components` necessarily already carries summary+content.
+  // Hoisting `components` above them silently converts the recovery from
+  // "salvages a complete memory" into "stores a body-less husk", and nothing
+  // else in the system would report it.
+  const shape = extractorSrc.slice(
+    extractorSrc.indexOf('You MUST output a single JSON object'),
+    extractorSrc.indexOf('Entity rules:'),
+  );
+  assert.ok(shape.length > 200, 'could not locate the prompt shape block');
+
+  const at = (k: string) => {
+    const i = shape.indexOf('"' + k + '"');
+    assert.ok(i !== -1, `prompt shape no longer declares "${k}"`);
+    return i;
+  };
+  assert.ok(at('summary') < at('components'), '"summary" must precede "components"');
+  assert.ok(at('content') < at('components'), '"content" must precede "components"');
+});
+
+test('tier 4 is wired on `raw`, NOT composed with repairJson (that loses confidence)', () => {
+  // repairJson slices to the LAST `}`, which in a truncated body is an inner
+  // brace — the components object — so the composed form silently drops
+  // `confidence` and anything after it. Both halves asserted: the right call
+  // present AND the wrong one absent.
+  assert.match(extractorCode, /repairTruncatedJson\(raw\)/,
+    'tier 4 must be called on the untouched response');
+  assert.ok(!/repairTruncatedJson\(\s*repairJson/.test(extractorCode),
+    'composing with repairJson truncates at an inner brace and loses fields');
+});
+
+test('tier 4 was ADDED after tier 3, not substituted for it', () => {
+  // Tier 3 already recovers 12/day. Replacing it would trade one population of
+  // losses for another while looking like a pure win.
+  //
+  // Assert the INVOCATION, not the identifier. `/repairTruncatedTail\(/` alone
+  // also matches the function DECLARATION 270 lines up, so deleting the call
+  // left this test green — caught by mutation M3. Same dead-assertion class as
+  // matching a comment: the test was reading a definition, not a usage.
+  assert.match(
+    extractorCode, /JSON\.parse\(repairTruncatedTail\(repairJson\(raw\)\)\)/,
+    'the tier-3 call site must survive, not merely its declaration',
+  );
+  assert.match(
+    extractorCode, /incrementMetric\('memory_extractor\.truncated\.recovered'/,
+    'the tier-3 metric CALL must survive',
+  );
+});
+
+test('the two recovery kinds stay separately countable', () => {
+  // "cut in the trailing arrays" and "cut anywhere else" have different fixes
+  // (tune the cap vs. provider-side). One shared counter hides which is growing
+  // — the exact blindness classifyTruncation exists to undo.
+  assert.match(extractorCode, /truncated\.recovered_structural/);
+  assert.notEqual(
+    extractorCode.indexOf("truncated.recovered'"),
+    extractorCode.indexOf('truncated.recovered_structural'),
+  );
 });
