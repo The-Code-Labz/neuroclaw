@@ -142,3 +142,48 @@ compression-telemetry.json
 # SDD orchestration scratch (ledgers, briefs, review packages) — never repo content
 .superpowers/
 _persistent
+
+# ── Agent run artifacts that land in the DEPLOY-TREE ROOT ────────────────────
+# Verification screenshots, wav probes, scraped page dumps, generation payloads
+# and heredoc leftovers (`EOF`, `PYEOF` — a mistyped heredoc terminator creates
+# a literal file). All ephemeral; none are repo content.
+#
+# Root-anchored on purpose: `/*.png` hides a stray probe at the top level while
+# leaving real assets under src/ and docs/ tracked. Verified at add time that
+# no tracked file matches any pattern below.
+#
+# This block exists because a persistently dirty `git status` is not cosmetic:
+# it blocked merges for three days in Sept 2026, and it is what makes
+# `git stash` (which has destroyed colleague work in this shared checkout
+# twice) look like a reasonable way to get unblocked.
+/EOF
+/PYEOF
+/*.png
+/*.jpg
+/*.jpeg
+/*.wav
+/index.html
+/app_full.js
+/dashboard_full.html
+/styles_full.css
+/payloads.txt
+/pg-stack.tar.gz
+/deno.lock
+/deploy-mhi.sh
+/fetch_forge_file.py
+/forge_index_raw.json
+/index_push_body.json
+/flux_base.json
+/flux_nblora.json
+/sdxl_base.json
+/sdxl_nblora.json
+/_deliverables/
+/headpat_review/
+/meas/
+pydantic-agents/grok_web_agent/_diag_*.py
+pydantic-agents/grok_web_agent/diag_*.png
+
+# Forensic DB copies + clobber evidence (5.2 GB as of 2026-09-30). Kept on disk
+# deliberately as incident evidence, but it is NOT code and must never be
+# staged. Revisit: this is ~10% of remaining root-disk headroom.
+/recovery/
