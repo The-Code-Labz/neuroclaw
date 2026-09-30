@@ -52,7 +52,10 @@ export interface ExtractedMemory {
   relationships?: ExtractedRelationship[];  // graph-lite (v1.7+)
 }
 
-const SYSTEM_PROMPT = `You are a memory extractor for an AI agent system.
+// Exported for the D1 prompt-content snapshot test (tests/memory-type-guide.test.ts).
+// The snapshot asserts on the exact string the model receives, so it cannot be
+// satisfied by source formatting that never reaches the request.
+export const SYSTEM_PROMPT = `You are a memory extractor for an AI agent system.
 Your job is to read a single (user, assistant) exchange and decide if it
 contains anything worth remembering long-term. You ALSO extract the named
 entities and subject/verb/object relationships, so the memory can be
@@ -118,9 +121,24 @@ Example — WRONG (both of these get thrown away):
 Type guide:
 - episodic     = a specific event, decision, or moment
 - semantic     = a fact / piece of knowledge
-- procedural   = a how-to or repeatable fix
+- procedural   = a STANDING RULE that applies to FUTURE situations: a reusable
+                 how-to, convention, or check to run next time. It must be
+                 actionable again on its own, without the original incident.
 - preference   = something the user prefers or wants done a certain way
 - insight      = a meta-pattern or learned heuristic
+
+"procedural" is the ONLY type that never ages out, so it is deliberately narrow.
+The test is FRAMING, not topic. A memory about fixing something can be either:
+- "To run X in a VM, nested virtualization must be enabled"  -> procedural (a rule)
+- "Implemented a fix for the X timeout in the previous turn"  -> episodic (a report)
+Use "episodic" instead whenever the summary NARRATES what was done rather than
+INSTRUCTING what to do:
+- past-tense reports of work completed ("implemented", "fixed", "merged", "deployed")
+- a plan, spec, or task record for one specific piece of work
+- an incident write-up, even if a fix was found
+Decision test: "would a DIFFERENT agent, months from now, in a DIFFERENT situation,
+follow this as an instruction?" If no, it is NOT procedural.
+Write procedural summaries as instructions, not as history.
 
 Set "memorable": false for:
 - small talk / greetings
