@@ -161,7 +161,7 @@ All endpoints require the `?token=` query parameter or `x-dashboard-token` heade
 | Variable | Default | Description |
 |---|---|---|
 | `MEMORY_EXTRACT_MIN_CHARS` | `200` | Assistant response must be at least this many characters before extraction runs. |
-| `MEMORY_EXTRACT_MODEL` | *(VOIDAI_MODEL)* | Override the LLM used for extraction and graph parsing. |
+| `MEMORY_EXTRACT_MODEL` | *(VOIDAI_MODEL)* | **Inert on the gemini lane.** `bgChatCompletion` builds `{ ...args, model }` with `model` after the spread, so the extractor's model is discarded and `BG_GEMINI_MODEL` wins — by design, one lane per background caller. Change `BG_GEMINI_MODEL` to change the extractor's model. |
 | `MEMORY_IMPORTANCE_THRESHOLD` | `0.6` | Minimum composite importance score to store a memory. |
 | `MEMORY_PER_SESSION_MAX` | `50` | Maximum vault-mirrored memories per session. Local writes are not capped. |
 | `MEMORY_PER_HOUR_MAX` | `200` | Maximum vault-mirrored memories per rolling hour across all sessions. |

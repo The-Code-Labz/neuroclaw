@@ -684,7 +684,7 @@ PRE-INJECTION          →  top-N relevant memories grouped + cited into every s
 | Env | Default | What it does |
 |---|---|---|
 | `MEMORY_EXTRACT_MIN_CHARS` | `200` | Skip extraction for short assistant turns |
-| `MEMORY_EXTRACT_MODEL` | *VOIDAI_MODEL* | Override the extractor model (use a cheap one — every assistant turn pays for it) |
+| `MEMORY_EXTRACT_MODEL` | *VOIDAI_MODEL* | **Inert** — the gemini lane discards the caller's model, so `BG_GEMINI_MODEL` is what extraction actually uses. Every assistant turn pays for it, so keep that cheap. |
 | `MEMORY_IMPORTANCE_THRESHOLD` | `0.6` | Drop extracted memories below this composite score (0–1) |
 | `MEMORY_PER_SESSION_MAX` | `50` | Vault writes capped per session (overflow stays in SQLite) |
 | `MEMORY_PER_HOUR_MAX` | `200` | Rolling-hour cap; same fall-back-to-local behavior |
