@@ -24,6 +24,7 @@
 import { config } from '../config';
 import { getDb, enqueueJob } from '../db';
 import { logger } from '../utils/logger';
+import { archiveForDelete } from './memory-archive';
 import { logHive } from '../system/hive-mind';
 import { bgChatCompletion } from '../agent/openai-client';
 import {
@@ -533,6 +534,25 @@ export async function dedupePairs(
       const drop = keep === a ? b : a;
 
       if (!dryRun) {
+        // Archive BEFORE deleting, and treat a failed archive as a REFUSAL to
+        // delete (memory-archive.ts). A merge we cannot record is a merge we
+        // decline to make: the duplicate costs tokens, the lost row is
+        // unrecoverable, and those are not comparable failure modes.
+        if (!await archiveForDelete(drop.row, 'dedupe', `merged into ${keep.row.id}`)) {
+          skip.add(drop.row.id);   // do not retry THIS row; `keep` stays eligible
+          continue;
+        }
+        // Count only a CONFIRMED delete. deleteMemory used to return void and
+        // swallow supabase errors, so a failed delete was tallied as a merge.
+        if (!await store.deleteMemory(drop.row.id)) {
+          skip.add(drop.row.id);
+          continue;
+        }
+
+        // Bump AFTER the confirmed delete. The bump asserts "this memory was
+        // re-derived", which is only true once the duplicate is actually gone —
+        // bumping first credits a merge that may not have happened.
+        //
         // Salience bump ONLY for types that still decay. For decay-EXEMPT types
         // (procedural/preference/user_model — 47.8% of the live corpus, and
         // `procedural` alone is 42.2%) nothing ever erodes the bump, so a
@@ -680,8 +700,10 @@ async function prune(): Promise<PruneStats> {
         && (m.salience ?? 0) < 0.2
         && isStale(m.created_at)
         && isStale(m.last_accessed)) {
-      if (!cfg.dryRun) await store.deleteMemory(m.id);
-      pruned++;
+      if (cfg.dryRun) { pruned++; continue; }
+      // Same fail-closed archive + confirmed-delete contract as dedupe above.
+      if (!await archiveForDelete(m, 'prune')) continue;
+      if (await store.deleteMemory(m.id)) pruned++;
     }
   }
   if (cfg.dryRun && pruned > 0) {

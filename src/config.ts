@@ -171,7 +171,22 @@ export const config = {
         enabled:   process.env.DREAM_PRUNE_ENABLED !== 'false',
         scanLimit: parseInt(process.env.DREAM_PRUNE_SCAN_LIMIT ?? '10000', 10),
         maxPrunes: parseInt(process.env.DREAM_PRUNE_MAX ?? '500', 10),
-        dryRun:    process.env.DREAM_PRUNE_DRY_RUN === 'true',
+        // DEFAULTS TRUE (dedupe's defaults false) — asymmetric on purpose.
+        // Measured 2026-09-30 on 81,604 live rows: prune's predicate
+        // (importance<0.4 AND salience<0.2) matches ZERO rows and always has —
+        // the corpus floors are 0.5/0.45, decay is applied at READ time and
+        // never written back, and every write path to those columns is
+        // monotonically non-decreasing. So the step has never deleted anything.
+        // The day someone makes that predicate satisfiable, an opt-OUT default
+        // would take it from 0 deletions straight to live on an 81k-row corpus
+        // where 73,279 rows (89.8%) already pass the staleness half of the
+        // filter. Opt-IN forces one observed dry run first.
+        //
+        // Dedupe can default false because its deletions carry an invariant
+        // prune's do not: a dedupe delete always leaves a near-identical
+        // survivor, so information loss is bounded near zero by construction.
+        // Prune deletes singletons — there is no survivor.
+        dryRun:    process.env.DREAM_PRUNE_DRY_RUN !== 'false',
       },
     };
   },

@@ -62,8 +62,10 @@ export const sqliteStore: MemoryStore = {
     getDb().prepare(`UPDATE memory_index SET ${fields.join(', ')} WHERE id = ?`).run(...args);
   },
 
-  async deleteMemory(id): Promise<void> {
-    getDb().prepare('DELETE FROM memory_index WHERE id = ?').run(id);
+  async deleteMemory(id): Promise<boolean> {
+    // `changes` distinguishes "deleted" from "id did not exist" — the latter is
+    // not an error, but it is also not a deletion and must not be counted.
+    return getDb().prepare('DELETE FROM memory_index WHERE id = ?').run(id).changes > 0;
   },
 
   async touchMemoryAccess(id): Promise<void> {

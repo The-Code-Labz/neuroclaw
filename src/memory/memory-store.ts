@@ -16,7 +16,12 @@ export interface MemoryStore {
   // ── writes ────────────────────────────────────────────────────────────────
   indexMemory(input: MemoryIndexInput): Promise<MemoryIndexRow>;
   updateMemory(id: string, patch: Partial<Pick<MemoryIndexRow, 'type' | 'title' | 'summary' | 'salience' | 'importance'>>): Promise<void>;
-  deleteMemory(id: string): Promise<void>;
+  // Returns TRUE only when the delete is CONFIRMED gone. The supabase adapter
+  // used to swallow its error into a logger.warn and return void, so callers
+  // counted an attempt as a success — a failed delete reported as a deletion.
+  // Both destructive consumers (dream-cycle dedupe/prune) tally on this value,
+  // so an unconfirmed delete can no longer inflate a "merged"/"pruned" count.
+  deleteMemory(id: string): Promise<boolean>;
   touchMemoryAccess(id: string): Promise<void>;
   detachSession(sessionId: string): Promise<void>;
   attachMemoryGraph(input: AttachGraphInput): Promise<{ entities: number; relationships: number }>;

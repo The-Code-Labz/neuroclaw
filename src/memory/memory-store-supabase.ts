@@ -108,9 +108,10 @@ export const supabaseStore: MemoryStore = {
     if (error) logger.warn('mem: updateMemory failed', { id, err: error.message });
   },
 
-  async deleteMemory(id): Promise<void> {
+  async deleteMemory(id): Promise<boolean> {
     const { error } = await getSupabase().from('memory_index').delete().eq('id', id);
-    if (error) logger.warn('mem: deleteMemory failed', { id, err: error.message });
+    if (error) { logger.warn('mem: deleteMemory failed', { id, err: error.message }); return false; }
+    return true;
   },
 
   async touchMemoryAccess(id): Promise<void> {
