@@ -46,6 +46,19 @@ pass or carry as a tracked follow-up. It may not be absent from the document.
 > gap): dupes accumulate → 3+ triggers promotion → immortal + a forged skill.
 > D2's dedupe therefore also starves this path, which raises D2's value above its
 > §3 framing.
+>
+> **VOLUME (M2 requirement, measured 2026-09-30):** `memoriesPromoted` across **121
+> logged runs = 14 total promotions**, max 2 in any single run, only 13 runs non-zero.
+> So this surface is **architecturally dangerous but empirically dormant** — it is a
+> latent amplifier, NOT a current contributor to the 34,111. It does not need to block
+> D1/D2. Carry as a tracked follow-up per M2's second option, and re-measure after D2
+> lands (dedupe suppresses the 3+-duplicate trigger, so promotion volume should stay
+> at or below this baseline, never rise).
+>
+> Measurement caveat: obtained with `rg -o '"memoriesPromoted":[0-9]+'` against the
+> **explicit file path**. Searching the `logs/` DIRECTORY returns 0 matches — `logs/`
+> is gitignored (`.gitignore:75`) and ripgrep honours ignore rules in recursive mode.
+> A directory-scoped search of this log is a guaranteed false negative.
 
 ### M3 — D2 scope
 `dream-cycle.ts:890` ships with BOTH intra-batch AND existing-title dedupe before write.
