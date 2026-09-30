@@ -15,6 +15,7 @@ import { randomUUID } from 'crypto';
 import { getDb } from '../db';
 import { logger } from '../utils/logger';
 import { redactTracePreview } from './hive-mind';
+import { redactSecretShapes } from '../utils/secret-shape-redact';
 
 export type RunStepStatus = 'running' | 'success' | 'error' | 'rate_limited' | 'blocked';
 
@@ -41,10 +42,7 @@ const INPUT_PREVIEW_CAP = 240;
 const OUTPUT_PREVIEW_CAP = 2000;
 // Scrub only the first slice of a stringified output — a large fs_read result
 // must not stall every other agent's turn on a synchronous, hot-path scan.
-// (Currently unused pending the scrub-source decision below; kept so the real
-// implementation only has to delete the placeholder, not redesign the cap.)
 const OUTPUT_SCRUB_WINDOW = 20_000;
-void OUTPUT_SCRUB_WINDOW;
 
 // Tools in the secret-handling surface never get their output previewed,
 // regardless of the scrub mechanism — scrubbing is defense-in-depth, never
@@ -52,45 +50,62 @@ void OUTPUT_SCRUB_WINDOW;
 const SECRET_TOOL_PREFIX = 'secrets_';
 
 /**
- * [SPEC GAP — flagged to Oracle 2026-09-28, not silently resolved]
+ * [SPEC GAP RESOLVED — Oracle audit, 2026-09-29, gating Phase A1]
  *
- * Spec §4.2 requires `output_preview` to be scrubbed with the broker's
- * LITERAL-VALUE scrubber (`scrubOutput`, src/broker/scrubber.ts) against "the
- * actual resolved secret values injected into that call" — explicitly ruling
- * out `redactTracePreview`'s pattern list as insufficient.
+ * Spec §4.2 originally asked for `output_preview` to be scrubbed with the
+ * broker's LITERAL-VALUE scrubber (`scrubOutput`, src/broker/scrubber.ts)
+ * against "the actual resolved secret values injected into that call",
+ * ruling out a pattern-only redactor as insufficient on its own. That
+ * literal-value map is genuinely not available at this generic `invokeTool`
+ * choke point (re-resolving an agent's full broker scope per call costs
+ * 700ms-3.8s even at concurrency=16 — prohibitive on the hottest path in the
+ * system), and manufacturing one (e.g. a bulk in-process plaintext-secret
+ * cache) was REJECTED: that breaks the broker's per-agent-scoped,
+ * resolve-on-demand trust model — a security downgrade dressed as a fix, not
+ * something to bake into a trace-preview helper without sign-off.
  *
- * No such per-call resolved-secret map is cheaply available at this generic
- * `invokeTool` choke point today:
+ * The audit that actually clears this gate is narrower than "give every span
+ * a literal-value scrub": it is "enumerate every caller of
+ * `broker.withSecrets` outside src/broker/ and confirm none of them hands a
+ * resolved secret VALUE to `invokeTool`'s return value unscrubbed". Five call
+ * sites total. Three registry tools inject broker-secret values into
+ * subprocess output, and all three ALREADY self-scrub with the literal-value
+ * `scrubOutput()` at the point of injection, before `invokeTool` ever sees
+ * the result:
  *
- *   1. Re-resolving an agent's full broker scope per tool call costs
- *      700ms-3.8s of Infisical round-trips even at concurrency=16 (see
- *      broker/agentSecrets.ts RESOLVE_CONCURRENCY comment) — prohibitive on
- *      what this same spec calls "the hottest path in the system".
- *   2. The only two registry tools that ever inject broker-secret VALUES into
- *      subprocess output — `bash_run` and `run_skill_script` — already
- *      self-scrub their own stdout/stderr with their own per-call resolved
- *      map before returning (exec-tools.ts, skill-runner.ts). By the time
- *      `invokeTool` sees the result, that risk is already mitigated.
- *   3. For every OTHER registry tool, no broker secret was ever injected for
- *      that call, so there is no per-call resolved map to "reuse" — one would
- *      have to be manufactured, e.g. a periodic bulk-cache of every stored
- *      secret's plaintext value held in-process. That is a real change to
- *      the broker's per-agent-scoped, resolve-on-demand trust model and
- *      deserves sign-off, not a guess baked into a trace-preview helper.
+ *   1. `bash_run`        — broker/index.ts
+ *   2. `run_skill_script` — skill-runner.ts
+ *   3. `openmontage_exec` — render-node-exec.ts (scrubRemoteSecretLeak, both
+ *      the sync and detached branches; this is the site the standing
+ *      instruction on this task caught leaking before its own fix landed)
  *
- * Threading a per-call resolved map through `ctx` from exec-tools.ts /
- * skill-runner.ts would also touch additional files, contradicting §4.1
- * ("No other file gains tracing code in Phase A").
+ * The other two callers were checked individually and never hand a resolved
+ * value to their return value at all: `ssh_run` (ssh-connect.ts) resolves
+ * the machine credential purely for client-side ssh2 auth — nothing is
+ * injected into the remote environment, so remote stdout can never echo it —
+ * and `github-deploy.ts` uses its PAT only as an outbound HTTP Authorization
+ * header, never placing it in the DeployResult it returns.
  *
- * Interim (this file): fail CLOSED. `output_preview` is withheld with an
- * explicit, greppable placeholder rather than shipped unredacted or
- * redacted-by-pattern-only (which the spec explicitly forbids). Swap
- * `buildOutputPreview` for a real `scrubOutput(...)` call once the resolved-
- * secret source is decided — everything else in this file (caps, ordering,
- * hard exclusion for secrets_*) is already shaped for that swap.
+ * That gives a two-layer model, not a one-layer gap:
+ *   - LITERAL-VALUE scrub, already in place, at the three injection points
+ *     above, for the secrets those specific calls actually used.
+ *   - PATTERN-shape scrub, here, at the trace-preview choke point, as
+ *     defense-in-depth for every OTHER tool and for INCIDENTAL third-party
+ *     secrets that were never broker-injected (a token pasted into a prompt
+ *     arg, a password embedded in a scraped page, etc.) — the class of thing
+ *     a literal-value map could never catch anyway, because the broker never
+ *     resolved it.
+ *
+ * `redactSecretShapes` (src/utils/secret-shape-redact.ts, shared with
+ * ssh-connect.ts's SSH-output scrubber) is the pattern set used here. It
+ * covers vendor-prefixed tokens (ghp_, gho_, GOCSPX-, sk-/rk-, xox[baprs]-,
+ * AIza, Bearer …), PEM key blocks, AKIA/JWT shapes, AND a generic
+ * `key=value` / `key: value` pattern — so an OPAQUE, no-prefix secret next to
+ * a recognizable key name (`password=…`, `token: …`) is caught too, not just
+ * shapes with a vendor signature. The unconditional hard exclusion for
+ * `secrets_*` tools below remains the primary control regardless: pattern
+ * matching is a safety net, not the reason `secrets_*` output is safe.
  */
-const OUTPUT_REDACTION_PENDING = '(output withheld — literal-secret scrub source not yet wired; see spec gap §4.2)';
-
 function buildInputPreview(args: unknown): string | null {
   try {
     const raw = typeof args === 'string' ? args : JSON.stringify(args ?? {});
@@ -103,7 +118,12 @@ function buildInputPreview(args: unknown): string | null {
 function buildOutputPreview(toolName: string, output: unknown): string | null {
   if (toolName.startsWith(SECRET_TOOL_PREFIX)) return '(withheld)';
   if (output === undefined) return null;
-  return OUTPUT_REDACTION_PENDING.slice(0, OUTPUT_PREVIEW_CAP);
+  try {
+    const raw = typeof output === 'string' ? output : JSON.stringify(output);
+    return redactSecretShapes(raw.slice(0, OUTPUT_SCRUB_WINDOW)).slice(0, OUTPUT_PREVIEW_CAP);
+  } catch {
+    return '(unserializable)';
+  }
 }
 
 // ── seq — per-run monotonic ordering (§3.2) ─────────────────────────────────
