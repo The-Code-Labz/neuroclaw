@@ -485,6 +485,39 @@ test('a cut INSIDE components is refused, so nothing is stored mis-scored', () =
   );
 });
 
+test('an unescaped quote cannot smuggle a truncated field past the gate', () => {
+  // A.S.A.G.I raised this as a credible-but-unverified risk: a model emitting an
+  // UNESCAPED quote inside a string. The walker sees it as CLOSING the string and
+  // reinterprets the remainder as structure, so in principle it could land on a
+  // document that parses, reaches the gate, and carries a silently truncated
+  // earlier field -- undetectable downstream, and worse than discarding.
+  //
+  // It does not happen, and the reason is worth keeping: corruption makes the
+  // last legal close position land EARLIER, not later, so the recovery stops
+  // before `confidence` was ever emitted and the gate refuses.
+  //
+  // HONEST SCOPE, so nobody over-trusts this test: it does NOT discriminate
+  // between the confidence gate and the older components one -- both refuse
+  // these inputs, because corruption truncates before either key survives
+  // (verified by mutation). What it catches is a gate that becomes PERMISSIVE
+  // (verified: it goes red when reachedConfidence is stubbed to `true`). A
+  // regression in the WALKER's string tracking is caught by test:json-repair
+  // instead, which is where that invariant lives.
+  const corrupted = [
+    '{"title":"T","summary":"S","content":"he said "hello" to me","components":{"relevance":0.9},"confidence":0.8}',
+    '{"title":"T","summary":"S","content":"he said "hello","components":{"relevance":0.9},"confidence":0.8',
+    '{"title":"T","summary":"a "quoted" word","content":"body","components":{"relevance":0.9},"confidence":0.7',
+  ];
+  for (const raw of corrupted) {
+    const r = repairTruncatedJson(raw);
+    if (!r) continue; // refused outright is also safe
+    assert.equal(
+      reachedConfidence(r.value), false,
+      `an unescaped quote reached the gate with a truncated body: ${JSON.stringify(r.value)}`,
+    );
+  }
+});
+
 test('an early-cut recovery keeps the retry instead of reporting success', () => {
   // The same husk sample as above: structurally recoverable, body incomplete.
   const earlyCut =
