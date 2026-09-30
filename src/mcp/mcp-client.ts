@@ -2,7 +2,34 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { logger } from '../utils/logger';
+
+// Node's global fetch (undici) defaults headersTimeout/bodyTimeout to 300s —
+// far below MCP_CALL_TIMEOUT_MS (default 900s). For long-running tool calls
+// (e.g. grok_web_edit_image, up to GROK_IMAGE_WAIT_TIMEOUT_S=600s) the SSE
+// response stream can sit idle for minutes with zero bytes flowing while the
+// tool works; undici's raw HTTP-layer timeout can then kill the connection
+// ("MCP error -32000: Connection closed") well before our own logical
+// MCP_CALL_TIMEOUT_MS ever gets a chance to fire its own, catchable timeout.
+// Confirmed live 2026-09-29 against grok-web-agent (7113): identical slow
+// calls sometimes completed at the full 600s, sometimes died early with
+// "Connection closed" — the nondeterminism is exactly this race.
+//
+// Fix: give the raw HTTP dispatcher a longer leash than MCP_CALL_TIMEOUT_MS
+// (derived from it, not a separate hardcoded number, so the two can't drift
+// out of sync the way GROK_IMAGE_WAIT_TIMEOUT_S vs the old 300s ceiling did).
+const MCP_HTTP_DISPATCH_TIMEOUT_MS =
+  parseInt(process.env.MCP_CALL_TIMEOUT_MS ?? '900000', 10) + 60_000;
+
+const mcpDispatcher = new Agent({
+  headersTimeout: MCP_HTTP_DISPATCH_TIMEOUT_MS,
+  bodyTimeout: MCP_HTTP_DISPATCH_TIMEOUT_MS,
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const mcpFetch: any = (input: any, init?: any) =>
+  undiciFetch(input, { ...init, dispatcher: mcpDispatcher });
 
 export interface McpToolDefinition {
   name:        string;
@@ -74,9 +101,11 @@ async function connect(serverUrl: string, headers?: Record<string, string>, tran
     const kind = resolveTransport(serverUrl, transportHint);
     const transport: Transport = kind === 'sse'
       ? new SSEClientTransport(new URL(serverUrl), {
-          ...(headers ? { requestInit: { headers }, eventSourceInit: { fetch: (input, init) => fetch(input, { ...init, headers: { ...(init?.headers ?? {}), ...headers } }) } } : {}),
+          fetch: mcpFetch,
+          ...(headers ? { requestInit: { headers }, eventSourceInit: { fetch: (input, init) => mcpFetch(input, { ...init, headers: { ...(init?.headers ?? {}), ...headers } }) } } : { eventSourceInit: { fetch: mcpFetch } }),
         })
       : new StreamableHTTPClientTransport(new URL(serverUrl), {
+          fetch: mcpFetch,
           ...(headers ? { requestInit: { headers } } : {}),
         });
     const client = new Client(
