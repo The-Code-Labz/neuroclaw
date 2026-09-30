@@ -269,11 +269,18 @@ type CompletionLike = {
  * — which demand opposite fixes. This is the same diagnostic blindness fixed in
  * review-service: one message covering causes that are not the same problem.
  *
- * `servedModel` is NOT redundant with config. `bgChatCompletion` builds its
- * request as `{ ...args, model }` with `model` AFTER the spread, so opts.preferGemini
- * SILENTLY OVERRIDES the `model` this module passes. The configured
- * MEMORY_EXTRACT_MODEL is therefore dead on this path and reading it would mean
- * debugging the wrong model. Only the provider's echo is ground truth.
+ * `servedModel` is NOT redundant with config, for TWO independent reasons — and
+ * since 2026-09-30 it is the only way to tell which provider answered at all.
+ *
+ *  1. `bgChatCompletion` builds its request as `{ ...args, model }` with `model`
+ *     AFTER the spread, so the lane's configured model SILENTLY OVERRIDES the
+ *     `model` this module passes. MEMORY_EXTRACT_MODEL is dead on this path;
+ *     reading it would mean debugging a model that never ran.
+ *  2. This caller now rides `preferMinimax` + `fallbackToGemini`, so the serving
+ *     provider is decided at call time — MiniMax normally, OpenRouter gemini on
+ *     outage or quota cooldown. Config cannot know which happened.
+ *
+ * Only the provider's echo is ground truth.
  *
  * Pure and total: no throw path, so it is safe on a failure branch.
  */
@@ -455,9 +462,9 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user',   content: userPrompt },
           ],
-        }, { label: 'memory-extractor', preferGemini: true });
+        }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true });
         raw = resp.choices[0]?.message?.content ?? '';
-        respMeta = { transport: 'openrouter-fallback', ...describeCompletion(resp) };
+        respMeta = { transport: 'minimax-fallback', ...describeCompletion(resp) };
       } catch (fbErr) {
         logger.warn('memory-extractor: fallback LLM call also failed', { error: (fbErr as Error).message });
         return null;
@@ -474,9 +481,13 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
           { role: 'system', content: SYSTEM_PROMPT },
           { role: 'user',   content: userPrompt },
         ],
-      }, { label: 'memory-extractor', preferGemini: true });
+      }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true });
       raw = resp.choices[0]?.message?.content ?? '';
-      respMeta = { transport: 'openrouter', ...describeCompletion(resp) };
+      // `transport` names the LANE requested, not the provider that answered —
+      // `servedModel` (from describeCompletion) carries that. A row reading
+      // transport:'minimax' + servedModel:'google/gemini-…' is a fallback, and is
+      // the only way to see the fallback rate in the extraction logs.
+      respMeta = { transport: 'minimax', ...describeCompletion(resp) };
     } catch (err) {
       logger.warn('memory-extractor: LLM call failed', { error: (err as Error).message });
       return null;

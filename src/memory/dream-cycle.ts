@@ -327,9 +327,17 @@ async function analyzeSession(session: SessionRow, slice: MessageSlice): Promise
         { role: 'system', content: ANALYSIS_SYSTEM },
         { role: 'user',   content: `Session: ${session.title ?? session.id}\n\n${transcript}` },
       ],
-    }, { preferGemini: true, openrouterModel: config.background.geminiModel, label: 'dream:analyze' });
-    const raw      = resp.choices[0]?.message?.content ?? '';
-    const respMeta = { transport: 'openrouter', ...describeCompletion(resp, ANALYSIS_MAX_TOKENS) };
+    }, {
+      // MiniMax-M3 primary (flat-fee subscription), OpenRouter gemini on failure
+      // or quota cooldown. `openrouterModel` is still pinned so the FALLBACK is
+      // explicit about which gemini it lands on rather than inheriting a default
+      // that could drift underneath a nightly job nobody watches.
+      preferMinimax: true, fallbackToGemini: true,
+      openrouterModel: config.background.geminiModel, label: 'dream:analyze',
+    });
+    const raw = resp.choices[0]?.message?.content ?? '';
+    // `transport` is the lane requested; `servedModel` reveals who answered.
+    const respMeta = { transport: 'minimax', ...describeCompletion(resp, ANALYSIS_MAX_TOKENS) };
 
     // Was a bare `JSON.parse(raw)`. Truncated output ("Unterminated string in
     // JSON at position N") threw, and the catch below discarded the entire

@@ -29,14 +29,31 @@ describe('bg spend wiring (source invariants)', () => {
     const fnBody = body.slice(0, body.indexOf('\n}\n') + 3);
 
     // Three lanes today: minimax, openrouter(gemini), voidai(default).
-    const returns = fnBody.match(/return\s+(\w+)\(/g) ?? [];
+    const returns = [...fnBody.matchAll(/return\s+(\w+)\(/g)].map(m => m[1]);
     assert.ok(returns.length >= 3, `expected >=3 lane returns, found ${returns.length}`);
-    for (const r of returns) {
-      assert.ok(
-        r.includes('finishBgResponse'),
-        `a bgChatCompletion lane returns via ${r} instead of finishBgResponse() — ` +
-        'that lane will spend real money with no ledger row. Route it through the wrapper.',
-      );
+
+    // A lane may return finishBgResponse() DIRECTLY, or delegate to a local
+    // helper (geminiLane is shared by the preferGemini route and the MiniMax
+    // fallback). Resolve one level of indirection and require the helper itself
+    // to meter — checking the NAME alone would let an unmetered helper pass, so
+    // this is stricter than the direct-call assertion it replaces.
+    for (const name of new Set(returns)) {
+      if (name === 'finishBgResponse') continue;
+
+      const declIdx = SRC.search(new RegExp(`function ${name}\\s*\\(`));
+      assert.notEqual(declIdx, -1,
+        `bgChatCompletion returns via ${name}(), which is not a local function in this file — ` +
+        'the metering guarantee cannot be verified. Route the lane through finishBgResponse().');
+
+      // Bound the search to this declaration so a later function's metering
+      // cannot satisfy the assertion on this one's behalf.
+      const after  = SRC.slice(declIdx);
+      const nextFn = after.slice(1).search(/\nfunction \w+\s*\(|\nexport (async )?function \w+\s*\(/);
+      const helper = nextFn === -1 ? after : after.slice(0, nextFn + 1);
+
+      assert.ok(helper.includes('finishBgResponse('),
+        `a bgChatCompletion lane returns via ${name}(), which never calls finishBgResponse() — ` +
+        'that lane will spend real money with no ledger row. Route it through the wrapper.');
     }
   });
 

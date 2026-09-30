@@ -1,7 +1,10 @@
 import OpenAI from 'openai';
 import { config } from '../config';
 import { getSubAgentMinimaxClient } from './subagent-clients';
-import { reportProviderSuccess, reportProviderFailure, extractRetryAfterMs } from '../infra/provider-health';
+import {
+  reportProviderSuccess, reportProviderFailure, extractRetryAfterMs,
+  isProviderAvailable, getProviderHealth,
+} from '../infra/provider-health';
 import { classifyProviderError, isInconclusiveError } from './provider-error';
 import { stripReasoningTags, hasReasoningMarkers } from '../utils/reasoning-strip';
 import { logger } from '../utils/logger';
@@ -118,6 +121,20 @@ export interface BgChatOpts {
   preferMinimax?: boolean;
   /** Override the MiniMax model (only used on the preferMinimax lane; defaults to config.subAgent.minimax.model). */
   minimaxModel?: string;
+  /**
+   * `preferMinimax` ONLY: degrade to the OpenRouter gemini lane instead of throwing.
+   *
+   * OPT-IN, deliberately. The original design (2026-07-07) gave every caller exactly
+   * one lane and no fallback, and for most of them that is still right: a decomposer
+   * or review-tier1 failure is a loud, correct signal. This flag exists for the two
+   * HIGH-VOLUME memory callers moved onto MiniMax on 2026-09-30 (memory-extractor,
+   * dream:analyze), where MiniMax is a flat-fee subscription with a finite quota
+   * window — so an outage or a quota trip must not silently stop populating memory.
+   *
+   * Turning it on globally would change failure semantics for seven existing callers
+   * that were never asked about; do not widen it without measuring those first.
+   */
+  fallbackToGemini?: boolean;
   /** Optional label for logging. */
   label?: string;
 }
@@ -133,9 +150,10 @@ export interface BgChatOpts {
  *    the two tasks where gemini's reasoning edge and memory-quality compounding
  *    justify OpenRouter's per-token cost.
  *
- * No cross-provider fallback: each caller has exactly one lane. The caller's
- * args.model is ignored; the lane's configured model always wins (override via
- * opts.openrouterModel / opts.voidaiModel).
+ * Cross-provider fallback is OPT-IN and exists on exactly one edge: MiniMax →
+ * gemini, via { fallbackToGemini: true } (see BgChatOpts). Every other lane still
+ * has no fallback. The caller's args.model is ignored; the lane's configured model
+ * always wins (override via opts.openrouterModel / opts.voidaiModel).
  */
 export async function bgChatCompletion(
   args: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
@@ -143,17 +161,82 @@ export async function bgChatCompletion(
 ): Promise<OpenAI.Chat.Completions.ChatCompletion> {
   if (opts.preferMinimax) {
     const model = opts.minimaxModel || config.subAgent.minimax.model;
-    return finishBgResponse(await withHealthReport('minimax', () =>
-      getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false })), opts, 'minimax', model);
+
+    if (shouldPreemptMinimax(opts, isProviderAvailable('minimax'))) {
+      logger.warn('bg: minimax unavailable (health/quota cooldown) — using gemini lane', {
+        label: opts.label, state: getProviderHealth('minimax')?.state ?? 'unknown',
+      });
+      return geminiLane(args, opts);
+    }
+
+    try {
+      return finishBgResponse(await withHealthReport('minimax', () =>
+        getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false })), opts, 'minimax', model);
+    } catch (err) {
+      if (!shouldFallbackAfterMinimaxError(opts, err)) throw err;
+      logger.warn('bg: minimax call failed — falling back to gemini lane', {
+        label: opts.label, model, error: (err as Error).message,
+      });
+      return geminiLane(args, opts);
+    }
   }
-  if (opts.preferGemini) {
-    const model = opts.openrouterModel || config.background.geminiModel;
-    return finishBgResponse(await withHealthReport('openrouter', () =>
-      getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false })), opts, 'openrouter', model);
-  }
+  if (opts.preferGemini) return geminiLane(args, opts);
   const model = opts.voidaiModel || config.background.voidaiModel;
   return finishBgResponse(await withHealthReport('voidai', () =>
     getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false })), opts, 'voidai', model);
+}
+
+/**
+ * Stand down BEFORE calling MiniMax, rather than only catching the error after.
+ *
+ * `pollUsageWindowsOnce` already sets a soft cooldown when a subscription window
+ * passes its threshold — but until 2026-09-30 NOTHING in the codebase read
+ * `isProviderAvailable`. The quota guard was written and never wired, so a
+ * breached window could only be observed by hammering the provider until it
+ * returned 429. That is exactly the usage shape that got the Antigravity account
+ * banned, and MiniMax is likewise a flat-fee subscription rather than metered
+ * capacity.
+ *
+ * Gated on `fallbackToGemini` deliberately: a caller with nowhere else to go is
+ * better served attempting the call than failing on a soft, possibly stale signal.
+ * So this can only ever DIVERT a call, never fail one.
+ */
+export function shouldPreemptMinimax(opts: BgChatOpts, minimaxAvailable: boolean): boolean {
+  return !!opts.fallbackToGemini && !minimaxAvailable;
+}
+
+/**
+ * Decide whether a failed MiniMax call degrades to gemini or propagates.
+ *
+ * Inconclusive errors are client-side aborts — WE cancelled it (user stop /
+ * interrupt / shutdown), the provider did not fail. Retrying one on a second
+ * provider would resurrect a call the user explicitly killed and bill it
+ * elsewhere, so it propagates. This is the same distinction `withHealthReport`
+ * uses to avoid penalising a healthy provider for our own cancellation.
+ */
+export function shouldFallbackAfterMinimaxError(opts: BgChatOpts, err: unknown): boolean {
+  if (!opts.fallbackToGemini) return false;
+  return !isInconclusiveError(err);
+}
+
+/**
+ * The OpenRouter/gemini lane — the `preferGemini` route, and the fallback target
+ * for `preferMinimax` + `fallbackToGemini`.
+ *
+ * `opts.label` is passed through UNCHANGED on the fallback path rather than
+ * suffixed. model_spend already carries `provider` as its own column, so a
+ * fallback is fully distinguishable as (caller=X, provider=openrouter) — whereas
+ * mangling the label would fragment that caller across two keys and quietly break
+ * `spendByCaller` aggregation, which is the query this instrumentation exists for.
+ */
+function geminiLane(
+  args: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  opts: BgChatOpts,
+): Promise<OpenAI.Chat.Completions.ChatCompletion> {
+  const model = opts.openrouterModel || config.background.geminiModel;
+  return withHealthReport('openrouter', () =>
+    getOpenRouterBgClient().chat.completions.create({ ...args, model, stream: false }))
+    .then(resp => finishBgResponse(resp, opts, 'openrouter', model));
 }
 
 /**
