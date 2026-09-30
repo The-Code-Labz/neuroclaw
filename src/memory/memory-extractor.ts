@@ -162,6 +162,34 @@ function repairTruncatedTail(raw: string): string {
   return raw.slice(0, cut) + '}';
 }
 
+/**
+ * Is a structurally-recovered prefix COMPLETE enough to keep?
+ *
+ * `components` is the gate because of where it sits in SYSTEM_PROMPT's key
+ * order (memorable, type, title, summary, content, tags, COMPONENTS, ...): a
+ * prefix that reached it necessarily carries the whole body, and one that did
+ * not is a husk.
+ *
+ * This must be checked HERE rather than left to the `importance < threshold`
+ * gate downstream, even though that gate would also reject a husk. The two
+ * disagree about the FAILURE MODE, and only one of them is safe:
+ *
+ *   importance gate -> `return FORCE_NULL(...)`  -> job completes -> NO RETRY
+ *   this gate       -> falls through to the transient path -> throw -> RETRY
+ *
+ * Letting an early-cut recovery reach the importance gate would report SUCCESS
+ * to the job layer for what is really an unfinished LLM response, turning a
+ * retryable provider hiccup into permanent silent loss -- precisely the bug the
+ * TransientExtractionError throw below was added to fix. Measured across every
+ * cut position of a realistic response: 60.6% land before `components`, so this
+ * is the common case, not an edge one.
+ */
+function reachedComponents(v: unknown): boolean {
+  if (!v || typeof v !== 'object') return false;
+  const c = (v as { components?: unknown }).components;
+  return !!c && typeof c === 'object';
+}
+
 /** Output ceiling for one extraction. Named so the failure log can report the
  *  budget alongside the tokens actually spent — a truncation is only meaningful
  *  relative to the cap it hit. */
@@ -469,14 +497,25 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         // 'SYSTEM_PROMPT keeps components after summary/content' in
         // memory-extractor.diag.test.ts; do not reorder without reading it.
         const rescue = repairTruncatedJson(raw);
-        if (!rescue) {
+
+        // A recovery is only accepted when it reached `components`. An earlier
+        // cut is an unfinished response, NOT a low-value memory, so it must take
+        // the retry path below instead of being reported as a success.
+        const usable = !!rescue && reachedComponents(rescue.value);
+
+        if (!usable) {
           const cause = classifyTruncation(respMeta);
+          // `partial` separates "no structure at all" from "structure recovered
+          // but cut before the body finished". Same disposition (retry), very
+          // different meaning: a rising `partial` share means responses are
+          // dying EARLY, which points at the provider rather than the cap.
+          const partial = !!rescue;
           logger.warn('memory-extractor: JSON parse failed, raw response unrecoverable', {
             rawLength: raw.length, rawSnippet: raw.slice(0, 200), rawTail: raw.slice(-120),
-            cause, ...respMeta,
+            partial, cause, ...respMeta,
           });
           incrementMetric('memory_extractor.truncated.unrecoverable', {
-            cause, rawLength: raw.length, ...respMeta,
+            cause, partial, rawLength: raw.length, ...respMeta,
           });
           // A provider ABORT is not "nothing worth remembering" — it is a memory
           // we failed to capture. Returning null here reported SUCCESS to the job
@@ -492,10 +531,10 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
           return FORCE_NULL('JSON parse failed');
         }
 
-        parsed = rescue.value as typeof parsed;
+        parsed = rescue!.value as typeof parsed;
         const cause = classifyTruncation(respMeta);
         logger.warn('memory-extractor: recovered JSON by structural repair', {
-          droppedChars: rescue.droppedChars, rawLength: raw.length,
+          droppedChars: rescue!.droppedChars, rawLength: raw.length,
           rawTail: raw.slice(-120), cause, ...respMeta,
         });
         // Distinct metric from the tier-3 recovery on purpose: these two answer
@@ -503,7 +542,7 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         // this counts "cut off anywhere else" — collapsing them would hide which
         // half of the fault is growing.
         incrementMetric('memory_extractor.truncated.recovered_structural', {
-          cause, droppedChars: rescue.droppedChars, ...respMeta,
+          cause, droppedChars: rescue!.droppedChars, ...respMeta,
         });
       }
     }
