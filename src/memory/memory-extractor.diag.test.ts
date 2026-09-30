@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 
 import {
   describeCompletion, classifyTruncation, isTransientCause,
-  TransientExtractionError, isTransientExtractionError, reachedComponents,
+  TransientExtractionError, isTransientExtractionError, reachedConfidence,
 } from './memory-extractor';
 import { readFileSync } from 'node:fs';
 import { repairTruncatedJson } from '../utils/json-repair';
@@ -440,21 +440,49 @@ test('the two recovery kinds stay separately countable', () => {
 // distinction, because both gates reject a husk and only one preserves a retry.
 // ---------------------------------------------------------------------------
 
-test('reachedComponents accepts a complete body and rejects an early cut', () => {
-  assert.equal(reachedComponents({ title: 't', components: { relevance: 0.9 } }), true);
-  assert.equal(reachedComponents({ title: 't' }), false, 'no components -> unfinished');
-  assert.equal(reachedComponents({ title: 't', components: null }), false);
-  // A non-object components block cannot be scored, so it is not a usable body.
-  assert.equal(reachedComponents({ title: 't', components: 'oops' }), false);
+test('reachedConfidence accepts a finished body and rejects an early cut', () => {
+  assert.equal(reachedConfidence({ title: 't', components: { relevance: 0.9 }, confidence: 0.8 }), true);
+  assert.equal(reachedConfidence({ title: 't' }), false, 'no confidence -> unfinished');
+  assert.equal(reachedConfidence({ title: 't', confidence: null }), false);
+  // Non-numeric confidence cannot have come from a finished emit of the key.
+  assert.equal(reachedConfidence({ title: 't', confidence: 'oops' }), false);
   // Total on junk: it runs on a failure branch, so it must never throw.
   for (const junk of [null, undefined, 0, '', 'x', [], true]) {
-    assert.doesNotThrow(() => reachedComponents(junk));
-    assert.equal(reachedComponents(junk), false, `accepted junk: ${JSON.stringify(junk)}`);
+    assert.doesNotThrow(() => reachedConfidence(junk));
+    assert.equal(reachedConfidence(junk), false, `accepted junk: ${JSON.stringify(junk)}`);
   }
-  // An empty components object is still a REACHED body: it scores 0.30 and the
-  // importance gate then drops it -- correct, because the response DID finish
-  // writing the body. Only an ABSENT block means "cut off early".
-  assert.equal(reachedComponents({ title: 't', components: {} }), true);
+  assert.equal(reachedConfidence({ confidence: 0 }), true, '0 is a real emitted value');
+});
+
+test('a cut INSIDE components is refused, so nothing is stored mis-scored', () => {
+  // THE REGRESSION THIS GATE EXISTS FOR (A.S.A.G.I review, MAJOR 3).
+  // The previous gate asked only whether `components` had STARTED, so it
+  // accepted this. Only `relevance` survived the cut, and combineImportance
+  // defaults every absent key to 0/0.5 -- it cannot tell "the model judged this
+  // 0" from "the response was cut before this key existed". The result is a
+  // systematically DEPRESSED score on a body that is complete.
+  // Measured over every cut position of a realistic response: 55 memories
+  // stored with a WRONG score, 17 good bodies discarded by the depressed score.
+  // Gating on `confidence` instead: 0 mis-scored.
+  const midComponents =
+    '{"memorable":true,"type":"procedural","title":"Real lesson",'
+    + '"summary":"A complete summary.","content":"A complete body.",'
+    + '"tags":["a"],"components":{"relevance":0.9,"usefulness":0.8';
+  // NB the trailing comma/second key matters: cutting mid-NUMBER (`...0.9` with
+  // nothing after) makes the walker drop `components` wholesale, because an
+  // unterminated number could have been 0.95. That conservatism is correct, but
+  // it is NOT the dangerous case -- the dangerous case is a cut after a
+  // COMPLETE value, where a partial object survives and looks scoreable.
+  const r = repairTruncatedJson(midComponents);
+  assert.ok(r, 'premise: it IS structurally recoverable');
+  const v = r!.value as { components?: object; title?: string };
+  assert.ok(v.components && typeof v.components === 'object',
+    'premise: the OLD components gate would have accepted this');
+  assert.ok(v.title, 'premise: the body really is complete, so this is not a husk');
+  assert.equal(
+    reachedConfidence(r!.value), false,
+    'a cut inside components must be refused: its score would come from partial data',
+  );
 });
 
 test('an early-cut recovery keeps the retry instead of reporting success', () => {
@@ -465,21 +493,23 @@ test('an early-cut recovery keeps the retry instead of reporting success', () =>
   const r = repairTruncatedJson(earlyCut);
   assert.ok(r, 'premise: it IS structurally recoverable');
   assert.equal(
-    reachedComponents(r!.value), false,
+    reachedConfidence(r!.value), false,
     'must be refused here, where the fallthrough still throws for a transient cause',
   );
 });
 
 test('acceptance is gated on `usable`, not merely on a non-null recovery', () => {
   // `if (!rescue)` would accept every early cut and hand it to the importance
-  // gate, whose FORCE_NULL silently completes the job. The gate must consult
-  // reachedComponents.
-  assert.match(extractorCode, /const usable = !!rescue && reachedComponents\(rescue\.value\)/,
+  // gate, whose FORCE_NULL silently completes the job.
+  assert.match(extractorCode, /const usable = !!rescue && reachedConfidence\(rescue\.value\)/,
     'the completeness gate must be part of the acceptance predicate');
   assert.match(extractorCode, /if \(!usable\) \{/,
     'the fallthrough must branch on !usable, not !rescue');
   assert.ok(!/if \(!rescue\) \{/.test(extractorCode),
     'a bare !rescue branch would swallow the retry for 60.6% of cuts');
+  // The weaker gate must not come back: it admitted mid-components cuts.
+  assert.ok(!/reachedComponents\(/.test(extractorCode),
+    'reachedComponents admitted cuts inside components -> mis-scored stores');
 });
 
 test('the unrecoverable signal distinguishes partial from structureless', () => {

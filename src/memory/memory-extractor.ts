@@ -183,29 +183,50 @@ function repairTruncatedTail(raw: string): string {
 /**
  * Is a structurally-recovered prefix COMPLETE enough to keep?
  *
- * `components` is the gate because of where it sits in SYSTEM_PROMPT's key
- * order (memorable, type, title, summary, content, tags, COMPONENTS, ...): a
- * prefix that reached it necessarily carries the whole body, and one that did
- * not is a husk.
+ * The marker is `confidence`, NOT `components`, and the difference is load
+ * bearing. SYSTEM_PROMPT's key order is:
  *
- * This must be checked HERE rather than left to the `importance < threshold`
- * gate downstream, even though that gate would also reject a husk. The two
- * disagree about the FAILURE MODE, and only one of them is safe:
+ *   memorable, type, title, summary, content, tags, components, CONFIDENCE, ...
+ *
+ * `confidence` is emitted immediately AFTER `components` closes, so its
+ * presence proves both that the body finished AND that the `components` object
+ * is whole. `components` alone proves only that the object STARTED.
+ *
+ * That gap is not theoretical. `combineImportance` defaults every absent
+ * component to 0 or 0.5 — it cannot distinguish "the model judged this 0" from
+ * "the response was cut before this key existed". So a prefix cut INSIDE
+ * `components` yields a systematically DEPRESSED score computed from partial
+ * data, on a memory whose title/summary/content are perfectly complete.
+ * Measured across every cut position of a realistic response:
+ *
+ *   gate = components present : 228 accepted -> 55 stored with a WRONG score,
+ *                               17 good bodies discarded by the depressed score
+ *   gate = confidence present : 138 accepted -> 0 stored with a wrong score
+ *
+ * The trade is 18 fewer correct stores against 55 fewer silently mis-scored
+ * ones. A mis-scored memory is the worse outcome by a wide margin: it is
+ * undetectable downstream, and it ranks and decays wrongly for the rest of its
+ * life. A missing memory is at least honest.
+ *
+ * This is checked HERE rather than left to the `importance < threshold` gate
+ * downstream because the two disagree about the FAILURE MODE:
  *
  *   importance gate -> `return FORCE_NULL(...)`  -> job completes -> NO RETRY
- *   this gate       -> falls through to the transient path -> throw -> RETRY
+ *   this gate       -> falls through to the transient path
  *
- * Letting an early-cut recovery reach the importance gate would report SUCCESS
- * to the job layer for what is really an unfinished LLM response, turning a
- * retryable provider hiccup into permanent silent loss -- precisely the bug the
- * TransientExtractionError throw below was added to fix. Measured across every
- * cut position of a realistic response: 60.6% land before `components`, so this
- * is the common case, not an edge one.
+ * NOTE on what that actually buys, because the commit that introduced this
+ * gate overstated it: the transient path only THROWS (and therefore retries)
+ * when `isTransientCause(cause)` holds, and TRANSIENT_CAUSES is exactly
+ * {'finish_error'}. For `stopped_early` — the dominant cause in the 2026-09-29
+ * population — the disposition is FORCE_NULL either way, deliberately (see the
+ * evidence block above TRANSIENT_CAUSES: retrying a deterministic non-parse
+ * buys three paid calls and the same failure). So this gate changes the
+ * DISPOSITION only for `finish_error`; for everything else its value is
+ * preventing a mis-scored store and labelling the log `partial`.
  */
-export function reachedComponents(v: unknown): boolean {
+export function reachedConfidence(v: unknown): boolean {
   if (!v || typeof v !== 'object') return false;
-  const c = (v as { components?: unknown }).components;
-  return !!c && typeof c === 'object';
+  return typeof (v as { confidence?: unknown }).confidence === 'number';
 }
 
 /** Output ceiling for one extraction. Named so the failure log can report the
@@ -499,27 +520,25 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
         // fence skip via indexOf('{'), so those cases stay covered without the
         // data loss.
         //
-        // WHY NO EXTRA QUALITY GATE IS NEEDED (and what would break it):
-        // A partial object could in principle be stored as a title-only husk —
-        // strictly worse than the retry it replaces. It cannot happen here, and
-        // the reason is the key order in SYSTEM_PROMPT:
-        //     memorable, type, title, summary, content, tags, COMPONENTS,
-        //     confidence, reasoning, entities, relationships
-        // `components` sits AFTER summary/content, and combineImportance({}) is
-        // 0.30 against MEMORY_IMPORTANCE_THRESHOLD 0.5. So a prefix that stopped
-        // short of `components` scores 0.30 and is dropped by the existing gate
-        // ~30 lines below, while any prefix that DID reach `components`
-        // necessarily carries title, summary and content complete.
+        // COMPLETENESS IS GATED ON `confidence` — see reachedConfidence above.
+        // Key order in SYSTEM_PROMPT:
+        //     memorable, type, title, summary, content, tags, components,
+        //     CONFIDENCE, reasoning, entities, relationships
+        // `confidence` is emitted right after `components` closes, so reaching
+        // it proves the body finished AND the scoring object is whole. Gating
+        // on `components` instead admits prefixes cut INSIDE it, which score
+        // from partial data (combineImportance defaults absent keys to 0/0.5)
+        // and store a complete memory with a silently wrong importance.
         // That safety is emergent from prompt ORDER, not from a check — moving
-        // `components` above `summary` would start admitting husks. Pinned by
+        // `confidence` above `summary` would start admitting husks. Pinned by
         // 'SYSTEM_PROMPT keeps components after summary/content' in
         // memory-extractor.diag.test.ts; do not reorder without reading it.
         const rescue = repairTruncatedJson(raw);
 
-        // A recovery is only accepted when it reached `components`. An earlier
+        // A recovery is only accepted when it reached `confidence`. An earlier
         // cut is an unfinished response, NOT a low-value memory, so it must take
-        // the retry path below instead of being reported as a success.
-        const usable = !!rescue && reachedComponents(rescue.value);
+        // the !usable path below rather than be scored from partial components.
+        const usable = !!rescue && reachedConfidence(rescue.value);
 
         if (!usable) {
           const cause = classifyTruncation(respMeta);
