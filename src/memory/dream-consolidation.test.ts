@@ -23,8 +23,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { dedupBlockKey, dedupePairs, toCandidates } from './dream-cycle';
 import { decayClassFor } from './memory-scorer';
+import { archiveForDelete, archiveFileFor, _setArchiveDirForTest, _resetArchiveDirForTest } from './memory-archive';
 import type { MemoryIndexRow } from './memory-service';
 
 const SRC = readFileSync('src/memory/dream-cycle.ts', 'utf8');
@@ -49,7 +54,19 @@ function bodyOf(src: string, decl: string): string {
   assert.ok(at >= 0, `declaration not found: ${decl}`);
   // First '{' that opens the BODY = the one whose depth returns to 0 after the
   // parameter list closes.
-  let i = at + decl.length, depth = 0, bodyStart = -1;
+  //
+  // depth is SEEDED from the decl itself, not zero. The walk starts AFTER the
+  // decl string, so a decl containing an unclosed '(' — e.g. the natural
+  // 'async function prune(' — leaves us already inside the parameter list. At
+  // depth 0 the closing ')' then goes to -1, the real body brace is skipped,
+  // and the walk returns the first inner OBJECT LITERAL instead. Measured:
+  // prune yielded `{ limit: cfg.scanLimit, order: 'asc' }` — 38 chars. A
+  // positive assertion fails loudly there, but a NEGATIVE one passes
+  // vacuously, which is the exact "test that can never fail" this helper's
+  // docblock exists to prevent.
+  let depth = 0;
+  for (const c of decl) { if (c === '(') depth++; else if (c === ')') depth--; }
+  let i = at + decl.length, bodyStart = -1;
   for (; i < src.length; i++) {
     const c = src[i];
     if (c === '(') depth++;
@@ -72,16 +89,48 @@ const row = (o: Partial<MemoryIndexRow> & { id: string }): MemoryIndexRow => ({
   last_accessed: null, embedding_model: null, ...o,
 } as unknown as MemoryIndexRow);
 
-function fakeStore() {
+function fakeStore(opts: { deleteOk?: boolean } = {}) {
   const deleted: string[] = [];
   const updated: Array<{ id: string; patch: Record<string, unknown> }> = [];
+  // deleteMemory's contract is now BOOLEAN (was void). A fake returning
+  // undefined reads as an UNCONFIRMED delete, so every merge is skipped — which
+  // is exactly how the three pre-existing tests here caught the contract change.
+  const deleteOk = opts.deleteOk ?? true;
   return {
     deleted, updated,
     store: {
-      deleteMemory: async (id: string) => { deleted.push(id); },
+      deleteMemory: async (id: string) => { deleted.push(id); return deleteOk; },
       updateMemory: async (id: string, patch: Record<string, unknown>) => { updated.push({ id, patch }); },
     } as never,
   };
+}
+
+/** Redirect the archive for the WHOLE FILE at module load, before any test body.
+ *  dedupePairs() now archives internally, so a test that forgets to isolate
+ *  would otherwise append fixture rows to the real backups/ tree — which is
+ *  exactly what the first draft of this file did (22 rows, verified on disk).
+ *  Defaulting to a scratch dir makes that unreachable rather than remembered. */
+const TEST_ARCHIVE_ROOT = mkdtempSync(join(tmpdir(), 'nc-archive-'));
+_setArchiveDirForTest(TEST_ARCHIVE_ROOT);
+process.on('exit', () => rmSync(TEST_ARCHIVE_ROOT, { recursive: true, force: true }));
+
+/** Run `fn` against a FRESH empty archive dir.
+ *  ASYNC-AWARE on purpose: the synchronous first draft returned the moment the
+ *  body hit its first await, so `finally` restored the dir MID-TEST and every
+ *  write landed somewhere else. A sync scope guard around an async body does
+ *  not scope anything. */
+async function withTempArchive<T>(fn: (dir: string) => Promise<T>): Promise<T> {
+  const dir = mkdtempSync(join(TEST_ARCHIVE_ROOT, 'case-'));
+  _setArchiveDirForTest(dir);
+  try { return await fn(dir); } finally { _setArchiveDirForTest(TEST_ARCHIVE_ROOT); }
+}
+
+/** Force the archive to refuse: mkdir under a non-directory gives ENOTDIR.
+ *  Restores to the TEST root, never via _resetArchiveDirForTest() — that resets
+ *  to the REAL backups/ path, which is the wrong target inside a test file. */
+async function withUnwritableArchive<T>(fn: () => Promise<T>): Promise<T> {
+  _setArchiveDirForTest('/dev/null/nc-archive-cannot-exist');
+  try { return await fn(); } finally { _setArchiveDirForTest(TEST_ARCHIVE_ROOT); }
 }
 
 // ── blocking key ─────────────────────────────────────────────────────────────
@@ -257,4 +306,135 @@ test('listMemoryIndex still defaults to newest-first for every other caller', ()
   assert.match(sqlite, /opts\.order === 'asc' \? 'ASC' : 'DESC'/, 'sqlite must default to DESC');
   const supa = readFileSync('src/memory/memory-store-supabase.ts', 'utf8');
   assert.match(supa, /ascending:\s*opts\.order === 'asc'/, 'supabase must default to descending');
+});
+
+// ── archive-before-delete (D-safety) ─────────────────────────────────────────
+//
+// The load-bearing property is FAIL CLOSED: archiveForDelete returns false when
+// it could not durably record the row, and callers MUST NOT delete. An archive
+// that silently degrades to "delete anyway" is worse than no archive, because
+// it manufactures a belief in recoverability it is not providing.
+
+test('archive writes a JSONL record and reports success', async () => {
+  await withTempArchive(async () => {
+    const ok = await archiveForDelete({ id: 'm1', title: 'hello' }, 'dedupe', 'merged into m2');
+    assert.equal(ok, true, 'a writable archive dir must report success');
+
+    const lines = readFileSync(archiveFileFor(), 'utf8').trim().split('\n');
+    assert.equal(lines.length, 1);
+    const rec = JSON.parse(lines[0]);
+    assert.equal(rec.reason, 'dedupe');
+    assert.equal(rec.detail, 'merged into m2');
+    assert.deepEqual(rec.row, { id: 'm1', title: 'hello' }, 'the WHOLE row must be recoverable');
+    assert.ok(Date.parse(rec.deleted_at) > 0, 'record must carry a parseable timestamp');
+  });
+});
+
+test('archive APPENDS — a second delete never overwrites the first record', async () => {
+  await withTempArchive(async () => {
+    await archiveForDelete({ id: 'a' }, 'dedupe');
+    await archiveForDelete({ id: 'b' }, 'prune');
+    const lines = readFileSync(archiveFileFor(), 'utf8').trim().split('\n');
+    assert.equal(lines.length, 2, 'append-only: both records must survive');
+    assert.equal(JSON.parse(lines[0]).row.id, 'a');
+    assert.equal(JSON.parse(lines[1]).row.id, 'b');
+  });
+});
+
+test('archive FAILS CLOSED when the directory cannot be written', async () => {
+  await withUnwritableArchive(async () => {
+    const ok = await archiveForDelete({ id: 'm1' }, 'dedupe');
+    assert.equal(ok, false, 'an unwritable archive must REFUSE the delete, not allow it');
+  });
+});
+
+test('archive FAILS CLOSED on a row it cannot serialise', async () => {
+  await withTempArchive(async (dir) => {
+    // A row we cannot serialise is a row we cannot restore.
+    const circular: Record<string, unknown> = { id: 'm1' };
+    circular.self = circular;
+    const ok = await archiveForDelete(circular, 'dedupe');
+    assert.equal(ok, false, 'unserialisable row must refuse the delete');
+    // And it must not have left a truncated half-line behind.
+    assert.equal(existsSync(archiveFileFor()), false, 'no partial record may be written');
+    assert.ok(dir);
+  });
+});
+
+// ── dedupe honours the archive + confirmed-delete contract ───────────────────
+
+const mergeablePair = () => toCandidates([
+  row({ id: 'keep', title: 'provider health wiring', summary: 'wire health into triage' }),
+  row({ id: 'drop', title: 'provider health wiring', summary: 'wire health into triage' }),
+]);
+
+test('dedupe MERGES when archive and delete both succeed', async () => {
+  await withTempArchive(async () => {
+    const f = fakeStore();
+    const n = await dedupePairs(f.store, mergeablePair(), 10, new Set(), false);
+    assert.equal(n, 1, 'a confirmed delete must be counted');
+    assert.equal(f.deleted.length, 1);
+    assert.equal(f.updated.length, 1, 'the surviving row gets the re-derivation bump');
+  });
+});
+
+test('dedupe REFUSES to delete when the archive fails', async () => {
+  await withUnwritableArchive(async () => {
+    const f = fakeStore();
+    const n = await dedupePairs(f.store, mergeablePair(), 10, new Set(), false);
+    assert.equal(f.deleted.length, 0, 'no row may be deleted once the archive refused');
+    assert.equal(n, 0, 'and a refused merge must not be counted');
+  });
+});
+
+test('dedupe does NOT count an unconfirmed delete', async () => {
+  await withTempArchive(async () => {
+    // The pre-fix shape: deleteMemory swallowed its error and the caller
+    // incremented anyway, reporting merges that never happened.
+    const f = fakeStore({ deleteOk: false });
+    const n = await dedupePairs(f.store, mergeablePair(), 10, new Set(), false);
+    assert.equal(f.deleted.length, 1, 'the delete is still ATTEMPTED');
+    assert.equal(n, 0, 'but an unconfirmed delete must not be tallied as a merge');
+  });
+});
+
+test('dedupe does NOT bump salience when the delete is unconfirmed', async () => {
+  await withTempArchive(async () => {
+    const f = fakeStore({ deleteOk: false });
+    await dedupePairs(f.store, mergeablePair(), 10, new Set(), false);
+    // The bump asserts "this memory was re-derived", which is only true once the
+    // duplicate is actually gone. Bumping first credits a merge that didn't happen.
+    assert.equal(f.updated.length, 0, 'no bump may survive a failed delete');
+  });
+});
+
+test('dryRun still neither archives nor deletes', async () => {
+  await withTempArchive(async () => {
+    const f = fakeStore();
+    const n = await dedupePairs(f.store, mergeablePair(), 10, new Set(), true);
+    assert.equal(f.deleted.length, 0);
+    assert.equal(n, 1, 'dry run still REPORTS what it would have merged');
+    assert.equal(existsSync(archiveFileFor()), false, 'dry run must not write archive records');
+  });
+});
+
+// ── wiring invariants (source; comments stripped — see stripComments) ────────
+
+test('prune archives BEFORE deleting, and counts only confirmed deletes', () => {
+  const body = bodyOf(stripComments(SRC), 'async function prune(');
+  const iArchive = body.indexOf('archiveForDelete');
+  const iDelete  = body.indexOf('deleteMemory');
+  assert.ok(iArchive >= 0, 'prune must archive before deleting');
+  assert.ok(iDelete  >= 0, 'prune must still delete');
+  assert.ok(iArchive < iDelete, 'the archive must precede the delete, not follow it');
+  assert.match(body, /if\s*\(await\s+store\.deleteMemory\([^)]*\)\)\s*pruned\+\+/,
+    'pruned++ must be GATED on the delete returning true');
+});
+
+test('dedupe gates both the delete and the count on the archive', () => {
+  const body = bodyOf(stripComments(SRC), 'export async function dedupePairs(');
+  assert.ok(body.indexOf('archiveForDelete') < body.indexOf('store.deleteMemory'),
+    'archive must precede delete inside the merge branch');
+  assert.match(body, /if\s*\(!await\s+store\.deleteMemory\([^)]*\)\)/,
+    'an unconfirmed delete must short-circuit rather than fall through to the count');
 });

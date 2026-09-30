@@ -566,7 +566,6 @@ export async function dedupePairs(
         if (decayClassFor(keep.row.type) !== 'exempt') {
           await store.updateMemory(keep.row.id, { salience: clamp01((keep.row.salience ?? 0) + 0.05) });
         }
-        await store.deleteMemory(drop.row.id);
       }
 
       skip.add(drop.row.id);
