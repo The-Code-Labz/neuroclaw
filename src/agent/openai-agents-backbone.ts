@@ -185,16 +185,38 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // hermes (Grok) has slower pre-tool-call decision latency than other
   // OpenAI-compat providers — give it a longer idle leash than the default so
   // genuine "thinking before an image-gen tool_call" isn't mistaken for a hang.
-  // litellm goes the OTHER way — a SHORTER leash. It fronts a single-seat local
-  // GPU behind Cloudflare, which 524s after ~100s of origin silence; at the 120s
-  // default this watchdog sat ABOVE that ceiling and could never fire first, so
-  // every mid-stream stall surfaced as an opaque `error code: 524` rather than our
-  // own attributable abort. See config.openaiAgents.streamIdleMsLitellm.
+  // litellm goes the OTHER way — a SHORTER leash, but ONLY for MID-STREAM silence.
+  // It fronts a single-seat local GPU. Once streaming has begun the box owns the
+  // seat and emits `reasoning_content` deltas continuously (verified on the wire),
+  // so 75s of TOTAL silence there means dead, not thinking.
+  // NOTE: the original 95s cap was a Cloudflare artifact (524 after ~100s of origin
+  // silence). Internal DNS now resolves litellm to the services box on NetBird and
+  // Traefik has no respondingTimeouts — that ceiling is GONE. See
+  // config.openaiAgents.streamIdleMsLitellm / streamFirstEventMsLitellm.
   const idleMs = opts.providerKey === 'hermes'
     ? config.openaiAgents.streamIdleMsHermes
     : opts.providerKey === 'litellm'
       ? config.openaiAgents.streamIdleMsLitellm
       : config.openaiAgents.streamIdleMs;
+  // PRE-FIRST-EVENT budget, held SEPARATE from mid-stream idle above. Two
+  // different waits; one number cannot serve both:
+  //   - mid-stream silence => the seat is ours and deltas are flowing. Tight.
+  //   - pre-first-event    => the request is QUEUED for the single GPU seat and
+  //     may need a cold model swap. Measured time-to-first-byte via litellm,
+  //     uncontended: warm 1.0s / cold swap 16.4s / cold swap to 20B 55.3s, and
+  //     124.1s with ttfb==total (fully buffered) for a cold swap + generation.
+  //     Every observed abort on this path logged `chars:0, toolCalls:0` — it fired
+  //     BEFORE anything arrived, so the tight bound was cutting the QUEUE WAIT on
+  //     a perfectly healthy model.
+  // Falls back to idleMs for every other provider, so nothing else changes.
+  const firstEventMs = opts.providerKey === 'litellm'
+    ? config.openaiAgents.streamFirstEventMsLitellm
+    : idleMs;
+  // Latched false->true by the FIRST mapped event, selecting which budget armIdle
+  // uses. Never reset on the main path: once the stream has started, the queue
+  // wait is over for good.
+  let sawAnyEvent = false;
+  let idleAbortedBeforeFirstEvent = false;
   // litellm here serves SELF-HOSTED models, where a step costs electricity
   // rather than tokens — so it gets its own step budget (0 = unlimited).
   // Declared in OUTER scope on purpose: the MaxTurnsExceeded branch in the
@@ -205,11 +227,16 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     ? config.openaiAgents.maxTurnsLitellm
     : config.openaiAgents.maxTurns;
   const armIdle = () => {
-    if (idleMs <= 0) return;
+    const budget = sawAnyEvent ? idleMs : firstEventMs;
+    if (budget <= 0) return;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      if (!gaveUp) { idleAborted = true; abort.abort(); }
-    }, idleMs);
+      if (!gaveUp) {
+        idleAborted = true;
+        idleAbortedBeforeFirstEvent = !sawAnyEvent;
+        abort.abort();
+      }
+    }, budget);
   };
   const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
   // Absolute backstop ceiling (project: Jarvis long-run triage), mirroring the
@@ -316,14 +343,21 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
         `That's the absolute cap for a single uninterrupted turn — reply to have me continue from here.`;
     } else {
+      const usedMs = idleAbortedBeforeFirstEvent ? firstEventMs : idleMs;
       logger.warn('openai-agents-backbone: aborted on stream inactivity', {
-        agent: opts.agentName, idleMs, chars: acc.length, toolCalls,
+        agent: opts.agentName, budgetMs: usedMs, beforeFirstEvent: idleAbortedBeforeFirstEvent,
+        chars: acc.length, toolCalls,
       });
-      note = `\n\n---\n🛑 **Stopping — the response stalled.**\n\n` +
-        `The model went quiet for ${Math.round(idleMs / 1000)}s mid-reply, so I'm ` +
-        `cutting the turn rather than hanging. ` +
-        (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
-        `Tell me to continue and I'll pick it back up.`;
+      note = idleAbortedBeforeFirstEvent
+        ? `\n\n---\n🛑 **Stopping — the model never started responding.**\n\n` +
+          `Nothing came back for ${Math.round(usedMs / 1000)}s. On a local model that ` +
+          `usually means it was queued behind another request or still loading. ` +
+          `Tell me to continue and I'll retry.`
+        : `\n\n---\n🛑 **Stopping — the response stalled.**\n\n` +
+          `The model went quiet for ${Math.round(usedMs / 1000)}s mid-reply, so I'm ` +
+          `cutting the turn rather than hanging. ` +
+          (acc.length > 0 ? `Here's what I had so far above. ` : ``) +
+          `Tell me to continue and I'll pick it back up.`;
     }
     await opts.onChunk(note);
     await bridgeBackendEvent({ kind: 'done' }, sink);
@@ -397,6 +431,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     for await (const ev of stream) {
       const mapped = mapSdkEvent(ev);
       if (!mapped) { if (toolsInFlight === 0) armIdle(); continue; }
+      sawAnyEvent = true;   // queue wait is over — switch to the tight idle budget
       if (mapped.kind === 'tool_start') {
         toolCalls++;
         // `respond` only DELIVERS a reply — it performs no work. A turn whose
@@ -479,12 +514,17 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         // which would breach the 25m turn ceiling the ladder depends on.
         // armAbsolute() arms the REMAINING budget, so this cannot extend the turn.
         let forcedToolsInFlight = 0;
+        // Reset the phase latch: this is a BRAND NEW request that must win the
+        // single GPU seat all over again, so it needs the pre-first-event grace,
+        // not the tight mid-stream budget left over from the first stream.
+        sawAnyEvent = false;
         armIdle();
         armAbsolute();
         const forcedStream = await run(forcedAgent, input, { stream: true, maxTurns, signal: abort.signal });
         for await (const ev of forcedStream) {
           const mapped = mapSdkEvent(ev);
           if (!mapped) { if (forcedToolsInFlight === 0) armIdle(); continue; }
+          sawAnyEvent = true;   // retry's queue wait is over
           if (mapped.kind === 'tool_start') {
             forcedToolCalls++; toolCalls++;
             forcedToolsInFlight++;
