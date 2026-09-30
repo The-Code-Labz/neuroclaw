@@ -262,8 +262,18 @@ def test_edit_tool_passes_preserve_composer():
 
 
 def test_edit_tool_still_targets_the_edit_button():
+    """The selector moved into `_EDIT_SUBMIT_SELECTOR` so the canvas-readiness
+    wait and the submit step poll the same control — they must never disagree
+    about what identifies the edit canvas. Assert the EFFECTIVE selector (the
+    constant's value, plus the tool referencing it) rather than a source
+    literal, so this keeps guarding the behaviour instead of the spelling."""
     src = _edit_tool_source()
-    assert 'button[aria-label="Edit"]' in src
+    assert agent_mod._EDIT_SUBMIT_SELECTOR == 'button[aria-label="Edit"]', (
+        "the shared submit selector no longer points at the Edit button"
+    )
+    assert (
+        "_EDIT_SUBMIT_SELECTOR" in src or 'button[aria-label="Edit"]' in src
+    ), "grok_web_edit_image no longer targets the Precise Edit submit button"
 
 
 def test_generate_tools_do_not_preserve_composer():

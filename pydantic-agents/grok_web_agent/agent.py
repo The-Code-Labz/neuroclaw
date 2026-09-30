@@ -409,10 +409,14 @@ async def _submit_prompt(
         # dressed up as an edit. Raise so the caller reports a real failure.
         raise RuntimeError(
             "edit composer submit control never became clickable "
-            f"(tried {extra_send_selectors!r}). The Precise Edit canvas was "
-            "torn down or its selectors changed — refusing to fall back to the "
+            f"(tried {extra_send_selectors!r}). Refusing to fall back to the "
             "generate composer, which would return a new image that ignores "
-            "the source. Needs a selector update, not a retry."
+            "the source. NOTE: callers await _wait_for_edit_canvas() first, so "
+            "the canvas WAS mounted and settled — this is the button failing to "
+            "enable after text was typed, not a missing canvas (that raises its "
+            "own distinct error). Most likely the composer moved again after "
+            "settling, or the submit button's enable condition changed. Needs a "
+            "selector update, not a retry."
         )
     if not sent:
         sent = await _try_click_enabled(_SEND_SELECTORS, loop.time() + 3)
@@ -1301,7 +1305,104 @@ async def _upload_image(page: Page, image_path: str) -> None:
             'input[type="file"]', timeout=3_000, state="attached"
         )
     await file_input.set_input_files(image_path)
-    await asyncio.sleep(1)  # let the upload register before typing/submitting
+    # NOTE: deliberately no fixed sleep here. set_input_files only ATTACHES the
+    # file — measured live, it returns in ~0.5-0.7s regardless of file size,
+    # while the Precise Edit canvas appears much later (upload + segmentation).
+    # Callers that need the canvas must await _wait_for_edit_canvas().
+
+
+# Measured live 2026-09-29 (instrumented DOM poll, same session, headless):
+#
+#   source size   canvas ready   composer y-position over time
+#   4.5 KB        2.8 s          200 -> 619 -> 595   (two-step settle)
+#   17.7 MB       9.8 s          200 -> 595
+#
+# Until the canvas mounts, the page still shows the PLAIN GENERATE composer at
+# y=200, and `_find_input` returns it quite happily. Text typed there is thrown
+# away when the canvas mounts and replaces the composer — so the real edit box
+# ends up EMPTY, `button[aria-label="Edit"]` stays permanently DISABLED, and the
+# submit poll times out. That is why a 17.7 MB source failed 100% of the time
+# while a 4.5 KB one passed: the old code typed at ~3s and the small-image
+# canvas happened to land at 2.8s. It was winning a race by ~0.2s.
+#
+# 120s default is a CEILING, not a delay — the poll returns as soon as the
+# canvas is stable. 17.7 MB took 9.8s on a fast link; leave room for a big
+# source on a slow one.
+_EDIT_CANVAS_TIMEOUT_S = int(os.getenv("GROK_EDIT_CANVAS_TIMEOUT_S", "120"))
+
+_EDIT_SUBMIT_SELECTOR = 'button[aria-label="Edit"]'
+
+
+async def _composer_box(page: Page) -> Optional[dict]:
+    """Bounding box of the prompt composer, or None. Non-blocking (query_selector,
+    not wait_for_selector) because this is called in a poll loop."""
+    for sel in _INPUT_SELECTORS:
+        try:
+            el = await page.query_selector(sel)
+            if el:
+                box = await el.bounding_box()
+                if box:
+                    return box
+        except Exception:
+            pass
+    return None
+
+
+async def _wait_for_edit_canvas(page: Page, timeout_s: Optional[int] = None) -> float:
+    """Block until the post-upload "Precise Edit" canvas is mounted AND settled.
+
+    Two conditions, both measured as necessary:
+
+    1. `button[aria-label="Edit"]` is attached — the canvas's own submit control,
+       which appears exactly when the composer leaves generate-mode position.
+       Same selector the submit step depends on, so readiness and submit cannot
+       disagree about what "the edit canvas" means.
+    2. The composer's bounding box is unchanged across two consecutive polls.
+       Required, not defensive: on small sources the canvas settles in TWO steps
+       (y=619 then y=595, ~1s apart) and typing into the intermediate layout is
+       discarded by the second re-render exactly as typing into the generate
+       composer is.
+
+    Returns:
+        Seconds waited, for diagnostics.
+
+    Raises:
+        RuntimeError if the canvas never appears. Kept DISTINCT from "submit
+        never became clickable": this means the upload produced no editor at all
+        (grok.com silently refuses moderated sources), whereas an unclickable
+        submit on a mounted canvas means the submit selector moved. Conflating
+        them points the next reader at the wrong half of the flow.
+    """
+    budget = _EDIT_CANVAS_TIMEOUT_S if timeout_s is None else timeout_s
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    deadline = t0 + budget
+    last: Optional[tuple[int, int]] = None
+
+    while loop.time() < deadline:
+        present = False
+        try:
+            present = await page.query_selector(_EDIT_SUBMIT_SELECTOR) is not None
+        except Exception:
+            present = False
+        if present:
+            box = await _composer_box(page)
+            if box is not None:
+                # Round: sub-pixel jitter is not a re-render.
+                cur = (round(box["y"]), round(box["height"]))
+                if last == cur:
+                    return loop.time() - t0
+                last = cur
+        await asyncio.sleep(0.5)
+
+    raise RuntimeError(
+        f"Precise Edit canvas never appeared within {budget}s of upload "
+        f"(no {_EDIT_SUBMIT_SELECTOR}). The file WAS attached, so this is not a "
+        "missing attach control: either grok.com silently refused the source "
+        "(it does that for moderated uploads — no DOM error, the editor simply "
+        "never opens), or the Precise Edit UI changed. Try a plainly neutral "
+        "image; if that fails too, the canvas selectors need updating."
+    )
 
 
 @mcp.tool(output_schema=None)
@@ -1357,6 +1458,22 @@ async def grok_web_edit_image(prompt: str, image_path: str) -> str:
             except Exception as exc:
                 return f"Error: could not find attachment control — Grok UI may have changed ({exc})"
 
+            # MUST come before both the baseline capture and the typing below.
+            #
+            # vs typing: until the canvas mounts, `_find_input` returns the plain
+            # GENERATE composer, and text typed there is discarded when the canvas
+            # replaces it — leaving the edit box empty and its submit button
+            # permanently disabled. Scales with source size (4.5 KB -> 2.8s,
+            # 17.7 MB -> 9.8s), so the old fixed 1s sleep failed every large
+            # source and merely got lucky on small ones.
+            #
+            # vs baseline: segment detection keeps ADDING generated/ crop URLs
+            # while the canvas builds. Baselining at a fixed 1.5s captured only
+            # the first few, so crops that landed afterwards looked "new" to the
+            # watcher and could be returned as the edit result. Waiting for the
+            # canvas to settle first means segmentation has finished emitting.
+            await _wait_for_edit_canvas(page)
+
             # Must capture BEFORE submit — the segment-detection pass already
             # populates several assets.grok.com/.../generated/ URLs for the
             # ORIGINAL image's auto-detected object crops, and the edit result
@@ -1383,7 +1500,10 @@ async def grok_web_edit_image(prompt: str, image_path: str) -> str:
             await _submit_prompt(
                 page,
                 prompt,
-                extra_send_selectors=['button[aria-label="Edit"]'],
+                # Same constant _wait_for_edit_canvas polls on, deliberately:
+                # readiness and submit must never disagree about which control
+                # identifies the edit canvas.
+                extra_send_selectors=[_EDIT_SUBMIT_SELECTOR],
                 preserve_composer=True,
             )
 
