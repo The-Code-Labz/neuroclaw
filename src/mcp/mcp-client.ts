@@ -171,9 +171,14 @@ export async function callTool(
   // sidecars wait up to 300s INTERNALLY, so a 300s client timeout is a dead
   // heat — it fires (-32001) at the exact moment the tool returns, and the
   // agent never sees the (already-generated) image. Measured real runtime is
-  // ~303s, so we need headroom ABOVE the tool's internal ceiling. Default 420s;
-  // tunable via env without a rebuild (read live per call).
-  const callOpts = { timeout: parseInt(process.env.MCP_CALL_TIMEOUT_MS ?? '420000', 10) };
+  // ~303s, so we need headroom ABOVE the tool's internal ceiling. Raised
+  // 420000 -> 900000 2026-09-29: grok_web_edit_image's own internal ceiling
+  // was bumped 300s -> 600s (GROK_IMAGE_WAIT_TIMEOUT_S, agent.py) after a real
+  // edit was confirmed to complete and land in Grok's own library AFTER the
+  // old 300s ceiling had already given up — this default must stay comfortably
+  // above the highest sidecar internal ceiling or the same dead-heat recurs.
+  // Tunable via env without a rebuild (read live per call).
+  const callOpts = { timeout: parseInt(process.env.MCP_CALL_TIMEOUT_MS ?? '900000', 10) };
   try {
     result = await client.callTool({ name: toolName, arguments: input }, undefined, callOpts);
   } catch (err) {

@@ -44,6 +44,18 @@ load_dotenv()
 PORT      = int(os.getenv("GROK_WEB_AGENT_PORT", "7113"))
 HEADLESS  = os.getenv("GROK_WEB_HEADLESS", "true").lower() != "false"
 
+# grok.com's Imagine/Precise-Edit generation usually finishes in well under
+# 60s but can occasionally exceed 300s under load or on heavier edits.
+# Confirmed live 2026-09-29: an edit request completed and was visible in
+# Grok's own library AFTER the old hardcoded 300s ceiling had already given
+# up and returned this tool's timeout error — discarding a perfectly good
+# result instead of a real failure. Bumped 300 -> 600s and made tunable
+# without a rebuild. If you raise this further, also raise MCP_CALL_TIMEOUT_MS
+# in .env to stay comfortably above it, or the Node-side client timeout fires
+# first and the exact same "already generated, never delivered" bug recurs
+# one layer up (see the MCP_CALL_TIMEOUT_MS comment in .env for that history).
+_IMAGE_WAIT_TIMEOUT_S = int(os.getenv("GROK_IMAGE_WAIT_TIMEOUT_S", "600"))
+
 _AGENT_DIR  = os.path.dirname(os.path.abspath(__file__))
 PROFILE_DIR = os.getenv("GROK_WEB_PROFILE_DIR") or "/root/.config/grok-web"
 OUTPUT_DIR  = os.getenv("GROK_WEB_OUTPUT_DIR")  or os.path.join(_AGENT_DIR, "outputs")
@@ -305,7 +317,7 @@ async def _submit_prompt(
     Without this, `_submit_prompt` silently falls back to pressing Enter,
     which this editor's ProseMirror box does NOT treat as submit (confirmed
     live 2026-09-27: Enter leaves the prompt sitting in the box untouched and
-    the canvas idle for the full 300s watcher timeout — see grok_web_edit_image).
+    the canvas idle for the full watcher timeout — see grok_web_edit_image).
     """
     await _dismiss_overlays(page)
     # Ensure Image mode is selected (not Agent/Video)
@@ -375,7 +387,8 @@ async def _wait_for_and_save_image(page: Page) -> str:
         "REFUSAL:<text>" if Grok declines to generate.
 
     Raises:
-        asyncio.TimeoutError after 300 s.
+        asyncio.TimeoutError after _IMAGE_WAIT_TIMEOUT_S s (default 600s; see
+        GROK_IMAGE_WAIT_TIMEOUT_S).
     """
     loop = asyncio.get_running_loop()
     img_future:     asyncio.Future[bytes] = loop.create_future()
@@ -541,7 +554,7 @@ async def _wait_for_and_save_image(page: Page) -> str:
     try:
         done, _ = await asyncio.wait(
             {img_future, refusal_future},
-            timeout=300,
+            timeout=_IMAGE_WAIT_TIMEOUT_S,
         )
     finally:
         poll_task.cancel()
@@ -596,7 +609,8 @@ async def _wait_for_and_save_image_batch(page: Page) -> list[str]:
 
     Returns:
         List of absolute paths to saved files (length >= 1 on success).
-        Raises asyncio.TimeoutError after 300s if nothing ever appears.
+        Raises asyncio.TimeoutError after _IMAGE_WAIT_TIMEOUT_S s (default 600s;
+        see GROK_IMAGE_WAIT_TIMEOUT_S) if nothing ever appears.
     """
     async def _all_big_srcs() -> list[str]:
         """Every large main-feed data: image src currently rendered, newest first."""
@@ -628,7 +642,7 @@ async def _wait_for_and_save_image_batch(page: Page) -> list[str]:
     baseline = set(await _all_big_srcs())
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 300
+    deadline = loop.time() + _IMAGE_WAIT_TIMEOUT_S
     refusal_text: Optional[str] = None
     stable_new: list[str] = []
     prev_count = -1
@@ -751,7 +765,8 @@ async def _wait_for_and_save_edit_result(
 
     Returns:
         List of absolute paths to saved files (length >= 1 on success).
-        Raises asyncio.TimeoutError after 300s if nothing new ever appears.
+        Raises asyncio.TimeoutError after _IMAGE_WAIT_TIMEOUT_S s (default 600s;
+        see GROK_IMAGE_WAIT_TIMEOUT_S) if nothing new ever appears.
     """
     async def _ready() -> bool:
         try:
@@ -762,7 +777,7 @@ async def _wait_for_and_save_edit_result(
             return False
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + 300
+    deadline = loop.time() + _IMAGE_WAIT_TIMEOUT_S
     stable_new: list[str] = []
     prev_count = -1
 
@@ -1080,11 +1095,11 @@ async def grok_web_generate_image(prompt: str) -> str:
             await _submit_prompt(page, prompt)
 
             try:
-                result = await asyncio.wait_for(watcher_task, timeout=300)
+                result = await asyncio.wait_for(watcher_task, timeout=_IMAGE_WAIT_TIMEOUT_S)
             except asyncio.TimeoutError:
                 watcher_task.cancel()
                 await _reset_gen_context()
-                return "Error: image generation timed out after 300s"
+                return f"Error: image generation timed out after {_IMAGE_WAIT_TIMEOUT_S}s"
 
             # We have our image — the feed keeps rendering more variations
             # unattended (confirmed: live connections to Grok/CDN edges
@@ -1158,11 +1173,11 @@ async def grok_web_generate_image_batch(prompt: str) -> str:
             await _submit_prompt(page, prompt)
 
             try:
-                results = await asyncio.wait_for(watcher_task, timeout=300)
+                results = await asyncio.wait_for(watcher_task, timeout=_IMAGE_WAIT_TIMEOUT_S)
             except asyncio.TimeoutError:
                 watcher_task.cancel()
                 await _reset_gen_context()
-                return "Error: image generation timed out after 300s"
+                return f"Error: image generation timed out after {_IMAGE_WAIT_TIMEOUT_S}s"
 
             try:
                 await _stop_generation_if_active(page)
@@ -1310,7 +1325,7 @@ async def grok_web_edit_image(prompt: str, image_path: str) -> str:
             await _submit_prompt(page, prompt, extra_send_selectors=['button[aria-label="Edit"]'])
 
             try:
-                results = await asyncio.wait_for(watcher_task, timeout=300)
+                results = await asyncio.wait_for(watcher_task, timeout=_IMAGE_WAIT_TIMEOUT_S)
             except asyncio.TimeoutError:
                 watcher_task.cancel()
                 await _reset_gen_context()
@@ -1323,7 +1338,7 @@ async def grok_web_edit_image(prompt: str, image_path: str) -> str:
                 # cause instead of making the caller re-diagnose it from
                 # scratch (the original message cost a full probe session).
                 return (
-                    "Error: no edit result after 300s. The session is probably fine — "
+                    f"Error: no edit result after {_IMAGE_WAIT_TIMEOUT_S}s. The session is probably fine — "
                     "grok.com silently drops moderated source images or prompts "
                     "(the composer clears and nothing renders), which is "
                     "indistinguishable from a hang here. Try a different source image "
