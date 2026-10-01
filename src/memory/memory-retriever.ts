@@ -117,6 +117,15 @@ function rowToHit(
 // cross-agent recall impossible.
 export const AGENT_AFFINITY_BOOST   = 0.15;
 
+/**
+ * Minimum query length that still earns a vector pass.
+ *
+ * 1, not 0: embedText() trims first and rejects `length < minChars`, so 1 still
+ * short-circuits a blank/whitespace-only query without an API call, while any
+ * real keyword gets embedded. Same value the KB and doc-RAG query paths use.
+ */
+export const QUERY_MIN_CHARS = 1;
+
 // NOTE (gate finding): session affinity is PLUMBING-ONLY today. No production
 // caller of retrieve() passes sessionId — memory-tools.ts (x2) and
 // context-compactor.ts pass agentId only — so this boost is currently inert by
@@ -146,7 +155,24 @@ async function searchStore(
   const source: RetrievalSource = config.memory.backend === 'supabase' ? 'supabase' : 'sqlite';
   const merged = new Map<string, RetrievalHit>();
 
-  const queryEmb = await embedText(query);
+  // QUERY_MIN_CHARS, not config.embeddings.minChars. That config value
+  // (MEMORY_EMBEDDING_MIN_CHARS, default 30) is a WRITE-side guard: don't spend an
+  // embedding call on a memory too short to carry meaning. Applying it to a SEARCH
+  // query silently disabled the entire vector pass for every query under 30 chars —
+  // which is nearly all of them, because memory-tools.ts tells agents to pass
+  // "2-8 keywords".
+  //
+  // Measured on the live 81,644-row corpus (2026-10-01), before/after:
+  //   "OpenRouter spend audit"       (22c)  0 vector hits -> 20  (best sim 0.683)
+  //   "Bumblebee GPU hardware specs" (28c)  0 vector hits -> 20  (best sim 0.705)
+  //   "dream cycle prune"            (17c)  0 vector hits -> 20  (best sim 0.548)
+  // 98.2% of the corpus (80,210 rows) carries an embedding, so this was a dead
+  // ~600 MB HNSW index: "hybrid" search was degrading to keyword-only FTS.
+  //
+  // Every OTHER query-side caller in the tree already passes an explicit low
+  // floor — doc-rag.ts:199/567/658 and kb-search.ts:8/25 all pass 1. This call
+  // site was the sole omission. memory-vector-recall.test.ts pins that.
+  const queryEmb = await embedText(query, QUERY_MIN_CHARS);
   if (queryEmb) {
     const hits = await store.matchByVector(Array.from(queryEmb.vector), limit);
     for (const row of hits) {
