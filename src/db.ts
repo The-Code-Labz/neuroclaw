@@ -5675,6 +5675,40 @@ export function saveAudioCache(
   return getDb().prepare('SELECT * FROM audio_cache WHERE id = ?').get(id) as AudioCacheRow;
 }
 
+/**
+ * SQL predicate for "this row is older than <modifier>", safe across BOTH
+ * timestamp formats this schema contains. Bind the modifier (e.g. `'-7 day'`)
+ * to the single `?`.
+ *
+ * Timestamp columns here are written two different ways:
+ *   - `new Date().toISOString()` → `2026-10-01T14:25:17.963Z`   (audio_cache,
+ *     tts_deliveries, debug_logs)
+ *   - SQLite's own `datetime('now')` → `2026-10-01 14:25:17`    (analytics_events,
+ *     model_spend, hive_mind)
+ *
+ * Comparing the first form against `datetime('now', ...)` as a STRING is wrong,
+ * and wrong in one direction only: at offset 10 the ISO form holds 'T' (0x54)
+ * and the SQLite form holds ' ' (0x20), so EVERY ISO timestamp sharing the
+ * cutoff's calendar day sorts as NEWER than the cutoff and survives the sweep —
+ * the entire cutoff day leaks no matter what the clock says. Nothing errors; the
+ * retention window silently runs long.
+ *
+ * Measured on the live DB 2026-10-01: audio_cache's 1-day TTL matched 0 of 177
+ * rows via string compare, and 124 of 177 via julianday() — ~430 MB of blobs
+ * past their TTL and still resident.
+ *
+ * julianday() parses both forms to the same numeric instant (verified on SQLite
+ * 3.45.1), so compare numerically instead. This is non-sargable, but every
+ * caller's table is in the low thousands of rows.
+ *
+ * Rows whose timestamp is NULL or unparseable yield NULL here and are therefore
+ * NEVER deleted. That is deliberate: an age-based sweep must not reap a row
+ * whose age it cannot establish.
+ */
+export function olderThanClause(column = 'created_at'): string {
+  return `julianday(${column}) < julianday('now', ?)`;
+}
+
 // minHits <= 0 → pure age-based sweep (delete every entry older than the TTL
 // regardless of hit count). With the old `hit_count < minHits` clause, passing 0
 // would have matched nothing (hit_count is never negative), so the guard is
@@ -5683,12 +5717,12 @@ export function pruneAudioCache(maxAgeDays = 30, minHits = 1): number {
   if (minHits <= 0) {
     return getDb().prepare(`
       DELETE FROM audio_cache
-      WHERE created_at < datetime('now', ?)
+      WHERE ${olderThanClause()}
     `).run(`-${maxAgeDays} day`).changes;
   }
   const result = getDb().prepare(`
     DELETE FROM audio_cache
-    WHERE created_at < datetime('now', ?)
+    WHERE ${olderThanClause()}
       AND hit_count < ?
   `).run(`-${maxAgeDays} day`, minHits);
   return result.changes;

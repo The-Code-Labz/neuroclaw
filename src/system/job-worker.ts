@@ -503,8 +503,31 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
 
     // 1. Resolve audio (cache hit or fresh synthesis). Synthesis errors throw
     //    and fail the whole job — retryable, as before.
+    //
+    //    The cache is OFF by default (config.audio.cacheTtsAudio, env
+    //    AUDIO_CACHE_ENABLED). It stores multi-MB blobs and has never returned a
+    //    hit; see the rationale and measurements on cacheTtsAudio in config.ts.
+    //    Skipping it costs nothing here: delivery idempotency across job retries
+    //    comes from the tts_deliveries ledger below, NOT from this cache, and
+    //    `cached` is otherwise only reported as a metric.
+    //
+    //    KNOWN DEFECT, deliberately left in place rather than speculatively
+    //    "fixed": the key below is asymmetric with the one saveAudioCache()
+    //    writes. Read passes the literal 'default' for the model segment; the
+    //    write passes the resolved model, which synthesize() never returns as
+    //    'default' (it is 'piper', 'tts-1', an ElevenLabs id, ...). Live keys all
+    //    read `piper:en_US-lessac-medium:piper:<hash>` while lookups ask for
+    //    `piper:en_US-lessac-medium:default:<hash>` — a guaranteed miss,
+    //    independent of the text. The honest fix is to resolve the model BEFORE
+    //    the lookup so both sides agree, which needs a resolver exported from
+    //    tts.ts; re-deriving the per-provider default here would duplicate that
+    //    logic and drift from it. Not worth doing while the cache is disabled and
+    //    has zero repeated input to serve — but it MUST be fixed before anyone
+    //    turns the flag on, or the cache will pay full write cost for 0% hits.
+    //    A test in audio-cache-ttl.test.ts fails if the default flips to on.
+    const cacheEnabled = config.audio.cacheTtsAudio;
     const cacheKey = buildAudioCacheKey(provider, voiceId || 'default', 'default', chunk);
-    const cached = getCachedAudio(cacheKey);
+    const cached = cacheEnabled ? getCachedAudio(cacheKey) : null;
     let audioBuf: Buffer;
     let mimeType: string;
     if (cached) {
@@ -521,7 +544,9 @@ async function _runTtsJob(payload: TtsPayload): Promise<string> {
         agentName,
       });
       // Store using the resolved model so different-quality voices don't cross-contaminate.
-      saveAudioCache(out.provider, out.voiceId || voiceId || 'default', out.model || 'default', chunk, out.mimeType, out.buffer);
+      if (cacheEnabled) {
+        saveAudioCache(out.provider, out.voiceId || voiceId || 'default', out.model || 'default', chunk, out.mimeType, out.buffer);
+      }
       audioBuf = out.buffer;
       mimeType = out.mimeType;
     }

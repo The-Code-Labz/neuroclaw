@@ -10,7 +10,7 @@
  * NEVER deletes: dashboard, cli, terminal, voice, discord, room, unknown
  */
 
-import { getDb, logAudit, pruneAudioCache } from '../db';
+import { getDb, logAudit, pruneAudioCache, olderThanClause } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { config } from '../config';
@@ -404,10 +404,15 @@ export function pruneOldAnalyticsData(): { analyticsDeleted: number; spendDelete
 
   try {
     // Table is created on demand by the TTS delivery ledger — may not exist yet.
+    // tts_deliveries stores ISO-8601 timestamps, so this MUST compare via
+    // olderThanClause() rather than against datetime('now', ...) as a string —
+    // see the note on olderThanClause in db.ts. (analytics_events, model_spend
+    // and hive_mind above store SQLite's own `datetime('now')` format, where the
+    // plain string comparison is correct and left as-is.)
     result.ttsDeliveriesDeleted = db.prepare(`
       DELETE FROM tts_deliveries
-      WHERE created_at < datetime('now', '-${TTS_DELIVERY_RETENTION_DAYS} days')
-    `).run().changes;
+      WHERE ${olderThanClause()}
+    `).run(`-${TTS_DELIVERY_RETENTION_DAYS} days`).changes;
   } catch { /* tts_deliveries not created yet — nothing to prune */ }
 
   try {

@@ -1445,6 +1445,23 @@ export const config = {
       maxFileMb:    parseInt(process.env.AUDIO_MAX_MB        ?? '25',   10),
       maxTtsChars:   parseInt(process.env.AUDIO_MAX_TTS_CHARS ?? '4000', 10),
       ttsChunkChars: parseInt(process.env.TTS_CHUNK_CHARS    ?? '1500', 10),
+      // Persist synthesized TTS audio to the audio_cache table. OFF by default:
+      // the cache has never served a single hit and cannot, for two independent
+      // reasons measured on the live DB 2026-10-01 (577 rows sampled across two
+      // days, SUM(hit_count) = 0):
+      //   1. No repeated input. Keys are hashed per 1500-char chunk of an agent
+      //      reply; replies are never byte-identical. Of 177 resident rows,
+      //      COUNT(DISTINCT text_hash) = 177 — zero would-be hits even with a
+      //      correct key.
+      //   2. The read key and the write key disagree. See the asymmetry note at
+      //      the lookup site in job-worker.ts — the model segment is read as the
+      //      literal 'default' but written as the resolved model ('piper'), so a
+      //      lookup can never match a stored row regardless of the text.
+      // Cost of leaving it on: ~3.2 MB/row, ~600 MB/day of pure write
+      // amplification, multiplied ~7x by the daily backup rotation. Enabling
+      // this is only sensible for a workload with genuinely repeated text (fixed
+      // prompts, voice previews) AND requires fixing (2) first.
+      cacheTtsAudio: (process.env.AUDIO_CACHE_ENABLED ?? 'false').toLowerCase() === 'true',
     };
   },
   get geminiLive() {

@@ -1,4 +1,4 @@
-import { getDb, logAudit } from '../db';
+import { getDb, logAudit, olderThanClause } from '../db';
 import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { cleanupOldTasks } from './background-tasks';
@@ -36,7 +36,10 @@ export function expireTemporaryAgents(): number {
 function purgeOldDebugLogs(): void {
   try {
     const db = getDb();
-    db.prepare("DELETE FROM debug_logs WHERE created_at < datetime('now', '-24 hours')").run();
+    // debug_logs stores ISO-8601 timestamps, so compare via olderThanClause()
+    // rather than against datetime('now', ...) as a string — the latter silently
+    // spares every row sharing the cutoff's calendar day. See db.ts.
+    db.prepare(`DELETE FROM debug_logs WHERE ${olderThanClause()}`).run('-24 hours');
   } catch { /* non-fatal */ }
 }
 
