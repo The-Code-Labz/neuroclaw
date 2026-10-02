@@ -193,7 +193,6 @@ async function searchStore(
   const qTokens  = lexRelOn ? lexTokens(query) : new Set<string>();
   const blendLex = lexRelOn && qTokens.size > 0;
   for (const r of lexical) {
-    if (merged.has(r.id)) continue;
     const base = rankScore({ salience: r.salience, importance: r.importance, created_at: r.created_at, type: r.type });
     // Same 0.6/0.4 shape as the vector pass above — that symmetry is the whole
     // point: the two passes are merged and sorted on one list below, so their
@@ -201,6 +200,39 @@ async function searchStore(
     const scored = blendLex
       ? clamp01((0.6 * lexicalRelevanceFor(qTokens, r) + 0.4 * base) * affinityMultiplier(r, opts))
       : clamp01(base * affinityMultiplier(r, opts));
+
+    // D6 — DUAL-PROVENANCE: keep the STRONGER of the two blends, don't discard
+    // the lexical one.
+    //
+    // This was `if (merged.has(r.id)) continue;` — first-writer-wins, and the
+    // vector pass always writes first, so a memory found by BOTH passes was
+    // pinned to its vector blend and its (often higher) lexical blend was
+    // thrown away. Harmless while the vector pass was dead (6ace468a: the query
+    // inherited the write-side embedding floor, so `merged` was empty here and
+    // this branch never fired). Restoring the vector pass activated it, and it
+    // DEMOTED exactly the hits with the most evidence behind them.
+    //
+    // Measured on the live 81,655-row corpus, 27 ground-truth probes (2026-10-01):
+    //   recall@1  first-writer-wins (broken vector pass) 0.407
+    //   recall@1  first-writer-wins (live vector pass)   0.259   <- the regression
+    //   recall@1  max-blend (this)                       0.556
+    // So max-blend beats BOTH predecessors; it is not a trade against the
+    // recall@20 gain (0.852 -> 0.889) that restoring the vector pass bought.
+    //
+    // max(), not a dual-provenance bonus: both blends are 0.6*relevance +
+    // 0.4*baseline over the SAME baseline, so they differ only in their
+    // relevance term and are directly comparable — max is "strongest evidence
+    // of relevance wins". Rewarding agreement between the passes would be a new
+    // ranking POLICY, not a bug fix, and it has not been measured.
+    //
+    // Spread the existing hit rather than rebuilding from `r`: the vector row
+    // carries `similarity`, the lexical row does not, and only the SCORE is
+    // wrong here. Rebuilding would silently drop vector provenance.
+    const existing = merged.get(r.id);
+    if (existing) {
+      if (scored > existing.score) merged.set(r.id, { ...existing, score: scored });
+      continue;
+    }
     merged.set(r.id, rowToHit(r, source, scored));
   }
 
