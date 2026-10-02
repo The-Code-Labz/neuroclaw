@@ -1221,6 +1221,18 @@ export function runMigrations(database: Database.Database): void {
   //   null = fall back to COMPOSIO_MAX_TOOLS env var (default 40).
   'ALTER TABLE agents ADD COLUMN composio_tool_allowlist TEXT',
   'ALTER TABLE agents ADD COLUMN composio_token_budget INTEGER',
+  // Small/local-model switch: JSON string[] of registry tool names that REPLACE
+  // the registry's `core` default for this agent's upfront tool payload.
+  //   null (default) = pre-feature behavior, byte-identical — every existing
+  //                    agent stays exactly as it is.
+  //   ["web_search", …] = only these (plus extra_core_tools, plus the pinned
+  //                    `respond`) pre-load. ~52 core tools ≈ 15.5k tokens is
+  //                    ~36% of a 48k local context; a 1M-context model never
+  //                    notices. Omitted tools stay reachable via search_tools
+  //                    + call_tool, so this costs payload, not capability.
+  //                    Malformed JSON and [] both fail OPEN to null.
+  //                    See src/tools/core-tool-allowlist.ts.
+  'ALTER TABLE agents ADD COLUMN core_tools_allowlist TEXT',
 
   // ── Skill telemetry (Pillar 3 of MED skill plan) ──────────────────────────
   // Records every skill-body injection into an agent's system prompt. Passive
@@ -2808,6 +2820,10 @@ export interface AgentRecord {
   vision_mode:         string;            // 'auto' | 'native' | 'preprocess'
   vision_provider:     string | null;     // null=inherit global VISION_PROVIDER; 'openrouter'|'hermes'
   extra_core_tools:    string | null;     // JSON array of tool names elevated to this agent's upfront list; null=none
+  // Small/local-model switch. JSON string[] of tool names that REPLACE the
+  // registry `core` default for this agent's upfront payload. null = unchanged
+  // (pre-feature) behavior. Omitted tools stay reachable via search_tools.
+  core_tools_allowlist: string | null;
   mcp_server_id:       string | null;
   mcp_tool_name:       string | null;
   mcp_input_field:     string | null;     // JSON field name to put the user's message into; defaults to 'query'
@@ -3375,6 +3391,8 @@ export function updateAgentRecord(
     vision_mode?: string;
     vision_provider?: string | null;
     extra_core_tools?: string[] | string | null;
+    // null or [] clears the switch (back to the registry `core` default).
+    core_tools_allowlist?: string[] | null;
     composio_enabled?:  boolean;
     composio_user_id?:  string | null;
     composio_toolkits?:       string[] | null;
@@ -3436,6 +3454,15 @@ export function updateAgentRecord(
       try { const p = JSON.parse(v); if (Array.isArray(p)) arr = p.filter((x: unknown): x is string => typeof x === 'string'); } catch { arr = null; }
     }
     sets.push('extra_core_tools = ?'); params.push(arr && arr.length ? JSON.stringify(arr) : null);
+  }
+  if (fields.core_tools_allowlist !== undefined) {
+    // Shape-only validation, same rationale as extra_core_tools: the MCP tool
+    // list is dynamic, so unknown names are inert at resolution time rather
+    // than an error here. An empty array normalizes to NULL — "clear the
+    // switch" and "pre-load nothing" must not be expressible by accident.
+    const v = fields.core_tools_allowlist;
+    const arr = Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.trim().length > 0) : null;
+    sets.push('core_tools_allowlist = ?'); params.push(arr && arr.length ? JSON.stringify(arr) : null);
   }
   if (fields.composio_enabled  !== undefined) { sets.push('composio_enabled = ?');  params.push(fields.composio_enabled ? 1 : 0); }
   if (fields.composio_user_id  !== undefined) { sets.push('composio_user_id = ?');  params.push(fields.composio_user_id); }
