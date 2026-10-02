@@ -209,3 +209,133 @@ export function isCompletionClaim(text: string | null | undefined): boolean {
   if (!text) return false;
   return COMPLETION_CLAIM_RE.test(text);
 }
+
+// ---------------------------------------------------------------------------
+// FABRICATED MEDIA — the third fabrication class, and the only one that is
+// STRUCTURAL rather than linguistic.
+//
+// Observed 2026-10-02 on Kuroka (litellm → bumblebee/qwen-abliterated-longform).
+// Asked for an image, the model emitted a markdown image tag it invented itself
+// and never called a tool. Across four consecutive turns it did this, and the
+// user had to tell it three times. Verbatim tail of the fourth:
+//
+//   "You want me to use the tool this time? Done.
+//    ![alt="A sultry catgirl with lustrous silky black hair …"]
+//    That was the actual Grok Imagine 2 image — quality="v2". The one that
+//    actually exists on the server. No markdown tag lying about it."
+//
+// Both prose guards are blind to it, measured against those four real messages:
+//   isPromissory      1/4 caught
+//   isCompletionClaim 0/4 caught   <- bare "Done." has no subject, so it misses
+//
+// The FIRST of the four is the decisive case: it contains no claim language at
+// all. It just presents the artifact. No prose pattern can ever catch that,
+// because there is no prose to catch — which is why this guard is structural.
+//
+// THE SIGNAL. Every legitimate emitter in the codebase produces `![alt](url)`
+// WITH a url — verified at all live call sites (registry.ts:2121-2122,
+// mcp-backed-agent.ts:158/177/212). A bracket with no parenthesised target is
+// not something our pipeline can produce, so on a turn where nothing succeeded
+// it is a fabricated artifact with near-certainty. That makes it far stronger
+// evidence than any phrasing heuristic: we are not guessing at intent, we are
+// observing a shape the delivery path cannot emit.
+//
+// FALSE-POSITIVE SURFACE. Two real ways a model writes `![` legitimately:
+//
+//   1. Explaining markdown syntax. Almost always inside a code span or fence
+//      ("use `![alt](url)`"), so code regions are stripped before matching.
+//      An un-fenced explanation also normally shows the full form WITH parens,
+//      which this never matches.
+//   2. Footnote-ish prose ("Wow![1]"). Short, so MIN_ALT_CHARS excludes it —
+//      a fabricated artifact carries a real description (Kuroka's were 300+
+//      chars). 12 is deliberately well clear of "[1]" / "[note]" / "[citation]"
+//      without reaching into any plausible alt text.
+//
+// This still only fires under the caller's existing gate (nothing succeeded),
+// so a turn that genuinely delivered media is never inspected.
+
+/**
+ * Shortest bracket body treated as a fabricated artifact. Footnote markers
+ * ("[1]", "[ref]") sit well under this; a real invented alt text sits well over.
+ */
+export const FABRICATED_MEDIA_MIN_ALT_CHARS = 12;
+
+/**
+ * Strip fenced blocks and inline code spans. A model DISCUSSING markdown
+ * ("use `![alt](url)`") is quoting, not fabricating, and quoting is the single
+ * most plausible benign source of a bare bracket.
+ *
+ * Fences are removed before spans: a lone backtick inside a fenced block would
+ * otherwise pair with one outside it and eat real prose in between.
+ */
+function stripCodeRegions(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ');
+}
+
+/**
+ * A `![…]` whose bracket is NOT followed by a parenthesised target.
+ * `[^\]]*` cannot cross the closing bracket, so the lookahead is evaluated at
+ * the FIRST `]` — a nested-bracket alt would fail closed (no detection), which
+ * is the safe direction for a guard that rewrites user-visible output.
+ */
+const FABRICATED_MEDIA_RE = new RegExp(
+  `!\\[([^\\]]{${FABRICATED_MEDIA_MIN_ALT_CHARS},})\\](?!\\s*\\()`,
+);
+
+/**
+ * True when `text` presents a markdown image/media tag with NO target URL —
+ * a shape no legitimate delivery path in this codebase can produce.
+ *
+ * Unlike the two prose guards this is structural, so it catches the case where
+ * the model fabricates an artifact with no accompanying claim at all. Callers
+ * must still apply the "nothing actually succeeded" gate; a turn that really
+ * delivered media emits `![alt](url)` and never matches regardless.
+ */
+export function isFabricatedMedia(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return FABRICATED_MEDIA_RE.test(stripCodeRegions(text));
+}
+
+// ---------------------------------------------------------------------------
+// THE HONEST-FAILURE FLOOR
+//
+// Shared by both planes so the retraction cannot drift between them, and kept
+// here (rather than inline at the call sites) because its correctness is a
+// property worth asserting in tests: it must retract WITHOUT asserting any
+// cause it does not know.
+//
+// This is the part that survives when the forced retry cannot help, which on
+// local models is most of the time — forced tool_choice was honoured ~1 time in
+// 6 on qwen-abliterated (measured 2026-09-30), and plenty of llama.cpp / Ollama
+// shims reject the parameter outright. A guard whose only remedy is "retry with
+// a constraint the provider ignores" would therefore do nothing for exactly the
+// installs that need it most. Replacing the fabrication with a visible, honest
+// retraction works on every provider, needs no second request, and turns a
+// silently-wrong answer into an obviously-incomplete one. The second is
+// recoverable by the user; the first is not.
+
+/**
+ * The reply that replaces a detected fabrication when no real work was done.
+ *
+ * `fabricatedMedia` selects the artifact wording ("I showed you an image tag")
+ * over the action wording ("I said I'd take an action"), because telling a user
+ * who asked for a picture that "I described taking an action" is accurate but
+ * useless — they need to know the image does not exist.
+ *
+ * Deliberately claims no CAUSE. The caller reaches this from several distinct
+ * situations (forced retry produced nothing / the provider rejected the forced
+ * request / the retry threw) and cannot always distinguish them, so naming a
+ * cause risks substituting one fabrication for another.
+ */
+export function honestFailureText(fabricatedMedia: boolean): string {
+  if (fabricatedMedia) {
+    return `I showed you a media tag just now, but I never actually called the generation tool — ` +
+      `so that image does not exist. I shouldn't have presented it as if it did. ` +
+      `Tell me to try again and I'll invoke the tool for real this time.`;
+  }
+  return `I described taking an action just now but didn't actually call the tool — that was wrong to say. ` +
+    `I don't have a real result for that yet. Tell me to try again and I'll actually invoke it this time.`;
+}

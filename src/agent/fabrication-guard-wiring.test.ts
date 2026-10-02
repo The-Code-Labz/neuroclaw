@@ -1,0 +1,146 @@
+// Wiring invariants for fabrication-guard COVERAGE. Run with:
+//   npm run test:fabrication-guard
+//
+// SCOPE — be honest about what this can and cannot prove. The DETECTORS'
+// behaviour is covered by promissory.test.ts against a real-output corpus.
+// What that cannot prove is the thing that actually broke: whether the
+// enforcement block is REACHABLE for a given provider. Entering it requires a
+// live streaming client plus an SDK run, so there is no seam to fake a turn
+// through on either plane. These are therefore source-structure assertions,
+// and they are brittle to refactors BY DESIGN — a refactor that moves this
+// gating should be forced to look at this file.
+//
+// WHY THEY EXIST. From 2026-08-06 to 2026-10-02 both planes gated the whole
+// block on a single vendor:
+//
+//     backbone:         opts.providerKey === 'hermes'
+//     sub-agent runner: route.family     === 'hermes'
+//
+// resolveProviderClient() yields TEN backbone keys (litellm, ollama,
+// localllm, kimi-api, venice, abacus, omniroute, openrouter, voidai, …), so
+// the guard covered one of ten — and the one it covered has the BEST
+// tool-calling of the set, while the local and self-hosted lanes that fabricate
+// most had none. Kuroka (litellm → qwen) consequently fabricated image tags
+// across four consecutive turns with nothing intervening. That was not a
+// detection miss: every detector worked, the block was never entered.
+//
+// A unit test on the detectors would have stayed green through all of it.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+// Repo-relative, matching drift-wiring.test.ts / prompt-tool-names.test.ts: the
+// npm scripts run from the repo root. A wrong cwd throws in readFileSync rather
+// than silently passing on an empty string, which would make every assertion
+// below vacuously true.
+const backbone = readFileSync('src/agent/openai-agents-backbone.ts', 'utf8');
+const subagent = readFileSync('src/system/sub-agent-runner.ts', 'utf8');
+const alfred   = readFileSync('src/agent/alfred.ts', 'utf8');
+
+/**
+ * The enforcement `if (...)` condition on a given plane, normalised to one line.
+ * Anchors on the log line inside the block, which names the behaviour rather
+ * than any particular provider — so it survives renames of the condition but
+ * not removal of the guard itself.
+ */
+function enforcementCondition(src: string, marker: string): string {
+  const log = src.indexOf(marker);
+  assert.notEqual(log, -1, `enforcement block not found via marker: ${marker}`);
+  // Walk back to the `if (` that opens the block.
+  const ifStart = src.lastIndexOf('if (', log);
+  assert.notEqual(ifStart, -1, 'no opening `if (` before the enforcement log line');
+  return src.slice(ifStart, log).replace(/\s+/g, ' ');
+}
+
+const BACKBONE_COND = enforcementCondition(
+  backbone, "openai-agents-backbone: promissory-no-work detected",
+);
+const SUBAGENT_COND = enforcementCondition(
+  subagent, "sub-agent-runner: promissory no-call detected",
+);
+
+test('backbone: enforcement is NOT gated on a single provider', () => {
+  assert.doesNotMatch(
+    BACKBONE_COND, /providerKey\s*===/,
+    'the fabrication guard must not key on providerKey — that excluded 10 of 11 backbone lanes, ' +
+    'including every local/self-hosted one. Fabricating is a model behaviour, not a vendor property.',
+  );
+  assert.doesNotMatch(BACKBONE_COND, /'hermes'/, 'no hermes special-case in the enforcement gate');
+});
+
+test('sub-agent runner: enforcement is NOT gated on a single family', () => {
+  assert.doesNotMatch(
+    SUBAGENT_COND, /route\.family\s*===/,
+    'the fabrication guard must not key on route.family — kimi, minimax and every future ' +
+    'local family ran unprotected while only hermes was covered.',
+  );
+  assert.doesNotMatch(SUBAGENT_COND, /'hermes'/, 'no hermes special-case in the enforcement gate');
+});
+
+test('both planes keep the SAFETY clauses that bound the guard', () => {
+  // Dropping the vendor clause must not drop the clauses that make the guard
+  // safe. These are what keep it off prose-only turns and bound its cost.
+  assert.match(BACKBONE_COND, /okWorkToolCalls === 0/, 'backbone must require zero successful work');
+  assert.match(BACKBONE_COND, /tools\.length > 0/,      'backbone must require tools were offered');
+  assert.match(SUBAGENT_COND, /forcedRetries === 0/,    'sub-agent must bound to ONE forced retry');
+  assert.match(SUBAGENT_COND, /tools\.length > 0/,      'sub-agent must require tools were offered');
+});
+
+test('both planes consult all THREE fabrication detectors', () => {
+  for (const [plane, cond] of [['backbone', BACKBONE_COND], ['sub-agent', SUBAGENT_COND]] as const) {
+    assert.match(cond, /isPromissory\(/,      `${plane}: promissory arm missing`);
+    assert.match(cond, /claimedDone/,         `${plane}: completion-claim arm missing`);
+    assert.match(cond, /fakedMedia/,          `${plane}: fabricated-media arm missing`);
+  }
+});
+
+test('the completion-claim arm keeps its "a tool actually ran" clause', () => {
+  // Load-bearing. A narrative turn calls only `respond` (delivery-only) and so
+  // sits at 0 calls / 0 ok on EVERY turn. Without this clause, prose such as
+  // `"It's done," she whispered.` forces a spurious tool call mid-story on the
+  // roleplay agents. The media arm deliberately does NOT carry it (that failure
+  // involves no tool call at all), so the clause must live on `claimedDone`.
+  assert.match(
+    backbone, /const claimedDone\s*=\s*workToolCalls > 0 && isCompletionClaim\(/,
+    'backbone: claimedDone must require workToolCalls > 0',
+  );
+  assert.match(
+    subagent, /const claimedDone\s*=\s*failStreak > 0 && isCompletionClaim\(/,
+    'sub-agent: claimedDone must require failStreak > 0 (this plane\'s equivalent)',
+  );
+});
+
+test('the honest-failure floor is shared, not duplicated per call site', () => {
+  // Three distinct exits reach it (retry produced nothing / retry threw /
+  // provider rejected forced tool_choice). Inlining the text at each would let
+  // them drift, and the catch-path copy previously asserted a tool error that
+  // never happened — itself a fabrication.
+  assert.match(backbone, /honestFailureText\(/, 'backbone must use the shared retraction');
+  const uses = backbone.match(/honestFailureText\(/g) ?? [];
+  assert.ok(uses.length >= 2, `expected >=2 call sites (retry-exhausted + catch), saw ${uses.length}`);
+  assert.doesNotMatch(
+    backbone, /hit an error actually calling the tool/,
+    'the old catch-path text asserted a tool error that may never have occurred — ' +
+    'on a provider that rejects tool_choice:"required" no tool was ever attempted.',
+  );
+});
+
+test('all ten backbone providers are now in scope (documents the blast radius)', () => {
+  // Not an assertion about the guard — a tripwire on the premise. If a new
+  // provider case is added to resolveProviderClient, it is automatically
+  // covered now; this records the set the fix applies to so a future reader can
+  // see why vendor-keying was the wrong axis.
+  const resolver = alfred.slice(
+    alfred.indexOf('function resolveProviderClient'),
+    alfred.indexOf('function resolveProviderClient') + 2600,
+  );
+  const keys = [...resolver.matchAll(/key:\s*'([a-z-]+)'/g)].map((m) => m[1]);
+  assert.ok(keys.includes('hermes'),  'hermes should still resolve');
+  assert.ok(keys.includes('litellm'), 'litellm (the lane that fabricated) should resolve');
+  assert.ok(
+    keys.length >= 9,
+    `expected >=9 backbone provider keys, saw ${keys.length}: ${keys.join(', ')} — ` +
+    'if this shrank, re-check that the guard still covers the local lanes.',
+  );
+});

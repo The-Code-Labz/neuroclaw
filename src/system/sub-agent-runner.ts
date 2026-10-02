@@ -19,7 +19,7 @@ import { triageSubAgentModel, type SubAgentProvider, type SubAgentComplexity } f
 import { getSubAgentKimiClient, getSubAgentMinimaxClient, getSubAgentHermesClient } from '../agent/subagent-clients';
 import { stripReasoningTags } from '../utils/reasoning-strip';
 import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
-import { isPromissory, isCompletionClaim } from '../agent/promissory';
+import { isPromissory, isCompletionClaim, isFabricatedMedia } from '../agent/promissory';
 import type OpenAI from 'openai';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
@@ -533,16 +533,27 @@ async function runOnRoute(
       // tools actually ran AND their most recent results were failures. Without
       // it, a prose-only turn could trip on ordinary past-tense narration.
       const claimedDone = failStreak > 0 && isCompletionClaim(finalText);
+      // Third class, also mirroring the backbone: a `![…]` tag with no URL —
+      // structurally impossible from any real delivery path, so it needs no
+      // prose clause and no failStreak clause (the model called nothing at all).
+      const fakedMedia  = isFabricatedMedia(finalText);
+      // The `route.family === 'hermes'` clause was removed 2026-10-02. It
+      // confined the guard to one family while kimi, minimax and every future
+      // local family ran unprotected — and fabricating is a model behaviour,
+      // not a family property. The remaining clauses are the real safety gate:
+      // `forcedRetries === 0` bounds this to one extra request per run, and
+      // `tools.length > 0` means a tool-less run can never reach it.
       if (
         forcedRetries === 0 &&
         tools.length > 0 &&
-        route.family === 'hermes' &&
-        (isPromissory(finalText) || claimedDone)
+        (isPromissory(finalText) || claimedDone || fakedMedia)
       ) {
         forcedRetries++;
         logger.warn('sub-agent-runner: promissory no-call detected — forcing tool_choice', {
           family: route.family, model, turn, failStreak,
-          kind: claimedDone && !isPromissory(finalText) ? 'completion-claim' : 'promissory',
+          kind: fakedMedia ? 'fabricated-media'
+              : claimedDone && !isPromissory(finalText) ? 'completion-claim'
+              : 'promissory',
           snippet: finalText.slice(0, 120),
         });
         try {

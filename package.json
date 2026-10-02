@@ -38,6 +38,8 @@
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",
     "test:drift-wiring": "tsx --test src/agent/drift-wiring.test.ts",
+    "test:promissory": "tsx --test src/agent/promissory.test.ts",
+    "test:fabrication-guard": "tsx --test src/agent/fabrication-guard-wiring.test.ts",
     "test:tool-capability": "tsx --test src/system/tool-capability-probe.test.ts",
     "test:dual-model": "tsx --test src/agent/dual-model.test.ts",
     "test:dual-model-db": "tsx --test src/agent/dual-model-db.test.ts",
