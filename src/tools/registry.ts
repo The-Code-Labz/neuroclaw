@@ -29,6 +29,9 @@ import { crawlAndIndex, ingestKbContent } from '../kb/kb-ingest';
 import { glossaryLookup, glossaryUpsert, glossaryList } from '../kb/kb-glossary';
 import { estimateTextFit } from './text-fit';
 import {
+  resolveCoreToolSelection, isCoreToolIncluded, type CoreToolSelection,
+} from './core-tool-allowlist';
+import {
   getAllAgents, getAgentByName, getAgentById, getDb, logAudit,
   createSession, saveMessage,
   createAgentMessage, updateAgentMessageResponse, markAgentMessagesDelivered, getAgentMessageById,
@@ -6676,11 +6679,42 @@ function resolveExtraCoreTools(ctx: ToolContext): Set<string> {
 /** Core tools that are always included in the upfront tool list sent to the
  *  model, PLUS any tools an agent's extra_core_tools allowlist elevates. Both
  *  are gate-filtered — elevation never bypasses a gate. Non-elevated, non-core
- *  tools remain accessible via search_tools + call_tool. */
+ *  tools remain accessible via search_tools + call_tool.
+ *
+ *  SMALL/LOCAL-MODEL SWITCH: when agents.core_tools_allowlist is set, it
+ *  REPLACES the registry's `core` default — only the listed names (plus
+ *  extra_core_tools and the pinned `respond`) pre-load. ~52 core tools is
+ *  ~15.5k tokens, which a 48k-context local model cannot afford but a
+ *  frontier model never notices. Omitted tools stay reachable via
+ *  search_tools + call_tool (appended downstream by buildOpenAiTools), so
+ *  this trades payload for one possible extra turn, never capability.
+ *  NULL column ⇒ byte-identical to pre-feature behavior. See
+ *  src/tools/core-tool-allowlist.ts for the full safety model.
+ *
+ *  This is the ONE selection point every lane flows through — the Agents-SDK
+ *  backbone (local/litellm/ollama/kimi/minimax/hermes), codex, sub-agents and
+ *  the legacy OpenAI path all reach it via buildOpenAiTools. */
 export function visibleCoreTools(ctx: ToolContext): ToolDef[] {
   const extra = resolveExtraCoreTools(ctx);
-  const all = [...registry, ...getMcpRegistryTools()];
-  return all.filter(t => (t.core || extra.has(t.name)) && (!t.gate || t.gate(ctx).allowed));
+  const sel   = resolveCoreToolSelectionForAgent(ctx);
+  const all   = [...registry, ...getMcpRegistryTools()];
+  return all.filter(t =>
+    isCoreToolIncluded(t.name, !!t.core, extra.has(t.name), sel)
+    && (!t.gate || t.gate(ctx).allowed));
+}
+
+/** Read the agent's allowlist columns and resolve them. Mirrors
+ *  resolveExtraCoreTools: single indexed PK lookup, and any failure (missing
+ *  agent, DB error) falls through to 'default' so a lookup problem can never
+ *  shrink an agent's tool payload. */
+function resolveCoreToolSelectionForAgent(ctx: ToolContext): CoreToolSelection {
+  if (!ctx.agentId) return resolveCoreToolSelection(null, null);
+  try {
+    const row = getAgentById(ctx.agentId);
+    return resolveCoreToolSelection(row?.core_tools_allowlist ?? null, row?.extra_core_tools ?? null);
+  } catch {
+    return resolveCoreToolSelection(null, null);
+  }
 }
 
 /**
