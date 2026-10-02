@@ -98,6 +98,30 @@ function rowToHit(
 }
 
 /**
+ * Resolve the score of a row BOTH retrieval passes returned.
+ *
+ * Exported solely so this rule is testable. It is one comparison, but it is a
+ * rule that cannot be observed from the outside: whichever way it resolves,
+ * `searchStore` still returns a full, plausibly-ordered list of real memories.
+ * There is no empty result, no throw, no log — the only symptom of getting it
+ * wrong is that the right answer sits a few places lower, which is exactly how
+ * the discard it replaced survived a green test suite. Pin it directly.
+ *
+ * Keeps `prior` (the vector-pass hit) and raises only its score: that object
+ * carries `similarity`, which the lexical row does not, so rebuilding it from
+ * the lexical row would silently drop the field. Never mutates `prior`.
+ *
+ * max(), not a corroboration bonus: both blends are 0.6*relevance +
+ * 0.4*baseline over the SAME baseline, so they differ only in their relevance
+ * term and are directly comparable — max is "strongest evidence of relevance
+ * wins". Rewarding agreement between the passes would be a new ranking POLICY,
+ * not a bug fix, and it has not been measured.
+ */
+export function combineProvenance(prior: RetrievalHit, candidateScore: number): RetrievalHit {
+  return candidateScore > prior.score ? { ...prior, score: candidateScore } : prior;
+}
+
+/**
  * Two-pass recall over the active store:
  *   1. Vector pass — `store.matchByVector` returns rows with raw cosine ≥ 0.30;
  *      each is blended with the salience/importance/recency baseline (0.6/0.4).
@@ -225,12 +249,9 @@ async function searchStore(
     // of relevance wins". Rewarding agreement between the passes would be a new
     // ranking POLICY, not a bug fix, and it has not been measured.
     //
-    // Spread the existing hit rather than rebuilding from `r`: the vector row
-    // carries `similarity`, the lexical row does not, and only the SCORE is
-    // wrong here. Rebuilding would silently drop vector provenance.
-    const existing = merged.get(r.id);
-    if (existing) {
-      if (scored > existing.score) merged.set(r.id, { ...existing, score: scored });
+    const prior = merged.get(r.id);
+    if (prior) {
+      merged.set(r.id, combineProvenance(prior, scored));
       continue;
     }
     merged.set(r.id, rowToHit(r, source, scored));
