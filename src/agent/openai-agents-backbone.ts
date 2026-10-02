@@ -36,7 +36,7 @@ setTracingDisabled(true);
 // Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
-import { isPromissory, isCompletionClaim, isDeliveryOnlyTool } from './promissory';
+import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, honestFailureText } from './promissory';
 import { checkToolCallDrift } from '../system/tool-drift-sniffer';
 
 export interface RunBackboneOpts {
@@ -477,12 +477,14 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // total below so the extra LLM run is not invisible to spend tracking.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     let forcedUsageRaw: any;
-    // Two distinct fabrication classes share this one enforcement path:
+    // THREE fabrication classes share this one enforcement path:
     //
-    //   promissory      — future tense, nothing succeeded.  gate: ok === 0
-    //                     ("Running it now…")
+    //   promissory       — future tense, nothing succeeded. gate: ok === 0
+    //                      ("Running it now…")
     //   completion-claim — past tense, every tool FAILED.   gate: ok === 0 AND calls > 0
-    //                     ("It's done." after a 127 error)
+    //                      ("It's done." after a 127 error)
+    //   fabricated-media — a `![…]` tag with no URL.        gate: ok === 0
+    //                      (structural; see promissory.ts)
     //
     // The extra `workToolCalls > 0` on the completion arm is NOT redundant. A
     // narrative turn calls only `respond` (delivery-only) and therefore sits at
@@ -490,11 +492,37 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // `"It's done," she whispered.` would force a spurious tool call mid-story.
     // Requiring a real tool to have run first makes the arm unreachable from
     // prose-only turns.
-    const claimedDone = workToolCalls > 0 && isCompletionClaim(final);
-    if (okWorkToolCalls === 0 && tools.length > 0 && opts.providerKey === 'hermes' && (isPromissory(final) || claimedDone)) {
+    //
+    // The media arm rides the promissory gate (ok === 0, no call-count clause)
+    // because the failure it catches involves no tool call at all: the model
+    // presents an invented artifact and stops. It needs no prose clause either,
+    // since a bare bracket is a shape this codebase's delivery path cannot emit.
+    //
+    // ------------------------------------------------------------------------
+    // 2026-10-02 — WHY THIS IS NO LONGER GATED ON providerKey === 'hermes'.
+    //
+    // It was, and that excluded every lane except the one provider with the
+    // BEST tool-calling. resolveProviderClient() yields TEN backbone keys
+    // (litellm, ollama, localllm, kimi-api, venice, abacus, omniroute,
+    // openrouter, voidai, …) and the guard ran for exactly one of them, so the
+    // local and self-hosted lanes — the ones most prone to fabricating, and the
+    // ones a public install is most likely to use — had NO protection at all.
+    //
+    // That is how Kuroka (litellm → qwen) fabricated image tags across four
+    // consecutive turns with nothing intervening: not a detection miss, the
+    // enforcement block was simply never entered for her provider.
+    //
+    // The gate is now capability-shaped (`tools.length > 0`) rather than
+    // vendor-shaped. Fabricating is a model behaviour, not a vendor property,
+    // so keying on the vendor was always the wrong axis.
+    const claimedDone  = workToolCalls > 0 && isCompletionClaim(final);
+    const fakedMedia   = isFabricatedMedia(final);
+    if (okWorkToolCalls === 0 && tools.length > 0 && (isPromissory(final) || claimedDone || fakedMedia)) {
       logger.warn('openai-agents-backbone: promissory-no-work detected, forcing retry', {
-        agent: opts.agentName, workToolCalls, okWorkToolCalls,
-        kind: claimedDone && !isPromissory(final) ? 'completion-claim' : 'promissory',
+        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls,
+        kind: fakedMedia ? 'fabricated-media'
+            : claimedDone && !isPromissory(final) ? 'completion-claim'
+            : 'promissory',
         preview: final.trim().slice(0, 160),
       });
       try {
@@ -565,9 +593,10 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
             (lastFailedTool ? `The \`${lastFailedTool}\` call errored` + (lastFailure ? `: ${lastFailure.slice(0, 300)}` : '') + '. ' : '') +
             `I'm not going to report success I don't have. Tell me how you'd like to proceed.`;
         } else {
-          logger.warn('openai-agents-backbone: forced tool_choice still produced zero tool calls', { agent: opts.agentName });
-          final = `I described taking an action just now but didn't actually call the tool — that was wrong to say. ` +
-            `I don't have a real result for that yet. Tell me to try again and I'll actually invoke it this time.`;
+          logger.warn('openai-agents-backbone: forced tool_choice still produced zero tool calls', {
+            agent: opts.agentName, provider: opts.providerKey, kind: fakedMedia ? 'fabricated-media' : 'promissory',
+          });
+          final = honestFailureText(fakedMedia);
         }
       } catch (forceErr) {
         clearIdle();
@@ -577,9 +606,22 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         // generic "hit an error" text, which would misreport a timeout as a tool bug.
         if (gaveUp || idleAborted || absAborted || extAborted) return bailReportBack();
         logger.warn('openai-agents-backbone: forced tool_choice retry failed', {
-          agent: opts.agentName, message: (forceErr as Error).message,
+          agent: opts.agentName, provider: opts.providerKey, message: (forceErr as Error).message,
         });
-        final = `I described taking an action just now but hit an error actually calling the tool. Tell me to try again.`;
+        // THE HONEST-FAILURE FLOOR. Reaching here means the retry never ran, and
+        // the most likely cause on a non-hermes lane is that the provider does
+        // not implement tool_choice:'required' at all — plenty of llama.cpp and
+        // Ollama shims 400 on it. The old text ("hit an error actually calling
+        // the tool") asserted a tool error that never happened, which is itself
+        // a fabrication — exactly the sin this guard exists to stop.
+        //
+        // What is still TRUE regardless of why the retry failed: the original
+        // reply claimed something the turn did not do. So fall through to the
+        // same honest retraction rather than inventing a cause. The guard's
+        // value does not depend on the retry succeeding — on a model that
+        // honours forced tool_choice ~1 time in 6 (measured on qwen, 2026-09-30)
+        // this floor IS the feature, and the retry is the bonus.
+        final = honestFailureText(fakedMedia);
       }
     }
 
