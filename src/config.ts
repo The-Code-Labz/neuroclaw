@@ -758,6 +758,27 @@ export const config = {
       // There is NO fallback below this gate: the legacy text-tool harness was deleted
       // in Phase 4.3, so a refused model hard-fails the turn. Empty list = no litellm
       // model routes to the backbone.
+      //
+      // THIS LIST IS NO LONGER THE ONLY WAY IN (see agent/backbone-admission.ts).
+      // A model absent from here is now PROBED before being refused, so a capable
+      // local model no longer needs a hand-edited env var to work at all — which was
+      // the single largest barrier to someone installing this and pointing it at
+      // their own Ollama/llama.cpp box. The relevant switches:
+      //
+      //   BACKBONE_CAPABILITY_PROBE        default true. 'false' restores the exact
+      //                                    pre-probe behaviour (this list is the only
+      //                                    way in, and self-hosted lanes are ungated).
+      //   BACKBONE_GATE_CLOSED_PROVIDERS   default 'litellm'. Allowlist-governed; a
+      //                                    probe may only OPEN these.
+      //   BACKBONE_GATE_LOCAL_PROVIDERS    default 'ollama,localllm'. Ungated before
+      //                                    this; a probe may only CLOSE them, and only
+      //                                    on a MEASURED drift/blind verdict.
+      //   TOOL_CAPABILITY_TTL_MS           default 1h. Re-probe interval.
+      //
+      // An entry here still short-circuits the probe (operator intent wins), but a
+      // cached verdict that CONTRADICTS it is logged loudly — `bumblebee/qwen-abliterated`
+      // sits on the live allowlist while the measurement block above records it BLIND,
+      // and that is exactly how a fabricating model ships as config rather than as a bug.
       litellmNativeModels: (process.env.OPENAI_AGENTS_LITELLM_NATIVE_MODELS ?? '')
         .split(',')
         .map((s) => s.trim())

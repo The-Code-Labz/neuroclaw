@@ -56,6 +56,8 @@ import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
 import { classifyRoute } from '../system/router';
 import { resolveEquivalentApiModels, listCatalog } from '../system/model-catalog';
+import { probeToolCapability, getCachedToolCapability } from '../system/tool-capability-probe';
+import { decideAdmission, probeEnabledFromEnv } from './backbone-admission';
 import { logHive } from '../system/hive-mind';
 import { getLangfuse, createChatTrace, logToolSpan, estimateTokens } from '../system/langfuse';
 import { type BackgroundTask } from '../system/background-tasks';
@@ -419,35 +421,104 @@ async function chatStreamOpenAI(
   // harmful) whenever the provider IS enabled and the per-model gate is what
   // refused. That false remediation was being ingested by the memory extractor
   // and fed back to agents as fact.
-  let perModelGateRejection: { model: string } | null = null;
+  let perModelGateRejection: { model: string; detail?: string; cause?: string } | null = null;
   {
     const backboneResolver = resolveProviderClient(agentRecord?.provider);
     if (agentRecord && agentRecord.status === 'active' && backboneEnabled(backboneResolver.key)) {
       const backboneModel = resolveAgentModel(
         agentRecord, userMessage, backboneResolver.key, backboneResolver.defaultModel,
       );
-      // Per-model gate for `litellm` only. LiteLLM is a multi-upstream proxy and
-      // tool-call capability is a property of the MODEL, not of LiteLLM: some emit
-      // native OpenAI tool_calls (backbone-ready), others are tool-BLIND (ignore the
-      // array and FABRICATE results) or DRIFT (tool-call-shaped TEXT with a 200 and
-      // an empty tool_calls array). Only measured-native models route here.
+      // Per-model gate for `litellm` -- now generalised to capability admission.
+      // Tool-call support is a property of the MODEL, not of the endpoint: some
+      // emit native OpenAI tool_calls (backbone-ready), others are tool-BLIND
+      // (ignore the array and FABRICATE results) or DRIFT (tool-call-shaped TEXT
+      // with a 200 and an empty tool_calls array).
       //
-      // A refused model HARD-FAILS the turn -- it does NOT fall through. The legacy
-      // text-tool harness that used to catch it was deleted in Phase 4.3. Hard-fail
-      // is the SAFE outcome: routing a blind model would silently fabricate tool
-      // results. Non-litellm providers are unaffected (gate is always open).
-      const litellmGateOk = backboneResolver.key !== 'litellm'
-        || config.openaiAgents.litellmNativeModels.some((m) => backboneModel.includes(m));
-      if (!litellmGateOk) {
-        perModelGateRejection = { model: backboneModel };
-        logger.warn('openai-agents-backbone: litellm model not on the native-tools allowlist — no route available', {
-          agent: agentRecord.name,
-          model: backboneModel,
-          allowlist: config.openaiAgents.litellmNativeModels,
-          envVar: 'OPENAI_AGENTS_LITELLM_NATIVE_MODELS',
+      // A refused model still HARD-FAILS the turn -- it does NOT fall back to any
+      // text-tool harness, that was deleted in Phase 4.3. Hard-fail remains the
+      // SAFE outcome: routing a blind model would silently fabricate tool results.
+      //
+      // Two gates with OPPOSITE postures, and the asymmetry is the safety
+      // property -- see backbone-admission.ts for the full argument:
+      //   litellm (closed)        allowlist-governed; a probe may only OPEN it
+      //   ollama/localllm (open)  ungated before this; a probe may only CLOSE it
+      //                           on a MEASURED negative
+      // Ambiguity (`unknown`, cold cache, probe timeout) resolves to the
+      // pre-existing behaviour in BOTH directions, so this cannot regress a
+      // working install either way.
+      const allowlisted = config.openaiAgents.litellmNativeModels.some((m) => backboneModel.includes(m));
+      const probeEnabled = probeEnabledFromEnv();
+      let admission = decideAdmission({
+        providerKey: backboneResolver.key,
+        model:       backboneModel,
+        allowlisted,
+        probeVerdict: getCachedToolCapability(backboneResolver.key, backboneModel)?.capability ?? null,
+        probeEnabled,
+      });
+
+      if (admission.needsProbe) {
+        // This BLOCKS the turn. Measured live 2026-09-24, small local models took
+        // 23-29s warm (ceiling 90s), so the first turn on a new model pays that
+        // once per TTL. Log the START, not just the verdict: a silent 30s stall is
+        // the hardest kind of slowness to attribute after the fact.
+        logger.info('openai-agents-backbone: probing tool capability (first turn for this model)', {
+          agent: agentRecord.name, provider: backboneResolver.key, model: backboneModel,
+        });
+        // One cheap call per (provider, model) per TTL, not per turn. Probing
+        // with the agent's REAL system prompt on purpose: small local models are
+        // exactly the population whose tool reliability is most sensitive to
+        // scaffolding, so probing bare would measure conditions we never ship.
+        const probed = await probeToolCapability(
+          backboneResolver.client as never,
+          backboneResolver.key,
+          backboneModel,
+          { systemPrompt: tiers.stable },
+        );
+        admission = decideAdmission({
+          providerKey: backboneResolver.key,
+          model:       backboneModel,
+          allowlisted,
+          probeVerdict: probed.capability,
+          probeEnabled,
         });
       }
-      if (litellmGateOk) {
+
+      // An allowlist entry short-circuits the probe (operator intent wins), but
+      // a cached verdict that CONTRADICTS it must still be visible -- a stale
+      // allowlist entry for a blind model is exactly how fabricated tool
+      // results get shipped as config rather than as a bug.
+      if (admission.reason === 'allowlisted') {
+        const cached = getCachedToolCapability(backboneResolver.key, backboneModel);
+        if (cached && cached.capability !== 'native') {
+          logger.warn('openai-agents-backbone: allowlisted model contradicts its measured verdict', {
+            agent: agentRecord.name, model: backboneModel,
+            measured: cached.capability, detail: cached.detail,
+            hint: 'this model was measured NOT tool-capable but is allowlisted; it may fabricate tool results',
+          });
+        }
+      }
+
+      const gateOk = admission.admit;
+      if (!gateOk) {
+        // Preserve the ORIGINAL two-cause distinction rather than collapsing every
+        // refusal into one label. `per_model_allowlist` still means exactly what it
+        // meant before (the allowlist is what refused); probe refusals get their own
+        // cause, because the fix differs: one is "add the model / repoint the agent",
+        // the other is "this model cannot do tool calls at all".
+        const cause = admission.reason === 'not_allowlisted_noprobe'
+          ? 'per_model_allowlist'
+          : 'capability_probe';
+        perModelGateRejection = { model: backboneModel, detail: admission.detail, cause };
+        logger.warn('openai-agents-backbone: model refused by capability admission — no route available', {
+          agent: agentRecord.name,
+          model: backboneModel,
+          provider: backboneResolver.key,
+          reason: admission.reason,
+          allowlist: config.openaiAgents.litellmNativeModels,
+          probeEnabled,
+        });
+      }
+      if (gateOk) {
       const result = await runOpenAiAgentsBackbone({
         client:        backboneResolver.client,
         model:         backboneModel,
@@ -528,16 +599,24 @@ async function chatStreamOpenAI(
   // bug: the remediation text is surfaced to the user AND ingested by the memory
   // extractor, so a wrong fix becomes a stored "fact" that outvotes the right one.
   const gateReason = perModelGateRejection
-    ? 'per_model_allowlist'
+    ? (perModelGateRejection.cause ?? 'per_model_allowlist')
     : 'provider_not_enabled';
   const offendingModel = perModelGateRejection?.model ?? agentRecord?.model ?? '(unknown)';
 
+  // When capability admission refused, PREFER its own detail. It knows which of
+  // several causes applied (unlisted-and-unprobeable, measured drift, measured
+  // blind, probe unreachable) and each has a different fix. The old text
+  // asserted a single cause -- "not on OPENAI_AGENTS_LITELLM_NATIVE_MODELS" --
+  // which is now wrong for a probed refusal and for every non-litellm lane, and
+  // this string is ingested by the memory extractor, so a wrong fix becomes a
+  // stored "fact" that outvotes the right one.
   const remediation = perModelGateRejection
-    ? `model '${offendingModel}' is not on OPENAI_AGENTS_LITELLM_NATIVE_MODELS `
-      + `(current: ${config.openaiAgents.litellmNativeModels.join(', ') || '(empty)'}). `
-      + `'${resolver.key}' IS already enabled — do NOT add it to OPENAI_AGENTS_PROVIDERS, that is not the gate that refused. `
-      + `Only add a model here if it emits NATIVE OpenAI tool_calls; tool-blind models will silently fabricate tool results. `
-      + `Safer fix: point this agent at a measured-native model.`
+    ? (perModelGateRejection.detail
+        || `model '${offendingModel}' is not on OPENAI_AGENTS_LITELLM_NATIVE_MODELS `
+         + `(current: ${config.openaiAgents.litellmNativeModels.join(', ') || '(empty)'}).`)
+      + ` '${resolver.key}' IS already enabled — do NOT add it to OPENAI_AGENTS_PROVIDERS, that is not the gate that refused.`
+      + ` Only admit a model that emits NATIVE OpenAI tool_calls; a tool-blind model will silently fabricate tool results,`
+      + ` which is worse than refusing the turn. Safer fix: point this agent at a measured-native model.`
     : `provider '${resolver.key}' is not in OPENAI_AGENTS_PROVIDERS `
       + `(current: ${config.openaiAgents.providers.join(', ') || '(empty)'}).`;
 
