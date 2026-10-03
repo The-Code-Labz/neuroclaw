@@ -59,6 +59,38 @@ function nlInitials(name) {
   return (name || '?').trim().slice(0, 1).toUpperCase();
 }
 
+/*
+ * Activity classes. The point of the floor is to answer "what is it doing" at a
+ * glance, and that has three genuinely different answers — speaking, executing,
+ * reasoning — which a single accent colour collapses. Status is separate because
+ * a stuck agent must not look like a busy one.
+ */
+const NL_KIND = {
+  say:    { icon: '◗', word: 'saying',    color: '#6fd3ff' },
+  exec:   { icon: '▸', word: 'executing', color: '#8ee87a' },
+  think:  { icon: '◆', word: 'thinking',  color: '#c79bff' },
+  status: { icon: '!', word: 'blocked',   color: '#ff9a6f' },
+};
+
+function nlKind(kind) {
+  return NL_KIND[kind] || NL_KIND.exec;
+}
+
+/*
+ * Liveness reads `lastSeenSec`, never `ageSec`.
+ *
+ * The headline can be PROMOTED past an outcome echo — an ssh_invocation fires
+ * 1-22s after its ssh_run and carries no command, so the bubble shows the
+ * command instead. That makes the headline's own age older than the agent's
+ * true last activity, and using it here would show a busy SSH agent as idle.
+ * lastSeenSec tracks the newest event of any kind. Older payloads lack the
+ * field, so fall back rather than reading every agent as idle.
+ */
+function nlLiveSec(act) {
+  if (!act) return null;
+  return act.lastSeenSec ?? act.ageSec ?? null;
+}
+
 /** Stable per-agent accent so a face stays findable across renders. */
 function nlAccent(id) {
   const PAL = ['#00f5d4', '#00b7ff', '#8b5cf6', '#ffb86b', '#ff5f7e', '#69f0ae', '#f5d76e', '#b388ff'];
@@ -99,12 +131,16 @@ const NLPortrait = ({ agent, size, active, accent }) => {
 
 const NLDesk = ({ agent, act, size, selected, onSelect }) => {
   const accent = nlAccent(agent.id);
-  const active = !!act && act.ageSec <= NL_ACTIVE_SEC;
+  const liveSec = nlLiveSec(act);
+  const active = liveSec != null && liveSec <= NL_ACTIVE_SEC;
+  const kind = act ? nlKind(act.kind) : null;
 
   return (
     <div
       onClick={() => onSelect(agent.id)}
-      title={act ? `${act.label}${act.detail ? ` — ${act.detail}` : ''}` : `${agent.name} — idle`}
+      title={act
+        ? `${agent.name} — ${kind.word}: ${act.label}${act.detail ? ` — ${act.detail}` : ''}`
+        : `${agent.name} — idle`}
       style={{
         display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6,
         padding: '10px 6px 8px', borderRadius: 10, cursor: 'pointer',
@@ -115,10 +151,12 @@ const NLDesk = ({ agent, act, size, selected, onSelect }) => {
     >
       <div style={{ position: 'relative' }}>
         <NLPortrait agent={agent} size={size} active={active} accent={accent} />
+        {/* Dot colour is the activity CLASS, not the agent accent: the thing
+            you want to read across a floor of 80 faces is what they are doing. */}
         {active && (
-          <span style={{
+          <span title={kind.word} style={{
             position: 'absolute', right: 1, bottom: 1, width: 10, height: 10,
-            borderRadius: '50%', background: accent, border: '2px solid var(--bg)',
+            borderRadius: '50%', background: kind.color, border: '2px solid var(--bg)',
           }} />
         )}
       </div>
@@ -133,9 +171,9 @@ const NLDesk = ({ agent, act, size, selected, onSelect }) => {
       {act ? (
         <div style={{ maxWidth: size + 46, textAlign: 'center' }}>
           <div className="mono" style={{
-            fontSize: 9, color: accent,
+            fontSize: 9, color: kind.color,
             overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-          }}>{act.label}</div>
+          }}>{kind.icon} {act.label}</div>
           {act.detail && (
             <div className="mono" style={{
               fontSize: 8, color: 'var(--muted)', lineHeight: 1.3, marginTop: 1,
@@ -230,7 +268,9 @@ const NLDetail = ({ agent, act, onClose }) => {
         </div>
         {act ? (
           <div style={{ fontSize: 10, lineHeight: 1.5 }}>
-            <div className="mono" style={{ color: accent }}>{act.label}</div>
+            <div className="mono" style={{ color: nlKind(act.kind).color }}>
+              {nlKind(act.kind).icon} {nlKind(act.kind).word} · {act.label}
+            </div>
             {act.detail && (
               <div className="mono" style={{ color: 'var(--fg)', opacity: 0.85, wordBreak: 'break-word', marginTop: 3 }}>
                 {act.detail}
@@ -244,6 +284,42 @@ const NLDetail = ({ agent, act, onClose }) => {
           </div>
         )}
       </div>
+
+      {/* The stream. The headline answers "what now"; this answers "what has it
+          been doing" — the sequence of thinking, speaking and executing that a
+          single bubble cannot show. Older payloads have no `recent`, so this
+          section simply does not render rather than erroring. */}
+      {act?.recent?.length > 1 && (
+        <div>
+          <div style={{ fontSize: 9, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--muted)', marginBottom: 4 }}>
+            Recent stream
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            {act.recent.map((e, i) => {
+              const k = nlKind(e.kind);
+              return (
+                <div key={`${e.at}-${i}`} style={{
+                  display: 'flex', gap: 6, fontSize: 10, lineHeight: 1.45,
+                  paddingLeft: 7, borderLeft: `2px solid ${k.color}`,
+                }}>
+                  <span className="mono" style={{ color: k.color, flexShrink: 0 }}>{k.icon}</span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <span className="mono" style={{ color: k.color }}>{e.label}</span>
+                    {e.detail && (
+                      <span className="mono" style={{ color: 'var(--fg)', opacity: 0.8, wordBreak: 'break-word' }}>
+                        {' '}— {e.detail}
+                      </span>
+                    )}
+                  </div>
+                  <span className="mono" style={{ color: 'var(--muted)', opacity: 0.7, flexShrink: 0 }}>
+                    {nlAgo(e.ageSec)}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {agent.caps?.length > 0 && (
         <div>
@@ -323,11 +399,13 @@ const NeuroLab = () => {
       if (needle && !a.name?.toLowerCase().includes(needle)) continue;
       if (inPair.has(a.id)) continue;                 // rendered in Conversations
       const act = activity[a.id];
-      if (act && act.ageSec <= NL_ACTIVE_SEC) w.push(a);
+      const live = nlLiveSec(act);
+      if (live != null && live <= NL_ACTIVE_SEC) w.push(a);
       else if (!activeOnly) i.push(a);
     }
     // Most recently active first, so the busiest agent is always top-left.
-    const byAge = (x, y) => (activity[x.id]?.ageSec ?? 1e9) - (activity[y.id]?.ageSec ?? 1e9);
+    // Sorted on liveness, not the headline age, for the same reason the dot is.
+    const byAge = (x, y) => (nlLiveSec(activity[x.id]) ?? 1e9) - (nlLiveSec(activity[y.id]) ?? 1e9);
     w.sort(byAge);
     i.sort(byAge);
     return { working: w, idle: i };
@@ -370,6 +448,17 @@ const NeuroLab = () => {
           <span className="mono" style={{ fontSize: 9, color: 'var(--muted)' }}>
             {working.length} working · {pairs.length} talking · {AGENTS.length} total
           </span>
+        </div>
+
+        {/* Legend. The class colours carry the meaning now, so leaving them
+            unlabelled would make them decoration — which is the exact failure
+            the fake thought bubbles were. */}
+        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 10 }}>
+          {Object.entries(NL_KIND).map(([k, v]) => (
+            <span key={k} className="mono" style={{ fontSize: 9, color: v.color }}>
+              {v.icon} {v.word}
+            </span>
+          ))}
         </div>
 
         {err && (
