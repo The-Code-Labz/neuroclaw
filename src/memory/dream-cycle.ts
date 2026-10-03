@@ -272,8 +272,25 @@ Respond with ONLY the JSON. No prose, no code fences.`;
 const TRANSCRIPT_BUDGET_CHARS = 64000;
 /** Output ceiling for one session analysis. Named so the truncation log can
  *  report the budget alongside the tokens actually spent — a truncation is only
- *  meaningful relative to the cap it hit. */
-const ANALYSIS_MAX_TOKENS = 4000;
+ *  meaningful relative to the cap it hit.
+ *
+ *  RAISED 4000 -> 8000 on 2026-10-03. This caller rides MiniMax-M3, a REASONING
+ *  model that draws thinking tokens from this same budget. At 4000 the first 48h
+ *  on MiniMax lost 2 of 65 analyses outright — worst case `reasoningTokens 4000 /
+ *  maxTokens 4000, rawLength 0`, i.e. thinking consumed 100% of the budget and the
+ *  body was never emitted. A `length` finish on a reasoning model is therefore not
+ *  the salvageable truncation it was on gemini-flash-lite.
+ *
+ *  Sized from measurement, not a guess: at an 11.4k-token transcript the model spent
+ *  1108 reasoning + 2152 content = 3260, while the 16.2k-token failure needed >4000
+ *  for reasoning ALONE. 8000 covers both with headroom.
+ *
+ *  Deliberately NOT fixed with `suppressReasoning` (the extractor's fix): suppressing
+ *  thinking measurably cuts analytical YIELD — 11 findings -> 8 on the same 11.4k
+ *  transcript. For a caller whose entire job is to find as much as it can, trading
+ *  findings for budget safety is the wrong trade. Volume makes this cheap: ~33 calls
+ *  a day on a flat-fee subscription. */
+const ANALYSIS_MAX_TOKENS = 8000;
 
 function renderMessage(m: MessageRow): string {
   return `[${m.role}${m.agent_id ? ' · ' + m.agent_id.slice(0, 8) : ''}] ${m.content}`;
@@ -738,8 +755,13 @@ Respond with ONLY the JSON. No prose, no code fences.`;
 /** Output ceiling for plan generation. Deliberately NOT shared with
  *  ANALYSIS_MAX_TOKENS: the two calls request different budgets, and reporting
  *  a borrowed constant is how a 3000-token overrun gets diagnosed as a
- *  4000-token one. */
-const PLAN_MAX_TOKENS = 3000;
+ *  4000-token one.
+ *
+ *  RAISED 3000 -> 6000 on 2026-10-03, same cause as ANALYSIS_MAX_TOKENS. Observed
+ *  `reasoningTokens 2374 / maxTokens 3000` — 79% of the budget on thinking, and the
+ *  plan survived only because the recovery path salvaged a truncated body. One call
+ *  per night, so the headroom costs nothing. */
+const PLAN_MAX_TOKENS = 6000;
 
 interface PlanOut {
   title:         string;

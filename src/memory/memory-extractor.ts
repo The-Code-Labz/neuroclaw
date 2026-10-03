@@ -346,6 +346,21 @@ export function classifyTruncation(meta: Record<string, unknown>): string {
  *   stopped_early   17x   completionTokens 620..2704, rt=0    -> model completed.
  *   budget_*        11x   only ever in the RECOVERED bucket   -> raise the cap.
  *
+ * SUPERSEDED IN PART, 2026-10-03. That `budget_* only ever RECOVERED` observation was
+ * measured while this caller ran on gemini-2.5-flash-lite, which does not reason — so a
+ * `length` finish always meant real content had been truncated, and a partial body was
+ * always there to salvage. It is NOT true of the MiniMax-M3 lane this caller moved onto
+ * 2026-09-30: thinking draws from the same budget, so it can consume 100% of it and
+ * leave `rawLength 0`. First 48h on MiniMax: 5 budget-class UNRECOVERABLE extractions
+ * (of 395) and 2 unparseable dream analyses (of 65).
+ *
+ * Still deliberately NOT added to TRANSIENT_CAUSES. The cause is now addressed at the
+ * REQUEST, not the retry: this caller passes `suppressReasoning` (reasoning_tokens 0
+ * measured), and dream raised its cap. Retrying a reasoning overrun at the same budget
+ * would mostly reproduce it, turning one lost memory into three paid calls and one lost
+ * memory — the precise failure this set was written to avoid. Revisit only if the
+ * unrecoverable rate stays non-zero AFTER those two changes have run a full day.
+ *
  * This deliberately EXCLUDES `stopped_early`, contradicting the doc comment
  * above it, which reasoned from "finish=stop + LOW completionTokens -> aborted
  * stream". That precondition does not hold in production: every observed
@@ -462,7 +477,8 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user',   content: userPrompt },
           ],
-        }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true });
+        }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true,
+           suppressReasoning: true });
         raw = resp.choices[0]?.message?.content ?? '';
         respMeta = { transport: 'minimax-fallback', ...describeCompletion(resp) };
       } catch (fbErr) {
@@ -481,7 +497,8 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
           { role: 'system', content: SYSTEM_PROMPT },
           { role: 'user',   content: userPrompt },
         ],
-      }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true });
+      }, { label: 'memory-extractor', preferMinimax: true, fallbackToGemini: true,
+           suppressReasoning: true });
       raw = resp.choices[0]?.message?.content ?? '';
       // `transport` names the LANE requested, not the provider that answered —
       // `servedModel` (from describeCompletion) carries that. A row reading

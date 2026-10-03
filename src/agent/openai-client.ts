@@ -135,6 +135,48 @@ export interface BgChatOpts {
    * that were never asked about; do not widen it without measuring those first.
    */
   fallbackToGemini?: boolean;
+  /**
+   * `preferMinimax` ONLY: ask MiniMax-M3 to emit NO reasoning phase.
+   *
+   * WHY THIS EXISTS. MiniMax-M3 is a reasoning model, and its thinking tokens are
+   * drawn from the SAME `max_tokens` budget as the answer. When thinking exhausts
+   * that budget the provider returns `finish_reason: 'length'` with an EMPTY body —
+   * a silent total loss, not an error. Measured in production over 2026-10-01..03,
+   * the first 48h after the memory callers moved onto MiniMax:
+   *
+   *   memory_extractor.truncated.unrecoverable   5x  (of 395 calls, 1.3%)
+   *   dream_cycle.analysis.unparseable           2x  (of  65 calls, 3.1%)
+   *   worst observed: reasoningTokens 4000 / maxTokens 4000, rawLength 0.
+   *
+   * This failure class did not exist on the previous provider: gemini-2.5-flash-lite
+   * does not reason, so a `length` finish always meant real content was truncated and
+   * was therefore salvageable. Swapping in a reasoning model underneath a budget sized
+   * for a non-reasoning one is what introduced it.
+   *
+   * WHY `'none'` AND NOT `'low'`. Measured directly against api.minimax.io on
+   * 2026-10-03, identical prompt at max_tokens 300:
+   *
+   *   control                     reasoningTokens 111  -> <think> emitted
+   *   reasoning_effort: 'low'     reasoningTokens 156  -> <think> emitted (WORSE)
+   *   reasoning_effort: 'minimal' reasoningTokens 108  -> <think> emitted
+   *   chat_template_kwargs        reasoningTokens  42  -> <think> emitted
+   *   reasoning_effort: 'none'    reasoningTokens   0  -> clean JSON, no think block
+   *   thinking: {type:'disabled'} reasoningTokens   0  -> but fields came back EMPTY
+   *
+   * Only `'none'` suppresses it. `thinking:{type:'disabled'}` also zeroes reasoning but
+   * silently degraded the answer to `{"memorable":false,"type":"","title":""}`, which is
+   * worse than the bug — a plausible-shaped empty result that no parser would reject.
+   *
+   * OPT-IN, per caller. Suppressing reasoning is NOT free: on a multi-finding extraction
+   * it measurably lowers YIELD (11 findings -> 8 on an 11.4k-token transcript), so it is
+   * right for single-verdict callers and wrong for analytical ones. Nine callers share
+   * this lane; do not widen this without measuring each.
+   *
+   * NO-OP on the gemini fallback lane, deliberately — flash-lite has no reasoning phase
+   * to suppress, and forwarding a provider-specific knob to a provider that does not
+   * implement it is how a silently-ignored parameter gets mistaken for a working one.
+   */
+  suppressReasoning?: boolean;
   /** Optional label for logging. */
   label?: string;
 }
@@ -171,7 +213,8 @@ export async function bgChatCompletion(
 
     try {
       return finishBgResponse(await withHealthReport('minimax', () =>
-        getSubAgentMinimaxClient().chat.completions.create({ ...args, model, stream: false })), opts, 'minimax', model);
+        getSubAgentMinimaxClient().chat.completions.create(
+          minimaxCreateParams(args, model, opts))), opts, 'minimax', model);
     } catch (err) {
       if (!shouldFallbackAfterMinimaxError(opts, err)) throw err;
       logger.warn('bg: minimax call failed — falling back to gemini lane', {
@@ -184,6 +227,33 @@ export async function bgChatCompletion(
   const model = opts.voidaiModel || config.background.voidaiModel;
   return finishBgResponse(await withHealthReport('voidai', () =>
     getVoidaiBgClient().chat.completions.create({ ...args, model, stream: false })), opts, 'voidai', model);
+}
+
+/**
+ * Build the MiniMax create params, injecting the reasoning suppressor when asked.
+ *
+ * Exported so the wire shape is TESTABLE. The whole point of this function is WHICH
+ * key reaches the provider, and a behavioural test cannot see that: an unrecognised
+ * parameter is silently dropped by most OpenAI-compatible endpoints, so a request
+ * carrying a typo'd or wrongly-nested knob returns a perfectly normal completion.
+ * That exact shape already bit us once — `chat_template_kwargs` looked applied in a
+ * local probe and was being stripped by the LiteLLM proxy before it reached the model.
+ *
+ * The cast is deliberate and contained. The OpenAI SDK types `reasoning_effort` as
+ * `'low' | 'medium' | 'high' | null` — `'none'` is a MiniMax extension that the union
+ * does not admit, and the measured alternatives inside that union do not suppress
+ * thinking (see BgChatOpts.suppressReasoning). Casting here keeps `args` strictly typed
+ * for all nine callers rather than loosening the signature for one provider's quirk.
+ */
+export function minimaxCreateParams(
+  args: OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+  model: string,
+  opts: BgChatOpts,
+): OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming {
+  const base = { ...args, model, stream: false as const };
+  if (!opts.suppressReasoning) return base;
+  return { ...base, reasoning_effort: 'none' } as unknown as
+    OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming;
 }
 
 /**
