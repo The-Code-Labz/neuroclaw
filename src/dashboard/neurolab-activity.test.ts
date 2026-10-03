@@ -36,10 +36,23 @@ test('falls back to the first string arg when no preferred key is present', () =
   assert.equal(r.detail, 'something useful');
 });
 
-test('summary with no arguments yields a label and no detail', () => {
+/*
+ * BEHAVIOUR CHANGED DELIBERATELY. This previously asserted that a prose summary
+ * became the LABEL with a null detail. That renders badly: the bubble draws the
+ * label on one line with `white-space: nowrap`, so a sentence was truncated with
+ * no wrap while the two-line clamp below it sat empty. Prose now goes to
+ * `detail`, and the label is a short human verb.
+ */
+test('a prose summary goes to detail, with a human verb as the label', () => {
   const r = formatSummary('ssh_invocation', 'ssh success — netbird');
-  assert.equal(r.label, 'ssh success — netbird');
-  assert.equal(r.detail, null);
+  assert.equal(r.label, 'ssh result', 'raw action names are not readable headlines');
+  assert.equal(r.detail, 'ssh success — netbird');
+});
+
+test('an unmapped action still produces a legible label rather than a blank', () => {
+  const r = formatSummary('some_brand_new_action', 'it did a thing');
+  assert.equal(r.label, 'some_brand_new_action');
+  assert.equal(r.detail, 'it did a thing');
 });
 
 test('empty summary degrades to the raw action', () => {
@@ -124,6 +137,43 @@ test('the frontend reads the activity endpoint, not the probe-dominated hive fee
   // what produced the all-agents-to-Command stampede.
   assert.ok(!/NC_API\.get\(['"`]\/api\/hive/.test(page),
     'must not poll /api/hive — it is 71% unattributed probe noise');
+});
+
+test('liveness is never computed from the headline age', () => {
+  // The headline may be PROMOTED past an outcome echo, which makes its own
+  // ageSec older than the agent's true last activity. `act.ageSec <= ACTIVE`
+  // would therefore read a busy SSH agent as idle. Liveness must go through
+  // nlLiveSec, which prefers lastSeenSec.
+  const code = readCode('src/dashboard/v2/src/page-neurolab.jsx');
+  assert.ok(!/\.ageSec\s*<=\s*NL_ACTIVE_SEC/.test(code),
+    'liveness must use nlLiveSec(act), not act.ageSec — see ECHO_ACTIONS in neurolab-activity.ts');
+  assert.match(code, /lastSeenSec/, 'the page must consume lastSeenSec');
+});
+
+test('the backend exposes liveness separately from the headline', () => {
+  const code = readCode('src/dashboard/neurolab-activity.ts');
+  assert.match(code, /lastSeenSec/, 'promoting past an echo requires a separate liveness field');
+});
+
+test('the frontend distinguishes saying from executing from thinking', () => {
+  const code = readCode('src/dashboard/v2/src/page-neurolab.jsx');
+  assert.match(code, /NL_KIND/, 'activity classes must be rendered, not collapsed to one accent');
+  for (const kind of ['say', 'exec', 'think', 'status']) {
+    assert.ok(new RegExp(`\\b${kind}\\s*:`).test(code), `NL_KIND must cover '${kind}'`);
+  }
+  assert.match(code, /act\?\.recent|act\.recent/, 'the detail panel must render the recent stream');
+});
+
+test('memory pipeline postludes are suppressed, not merely deprioritised', () => {
+  // The stuck-on-memory bug: these fire AFTER the work they describe, so any
+  // "latest event" query that does not suppress them returns bookkeeping.
+  const code = readCode('src/dashboard/neurolab-activity.ts');
+  for (const action of ['archivist_extracted', 'memory_extracted', 'memory_skipped', 'memory_graph_attached']) {
+    assert.ok(code.includes(`'${action}'`), `${action} must be denylisted as bookkeeping`);
+  }
+  // And the suppression must not be a SQL MAX() that picks before filtering.
+  assert.ok(!/MAX\(created_at\)/.test(code),
+    'picking the latest row in SQL happens BEFORE suppression and always returns a postlude');
 });
 
 test('the backend route for the activity endpoint exists', () => {
