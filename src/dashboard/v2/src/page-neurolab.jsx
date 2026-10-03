@@ -91,6 +91,66 @@ function nlLiveSec(act) {
   return act.lastSeenSec ?? act.ageSec ?? null;
 }
 
+/*
+ * Is this agent working? Read the SERVER'S answer; do not re-derive one.
+ *
+ * Event recency alone was the whole bug, and it fails in both directions:
+ *   - FALSE IDLE: an agent inside a long bash/ssh/render call logs nothing for
+ *     minutes, crosses NL_ACTIVE_SEC and drops to Idle while genuinely
+ *     working. That is the "stuck / does not move to where it needs to be"
+ *     symptom.
+ *   - FALSE BUSY: an agent that finished four minutes ago still renders as
+ *     Working, with its last action presented as current.
+ *
+ * The endpoint resolves it against runs.status — an authoritative, reaped fact
+ * (heartbeat per tick, startStaleRunSweeper flips silent runs to 'dropped') —
+ * UNIONed with event recency, because 86% of some agents' events carry no
+ * run_id and run-only liveness would peg those agents idle forever.
+ * Re-deriving it here would reintroduce exactly the drift the server field
+ * exists to remove.
+ *
+ * Falls back to recency only when the field is absent, so an older payload
+ * degrades to the previous behaviour instead of reading everyone as idle.
+ */
+function nlWorking(act, activeSec = NL_ACTIVE_SEC) {
+  if (!act) return false;
+  if (typeof act.working === 'boolean') return act.working;
+  const live = nlLiveSec(act);
+  return live != null && live <= activeSec;
+}
+
+/** Count of live concurrent runs. 0 when the payload predates lanes. */
+function nlLiveRuns(act) {
+  return act?.liveRunCount ?? 0;
+}
+
+/**
+ * Concurrent lanes for an agent, live-first (the server sorts them).
+ *
+ * An agent is not doing one thing at a time: measured over 7 days Oracle peaks
+ * at 10 simultaneous runs across 6 sessions. Synthesises a single lane from the
+ * headline when the payload predates this field, so an old server degrades to
+ * one lane rather than rendering nothing.
+ */
+function nlLanes(act) {
+  if (!act) return [];
+  if (Array.isArray(act.lanes) && act.lanes.length) return act.lanes;
+  if (!act.action) return [];
+  return [{
+    runId: act.runId ?? null, origin: null, sessionId: null, status: null,
+    live: false, ageSec: null, headline: act, recent: act.recent || [],
+  }];
+}
+
+/** Which conversation a lane belongs to, in a few readable characters. */
+function nlLaneName(lane) {
+  const origin = lane.origin || 'unscoped';
+  const tag = lane.sessionId ? lane.sessionId.slice(0, 6)
+    : lane.runId ? lane.runId.slice(0, 6)
+    : 'no run id';
+  return `${origin} · ${tag}`;
+}
+
 /** Stable per-agent accent so a face stays findable across renders. */
 function nlAccent(id) {
   const PAL = ['#00f5d4', '#00b7ff', '#8b5cf6', '#ffb86b', '#ff5f7e', '#69f0ae', '#f5d76e', '#b388ff'];
@@ -129,17 +189,23 @@ const NLPortrait = ({ agent, size, active, accent }) => {
 
 // ── desk ───────────────────────────────────────────────────────────────────
 
-const NLDesk = ({ agent, act, size, selected, onSelect }) => {
+const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
   const accent = nlAccent(agent.id);
-  const liveSec = nlLiveSec(act);
-  const active = liveSec != null && liveSec <= NL_ACTIVE_SEC;
+  const active = nlWorking(act, activeSec);
   const kind = act ? nlKind(act.kind) : null;
+  const liveRuns = nlLiveRuns(act);
+  // A finished action must not masquerade as a current one. The server flags it
+  // because an unlabelled stale bubble frozen mid-action is precisely what
+  // "stuck" looks like to a human reading the floor.
+  const stale = !!act?.stale;
 
   return (
     <div
       onClick={() => onSelect(agent.id)}
       title={act
-        ? `${agent.name} — ${kind.word}: ${act.label}${act.detail ? ` — ${act.detail}` : ''}`
+        ? `${agent.name} — ${stale ? 'last did' : kind.word}: ${act.label}` +
+          `${act.detail ? ` — ${act.detail}` : ''}` +
+          `${liveRuns > 1 ? `\n${liveRuns} runs in parallel` : ''}`
         : `${agent.name} — idle`}
       style={{
         display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6,
@@ -159,6 +225,17 @@ const NLDesk = ({ agent, act, size, selected, onSelect }) => {
             borderRadius: '50%', background: kind.color, border: '2px solid var(--bg)',
           }} />
         )}
+        {/* Parallel-run count. An agent running N conversations at once used to
+            render as one indistinguishable desk; the badge is the only thing on
+            the floor that says there is more here than one line of work. */}
+        {liveRuns > 1 && (
+          <span title={`${liveRuns} runs in parallel`} style={{
+            position: 'absolute', left: 1, top: 1, minWidth: 14, height: 14,
+            padding: '0 3px', borderRadius: 7, background: 'var(--bg)',
+            border: `1px solid ${accent}`, color: accent,
+            fontSize: 9, lineHeight: '13px', textAlign: 'center', fontWeight: 600,
+          }}>{liveRuns}</span>
+        )}
       </div>
 
       <div style={{
@@ -169,11 +246,11 @@ const NLDesk = ({ agent, act, size, selected, onSelect }) => {
 
       {/* The thought. Real activity or nothing — never filler. */}
       {act ? (
-        <div style={{ maxWidth: size + 46, textAlign: 'center' }}>
+        <div style={{ maxWidth: size + 46, textAlign: 'center', opacity: stale ? 0.55 : 1 }}>
           <div className="mono" style={{
-            fontSize: 9, color: kind.color,
+            fontSize: 9, color: stale ? 'var(--muted)' : kind.color,
             overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-          }}>{kind.icon} {act.label}</div>
+          }}>{stale ? '✓' : kind.icon} {act.label}</div>
           {act.detail && (
             <div className="mono" style={{
               fontSize: 8, color: 'var(--muted)', lineHeight: 1.3, marginTop: 1,
@@ -182,7 +259,7 @@ const NLDesk = ({ agent, act, size, selected, onSelect }) => {
             }}>{act.detail}</div>
           )}
           <div style={{ fontSize: 8, color: 'var(--muted)', opacity: 0.7, marginTop: 1 }}>
-            {nlAgo(act.ageSec)} ago
+            {stale ? `last · ${nlAgo(act.ageSec)} ago` : `${nlAgo(act.ageSec)} ago`}
           </div>
         </div>
       ) : (
@@ -194,7 +271,7 @@ const NLDesk = ({ agent, act, size, selected, onSelect }) => {
 
 // ── shared space: two agents with evidence they are actually together ──────
 
-const NLPairCell = ({ pair, byId, activity, size, selectedId, onSelect }) => {
+const NLPairCell = ({ pair, byId, activity, size, selectedId, onSelect, activeSec }) => {
   const from = byId[pair.fromId];
   const to = byId[pair.toId];
   if (!from || !to) return null;
@@ -207,13 +284,13 @@ const NLPairCell = ({ pair, byId, activity, size, selectedId, onSelect }) => {
       background: `linear-gradient(135deg, ${accent}10, transparent)`,
     }}>
       <NLDesk agent={from} act={activity[from.id]} size={size}
-        selected={from.id === selectedId} onSelect={onSelect} />
+        selected={from.id === selectedId} onSelect={onSelect} activeSec={activeSec} />
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, flexShrink: 0 }}>
         <span style={{ color: accent, fontSize: 13 }}>→</span>
         <span className="mono" style={{ fontSize: 8, color: 'var(--muted)' }}>{pair.status}</span>
       </div>
       <NLDesk agent={to} act={activity[to.id]} size={size}
-        selected={to.id === selectedId} onSelect={onSelect} />
+        selected={to.id === selectedId} onSelect={onSelect} activeSec={activeSec} />
     </div>
   );
 };
@@ -242,7 +319,7 @@ const NLSection = ({ title, count, hint, children, min }) => (
 
 // ── detail panel ───────────────────────────────────────────────────────────
 
-const NLDetail = ({ agent, act, onClose }) => {
+const NLDetail = ({ agent, act, onClose, activeSec }) => {
   if (!agent) {
     return (
       <div style={{ padding: 14, fontSize: 11, color: 'var(--muted)' }}>
@@ -251,75 +328,106 @@ const NLDetail = ({ agent, act, onClose }) => {
     );
   }
   const accent = nlAccent(agent.id);
+  const lanes = nlLanes(act);
+  const liveRuns = nlLiveRuns(act);
   return (
     <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-        <NLPortrait agent={agent} size={48} active={!!act} accent={accent} />
+        <NLPortrait agent={agent} size={48} active={nlWorking(act, activeSec)} accent={accent} />
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{ fontSize: 13, color: accent, overflow: 'hidden', textOverflow: 'ellipsis' }}>{agent.name}</div>
           <div className="mono" style={{ fontSize: 9, color: 'var(--muted)' }}>{agent.role} · {agent.model}</div>
+          {liveRuns > 1 && (
+            <div className="mono" style={{ fontSize: 9, color: accent, marginTop: 2 }}>
+              {liveRuns} runs in parallel
+            </div>
+          )}
         </div>
         <button className="btn" style={{ fontSize: 10, padding: '2px 7px' }} onClick={onClose}>✕</button>
       </div>
 
-      <div>
-        <div style={{ fontSize: 9, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--muted)', marginBottom: 4 }}>
-          Current activity
+      {/* One block PER LANE. The previous panel showed a single "current
+          activity" plus one merged stream, so an agent running N conversations
+          at once rendered as one agent doing a baffling interleaved sequence.
+          Each lane is a separate line of work with its own headline and its
+          own stream — which is what makes the parallelism readable instead of
+          merely present in the data. */}
+      {lanes.length === 0 ? (
+        <div style={{ fontSize: 10, color: 'var(--muted)' }}>
+          No attributed activity in the window. Idle, or working through a path that does not log to the hive.
         </div>
-        {act ? (
-          <div style={{ fontSize: 10, lineHeight: 1.5 }}>
-            <div className="mono" style={{ color: nlKind(act.kind).color }}>
-              {nlKind(act.kind).icon} {nlKind(act.kind).word} · {act.label}
+      ) : lanes.map((lane, li) => {
+        const head = lane.headline;
+        const k = head ? nlKind(head.kind) : null;
+        return (
+          <div key={lane.runId || `unscoped-${li}`} style={{
+            borderLeft: `2px solid ${lane.live ? accent : 'var(--border)'}`,
+            paddingLeft: 8, opacity: lane.live ? 1 : 0.72,
+          }}>
+            <div style={{
+              display: 'flex', alignItems: 'baseline', gap: 6, marginBottom: 4,
+              fontSize: 9, textTransform: 'uppercase', letterSpacing: 0.6,
+              color: lane.live ? accent : 'var(--muted)',
+            }}>
+              <span>{lanes.length > 1 ? `Lane ${li + 1}` : 'Current activity'}</span>
+              <span className="mono" style={{ textTransform: 'none', letterSpacing: 0, color: 'var(--muted)' }}>
+                {nlLaneName(lane)}
+                {lane.status ? ` · ${lane.status}` : ''}
+                {lane.ageSec != null ? ` · ${nlAgo(lane.ageSec)} in` : ''}
+              </span>
             </div>
-            {act.detail && (
-              <div className="mono" style={{ color: 'var(--fg)', opacity: 0.85, wordBreak: 'break-word', marginTop: 3 }}>
-                {act.detail}
+
+            {head ? (
+              <div style={{ fontSize: 10, lineHeight: 1.5 }}>
+                <div className="mono" style={{ color: k.color }}>
+                  {k.icon} {k.word} · {head.label}
+                </div>
+                {head.detail && (
+                  <div className="mono" style={{ color: 'var(--fg)', opacity: 0.85, wordBreak: 'break-word', marginTop: 3 }}>
+                    {head.detail}
+                  </div>
+                )}
+                <div style={{ color: 'var(--muted)', marginTop: 4 }}>
+                  {head.action} · {nlAgo(head.ageSec)} ago
+                </div>
+              </div>
+            ) : (
+              /* A live run seconds old has no hive rows yet. Saying so is
+                 honest; inventing a bubble is what the old fake thoughts did. */
+              <div style={{ fontSize: 10, color: 'var(--muted)' }}>
+                Run is live and has not logged a step yet.
               </div>
             )}
-            <div style={{ color: 'var(--muted)', marginTop: 4 }}>{act.action} · {nlAgo(act.ageSec)} ago</div>
-          </div>
-        ) : (
-          <div style={{ fontSize: 10, color: 'var(--muted)' }}>
-            No attributed activity in the window. Idle, or working through a path that does not log to the hive.
-          </div>
-        )}
-      </div>
 
-      {/* The stream. The headline answers "what now"; this answers "what has it
-          been doing" — the sequence of thinking, speaking and executing that a
-          single bubble cannot show. Older payloads have no `recent`, so this
-          section simply does not render rather than erroring. */}
-      {act?.recent?.length > 1 && (
-        <div>
-          <div style={{ fontSize: 9, textTransform: 'uppercase', letterSpacing: 0.6, color: 'var(--muted)', marginBottom: 4 }}>
-            Recent stream
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-            {act.recent.map((e, i) => {
-              const k = nlKind(e.kind);
-              return (
-                <div key={`${e.at}-${i}`} style={{
-                  display: 'flex', gap: 6, fontSize: 10, lineHeight: 1.45,
-                  paddingLeft: 7, borderLeft: `2px solid ${k.color}`,
-                }}>
-                  <span className="mono" style={{ color: k.color, flexShrink: 0 }}>{k.icon}</span>
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <span className="mono" style={{ color: k.color }}>{e.label}</span>
-                    {e.detail && (
-                      <span className="mono" style={{ color: 'var(--fg)', opacity: 0.8, wordBreak: 'break-word' }}>
-                        {' '}— {e.detail}
+            {lane.recent?.length > 1 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 5, marginTop: 6 }}>
+                {lane.recent.map((e, i) => {
+                  const ek = nlKind(e.kind);
+                  return (
+                    <div key={`${e.at}-${i}`} style={{
+                      display: 'flex', gap: 6, fontSize: 10, lineHeight: 1.45,
+                      paddingLeft: 7, borderLeft: `2px solid ${ek.color}`,
+                    }}>
+                      <span className="mono" style={{ color: ek.color, flexShrink: 0 }}>{ek.icon}</span>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <span className="mono" style={{ color: ek.color }}>{e.label}</span>
+                        {e.detail && (
+                          <span className="mono" style={{ color: 'var(--fg)', opacity: 0.8, wordBreak: 'break-word' }}>
+                            {' '}— {e.detail}
+                          </span>
+                        )}
+                      </div>
+                      <span className="mono" style={{ color: 'var(--muted)', opacity: 0.7, flexShrink: 0 }}>
+                        {nlAgo(e.ageSec)}
                       </span>
-                    )}
-                  </div>
-                  <span className="mono" style={{ color: 'var(--muted)', opacity: 0.7, flexShrink: 0 }}>
-                    {nlAgo(e.ageSec)}
-                  </span>
-                </div>
-              );
-            })}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        );
+      })}
 
       {agent.caps?.length > 0 && (
         <div>
@@ -371,6 +479,9 @@ const NeuroLab = () => {
 
   const size = NL_ZOOM[zoom];
   const activity = data.activity || {};
+  // Served by the endpoint so the client cannot drift from the threshold the
+  // server actually used for `working`. Falls back for older payloads.
+  const activeSec = data.activeSec ?? NL_ACTIVE_SEC;
   const byId = React.useMemo(() => Object.fromEntries(AGENTS.map(a => [a.id, a])), [AGENTS]);
 
   // Only pairs where BOTH agents are on the roster — a message from a deleted
@@ -398,18 +509,24 @@ const NeuroLab = () => {
     for (const a of AGENTS) {
       if (needle && !a.name?.toLowerCase().includes(needle)) continue;
       if (inPair.has(a.id)) continue;                 // rendered in Conversations
-      const act = activity[a.id];
-      const live = nlLiveSec(act);
-      if (live != null && live <= NL_ACTIVE_SEC) w.push(a);
+      // Placement reads the server's `working` fact, not event recency. An
+      // agent inside a long silent tool call is working and must stay in the
+      // Working section; one that finished minutes ago must leave it. Deciding
+      // here from ageSec is what made agents stick in the wrong place.
+      if (nlWorking(activity[a.id], activeSec)) w.push(a);
       else if (!activeOnly) i.push(a);
     }
-    // Most recently active first, so the busiest agent is always top-left.
-    // Sorted on liveness, not the headline age, for the same reason the dot is.
-    const byAge = (x, y) => (nlLiveSec(activity[x.id]) ?? 1e9) - (nlLiveSec(activity[y.id]) ?? 1e9);
-    w.sort(byAge);
-    i.sort(byAge);
+    // Most parallel runs first, then most recently active, so the agent with
+    // the most going on is always top-left.
+    const rank = (x, y) => {
+      const d = nlLiveRuns(activity[y.id]) - nlLiveRuns(activity[x.id]);
+      if (d) return d;
+      return (nlLiveSec(activity[x.id]) ?? 1e9) - (nlLiveSec(activity[y.id]) ?? 1e9);
+    };
+    w.sort(rank);
+    i.sort(rank);
     return { working: w, idle: i };
-  }, [AGENTS, activity, inPair, activeOnly, q]);
+  }, [AGENTS, activity, inPair, activeOnly, q, activeSec]);
 
   const selected = selectedId ? byId[selectedId] : null;
   const cell = size + 56;
@@ -476,16 +593,17 @@ const NeuroLab = () => {
               hint="sharing space because they actually messaged each other">
               {pairs.map((p, i) => (
                 <NLPairCell key={`${p.fromId}-${p.toId}-${i}`} pair={p} byId={byId}
-                  activity={activity} size={size} selectedId={selectedId} onSelect={setSelectedId} />
+                  activity={activity} size={size} selectedId={selectedId}
+                  onSelect={setSelectedId} activeSec={activeSec} />
               ))}
             </NLSection>
           )}
 
           <NLSection title="Working" count={working.length} min={cell}
-            hint={`attributed activity in the last ${Math.round(NL_ACTIVE_SEC / 60)} min`}>
+            hint={`live runs, or attributed activity in the last ${Math.round(activeSec / 60)} min`}>
             {working.map(a => (
               <NLDesk key={a.id} agent={a} act={activity[a.id]} size={size}
-                selected={a.id === selectedId} onSelect={setSelectedId} />
+                selected={a.id === selectedId} onSelect={setSelectedId} activeSec={activeSec} />
             ))}
           </NLSection>
 
@@ -498,10 +616,10 @@ const NeuroLab = () => {
 
           {!activeOnly && (
             <NLSection title="Idle" count={idle.length} min={cell}
-              hint="at their own desk, no recent attributed activity">
+              hint="at their own desk: no live run and no recent activity">
               {idle.map(a => (
                 <NLDesk key={a.id} agent={a} act={activity[a.id]} size={size}
-                  selected={a.id === selectedId} onSelect={setSelectedId} />
+                  selected={a.id === selectedId} onSelect={setSelectedId} activeSec={activeSec} />
               ))}
             </NLSection>
           )}
@@ -514,7 +632,7 @@ const NeuroLab = () => {
         position: 'sticky', top: 8, maxHeight: 'calc(100vh - 150px)', overflowY: 'auto',
       }}>
         <NLDetail agent={selected} act={selected ? activity[selected.id] : null}
-          onClose={() => setSelectedId(null)} />
+          onClose={() => setSelectedId(null)} activeSec={activeSec} />
       </div>
     </div>
   );
