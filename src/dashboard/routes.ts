@@ -70,6 +70,7 @@ import {
 import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spendByProvider, spendByProviderAndAgent, spendByCaller, logSpend } from '../system/model-spend';
 import { defaultAnthropicModel } from '../system/model-defaults';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
+import { warmThumbs } from './avatar-thumbs';
 import {
   listSkills, clearSkillCache, getSkill,
   createSkill, updateSkill, deleteSkill,
@@ -4247,6 +4248,12 @@ except Exception as e:
     fs.writeFileSync(path.join(dir, filename), Buffer.from(buf));
     const avatarUrl = `/uploads/avatars/${filename}`;
     updateAgentRecord(id, { avatar_url: avatarUrl });
+    // Pre-generate thumbnails so the first viewer does not pay the ~300ms
+    // decode. Fire-and-forget by design: a warm failure only means the thumb
+    // is generated on demand later, and must never fail the upload itself.
+    void warmThumbs(filename).catch((err) => {
+      logger.warn('avatar thumbnail warm failed', { agentId: id, filename, error: String(err) });
+    });
     return c.json({ ok: true, avatar_url: avatarUrl });
   });
 

@@ -62,6 +62,7 @@ import { initBrokerStorage, resolveAllSecretsFromBroker } from '../broker/bootst
 import { inngestServeHandler } from '../system/inngest-serve';
 import { verifyHookSecret, resolveClaudeHook, reapInteractiveSessions } from '../providers/claude-interactive';
 import { startCookieSyncServer } from './cookie-sync-server';
+import { ensureThumb, isThumbSize, isSafeAvatarFilename } from './avatar-thumbs';
 
 // Track server start time for uptime analytics
 const SERVER_START_TIME = Date.now();
@@ -567,10 +568,48 @@ const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 fs.mkdirSync(path.join(UPLOADS_DIR, 'avatars'), { recursive: true });
 fs.mkdirSync(path.join(UPLOADS_DIR, 'chat'),    { recursive: true });
 fs.mkdirSync(path.join(UPLOADS_DIR, 'images'),  { recursive: true });
+// Avatar thumbnails. MUST be registered before the generic /uploads/* handler
+// below, which would otherwise 404 any thumbnail not yet generated. Originals
+// average 2.09 MB; a 96px thumb is ~4.6 KB, which is what makes rendering the
+// whole 81-agent roster (and a per-agent NeuroLab floor) viable at all.
+//
+// Falls back to the ORIGINAL bytes when generation fails, so a source jimp
+// cannot decode still renders — degraded in weight, never broken on screen.
+app.get('/uploads/avatars/thumb/:size/:filename', async (c) => {
+  const size = Number(c.req.param('size'));
+  const filename = c.req.param('filename');
+  if (!isThumbSize(size) || !isSafeAvatarFilename(filename)) return c.notFound();
+
+  const thumb = await ensureThumb(filename, size);
+  if (thumb) {
+    c.header('Content-Type', thumb.contentType);
+    // Avatar filenames embed their upload timestamp, so a given filename's
+    // bytes never change — safe to cache hard.
+    c.header('Cache-Control', 'public, max-age=31536000, immutable');
+    return c.body(fs.readFileSync(thumb.path) as unknown as ReadableStream);
+  }
+
+  // Generation failed (unreadable/unsupported source). Serve the original
+  // rather than nothing.
+  const AVATARS_DIR = path.join(UPLOADS_DIR, 'avatars');
+  const srcPath = path.join(AVATARS_DIR, filename);
+  if (!srcPath.startsWith(AVATARS_DIR + path.sep) || !fs.existsSync(srcPath)) return c.notFound();
+  const srcExt = path.extname(srcPath).toLowerCase();
+  const srcMime: Record<string, string> = { '.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png','.gif':'image/gif','.webp':'image/webp' };
+  c.header('Content-Type', srcMime[srcExt] ?? 'application/octet-stream');
+  c.header('Cache-Control', 'public, max-age=3600');
+  return c.body(fs.readFileSync(srcPath) as unknown as ReadableStream);
+});
+
 app.get('/uploads/*', (c) => {
   const rel = c.req.path.replace(/^\/uploads\//, '');
   const abs = path.join(UPLOADS_DIR, rel);
-  if (!abs.startsWith(UPLOADS_DIR) || !fs.existsSync(abs)) return c.notFound();
+  // `startsWith(UPLOADS_DIR)` alone is NOT containment: path.join collapses
+  // '..', so '/uploads/../uploads-evil/x.png' resolves to a SIBLING directory
+  // whose absolute path still starts with '<...>/uploads'. Not exploitable
+  // while no such sibling exists, but that is one mkdir away. The trailing
+  // separator is what actually pins resolution inside the directory.
+  if (!abs.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(abs)) return c.notFound();
   const ext = path.extname(abs).toLowerCase();
   const mime: Record<string, string> = { '.jpg':'image/jpeg','.jpeg':'image/jpeg','.png':'image/png','.gif':'image/gif','.webp':'image/webp' };
   c.header('Content-Type', mime[ext] ?? 'application/octet-stream');
