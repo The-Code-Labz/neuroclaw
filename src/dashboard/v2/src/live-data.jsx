@@ -98,6 +98,41 @@ window.NC_API = {
   },
 };
 
+// ── Avatar thumbnails ──────────────────────────────────────────────────────
+// Agent avatars are stored at upload resolution — 81 referenced files
+// averaging 2.09 MB, up to 2048x2048. Rendering the roster at full size is
+// ~170 MB and 81 multi-megapixel decodes, paid on Overview, Agents, NeuroRoom
+// and Chat today. The server generates and caches square thumbnails on first
+// request (see src/dashboard/avatar-thumbs.ts); a 96px thumb is ~4.6 KB.
+//
+// Exposed on window because page modules share state via globals, not imports
+// (see entry.jsx). Call sites use `window.NC_AVATAR?.thumb(url, 96) || url`
+// so that if this module ever fails to load the UI silently falls back to the
+// original image — heavier, but never a broken portrait.
+const NC_THUMB_SIZES = [48, 96, 192];
+
+window.NC_AVATAR = {
+  /**
+   * Map a stored avatar URL to its thumbnail URL.
+   * Returns the input unchanged for anything that is not an uploaded avatar
+   * (external URLs, data: URIs, already-thumbnailed paths), so it is always
+   * safe to wrap a src with this.
+   */
+  thumb(url, size = 96) {
+    if (!url || typeof url !== 'string') return url;
+    if (!url.startsWith('/uploads/avatars/')) return url;
+    if (url.startsWith('/uploads/avatars/thumb/')) return url;
+    // Snap to the nearest allowed size at or above the request. The server
+    // allowlists sizes to stop an open resize endpoint being a disk-fill
+    // vector, so an unlisted size would 404 — resolve it here instead.
+    const want = NC_THUMB_SIZES.find((s) => s >= size) ?? NC_THUMB_SIZES[NC_THUMB_SIZES.length - 1];
+    const filename = url.split('/').pop();
+    if (!filename) return url;
+    return `/uploads/avatars/thumb/${want}/${filename}`;
+  },
+  sizes: NC_THUMB_SIZES,
+};
+
 // ── Shape mappers ──────────────────────────────────────────────────────────
 
 function classifyTier(model) {

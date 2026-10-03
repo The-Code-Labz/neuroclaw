@@ -295,7 +295,10 @@ const NeuroRoom = () => {
     return map[a.role] || 'var(--muted)';
   };
 
-  const agentAvatar = (agentId) => liveAgents.find(x => x.id === agentId)?._raw?.avatar_url || null;
+  const agentAvatar = (agentId) => {
+    const raw = liveAgents.find(x => x.id === agentId)?._raw?.avatar_url || null;
+    return raw ? (window.NC_AVATAR?.thumb(raw, 96) || raw) : null;
+  };
 
   const isSelected = (id) => id === 'all'
     ? targetAgentIds.includes('all')
@@ -348,7 +351,10 @@ const NeuroRoom = () => {
             {liveAgents.map(agent => {
               const color   = agentColor(agent.id);
               const speaking = agentSpeaking === agent.id;
-              const avatarUrl = agent._raw?.avatar_url || null;
+              const rawAvatar = agent._raw?.avatar_url || null;
+              // 24px container — the 48px thumb covers 2x DPI without pulling
+              // the ~2 MB original.
+              const avatarUrl = rawAvatar ? (window.NC_AVATAR?.thumb(rawAvatar, 48) || rawAvatar) : null;
               return (
                 <div key={agent.id} onClick={() => selectAgent(agent.id)} style={{
                   background: isSelected(agent.id) ? `${color}15` : 'transparent',
@@ -358,7 +364,7 @@ const NeuroRoom = () => {
                 }}>
                   <div style={{ width:24, height:24, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:6, display:'flex', alignItems:'center', justifyContent:'center', fontSize:12, overflow:'hidden', flexShrink:0 }}>
                     {avatarUrl
-                      ? <img src={avatarUrl} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
+                      ? <img src={avatarUrl} loading="lazy" style={{ width:'100%', height:'100%', objectFit:'cover' }} />
                       : agent.name?.[0]?.toUpperCase() || '?'}
                   </div>
                   <div style={{ flex:1, minWidth:0 }}>

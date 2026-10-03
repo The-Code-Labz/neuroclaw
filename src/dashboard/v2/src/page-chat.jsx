@@ -1140,12 +1140,17 @@ const Chat = () => {
             }
             const isTemp = (m.agent || '').includes('-');
             const agentRecord = (window.NC_DATA.AGENTS || []).find(a => a.name === m.agent);
-            const agentAvatarUrl = agentRecord?._raw?.avatar_url || null;
+            // 32px container; the 96px thumb covers up to 3x DPI at ~4.6 KB
+            // instead of the ~2 MB original, repeated once per message.
+            const rawAgentAvatar = agentRecord?._raw?.avatar_url || null;
+            const agentAvatarUrl = rawAgentAvatar
+              ? (window.NC_AVATAR?.thumb(rawAgentAvatar, 96) || rawAgentAvatar)
+              : null;
             return (
               <div key={i} style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
                 <div style={{ width: 32, height: 32, flex: 'none', borderRadius: 6, background: isTemp ? 'radial-gradient(circle, rgba(139,92,246,0.55), rgba(139,92,246,0.1))' : 'radial-gradient(circle, color-mix(in srgb, var(--accent) 55%, transparent), color-mix(in srgb, var(--accent) 5%, transparent))', border: `1px solid ${isTemp ? 'rgba(139,92,246,0.6)' : 'var(--line-hard)'}`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'var(--mono)', fontSize: 12, fontWeight: 700, overflow: 'hidden' }}>
                   {agentAvatarUrl
-                    ? <img src={agentAvatarUrl} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                    ? <img src={agentAvatarUrl} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
                     : (m.agent || '?')[0].toUpperCase()}
                 </div>
                 <div className="chat-bubble chat-bubble-agent" style={{ maxWidth: '78%' }}>

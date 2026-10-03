@@ -10,7 +10,7 @@ const AgentCard = ({ a, onEdit, onDelete, onActivate, onHardDelete }) => {
       <div className="ag-head">
         <div className="ag-avatar" style={{ '--ag-accent': accent }}>
           {a._raw?.avatar_url
-            ? <img src={a._raw.avatar_url} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+            ? <img src={window.NC_AVATAR?.thumb(a._raw.avatar_url, 96) || a._raw.avatar_url} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
             : a.name[0]}
         </div>
         <div style={{ flex: 1, minWidth: 0 }}>
