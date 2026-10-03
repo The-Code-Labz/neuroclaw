@@ -2115,7 +2115,8 @@
         "type": "string",
         "enum": [
           "standard",
-          "hd"
+          "hd",
+          "v2"
         ]
       }
     },
@@ -2142,8 +2143,28 @@
         "type": "string",
         "enum": [
           "standard",
-          "hd"
+          "hd",
+          "v2"
         ]
+      }
+    },
+    "required": [
+      "prompt",
+      "image_path"
+    ],
+    "additionalProperties": false
+  },
+  "grok_web_edit_image": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "Description of the change to make to the image."
+      },
+      "image_path": {
+        "type": "string",
+        "description": "Absolute path to the source image on disk."
       }
     },
     "required": [
@@ -2168,6 +2189,20 @@
           "hd",
           "v2"
         ]
+      }
+    },
+    "required": [
+      "prompt"
+    ],
+    "additionalProperties": false
+  },
+  "grok_web_generate_image_batch": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "prompt": {
+        "type": "string",
+        "description": "What to generate. Returns the whole candidate batch, not one image."
       }
     },
     "required": [
@@ -4068,7 +4103,7 @@
         "type": "string"
       },
       "secrets": {
-        "description": "Provider secret NAMES to inject into the remote process env for this call (values never reach the agent). Allowlisted to OpenMontage provider shims only.",
+        "description": "Provider secret NAMES to inject into the remote process env for this call. You never receive the value directly, but if the command you run prints it (e.g. `env`, a crash trace) it is scrubbed from stdout/stderr before you see it — do not rely on the value being unobtainable if you deliberately try to exfiltrate it. Allowlisted to OpenMontage provider shims only.",
         "type": "array",
         "items": {
           "type": "string",
@@ -5283,8 +5318,18 @@
         "description": "4-8 words."
       },
       "type": {
+        "default": "insight",
+        "description": "Retention class, not just a label — this choice decides whether the memory ever ages out. PERMANENT (never decays, so use sparingly): \"procedural\" = a standing rule or repeatable procedure stated as an instruction you would follow again (\"always X before Y\", \"use the Z wrapper\"); \"preference\" = a durable stated preference. AGES OUT: \"episodic\" = something that happened — an incident, a fix you performed, a session event, anything phrased in past tense (\"fixed X\", \"merged Y\", \"X was failing\"); \"insight\" = a conclusion or lesson drawn; \"semantic\" = a durable fact about the world or system; \"project\" = project state; \"session_summary\" = a session recap. THE TEST: could another agent follow this sentence as an instruction next week, or is it a report of what already happened? Instruction -> procedural. Report -> episodic, even when the report is about a fix. \"I fixed the timeout by raising the budget\" is episodic; \"raise the budget when you hit the timeout\" is procedural.",
         "type": "string",
-        "description": "episodic | semantic | procedural | preference | insight | project | session_summary"
+        "enum": [
+          "episodic",
+          "semantic",
+          "procedural",
+          "preference",
+          "insight",
+          "project",
+          "session_summary"
+        ]
       },
       "summary": {
         "type": "string",
