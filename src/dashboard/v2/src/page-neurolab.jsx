@@ -142,6 +142,56 @@ function nlLanes(act) {
   }];
 }
 
+/**
+ * The step this agent has a tool mid-execution on, if any.
+ *
+ * The strongest "what is it doing" signal available, and the one that closes
+ * the last stuck case. `startRunStep` writes status='running' BEFORE the tool
+ * runs, so a long call is visible in the database for its whole duration —
+ * measured over 24h, 131 steps ran >5s and 50 ran >30s with a 919s maximum.
+ * Nothing read that until now, which is why a live run could render the dead
+ * bubble "run is live and has not logged a step yet" while an ssh_run was 40s
+ * deep.
+ *
+ * Absent on an older payload, in which case the UI falls back to the hive
+ * headline exactly as before rather than rendering nothing.
+ */
+function nlInFlight(act) {
+  return act?.inFlight ?? null;
+}
+
+/** Traced tool executions for a lane, newest-first. [] on an older payload. */
+function nlSteps(lane) {
+  return Array.isArray(lane?.steps) ? lane.steps : [];
+}
+
+/*
+ * Step outcome colours. The hive feed flattens every outcome into one
+ * undifferentiated "executing" — 216 error and 121 blocked rows all-time were
+ * indistinguishable from success there. Separating them is most of the value
+ * of reading the tracer at all.
+ */
+const NL_STEP_STATUS = {
+  running:      { color: '#ffd166', glyph: '◌', word: 'running' },
+  success:      { color: '#8ee87a', glyph: '✓', word: 'ok' },
+  error:        { color: '#ff6b6b', glyph: '✗', word: 'error' },
+  blocked:      { color: '#ff9a6f', glyph: '⊘', word: 'blocked' },
+  rate_limited: { color: '#ffb86b', glyph: '⏳', word: 'throttled' },
+};
+
+function nlStepStatus(status) {
+  return NL_STEP_STATUS[status] || { color: 'var(--muted)', glyph: '·', word: status || '?' };
+}
+
+/** Wall time for a step. In-flight shows elapsed-so-far, which is the point. */
+function nlStepTime(step) {
+  if (step.inFlight) return `${nlAgo(step.elapsedSec)} so far`;
+  if (step.durationMs == null) return '—';
+  return step.durationMs < 1000
+    ? `${step.durationMs}ms`
+    : `${(step.durationMs / 1000).toFixed(step.durationMs < 10000 ? 1 : 0)}s`;
+}
+
 /** Which conversation a lane belongs to, in a few readable characters. */
 function nlLaneName(lane) {
   const origin = lane.origin || 'unscoped';
@@ -198,6 +248,10 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
   // because an unlabelled stale bubble frozen mid-action is precisely what
   // "stuck" looks like to a human reading the floor.
   const stale = !!act?.stale;
+  // A tool mid-execution. When present this desk is showing something HAPPENING
+  // rather than something finished, and the distinction is the whole difference
+  // between a floor that reads as live and one that reads as a changelog.
+  const inFlight = nlInFlight(act);
 
   return (
     <div
@@ -220,10 +274,16 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
         {/* Dot colour is the activity CLASS, not the agent accent: the thing
             you want to read across a floor of 80 faces is what they are doing. */}
         {active && (
-          <span title={kind.word} style={{
-            position: 'absolute', right: 1, bottom: 1, width: 10, height: 10,
-            borderRadius: '50%', background: kind.color, border: '2px solid var(--bg)',
-          }} />
+          <span
+            title={inFlight ? `${inFlight.tool} — running ${nlAgo(inFlight.elapsedSec)}` : kind.word}
+            className={inFlight ? 'pulse' : undefined}
+            style={{
+              position: 'absolute', right: 1, bottom: 1, width: 10, height: 10,
+              borderRadius: '50%',
+              background: inFlight ? NL_STEP_STATUS.running.color : kind.color,
+              border: '2px solid var(--bg)',
+            }}
+          />
         )}
         {/* Parallel-run count. An agent running N conversations at once used to
             render as one indistinguishable desk; the badge is the only thing on
@@ -248,9 +308,12 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
       {act ? (
         <div style={{ maxWidth: size + 46, textAlign: 'center', opacity: stale ? 0.55 : 1 }}>
           <div className="mono" style={{
-            fontSize: 9, color: stale ? 'var(--muted)' : kind.color,
+            fontSize: 9,
+            color: stale ? 'var(--muted)' : inFlight ? NL_STEP_STATUS.running.color : kind.color,
             overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-          }}>{stale ? '✓' : kind.icon} {act.label}</div>
+          }}>
+            {stale ? '✓' : inFlight ? NL_STEP_STATUS.running.glyph : kind.icon} {act.label}
+          </div>
           {act.detail && (
             <div className="mono" style={{
               fontSize: 8, color: 'var(--muted)', lineHeight: 1.3, marginTop: 1,
@@ -258,8 +321,17 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
               overflow: 'hidden',
             }}>{act.detail}</div>
           )}
-          <div style={{ fontSize: 8, color: 'var(--muted)', opacity: 0.7, marginTop: 1 }}>
-            {stale ? `last · ${nlAgo(act.ageSec)} ago` : `${nlAgo(act.ageSec)} ago`}
+          {/* "running 4m" and "4m ago" mean opposite things. An in-flight step
+              is counting UP from dispatch, not sitting N minutes in the past,
+              and labelling it with "ago" is what made long calls read as
+              abandoned work. */}
+          <div style={{
+            fontSize: 8, marginTop: 1, opacity: inFlight ? 0.95 : 0.7,
+            color: inFlight ? NL_STEP_STATUS.running.color : 'var(--muted)',
+          }}>
+            {inFlight ? `running · ${nlAgo(inFlight.elapsedSec)}`
+              : stale ? `last · ${nlAgo(act.ageSec)} ago`
+              : `${nlAgo(act.ageSec)} ago`}
           </div>
         </div>
       ) : (
@@ -392,10 +464,74 @@ const NLDetail = ({ agent, act, onClose, activeSec }) => {
                 </div>
               </div>
             ) : (
-              /* A live run seconds old has no hive rows yet. Saying so is
-                 honest; inventing a bubble is what the old fake thoughts did. */
+              /* Genuinely nothing: no hive row AND no traced step. Before the
+                 tracer was wired this message also appeared whenever a tool was
+                 simply mid-execution, which was the common case on any call
+                 over a few seconds — the run was logging fine, we were reading
+                 the wrong table. Now it means what it says. */
               <div style={{ fontSize: 10, color: 'var(--muted)' }}>
-                Run is live and has not logged a step yet.
+                Run is live and has not dispatched a tool yet.
+              </div>
+            )}
+
+            {/* ── traced execution ────────────────────────────────────────────
+                The high-fidelity half. Same events as `recent` above where they
+                overlap, but with the three things the hive row structurally
+                cannot carry: real wall time, the actual outcome, and dispatch
+                order. Kept as its own block rather than merged into the event
+                stream — ~630 events/day appear in BOTH tables, so merging would
+                double-count them. */}
+            {nlSteps(lane).length > 0 && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{
+                  fontSize: 8, textTransform: 'uppercase', letterSpacing: 0.6,
+                  color: 'var(--muted)', marginBottom: 4,
+                }}>
+                  Traced execution · {nlSteps(lane).length} step{nlSteps(lane).length === 1 ? '' : 's'}
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                  {nlSteps(lane).map((s, i) => {
+                    const st = nlStepStatus(s.status);
+                    return (
+                      <div
+                        key={`${s.seq}-${i}`}
+                        className={s.inFlight ? 'pulse' : undefined}
+                        style={{
+                          display: 'flex', gap: 6, alignItems: 'baseline',
+                          fontSize: 10, lineHeight: 1.4, padding: '2px 5px',
+                          borderRadius: 3, borderLeft: `2px solid ${st.color}`,
+                          background: s.inFlight ? `${NL_STEP_STATUS.running.color}14` : 'transparent',
+                        }}
+                      >
+                        <span className="mono" style={{ color: st.color, flexShrink: 0 }}>{st.glyph}</span>
+                        {/* seq is per-run dispatch order, so a turn reads as a
+                            sequence instead of being guessed from timestamps. */}
+                        {s.seq > 0 && (
+                          <span className="mono" style={{ color: 'var(--muted)', opacity: 0.6, flexShrink: 0 }}>
+                            #{s.seq}
+                          </span>
+                        )}
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <span className="mono" style={{ color: st.color }}>{s.tool}</span>
+                          {s.attempts > 1 && (
+                            <span className="mono" style={{ color: NL_STEP_STATUS.rate_limited.color, opacity: 0.9 }}>
+                              {' '}×{s.attempts}
+                            </span>
+                          )}
+                          {s.error && (
+                            <span className="mono" style={{ color: NL_STEP_STATUS.error.color, wordBreak: 'break-word' }}>
+                              {' '}— {s.error}
+                            </span>
+                          )}
+                        </div>
+                        <span className="mono" style={{
+                          color: s.inFlight ? NL_STEP_STATUS.running.color : 'var(--muted)',
+                          opacity: s.inFlight ? 1 : 0.7, flexShrink: 0,
+                        }}>{nlStepTime(s)}</span>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 
@@ -447,7 +583,14 @@ const NLDetail = ({ agent, act, onClose, activeSec }) => {
 
 // ── page ───────────────────────────────────────────────────────────────────
 
-const NeuroLab = () => {
+/**
+ * @param onInspectAgent optional. Called with an agent's NAME when its desk is
+ *   selected, so a parent can hand the same agent to the chronological view.
+ *   The floor answers "who and what"; the timeline answers "when and in what
+ *   order" — they are two lenses on one dataset, and the handoff is what makes
+ *   them one feature rather than two tabs that happen to be adjacent.
+ */
+const NeuroLab = ({ onInspectAgent } = {}) => {
   const { AGENTS = [] } = window.NC_DATA;
 
   const [data, setData] = React.useState({ activity: {}, pairs: [], windowSec: 900 });
@@ -455,6 +598,18 @@ const NeuroLab = () => {
   const [zoom, setZoom] = React.useState('m');
   const [selectedId, setSelectedId] = React.useState(null);
   const [activeOnly, setActiveOnly] = React.useState(false);
+
+  // Selecting a desk both opens the detail panel AND publishes the agent to the
+  // parent. Toggling off must NOT publish a name, or the timeline would stay
+  // filtered to an agent the floor no longer has selected.
+  const byIdRef = React.useRef({});
+  const selectAgent = React.useCallback((id) => {
+    setSelectedId((prev) => {
+      const next = prev === id ? null : id;
+      if (onInspectAgent) onInspectAgent(next ? (byIdRef.current[next]?.name ?? null) : null);
+      return next;
+    });
+  }, [onInspectAgent]);
   const [q, setQ] = React.useState('');
 
   // Poll the focused endpoint rather than aggregating /api/hive client-side.
@@ -483,6 +638,7 @@ const NeuroLab = () => {
   // server actually used for `working`. Falls back for older payloads.
   const activeSec = data.activeSec ?? NL_ACTIVE_SEC;
   const byId = React.useMemo(() => Object.fromEntries(AGENTS.map(a => [a.id, a])), [AGENTS]);
+  React.useEffect(() => { byIdRef.current = byId; }, [byId]);
 
   // Only pairs where BOTH agents are on the roster — a message from a deleted
   // agent must not render half a conversation.
@@ -576,6 +732,15 @@ const NeuroLab = () => {
               {v.icon} {v.word}
             </span>
           ))}
+          {/* In-flight is its OWN state, not a fifth activity class: it is any
+              of the above with a tool still executing. Labelled because the
+              pulse and the amber would otherwise be unexplained decoration. */}
+          <span className="mono" style={{ fontSize: 9, color: NL_STEP_STATUS.running.color }}>
+            {NL_STEP_STATUS.running.glyph} tool running now
+          </span>
+          <span className="mono" style={{ fontSize: 9, color: NL_STEP_STATUS.error.color }}>
+            {NL_STEP_STATUS.error.glyph} failed step
+          </span>
         </div>
 
         {err && (
@@ -594,7 +759,7 @@ const NeuroLab = () => {
               {pairs.map((p, i) => (
                 <NLPairCell key={`${p.fromId}-${p.toId}-${i}`} pair={p} byId={byId}
                   activity={activity} size={size} selectedId={selectedId}
-                  onSelect={setSelectedId} activeSec={activeSec} />
+                  onSelect={selectAgent} activeSec={activeSec} />
               ))}
             </NLSection>
           )}
@@ -603,7 +768,7 @@ const NeuroLab = () => {
             hint={`live runs, or attributed activity in the last ${Math.round(activeSec / 60)} min`}>
             {working.map(a => (
               <NLDesk key={a.id} agent={a} act={activity[a.id]} size={size}
-                selected={a.id === selectedId} onSelect={setSelectedId} activeSec={activeSec} />
+                selected={a.id === selectedId} onSelect={selectAgent} activeSec={activeSec} />
             ))}
           </NLSection>
 
@@ -619,7 +784,7 @@ const NeuroLab = () => {
               hint="at their own desk: no live run and no recent activity">
               {idle.map(a => (
                 <NLDesk key={a.id} agent={a} act={activity[a.id]} size={size}
-                  selected={a.id === selectedId} onSelect={setSelectedId} activeSec={activeSec} />
+                  selected={a.id === selectedId} onSelect={selectAgent} activeSec={activeSec} />
               ))}
             </NLSection>
           )}
@@ -632,7 +797,7 @@ const NeuroLab = () => {
         position: 'sticky', top: 8, maxHeight: 'calc(100vh - 150px)', overflowY: 'auto',
       }}>
         <NLDetail agent={selected} act={selected ? activity[selected.id] : null}
-          onClose={() => setSelectedId(null)} activeSec={activeSec} />
+          onClose={() => { setSelectedId(null); if (onInspectAgent) onInspectAgent(null); }} activeSec={activeSec} />
       </div>
     </div>
   );

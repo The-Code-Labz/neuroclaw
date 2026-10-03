@@ -113,8 +113,8 @@ const PAGES = {
   overview:    { label: 'Overview',        cmp: lazyPage(() => import('./page-overview.jsx'),     'Overview')    },
   chat:        { label: 'Chat',            cmp: lazyPage(() => import('./page-chat.jsx'),         'Chat')        },
   agents:      { label: 'Agents',          cmp: lazyPage(() => import('./page-agents-hub.jsx'),   'AgentsHub')   }, // Agents · Comms · Hive Mind
-  tasks:       { label: 'Mission Control', cmp: lazyPage(() => import('./page-tasks-hub.jsx'),    'TasksHub')    }, // Tasks · Automation
-  studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · NeuroLab · Terminal · Neuro Room · Gallery
+  tasks:       { label: 'Mission Control', cmp: lazyPage(() => import('./page-tasks-hub.jsx'),    'TasksHub')    }, // Tasks · Automation · Discipline · Agent Activity
+  studio:      { label: 'Studio',          cmp: lazyPage(() => import('./page-studio.jsx'),       'Studio')      }, // Canvas · Terminal · Neuro Room · Gallery
   // ── MIND ──
   memory:      { label: 'Memory',          cmp: lazyPage(() => import('./page-memory-hub.jsx'),   'MemoryHub')   }, // Memory · Library · RAG Docs · Notebooks · Dream
   notes:       { label: 'Notes',           cmp: lazyPage(() => import('./page-notes.jsx'),        'Notes')       }, // Shared notepad — agents write markdown, user reads/copies
@@ -194,12 +194,19 @@ const REDIRECTS = {
   library:   'memory/library',
   // Agents
   comms:     'agents/comms',
-  hivemind:  'agents/hivemind',
   // Mission Control
   automation: 'tasks/automation',
+  // Agent Activity — the merged spatial floor (ex-Studio NeuroLab) and
+  // chronological event log (ex-Hive Mind). Hive Mind had been registered in
+  // TWO parents at once (agents/hivemind AND tasks/hivemind), so all four of
+  // its reachable paths are consolidated here rather than leaving some of them
+  // pointing at a tab that no longer exists.
+  'hivemind':         'tasks/activity',
+  'neurolab':         'tasks/activity',
+  'agents/hivemind':  'tasks/activity',
+  'studio/neurolab':  'tasks/activity',
   // Studio
   canvas:    'studio/canvas',
-  neurolab:  'studio/neurolab',
   terminal:  'studio/terminal',
   neuroroom: 'studio/neuroroom',
   gallery:   'studio/gallery',
@@ -216,14 +223,24 @@ const REDIRECTS = {
 };
 // Resolve location.hash → a known top-level page id (first segment), applying
 // redirects (and rewriting the hash in place). Returns null if unknown.
+//
+// Matches the FULL path before falling back to the bare first segment, so a
+// sub-tab that moved to a different PARENT can be redirected. Without that,
+// `#studio/neurolab` has a valid first segment (`studio`) and bypasses
+// redirects entirely — SubTabs then falls back to tabs[0] and the user lands on
+// Canvas with no error at all. A wrong screen served with a 200 is the hardest
+// kind of breakage for anyone to notice or report.
 const resolvePage = () => {
   const raw = location.hash.replace(/^#/, '');
   if (!raw) return null;
-  let page = raw.split('/')[0];
-  if (REDIRECTS[page]) {
-    history.replaceState(null, '', '/dashboard#' + REDIRECTS[page]);
-    page = REDIRECTS[page].split('/')[0];
+  const target = REDIRECTS[raw] ?? REDIRECTS[raw.split('/')[0]];
+  // The `!==` guard keeps an identity mapping from looping replaceState.
+  if (target && target !== raw) {
+    history.replaceState(null, '', '/dashboard#' + target);
+    const to = target.split('/')[0];
+    return PAGES[to] ? to : null;
   }
+  const page = raw.split('/')[0];
   return PAGES[page] ? page : null;
 };
 

@@ -13,12 +13,29 @@ const HIVE_NOISE_ACTIONS = new Set([
 ]);
 
 /* Hive Mind (live-wired) */
-const HiveMind = () => {
+/**
+ * @param agentFocus optional agent NAME handed over from the spatial view, so
+ *   selecting a desk on the floor lands here pre-filtered to that agent. The
+ *   floor answers "who and what", this answers "when and in what order".
+ */
+const HiveMind = ({ agentFocus = null } = {}) => {
   const [tab, setTab] = React.useState('timeline');
   const [filter, setFilter] = React.useState('ALL');
-  const [search, setSearch] = React.useState('');
+  // Seeded, NOT shadowed, by the handoff. Driving the input straight from the
+  // prop would make it unusable — every keystroke would revert on re-render.
+  const [search, setSearch] = React.useState(agentFocus || '');
   const [paused, setPaused] = React.useState(false);
   const [showNoise, setShowNoise] = React.useState(false);
+
+  // Re-seed only when the handoff CHANGES. Without the ref the user's own
+  // typing is clobbered on every parent render; without the effect the handoff
+  // works once and then never again.
+  const lastFocus = React.useRef(agentFocus);
+  React.useEffect(() => {
+    if (agentFocus === lastFocus.current) return;
+    lastFocus.current = agentFocus;
+    setSearch(agentFocus || '');
+  }, [agentFocus]);
 
   // Live re-render on hive ticks. NC_DATA.HIVE_EVENTS is already kept fresh by
   // NC_LIVE (/api/state/stream → _applySSEEvent → emitTick({keys:['hive']})).

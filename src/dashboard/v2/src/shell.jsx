@@ -567,10 +567,16 @@ const StatCard = ({ label, value, sub, tone = 'cyan', icon }) => (
 // (#page/subtab), defaulting to the first tab. Renders only the active tab's
 // body so sub-views mount lazily (e.g. the Logs EventSource opens only when
 // its tab is shown). tabs = [{ id, label, render: () => <Comp/> }].
-const SubTabs = ({ pageId, tabs }) => {
+//
+// `aliases` maps a RETIRED sub-tab id to its current one, e.g.
+// { hivemind: 'activity' }. Without it a renamed or relocated sub-tab turns
+// every existing bookmark into a silent landing on tabs[0] — no error, just
+// the wrong screen, which is the hardest kind of breakage to notice or report.
+const SubTabs = ({ pageId, tabs, aliases }) => {
   const readSub = () => {
     const parts = location.hash.replace(/^#/, '').split('/');
-    const sub = parts[0] === pageId ? parts[1] : null;
+    const raw = parts[0] === pageId ? parts[1] : null;
+    const sub = (aliases && aliases[raw]) || raw;
     return tabs.some(t => t.id === sub) ? sub : tabs[0].id;
   };
   const [active, setActive] = React.useState(readSub);
