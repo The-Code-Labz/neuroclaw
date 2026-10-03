@@ -40,6 +40,7 @@
     "test:avatar-thumbs": "tsx --test src/dashboard/avatar-thumbs.test.ts",
     "test:neurolab": "tsx --test src/dashboard/neurolab-activity.test.ts",
     "test:neurolab-feed": "tsx --test src/dashboard/neurolab-feed.test.ts",
+    "test:neurolab-lanes": "tsx --test src/dashboard/neurolab-lanes.test.ts",
     "backfill:avatar-thumbs": "tsx scripts/backfill-avatar-thumbs.ts",
     "test:drift-wiring": "tsx --test src/agent/drift-wiring.test.ts",
     "test:promissory": "tsx --test src/agent/promissory.test.ts",

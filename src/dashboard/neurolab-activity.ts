@@ -273,6 +273,43 @@ export interface NeuroLabEvent {
   detail: string | null;
   at: string;
   ageSec: number;
+  /** Owning run, or null when the event carries no run_id. See LANES below. */
+  runId: string | null;
+}
+
+/**
+ * One concurrent line of work for an agent.
+ *
+ * An agent is NOT doing one thing at a time. Measured over 7 days, Oracle
+ * peaks at 10 simultaneous runs spanning 6 distinct sessions — i.e. ten
+ * parallel conversations. Keying activity by agent alone (the previous
+ * behaviour) collapsed all ten into one headline and interleaved their events
+ * into a single `recent` list, which reads as one agent doing a baffling
+ * sequence rather than ten agents-worth of separate work.
+ *
+ * The lane key is run_id, not session_id, for two measured reasons:
+ *   - session_id is NULL on some origins (chat), so it cannot key everything.
+ *   - runs WITHIN one session overlap (e9515f8f had two runs running
+ *     03:24–03:50 and 03:33–03:54), so session is too coarse to separate them.
+ * Session is carried for display — it is the "which conversation" label.
+ */
+export interface NeuroLabLane {
+  /** Null for the unscoped lane: real work whose events carry no run_id. */
+  runId: string | null;
+  /** 'chat' | 'discord' | 'handoff-continuation' | …; null when unscoped. */
+  origin: string | null;
+  /** Conversation this run belongs to. Null for chat runs and unscoped lanes. */
+  sessionId: string | null;
+  /** runs.status when known: running | paused | detached. Null when unscoped. */
+  status: string | null;
+  /** True when runs.status is a live state — an authoritative "working" fact. */
+  live: boolean;
+  /** Seconds since the run started. Null when unscoped. */
+  ageSec: number | null;
+  /** This lane's current event. Null for a live run that has not logged yet. */
+  headline: NeuroLabEvent | null;
+  /** Newest-first, up to FEED_PER_AGENT. */
+  recent: NeuroLabEvent[];
 }
 
 /** The current event for an agent, plus its recent history. */
@@ -289,6 +326,45 @@ export interface NeuroLabActivity extends NeuroLabEvent {
    * "when did the thing in the bubble happen".
    */
   lastSeenSec: number;
+
+  /**
+   * AUTHORITATIVE: is this agent working right now?
+   *
+   * Previously the floor inferred this from event recency alone, which is a
+   * lagging and lossy proxy and fails in both directions:
+   *   - FALSE IDLE: an agent mid-way through a long bash/ssh/render call logs
+   *     nothing for minutes, crosses the activity threshold and drops to Idle
+   *     while genuinely working. This is the "stuck / does not move to where it
+   *     needs to be" symptom.
+   *   - FALSE BUSY: an agent that finished four minutes ago still renders as
+   *     Working with its last action presented as current.
+   *
+   * `runs.status` answers it as a fact, and it is reaped — the heartbeat writes
+   * last_heartbeat_at every tick, startStaleRunSweeper() flips silent runs to
+   * 'dropped' past AGENT_RUN_STALE_MS, and db.ts flips every mid-flight run to
+   * 'dropped' on server start. So a live run means a live agent.
+   *
+   * It is a UNION with event recency, NOT a replacement. Measured: 86% of
+   * Alfred's real events (54 of 63/day) carry no run_id at all, and some agents
+   * work entirely outside the run lifecycle. Run-only liveness would show them
+   * permanently idle — the same bug from the other side.
+   */
+  working: boolean;
+
+  /**
+   * True when the headline describes something FINISHED, not something
+   * happening: no live run, and the event is older than the activity window.
+   * The UI must label it "last did" rather than render it as current — an
+   * unlabelled stale action frozen in a bubble is exactly what "stuck" looks
+   * like to a human reading the floor.
+   */
+  stale: boolean;
+
+  /** Concurrent lines of work, newest-started first. Never empty. */
+  lanes: NeuroLabLane[];
+
+  /** Count of lanes whose run is in a live state. */
+  liveRunCount: number;
 }
 
 export interface NeuroLabPair {
@@ -303,12 +379,29 @@ export interface NeuroLabPair {
 export interface NeuroLabActivityResult {
   now: string;
   windowSec: number;
-  /** Keyed by agent id. Agents with no recent activity are simply absent. */
+  /**
+   * Event age under which an agent counts as working on recency alone.
+   * Served so the client cannot drift from the server's own `working` flag.
+   */
+  activeSec: number;
+  /**
+   * Keyed by agent id. An agent appears when it has recent events OR a live
+   * run — a run that started seconds ago has zero hive rows (both currently
+   * running runs are at turn_number 0 with 0 hive rows), so a just-started
+   * agent would otherwise be absent from the floor at exactly the moment it
+   * began working.
+   */
   activity: Record<string, NeuroLabActivity>;
   /** Agent-to-agent conversations in the window, newest first. */
   pairs: NeuroLabPair[];
   /** Diagnostics: how many rows were read and how many were suppressed. */
-  stats: { scanned: number; bookkeeping: number; deduped: number; kept: number };
+  stats: {
+    scanned: number; bookkeeping: number; deduped: number; kept: number;
+    /** Live runs found, and how many agents they map to. */
+    liveRuns: number; liveAgents: number;
+    /** Agents present only because of a live run, with no events yet. */
+    runOnlyAgents: number;
+  };
 }
 
 /** Collapse whitespace and clip. Bubbles are one line. */
@@ -456,6 +549,118 @@ const DUP_TOOL_FOR_ACTION: Record<string, string> = {
   agent_file_sent: 'send_document',
 };
 
+/** runs.status values that mean the run is still in flight. */
+const LIVE_RUN_STATUS = new Set(['running', 'paused', 'detached']);
+
+/** Event age at or under which an agent counts as working on recency alone. */
+export const NEUROLAB_ACTIVE_SEC = 300;
+
+interface LiveRunRow {
+  runId: string;
+  sessionId: string | null;
+  origin: string;
+  status: string;
+  initiatingAgentId: string | null;
+  ageSec: number;
+}
+
+/**
+ * Runs still in flight, and every agent participating in each.
+ *
+ * Participation is the UNION of two sources, and both are required:
+ *
+ *   1. `runs.initiating_agent_id` — because a just-started run has NO hive
+ *      rows at all. Both runs observed in 'running' state were at
+ *      turn_number 0 with 0 hive_mind rows. Without this seed the floor only
+ *      notices an agent some seconds AFTER it starts working, which is the
+ *      precise moment the floor is meant to show movement.
+ *
+ *   2. DISTINCT hive_mind.agent_id for the run — because the initiator is not
+ *      the only participant. Measured over 7 days, 66 of 630 (run, agent)
+ *      pairs have initiating_agent_id != agent_id, so a multi-agent run's
+ *      workers would be invisible if we trusted the initiator alone.
+ */
+function readLiveRuns(db: ReturnType<typeof getDb>): {
+  runs: Map<string, LiveRunRow>;
+  byAgent: Map<string, string[]>;
+} {
+  const rows = db
+    .prepare(
+      `SELECT id                  AS runId,
+              session_id          AS sessionId,
+              origin,
+              status,
+              initiating_agent_id AS initiatingAgentId,
+              CAST((julianday('now') - julianday(started_at)) * 86400 AS INTEGER) AS ageSec
+         FROM runs
+        WHERE status IN ('running', 'paused', 'detached')
+        ORDER BY started_at DESC
+        LIMIT 200`,
+    )
+    .all() as LiveRunRow[];
+
+  const runs = new Map<string, LiveRunRow>();
+  const byAgent = new Map<string, string[]>();
+  const add = (agentId: string, runId: string) => {
+    const list = byAgent.get(agentId);
+    if (!list) byAgent.set(agentId, [runId]);
+    else if (!list.includes(runId)) list.push(runId);
+  };
+
+  for (const r of rows) {
+    runs.set(r.runId, { ...r, ageSec: Math.max(0, r.ageSec ?? 0) });
+    if (r.initiatingAgentId) add(r.initiatingAgentId, r.runId);
+  }
+  if (runs.size === 0) return { runs, byAgent };
+
+
+  // Participants beyond the initiator. Unbounded by time on purpose: a long
+  // detached run's worker may have logged only at the start.
+  const ids = [...runs.keys()];
+  const marks = ids.map(() => '?').join(',');
+  const parts = db
+    .prepare(
+      `SELECT DISTINCT run_id AS runId, agent_id AS agentId
+         FROM hive_mind
+        WHERE run_id IN (${marks}) AND agent_id IS NOT NULL`,
+    )
+    .all(...ids) as { runId: string; agentId: string }[];
+  for (const p of parts) add(p.agentId, p.runId);
+
+  return { runs, byAgent };
+}
+
+/**
+ * Metadata for runs that produced events in the window but are no longer live.
+ *
+ * Without this a finished run's lane renders with origin/session unknown, so a
+ * human cannot tell WHICH conversation the lane is — which defeats the point of
+ * splitting lanes out. Live runs already carry their own metadata; this fills
+ * the rest in one query.
+ */
+function readRunMeta(
+  db: ReturnType<typeof getDb>,
+  runIds: string[],
+): Map<string, LiveRunRow> {
+  const out = new Map<string, LiveRunRow>();
+  if (runIds.length === 0) return out;
+  const marks = runIds.map(() => '?').join(',');
+  const rows = db
+    .prepare(
+      `SELECT id                  AS runId,
+              session_id          AS sessionId,
+              origin,
+              status,
+              initiating_agent_id AS initiatingAgentId,
+              CAST((julianday('now') - julianday(started_at)) * 86400 AS INTEGER) AS ageSec
+         FROM runs
+        WHERE id IN (${marks})`,
+    )
+    .all(...runIds) as LiveRunRow[];
+  for (const r of rows) out.set(r.runId, { ...r, ageSec: Math.max(0, r.ageSec ?? 0) });
+  return out;
+}
+
 /**
  * Latest attributable activity per agent, plus recent agent-to-agent pairs.
  *
@@ -467,6 +672,7 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
   const db = getDb();
   const safeWindow = Number.isFinite(windowSec) ? Math.min(Math.max(windowSec, 30), 86400) : 900;
   const cutoff = `-${Math.round(safeWindow)} seconds`;
+  const liveRuns = readLiveRuns(db);
 
   // Pull the whole attributed window, newest first, and classify in JS.
   //
@@ -483,6 +689,7 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
               action,
               summary,
               metadata,
+              run_id AS runId,
               created_at AS at,
               CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER) AS ageSec
          FROM hive_mind
@@ -493,11 +700,17 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
     )
     .all(cutoff) as {
       agentId: string; action: string; summary: string; metadata: string | null;
-      at: string; ageSec: number;
+      runId: string | null; at: string; ageSec: number;
     }[];
 
   const activity: Record<string, NeuroLabActivity> = {};
-  const stats = { scanned: rows.length, bookkeeping: 0, deduped: 0, kept: 0 };
+  const stats = {
+    scanned: rows.length, bookkeeping: 0, deduped: 0, kept: 0,
+    liveRuns: liveRuns.runs.size, liveAgents: liveRuns.byAgent.size, runOnlyAgents: 0,
+  };
+
+  /** Per-agent lane buckets, keyed by run id ('' for the unscoped lane). */
+  const laneEvents = new Map<string, Map<string, NeuroLabEvent[]>>();
 
   // Same-second dedup needs to know which (agent, second, tool) slots are
   // claimed by a richer dedicated event. Rows arrive newest-first but the
@@ -529,12 +742,26 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
       detail: ev.detail,
       at: r.at,
       ageSec: Math.max(0, r.ageSec ?? 0),
+      runId: r.runId,
     };
+
+    // Bucket into its lane. tool_call is 93% run-attributed (590 of 634/day),
+    // so the dominant exec stream lands in the right lane; the rest collect in
+    // the unscoped lane rather than being dropped or misattributed.
+    let lanes = laneEvents.get(r.agentId);
+    if (!lanes) { lanes = new Map(); laneEvents.set(r.agentId, lanes); }
+    const key = r.runId ?? '';
+    const bucket = lanes.get(key);
+    if (!bucket) lanes.set(key, [entry]);
+    else if (bucket.length < FEED_PER_AGENT) bucket.push(entry);
 
     const existing = activity[r.agentId];
     if (!existing) {
       // First row for this agent is the newest, so it fixes liveness.
-      activity[r.agentId] = { ...entry, recent: [entry], lastSeenSec: entry.ageSec };
+      activity[r.agentId] = {
+        ...entry, recent: [entry], lastSeenSec: entry.ageSec,
+        working: false, stale: false, lanes: [], liveRunCount: 0,
+      };
       continue;
     }
     if (existing.recent.length < FEED_PER_AGENT) existing.recent.push(entry);
@@ -548,8 +775,90 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
         ...entry,
         recent: existing.recent,
         lastSeenSec: existing.lastSeenSec,
+        working: false, stale: false, lanes: [], liveRunCount: 0,
       };
     }
+  }
+
+  // Fill in metadata for finished runs that still have events in the window,
+  // so every lane can say which conversation it belongs to.
+  const seenRunIds = new Set<string>();
+  for (const lanes of laneEvents.values()) {
+    for (const k of lanes.keys()) if (k && !liveRuns.runs.has(k)) seenRunIds.add(k);
+  }
+  const runMeta = readRunMeta(db, [...seenRunIds].slice(0, 400));
+  const runInfo = (id: string) => liveRuns.runs.get(id) ?? runMeta.get(id);
+
+  // ── Lanes + authoritative liveness ────────────────────────────────────────
+  //
+  // Agents with a live run but NO events must still appear: a run seconds old
+  // has zero hive rows, so this is the only way the floor reflects an agent at
+  // the moment it starts working rather than once it first logs.
+  for (const agentId of liveRuns.byAgent.keys()) {
+    if (!activity[agentId]) {
+      stats.runOnlyAgents++;
+      activity[agentId] = {
+        agentId, action: 'run_started', kind: 'think',
+        label: 'starting', detail: null,
+        at: new Date().toISOString(), ageSec: 0, runId: null,
+        recent: [], lastSeenSec: 0,
+        working: true, stale: false, lanes: [], liveRunCount: 0,
+      };
+    }
+  }
+
+  for (const [agentId, act] of Object.entries(activity)) {
+    const liveIds = liveRuns.byAgent.get(agentId) ?? [];
+    const buckets = laneEvents.get(agentId) ?? new Map<string, NeuroLabEvent[]>();
+
+    // Every lane we know of: live runs (even with no events) plus any run that
+    // produced events in the window (which may have since finished).
+    const keys = new Set<string>([...liveIds, ...buckets.keys()]);
+
+    // Attach unscoped events to the single live run when there is exactly one.
+    // With two or more, guessing would file work under the wrong conversation —
+    // a wrong attribution is worse than an honest unscoped lane.
+    const unscoped = buckets.get('') ?? [];
+    const soleLive = liveIds.length === 1 ? liveIds[0] : null;
+    if (soleLive && unscoped.length) {
+      const merged = [...(buckets.get(soleLive) ?? []), ...unscoped]
+        .sort((a, b) => a.ageSec - b.ageSec)
+        .slice(0, FEED_PER_AGENT);
+      buckets.set(soleLive, merged);
+      keys.delete('');
+    }
+
+    const lanes: NeuroLabLane[] = [...keys].map((key) => {
+      const run = key ? runInfo(key) : undefined;
+      const recent = (buckets.get(key) ?? []).slice(0, FEED_PER_AGENT);
+      // Headline mirrors the agent-level rule: skip an uninformative echo when
+      // a real event sits behind it.
+      const headline =
+        recent.find((e) => !ECHO_ACTIONS.has(e.action)) ?? recent[0] ?? null;
+      return {
+        runId: key || null,
+        origin: run?.origin ?? null,
+        sessionId: run?.sessionId ?? null,
+        status: run?.status ?? null,
+        live: !!run && LIVE_RUN_STATUS.has(run.status),
+        ageSec: run?.ageSec ?? null,
+        headline,
+        recent,
+      };
+    });
+
+    // Live first, then by most recent activity. The lane you need to read is
+    // the one that is running, not the one that happens to sort first.
+    lanes.sort((a, b) => {
+      if (a.live !== b.live) return a.live ? -1 : 1;
+      return (a.headline?.ageSec ?? 1e9) - (b.headline?.ageSec ?? 1e9);
+    });
+
+    act.lanes = lanes;
+    act.liveRunCount = lanes.filter((l) => l.live).length;
+    // UNION, not replacement — see NeuroLabActivity.working.
+    act.working = act.liveRunCount > 0 || act.lastSeenSec <= NEUROLAB_ACTIVE_SEC;
+    act.stale = act.liveRunCount === 0 && act.lastSeenSec > NEUROLAB_ACTIVE_SEC;
   }
 
   // Agent-to-agent conversations drive co-location: the only honest reason to
@@ -570,7 +879,14 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
     )
     .all(cutoff) as NeuroLabPair[];
 
-  return { now: new Date().toISOString(), windowSec: safeWindow, activity, pairs, stats };
+  return {
+    now: new Date().toISOString(),
+    windowSec: safeWindow,
+    activeSec: NEUROLAB_ACTIVE_SEC,
+    activity,
+    pairs,
+    stats,
+  };
 }
 
 /** Back-compat alias: the old name for what is now formatEvent. */
