@@ -39,10 +39,18 @@
  *   (it is already, this file does not change that), so the allowlist is the
  *   only thing standing between the cache dir and an attacker's loop.
  *
- * - The cache path mirrors the URL path exactly. If this module's route is
- *   ever registered AFTER the generic /uploads/* handler, that handler still
- *   serves already-cached thumbnails correctly — it just loses on-demand
- *   generation. Degrading to "cache-only" beats degrading to 404.
+ * - ROUTE ORDER IS LOAD-BEARING, not a nicety. The thumbnail route in
+ *   server.ts MUST be registered before the generic /uploads/* handler.
+ *   The cache path mirrors the URL path in directory but NOT in extension:
+ *   a request for `.../thumb/96/<name>.png` is served from `<name>.jpg`
+ *   whenever the source is opaque, because the encoder is chosen by alpha
+ *   content, not by the requested name. So the generic static handler cannot
+ *   stand in for this route — it looks for the literal path and 404s. If the
+ *   ordering is ever inverted, every avatar silently loses its thumbnail and
+ *   falls back to... nothing, because the frontend is already pointing at the
+ *   thumb URL. `thumbUrl matches the route shape the server registers` in the
+ *   test file pins the shape; the ordering itself is enforced by this comment
+ *   and the one at the call site.
  */
 
 import fs from 'node:fs';

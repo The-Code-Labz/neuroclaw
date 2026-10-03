@@ -295,9 +295,12 @@ const NeuroRoom = () => {
     return map[a.role] || 'var(--muted)';
   };
 
+  // Returns <img> props (thumbnail src + self-healing fallback), or null when
+  // the agent has no avatar. 22px box, so the 48px thumb covers 2x DPI.
   const agentAvatar = (agentId) => {
     const raw = liveAgents.find(x => x.id === agentId)?._raw?.avatar_url || null;
-    return raw ? (window.NC_AVATAR?.thumb(raw, 96) || raw) : null;
+    if (!raw) return null;
+    return window.NC_AVATAR?.imgProps(raw, 48) ?? { src: raw };
   };
 
   const isSelected = (id) => id === 'all'
@@ -351,10 +354,12 @@ const NeuroRoom = () => {
             {liveAgents.map(agent => {
               const color   = agentColor(agent.id);
               const speaking = agentSpeaking === agent.id;
-              const rawAvatar = agent._raw?.avatar_url || null;
               // 24px container — the 48px thumb covers 2x DPI without pulling
               // the ~2 MB original.
-              const avatarUrl = rawAvatar ? (window.NC_AVATAR?.thumb(rawAvatar, 48) || rawAvatar) : null;
+              const avatarUrl = agent._raw?.avatar_url || null;
+              const avatarProps = avatarUrl
+                ? (window.NC_AVATAR?.imgProps(avatarUrl, 48) ?? { src: avatarUrl })
+                : null;
               return (
                 <div key={agent.id} onClick={() => selectAgent(agent.id)} style={{
                   background: isSelected(agent.id) ? `${color}15` : 'transparent',
@@ -364,7 +369,7 @@ const NeuroRoom = () => {
                 }}>
                   <div style={{ width:24, height:24, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:6, display:'flex', alignItems:'center', justifyContent:'center', fontSize:12, overflow:'hidden', flexShrink:0 }}>
                     {avatarUrl
-                      ? <img src={avatarUrl} loading="lazy" style={{ width:'100%', height:'100%', objectFit:'cover' }} />
+                      ? <img {...avatarProps} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
                       : agent.name?.[0]?.toUpperCase() || '?'}
                   </div>
                   <div style={{ flex:1, minWidth:0 }}>
@@ -425,7 +430,7 @@ const NeuroRoom = () => {
               <div key={msg.id} style={{ display:'flex', gap:8 }}>
                 <div style={{ width:22, height:22, background:`${color}15`, border:`1px solid ${color}33`, borderRadius:5, display:'flex', alignItems:'center', justifyContent:'center', fontSize:11, fontWeight:700, flexShrink:0, marginTop:2, color, overflow:'hidden' }}>
                   {msgAvatar
-                    ? <img src={msgAvatar} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
+                    ? <img {...msgAvatar} style={{ width:'100%', height:'100%', objectFit:'cover' }} />
                     : msg.agentName?.[0]?.toUpperCase() || '?'}
                 </div>
                 <div style={{ maxWidth:'80%' }}>

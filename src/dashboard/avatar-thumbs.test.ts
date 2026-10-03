@@ -237,3 +237,82 @@ test('every allowlisted size round-trips through thumbUrl into a valid route', (
     assert.equal(Number(m[1]), size);
   }
 });
+
+// ── Cross-file invariants ─────────────────────────────────────────────────
+// These parse source rather than behaviour, because the failures they catch
+// are structural: a drifting URL shape, a reordered route, or a sixth avatar
+// render site added at full resolution. All three are invisible at runtime
+// until someone notices the tab is slow again.
+
+const REPO_ROOT = path.resolve(ORIGINAL_CWD);
+const V2_SRC = path.join(REPO_ROOT, 'src', 'dashboard', 'v2', 'src');
+
+function readSrc(rel: string): string {
+  return fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+}
+
+test('frontend helper and backend route agree on the thumbnail URL shape', () => {
+  const liveData = readSrc('src/dashboard/v2/src/live-data.jsx');
+  const server = readSrc('src/dashboard/server.ts');
+
+  // The frontend builds this template literal; the server registers this
+  // pattern. If either side is edited alone, every avatar 404s.
+  assert.match(liveData, /\/uploads\/avatars\/thumb\/\$\{want\}\/\$\{filename\}/,
+    'live-data.jsx must build /uploads/avatars/thumb/<size>/<filename>');
+  assert.match(server, /['"]\/uploads\/avatars\/thumb\/:size\/:filename['"]/,
+    'server.ts must register /uploads/avatars/thumb/:size/:filename');
+
+  // Size allowlists must match too — a frontend size the server refuses is a
+  // guaranteed 404.
+  const feSizes = /const NC_THUMB_SIZES = \[([^\]]+)\]/.exec(liveData);
+  assert.ok(feSizes, 'live-data.jsx must declare NC_THUMB_SIZES');
+  const parsed = feSizes[1].split(',').map((s) => Number(s.trim())).filter((n) => !Number.isNaN(n));
+  assert.deepEqual(parsed, [...THUMB_SIZES],
+    'frontend NC_THUMB_SIZES must equal the backend THUMB_SIZES allowlist');
+});
+
+test('thumbnail route is registered BEFORE the generic /uploads/* handler', () => {
+  // Order is load-bearing: the cached file extension is chosen by alpha
+  // content, so a `.png` request is served from a `.jpg` on disk. The generic
+  // static handler looks for the literal path and cannot stand in — invert
+  // the order and every avatar 404s.
+  const server = readSrc('src/dashboard/server.ts');
+  const thumbAt = server.indexOf("'/uploads/avatars/thumb/:size/:filename'");
+  const wildcardAt = server.indexOf("app.get('/uploads/*'");
+  assert.ok(thumbAt > -1, 'thumbnail route must exist');
+  assert.ok(wildcardAt > -1, 'generic uploads route must exist');
+  assert.ok(thumbAt < wildcardAt,
+    'thumbnail route must be registered before the /uploads/* wildcard');
+});
+
+test('no page renders a raw full-resolution avatar_url', () => {
+  // The whole point of this change is that nothing pulls the ~2.09 MB
+  // original into a 24-32px box. A new page doing `src={x.avatar_url}`
+  // silently reintroduces the 170 MB roster.
+  const pages = fs.readdirSync(V2_SRC).filter((f) => f.endsWith('.jsx'));
+  const offenders: string[] = [];
+  for (const file of pages) {
+    const text = fs.readFileSync(path.join(V2_SRC, file), 'utf8');
+    for (const line of text.split('\n')) {
+      // An <img src=...> that interpolates an avatar_url without routing it
+      // through the NC_AVATAR helper.
+      if (/<img[^>]*\bsrc=\{[^}]*avatar_url/i.test(line) && !/NC_AVATAR/.test(line)) {
+        offenders.push(`${file}: ${line.trim().slice(0, 110)}`);
+      }
+    }
+  }
+  assert.deepEqual(offenders, [],
+    'avatar <img> tags must go through window.NC_AVATAR (thumb/imgProps)');
+});
+
+test('the self-healing fallback guards against an infinite error loop', () => {
+  // onError swapping src back to the original is only safe if it cannot
+  // re-fire when the original ALSO 404s.
+  const liveData = readSrc('src/dashboard/v2/src/live-data.jsx');
+  const m = /imgProps\s*\([\s\S]*?\n  \},/.exec(liveData);
+  assert.ok(m, 'imgProps must exist in live-data.jsx');
+  const body = m[0];
+  assert.match(body, /onError/, 'imgProps must install an onError fallback');
+  assert.match(body, /ncAvatarFellBack/, 'onError must set a one-shot guard flag');
+  assert.match(body, /ncAvatarFellBack === '1'/, 'onError must check the guard before retrying');
+});

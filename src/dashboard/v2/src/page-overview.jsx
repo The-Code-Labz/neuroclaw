@@ -232,7 +232,7 @@ const Overview = () => {
             <div key={ag.id} className="ov-roster-row">
               <div className="ov-roster-avatar" style={{ background: ag.temp ? 'radial-gradient(circle, rgba(139,92,246,0.5), rgba(139,92,246,0.1))' : 'radial-gradient(circle, color-mix(in srgb, var(--accent) 50%, transparent), color-mix(in srgb, var(--accent) 10%, transparent))', border: `1px solid ${ag.temp ? 'rgba(139,92,246,0.5)' : 'var(--line-hard)'}` }}>
                 {ag._raw?.avatar_url
-                  ? <img src={window.NC_AVATAR?.thumb(ag._raw.avatar_url, 96) || ag._raw.avatar_url} loading="lazy" style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 'inherit' }} />
+                  ? <img {...(window.NC_AVATAR?.imgProps(ag._raw.avatar_url, 96) ?? { src: ag._raw.avatar_url })} style={{ width: '100%', height: '100%', objectFit: 'cover', borderRadius: 'inherit' }} />
                   : ag.name[0]}
               </div>
               <div style={{ minWidth: 0 }}>

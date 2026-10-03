@@ -130,6 +130,37 @@ window.NC_AVATAR = {
     if (!filename) return url;
     return `/uploads/avatars/thumb/${want}/${filename}`;
   },
+
+  /**
+   * Props for an <img> that renders the thumbnail but SELF-HEALS back to the
+   * original if the thumbnail cannot be fetched.
+   *
+   * This matters because the thumbnail route can legitimately 404 while the
+   * frontend is already pointing at it: between deploying this bundle and
+   * restarting the server, or if the route is ever registered after the
+   * generic /uploads/* handler (which cannot stand in for it — the cached
+   * file's extension is chosen by alpha content, so a `.png` request is
+   * served from a `.jpg` on disk). Without this, that window is a blank
+   * avatar everywhere; with it, the worst case is the old heavy image.
+   *
+   * Spread onto an <img>:  <img {...window.NC_AVATAR.imgProps(url, 96)} />
+   */
+  imgProps(url, size = 96) {
+    const thumb = this.thumb(url, size);
+    return {
+      src: thumb,
+      loading: 'lazy',
+      onError: (e) => {
+        const el = e.currentTarget;
+        // Guard the loop: if the ORIGINAL also fails we must stop, or the
+        // error handler re-fires forever on a missing file.
+        if (!el || el.dataset.ncAvatarFellBack === '1') return;
+        el.dataset.ncAvatarFellBack = '1';
+        if (url && el.src !== url) el.src = url;
+      },
+    };
+  },
+
   sizes: NC_THUMB_SIZES,
 };
 
