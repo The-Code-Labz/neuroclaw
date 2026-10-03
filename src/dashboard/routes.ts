@@ -71,6 +71,7 @@ import { spendLastHourWithCost, spendByTierLastHour, spendByModelLastHour, spend
 import { defaultAnthropicModel } from '../system/model-defaults';
 import { getWikiTree, getWikiArticle } from './wiki-loader';
 import { warmThumbs } from './avatar-thumbs';
+import { getNeuroLabActivity } from './neurolab-activity';
 import {
   listSkills, clearSkillCache, getSkill,
   createSkill, updateSkill, deleteSkill,
@@ -6703,6 +6704,13 @@ except Exception as e:
     });
   });
   app.get('/api/hive',          (c) => c.json(getHiveEvents(intQuery(c.req.query('limit'), 100))));
+
+  // NeuroLab floor state: latest ATTRIBUTED activity per agent + recent
+  // agent-to-agent pairs. Deliberately not /api/hive: that endpoint is 71%
+  // mcp_probe_ok with zero agent attribution, which is what used to drive the
+  // floor and made every agent stampede into one room. See neurolab-activity.ts.
+  app.get('/api/neurolab/activity', (c) =>
+    c.json(getNeuroLabActivity(intQuery(c.req.query('window'), 900))));
 
   app.get('/api/hive/stream', (c) => {
     return streamSSE(c, async (stream) => {
