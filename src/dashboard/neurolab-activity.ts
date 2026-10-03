@@ -278,6 +278,68 @@ export interface NeuroLabEvent {
 }
 
 /**
+ * One traced tool execution, straight out of `run_steps`.
+ *
+ * WHY THIS EXISTS SEPARATELY FROM NeuroLabEvent
+ * --------------------------------------------
+ * `hive_mind.tool_call` and `run_steps` are the SAME events, dual-written by
+ * the same middleware (`invokeTool` → `logToolCall` + `startRunStep`). Measured
+ * over 24h: 631 hive tool_call rows vs 628 run_steps rows. But they carry very
+ * different fidelity, and NeuroLab was reading the LOSSY copy:
+ *
+ *   hive_mind.tool_call  →  one truncated TEXT summary. 76% are cut mid-JSON,
+ *                           so the formatter's parse fails on the MAJORITY of
+ *                           rows and falls back to prose guessing. No duration,
+ *                           no outcome, no ordering.
+ *   run_steps            →  structured columns: tool_name, status (including
+ *                           'running'), duration_ms, attempts, input_preview,
+ *                           error_text, and a per-run monotonic `seq`.
+ *                           100% agent-attributed (628/628 in 24h).
+ *
+ * Three things only this table can answer, all of which the floor needs:
+ *
+ *   1. IN FLIGHT. `startRunStep` inserts status='running' BEFORE the tool
+ *      executes and settles it in a `finally`. So "Oracle is 40s into an
+ *      ssh_run" is a fact already in the database, never read until now.
+ *      Measured over 24h: 131 steps ran >5s, 50 ran >30s, max 919s — a real,
+ *      frequently-occupied in-flight window the hive-only feed could only
+ *      ever render as silence. This is the direct cause of the "run is live
+ *      and has not logged a step yet" dead bubble.
+ *   2. OUTCOME. 216 error and 121 blocked rows all-time. The hive feed
+ *      flattens every one of these into an undifferentiated "executing".
+ *   3. ORDER. `seq` is assigned synchronously in dispatch order, so a turn
+ *      reads as a sequence instead of being reconstructed from same-second
+ *      timestamps.
+ *
+ * KNOWN GAP (carried, not papered over): `output_preview` is deliberately
+ * withheld by run-steps.ts pending a literal-secret scrub source (its §4.2
+ * spec-gap note), so `output` is always null today. The field exists so the
+ * UI contract does not change when that is wired.
+ */
+export interface NeuroLabStep {
+  /** Per-run monotonic dispatch order. 0 when the step had no run_id. */
+  seq: number;
+  /** Registry tool name, e.g. 'ssh_run'. */
+  tool: string;
+  /** running | success | error | rate_limited | blocked. */
+  status: string;
+  /** True when status is 'running' — a tool is executing RIGHT NOW. */
+  inFlight: boolean;
+  /** Settled wall time. Null while in flight. */
+  durationMs: number | null;
+  /** Seconds since dispatch. For an in-flight step this is the "so far". */
+  elapsedSec: number;
+  /** Truncated, redacted argument preview. */
+  input: string | null;
+  /** Always null today — see KNOWN GAP above. */
+  output: string | null;
+  /** Failure text when status is error/blocked/rate_limited. */
+  error: string | null;
+  /** >1 when the middleware retried internally. */
+  attempts: number;
+}
+
+/**
  * One concurrent line of work for an agent.
  *
  * An agent is NOT doing one thing at a time. Measured over 7 days, Oracle
@@ -310,6 +372,17 @@ export interface NeuroLabLane {
   headline: NeuroLabEvent | null;
   /** Newest-first, up to FEED_PER_AGENT. */
   recent: NeuroLabEvent[];
+  /**
+   * Traced tool executions for this lane, newest-first. The high-fidelity
+   * view of the same work `recent` describes — see NeuroLabStep.
+   */
+  steps: NeuroLabStep[];
+  /**
+   * The step executing RIGHT NOW, if any. This is the strongest possible
+   * "what is this agent doing" signal: not "what it last finished", but what
+   * is mid-flight and for how long. Null when nothing is dispatched.
+   */
+  inFlight: NeuroLabStep | null;
 }
 
 /** The current event for an agent, plus its recent history. */
@@ -365,6 +438,18 @@ export interface NeuroLabActivity extends NeuroLabEvent {
 
   /** Count of lanes whose run is in a live state. */
   liveRunCount: number;
+
+  /**
+   * The step this agent has in flight right now, across all lanes. Null when
+   * nothing is dispatched.
+   *
+   * When present this is BOTH the honest headline and an unconditional
+   * liveness fact — a tool cannot be mid-execution for an idle agent. It is
+   * what closes the "stuck" gap from the remaining direction: a 919s ssh_run
+   * logs nothing for 15 minutes, so event recency AND run status can both be
+   * ambiguous while this is unambiguous.
+   */
+  inFlight: NeuroLabStep | null;
 }
 
 export interface NeuroLabPair {
@@ -401,6 +486,10 @@ export interface NeuroLabActivityResult {
     liveRuns: number; liveAgents: number;
     /** Agents present only because of a live run, with no events yet. */
     runOnlyAgents: number;
+    /** Agents visible ONLY via the step tracer, and traced steps read. */
+    stepOnlyAgents: number;
+    steps: number;
+    inFlightSteps: number;
   };
 }
 
@@ -630,6 +719,106 @@ function readLiveRuns(db: ReturnType<typeof getDb>): {
   return { runs, byAgent };
 }
 
+/** Max traced steps kept per (agent, lane) for the drill-down. */
+const STEPS_PER_LANE = 12;
+
+/**
+ * Traced tool executions for the window, bucketed by agent then lane.
+ *
+ * Two deliberate asymmetries against the hive read:
+ *
+ *   1. IN-FLIGHT ROWS IGNORE THE WINDOW. A `status='running'` row is included
+ *      no matter how old it is, because age is exactly the thing that makes it
+ *      interesting — the longest measured step is 919s, which a 900s window
+ *      would drop at the precise moment the agent had been stuck the longest.
+ *      run-steps.ts already sweeps genuinely-abandoned rows to 'error' after
+ *      30 min, so an unbounded 'running' read cannot accumulate crash debris.
+ *
+ *   2. STEPS ARE NOT DEDUPED AGAINST HIVE. Both feeds are served and the UI
+ *      picks per view: hive for the narrative stream (it has say/think events
+ *      run_steps structurally lacks), steps for execution detail. Merging them
+ *      into one list would double-count the ~630/day events that are in both.
+ */
+function readRunSteps(
+  db: ReturnType<typeof getDb>,
+  windowSec: number,
+): Map<string, Map<string, NeuroLabStep[]>> {
+  const nowMs = Date.now();
+  const cutoffMs = nowMs - windowSec * 1000;
+
+  const rows = db
+    .prepare(
+      `SELECT agent_id       AS agentId,
+              run_id         AS runId,
+              seq,
+              tool_name      AS tool,
+              status,
+              duration_ms    AS durationMs,
+              started_at_ms  AS startedAtMs,
+              input_preview  AS input,
+              error_text     AS error,
+              attempts
+         FROM run_steps
+        WHERE agent_id IS NOT NULL
+          AND (started_at_ms > ? OR status = 'running')
+        ORDER BY started_at_ms DESC
+        LIMIT 3000`,
+    )
+    .all(cutoffMs) as {
+      agentId: string; runId: string | null; seq: number; tool: string;
+      status: string; durationMs: number | null; startedAtMs: number;
+      input: string | null; error: string | null; attempts: number;
+    }[];
+
+  const out = new Map<string, Map<string, NeuroLabStep[]>>();
+  for (const r of rows) {
+    const step: NeuroLabStep = {
+      seq: r.seq,
+      tool: r.tool,
+      status: r.status,
+      inFlight: r.status === 'running',
+      durationMs: r.durationMs,
+      elapsedSec: Math.max(0, Math.round((nowMs - r.startedAtMs) / 1000)),
+      input: r.input,
+      // Withheld upstream by run-steps.ts (§4.2 scrub gap). Carried as null so
+      // the UI contract is stable when the real scrub lands.
+      output: null,
+      error: r.error,
+      attempts: r.attempts,
+    };
+    let lanes = out.get(r.agentId);
+    if (!lanes) { lanes = new Map(); out.set(r.agentId, lanes); }
+    const key = r.runId ?? '';
+    const bucket = lanes.get(key);
+    if (!bucket) lanes.set(key, [step]);
+    else if (bucket.length < STEPS_PER_LANE) bucket.push(step);
+  }
+  return out;
+}
+
+/** Human label for a traced step, mirroring the hive formatter's shape. */
+function stepLabel(step: NeuroLabStep): { label: string; detail: string | null } {
+  let detail: string | null = null;
+  if (step.error) {
+    detail = step.error.slice(0, DETAIL_MAX);
+  } else if (step.input) {
+    // input_preview is a JSON object string. Pull the most human field rather
+    // than rendering braces into a bubble.
+    try {
+      const parsed = JSON.parse(step.input) as Record<string, unknown>;
+      for (const k of ['command', 'query', 'path', 'title', 'prompt', 'message', 'pattern', 'name']) {
+        const v = parsed[k];
+        if (typeof v === 'string' && v.trim()) { detail = v.trim().slice(0, DETAIL_MAX); break; }
+      }
+    } catch {
+      // 240-char cap means a long arg object arrives truncated mid-JSON, so
+      // parse failure is the EXPECTED path for big calls, not an edge case.
+      detail = step.input.replace(/^\{"?/, '').slice(0, DETAIL_MAX);
+    }
+  }
+  return { label: step.tool, detail };
+}
+
 /**
  * Metadata for runs that produced events in the window but are no longer live.
  *
@@ -673,6 +862,7 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
   const safeWindow = Number.isFinite(windowSec) ? Math.min(Math.max(windowSec, 30), 86400) : 900;
   const cutoff = `-${Math.round(safeWindow)} seconds`;
   const liveRuns = readLiveRuns(db);
+  const stepLanes = readRunSteps(db, safeWindow);
 
   // Pull the whole attributed window, newest first, and classify in JS.
   //
@@ -707,6 +897,9 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
   const stats = {
     scanned: rows.length, bookkeeping: 0, deduped: 0, kept: 0,
     liveRuns: liveRuns.runs.size, liveAgents: liveRuns.byAgent.size, runOnlyAgents: 0,
+    stepOnlyAgents: 0,
+    steps: [...stepLanes.values()].reduce((n, m) => n + [...m.values()].reduce((k, b) => k + b.length, 0), 0),
+    inFlightSteps: [...stepLanes.values()].reduce((n, m) => n + [...m.values()].reduce((k, b) => k + b.filter((s) => s.inFlight).length, 0), 0),
   };
 
   /** Per-agent lane buckets, keyed by run id ('' for the unscoped lane). */
@@ -760,7 +953,7 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
       // First row for this agent is the newest, so it fixes liveness.
       activity[r.agentId] = {
         ...entry, recent: [entry], lastSeenSec: entry.ageSec,
-        working: false, stale: false, lanes: [], liveRunCount: 0,
+        working: false, stale: false, lanes: [], liveRunCount: 0, inFlight: null,
       };
       continue;
     }
@@ -775,7 +968,7 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
         ...entry,
         recent: existing.recent,
         lastSeenSec: existing.lastSeenSec,
-        working: false, stale: false, lanes: [], liveRunCount: 0,
+        working: false, stale: false, lanes: [], liveRunCount: 0, inFlight: null,
       };
     }
   }
@@ -802,18 +995,52 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
         label: 'starting', detail: null,
         at: new Date().toISOString(), ageSec: 0, runId: null,
         recent: [], lastSeenSec: 0,
-        working: true, stale: false, lanes: [], liveRunCount: 0,
+        working: true, stale: false, lanes: [], liveRunCount: 0, inFlight: null,
       };
     }
+  }
+
+  // Agents known ONLY from the step tracer. run_steps is 100% agent-attributed
+  // where hive_mind is not, so a step can exist for an agent with no usable
+  // hive row and no live run (e.g. its run already ended but a long step is
+  // still the most recent truth about it). Without this they vanish from the
+  // floor despite having the highest-fidelity evidence of all.
+  for (const [agentId, lanes] of stepLanes) {
+    if (activity[agentId]) continue;
+    // In-flight wins outright; otherwise the most recent step.
+    let best: NeuroLabStep | null = null;
+    const rank = (s: NeuroLabStep) => (s.inFlight ? 1 : 0);
+    for (const bucket of lanes.values()) {
+      for (const s of bucket) {
+        if (!best) { best = s; continue; }
+        if (rank(s) > rank(best)) { best = s; continue; }
+        if (rank(s) === rank(best) && s.elapsedSec < best.elapsedSec) best = s;
+      }
+    }
+    if (!best) continue;
+    stats.stepOnlyAgents++;
+    const lbl = stepLabel(best);
+    activity[agentId] = {
+      agentId, action: 'tool_call', kind: 'exec',
+      label: lbl.label, detail: lbl.detail,
+      at: new Date(Date.now() - best.elapsedSec * 1000).toISOString(),
+      ageSec: best.elapsedSec, runId: null,
+      recent: [], lastSeenSec: best.elapsedSec,
+      working: false, stale: false, lanes: [], liveRunCount: 0, inFlight: null,
+    };
   }
 
   for (const [agentId, act] of Object.entries(activity)) {
     const liveIds = liveRuns.byAgent.get(agentId) ?? [];
     const buckets = laneEvents.get(agentId) ?? new Map<string, NeuroLabEvent[]>();
+    const stepBuckets = stepLanes.get(agentId) ?? new Map<string, NeuroLabStep[]>();
 
-    // Every lane we know of: live runs (even with no events) plus any run that
-    // produced events in the window (which may have since finished).
-    const keys = new Set<string>([...liveIds, ...buckets.keys()]);
+    // Every lane we know of: live runs (even with no events), any run that
+    // produced events in the window, and any run that produced a TRACED STEP.
+    // The last source matters on its own: a step is 100% agent-attributed
+    // where the hive row may not be, so a lane can be visible in the tracer
+    // and invisible in the event feed.
+    const keys = new Set<string>([...liveIds, ...buckets.keys(), ...stepBuckets.keys()]);
 
     // Attach unscoped events to the single live run when there is exactly one.
     // With two or more, guessing would file work under the wrong conversation —
@@ -827,14 +1054,59 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
       buckets.set(soleLive, merged);
       keys.delete('');
     }
+    // Same merge for unscoped STEPS — 7% of steps carry no run_id, and the
+    // single-live-run rule is the same one: attach when unambiguous, keep an
+    // honest unscoped lane when not.
+    const unscopedSteps = stepBuckets.get('') ?? [];
+    if (soleLive && unscopedSteps.length) {
+      const merged = [...(stepBuckets.get(soleLive) ?? []), ...unscopedSteps]
+        .sort((a, b) => a.elapsedSec - b.elapsedSec)
+        .slice(0, STEPS_PER_LANE);
+      stepBuckets.set(soleLive, merged);
+      keys.delete('');
+    }
 
     const lanes: NeuroLabLane[] = [...keys].map((key) => {
       const run = key ? runInfo(key) : undefined;
       const recent = (buckets.get(key) ?? []).slice(0, FEED_PER_AGENT);
-      // Headline mirrors the agent-level rule: skip an uninformative echo when
-      // a real event sits behind it.
-      const headline =
-        recent.find((e) => !ECHO_ACTIONS.has(e.action)) ?? recent[0] ?? null;
+      const steps = (stepBuckets.get(key) ?? []).slice(0, STEPS_PER_LANE);
+      const inFlight = steps.find((s) => s.inFlight) ?? null;
+
+      // Headline precedence, strongest evidence first:
+      //
+      //   1. An IN-FLIGHT step. A tool mid-execution is not "what this lane
+      //      last did", it is what the lane IS doing — and it is the only
+      //      source that stays truthful through a 919s call that logs nothing.
+      //      This is what replaces the "run is live and has not logged a step
+      //      yet" dead bubble with the actual command.
+      //   2. A real hive event (echoes skipped), which carries say/think
+      //      activity the tracer structurally cannot see.
+      //   3. The newest SETTLED step — reached when the hive row for this work
+      //      was truncated past usefulness or carried no run_id.
+      //   4. Whatever event is left, echo included.
+      let headline: NeuroLabEvent | null =
+        recent.find((e) => !ECHO_ACTIONS.has(e.action)) ?? null;
+      if (inFlight) {
+        const lbl = stepLabel(inFlight);
+        headline = {
+          agentId, action: 'tool_running', kind: 'exec',
+          label: lbl.label, detail: lbl.detail,
+          at: new Date(Date.now() - inFlight.elapsedSec * 1000).toISOString(),
+          ageSec: inFlight.elapsedSec, runId: key || null,
+        };
+      } else if (!headline && steps.length) {
+        const s = steps[0];
+        const lbl = stepLabel(s);
+        headline = {
+          agentId, action: 'tool_call', kind: 'exec',
+          label: lbl.label, detail: lbl.detail,
+          at: new Date(Date.now() - s.elapsedSec * 1000).toISOString(),
+          ageSec: s.elapsedSec, runId: key || null,
+        };
+      } else if (!headline) {
+        headline = recent[0] ?? null;
+      }
+
       return {
         runId: key || null,
         origin: run?.origin ?? null,
@@ -844,18 +1116,24 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
         ageSec: run?.ageSec ?? null,
         headline,
         recent,
+        steps,
+        inFlight,
       };
     });
 
-    // Live first, then by most recent activity. The lane you need to read is
-    // the one that is running, not the one that happens to sort first.
+    // Sort precedence: a lane with a tool IN FLIGHT outranks even a live lane
+    // that is merely open, because that is the one actually executing right
+    // now. Then live runs, then most recent activity.
     lanes.sort((a, b) => {
+      const fa = a.inFlight ? 1 : 0, fb = b.inFlight ? 1 : 0;
+      if (fa !== fb) return fb - fa;
       if (a.live !== b.live) return a.live ? -1 : 1;
       return (a.headline?.ageSec ?? 1e9) - (b.headline?.ageSec ?? 1e9);
     });
 
     act.lanes = lanes;
     act.liveRunCount = lanes.filter((l) => l.live).length;
+    act.inFlight = lanes.find((l) => l.inFlight)?.inFlight ?? null;
 
     // The desk headline MUST come from the live-first lane, not from the raw
     // newest-row scan above. That scan predates lanes and knows nothing about
@@ -879,9 +1157,22 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
       act.runId = lead.runId;
     }
 
-    // UNION, not replacement — see NeuroLabActivity.working.
-    act.working = act.liveRunCount > 0 || act.lastSeenSec <= NEUROLAB_ACTIVE_SEC;
-    act.stale = act.liveRunCount === 0 && act.lastSeenSec > NEUROLAB_ACTIVE_SEC;
+    // THREE-WAY UNION, not replacement — see NeuroLabActivity.working.
+    //
+    // `inFlight` is the third and strongest member, and it closes the last
+    // "stuck" gap. The other two can BOTH be wrong at once on a long call:
+    // a 919s ssh_run logs no hive row for 15 minutes (so recency goes stale)
+    // and if its parent run was already reaped or the step carried no run_id
+    // (7% do not) there is no live run either. A row sitting at
+    // status='running' is unambiguous — a tool cannot be mid-execution for an
+    // idle agent.
+    //
+    // NOTE the deliberate asymmetry: inFlight feeds `working`/`stale` but
+    // never `lastSeenSec`. An in-flight step's elapsed time is LARGE by
+    // definition on exactly the calls that matter, so folding it into the
+    // liveness clock would re-create the false-idle bug it exists to fix.
+    act.working = !!act.inFlight || act.liveRunCount > 0 || act.lastSeenSec <= NEUROLAB_ACTIVE_SEC;
+    act.stale = !act.inFlight && act.liveRunCount === 0 && act.lastSeenSec > NEUROLAB_ACTIVE_SEC;
   }
 
   // Agent-to-agent conversations drive co-location: the only honest reason to
