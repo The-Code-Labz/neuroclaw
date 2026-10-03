@@ -57,12 +57,22 @@ const FRESH = 'agent-freshrun';
 const DONE = 'agent-finished';
 /** NORUN: active right now but every event lacks run_id (the union guard). */
 const NORUN = 'agent-norunid';
+/**
+ * MIXED: one LIVE run and one FINISHED run, where the finished run's last
+ * event is NEWER than the live run's. Reproduces the production case where
+ * the desk showed a dropped run's `list_skills` while a running lane was
+ * active: the agent-level scan takes the newest ROW and knows nothing about
+ * run status, so "most recent action" and "what it is doing NOW" diverge.
+ */
+const MIXED = 'agent-mixedruns';
 
 const RUN_A = 'run-aaaa';
 const RUN_B = 'run-bbbb';
 const RUN_LONG = 'run-long';
 const RUN_FRESH = 'run-fresh';
 const RUN_DONE = 'run-done';
+const RUN_MIX_LIVE = 'run-mix-live';
+const RUN_MIX_DEAD = 'run-mix-dead';
 
 before(async () => {
   for (const f of ['', '-wal', '-shm']) {
@@ -122,6 +132,14 @@ before(async () => {
 
   // ── NORUN: active 20s ago, no run_id anywhere, no run row at all. ─────────
   ev(NORUN, 'tool_call', 'bash_run {"x":"now"}', tool('bash_run', 'now'), 20, null);
+
+  // ── MIXED: live run logged 400s ago; a DROPPED run logged 100s ago. ───────
+  // The newest ROW belongs to the dead run, so the agent-level scan picks it.
+  // The desk must show the LIVE lane instead.
+  run(RUN_MIX_LIVE, MIXED, 'discord', 'running', 'sess-live', 900);
+  run(RUN_MIX_DEAD, MIXED, 'discord', 'dropped', 'sess-dead', 3000);
+  ev(MIXED, 'tool_call', 'fs_write {"x":"current"}', tool('fs_write', 'current'), 400, RUN_MIX_LIVE);
+  ev(MIXED, 'tool_call', 'list_skills {"x":"abandoned"}', tool('list_skills', 'abandoned'), 100, RUN_MIX_DEAD);
 });
 
 // ── 1. parallelism ──────────────────────────────────────────────────────────
@@ -323,4 +341,45 @@ test('the backend serves liveness and lanes the frontend depends on', () => {
   assert.ok(/initiating_agent_id/.test(code),
     'a run seconds old has zero hive rows, so participation must seed from ' +
     'runs.initiating_agent_id or a just-started agent is absent from the floor');
+});
+
+// ── 3. the desk headline must be the LIVE lane ──────────────────────────────
+
+test('desk headline comes from the live lane, not the newest dead-run row', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const a = r.activity[MIXED];
+  assert.ok(a, 'agent with a live and a finished run must appear');
+  assert.equal(a.liveRunCount, 1, 'exactly one run is live');
+
+  // The abandoned run logged MORE RECENTLY. A newest-row headline picks it.
+  assert.equal(a.label, 'fs_write',
+    `desk headline is "${a.label}" — it must be the LIVE lane's action. ` +
+    `Picking the newest row surfaces a dropped run's last action and ` +
+    `presents finished work as current, which reads as "stuck".`);
+  assert.equal(a.runId, RUN_MIX_LIVE,
+    'headline must carry the live run id, so the desk and the detail panel agree');
+});
+
+test('adopting the lane headline does not age liveness', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const a = r.activity[MIXED];
+  // Newest row is 100s old; the adopted headline is 400s old. lastSeenSec is
+  // liveness and must track the NEWEST row, otherwise promoting a headline
+  // backwards would flip a busy agent to idle on its own evidence.
+  assert.ok(a.lastSeenSec < a.ageSec,
+    `lastSeenSec (${a.lastSeenSec}s) must stay on the newest row even though ` +
+    `the headline was taken from an older live-lane event (${a.ageSec}s) — ` +
+    `conflating them re-introduces the false-idle bug`);
+  assert.equal(a.working, true, 'a live run means working regardless of headline age');
+  assert.equal(a.stale, false, 'a live run is never stale');
+});
+
+test('the live lane sorts first so the desk and panel cannot disagree', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const lanes = r.activity[MIXED].lanes;
+  assert.equal(lanes.length, 2, 'both runs produce lanes');
+  assert.equal(lanes[0].live, true,
+    'live lane must sort first — the desk headline is taken from the lead lane');
+  assert.equal(lanes[0].runId, RUN_MIX_LIVE);
+  assert.equal(lanes[1].status, 'dropped', 'the finished run is kept, just demoted');
 });

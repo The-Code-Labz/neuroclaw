@@ -856,6 +856,29 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
 
     act.lanes = lanes;
     act.liveRunCount = lanes.filter((l) => l.live).length;
+
+    // The desk headline MUST come from the live-first lane, not from the raw
+    // newest-row scan above. That scan predates lanes and knows nothing about
+    // run status, so for an agent with a live run AND a finished one it can
+    // surface the DEAD run's last action — measured in production: a dropped
+    // lane 2454s old won the desk while a running lane sat at 215s. A stale
+    // action presented as current is exactly what "stuck" looks like.
+    //
+    // Only the display fields move. lastSeenSec is liveness and still belongs
+    // to the newest row (see the echo-promotion note above): adopting a lane
+    // headline that was promoted backwards past an echo would otherwise age
+    // liveness artificially and flip a busy agent to idle.
+    const lead = lanes.find((l) => l.headline)?.headline ?? null;
+    if (lead) {
+      act.action = lead.action;
+      act.kind = lead.kind;
+      act.label = lead.label;
+      act.detail = lead.detail;
+      act.at = lead.at;
+      act.ageSec = lead.ageSec;
+      act.runId = lead.runId;
+    }
+
     // UNION, not replacement — see NeuroLabActivity.working.
     act.working = act.liveRunCount > 0 || act.lastSeenSec <= NEUROLAB_ACTIVE_SEC;
     act.stale = act.liveRunCount === 0 && act.lastSeenSec > NEUROLAB_ACTIVE_SEC;
