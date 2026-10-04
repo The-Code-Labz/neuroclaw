@@ -4773,7 +4773,14 @@ except Exception as e:
     if (!config.kb.enabled) return c.json({ enabled: false, sources: [] });
     const { listSourcesDetailed } = await import('../kb/kb-search');
     const r = await listSourcesDetailed();
-    if (!r.ok) return c.json({ enabled: true, error: r.error, sources: [] }, 502);
+    // 200 + error in the body, NOT 502 — deliberate, do not "correct" this.
+    // Two reasons. (1) A CDN rewrites 502 bodies, so the reason never reaches
+    // the browser (see the Studio note near the gen route). (2) The response
+    // is already shaped for degraded rendering — `sources: []` plus `error`
+    // lets page-rag-docs.jsx show the empty table AND the real reason, which
+    // is what its `if (r.error) setError(r.error)` branch was written for.
+    // On a non-2xx that branch is unreachable: the fetch wrapper throws first.
+    if (!r.ok) return c.json({ enabled: true, error: r.error, sources: [] });
     return c.json({ enabled: true, sources: r.sources });
   });
 
@@ -4785,7 +4792,8 @@ except Exception as e:
     const offset = parseInt(c.req.query('offset') ?? '0', 10);
     const { listSourcePages } = await import('../kb/kb-search');
     const r = await listSourcePages(sourceId, { limit, offset });
-    if (!r.ok) return c.json({ enabled: true, error: r.error, pages: [], total: 0 }, 502);
+    // 200 + error in the body — same reasoning as /api/kb/sources above.
+    if (!r.ok) return c.json({ enabled: true, error: r.error, pages: [], total: 0 });
     return c.json({ enabled: true, pages: r.pages, total: r.total });
   });
 

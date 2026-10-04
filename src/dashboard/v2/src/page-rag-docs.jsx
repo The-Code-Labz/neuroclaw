@@ -50,10 +50,14 @@ const RAGDocs = () => {
   };
 
   const loadPages = async (sourceId) => {
-    setActive(sourceId); setPages([]); setTotal(0); setPg(true);
+    setActive(sourceId); setPages([]); setTotal(0); setPg(true); setError(null);
     try {
       const r = await window.NC_API.get(`/api/kb/sources/${encodeURIComponent(sourceId)}/pages`);
       setPages(r.pages || []); setTotal(r.total || 0);
+      // The route reports a backend failure as 200 + {error} so the reason
+      // survives the CDN. Without this branch that reason would be dropped
+      // and a failed load would look identical to a source with zero pages.
+      if (r.error) setError(r.error);
     } catch (e) { setError(String(e.message || e)); }
     setPg(false);
   };

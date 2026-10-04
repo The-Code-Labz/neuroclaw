@@ -52,12 +52,44 @@ function fetchWithTimeout(path, init = {}, ms = FETCH_TIMEOUT_MS) {
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 
+// Recover the real reason from a non-2xx body before throwing it away.
+//
+// Two body shapes have to survive this. Our own handlers send JSON {error:...}.
+// But a CDN in front of the origin does not pass origin bodies through for
+// 502/504/52x unless "Origin Error Page Pass-Thru" is enabled — Cloudflare
+// substitutes its own plain-text "error code: 502". So a failed JSON.parse
+// must not discard what the body actually said.
+//
+// Read as text once and branch, rather than calling r.json() and catching: a
+// Response body can only be consumed once, so a thrown .json() leaves nothing
+// to fall back to. That was the bug in post/patch/del — they recovered our own
+// JSON errors correctly but silently lost every CDN-rewritten one.
+async function _errorFromResponse(r, path) {
+  const statusLine = `${r.status} ${r.statusText}: ${path}`;
+  try {
+    const raw = (await r.text()).trim();
+    if (!raw) return statusLine;
+    try {
+      const d = JSON.parse(raw);
+      if (d?.error) return typeof d.error === 'string' ? d.error : JSON.stringify(d.error);
+    } catch { /* not JSON — CDN error page or plain text */ }
+    // Cap it: a branded CDN error page is a whole HTML document, and dumping
+    // that into a toast is less useful than the status line alone.
+    return raw.length > 200 ? statusLine : `${statusLine} — ${raw}`;
+  } catch {
+    return statusLine;   // body unreadable (aborted, connection dropped)
+  }
+}
+
 window.NC_API = {
   base: '',
   token: _NC_TOKEN,
   async get(path) {
     const r = await fetchWithTimeout(path);
-    if (!r.ok) throw new Error(`${r.status} ${r.statusText}: ${path}`);
+    // GET used to throw on status alone and never look at the body, so every
+    // failing GET in the dashboard reported a bare "502 Bad Gateway: /api/..."
+    // while the handler's actual explanation sat unread in the response.
+    if (!r.ok) throw new Error(await _errorFromResponse(r, path));
     const ct = r.headers.get('content-type') || '';
     return ct.includes('application/json') ? r.json() : r.text();
   },
@@ -67,11 +99,7 @@ window.NC_API = {
       headers: { 'content-type': 'application/json' },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     }, timeoutMs);
-    if (!r.ok) {
-      let errMsg = `${r.status} ${r.statusText}: ${path}`;
-      try { const d = await r.json(); if (d?.error) errMsg = d.error; } catch { /* not JSON */ }
-      throw new Error(errMsg);
-    }
+    if (!r.ok) throw new Error(await _errorFromResponse(r, path));
     return r.json();
   },
   async patch(path, body) {
@@ -80,20 +108,12 @@ window.NC_API = {
       headers: { 'content-type': 'application/json' },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    if (!r.ok) {
-      let errMsg = `${r.status} ${r.statusText}: ${path}`;
-      try { const d = await r.json(); if (d?.error) errMsg = d.error; } catch { /* not JSON */ }
-      throw new Error(errMsg);
-    }
+    if (!r.ok) throw new Error(await _errorFromResponse(r, path));
     return r.json();
   },
   async del(path) {
     const r = await fetchWithTimeout(path, { method: 'DELETE' });
-    if (!r.ok) {
-      let errMsg = `${r.status} ${r.statusText}: ${path}`;
-      try { const d = await r.json(); if (d?.error) errMsg = d.error; } catch { /* not JSON */ }
-      throw new Error(errMsg);
-    }
+    if (!r.ok) throw new Error(await _errorFromResponse(r, path));
     return r.json();
   },
 };
