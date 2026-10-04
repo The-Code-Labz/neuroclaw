@@ -505,23 +505,71 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
         }
       }
     }
-    // User-managed MCP server registry — every enabled, ready row is mounted
-    // directly as an `http` mcpServer so Claude can call its tools natively
-    // (it'll surface them as mcp__<server>__<tool> automatically). The same
-    // tools also appear synthesized in our unified registry, so the OpenAI
-    // and HTTP-MCP runtimes can call them via NeuroClaw's tool dispatch.
+    // User-managed MCP server registry — mounted as native `http` mcpServers so
+    // Claude can call their tools directly (surfaced as mcp__<server>__<tool>).
+    //
+    // GATED PER AGENT — do not revert to an unconditional mount. Mounting every
+    // enabled row for every agent cost ~232KB of tool schema (153 tools across
+    // 11 servers) on EVERY turn, fleet-wide, and leaked each server's
+    // instructions block into every system prompt. DaVinci + Canva alone were
+    // 84% of that and have never been called once. The Composio branch above
+    // already gates on agent.composio_enabled; this loop did not, which is how
+    // an image-prompt agent ended up holding live Blender/Resolve tool access.
+    //
+    // Dropping a server here does NOT remove the capability: the same tools are
+    // synthesized into the unified registry (unmarked as `core`), so any agent
+    // can still reach them lazily via search_tools + call_tool — the same
+    // deny-by-default shape skills and Composio toolkits already use. The mount
+    // is only about what is EAGERLY loaded into the prompt.
     if (!opts.noMcp && config.mcp.enabled) {
       try {
         const { getEnabledServersWithTools } = await import('../mcp/mcp-registry');
         const { parseMcpHeaders } = await import('../db');
+
+        // Shared infrastructure: every agent genuinely needs it, and it is cheap.
+        // docuflow is the file/document text-extraction path used by all upload
+        // and notebook flows (8 tools, ~3.5KB). Override with a comma list.
+        const sharedMcp = new Set(
+          (process.env.SHARED_MCP_SERVERS ?? 'docuflow')
+            .split(',').map(s => s.trim()).filter(Boolean),
+        );
+
+        // The agent's own elevated-tool allowlist. Entries look like
+        // `mcp__<server>__<tool>`, so a server is owned if any entry names it.
+        const owned = new Set<string>();
+        if (opts.agentId) {
+          const agent = getAgentById(opts.agentId);
+          let extra: unknown = agent?.extra_core_tools ?? null;
+          if (typeof extra === 'string') {
+            try { extra = JSON.parse(extra); } catch { extra = null; }
+          }
+          if (Array.isArray(extra)) {
+            for (const t of extra) {
+              if (typeof t !== 'string') continue;
+              const m = /^mcp__([^_]+(?:_[^_]+)*?)__/.exec(t);
+              if (m) owned.add(m[1]);
+            }
+          }
+        }
+
+        const skipped: string[] = [];
         for (const { row } of getEnabledServersWithTools()) {
           if (mcpServers[row.name]) continue;   // don't shadow neuroclaw/composio
+          if (!sharedMcp.has(row.name) && !owned.has(row.name)) {
+            skipped.push(row.name);
+            continue;
+          }
           const headers = parseMcpHeaders(row.headers);
           mcpServers[row.name] = {
             type:    'http',
             url:     row.url,
             ...(Object.keys(headers).length > 0 ? { headers } : {}),
           };
+        }
+        if (skipped.length > 0) {
+          logger.debug('MCP mount gated — reachable lazily via call_tool', {
+            agentId: opts.agentId ?? null, skipped, mounted: Object.keys(mcpServers),
+          });
         }
       } catch (err) {
         logger.warn('MCP registry load failed (claude-cli path)', { err: (err as Error).message });
