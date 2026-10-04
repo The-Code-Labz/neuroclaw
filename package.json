@@ -45,6 +45,7 @@
     "test:neurolab-lanes": "tsx --test src/dashboard/neurolab-lanes.test.ts",
     "test:neurolab-steps": "tsx --test src/dashboard/neurolab-steps.test.ts",
     "test:native-trace": "tsx --test src/providers/native-trace.test.ts",
+    "test:native-tool-events": "tsx --test src/providers/native-tool-events.test.ts",
     "test:neurolab-ui": "tsx --test src/dashboard/neurolab-ui.test.ts",
     "backfill:avatar-thumbs": "tsx scripts/backfill-avatar-thumbs.ts",
     "test:drift-wiring": "tsx --test src/agent/drift-wiring.test.ts",

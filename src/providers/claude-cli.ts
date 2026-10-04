@@ -14,6 +14,7 @@ import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 import { recordGiveUp } from '../system/give-up-telemetry';
 import { resolveContextWindow } from '../memory/context-compactor';
 import { NativeSpanTracker } from './native-trace';
+import { NativeToolEventTracker } from './native-tool-events';
 
 /**
  * Genuine "the prompt no longer fits the model's window" signatures, as the
@@ -269,6 +270,26 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
   // external MCP servers) never reach tool-middleware's choke point, so this is
   // their only span source. See providers/native-trace.ts for the dedup rule.
   const nativeTrace = new NativeSpanTracker();
+  // Live progress events for those same calls. SEPARATE from nativeTrace on
+  // purpose: the tracer skips mcp__neuroclaw__* because tool-middleware already
+  // spans them, but the middleware emits NO MetaEvent — so this tracker must
+  // cover them or the tools agents use most stay invisible in Discord. See
+  // providers/native-tool-events.ts; the two dedup rules are inverses.
+  const nativeEvents = new NativeToolEventTracker();
+  /**
+   * Fire-and-forget MetaEvent emit.
+   *
+   * `opts.onMeta` arrives RAW here — only tool-middleware wraps its own copy
+   * (safeOnMeta) — and this is driven from trackActivity, which runs before
+   * extractTextChunk in the SDK message loop. So it must neither throw nor
+   * await: a throwing or stalling consumer would otherwise kill or stall the
+   * turn's entire output stream for the sake of a cosmetic progress frame.
+   */
+  const emitMeta = (e: MetaEvent | null): void => {
+    if (!e || !opts.onMeta) return;
+    try { void Promise.resolve(opts.onMeta(e)).catch(() => { /* liveness only */ }); }
+    catch { /* liveness only — never costs a turn */ }
+  };
   const softTimer = config.claude.softTimeoutMs > 0
     ? setTimeout(() => { if (!gaveUp) { gaveUp = true; gaveUpKind = 'soft-timeout'; abort.abort(); } }, config.claude.softTimeoutMs)
     : null;
@@ -351,6 +372,10 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
             // pattern-redacts and caps it.
             argsPreview: pendingToolInput ?? rawInput,
           });
+          // Live progress frame for the same edge. Carries NO args — only the
+          // tool name reaches the user's Discord/SSE feed, so there is nothing
+          // here to scrub. Covers mcp__neuroclaw__* too (see nativeEvents).
+          emitMeta(nativeEvents.open(String(block.id ?? ''), lastTool));
           const sig = `${lastTool}:${cmd}`.replace(/\s+/g, ' ').trim().slice(0, 300);
           const n = (toolSigCounts.get(sig) ?? 0) + 1;
           toolSigCounts.set(sig, n);
@@ -382,6 +407,10 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
             typeof txt === 'string' ? txt : '',
             scrubSecrets,
           );
+          // Completion frame. Resolved by tool_use_id, never by "the last tool
+          // started" — the model routinely runs several at once and an
+          // unmatched done would corrupt the consumer's running tally.
+          emitMeta(nativeEvents.settle(String(b.tool_use_id ?? '')));
           // Give-up (primary): the SDK sets is_error on a non-zero exit / tool
           // failure (verified reliable on Bash). Count them; bail once a turn has
           // failed maxFailedToolCalls times — that's "it keeps failing".
@@ -811,6 +840,9 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
     // context-overflow return, caller `break`) aborts without the SDK ever
     // delivering a tool_result. See NativeSpanTracker.settleAll.
     nativeTrace.settleAll();
+    // Same bail paths leave the live feed with a row pinned at "running" for a
+    // call that will never return — a spinner outliving its work. Resolve them.
+    for (const e of nativeEvents.settleAll()) emitMeta(e);
     clearTimeout(timer);
     if (softTimer) clearTimeout(softTimer);
     clearInterval(watchdog);

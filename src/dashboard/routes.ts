@@ -49,7 +49,8 @@ import { registerStream, clearStream, stopStream } from '../system/stream-contro
 import { startHeartbeat } from '../agent/heartbeat';
 import { agentBus, type AgentEvent } from '../system/event-bus';
 import { execRemoteWithSecrets, renderNodePing } from '../system/render-node-exec';
-import { markTurnDone, startTurn, clearTurn } from '../agent/turn-state';
+import { markTurnDone, startTurn, clearTurn, updateActivity } from '../agent/turn-state';
+import { ActivityLabeler } from '../agent/activity-label';
 import { spawnAgent } from '../system/spawner';
 import { getHiveEvents, getHiveErrors, hiveEvents, logHive, type HiveEvent } from '../system/hive-mind';
 import { getRunSteps, listTraceSummaries } from '../system/run-steps';
@@ -7621,6 +7622,12 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           }
         }
 
+        // Heartbeat label state for this turn. Lives here because this sink is
+        // the SINGLE funnel every plane's tool events pass through, and it
+        // closes over the exact `sessionId` that startTurn() registered above —
+        // so updateActivity() cannot silently no-op on a mismatched key.
+        const labeler = new ActivityLabeler();
+
         const onMeta = async (e: MetaEvent) => {
           // Build the client-facing payload once, then fan out: ALWAYS to the
           // agent bus (so resume connections / secondary tabs see sub-agent
@@ -7663,8 +7670,15 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
             // postAgentFiles() at end-of-turn.
             payload = { type: 'agent_file', fromName: e.fromName, url: e.url, filename: e.filename, mime: e.mime, size: e.size, caption: e.caption };
           } else if (e.type === 'mcp_call_start') {
+            // Also move the heartbeat label off its 'thinking' default. This is
+            // the ONLY progress signal on the DETACHED path: once a turn
+            // outlives the inline stream, discord-placeholder-monitor.ts and
+            // the bot's own fallback render `currentActivity` on every tick.
+            // updateActivity() had zero production callers before this.
+            try { updateActivity(sessionId, labeler.start(e.tool)); } catch { /* cosmetic */ }
             payload = { type: 'tool_start', tool: e.tool };
           } else if (e.type === 'mcp_call_done') {
+            try { updateActivity(sessionId, labeler.done(e.tool)); } catch { /* cosmetic */ }
             payload = { type: 'tool_done', tool: e.tool };
           }
           if (!payload) return;
