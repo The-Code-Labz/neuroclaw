@@ -38,6 +38,16 @@ function downloadImage(item) {
   a.remove();
 }
 
+// Stable same-origin image URL. Hits a backend redirect that re-mints the
+// signature on every request, so a tab open past the 1 h signed-URL lifetime
+// keeps rendering. `item.url` is still the health signal — null means signing
+// failed server-side, so there is nothing for the redirect to point at either.
+function rawUrl(item) {
+  if (!item?.id) return null;
+  const tok = window.NC_API?.token;
+  return `/api/gallery/${item.id}/raw${tok ? `?token=${encodeURIComponent(tok)}` : ''}`;
+}
+
 function makeQuery({ limit, offset, agent, session }) {
   const q = new URLSearchParams();
   q.set('limit', String(limit));
@@ -74,7 +84,7 @@ const Lightbox = ({ item, onClose, onPrev, onNext, hasPrev, hasNext }) => {
       <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', overflow: 'hidden', padding: 16 }}>
         {item.url ? (
           <img
-            src={item.url}
+            src={rawUrl(item) || item.url}
             alt={item.alt || item.prompt}
             style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 3, boxShadow: '0 0 30px color-mix(in srgb, var(--accent) 15%, transparent)' }}
           />
@@ -357,7 +367,7 @@ const Gallery = () => {
               }}>
                 {it.url ? (
                   <img
-                    src={it.url}
+                    src={rawUrl(it) || it.url}
                     alt={it.alt || it.prompt}
                     loading="lazy"
                     onError={(e) => { e.currentTarget.style.display = 'none'; }}

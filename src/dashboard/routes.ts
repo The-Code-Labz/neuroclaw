@@ -104,7 +104,7 @@ import { listPendingConfirmations, resolvePendingConfirmation, getPendingConfirm
 import {
   listSshMachines, getSshMachine, createSshMachine, updateSshMachine, deleteSshMachine, querySshAudit,
 } from '../db';
-import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage } from '../image/image-archive';
+import { getGallery, archiveUploadedImage, archiveGeneratedImage, fetchStoredImage, presignStoredImage } from '../image/image-archive';
 import type { ImageQuality } from '../image/image-service';
 import { registry } from '../tools/registry';
 import type { ToolContext } from '../tools/context';
@@ -2184,7 +2184,7 @@ export function registerApiRoutes(app: Hono<any>): void {
 
     const tool = registry.find(t => t.name === provider);
     if (!tool) {
-      return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+      return c.json({ ok: false, error: `provider ${provider} is not registered` }, 200);
     }
 
     const sessionId = String(body.sessionId ?? '').trim() || 'default';
@@ -2352,7 +2352,16 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       finish(0);
       logger.warn('studio/gen failed', { provider, model, sessionId, error: (err as Error).message });
-      return c.json({ ok: false, error: (err as Error).message }, 502);
+      // 200 + ok:false, NOT 502 — deliberate, do not "correct" this. Cloudflare
+      // fronts the public domain and replaces the body of any origin 5xx with
+      // its own plain-text page unless Origin Error Page Pass-Thru is enabled,
+      // so a 502 here reached the browser as "error code: 502". The client's
+      // r.json() then threw and EVERY distinct failure surfaced as the same
+      // generic "bad response", masking the real provider error. The frontend
+      // branches on data.ok, not HTTP status, so 200 loses nothing. Validation
+      // errors keep their 400 — Cloudflare passes 4xx bodies through untouched.
+      // Same reasoning applies to video-gen / audio-gen / edit below.
+      return c.json({ ok: false, error: (err as Error).message }, 200);
     }
   });
 
@@ -2407,7 +2416,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
 
     const tool = registry.find(t => t.name === provider);
-    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 200);
 
     const sessionId = String(body.sessionId ?? '').trim() || 'default';
     const model = String(body.model ?? '').trim() || undefined;
@@ -2454,7 +2463,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       finish(0);
       logger.warn('studio/video-gen failed', { provider, model, sessionId, error: (err as Error).message });
-      return c.json({ ok: false, error: (err as Error).message }, 502);
+      return c.json({ ok: false, error: (err as Error).message }, 200);
     }
   });
 
@@ -2504,7 +2513,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
 
     const tool = registry.find(t => t.name === provider);
-    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 200);
 
     const sessionId = String(body.sessionId ?? '').trim() || 'default';
     const model = String(body.model ?? '').trim() || undefined;
@@ -2550,7 +2559,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       finish(0);
       logger.warn('studio/audio-gen failed', { provider, model, sessionId, error: (err as Error).message });
-      return c.json({ ok: false, error: (err as Error).message }, 502);
+      return c.json({ ok: false, error: (err as Error).message }, 200);
     }
   });
 
@@ -2768,7 +2777,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     }
 
     const tool = registry.find(t => t.name === provider);
-    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 502);
+    if (!tool) return c.json({ ok: false, error: `provider ${provider} is not registered` }, 200);
 
     const sessionId    = String(body.sessionId ?? '').trim() || 'default';
     const model        = String(body.model ?? '').trim() || undefined;
@@ -2906,7 +2915,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     } catch (err) {
       finish(0);
       logger.warn('studio/edit failed', { provider, model, sessionId, error: (err as Error).message });
-      return c.json({ ok: false, error: (err as Error).message }, 502);
+      return c.json({ ok: false, error: (err as Error).message }, 200);
     } finally {
       for (const f of tempFiles) { try { fs.unlinkSync(f); } catch { /* best-effort cleanup */ } }
     }
@@ -3935,6 +3944,22 @@ except Exception as e:
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 500);
     }
+  });
+
+  // Stable, non-expiring reference to a gallery image: 302s to a FRESHLY minted
+  // signature on every hit. Embedding the 1 h signed URL directly in <img src>
+  // meant a tab left open past the hour silently lost its thumbnails (the error
+  // handler just hid them, so it read as missing data, not an expired link).
+  // no-store stops the browser caching the redirect itself past the signature.
+  // Inherits the global /api/* auth guard (HttpOnly cookie on same-origin <img>,
+  // or ?token= for a standalone PWA where JS can't read the cookie).
+  app.get('/api/gallery/:id/raw', async (c) => {
+    const url = await presignStoredImage(c.req.param('id'));
+    if (!url) return c.json({ ok: false, error: 'image not found' }, 404);
+    return new Response(null, {
+      status: 302,
+      headers: { Location: url, 'Cache-Control': 'private, no-store' },
+    });
   });
 
   app.get('/api/sessions/search', (c) => {

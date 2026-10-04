@@ -258,6 +258,16 @@ export async function mintSignedUrl(bucket: string, storagePath: string, expires
   } catch { return null; }
 }
 
+/** Mint a fresh signed URL for an archived image by id. Null when the id is
+ *  unknown or signing fails. Backs the stable /api/gallery/:id/raw redirect:
+ *  the browser holds one URL that never expires, and the short-lived signature
+ *  is re-minted server-side on every hit. */
+export async function presignStoredImage(id: string, expiresIn = 3600): Promise<string | null> {
+  const rec = getAgentImage(id);
+  if (!rec) return null;
+  return mintSignedUrl(rec.bucket, rec.storage_path, expiresIn);
+}
+
 export interface GalleryItem {
   id:          string;
   url:         string | null;   // signed URL (may be null if signing failed)

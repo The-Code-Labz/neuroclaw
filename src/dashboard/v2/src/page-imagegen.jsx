@@ -96,10 +96,31 @@ function modelLabel(id) {
   return String(id || '').replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 }
 
+// Archived images arrive carrying a 1 h Supabase signature. Swap it for the
+// stable /raw redirect, which re-mints on every hit — otherwise a Studio tab
+// left open past the hour loses its history thumbnails with no error shown.
+// Items with no archive id (a provider that returned a data URI) keep theirs.
+function stableImageUrl(it) {
+  if (!it?.id) return it?.url;
+  const tok = window.NC_API?.token || new URLSearchParams(location.search).get('token') || '';
+  return `/api/gallery/${it.id}/raw${tok ? `?token=${encodeURIComponent(tok)}` : ''}`;
+}
+
+// Archived images download through the backend streaming endpoint, which sets
+// Content-Disposition: attachment. The anchor's download attr is ignored across
+// a cross-origin hop (both the bare signature and the /raw redirect land on
+// Supabase), so without this the button opens a tab instead of saving.
+function downloadUrl(it) {
+  if (!it?.id) return it?.url;
+  const tok = window.NC_API?.token || new URLSearchParams(location.search).get('token') || '';
+  return `/api/gallery/${it.id}/download${tok ? `?token=${encodeURIComponent(tok)}` : ''}`;
+}
+
 function normalizeHistoryItem(it) {
   const provider = it.source_tool || it.source || 'unknown';
   return {
     ...it,
+    url: stableImageUrl(it),
     _id: it.id,
     provider,
     model: it.model_id || provider,
@@ -217,7 +238,7 @@ const ResultCard = ({ item, onDiscard, isNew, onSendToEditor, staggerIndex, rati
           className="nc-btn"
           title="Download image"
           aria-label="Download image"
-          onClick={(e) => { e.stopPropagation(); downloadImage(item.url, `generated-${Date.now()}.png`); }}
+          onClick={(e) => { e.stopPropagation(); downloadImage(downloadUrl(item), `generated-${Date.now()}.png`); }}
           style={{ fontSize: 13, lineHeight: 1, padding: '4px 7px', background: 'rgba(0,4,12,0.7)', backdropFilter: 'blur(2px)' }}
         >⤓</button>
         <button
@@ -461,6 +482,7 @@ const ImageGen = () => {
     if (r.ok && Array.isArray(r.data.images)) {
       const imgs = r.data.images.map((it, i) => ({
         ...it,
+        url: stableImageUrl(it),
         provider,
         model: model || provider,
         prompt: clean,
