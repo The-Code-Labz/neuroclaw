@@ -535,6 +535,18 @@ export const config = {
       persistEnabled:  (process.env.UPLOADS_PERSIST_ENABLED ?? 'true').toLowerCase() !== 'false',
       sessionMaxBytes: parseInt(process.env.UPLOADS_SESSION_MAX_MB ?? '256', 10) * 1024 * 1024,
       perFileMaxBytes: parseInt(process.env.UPLOAD_PER_FILE_MAX_MB ?? '50', 10) * 1024 * 1024,
+      // How long a manifest row outlives its bytes. The workspace sweep reclaims
+      // bytes at WORKSPACE_TTL_HOURS (72h) but now KEEPS the row, so a re-upload
+      // of the same file inherits its derived work (vision description /
+      // transcript / parsed markdown) instead of paying to re-derive it. Rows are
+      // a few hundred bytes; the bytes they described were the expensive part.
+      // 0 = prune on the next sweep (restores the old delete-with-bytes behaviour).
+      manifestRetentionDays: parseInt(process.env.UPLOADS_MANIFEST_RETENTION_DAYS ?? '90', 10),
+      // Allow resolving an upload id / content hash from a DIFFERENT session when
+      // the bytes are still on disk. A deliberate widening of a previously
+      // session-scoped boundary — it is what makes a reference image reusable
+      // across channels. Every crossing is logged. false = strict isolation.
+      crossSessionLookup: (process.env.UPLOADS_CROSS_SESSION_LOOKUP ?? 'true').toLowerCase() !== 'false',
     };
   },
   get codex() {

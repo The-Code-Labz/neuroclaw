@@ -719,6 +719,11 @@ export function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_session_uploads_session ON session_uploads(session_id, created_at);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_session_uploads_hash ON session_uploads(session_id, content_hash);
+    -- Cross-session content lookup. NON-unique on purpose: the same bytes may be
+    -- uploaded in many sessions, and each gets its own row. This is what makes a
+    -- re-upload anywhere able to inherit the prior row's expensive derived work
+    -- (vision description, transcript, parsed markdown) instead of re-deriving it.
+    CREATE INDEX IF NOT EXISTS idx_session_uploads_hash_global ON session_uploads(content_hash);
   `);
 
   // v4.1: durable synchronous agent hand-off recovery (message_agent / execute_now).
@@ -1615,6 +1620,19 @@ export function runMigrations(database: Database.Database): void {
   'CREATE INDEX IF NOT EXISTS idx_run_steps_tool    ON run_steps(tool_name, started_at_ms DESC)',
   `CREATE INDEX IF NOT EXISTS idx_run_steps_open    ON run_steps(status, started_at_ms)
                                                      WHERE status = 'running'`,
+
+  // Upload-manifest eviction marker. The workspace sweep reclaims BYTES at
+  // WORKSPACE_TTL_HOURS, but the row carries derived work that cost real money
+  // to produce (vision description, transcript, parsed markdown) plus the content
+  // hash that lets a later re-upload reattach to it. Deleting the row alongside
+  // the bytes threw all of that away. The sweep now stamps this column instead,
+  // and the row itself is pruned on a much longer horizon.
+  'ALTER TABLE session_uploads ADD COLUMN bytes_evicted_at INTEGER',
+  // Declared here, not in the CREATE TABLE block above: on an existing database
+  // that block runs BEFORE this alters loop, so an index naming a column added
+  // here would reference a column that does not exist yet and be silently
+  // swallowed by the per-statement catch below.
+  'CREATE INDEX IF NOT EXISTS idx_session_uploads_evicted ON session_uploads(bytes_evicted_at)',
   ];
   for (const sql of alters) {
     try { database.exec(sql); } catch { /* column already exists */ }
@@ -4260,7 +4278,15 @@ export function deleteSession(sessionId: string): void {
     // Clean up the session's purely-ephemeral children too. FK enforcement is
     // OFF at runtime, so without this they'd be left as orphan rows pointing at a
     // deleted session. runs (per-turn telemetry) and session_uploads (session-
-    // scoped files) have no value once the session is gone. tasks / memories /
+    // scoped files) have no value once the session is gone.
+    //
+    // session_uploads is DELETED here, not evicted. Deliberate: the TTL sweep
+    // evicts (keeps the row + its derived work, drops the bytes) because that is
+    // capacity reclaim, but an explicit session delete is user intent to remove
+    // the conversation — and the row carries the filename plus a vision
+    // description / transcript OF the content. Retaining that past an explicit
+    // delete would defeat the request. Do not "unify" these two paths.
+    // tasks / memories /
     // memory_index are intentionally NOT touched here — they carry independent
     // value and their retention on session delete is a separate decision (and
     // memory is mid-migration to Supabase).
@@ -6860,6 +6886,9 @@ export interface SessionUploadRow {
   content_hash: string | null;
   processed:    string | null;   // JSON
   created_at:   number;
+  /** Set when the workspace sweep reclaimed the bytes. Row survives; rel_path is
+   *  nulled. Non-null means "record and derived work intact, bytes gone". */
+  bytes_evicted_at: number | null;
 }
 
 export function insertSessionUpload(rec: {
@@ -6906,6 +6935,71 @@ export function sumSessionUploadBytes(sessionId: string): number {
 
 export function deleteSessionUploadsBySession(sessionId: string): number {
   const r = getDb().prepare('DELETE FROM session_uploads WHERE session_id = ?').run(sessionId);
+  return r.changes ?? 0;
+}
+
+/**
+ * Byte-reclaim counterpart to deleteSessionUploadsBySession. Marks every live row
+ * for a session as evicted (bytes gone) while KEEPING the record: content hash,
+ * size, kind, and the processed JSON that holds LLM-derived work. Idempotent —
+ * already-evicted rows are skipped, so a repeated sweep does not re-stamp them
+ * and restart their retention clock. Returns rows stamped.
+ */
+export function evictSessionUploadsBySession(sessionId: string, at = Date.now()): number {
+  const r = getDb().prepare(
+    `UPDATE session_uploads
+        SET rel_path = NULL, bytes_evicted_at = ?
+      WHERE session_id = ? AND bytes_evicted_at IS NULL`
+  ).run(at, sessionId);
+  return r.changes ?? 0;
+}
+
+/**
+ * Cross-session content lookup. Prefers a row whose bytes still exist, then the
+ * most recently created — so a caller gets a usable file when one is available
+ * and the richest surviving record otherwise. `excludeSessionId` skips the
+ * caller's own session, which is what makes this a "has anyone else seen these
+ * bytes?" query rather than a duplicate of getSessionUploadByHash.
+ */
+export function getSessionUploadByHashAnySession(
+  hash: string,
+  excludeSessionId?: string,
+): SessionUploadRow | undefined {
+  return getDb().prepare(
+    `SELECT * FROM session_uploads
+      WHERE content_hash = ? AND (? IS NULL OR session_id != ?)
+      ORDER BY (rel_path IS NOT NULL) DESC, created_at DESC
+      LIMIT 1`
+  ).get(hash, excludeSessionId ?? null, excludeSessionId ?? null) as SessionUploadRow | undefined;
+}
+
+/** Unscoped id lookup. Callers crossing a session boundary MUST log it. */
+export function getSessionUploadAnySession(id: string): SessionUploadRow | undefined {
+  return getDb()
+    .prepare('SELECT * FROM session_uploads WHERE id = ?')
+    .get(id) as SessionUploadRow | undefined;
+}
+
+/** Re-point an evicted row at freshly written bytes, clearing the eviction mark. */
+export function restoreSessionUploadBytes(id: string, relPath: string): void {
+  getDb().prepare(
+    'UPDATE session_uploads SET rel_path = ?, bytes_evicted_at = NULL WHERE id = ?'
+  ).run(relPath, id);
+}
+
+/**
+ * Final prune for rows whose bytes were evicted longer ago than the manifest
+ * retention horizon. Capped per run so a large backlog cannot stall the sweep.
+ */
+export function pruneEvictedSessionUploads(olderThanMs: number, maxPerRun = 2000): number {
+  const r = getDb().prepare(
+    `DELETE FROM session_uploads
+      WHERE id IN (
+        SELECT id FROM session_uploads
+         WHERE bytes_evicted_at IS NOT NULL AND bytes_evicted_at < ?
+         LIMIT ?
+      )`
+  ).run(olderThanMs, maxPerRun);
   return r.changes ?? 0;
 }
 

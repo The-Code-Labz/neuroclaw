@@ -3,7 +3,7 @@ import { logHive } from './hive-mind';
 import { logger } from '../utils/logger';
 import { cleanupOldTasks } from './background-tasks';
 import { isSessionCleanupRunning } from './session-cleanup';
-import { sweepOrphans, sweepUploads } from './workspace';
+import { sweepOrphans, sweepUploads, pruneUploadManifest } from './workspace';
 import { sweepNestedRepos } from './nested-repo-sweep';
 import { config } from '../config';
 import { sweepMissingAgentCapabilities } from '../agent/capability-extractor';
@@ -49,6 +49,9 @@ function sweepWorkspaces(): void {
   if (!config.workspace.enabled) return;
   void sweepOrphans().catch(err => logger.warn('cleanup: workspace sweepOrphans failed', { error: (err as Error).message }));
   void sweepUploads().catch(err => logger.warn('cleanup: uploads sweep failed', { error: (err as Error).message }));
+  // Rows whose bytes sweepOrphans evicted, now past the manifest horizon. Sync +
+  // self-catching, so it cannot throw into the tick.
+  pruneUploadManifest();
 }
 
 // Kill switch for the nested-repo sweep. Same shape as GIT_BACKUP_ENABLED in

@@ -19,7 +19,7 @@ import os from 'os';
 import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-import { getSessionById, deleteSessionUploadsBySession } from '../db';
+import { getSessionById, evictSessionUploadsBySession, pruneEvictedSessionUploads } from '../db';
 
 /** Restrict an id to a safe path segment. Prevents `../` traversal and unsafe
  *  characters via crafted session/agent ids. Empty → the supplied fallback. */
@@ -242,7 +242,11 @@ export async function cleanupSession(sessionId: string): Promise<void> {
   const dir = path.join(workspaceRoot(), ses);
   try {
     await fsp.rm(dir, { recursive: true, force: true });
-    try { deleteSessionUploadsBySession(sessionId); } catch { /* non-fatal */ }
+    // Evict, don't delete: the bytes are gone but the manifest row still carries
+    // the content hash and the derived work (vision description / transcript /
+    // parsed markdown), so a later re-upload of the same file reattaches to it
+    // instead of paying to re-derive. Rows are pruned on their own longer clock.
+    try { evictSessionUploadsBySession(sessionId); } catch { /* non-fatal */ }
     logger.debug('workspace: cleaned session workspace', { sessionId, dir });
   } catch (err) {
     logger.warn('workspace: cleanupSession failed', { sessionId, error: (err as Error).message });
@@ -286,7 +290,7 @@ export async function sweepOrphans(opts?: { maxPerRun?: number }): Promise<numbe
     if (orphaned || aged) {
       try {
         await fsp.rm(sesDir, { recursive: true, force: true });
-        try { deleteSessionUploadsBySession(ent.name); } catch { /* non-fatal */ }
+        try { evictSessionUploadsBySession(ent.name); } catch { /* non-fatal */ }
         removed++;
       } catch (err) {
         logger.warn('workspace: sweepOrphans rm failed', { dir: sesDir, error: (err as Error).message });
@@ -349,4 +353,27 @@ export async function sweepUploads(opts?: { maxPerRun?: number }): Promise<numbe
   }
   if (removed > 0) logger.info('workspace: swept aged uploads', { removed, ttlHours: config.workspace.uploadsTtlHours });
   return removed;
+}
+
+/**
+ * Final prune for upload-manifest rows whose bytes were evicted longer ago than
+ * UPLOADS_MANIFEST_RETENTION_DAYS. Without this the eviction change would trade a
+ * bounded table for an unbounded one — rows are small, but "small and forever" is
+ * how the memory index reached 80k rows. Returns rows pruned.
+ */
+export function pruneUploadManifest(opts?: { maxPerRun?: number }): number {
+  const days = Math.max(0, config.uploads.manifestRetentionDays);
+  // 0 means "prune as soon as the bytes are gone" — cutoff = now, so every
+  // evicted row qualifies. Guard against a negative/NaN env value collapsing
+  // into a cutoff in the future that would delete live rows.
+  const cutoff = Number.isFinite(days) ? Date.now() - days * 24 * 60 * 60 * 1000 : 0;
+  if (!Number.isFinite(cutoff)) return 0;
+  try {
+    const pruned = pruneEvictedSessionUploads(cutoff, opts?.maxPerRun ?? config.workspace.sweepMaxPerRun);
+    if (pruned > 0) logger.info('workspace: pruned evicted upload manifest rows', { pruned, retentionDays: days });
+    return pruned;
+  } catch (err) {
+    logger.warn('workspace: pruneUploadManifest failed', { error: (err as Error).message });
+    return 0;
+  }
 }
