@@ -37,6 +37,8 @@
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",
+    "test:docs-accuracy": "tsx --test src/dashboard/docs-accuracy.test.ts",
+    "docs:freshness": "tsx scripts/docs-freshness.ts",
     "test:avatar-thumbs": "tsx --test src/dashboard/avatar-thumbs.test.ts",
     "test:neurolab": "tsx --test src/dashboard/neurolab-activity.test.ts",
     "test:neurolab-feed": "tsx --test src/dashboard/neurolab-feed.test.ts",

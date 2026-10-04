@@ -1,5 +1,44 @@
 /* Docs — wiki-style sidebar + markdown article pane */
 
+/**
+ * Age banner for an article, from its last COMMIT date (never its mtime — in a
+ * checkout mtime is the deploy timestamp, identical for every file).
+ *
+ * This exists because staleness was previously invisible here. A CLI freshness
+ * script had been in the repo for months; nothing ran it, so a corpus that had
+ * drifted into documenting a deleted provider, 7 nonexistent env vars and 3
+ * nonexistent tools looked exactly as authoritative as a current page. A
+ * reader had no signal at all. The companion hard check lives in
+ * src/dashboard/docs-accuracy.test.ts; this is the human-facing half.
+ *
+ * Renders nothing when the date is unknown. A missing date must not become a
+ * guessed one — "unknown age" and "fresh" are different claims.
+ */
+const Freshness = ({ iso }) => {
+  if (!iso) return null;
+  const then = new Date(iso);
+  if (isNaN(then.getTime())) return null;
+  const days = Math.floor((Date.now() - then.getTime()) / 86400000);
+  // 120d is a judgement, not a measurement: it is wide enough that a settled
+  // article does not nag, and narrow enough that the May-2026 corpus which
+  // prompted this would every one of it have been flagged.
+  const stale = days >= 120;
+  const date = then.toISOString().slice(0, 10);
+  return (
+    <div className="mono" style={{
+      fontSize: 11, marginBottom: 12, display: 'flex', gap: 6, alignItems: 'center',
+      color: stale ? 'var(--warn, #d9a441)' : 'var(--text-soft)',
+    }}>
+      <span>Updated {date}</span>
+      {stale && (
+        <span title="Source files have likely moved since this was written. Verify against the code before relying on it.">
+          · {days} days old — verify against source
+        </span>
+      )}
+    </div>
+  );
+};
+
 const Docs = () => {
   const [tree, setTree] = React.useState(null);     // null = loading; [] = empty
   const [active, setActive] = React.useState(null); // { section, slug } or null
@@ -133,6 +172,7 @@ const Docs = () => {
           {article && (
             <>
               <div className="label-tiny muted" style={{ marginBottom: 8 }}>{tree?.find(s => s.slug === article.section)?.title || article.section}</div>
+              <Freshness iso={article.last_updated}/>
               {renderErr && (
                 <div className="muted mono" style={{ fontSize: 11, marginBottom: 12 }}>Couldn't render this article. Showing raw source.</div>
               )}

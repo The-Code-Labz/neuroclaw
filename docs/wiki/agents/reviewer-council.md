@@ -5,7 +5,17 @@ order: 40
 
 # Reviewer council
 
-The reviewer council is an optional quality gate that runs after Alfred's multi-agent orchestration produces a merged result. When `REVIEW_LOOP_ENABLED=true`, three narrow Pydantic AI reviewer agents fan out in parallel to critique the merged output before it is delivered to the user. Single-agent responses are never affected.
+> ## ⚠️ This describes a dormant legacy path
+>
+> The external Pydantic-AI reviewer council below **cannot be started as written.** There is no `reviewer_council` package under `pydantic-agents/`, no `src/system/review-council.ts`, and no `PYDANTIC_REVIEWER_COUNCIL_PORT` anywhere in the codebase. `config.ts` labels this whole block *"Legacy merge-loop (dormant; kept for the flagged consumer / holdout path)"*.
+>
+> **Review actually runs in-process.** The live path is the tiered review service — pre-gate → Tier-1 → Tier-2 — in `src/system/review-service.ts`, reached through `src/system/holdout-reviewer.ts`, which is the task board's `review` → `done` gate and the only entry point into it. It needs no external process. Its knobs are `REVIEW_ENABLED` (default **true**), `REVIEW_TIER_TIMEOUT_MS`, `REVIEW_RISKY_GLOBS`, and `REVIEW_TRIVIAL_TYPES`.
+>
+> `REVIEW_LOOP_ENABLED`, `REVIEWER_COUNCIL_URL` and `REVIEW_LOOP_MAX_ITERATIONS` are still read into `config.ts`, but their resolved values (`reviewLoopEnabled`, `reviewerCouncilUrl`, `reviewLoopMaxIterations`) have **zero consumers** in `src/`. Setting them does nothing.
+>
+> The rest of this page is retained as a record of the intended design. Do not follow its Setup section.
+
+The reviewer council was designed as an optional quality gate running after Alfred's multi-agent orchestration produces a merged result: with `REVIEW_LOOP_ENABLED=true`, three narrow Pydantic AI reviewer agents fan out in parallel to critique the merged output before delivery, leaving single-agent responses untouched.
 
 ## The three reviewers
 
@@ -40,26 +50,21 @@ Both events are visible on the **Hive Mind** tab of the dashboard.
 
 ## Setup
 
-1. Start the reviewer council process:
+**There is no working setup for this path.** The previous revision of this
+section told the reader to run `python -m reviewer_council.agent` from
+`pydantic-agents/` and to set four `.env` keys. The module does not exist and
+one of those keys (`PYDANTIC_REVIEWER_COUNCIL_PORT`) does not appear anywhere in
+the codebase, so following it produced a `ModuleNotFoundError` and three
+settings nothing reads.
 
-   ```bash
-   cd pydantic-agents
-   python -m reviewer_council.agent
-   ```
+To configure review, use the in-process service instead:
 
-   The process binds to `127.0.0.1` on port `7102` by default (controlled by `PYDANTIC_REVIEWER_COUNCIL_PORT`).
+| Variable | Default | Effect |
+|---|---|---|
+| `REVIEW_ENABLED` | `true` | Master switch for the tiered review service. |
+| `REVIEW_TIER_TIMEOUT_MS` | — | Per-tier timeout. |
+| `REVIEW_RISKY_GLOBS` | — | Paths that force a deeper tier. |
+| `REVIEW_TRIVIAL_TYPES` | — | Task types allowed to skip review. |
 
-2. Add the following to your `.env`:
-
-   ```env
-   REVIEW_LOOP_ENABLED=true
-   REVIEWER_COUNCIL_URL=http://127.0.0.1:7102/mcp
-   REVIEW_LOOP_MAX_ITERATIONS=3        # optional, default 3
-   PYDANTIC_REVIEWER_COUNCIL_PORT=7102 # optional, default 7102
-   ```
-
-3. Restart the NeuroClaw server. No dashboard registration is required — `review-council.ts` calls the MCP endpoint directly.
-
-## When to enable this
-
-Enable the reviewer council when response quality matters more than latency — for example, when agents are producing code, technical plans, or detailed structured output. Because reviewers run in parallel and the loop only fires on the multi-agent path, the overhead for simple single-agent chat is zero. For quick conversational use keep `REVIEW_LOOP_ENABLED=false`.
+Read `src/system/review-service.ts` for current tier behaviour — it is the
+source of truth, and unlike this page it cannot drift from itself.

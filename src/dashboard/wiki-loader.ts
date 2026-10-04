@@ -6,6 +6,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { execFileSync } from 'child_process';
 import { logger } from '../utils/logger';
 
 const WIKI_ROOT = path.resolve(process.cwd(), 'docs/wiki');
@@ -16,6 +17,17 @@ export interface WikiArticleSummary {
   title:        string;
   order:        number;
   external_url: string | null;
+  /**
+   * ISO date of the article's last COMMIT, or null when git is unavailable.
+   *
+   * Deliberately not the file mtime. In a checkout mtime is when git last
+   * wrote the file — a clone, a deploy, a `git clean` — so it reports the
+   * deployment date for every article at once. Measured 2026-10-03 on the live
+   * tree: all 42 articles read mtime 2026-08-01 while their real last edits
+   * were in May. Surfacing that number would have told the reader a
+   * five-month-stale page was two months old.
+   */
+  last_updated: string | null;
 }
 export interface WikiSection {
   slug:     string;
@@ -36,6 +48,47 @@ const TREE_CACHE_TTL_MS = 2_000;
 
 function isValidSlug(s: string): boolean {
   return typeof s === 'string' && SLUG_RE.test(s) && s.length <= 64;
+}
+
+// ── Last-commit dates ───────────────────────────────────────────────────────
+// ONE `git log` for the whole wiki tree, not one per article. 42 articles
+// would otherwise mean 42 subprocess spawns on a page load, and the tree
+// endpoint is hit on every navigation.
+//
+// Failure is non-fatal by design: no git, a tarball deploy, a shallow clone —
+// all yield an empty map and `last_updated: null`, which the UI renders as
+// nothing rather than as a wrong date. A docs page must not fail to load
+// because a date lookup did.
+
+const GIT_DATE_TTL_MS = 5 * 60_000;
+let gitDateCache: { stamp: number; value: Map<string, string> } | null = null;
+
+function wikiGitDates(): Map<string, string> {
+  const now = Date.now();
+  if (gitDateCache && now - gitDateCache.stamp < GIT_DATE_TTL_MS) return gitDateCache.value;
+
+  const map = new Map<string, string>();
+  try {
+    // `--name-only` with a date header per commit, newest first. The first
+    // time a path appears is therefore its most recent commit.
+    const out = execFileSync(
+      'git',
+      ['log', '--format=@%cI', '--name-only', '--', 'docs/wiki'],
+      { cwd: path.resolve(WIKI_ROOT, '..', '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024 },
+    );
+    let date = '';
+    for (const line of out.split('\n')) {
+      if (line.startsWith('@')) { date = line.slice(1).trim(); continue; }
+      const f = line.trim();
+      if (!f || !f.endsWith('.md') || !date) continue;
+      const rel = f.startsWith('docs/wiki/') ? f.slice('docs/wiki/'.length) : f;
+      if (!map.has(rel)) map.set(rel, date);   // newest-first, so first wins
+    }
+  } catch {
+    // Intentionally silent — see note above. An empty map is a valid answer.
+  }
+  gitDateCache = { stamp: now, value: map };
+  return map;
 }
 
 function safePath(...parts: string[]): string | null {
@@ -119,6 +172,7 @@ export function getWikiTree(): WikiSection[] {
   if (treeCache && now - treeCache.stamp < TREE_CACHE_TTL_MS) return treeCache.value;
 
   const sections: WikiSection[] = [];
+  const gitDates = wikiGitDates();
   if (!fs.existsSync(WIKI_ROOT)) {
     treeCache = { stamp: now, value: [] };
     return [];
@@ -153,6 +207,7 @@ export function getWikiTree(): WikiSection[] {
         title:        typeof fm.title === 'string' ? fm.title : titleCase(slug),
         order:        typeof fm.order === 'number' ? fm.order : 9999,
         external_url: typeof fm.external_url === 'string' ? fm.external_url : null,
+        last_updated: gitDates.get(`${sectionSlug}/${f.name}`) ?? null,
       });
     }
     articles.sort((a, b) => a.order - b.order || a.title.localeCompare(b.title));
@@ -179,6 +234,7 @@ export function getWikiArticle(section: string, slug: string): WikiArticle | nul
     title:        typeof fm.title === 'string' ? fm.title : titleCase(slug),
     order:        typeof fm.order === 'number' ? fm.order : 9999,
     external_url: typeof fm.external_url === 'string' ? fm.external_url : null,
+    last_updated: wikiGitDates().get(`${section}/${slug}.md`) ?? null,
     markdown:     parsed.body,
   };
 }
