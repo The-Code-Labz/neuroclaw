@@ -80,7 +80,8 @@
     "test:grok-image-models": "tsx --test src/image/grok-image-models.test.ts",
     "test:grok-web-tools": "tsx --test src/image/grok-web-tools.test.ts",
     "test:dashboard-entry": "tsx --test src/dashboard/dashboard-entry.test.ts",
-    "test:restart-reconcile": "tsx --test src/system/restart-run-reconcile.test.ts"
+    "test:restart-reconcile": "tsx --test src/system/restart-run-reconcile.test.ts",
+    "test:run-errtext": "tsx --test src/system/run-error-text-integrity.test.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.2.123",

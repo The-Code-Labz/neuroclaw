@@ -2291,6 +2291,34 @@ export function runMigrations(database: Database.Database): void {
   } catch (err) {
     logger.warn('tasks verification_mode migration skipped', { err: String(err) });
   }
+
+  // Invariant repair: status='done' means the run SUCCEEDED, so it must carry no
+  // error_text. No caller in the tree ever pairs error_text with a non-error
+  // status (verified by grep over every endRun call site), so every such row is
+  // a stale artifact: a non-clean writer stamped a reason, the run then survived
+  // and completed, and endRun had no clause to clear it. 567 rows carried the
+  // contradiction — 504 from the restart reconcile, 37 stale-heartbeat, 19
+  // user-stop, 7 grace-period.
+  //
+  // Safe from ANY process, unlike the restart reconcile this is cleaning up
+  // after: that one inferred liveness from process identity and so had to be
+  // scoped to the dashboard's boot (see reconcileRunsAfterRestart). This is a
+  // pure idempotent normalization of terminal rows — nothing is writing a 'done'
+  // run, and the result is the same whoever applies it.
+  //
+  // Kept in place rather than run once as a script so it doubles as a detector:
+  // endRun now clears error_text on clean terminal, so a non-zero count logged
+  // here on any future boot means that guard has regressed.
+  try {
+    const res = database.prepare(
+      `UPDATE runs SET error_text = NULL WHERE status = 'done' AND error_text IS NOT NULL`,
+    ).run();
+    if (res.changes > 0) {
+      logger.info('runs migration: cleared stale error_text from successful runs', { rows: res.changes });
+    }
+  } catch (err) {
+    logger.warn('runs stale error_text normalization skipped', { err: String(err) });
+  }
 }
 
 function migrateDeprecatedProviders(database: Database.Database): void {
@@ -4616,22 +4644,43 @@ export interface EndRunPatch {
 }
 
 export function endRun(runId: string, patch: EndRunPatch = {}): void {
+  // Single source of truth for the default: a caller that omits status is
+  // reporting a clean finish. Derived once so the UPDATE, the error_text clear
+  // and the event emit below can never disagree about what status was written.
+  const finalStatus = patch.status ?? 'done';
+
   const sets: string[] = [
     "ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
     "duration_ms = CAST((julianday('now') - julianday(started_at)) * 86400000 AS INTEGER)",
+    'status = ?',
   ];
-  const params: unknown[] = [];
+  const params: unknown[] = [finalStatus];
 
-  if (patch.status              !== undefined) { sets.push('status = ?');              params.push(patch.status); }
   if (patch.final_output        !== undefined) { sets.push('final_output = ?');        params.push(patch.final_output); }
   if (patch.is_multi_agent      !== undefined) { sets.push('is_multi_agent = ?');      params.push(patch.is_multi_agent ? 1 : 0); }
   if (patch.step_count          !== undefined) { sets.push('step_count = ?');          params.push(patch.step_count); }
   if (patch.total_input_tokens  !== undefined) { sets.push('total_input_tokens = ?');  params.push(patch.total_input_tokens); }
   if (patch.total_output_tokens !== undefined) { sets.push('total_output_tokens = ?'); params.push(patch.total_output_tokens); }
-  if (patch.error_text          !== undefined) { sets.push('error_text = ?');          params.push(patch.error_text); }
 
-  // Default status to 'done' when caller didn't specify (and didn't already error).
-  if (patch.status === undefined) { sets.push("status = 'done'"); }
+  if (patch.error_text !== undefined) {
+    // An explicit value always wins, including an explicit null.
+    sets.push('error_text = ?');
+    params.push(patch.error_text);
+  } else if (finalStatus === 'done') {
+    // A run reaching 'done' succeeded, so any error_text still on the row is a
+    // stale artifact from an earlier NON-clean write that this run then survived
+    // — the restart reconcile (RESTART_RECONCILE_REASON), a stale-heartbeat drop,
+    // or /api/chat/stop's raw UPDATE. Without this clear, 'done' + error_text
+    // persists forever and reads as a failed-but-successful run; 504 historical
+    // rows carry exactly that contradiction.
+    //
+    // Scoped to 'done' ONLY, deliberately. 'error'/'dropped'/'stopped' reaching
+    // here without an explicit error_text must keep whatever reason an earlier
+    // writer recorded — clearing those would erase the only diagnostic we have
+    // (e.g. /api/chat/stop sets 'user requested stop' by raw SQL, then a later
+    // endRun(status:'stopped') would blank it).
+    sets.push('error_text = NULL');
+  }
 
   params.push(runId);
   try {
@@ -4639,7 +4688,6 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
     // Notify delivery subscribers once the terminal state is committed.
     // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
     // Emitted inside the try so a failed UPDATE never fires a stale event.
-    const finalStatus = patch.status ?? 'done';
     if (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped') {
       try {
         runEvents.emit('run:terminal', { runId, status: finalStatus } as RunTerminalEvent);
