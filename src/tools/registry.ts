@@ -986,6 +986,61 @@ async function proxyMcpImageTool(
   return { ok: false, error: text.trim() || `${server}/${remoteTool} returned no image and no recognizable content.` };
 }
 
+/**
+ * proxyMcpImageTool for the edit/compose tools that take a FILESYSTEM PATH.
+ *
+ * Those sidecars (pa-grok-image-agent :7112, pa-chatgpt-image-agent) mount only
+ * the host's /tmp read-only — verified 2026-10-03 — so a session-workspace path
+ * or an upload id handed back by get_upload cannot be opened inside them. Every
+ * `image_path` / `image_paths` entry is therefore resolved and staged into /tmp
+ * server-side first (upload id, workspace-relative path, "/uploads/..." web
+ * path, data: URI or https URL all accepted), then removed afterwards.
+ *
+ * Before this, the tool DESCRIPTIONS told the agent to stage the file itself —
+ * a workaround documented rather than implemented, which is why agents handed a
+ * perfectly valid upload path got ENOENT and then copied the file around until
+ * they happened to land in /tmp.
+ */
+async function proxyMcpImageToolStaged(
+  server: string,
+  remoteTool: string,
+  input: Record<string, unknown>,
+  ctx: ToolContext,
+  alt: string,
+  model?: string | null,
+): Promise<unknown> {
+  const { stageImageForSidecar, cleanupStagedImages } = await import('./image-input');
+  const resolveCtx = { sessionId: ctx.sessionId, agentId: ctx.agentId };
+  const staged: Awaited<ReturnType<typeof stageImageForSidecar>>[] = [];
+
+  try {
+    const next: Record<string, unknown> = { ...input };
+
+    if (typeof next.image_path === 'string') {
+      const s = await stageImageForSidecar(next.image_path, resolveCtx);
+      staged.push(s);
+      if (!s.ok) return { ok: false, error: `image_path could not be staged: ${s.error}` };
+      next.image_path = s.path;
+    }
+
+    if (Array.isArray(next.image_paths)) {
+      const out: string[] = [];
+      for (const raw of next.image_paths as unknown[]) {
+        if (typeof raw !== 'string') return { ok: false, error: 'image_paths must be an array of strings' };
+        const s = await stageImageForSidecar(raw, resolveCtx);
+        staged.push(s);
+        if (!s.ok) return { ok: false, error: `image_paths entry '${raw}' could not be staged: ${s.error}` };
+        out.push(s.path);
+      }
+      next.image_paths = out;
+    }
+
+    return await proxyMcpImageTool(server, remoteTool, next, ctx, alt, model);
+  } finally {
+    await cleanupStagedImages(staged);
+  }
+}
+
 // ── Generated-image delivery + archive ──────────────────────────────────────
 // Every generation tool delegates its final display to send_image_to_user.
 // deliverAndArchive() wraps that delegation and, on success, fires a
@@ -2462,7 +2517,7 @@ For a guaranteed SINGLE image, use the direct-API tools instead — grok_image_e
 
 Verified live as a TRUE image-to-image edit — the source image's composition, pose and lighting are preserved and only the requested change is applied.
 
-⚠️ Browser-session backend: proxies to the grok-web sidecar (:7113, mounts /root/.grok cookies + Playwright). The source file must be readable INSIDE that container — it mounts the host's /tmp read-only, so stage the image there (Studio's stageImageToTemp already does).
+⚠️ Browser-session backend: proxies to the grok-web sidecar (:7113, mounts /root/.grok cookies + Playwright). You do NOT need to copy or stage the file yourself: image_path accepts a session upload id, an absolute or workspace-relative path, a "/uploads/..." path, a data: URI or an https URL, and this tool resolves it and stages it into the one directory the container can read.
 
 ⚠️ grok.com applies content moderation to uploads. A refused source is not reported as a refusal — the composer simply clears and no result is ever produced, which surfaces here as a timeout. A timeout on an otherwise healthy session usually means the source or prompt was refused, not that the tool is broken.
 
@@ -2475,29 +2530,40 @@ The web tier may return more than one candidate; all of them are delivered. For 
       if (!prompt)    return { ok: false, error: 'prompt is required' };
       if (!imagePath) return { ok: false, error: 'image_path is required' };
 
-      let raw: unknown;
+      // The sidecar mounts ONLY host /tmp (read-only) — a workspace path or an
+      // upload id from get_upload is structurally invisible inside it. Stage
+      // server-side instead of instructing the agent to do it by hand.
+      const { stageImageForSidecar, cleanupStagedImages } = await import('./image-input');
+      const staged = await stageImageForSidecar(imagePath, { sessionId: ctx.sessionId, agentId: ctx.agentId });
+      if (!staged.ok) return { ok: false, error: `image_path could not be staged: ${staged.error}` };
+
       try {
-        raw = await callTool('http://127.0.0.1:7113/mcp', 'grok_web_edit_image', { prompt, image_path: imagePath });
-      } catch (err) {
-        return { ok: false, error: `grok-web-agent (7113) call failed: ${(err as Error).message.slice(0, 200)}` };
-      }
+        let raw: unknown;
+        try {
+          raw = await callTool('http://127.0.0.1:7113/mcp', 'grok_web_edit_image', { prompt, image_path: staged.path });
+        } catch (err) {
+          return { ok: false, error: `grok-web-agent (7113) call failed: ${(err as Error).message.slice(0, 200)}` };
+        }
 
-      const viaBlocks = await deliverMcpImages(raw, ctx, {
-        source: 'grok_web_edit_image', alt: prompt,
-        label: 'grok_web/grok_web_edit_image', model: 'grok-imagine-web',
-      });
-      if (viaBlocks) return viaBlocks;
+        const viaBlocks = await deliverMcpImages(raw, ctx, {
+          source: 'grok_web_edit_image', alt: prompt,
+          label: 'grok_web/grok_web_edit_image', model: 'grok-imagine-web',
+        });
+        if (viaBlocks) return viaBlocks;
 
-      let text = '';
-      if (Array.isArray(raw)) {
-        text = (raw as Array<{ type?: string; text?: string }>)
-          .map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
-      } else if (typeof raw === 'string') {
-        text = raw.trim();
+        let text = '';
+        if (Array.isArray(raw)) {
+          text = (raw as Array<{ type?: string; text?: string }>)
+            .map(c => (c?.type === 'text' ? c.text ?? '' : '')).join('\n').trim();
+        } else if (typeof raw === 'string') {
+          text = raw.trim();
+        }
+        if (text.startsWith('Error')) return { ok: false, error: text };
+        return { ok: true, source: 'grok_web/grok_web_edit_image', result: text || raw,
+          instructions: 'Edit ran on the grok-web sidecar but returned no inline bytes — the container predates inline image-block delivery; rebuild it.' };
+      } finally {
+        await cleanupStagedImages([staged]);
       }
-      if (text.startsWith('Error')) return { ok: false, error: text };
-      return { ok: true, source: 'grok_web/grok_web_edit_image', result: text || raw,
-        instructions: 'Edit ran on the grok-web sidecar but returned no inline bytes — the container predates inline image-block delivery; rebuild it.' };
     },
   },
   {
@@ -3700,7 +3766,7 @@ Requires VOIDAI_API_KEY in .env.`,
     schema:      S.gptImageEditSchema,
     shape:       S.gptImageEditShape,
     handler: async (args, ctx) =>
-      proxyMcpImageTool('gpt_image', 'chatgpt_image_edit',
+      proxyMcpImageToolStaged('gpt_image', 'chatgpt_image_edit',
         { prompt: args.prompt, image_path: args.image_path }, ctx, args.prompt, 'gpt-image'),
   },
   {
@@ -3715,7 +3781,7 @@ quality "standard" (default) = grok-imagine-image, "hd" = grok-imagine-image-qua
     schema:      S.grokImageEditSchema,
     shape:       S.grokImageEditShape,
     handler: async (args, ctx) =>
-      proxyMcpImageTool('grok_image_edit', 'grok_image_edit',
+      proxyMcpImageToolStaged('grok_image_edit', 'grok_image_edit',
         { prompt: args.prompt, image_path: args.image_path, ...(args.quality ? { quality: args.quality } : {}) }, ctx, args.prompt),
   },
   {
@@ -3730,7 +3796,7 @@ quality "standard" (default) = grok-imagine-image, "hd" = grok-imagine-image-qua
     schema:      S.grokImageComposeSchema,
     shape:       S.grokImageComposeShape,
     handler: async (args, ctx) =>
-      proxyMcpImageTool('grok_image_edit', 'grok_image_compose',
+      proxyMcpImageToolStaged('grok_image_edit', 'grok_image_compose',
         { prompt: args.prompt, image_paths: args.image_paths, ...(args.quality ? { quality: args.quality } : {}) }, ctx, args.prompt),
   },
   // NOTE: gemini_image_generate / gemini_image_edit removed 2026-08-09 —

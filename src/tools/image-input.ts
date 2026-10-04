@@ -22,6 +22,7 @@
 import fs from 'fs';
 import fsp from 'fs/promises';
 import path from 'path';
+import os from 'os';
 import { randomUUID } from 'crypto';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -355,3 +356,129 @@ export const VENICE_EDIT_RESOLUTION_MODELS = new Set([
   'qwen-image-3-edit',
   'qwen-image-3-pro-edit',
 ]);
+
+// ───────────────────────────────────────────────────────────────────────────────
+// Sidecar file staging
+//
+// Four MCP image tools take a FILESYSTEM PATH rather than bytes or a URL, because
+// their sidecars drive a real browser upload input (grok_web_edit_image,
+// gpt_image_edit) or post multipart to the xAI API from inside the container
+// (grok_image_edit, grok_image_compose). Those containers mount ONLY the host's
+// /tmp (read-only) — verified 2026-10-03 on pa-grok-web-agent, pa-grok-image-agent
+// and pa-chatgpt-image-agent. They do NOT mount the agent workspace root.
+//
+// So every path the upload system legitimately produces — a session workspace
+// path from get_upload, a "/uploads/chat/..." web path, a bare upload id — is
+// structurally invisible inside the sidecar. The tool descriptions used to tell
+// the AGENT to stage the file manually first ("Studio's stageImageToTemp already
+// does"), which is a workaround written into documentation instead of into code:
+// agents that followed the path they were handed got ENOENT and then flailed,
+// copying the file around until they stumbled onto /tmp by accident.
+//
+// This stages server-side instead, on the same resolution rules as
+// resolveImageInput, so the tools accept everything the rest of the image surface
+// already accepts. Mode 0600, not the 0644 default: /tmp is world-readable and
+// these are user-supplied images, so the staged copy is owner-only for the few
+// seconds it exists. Callers MUST pass the returned paths to cleanupStagedImages()
+// in a finally block.
+// ───────────────────────────────────────────────────────────────────────────────
+
+/** Is `p` already inside the host /tmp the sidecars mount? If so it needs no copy. */
+function alreadyInTmp(p: string): boolean {
+  const tmp = path.resolve(os.tmpdir());
+  const resolved = path.resolve(p);
+  return resolved === tmp || resolved.startsWith(tmp + path.sep);
+}
+
+export type StagedImage = { ok: true; path: string; copied: boolean } | { ok: false; error: string };
+
+/**
+ * Resolve any accepted image reference into a real file path that is readable
+ * INSIDE the image sidecar containers (i.e. under host /tmp).
+ *
+ * Accepts: a session upload id, an absolute path, a workspace-relative path,
+ * this server's own "/uploads/..." public path, a `data:` URI, or an https URL.
+ *
+ * Returns `copied: false` when the source was already inside /tmp and was passed
+ * through untouched — cleanup must not delete that, it is not ours.
+ */
+export async function stageImageForSidecar(raw: string, ctx: ResolveCtx): Promise<StagedImage> {
+  const input = (raw ?? '').trim();
+  if (!input) return { ok: false, error: 'image path is empty' };
+
+  let buf: Buffer;
+  let mime = 'image/png';
+
+  try {
+    if (input.startsWith('data:')) {
+      const match = /^data:([^;]+);base64,(.+)$/s.exec(input);
+      if (!match) return { ok: false, error: 'malformed data: URI — expected data:<mime>;base64,<payload>' };
+      mime = match[1];
+      buf  = Buffer.from(match[2], 'base64');
+    } else if (/^https?:\/\//i.test(input)) {
+      // Remote URL — through safeFetch's SSRF guard + streaming size cap, never
+      // a bare fetch(). Same door as the Studio edit route (routes.ts).
+      const { fetchRemoteBytes } = await import('../system/safe-fetch');
+      const got = await fetchRemoteBytes(input, {
+        timeoutMs: 20_000, maxBytes: 25 * 1024 * 1024,
+        label: 'sidecar source image', defaultMime: 'image/png',
+      });
+      buf = got.buf; mime = got.mime;
+    } else {
+      // Local: upload id, workspace-relative, absolute, or "/uploads/..." path.
+      // readLocalImageFile boundary-checks AND magic-byte validates; prefer it
+      // for plain paths so a renamed non-image can't be staged. Upload ids and
+      // "/uploads/..." shapes go through readLocalBytes, which understands them.
+      const viaUpload = await readLocalBytes(input, ctx);
+      if (viaUpload) {
+        buf = viaUpload.buf; mime = viaUpload.mime;
+        // Pass-through: if this resolved to a file already in /tmp, don't copy.
+        if (!UUID_RE.test(input) && alreadyInTmp(
+          resolvePublicUploadsPath(input)
+            ?? (path.isAbsolute(input) ? input
+              : path.resolve(resolveWorkspace(ctx.sessionId ?? null, ctx.agentId ?? null), input)),
+        )) {
+          const passthrough = path.isAbsolute(input) ? path.resolve(input) : null;
+          if (passthrough) return { ok: true, path: passthrough, copied: false };
+        }
+      } else {
+        const got = await readLocalImageFile(input, ctx);
+        if (!got.ok) return { ok: false, error: got.error };
+        buf = got.buf; mime = got.mime;
+      }
+    }
+  } catch (err) {
+    return { ok: false, error: `could not read source image: ${(err as Error).message}` };
+  }
+
+  if (!buf.length) return { ok: false, error: 'source image resolved to zero bytes' };
+
+  // Validate before it lands on disk — a non-image must not be staged into a
+  // world-readable dir under an image extension.
+  const verdict = validateImageIntegrity(buf);
+  if (!verdict.ok) return { ok: false, error: verdict.error };
+
+  const ext  = MIME_EXT[verdict.mime] ?? MIME_EXT[mime] ?? 'png';
+  const dest = path.join(os.tmpdir(), `nc-sidecar-src-${Date.now()}-${randomUUID()}.${ext}`);
+  try {
+    // 0600 — /tmp is world-readable (four abandoned production DB copies were
+    // found there 2026-10-03). Owner-only for the lifetime of the call.
+    await fsp.writeFile(dest, buf, { mode: 0o600 });
+  } catch (err) {
+    return { ok: false, error: `could not stage image to tmp: ${(err as Error).message}` };
+  }
+
+  logger.info('image-input: staged source image for sidecar', {
+    sessionId: ctx.sessionId, dest, bytes: buf.length, mime: verdict.mime,
+  });
+  return { ok: true, path: dest, copied: true };
+}
+
+/** Best-effort removal of staged temp copies. Never throws; pass-through
+ *  (copied:false) entries are skipped — those files belong to the caller. */
+export async function cleanupStagedImages(staged: StagedImage[]): Promise<void> {
+  await Promise.all(staged.map(async s => {
+    if (!s.ok || !s.copied) return;
+    await fsp.unlink(s.path).catch(() => {});
+  }));
+}

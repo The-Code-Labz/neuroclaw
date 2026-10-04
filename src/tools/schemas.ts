@@ -1309,7 +1309,7 @@ export const gptImageGenerateSchema = z.object(gptImageGenerateShape);
 
 export const gptImageEditShape = {
   prompt:     z.string().describe('Edit instruction to apply to the image.'),
-  image_path: z.string().describe('Absolute path to the image to edit.'),
+  image_path: z.string().describe('Source image. Accepts a session upload id (from list_uploads/get_upload), an absolute path, a workspace-relative path, a "/uploads/..." path this server returned, a data: URI, or an https URL — all resolved and staged server-side, so do NOT copy the file anywhere yourself.'),
 };
 export const gptImageEditSchema = z.object(gptImageEditShape);
 
@@ -1322,7 +1322,7 @@ export const gptImageEditSchema = z.object(gptImageEditShape);
 // newest model.) See grok-web/grok-image tests for the drift guard.
 export const grokImageEditShape = {
   prompt:     z.string().describe('Natural-language edit instruction.'),
-  image_path: z.string().describe('Absolute path to the image to edit.'),
+  image_path: z.string().describe('Source image. Accepts a session upload id (from list_uploads/get_upload), an absolute path, a workspace-relative path, a "/uploads/..." path this server returned, a data: URI, or an https URL — all resolved and staged server-side, so do NOT copy the file anywhere yourself.'),
   quality:    z.enum(['standard', 'hd', 'v2']).optional().describe("Output quality. Default 'standard'."),
 };
 export const grokImageEditSchema = z.object(grokImageEditShape);
@@ -1334,7 +1334,7 @@ export const grokImageEditSchema = z.object(grokImageEditShape);
 // fixed directly above.
 export const grokWebEditImageShape = {
   prompt:     z.string().describe('Description of the change to make to the image.'),
-  image_path: z.string().describe('Absolute path to the source image on disk.'),
+  image_path: z.string().describe('Source image. Accepts a session upload id (from list_uploads/get_upload), an absolute path, a workspace-relative path, a "/uploads/..." path this server returned, a data: URI, or an https URL — all resolved and staged server-side, so do NOT copy the file anywhere yourself.'),
 };
 export const grokWebEditImageSchema = z.object(grokWebEditImageShape);
 
@@ -1345,7 +1345,7 @@ export const grokWebGenerateBatchSchema = z.object(grokWebGenerateBatchShape);
 
 export const grokImageComposeShape = {
   prompt:      z.string().describe('Instruction guiding how to composite/blend the images.'),
-  image_paths: z.array(z.string()).describe('Ordered absolute paths; referenced as "First image", "Second image", etc.'),
+  image_paths: z.array(z.string()).describe('Ordered source images, referenced as "First image", "Second image", etc. Each entry accepts a session upload id, an absolute or workspace-relative path, a "/uploads/..." path, a data: URI, or an https URL — all staged server-side.'),
   quality:     z.enum(['standard', 'hd', 'v2']).optional().describe("Output quality. Default 'standard'."),
 };
 export const grokImageComposeSchema = z.object(grokImageComposeShape);
