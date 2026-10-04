@@ -82,8 +82,17 @@ export interface ModelMeta {
   costOutput?: number | null;
 }
 
-// ── Known prices (USD per 1K tokens) ────────────────────────────────────────
+// ── Known prices (USD per 1 MILLION tokens) ─────────────────────────────────
 // Patterns checked in order; first match wins. Update when new models ship.
+//
+// UNITS: per MILLION tokens, despite the `price_input_per_1k` /
+// `price_output_per_1k` column names these feed. Those columns are misnamed and
+// hold per-million values; every cost query divides by 1_000_000 accordingly
+// (see spendByCaller and friends). This comment previously read "per 1K", which
+// was wrong in the same direction as the column names — opus-4 at 15.00 is
+// $15/M, not $15/1K. A /1000 divisor anywhere downstream inflates reported
+// spend 1000x; that bug shipped once in the /usage command and was fixed in
+// 1feaab5b. Do not "correct" these numbers to match the column names.
 
 interface PriceEntry { pattern: RegExp; input: number; output: number }
 

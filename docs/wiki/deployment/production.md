@@ -178,7 +178,7 @@ NeuroClaw is designed for single-node deployment. For higher loads:
 
 1. **Memory** — Enable embeddings (`MEMORY_EMBEDDINGS_ENABLED=true`) for semantic search. Consider external vector DB for > 50k memories.
 
-2. **Concurrency** — Tune `CLAUDE_CONCURRENCY_LIMIT` and `VOIDAI_CONCURRENCY_LIMIT` for your API quotas.
+2. **Concurrency** — Tune the per-provider gates for your API quotas: `CODEX_CONCURRENCY_LIMIT`, `OPENCODE_CONCURRENCY_LIMIT`, `ANTIGRAVITY_CONCURRENCY_LIMIT`. Not every provider has one — the Claude CLI path is ungated, so use `CLAUDE_RETRY_MAX` there instead.
 
 3. **MCP servers** — Run external MCP servers (NeuroVault) on separate processes/machines.
 

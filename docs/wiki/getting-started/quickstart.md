@@ -30,5 +30,5 @@ npm run dev         # CLI chat loop
 ## Next steps
 
 - Open the dashboard and try chatting in the **Chat** tab — Alfred (the orchestrator) replies by default.
-- Visit **Agents** to see the seeded agents (Alfred, Researcher, Coder, Planner) and create your own.
+- Visit **Agents** to see the registry and create your own. A fresh install code-seeds exactly one agent — `LogAnalyst` (see `SEEDED_AGENT_NAMES` in `src/db.ts`); everything else in a running deployment was created by a user. Earlier revisions of this page named `Researcher`, `Coder`, and `Planner` as seeded; none of those exist.
 - Read **Architecture overview** for how the orchestration works under the hood.

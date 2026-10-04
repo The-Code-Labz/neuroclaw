@@ -13,12 +13,10 @@ These tools require `MCP_ENABLED=true` to be visible.
 
 | Tool | Description |
 |---|---|
-| `search_memory` | Hybrid search across memory_index and NeuroVault. Returns categorized hits (memory, procedures, insights, preferences) ranked by salience, importance, and recency. |
-| `search_vault` | Direct search against NeuroVault MCP, bypassing local SQLite index. Useful when looking for externally-written notes. |
-| `write_vault_note` | Persist a structured memory to the local index and optionally mirror to NeuroVault. Requires `title`, `type`, and `summary`. |
+| `search_memory` | Hybrid search (vector + lexical) across the active memory store. Returns categorized hits (memory, procedures, insights, preferences) ranked by salience, importance, and recency. |
+| `write_vault_note` | Persist a structured memory to the active memory store. Requires `title`, `type`, and `summary`. |
 | `save_session_summary` | Convenience wrapper for creating `session_summary` type memories. Used by the context compactor. |
 | `compact_context` | Manually trigger conversation compaction. Takes a serialized conversation excerpt and produces a session summary. |
-| `get_context_pack` | Fetch the most recent context pack from NeuroVault for session restoration. |
 
 ### search_memory
 

@@ -1118,7 +1118,11 @@ export const registry: ToolDef[] = [
     category:        'retrieval',
     core:            true,
     externalSurface: true,
-    description: 'Search across memory_index + NeuroVault. Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
+    // NOT "memory_index + NeuroVault" — the NeuroVault retrieval pass was
+    // removed and memory-retriever.ts has no vault code. Saying otherwise
+    // invites an agent to believe a second store exists and to treat a miss
+    // here as "maybe it's in the vault" rather than "we don't know this".
+    description: 'Search long-term memory (hybrid vector + lexical). Returns categorized hits ranked by salience, importance, recency. Call this BEFORE answering when the user references prior work or expects continuity.',
     schema:      S.searchMemorySchema,
     shape:       S.searchMemoryShape,
     gate:        gateMcp,
@@ -1128,7 +1132,7 @@ export const registry: ToolDef[] = [
   {
     name:        'write_vault_note',
     core:        true,
-    description: 'Persist a structured memory: indexes locally and mirrors to NeuroVault. Use for standing procedures, lessons, durable facts, or preferences worth keeping. Do NOT save raw chat — write the distilled lesson. Read the `type` field description before choosing: "procedural" and "preference" are PERMANENT and never age out, so reserve them for instructions you would follow again; a record of something you did is "episodic".',
+    description: 'Persist a structured memory to long-term storage. Use for standing procedures, lessons, durable facts, or preferences worth keeping. Do NOT save raw chat — write the distilled lesson. Read the `type` field description before choosing: "procedural" and "preference" are PERMANENT and never age out, so reserve them for instructions you would follow again; a record of something you did is "episodic".',
     schema:      S.writeVaultNoteSchema,
     shape:       S.writeVaultNoteShape,
     gate:        gateMcp,

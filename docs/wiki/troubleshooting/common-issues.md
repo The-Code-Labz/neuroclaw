@@ -23,11 +23,17 @@ curl -H "Authorization: Bearer $VOIDAI_API_KEY" https://api.voidai.com/v1/models
 If you see `429 Too Many Requests` errors:
 
 1. Check your rate limits in the provider dashboard
-2. Reduce concurrency limits:
+2. Reduce concurrency limits — note these exist **per provider**, and not every
+   provider has one. The real variables are:
    ```bash
-   VOIDAI_CONCURRENCY_LIMIT=2
-   CLAUDE_CONCURRENCY_LIMIT=1
+   CODEX_CONCURRENCY_LIMIT=1         # default 1
+   OPENCODE_CONCURRENCY_LIMIT=1      # default 1
+   ANTIGRAVITY_CONCURRENCY_LIMIT=0   # default 0 (unlimited)
    ```
+   There is **no** `VOIDAI_CONCURRENCY_LIMIT` or `CLAUDE_CONCURRENCY_LIMIT` —
+   those were documented here for months and nothing in the codebase reads them.
+   For Claude rate limits, tune `CLAUDE_RETRY_MAX` / `CLAUDE_RETRY_BASE_MS`
+   instead; that provider has no concurrency gate at all.
 3. Enable memory rate caps:
    ```bash
    MEMORY_PER_HOUR_MAX=100

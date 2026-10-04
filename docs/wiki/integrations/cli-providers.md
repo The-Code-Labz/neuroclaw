@@ -1,11 +1,13 @@
 ---
-title: CLI providers (Claude, Codex & Gemini)
+title: CLI providers (Claude & Codex)
 order: 60
 ---
 
-# CLI providers (Claude, Codex & Gemini)
+# CLI providers (Claude & Codex)
 
-NeuroClaw supports local CLI backends — **Claude CLI**, **Codex CLI**, and **Gemini CLI** — in addition to its default API-key backends. These paths use the logged-in CLI account where the upstream CLI supports it, keeping key management local to the machine.
+NeuroClaw supports local CLI backends in addition to its default API-key backends. These paths use the logged-in CLI account where the upstream CLI supports it, keeping key management local to the machine.
+
+This page covers **Claude CLI** and **Codex CLI** in depth. Two more exist in `src/providers/` — `hermes-cli` and `opencode-cli` — and are only summarised below. The authoritative list is the files in that directory.
 
 ## Claude CLI provider
 
@@ -46,9 +48,11 @@ The provider does not retry internally — retries are the caller's responsibili
 
 The upstream caller (`src/agent/alfred.ts`) uses `CLAUDE_RETRY_MAX` and `CLAUDE_RETRY_BASE_MS` to implement exponential-backoff retries on `ClaudeCliRateLimitError`.
 
-### Concurrency gate
+### Concurrency
 
-Subscription accounts have tight rate windows. The provider serializes calls with an internal semaphore. At most `CLAUDE_CONCURRENCY_LIMIT` (default: 1) calls run simultaneously; additional calls queue and wait. You can inspect the queue depth at runtime via `getClaudeCliQueueLength()`.
+There is **no concurrency gate on the Claude CLI provider.** `claude-cli.ts` contains no semaphore, and calls are not serialized. Subscription accounts do have tight rate windows, but the only protection here is the retry logic above — `CLAUDE_RETRY_MAX` backoff on `ClaudeCliRateLimitError`.
+
+(Earlier revisions of this page described a `CLAUDE_CONCURRENCY_LIMIT` variable and a `getClaudeCliQueueLength()` helper. Neither exists. The providers that *do* gate concurrency are Codex, OpenCode, and Antigravity.)
 
 ---
 
@@ -109,23 +113,11 @@ Same pattern as the Claude CLI provider. Default `CODEX_CONCURRENCY_LIMIT=1` ser
 
 ---
 
-## Gemini CLI provider
+## Other CLI providers
 
-### Activating
+Two further CLI backends exist and are **not yet documented here**: `hermes-cli` (`src/providers/hermes-cli.ts`) and `opencode-cli` (`src/providers/opencode-cli.ts`). `opencode-cli` has a concurrency gate (`OPENCODE_CONCURRENCY_LIMIT`, default `1`). Read the source for current behaviour rather than assuming it matches the Claude or Codex pattern.
 
-Create or edit an agent with provider `gemini`. Calls are handled by `streamGeminiCliChat()` in `src/providers/gemini-cli.ts`.
-
-### How it works
-
-NeuroClaw spawns the local `gemini` binary in headless mode with `--output-format stream-json`. The prompt is sent through stdin, and stdout is parsed as JSONL events. Assistant message chunks are streamed into the normal chat path; final usage stats are captured when the CLI emits them.
-
-### Tool access
-
-When `MCP_ENABLED=true`, NeuroClaw writes a trusted `neuroclaw` Streamable HTTP MCP server entry to `~/.gemini/settings.json`, pointing at the dashboard `/mcp` endpoint. Per-agent Composio sessions are written into the same settings file before the Gemini process starts, matching the Codex config-sync pattern.
-
-### Concurrency gate
-
-Default `GEMINI_CONCURRENCY_LIMIT=1` serializes Gemini CLI calls. This avoids racing per-turn MCP header writes and stays conservative with account-level quotas.
+> **Removed:** a Gemini CLI provider existed until **2026-05-24**, when it was deleted along with `kilo` and `kimi-cli` (commit `02285dba`). There is no `gemini` provider, no `streamGeminiCliChat()`, and no `GEMINI_*` CLI variables. Reach Gemini models through `openrouter` or `antigravity` instead.
 
 ---
 
@@ -159,9 +151,7 @@ Trade-offs to be aware of:
 |---|---|---|
 | `CLAUDE_BACKEND` | `claude-cli` | Set to `anthropic-api` to use a direct API key instead |
 | `CLAUDE_CLI_COMMAND` | `claude` | Binary name or absolute path |
-| `CLAUDE_MAX_TURNS` | `20` | Maximum agentic turns per call |
 | `CLAUDE_TIMEOUT_MS` | `900000` | Milliseconds before the call is aborted (15 minutes) |
-| `CLAUDE_CONCURRENCY_LIMIT` | `1` | Max simultaneous Claude CLI calls |
 | `CLAUDE_RETRY_MAX` | `2` | Max retries on rate-limit errors |
 | `CLAUDE_RETRY_BASE_MS` | `3000` | Base delay for exponential backoff (ms) |
 | `CODEX_BACKEND` | `cli` | Set to `api` to use a direct API key instead |
@@ -169,7 +159,8 @@ Trade-offs to be aware of:
 | `CODEX_TIMEOUT_MS` | `900000` | Milliseconds before the subprocess is killed (15 minutes) |
 | `CODEX_CONCURRENCY_LIMIT` | `1` | Max simultaneous Codex CLI calls |
 | `CODEX_SANDBOX_MODE` | `read-only` | `read-only`, `workspace-write`, or `danger-full-access` |
-| `GEMINI_CLI_COMMAND` | `gemini` | Binary name or absolute path |
-| `GEMINI_MODEL` | `gemini-2.5-pro` | Default Gemini model for new Gemini agents |
-| `GEMINI_TIMEOUT_MS` | `900000` | Milliseconds before the subprocess is killed (15 minutes) |
-| `GEMINI_CONCURRENCY_LIMIT` | `1` | Max simultaneous Gemini CLI calls |
+| `OPENCODE_CLI_COMMAND` | `opencode` | Binary name or absolute path |
+| `OPENCODE_CONCURRENCY_LIMIT` | `1` | Max simultaneous OpenCode CLI calls |
+| `ANTIGRAVITY_CONCURRENCY_LIMIT` | `0` | Max simultaneous Antigravity calls (`0` = unlimited) |
+
+Every variable in this table is verified present in `src/config.ts`. If you add a row, grep for it there first — this table previously listed six variables that did not exist in the codebase at all (`CLAUDE_CONCURRENCY_LIMIT`, `CLAUDE_MAX_TURNS`, and four `GEMINI_*` entries), which is worse than omitting them: a reader "fixes" a rate-limit problem by setting a variable nothing reads, and the setting silently does nothing.

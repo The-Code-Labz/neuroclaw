@@ -9,16 +9,18 @@ The model catalog is a live SQLite-backed database of every model available acro
 
 ## Providers
 
-NeuroClaw tracks models across these providers:
+The authoritative list is the `MODEL_PROVIDERS` constant in `src/system/model-catalog.ts` — read it there rather than trusting a list in this file, which can drift. Each provider is refreshed by its own `refresh*()` function, wired up in `dispatchRefresh()` in the same file.
 
-| Provider | Source |
-|---|---|
-| `voidai` | Fetched live from the VoidAI `/v1/models` endpoint (OpenAI-compatible) |
-| `anthropic` | Seeded from a hardcoded list of current Claude models |
-| `codex` | Seeded from the Codex CLI allowlist (`gpt-5.5`, `gpt-5.4`, `gpt-5.4-mini`, `gpt-5.2`) |
-| `gemini` | Seeded from common Gemini CLI model ids (`gemini-3-pro`, `gemini-2.5-pro`, `gemini-2.5-flash`, etc.) |
+Providers fall into two classes by how the catalog learns what models exist:
 
-VoidAI is the only provider for which the catalog can discover new models at runtime. Anthropic, Codex, and Gemini entries are kept current by re-seeding on each refresh cycle.
+| Discovery | Providers | How |
+|---|---|---|
+| **Live-fetched** | `voidai`, `openrouter`, `ollama`, `litellm`, `venice`, `hermes`, `abacus`, `omniroute` | The refresh hits the provider's own model-list endpoint, so new upstream models appear within one cycle without a code change. |
+| **Seeded** | `anthropic`, `codex`, `claude-interactive`, `kimi`, `minimax`, `antigravity`, `claude-gateway` | No usable list endpoint, so the refresh re-seeds a maintained set of ids. Adding a model here requires a code change. |
+
+Several providers are billed by flat subscription rather than per token. Those are marked `subscriptionProvider` at upsert time, which stores their tokens but a cost of `$0` — see the pricing section below.
+
+> **Note:** there is no `gemini` provider. A Gemini CLI backend existed until it was removed in May 2026; Gemini models are reached through `openrouter` or `antigravity` instead.
 
 ## Tier classification
 
@@ -36,11 +38,22 @@ The auto-classified tier is stored in the database. If a user pins a tier overri
 
 ## Known pricing table
 
-Pricing is stored as USD per 1,000 tokens (input / output). The catalog matches model IDs against a priority-ordered pattern list; first match wins. For models not in the list, tier-based fallback rates apply.
+Pricing is stored as **USD per 1,000,000 tokens** (input / output). The `price_input_per_1k` / `price_output_per_1k` columns are misnamed and hold per-million values; cost queries divide by 1,000,000. A `/1000` divisor anywhere inflates reported spend 1000x — that bug shipped once and was fixed in `1feaab5b`.
+
+Rates are resolved in this order, highest precedence first:
+
+1. **Manual override** — a price pinned via `POST /api/models/:provider/:modelId/price`. Survives refreshes.
+2. **Provider-published pricing** — rates the provider returns in its own model list (e.g. OpenRouter's `pricing.prompt` / `pricing.completion`). Live-fetched providers get real billed rates this way.
+3. **Name-pattern table** — the `KNOWN_PRICES` regex list below, first match wins.
+4. **Tier fallback** — used when nothing above matches.
+
+The pattern table is therefore a *fallback*, not the source of truth. It was the only source until published pricing was wired in (`eae92758`); before that, 438 of 462 OpenRouter rows carried wrong rates — Gemini 3.5 Flash was booked at $0.075/$0.30 against a real $1.50/$9.00.
+
+Providers billed by flat subscription are marked `subscriptionProvider` and store a cost of `$0` regardless of the above.
 
 **Tier fallbacks** (used when no pattern matches):
 
-| Tier | Input per 1K | Output per 1K |
+| Tier | Input per 1M | Output per 1M |
 |---|---|---|
 | `high` | $15.00 | $60.00 |
 | `mid` | $3.00 | $12.00 |
@@ -48,7 +61,7 @@ Pricing is stored as USD per 1,000 tokens (input / output). The catalog matches 
 
 **Anthropic:**
 
-| Pattern | Input per 1K | Output per 1K |
+| Pattern | Input per 1M | Output per 1M |
 |---|---|---|
 | opus-4, opus-3 | $15.00 | $75.00 |
 | sonnet-4, sonnet-3-7, sonnet-3-5, sonnet | $3.00 | $15.00 |
@@ -58,7 +71,7 @@ Pricing is stored as USD per 1,000 tokens (input / output). The catalog matches 
 
 **OpenAI:**
 
-| Pattern | Input per 1K | Output per 1K |
+| Pattern | Input per 1M | Output per 1M |
 |---|---|---|
 | gpt-5.1, gpt-5 | $10.00 | $30.00 |
 | gpt-4.5 | $75.00 | $150.00 |
@@ -73,7 +86,7 @@ Pricing is stored as USD per 1,000 tokens (input / output). The catalog matches 
 
 **Google:**
 
-| Pattern | Input per 1K | Output per 1K |
+| Pattern | Input per 1M | Output per 1M |
 |---|---|---|
 | gemini-2.*flash, gemini-1.5-flash | $0.075 | $0.30 |
 | gemini-1.5-pro | $1.25 | $5.00 |
@@ -81,7 +94,7 @@ Pricing is stored as USD per 1,000 tokens (input / output). The catalog matches 
 
 **Other families (approximate):**
 
-| Pattern | Input per 1K | Output per 1K |
+| Pattern | Input per 1M | Output per 1M |
 |---|---|---|
 | deepseek-v3 | $0.14 | $0.28 |
 | deepseek-r1 | $0.55 | $2.19 |
@@ -187,7 +200,7 @@ All routes require the `?token=` query parameter or `x-dashboard-token` header.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/models` | List catalog entries. Optional `?provider=`, `?tier=`, `?includeUnavailable=1` |
-| POST | `/api/models/refresh` | Trigger immediate catalog refresh. Optional `?provider=voidai\|anthropic\|codex\|gemini` |
+| POST | `/api/models/refresh` | Trigger immediate catalog refresh. Optional `?provider=` — any value in `MODEL_PROVIDERS` (see Providers above) |
 | POST | `/api/models/:provider/:modelId/tier` | Pin or clear a tier override |
 | POST | `/api/models/:provider/:modelId/price` | Pin or clear a price override |
 | GET | `/api/models/spend` | Spend summary for the past hour (totals, by tier, by model) |
