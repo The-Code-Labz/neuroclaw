@@ -26,6 +26,28 @@ const fmtWhen = (iso) => {
   return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 };
 
+/* Highlight occurrences of `term` in `text` as React elements — deliberately
+ * NOT innerHTML. Note bodies are agent-authored, and this page already pipes
+ * trusted-ish markdown through dangerouslySetInnerHTML; routing raw matched
+ * text through the HTML parser too would widen that surface for free. */
+const Highlight = ({ text, term }) => {
+  if (!term || !text) return text || null;
+  const hay = text.toLowerCase(), needle = term.toLowerCase();
+  const parts = []; let from = 0, k = 0;
+  while (k < 60) { // cap: a 1-char term in a 220-char snippet must not loop long
+    const at = hay.indexOf(needle, from);
+    if (at < 0) break;
+    if (at > from) parts.push(text.slice(from, at));
+    parts.push(<mark key={`h${k++}`} className="nt-hl">{text.slice(at, at + term.length)}</mark>);
+    from = at + term.length;
+  }
+  if (!parts.length) return text;
+  if (from < text.length) parts.push(text.slice(from));
+  return parts;
+};
+
+const SEARCH_MIN = 2;
+
 const Notes = () => {
   const [notes, setNotes]     = React.useState([]);
   const [activeId, setActiveId] = React.useState(null);
@@ -37,14 +59,37 @@ const Notes = () => {
   const [showArchived, setShowArchived] = React.useState(false);
   const [draft, setDraft]     = React.useState({ title: '', content: '' });
   const [mobilePane, setMobilePane] = React.useState('list'); // 'list' | 'note' — narrow-viewport toggle
+  const [query, setQuery]     = React.useState('');    // what's in the box
+  const [term, setTerm]       = React.useState('');    // debounced, what we searched
+  const [searched, setSearched] = React.useState(false);
 
   const flash = (text, ok = true) => { setMsg({ text, ok }); setTimeout(() => setMsg(null), 4000); };
 
+  // Debounce so search-as-you-type doesn't fire a full-corpus scan per keystroke.
+  React.useEffect(() => {
+    const t = setTimeout(() => setTerm(query.trim()), 220);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  // Monotonic request id: typing fast overlaps requests, and without this a
+  // slow earlier response can land last and overwrite newer results.
+  const reqSeq = React.useRef(0);
+
   const load = React.useCallback(async () => {
-    const r = await noteApi(`/api/notes${showArchived ? '?archived=1' : ''}`);
+    const seq = ++reqSeq.current;
+    const qs = [];
+    if (showArchived) qs.push('archived=1');
+    // encodeURIComponent is load-bearing, and measured against this stack:
+    // unencoded, `a&b` truncates to `a` (it becomes a second query param) and
+    // `C++` silently arrives as `C  ` (`+` decodes to a space). `%` and `#`
+    // happen to survive here, so don't "simplify" this away on that evidence.
+    if (term.length >= SEARCH_MIN) qs.push(`q=${encodeURIComponent(term)}`);
+    const r = await noteApi(`/api/notes${qs.length ? `?${qs.join('&')}` : ''}`);
+    if (seq !== reqSeq.current) return; // a newer request already won
     setNotes(Array.isArray(r.items) ? r.items : []);
+    setSearched(r.searched === true);
     setLoading(false);
-  }, [showArchived]);
+  }, [showArchived, term]);
 
   const loadNote = React.useCallback(async (id) => {
     if (!id) { setNote(null); return; }
@@ -107,6 +152,14 @@ const Notes = () => {
   return (
     <div>
       <PageHeader title="Notes" subtitle="// shared notepad · long-form markdown agents write & you copy · no length limit" right={<>
+        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+          <input className="nc-input mono" value={query} onChange={e => setQuery(e.target.value)}
+            onKeyDown={e => { if (e.key === 'Escape') setQuery(''); }}
+            placeholder="search titles & bodies…" spellCheck={false}
+            style={{ fontSize: 11, width: 210, paddingRight: query ? 22 : 8 }} />
+          {query && <button className="nc-btn ghost" onClick={() => setQuery('')} title="Clear (Esc)"
+            style={{ position: 'absolute', right: 2, padding: '0 5px', fontSize: 11, lineHeight: 1.4, border: 'none', background: 'none' }}>×</button>}
+        </div>
         <label className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', display: 'flex', alignItems: 'center', gap: 5 }}>
           <input type="checkbox" checked={showArchived} onChange={e => setShowArchived(e.target.checked)} /> archived
         </label>
@@ -127,22 +180,40 @@ const Notes = () => {
       <div className="nt-split">
         {/* Note list */}
         <div className={`nt-list ${mobilePane === 'note' ? 'nt-mobile-hide' : ''}`}>
-          {notes.length === 0 && <div className="nt-card" style={{ cursor: 'default' }}>
-            <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.6 }}>No notes yet.<br/><span className="muted">Agents can write here with <span className="neonc">write_note</span> / <span className="neonc">append_note</span>, or make one yourself.</span></div>
+          {searched && <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', padding: '0 2px 8px' }}>
+            {notes.length} match{notes.length === 1 ? '' : 'es'} for <span className="neonc">{term}</span>
+            {' · '}<a onClick={() => setQuery('')} style={{ cursor: 'pointer' }} className="muted">clear</a>
           </div>}
+          {notes.length === 0 && (searched
+            ? <div className="nt-card" style={{ cursor: 'default' }}>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.6 }}>
+                  No note contains <span className="neonc">{term}</span>.
+                  <br/><span className="muted">Titles and full bodies are both searched{showArchived ? '' : '; archived notes are not'}.</span>
+                </div>
+              </div>
+            : <div className="nt-card" style={{ cursor: 'default' }}>
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', lineHeight: 1.6 }}>No notes yet.<br/><span className="muted">Agents can write here with <span className="neonc">write_note</span> / <span className="neonc">append_note</span>, or make one yourself.</span></div>
+              </div>)}
           {notes.map(n => (
             <div key={n.id}
               className={`nt-card ${activeId === n.id ? 'is-active' : ''} ${n.pinned ? 'is-pinned' : ''} ${n.archived ? 'is-archived' : ''}`}
               onClick={() => { setActiveId(n.id); setMobilePane('note'); }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
                 <div className="mono" style={{ fontSize: 13, color: 'var(--text)', wordBreak: 'break-word' }}>
-                  {n.pinned ? <Icon name="pin" size={11} style={{ color: 'var(--accent-2)', marginRight: 4, verticalAlign: -1 }} /> : null}{n.title}
+                  {n.pinned ? <Icon name="pin" size={11} style={{ color: 'var(--accent-2)', marginRight: 4, verticalAlign: -1 }} /> : null}
+                  {searched ? <Highlight text={n.title} term={term} /> : n.title}
                 </div>
               </div>
-              {n.preview && <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 4, lineHeight: 1.5, maxHeight: 30, overflow: 'hidden' }}>{n.preview}</div>}
+              {/* When searching, show the matched context rather than the first
+                  240 chars — the match is usually nowhere near the start. */}
+              {searched && n.snippet
+                ? <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 4, lineHeight: 1.5, maxHeight: 44, overflow: 'hidden', wordBreak: 'break-word' }}><Highlight text={n.snippet} term={term} /></div>
+                : n.preview && <div className="mono" style={{ fontSize: 10, color: 'var(--text-soft)', marginTop: 4, lineHeight: 1.5, maxHeight: 30, overflow: 'hidden' }}>{n.preview}</div>}
               <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
                 <span className="tag violet" style={{ fontSize: 9 }}>{n.author}</span>
                 <span className="tag blue" style={{ fontSize: 9 }}>{n.chars} char{n.chars === 1 ? '' : 's'}</span>
+                {/* Says WHY the note matched when the body doesn't show it. */}
+                {searched && !n.snippet && n.titleMatch ? <span className="tag" style={{ fontSize: 9 }}>title match</span> : null}
                 {n.archived ? <span className="tag muted" style={{ fontSize: 9 }}>archived</span> : null}
                 <span className="tag muted" style={{ fontSize: 9 }}>{fmtWhen(n.updated_at)}</span>
               </div>

@@ -41,8 +41,106 @@ export interface NoteSummary {
   preview: string;
 }
 
+/** A search result: a normal summary plus where the term was found. */
+export interface NoteSearchHit extends NoteSummary {
+  /** Context window around the first body match, or null if the hit was title-only. */
+  snippet: string | null;
+  /** True when the query appears in the title (list views badge these). */
+  titleMatch: boolean;
+}
+
 const nowIso = () => new Date().toISOString().replace(/\.\d+Z$/, 'Z');
 const MAX_TITLE = 200;
+
+// ── Search ──────────────────────────────────────────────────────────────────
+// Notes average ~58 KB and run to ~10 MB, and `listNotes` only carries a
+// 240-char preview — so 345 of 347 live notes have content the client cannot
+// see. Filtering the list payload in the browser would therefore be blind to
+// almost the whole corpus; search has to run in SQL against `content`.
+//
+// Deliberately LIKE, not FTS5: a full-corpus scan measured ~40 ms (+~58 ms for
+// the snippet offset) over 20 MB / 347 rows, which is well inside an
+// interactive budget, and FTS5 tokenisation cannot do the substring matching a
+// technical notepad actually needs (`BG_MODEL`, `gemini-2.5`, `--reasoning`).
+// Revisit if the corpus grows an order of magnitude.
+
+const SEARCH_MIN_CHARS = 2;
+const SNIPPET_LEAD = 60;    // chars of context before the match
+const SNIPPET_WIDTH = 220;  // total window length
+
+/**
+ * Escape LIKE wildcards so a query is matched literally.
+ *
+ * NOT cosmetic: measured against the live corpus, an unescaped `100%` matched
+ * 100 of 347 notes (the `%` acting as a wildcard) versus 30 real hits, and a
+ * bare `_` matched all 347. The escaped forms return 30 and 167.
+ */
+export function escapeLikeQuery(q: string): string {
+  return q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/**
+ * Full-text-ish search over note titles and bodies.
+ *
+ * Case-insensitive for ASCII only — both `LIKE` and `instr(lower(…))` fold
+ * ASCII and leave other scripts byte-exact, and they were verified to agree on
+ * every probe (8 queries x 3 rows, zero disagreements), which is what lets the
+ * cheap `LIKE` filter and the `instr` snippet offset be trusted together.
+ *
+ * Returns [] for a blank or too-short query; callers fall back to `listNotes`.
+ */
+export function searchNotes(opts: {
+  query: string;
+  includeArchived?: boolean;
+  limit?: number;
+}): NoteSearchHit[] {
+  const raw = (opts.query ?? '').trim();
+  if (raw.length < SEARCH_MIN_CHARS) return [];
+
+  const db = getDb();
+  // Two forms of the same input, and they are NOT interchangeable: `LIKE` needs
+  // the escaped form or wildcards leak, while `instr` matches literally and
+  // must get the RAW form — feeding it the escaped string would look for a
+  // backslash and silently return offset 0 for any query containing % or _.
+  const likeTerm = `%${escapeLikeQuery(raw)}%`;
+  const limit = Math.max(1, Math.min(opts.limit ?? 100, 500));
+  const archivedClause = opts.includeArchived ? '' : 'archived = 0 AND';
+
+  const rows = db.prepare(
+    `SELECT id, title, author, agent_id, pinned, archived, created_at, updated_at,
+            length(content) AS chars,
+            substr(content, 1, 240) AS preview,
+            instr(lower(title), lower(?)) > 0 AS title_match,
+            substr(content,
+                   MAX(1, instr(lower(content), lower(?)) - ${SNIPPET_LEAD}),
+                   ${SNIPPET_WIDTH}) AS raw_snippet,
+            instr(lower(content), lower(?)) AS body_off
+     FROM agent_notes
+     WHERE ${archivedClause} (content LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\')
+     ORDER BY pinned DESC, updated_at DESC
+     LIMIT ?`
+  ).all(raw, raw, raw, likeTerm, likeTerm, limit) as Record<string, unknown>[];
+
+  return rows.map(r => {
+    const bodyOff = Number(r.body_off) || 0;
+    // bodyOff === 0 means the hit was title-only (or the rare script where
+    // LIKE and instr could diverge): emit no snippet rather than a window
+    // sliced from an offset we do not trust.
+    const snippet = bodyOff > 0
+      ? String(r.raw_snippet || '').replace(/\s+/g, ' ').trim()
+      : null;
+    return {
+      id: String(r.id), title: String(r.title), author: String(r.author),
+      agent_id: (r.agent_id as string | null) ?? null,
+      pinned: Number(r.pinned), archived: Number(r.archived),
+      created_at: String(r.created_at), updated_at: String(r.updated_at),
+      chars: Number(r.chars) || 0,
+      preview: String(r.preview || '').replace(/\s+/g, ' ').trim(),
+      snippet: snippet ? (bodyOff > SNIPPET_LEAD ? `…${snippet}` : snippet) : null,
+      titleMatch: Number(r.title_match) === 1,
+    };
+  });
+}
 
 /** List notes (summaries, newest-updated first; pinned float to the top). */
 export function listNotes(opts?: { includeArchived?: boolean }): NoteSummary[] {

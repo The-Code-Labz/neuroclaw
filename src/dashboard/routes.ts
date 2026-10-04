@@ -123,7 +123,7 @@ import {
   notebookAsyncIngestEnabled, enqueueNotebookIngest, listNotebookIngestJobs,
 } from '../system/doc-notebooks';
 import {
-  listNotes as listAgentNotes, getNote as getAgentNote,
+  listNotes as listAgentNotes, getNote as getAgentNote, searchNotes as searchAgentNotes,
   createNote as createAgentNote, updateNote as updateAgentNote, deleteNote as deleteAgentNote,
 } from '../system/notes-store';
 import {
@@ -3654,9 +3654,17 @@ except Exception as e:
   // ── Shared Notepad (agent_notes) ──────────────────────────────────────────
   // Long-form Markdown notes any agent can write/append; the human reads and
   // copies them here (escapes the Discord message-length limit). Always on.
+  // `?q=` searches titles AND bodies in SQL. It has to be server-side: the list
+  // payload carries only a 240-char preview, and 345 of 347 live notes are
+  // longer than that, so a browser-side filter would miss almost everything.
+  // A too-short query degrades to the plain list rather than blanking the view.
   app.get('/api/notes', (c) => {
     const includeArchived = c.req.query('archived') === '1' || c.req.query('archived') === 'true';
-    return c.json({ ok: true, items: listAgentNotes({ includeArchived }) });
+    const q = (c.req.query('q') ?? '').trim();
+    if (q.length >= 2) {
+      return c.json({ ok: true, query: q, searched: true, items: searchAgentNotes({ query: q, includeArchived }) });
+    }
+    return c.json({ ok: true, query: q || null, searched: false, items: listAgentNotes({ includeArchived }) });
   });
 
   app.get('/api/notes/:id', (c) => {

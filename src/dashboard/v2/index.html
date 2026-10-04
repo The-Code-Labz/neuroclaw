@@ -1623,6 +1623,16 @@
   .nt-card.is-active { border-color: color-mix(in srgb, var(--accent) 55%, var(--line-soft)); background: color-mix(in srgb, var(--accent) 5%, transparent); }
   .nt-card.is-pinned { border-left: 2px solid var(--accent-2); }
   .nt-card.is-archived { opacity: 0.55; }
+  /* Search match highlight. Two deliberate choices, both fail-safe:
+     `color: inherit` overrides <mark>'s UA default (black on bright yellow),
+     which on a dark surface is unreadable; and the var() carries a literal
+     fallback because an unresolved custom property makes the whole color-mix()
+     declaration invalid — dropping the background and leaving the UA yellow
+     behind. Not all themes declare --accent-2. */
+  .nt-hl {
+    background: color-mix(in srgb, var(--accent-2, #00f5d4) 30%, transparent);
+    color: inherit; border-radius: 2px; padding: 0 1px;
+  }
   .nt-toolbar-btn {
     display: inline-flex; align-items: center; justify-content: center;
     width: 30px; height: 30px; border-radius: 6px; border: 1px solid var(--line-soft);
