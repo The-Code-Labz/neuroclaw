@@ -829,26 +829,27 @@ function readRunSteps(
   return out;
 }
 
-/** Human label for a traced step, mirroring the hive formatter's shape. */
+/**
+ * Human label for a traced step.
+ *
+ * Delegates to `detailFromArgs` rather than re-deriving the preview, because
+ * `input_preview` is capped at 240 chars (INPUT_PREVIEW_CAP) and a long arg
+ * object therefore arrives truncated MID-JSON. Measured on live data: 37 of 40
+ * `Bash` previews exceed the cap, so the unparseable branch is the DOMINANT
+ * path, not an edge case.
+ *
+ * An earlier version handled that branch with `input.replace(/^\{"?/, '')`,
+ * which strips the opening `{"` and leaves the key name behind — every long
+ * command rendered as `command":"cd /home/...`. `detailFromArgs` already owns
+ * the correct behaviour for both branches (`pickFromRaw` extracts the first
+ * preferred key's VALUE with an open-ended pattern that tolerates a missing
+ * closing quote, then unescapes it), so this must call it rather than keep a
+ * second, worse implementation in step shape. Two formatters for one job is
+ * how they drift.
+ */
 function stepLabel(step: NeuroLabStep): { label: string; detail: string | null } {
-  let detail: string | null = null;
-  if (step.error) {
-    detail = step.error.slice(0, DETAIL_MAX);
-  } else if (step.input) {
-    // input_preview is a JSON object string. Pull the most human field rather
-    // than rendering braces into a bubble.
-    try {
-      const parsed = JSON.parse(step.input) as Record<string, unknown>;
-      for (const k of ['command', 'query', 'path', 'title', 'prompt', 'message', 'pattern', 'name']) {
-        const v = parsed[k];
-        if (typeof v === 'string' && v.trim()) { detail = v.trim().slice(0, DETAIL_MAX); break; }
-      }
-    } catch {
-      // 240-char cap means a long arg object arrives truncated mid-JSON, so
-      // parse failure is the EXPECTED path for big calls, not an edge case.
-      detail = step.input.replace(/^\{"?/, '').slice(0, DETAIL_MAX);
-    }
-  }
+  if (step.error) return { label: step.tool, detail: clip(step.error) };
+  const detail = step.input ? detailFromArgs(parseObj(step.input), step.input) : null;
   return { label: step.tool, detail };
 }
 

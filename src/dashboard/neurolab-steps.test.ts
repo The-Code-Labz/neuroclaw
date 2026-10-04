@@ -57,6 +57,14 @@ const SETTLED = 'agent-settled';
 const STEPONLY = 'agent-steponly';
 /** BOTHSRC: has both a hive event and an in-flight step — precedence check. */
 const BOTHSRC = 'agent-bothsrc';
+/** TRUNC: preview cut mid-JSON by the 240-char cap — the DOMINANT shape. */
+const TRUNC = 'agent-trunc';
+/** TRUNCSSH: truncated preview whose first preferred key is `machine`. */
+const TRUNCSSH = 'agent-truncssh';
+/** TRUNCODD: truncated preview with NO recognised key at all. */
+const TRUNCODD = 'agent-truncodd';
+/** FAILHEAD: newest step is a FAILED one — the error must be the headline. */
+const FAILHEAD = 'agent-failhead';
 
 const RUN_INFLIGHT = 'run-inflight';
 const RUN_LONG = 'run-longstep';
@@ -159,6 +167,61 @@ before(async () => {
   run(RUN_BOTH, BOTHSRC, 'running', 400);
   ev(BOTHSRC, 'agent_responded', 'replied to user', 30, RUN_BOTH);
   step(BOTHSRC, RUN_BOTH, 1, 'bash_run', 'running', 150, null, '{"command":"npm run build"}');
+
+  // ── TRUNC*: previews cut MID-JSON by the 240-char cap. ───────────────────
+  //
+  // This is the dominant shape, not an edge case: measured on live data, 37
+  // of 40 `Bash` previews exceed INPUT_PREVIEW_CAP. The previews below are
+  // produced by actually slicing a stringified object at the cap rather than
+  // hand-writing a fragment, so the fixture cannot drift from what the writer
+  // really stores — and the escapes (\" and \n) are real JSON escapes, which
+  // is what makes unescaping observable.
+  const CAP = 240; // mirrors INPUT_PREVIEW_CAP in ../system/run-steps.ts
+  const cut = (o: unknown) => {
+    const s = JSON.stringify(o);
+    assert.ok(s.length > CAP, `fixture must exceed the cap to be truncated (got ${s.length})`);
+    return s.slice(0, CAP);
+  };
+
+  step(TRUNC, null, 1, 'Bash', 'success', 100, 350, cut({
+    command:
+      'cd /home/neuroclaw-v1\necho "=== build ==="\nnpm run build > /tmp/build.out 2>&1\n' +
+      'tail -40 /tmp/build.out\necho "=== dirty ==="\ngit status --porcelain | head -50\n' +
+      'echo "=== typecheck ==="\nnpx tsc --noEmit 2>&1 | grep -c "error TS"\n' +
+      'echo "=== suites ==="\nnpx tsx --test src/dashboard/*.test.ts 2>&1 | tail -20\n' +
+      'echo "=== finished ==="',
+  }));
+
+  // `machine` beats `path` in PREFERRED_ARGS and gets an `@` so a bare
+  // hostname reads as a target rather than a mystery word.
+  step(TRUNCSSH, null, 1, 'ssh_upload', 'success', 100, 900, cut({
+    machine: 'bumblebee',
+    local_path:
+      '/home/neuroclaw-v1/artifacts/staging/2026-10-03/model-weights-q4_k_m-20261003-rev7.gguf',
+    remote_path:
+      '/home/dlynton/ai/models/staging/incoming/model-weights-q4_k_m-20261003-rev7.gguf',
+    checksum_path:
+      '/home/dlynton/ai/models/staging/incoming/model-weights-q4_k_m-20261003-rev7.sha256',
+  }));
+
+  // No recognised key anywhere: must degrade to the KEY NAMES, never braces.
+  step(TRUNCODD, null, 1, 'odd_tool', 'success', 100, 12, cut({
+    correlation_id: '7f8da67c-4b03-4827-b661-604f02ea8ad6-3b91ce70-aa14-4f2d',
+    opaque_blob:
+      'QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpams' +
+      'bG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU' +
+      '2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU2Nzg5QUJDREVGR0',
+  }));
+
+  // FAILHEAD: the newest step FAILED. Both an input preview and error text are
+  // present, and the error has to win — "systemctl restart comfyui" tells you
+  // what was attempted, the error tells you why you are reading this at all.
+  // Multi-line on purpose: journalctl failures are, and a bubble is one line.
+  step(FAILHEAD, null, 1, 'ssh_run', 'error', 120, 26356,
+    '{"machine":"render-node","command":"systemctl restart comfyui"}',
+    'Job for comfyui.service failed because the control process exited with ' +
+    'error code.\nSee "systemctl status comfyui.service" and "journalctl -xeu ' +
+    'comfyui.service" for details.');
 });
 
 // ── 1. in-flight is read at all ─────────────────────────────────────────────
@@ -337,4 +400,76 @@ test('stats report traced steps and how many are in flight', () => {
   const r = mod.getNeuroLabActivity(3600);
   assert.ok(r.stats.steps >= 7, `expected the fixture steps to be counted, got ${r.stats.steps}`);
   assert.equal(r.stats.inFlightSteps, 3, 'INFLIGHT + LONGCALL + BOTHSRC');
+});
+
+// ── 8. truncated previews — the DOMINANT rendering path ─────────────────────
+//
+// THE BUG: `stepLabel` kept its own copy of the preview formatter whose
+// unparseable branch was `input.replace(/^\{"?/, '')`. That strips the opening
+// `{"` and leaves the KEY behind, so every long command rendered as
+//     command":"cd /home/neuroclaw-v1 && python3 - <<'PY'\nimport json,urllib.
+// — artifact, raw escapes, no clipping. Reproduced against live data: 8 of 8
+// sampled truncated previews produced that shape. The correct behaviour was
+// already implemented in `detailFromArgs`/`pickFromRaw` sitting 290 lines
+// above it; the fix is to call it rather than keep a second, worse copy.
+
+test('a preview cut mid-JSON yields the COMMAND, never a `command":"` artifact', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const a = r.activity[TRUNC];
+  assert.ok(a, 'agent with a truncated preview must appear');
+  const d = a.detail ?? '';
+  assert.ok(d.startsWith('cd /home/neuroclaw-v1'),
+    `detail must begin with the command value, got ${JSON.stringify(d)}`);
+  // The precise regression: a key name followed by the JSON punctuation that
+  // should have been consumed.
+  assert.ok(!/^[A-Za-z_][A-Za-z0-9_]*"\s*:/.test(d),
+    `detail leaked a JSON key artifact: ${JSON.stringify(d)}`);
+  assert.ok(!d.includes('{'), `detail must never render braces: ${JSON.stringify(d)}`);
+});
+
+test('escapes in a truncated preview are decoded, not shown raw', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const d = r.activity[TRUNC].detail ?? '';
+  // The fixture command contains both \" and \n as real JSON escapes.
+  assert.ok(!d.includes('\\n'), `literal \\n must not reach a bubble: ${JSON.stringify(d)}`);
+  assert.ok(!d.includes('\\"'), `literal \\" must not reach a bubble: ${JSON.stringify(d)}`);
+  // `clip` flattens whitespace so a multi-line command stays one line.
+  assert.ok(!d.includes('\n'), 'detail must be a single line');
+});
+
+test('a truncated detail is clipped to the bubble width with an ellipsis', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const d = r.activity[TRUNC].detail ?? '';
+  assert.ok(d.length <= 72, `detail must fit the bubble, got ${d.length}`);
+  assert.ok(d.endsWith('…'), `an over-long detail must be elided, got ${JSON.stringify(d)}`);
+});
+
+test('`machine` outranks path-ish keys and is prefixed so it reads as a target', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const d = r.activity[TRUNCSSH].detail ?? '';
+  assert.equal(d, '@bumblebee',
+    `a bare hostname is a mystery word; it must be prefixed. got ${JSON.stringify(d)}`);
+});
+
+test('a truncated preview with no recognised key degrades to key NAMES', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const d = r.activity[TRUNCODD].detail ?? '';
+  assert.ok(!d.includes('{') && !d.includes('":"'),
+    `a wall of JSON teaches nobody anything: ${JSON.stringify(d)}`);
+  assert.ok(d.includes('correlation_id'),
+    `expected the key names as the fallback, got ${JSON.stringify(d)}`);
+});
+
+test('error text wins over input and is flattened to one clipped line', () => {
+  const r = mod.getNeuroLabActivity(3600);
+  const d = r.activity[FAILHEAD].detail ?? '';
+  // When a step failed, the FAILURE is what a human needs — not the command
+  // that produced it, which is also present in input_preview.
+  assert.ok(d.startsWith('Job for comfyui.service failed'),
+    `the error must be the detail, not the command. got ${JSON.stringify(d)}`);
+  assert.ok(!d.includes('systemctl'), `the command must not win over the error: ${JSON.stringify(d)}`);
+  // journalctl errors are multi-line; a bubble renders one no-wrap line.
+  assert.ok(!d.includes('\n'), `error detail must be flattened: ${JSON.stringify(d)}`);
+  assert.ok(d.length <= 72 && d.endsWith('…'),
+    `a long error must be clipped with an ellipsis, got ${d.length}: ${JSON.stringify(d)}`);
 });
