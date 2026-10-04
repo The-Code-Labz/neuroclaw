@@ -36,13 +36,14 @@ export function getDb(): Database.Database {
     // that will silently discard it. [ASAGI]
     reconcileOrphanedLocalModels(db);
     seedDefaultData(db);
-    // Mark any runs that were left mid-flight from a previous process as dropped.
-    // 'running' and 'detached' both indicate the agent loop was still active when
-    // the process exited — no in-memory state survives a restart, so any partial
-    // output already persisted is all the user gets.
-    db.prepare(
-      "UPDATE runs SET status='dropped', error_text='interrupted: server restarted', ended_at=datetime('now') WHERE status IN ('running','detached','paused')"
-    ).run();
+    // NOTE: run reconciliation deliberately does NOT happen here, and must not
+    // be re-added. It used to — an unscoped
+    //   UPDATE runs SET status='dropped' WHERE status IN ('running','detached','paused')
+    // ran inside this initialiser, so ANY process that opened the database
+    // (npm run doctor, npm run code, mcp:stdio, a test, a one-off script)
+    // flipped every run the LIVE dashboard was currently serving to 'dropped'.
+    // See reconcileRunsAfterRestart() below for the measured damage and the
+    // staleness-gated replacement, which only the dashboard boot may call.
   }
   return db;
 }
@@ -4861,6 +4862,62 @@ export function listStaleRuns(maxAgeMs: number): RunRecord[] {
   } catch {
     return [];
   }
+}
+
+/** Drop reason written by the post-restart reconciliation pass. */
+export const RESTART_RECONCILE_REASON = 'interrupted: server restarted';
+
+/**
+ * Reconcile runs left mid-flight by a process that has died.
+ *
+ * WHY THIS IS NOT A BOOT-TIME `UPDATE ... WHERE status='running'`:
+ * it used to be exactly that, and it lived inside getDb()'s one-time
+ * initialiser with no process scoping and no liveness check. Measured on
+ * production — 857 runs carry this reason, and **500 of them went on to reach
+ * status='done'**. They were declared interrupted and then completed
+ * successfully, which is only possible if the owning process was alive the
+ * whole time. 412 were Discord turns; they kept running for an average of 595s
+ * (max 2,428s) past the moment they were declared dead. Two of them were live
+ * turns killed mid-flight on 2026-10-04 at 07:14 and 07:16 by a FOREIGN
+ * process merely opening the database — the user restarted once, at 07:04.
+ *
+ * (Note on evidence: `ended_at` is overwritten by endRun() when the run later
+ * completes, so a heartbeat-vs-ended_at comparison only catches 41 of these.
+ * The honest measure is status — a 'done' run bearing a restart drop reason is
+ * proof the drop was false, because this reason is written in exactly one
+ * place and only to runs that were mid-flight at the time.)
+ *
+ * Two layers, both required:
+ *
+ *   1. SCOPING — this is an exported function that only the dashboard's own
+ *      boot path may call. Nothing else opening the database can trigger it.
+ *      That alone closes the foreign-process path, which was the whole of the
+ *      damage above.
+ *
+ *   2. STALENESS — a run is only reaped if its heartbeat has actually gone
+ *      silent. The heartbeat is a 10s unref'd TIMER (agent/heartbeat.ts) that
+ *      keeps beating through slow tool calls, so silence is real evidence of a
+ *      dead driver while 'status = running' is not. This protects a run owned
+ *      by a DIFFERENT live process (a `npm run code` session, an mcp:stdio
+ *      server) across a dashboard restart — layer 1 cannot, since that run is
+ *      genuinely foreign and genuinely alive.
+ *
+ * Reuses listStaleRuns + markRunDropped rather than re-issuing raw SQL. The old
+ * statement bypassed both and therefore also: left duration_ms unset, wrote
+ * ended_at via datetime() instead of strftime() (two timestamp formats in one
+ * TEXT column — 357 space-form rows against 500 T-form), and emitted no
+ * events, so resume watchers were never unstuck.
+ *
+ * Returns the number of runs reaped.
+ */
+export function reconcileRunsAfterRestart(staleMs: number): number {
+  const stale = listStaleRuns(staleMs);
+  let reaped = 0;
+  for (const run of stale) {
+    markRunDropped(run.id, RESTART_RECONCILE_REASON);
+    reaped++;
+  }
+  return reaped;
 }
 
 export function getRun(id: string): RunRecord | undefined {

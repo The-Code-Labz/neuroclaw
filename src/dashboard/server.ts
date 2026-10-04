@@ -32,7 +32,7 @@ import { seedDefaultAreas } from '../db';
 import { startDreamScheduler } from '../memory/dream-cycle';
 import { startHeartbeatScheduler } from '../system/heartbeat';
 import { startSentinel } from '../system/sentinel';
-import { startStaleRunSweeper } from '../system/stale-run-sweeper';
+import { startStaleRunSweeper, scheduleRestartRunReconcile } from '../system/stale-run-sweeper';
 import { startOrphanedJobSweeper } from '../system/orphaned-job-sweeper';
 import { startRunDelivery } from '../system/run-delivery';
 import { startRunContinuation } from '../system/run-continuation';
@@ -810,6 +810,9 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   startSubtaskContinuation(); // proactively continue when fire-and-forget sub-agents finish
   startHandoffContinuation(); // hand back message_agent answers that landed after the caller's await gave up
   startStaleRunSweeper();  // v3.2: flip mid-flight runs to 'dropped' if heartbeat goes silent
+  scheduleRestartRunReconcile(); // one-shot: reap runs the PREVIOUS process left mid-flight.
+                                 // Deliberately only here — this used to run inside getDb(),
+                                 // so any process opening the DB killed the live dashboard's runs.
   startLogAnalyzer();
   startTaskHealthMonitor();
   startStephanieScheduler();

@@ -8,7 +8,7 @@
 // Scheduling lives here (not in sentinel) so the dashboard chat reliability
 // concern stays self-contained. Started once from src/dashboard/server.ts.
 
-import { getDb, listStaleRuns, markRunDropped, listUndeliveredDiscordRuns, type RunRecord } from '../db';
+import { getDb, listStaleRuns, markRunDropped, listUndeliveredDiscordRuns, reconcileRunsAfterRestart, type RunRecord } from '../db';
 import { deliverRun, MAX_NOTIFY_ATTEMPTS } from './run-delivery';
 import { config } from '../config';
 import { logger } from '../utils/logger';
@@ -292,4 +292,71 @@ export function startStaleRunSweeper(): void {
 
 export function stopStaleRunSweeper(): void {
   if (timer) { clearInterval(timer); timer = null; }
+}
+
+// ── Post-restart run reconciliation ─────────────────────────────────────────
+
+/**
+ * Run-heartbeat cadence (agent/heartbeat.ts). Both constants below are derived
+ * from it rather than hardcoded, so retuning the heartbeat cannot silently
+ * invalidate the staleness margin.
+ */
+function heartbeatIntervalMs(): number {
+  const raw = Number(process.env.DASHBOARD_HEARTBEAT_INTERVAL_MS ?? '10000');
+  return Number.isFinite(raw) && raw > 0 ? raw : 10_000;
+}
+
+/** Wait this long after boot before reconciling. 6 beats. */
+const RECONCILE_DELAY_BEATS = 6;
+/** Only reap a run whose heartbeat has been silent this long. 4 beats. */
+const RECONCILE_STALE_BEATS = 4;
+
+let reconcileTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Schedule the one-shot post-restart run reconciliation.
+ *
+ * Replaces the unscoped `UPDATE runs SET status='dropped'` that used to live in
+ * getDb() and falsely killed 500 live runs (see reconcileRunsAfterRestart in
+ * db.ts for the measurements). Two properties make it safe:
+ *
+ *   DEFERRED by 6 beats (60s default). A run owned by a DIFFERENT live process
+ *   that survived this restart gets six chances to prove itself before we look.
+ *   Running at t=0 instead would be useless anyway: a fast restart (~17s
+ *   observed) leaves a genuinely dead run's heartbeat only ~17s stale, which is
+ *   under the threshold below — so an immediate pass would reap nothing and
+ *   hand every dead run to the 10-minute stale sweeper. The delay is what lets
+ *   a tight threshold still catch the runs this pass exists for.
+ *
+ *   GATED on 4 beats (40s default) of heartbeat silence. A live run is at most
+ *   1 beat stale at any sample, so the margin is 4x. Deliberately generous:
+ *   better-sqlite3 is synchronous, so a long sync operation in the owning
+ *   process can block its event loop and delay the beat. 4 beats tolerates
+ *   that; 1 would not.
+ *
+ * Idempotent — safe to call twice; only the first call schedules.
+ */
+export function scheduleRestartRunReconcile(): void {
+  if (reconcileTimer) return;
+  const beat    = heartbeatIntervalMs();
+  const delayMs = RECONCILE_DELAY_BEATS * beat;
+  const staleMs = RECONCILE_STALE_BEATS * beat;
+
+  reconcileTimer = setTimeout(() => {
+    reconcileTimer = null;
+    try {
+      const reaped = reconcileRunsAfterRestart(staleMs);
+      if (reaped > 0) {
+        logger.info('restart-reconcile: reaped mid-flight run(s) from a dead process', { reaped, staleMs });
+      }
+    } catch (err) {
+      logger.warn('restart-reconcile: failed', { err: String(err) });
+    }
+  }, delayMs);
+  if (typeof reconcileTimer.unref === 'function') reconcileTimer.unref();
+  logger.info('restart-reconcile: scheduled', { delayMs, staleMs, beatMs: beat });
+}
+
+export function cancelRestartRunReconcile(): void {
+  if (reconcileTimer) { clearTimeout(reconcileTimer); reconcileTimer = null; }
 }
