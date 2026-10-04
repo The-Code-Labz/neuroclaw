@@ -65,6 +65,9 @@
  */
 
 import { getDb } from '../db';
+// Single source of truth for the abandoned-span wording — this module presents
+// orphans BEFORE run-steps.ts's sweeper settles them, and the two must match.
+import { ORPHANED_STEP_TEXT } from '../system/run-steps';
 
 /** Max characters of argument detail rendered into a bubble. */
 const DETAIL_MAX = 72;
@@ -731,17 +734,41 @@ const STEPS_PER_LANE = 12;
  *      no matter how old it is, because age is exactly the thing that makes it
  *      interesting — the longest measured step is 919s, which a 900s window
  *      would drop at the precise moment the agent had been stuck the longest.
- *      run-steps.ts already sweeps genuinely-abandoned rows to 'error' after
- *      30 min, so an unbounded 'running' read cannot accumulate crash debris.
  *
  *   2. STEPS ARE NOT DEDUPED AGAINST HIVE. Both feeds are served and the UI
  *      picks per view: hive for the narrative stream (it has say/think events
  *      run_steps structurally lacks), steps for execution detail. Merging them
  *      into one list would double-count the ~630/day events that are in both.
+ *
+ * ORPHAN GUARD — `status='running'` IS NOT SUFFICIENT TO CLAIM "IN FLIGHT".
+ *
+ * `inFlight` feeds `working` (see the liveness union below), so a stuck
+ * `running` row pins an agent to the WORKING row with a timer counting up —
+ * the exact "agent is stuck and never moves" symptom this feature exists to
+ * kill. run-steps.ts does sweep abandoned rows, but on a flat 30-minute
+ * timeout, which is a HALF HOUR of showing a dead agent as busy.
+ *
+ * The parent run is a strictly better signal, and it is a proof rather than a
+ * guess: if the run is terminal the owning process is gone, so nothing can
+ * still be executing under it. Measured on production — of 8 rows ever swept
+ * by the 30-minute timeout, 8 of 8 had a terminal (`dropped`) parent, and each
+ * sat falsely in-flight for 1821-1859s first. Zero would have been false
+ * positives; all 8 would have settled ~30 minutes sooner.
+ *
+ * Two deliberate conservatisms:
+ *   - `paused` and `detached` are NOT terminal (see LIVE_RUN_STATUS), so a
+ *     backgrounded run keeps its in-flight step.
+ *   - A step with NO run_id has no parent to consult, so the 30-minute
+ *     timeout remains its only available signal and it is left alone.
+ *
+ * An orphan is presented exactly as run-steps.ts's own sweeper will write it
+ * within 60s ('error' / 'process exited mid-call') so the row does not visibly
+ * flip when the sweeper catches up.
  */
 function readRunSteps(
   db: ReturnType<typeof getDb>,
   windowSec: number,
+  liveRunIds: Set<string>,
 ): Map<string, Map<string, NeuroLabStep[]>> {
   const nowMs = Date.now();
   const cutoffMs = nowMs - windowSec * 1000;
@@ -772,18 +799,24 @@ function readRunSteps(
 
   const out = new Map<string, Map<string, NeuroLabStep[]>>();
   for (const r of rows) {
+    // A 'running' row is only genuinely in flight when its parent run is still
+    // alive. No run_id → no parent to consult → trust the row (the 30-min
+    // sweeper is the only signal available for those).
+    const orphaned = r.status === 'running' && !!r.runId && !liveRunIds.has(r.runId);
     const step: NeuroLabStep = {
       seq: r.seq,
       tool: r.tool,
-      status: r.status,
-      inFlight: r.status === 'running',
+      status: orphaned ? 'error' : r.status,
+      inFlight: r.status === 'running' && !orphaned,
       durationMs: r.durationMs,
       elapsedSec: Math.max(0, Math.round((nowMs - r.startedAtMs) / 1000)),
       input: r.input,
       // Withheld upstream by run-steps.ts (§4.2 scrub gap). Carried as null so
       // the UI contract is stable when the real scrub lands.
       output: null,
-      error: r.error,
+      // Mirror the sweeper's own wording so the row reads identically before
+      // and after run-steps.ts settles it — no visible flip at the boundary.
+      error: orphaned ? (r.error ?? ORPHANED_STEP_TEXT) : r.error,
       attempts: r.attempts,
     };
     let lanes = out.get(r.agentId);
@@ -862,7 +895,9 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
   const safeWindow = Number.isFinite(windowSec) ? Math.min(Math.max(windowSec, 30), 86400) : 900;
   const cutoff = `-${Math.round(safeWindow)} seconds`;
   const liveRuns = readLiveRuns(db);
-  const stepLanes = readRunSteps(db, safeWindow);
+  // Steps must know which runs are still alive — a 'running' row under a
+  // terminal run is abandoned, not in flight (see readRunSteps orphan guard).
+  const stepLanes = readRunSteps(db, safeWindow, new Set(liveRuns.runs.keys()));
 
   // Pull the whole attributed window, newest first, and classify in JS.
   //

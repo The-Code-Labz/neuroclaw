@@ -236,21 +236,84 @@ export function finishRunStep(id: string | null, input: FinishRunStepInput): voi
 const STALE_STEP_MS = 30 * 60 * 1000;
 
 /**
+ * Absolute ceiling for a span whose parent still claims to be alive. Only
+ * reachable if the runs table stops being maintained at all. Deliberately far
+ * above the longest legitimate span ever measured (3024s) so it can never
+ * stamp "exited mid-call" on real work.
+ */
+const BACKSTOP_STEP_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Settled onto an abandoned span. Exported because the NeuroLab read path
+ * presents orphans the same way BEFORE this sweeper reaches them, and two
+ * copies of the string would drift.
+ */
+export const ORPHANED_STEP_TEXT = 'process exited mid-call';
+
+/**
  * A crash mid-tool-call leaves status='running' with no ended_at_ms forever.
- * Marks any such row older than 30 minutes as 'error' so the UI can render
- * "incomplete" instead of "in-flight forever". Called from the SAME tick as
- * the run-heartbeat sweeper (stale-run-sweeper.ts) so a `done` run can never
- * be shown with an `incomplete` step still hanging off it.
+ * Settles any such row so the UI can render "incomplete" instead of
+ * "in-flight forever". Called from the SAME tick as the run-heartbeat sweeper
+ * (stale-run-sweeper.ts) so a `done` run can never be shown with an
+ * `incomplete` step still hanging off it.
+ *
+ * THE KEY FACT, measured rather than assumed: the run heartbeat is a 10s
+ * TIMER (agent/heartbeat.ts), not an activity signal. It keeps beating for the
+ * whole duration of a slow tool call, so a run is NEVER reaped merely because
+ * a tool is slow. Production confirms it — a 3024s (50 min) ssh_run completed
+ * with its parent reaching `done`, and of 109 steps over 60s that completed
+ * normally, 109 had a surviving parent. Therefore:
+ *
+ *     parent run not alive  =>  owning process is gone  =>  span abandoned
+ *
+ * That is a proof, not a timeout. Three branches:
+ *
+ *   (a) PARENT NOT ALIVE — terminal status, or the run row no longer exists
+ *       (retention). Settled immediately at any age. Of 8 rows ever swept by
+ *       the old timeout, 8 of 8 had a terminal (`dropped`) parent and each sat
+ *       falsely in-flight for 1821-1859s first; this branch catches all 8
+ *       roughly 30 minutes sooner with zero false positives.
+ *
+ *       `paused` and `detached` are deliberately NOT terminal (mirrors
+ *       LIVE_RUN_STATUS in dashboard/neurolab-activity.ts) — a backgrounded
+ *       run keeps its in-flight span.
+ *
+ *   (b) NO run_id, older than 30 min — 260 of 3320 rows have no parent to
+ *       consult, so age is the only signal available for them.
+ *
+ *   (c) ABSOLUTE BACKSTOP, 6h — fires only if the runs table itself stops
+ *       being maintained. Set far above the longest legitimate span ever
+ *       measured (3024s) precisely so it cannot fire on real work.
+ *
+ * Branch (b) is scoped to PARENTLESS spans on purpose. The old code applied
+ * the 30-minute timeout to EVERY span, which falsely stamped "process exited
+ * mid-call" on 6 measured spans that were genuinely still executing — the
+ * 3024/2405/2101/2047/1946/1803s ssh_runs — for the whole remainder of their
+ * real duration. Branch (a) is both more aggressive where it should be and
+ * more conservative where it should be.
  */
 export function sweepStaleRunSteps(nowMs = Date.now()): number {
   try {
     const database = getDb();
     const cutoffMs = nowMs - STALE_STEP_MS;
+    const backstopMs = nowMs - BACKSTOP_STEP_MS;
     const result = database.prepare(`
       UPDATE run_steps
-      SET status = 'error', error_text = 'process exited mid-call', ended_at_ms = ?, duration_ms = ? - started_at_ms
-      WHERE status = 'running' AND started_at_ms < ?
-    `).run(nowMs, nowMs, cutoffMs);
+      SET status = 'error', error_text = ?, ended_at_ms = ?, duration_ms = ? - started_at_ms
+      WHERE status = 'running'
+        AND (
+              -- (a) parent not alive: terminal, or the run row is gone.
+              (run_id IS NOT NULL AND NOT EXISTS (
+                 SELECT 1 FROM runs r
+                  WHERE r.id = run_steps.run_id
+                    AND r.status IN ('running', 'paused', 'detached')
+               ))
+              -- (b) parentless: age is the only available signal.
+           OR (run_id IS NULL AND started_at_ms < ?)
+              -- (c) absolute backstop.
+           OR started_at_ms < ?
+            )
+    `).run(ORPHANED_STEP_TEXT, nowMs, nowMs, cutoffMs, backstopMs);
     return result.changes;
   } catch (err) {
     logger.warn('run-steps: sweepStaleRunSteps failed', { err: String(err) });

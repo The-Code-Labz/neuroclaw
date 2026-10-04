@@ -238,6 +238,101 @@ test('[AC8] a row stuck in status=running for >30 minutes is swept to error with
   assert.ok(row.duration_ms !== null);
 });
 
+// ── parent-liveness sweep: a proof, not a timeout ───────────────────────────
+//
+// The run heartbeat is a 10s TIMER (agent/heartbeat.ts), so a run is never
+// reaped merely because a tool is slow. Measured on production: a 3024s (50m)
+// ssh_run completed with its parent reaching 'done', and 109 of 109 steps over
+// 60s had surviving parents. So "parent not alive" PROVES the owning process
+// is gone — which the flat 30-minute timeout could only guess at, and guessed
+// wrong in BOTH directions (8 orphans left visibly in-flight for ~30m; 6
+// genuinely-live spans falsely stamped "exited mid-call").
+
+/** Insert a running span; `runStatus=null` means create no parent run at all. */
+function seedSpan(
+  stepId: string, runId: string | null, runStatus: string | null, startedSecAgo: number,
+): void {
+  const conn = db.getDb();
+  // runs.session_id references sessions(id); this fixture only cares about
+  // runs.status, so skip the FK the same way neurolab-steps.test.ts does.
+  conn.pragma('foreign_keys = OFF');
+  if (runId && runStatus) {
+    conn.prepare(
+      `INSERT OR REPLACE INTO runs (id, session_id, origin, user_message, status, started_at)
+       VALUES (?, ?, 'discord', 'test', ?, datetime('now','-1 hour'))`,
+    ).run(runId, `sess-${runId}`, runStatus);
+  }
+  conn.prepare(`
+    INSERT INTO run_steps (id, run_id, session_id, agent_id, seq, tool_name, status, attempts, retried_internally, started_at_ms)
+    VALUES (?, ?, NULL, NULL, 1, 'parent_liveness_probe', 'running', 1, 0, ?)
+  `).run(stepId, runId, Date.now() - startedSecAgo * 1000);
+}
+
+const spanStatus = (id: string) =>
+  (db.getDb().prepare('SELECT status FROM run_steps WHERE id = ?').get(id) as { status: string }).status;
+
+test('[orphan] a YOUNG span under a TERMINAL run is swept immediately — no 30-minute wait', () => {
+  const id = randomUUID();
+  // 60s old, nowhere near the timeout. Production's orphan was only settled
+  // after 1821s under the old rule, showing the agent busy the whole time.
+  seedSpan(id, randomUUID(), 'dropped', 60);
+  rs.sweepStaleRunSteps();
+  assert.equal(spanStatus(id), 'error', 'a terminal parent proves the span is abandoned');
+});
+
+test('[orphan] every terminal status settles the span; paused/detached do NOT', () => {
+  const terminal = ['done', 'error', 'dropped', 'stopped'];
+  const alive    = ['running', 'paused', 'detached'];
+  const ids = new Map<string, string>();
+  for (const s of [...terminal, ...alive]) {
+    const id = randomUUID(); ids.set(s, id);
+    seedSpan(id, randomUUID(), s, 60);
+  }
+  rs.sweepStaleRunSteps();
+  for (const s of terminal) {
+    assert.equal(spanStatus(ids.get(s)!), 'error', `parent '${s}' is terminal — span must settle`);
+  }
+  for (const s of alive) {
+    assert.equal(spanStatus(ids.get(s)!), 'running',
+      `parent '${s}' may still be executing — span must survive (backgrounded run)`);
+  }
+});
+
+test('[orphan] a LIVE parent keeps a 50-minute span in flight — the real 3024s case', () => {
+  const id = randomUUID();
+  // 3024s is the longest legitimate span ever measured. The OLD flat timeout
+  // stamped "exited mid-call" on it at the 30-minute mark while it was still
+  // genuinely executing. Parent liveness must not.
+  seedSpan(id, randomUUID(), 'running', 3024);
+  rs.sweepStaleRunSteps();
+  assert.equal(spanStatus(id), 'running',
+    'age must never settle a span whose parent is demonstrably alive');
+});
+
+test('[orphan] a PARENTLESS span falls back to the 30-minute timeout, both ways', () => {
+  const young = randomUUID(); const old = randomUUID();
+  seedSpan(young, null, null, 60);        // no parent, recent  → keep
+  seedSpan(old,   null, null, 31 * 60);   // no parent, 31m old → settle
+  rs.sweepStaleRunSteps();
+  assert.equal(spanStatus(young), 'running', 'no parent to consult, still young — leave it');
+  assert.equal(spanStatus(old), 'error', 'no parent to consult, past the timeout — settle it');
+});
+
+test('[orphan] the read path and the sweeper share ONE wording constant', () => {
+  // NeuroLab presents orphans BEFORE this sweeper reaches them. Two copies of
+  // the string would let a row visibly flip at the 60s tick boundary.
+  assert.equal(rs.ORPHANED_STEP_TEXT, 'process exited mid-call');
+  // Strip comments first — a doc comment is allowed (and does) quote the
+  // wording to explain itself; only a second copy in CODE would drift.
+  const na = readFileSync('src/dashboard/neurolab-activity.ts', 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(/ORPHANED_STEP_TEXT/.test(na),
+    'neurolab-activity must import the constant, not re-spell the text');
+  assert.ok(!/'process exited mid-call'/.test(na),
+    'neurolab-activity must not hardcode a second copy of the wording in code');
+});
+
 // ── AC8 (wiring — same tick as the run-heartbeat sweeper) ────────────────────
 test('[wiring] run_steps sweep fires on the SAME setInterval tick as the run-heartbeat sweeper', () => {
   const src = readFileSync('src/system/stale-run-sweeper.ts', 'utf8')

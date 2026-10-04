@@ -47,8 +47,10 @@ let mod: ActivityMod;
 
 /** INFLIGHT: live run, one step dispatched 240s ago and still running. */
 const INFLIGHT = 'agent-inflight';
-/** LONGCALL: the false-idle case — step running 1200s, no hive row at all. */
+/** LONGCALL: the false-idle case — step running 1200s, no hive row, no run. */
 const LONGCALL = 'agent-longcall-step';
+/** ORPHAN: a 'running' span under a TERMINAL run — abandoned, not in flight. */
+const ORPHAN = 'agent-orphan-step';
 /** SETTLED: finished steps only, with a real error among them. */
 const SETTLED = 'agent-settled';
 /** STEPONLY: traced steps but NO hive rows and NO live run. */
@@ -58,6 +60,7 @@ const BOTHSRC = 'agent-bothsrc';
 
 const RUN_INFLIGHT = 'run-inflight';
 const RUN_LONG = 'run-longstep';
+const RUN_ORPHAN = 'run-orphan';
 const RUN_SETTLED = 'run-settled';
 const RUN_BOTH = 'run-bothsrc';
 
@@ -115,11 +118,28 @@ before(async () => {
   step(INFLIGHT, RUN_INFLIGHT, 2, 'ssh_run', 'running', 240, null,
     '{"machine":"netbird","command":"journalctl -u traefik -n 200"}');
 
-  // ── LONGCALL: the FALSE-IDLE case. A 1200s step, zero hive rows, and the
-  // parent run already reaped to 'dropped' — so recency AND run status both
-  // say idle. Only the step says otherwise, and the step is right.
-  run(RUN_LONG, LONGCALL, 'dropped', 1800);
-  step(LONGCALL, RUN_LONG, 1, 'ssh_run', 'running', 1200, null, '{"command":"rsync -av /big /dest"}');
+  // ── LONGCALL: the FALSE-IDLE case. A 1200s step with NO run_id and zero
+  // hive rows — recency says idle and there is no run to consult either. The
+  // step is the only evidence, and it is right.
+  //
+  // This fixture previously gave it a 'dropped' parent, which was wrong, and
+  // the correction is the point of ORPHAN below. The heartbeat is a 10s TIMER
+  // (agent/heartbeat.ts), so a run is never reaped merely because a tool is
+  // slow — measured, a 3024s ssh_run completed under a parent that reached
+  // 'done', and 109 of 109 steps over 60s had surviving parents. "dropped
+  // parent + still executing" does not occur; it means the process died.
+  // Parentless is the shape that genuinely isolates the step's contribution
+  // to liveness, and 260 of 3320 production rows have it.
+  step(LONGCALL, null, 1, 'ssh_run', 'running', 1200, null, '{"command":"rsync -av /big /dest"}');
+
+  // ── ORPHAN: a 'running' span under a TERMINAL run. The owning process is
+  // gone, so the span is abandoned, not in flight. Must NOT make the agent
+  // working — otherwise it pins them to the WORKING row with a timer counting
+  // up, which is the "stuck agent that never moves" symptom. Reproduced from
+  // production: run 7f8da67c (dropped) held a running grok_web_edit_image
+  // span that rendered Yui as working for 11m and climbing.
+  run(RUN_ORPHAN, ORPHAN, 'dropped', 1800);
+  step(ORPHAN, RUN_ORPHAN, 9, 'grok_web_edit_image', 'running', 900, null, '{"prompt":"edit the image"}');
 
   // ── SETTLED: three finished steps including a real error. ─────────────────
   run(RUN_SETTLED, SETTLED, 'done', 900);
@@ -175,11 +195,49 @@ test('a long in-flight step keeps an agent working when recency AND run status s
   const r = mod.getNeuroLabActivity(900);
   const a = r.activity[LONGCALL];
   assert.ok(a, 'agent whose ONLY evidence is a long step must appear');
-  // Both older signals are exhausted here: no hive row at all, and the run was
-  // already reaped to 'dropped'. This is the gap the tracer closes.
-  assert.equal(a.liveRunCount, 0, 'fixture intends a reaped run — no live lane');
+  // Both older signals are exhausted here: no hive row at all, and no run to
+  // consult. This is the gap the tracer closes.
+  assert.equal(a.liveRunCount, 0, 'fixture intends no live lane');
   assert.equal(a.working, true, 'an executing tool means the agent is working, full stop');
   assert.equal(a.stale, false, 'nothing in flight can be stale');
+});
+
+// ── 2b. the ORPHAN case — the inverse trap ──────────────────────────────────
+
+test('a running span under a TERMINAL run is abandoned, not in flight', () => {
+  const r = mod.getNeuroLabActivity(900);
+  const a = r.activity[ORPHAN];
+  assert.ok(a, 'the agent still appears — the span is real history');
+  // The whole bug: status='running' alone made this agent WORKING forever,
+  // with a timer counting up, 30 minutes before the old timeout settled it.
+  assert.equal(a.inFlight, null,
+    'a span whose owning process is gone must not be presented as in flight');
+  assert.equal(a.working, false,
+    'an abandoned span must not pin the agent to the working row');
+});
+
+test('an orphaned span reads exactly as the sweeper will later write it', () => {
+  // No visible flip when run-steps.ts catches up on its next 60s tick.
+  const r = mod.getNeuroLabActivity(900);
+  const steps = (r.activity[ORPHAN]?.lanes ?? []).flatMap((l) => l.steps);
+  const span = steps.find((s) => s.seq === 9);
+  assert.ok(span, 'the orphaned span is still listed in the drill-down');
+  assert.equal(span.inFlight, false, 'not in flight');
+  assert.equal(span.status, 'error', 'presented as the failure it is');
+  assert.equal(span.error, 'process exited mid-call',
+    'wording must match run-steps.ts ORPHANED_STEP_TEXT exactly');
+});
+
+test('a live parent keeps its long span in flight — orphan guard cannot cut real work short', () => {
+  // The guard keys on PARENT LIVENESS, never on age. Measured: a 3024s ssh_run
+  // completed normally under a parent that stayed alive the whole time, so an
+  // age-based guard would have falsely killed it. INFLIGHT's parent is
+  // 'running', so its span survives regardless of elapsed time.
+  const r = mod.getNeuroLabActivity(900);
+  const a = r.activity[INFLIGHT];
+  assert.ok(a?.inFlight, 'a span under a LIVE run stays in flight');
+  assert.equal(a.inFlight.tool, 'ssh_run');
+  assert.equal(a.working, true);
 });
 
 test('an in-flight step is read even when older than the window', () => {
