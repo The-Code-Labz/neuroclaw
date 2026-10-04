@@ -471,7 +471,7 @@ app.use('/dashboard', async (c, next) => {
 // ── Main Dashboard (v2 - React + Babel via CDN) ──────────────────────────
 const V2_ROOT = path.resolve(process.cwd(), 'src/dashboard/v2');
 
-app.get('/dashboard', (c) => {
+const serveDashboardHtml = (c: Context) => {
   try {
     // Prefer the Vite-built production bundle (dist/index.html) when available.
     // Fall back to the raw JSX + Babel dev version otherwise.
@@ -491,7 +491,28 @@ app.get('/dashboard', (c) => {
   } catch (err) {
     return c.text(`Dashboard not found: ${(err as Error).message}`, 500);
   }
-});
+};
+
+/**
+ * EVERY html entry point for the app must route here, not just the bare path.
+ *
+ * `/dashboard` and `/dashboard/` are different routes to Hono. Only the bare
+ * form was registered, so the trailing-slash form fell THROUGH to the
+ * `/dashboard/*` source-tree static handler below, which happily resolved the
+ * directory to `src/dashboard/v2/index.html` — the raw dev document whose
+ * `<script type="module" src="./entry.jsx">` the browser cannot execute.
+ *
+ * The result was HTTP 200 and a blank page: no 404, no server error, nothing
+ * in the logs. Verified on the public edge, not just locally. A trailing slash
+ * is not an exotic input — browsers add it, PWA start_urls carry it, and any
+ * link written as a directory has it.
+ *
+ * Registered BEFORE the static middleware so the built document always wins
+ * over whatever the source tree happens to contain at that path.
+ */
+app.get('/dashboard', serveDashboardHtml);
+app.get('/dashboard/', serveDashboardHtml);
+app.get('/dashboard/index.html', serveDashboardHtml);
 
 // Built dashboard assets (from `npm run build:dashboard`) — served with immutable,
 // long-lived caching. Hashed filenames (e.g. index-abc123.js) guarantee cache-bust
