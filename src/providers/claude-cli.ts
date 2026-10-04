@@ -13,6 +13,7 @@ import { buildAgentScopedEnv } from '../broker/subprocessSecrets';
 import { createStreamScrubber, scrubOutput } from '../broker/scrubber';
 import { recordGiveUp } from '../system/give-up-telemetry';
 import { resolveContextWindow } from '../memory/context-compactor';
+import { NativeSpanTracker } from './native-trace';
 
 /**
  * Genuine "the prompt no longer fits the model's window" signatures, as the
@@ -264,6 +265,10 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
   let failStreak = 0;                             // CONSECUTIVE failure streak — resets on any clean result; drives the give-up bail
   const toolSigCounts  = new Map<string, number>();
   const toolUseIdCmd   = new Map<string, string>(); // tool_use_id → command, to name a failing step
+  // Native-plane tracer. Tools the SDK executes itself (Bash/Read/Write/... and
+  // external MCP servers) never reach tool-middleware's choke point, so this is
+  // their only span source. See providers/native-trace.ts for the dedup rule.
+  const nativeTrace = new NativeSpanTracker();
   const softTimer = config.claude.softTimeoutMs > 0
     ? setTimeout(() => { if (!gaveUp) { gaveUp = true; gaveUpKind = 'soft-timeout'; abort.abort(); } }, config.claude.softTimeoutMs)
     : null;
@@ -332,6 +337,20 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
             ? block.input.command
             : rawInput;
           if (block.id) toolUseIdCmd.set(String(block.id), cmd);
+          // Open a trace span. The SDK emits this assistant message BEFORE
+          // running the tool (the premise the stall watchdog's `pendingTool`
+          // already relies on), so the span is in-flight for the call's real
+          // duration — which is what turns the activity floor from "last
+          // finished" into "running now".
+          nativeTrace.open({
+            toolUseId:   String(block.id ?? ''),
+            toolName:    lastTool,
+            agentId:     opts.agentId,
+            runId:       opts.runId,
+            // Already literal-scrubbed above; startRunStep additionally
+            // pattern-redacts and caps it.
+            argsPreview: pendingToolInput ?? rawInput,
+          });
           const sig = `${lastTool}:${cmd}`.replace(/\s+/g, ' ').trim().slice(0, 300);
           const n = (toolSigCounts.get(sig) ?? 0) + 1;
           toolSigCounts.set(sig, n);
@@ -355,6 +374,14 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
           let txt = b.content;
           if (Array.isArray(txt)) txt = txt.map((x: { text?: string }) => x?.text ?? '').join('');
           if (typeof txt === 'string' && txt) lastToolResult = scrubOutput(txt.slice(-600), scrubSecrets).scrubbed;
+          // Settle this call's span, correlated by tool_use_id so parallel
+          // tools each settle against their OWN start time.
+          nativeTrace.settle(
+            String(b.tool_use_id ?? ''),
+            b.is_error === true,
+            typeof txt === 'string' ? txt : '',
+            scrubSecrets,
+          );
           // Give-up (primary): the SDK sets is_error on a non-zero exit / tool
           // failure (verified reliable on Bash). Count them; bail once a turn has
           // failed maxFailedToolCalls times — that's "it keeps failing".
@@ -732,6 +759,10 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
     });
     throw err;
   } finally {
+    // Close any span still open — every bail path (give-up, soft/hard timeout,
+    // context-overflow return, caller `break`) aborts without the SDK ever
+    // delivering a tool_result. See NativeSpanTracker.settleAll.
+    nativeTrace.settleAll();
     clearTimeout(timer);
     if (softTimer) clearTimeout(softTimer);
     clearInterval(watchdog);
