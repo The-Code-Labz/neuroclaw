@@ -416,9 +416,16 @@ export interface NeuroLabActivity extends NeuroLabEvent {
    *     Working with its last action presented as current.
    *
    * `runs.status` answers it as a fact, and it is reaped — the heartbeat writes
-   * last_heartbeat_at every tick, startStaleRunSweeper() flips silent runs to
-   * 'dropped' past AGENT_RUN_STALE_MS, and db.ts flips every mid-flight run to
-   * 'dropped' on server start. So a live run means a live agent.
+   * last_heartbeat_at every tick, and startStaleRunSweeper() flips silent runs
+   * to 'dropped' past AGENT_RUN_STALE_MS. So a live run means a live agent.
+   *
+   * The converse does NOT follow, and used not to hold: a third writer (an
+   * unscoped sweep inside getDb()) dropped runs on `status='running'` alone, so
+   * a 'dropped' run could still be executing — 500 such runs later reached
+   * 'done'. That writer is now staleness-gated and dashboard-boot-only
+   * (reconcileRunsAfterRestart in db.ts). This field only reads liveness
+   * POSITIVELY, so it was never wrong in that direction; readRunSteps' orphan
+   * guard is the one that depended on the converse.
    *
    * It is a UNION with event recency, NOT a replacement. Measured: 86% of
    * Alfred's real events (54 of 63/day) carry no run_id at all, and some agents
@@ -754,6 +761,15 @@ const STEPS_PER_LANE = 12;
  * by the 30-minute timeout, 8 of 8 had a terminal (`dropped`) parent, and each
  * sat falsely in-flight for 1821-1859s first. Zero would have been false
  * positives; all 8 would have settled ~30 minutes sooner.
+ *
+ * CORRECTION (2026-10-04): "proof rather than a guess" overstated it. The
+ * implication holds only because every terminal-status writer is now backed by
+ * heartbeat silence. One was not — an unscoped sweep in getDb() dropped runs on
+ * `status='running'` alone, and 500 of the runs it dropped went on to reach
+ * 'done'. A 'dropped' run could therefore be alive, and this reader would have
+ * shown its live span as abandoned. Fixed at the source
+ * (reconcileRunsAfterRestart), so the implication is a DERIVED invariant here,
+ * not an axiom.
  *
  * Two deliberate conservatisms:
  *   - `paused` and `detached` are NOT terminal (see LIVE_RUN_STATUS), so a

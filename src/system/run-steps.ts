@@ -266,7 +266,23 @@ export const ORPHANED_STEP_TEXT = 'process exited mid-call';
  *
  *     parent run not alive  =>  owning process is gone  =>  span abandoned
  *
- * That is a proof, not a timeout. Three branches:
+ * CONDITIONAL, NOT UNCONDITIONAL — corrected 2026-10-04. That implication is
+ * sound only while every writer of a terminal run status actually has evidence
+ * the driver is dead. One writer did not: an unscoped boot sweep inside
+ * getDb() dropped runs purely on `status='running'`, with no liveness check and
+ * no process scoping. Measured — 857 runs bore its drop reason and 500 of them
+ * later reached status='done', so a 'dropped' run WAS demonstrably alive. All 9
+ * spans branch (a) has ever settled had a parent carrying that exact reason, so
+ * branch (a) was resting on it.
+ *
+ * That writer is now staleness-gated and dashboard-boot-only (see
+ * reconcileRunsAfterRestart in db.ts, scheduled by
+ * scheduleRestartRunReconcile in stale-run-sweeper.ts), which restores the
+ * implication. It is a DERIVED invariant, not an axiom: reintroduce a
+ * terminal-status write that is not backed by heartbeat silence and branch (a)
+ * starts killing live spans again. restart-run-reconcile.test.ts guards it.
+ *
+ * Three branches:
  *
  *   (a) PARENT NOT ALIVE — terminal status, or the run row no longer exists
  *       (retention). Settled immediately at any age. Of 8 rows ever swept by
