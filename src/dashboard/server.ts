@@ -457,8 +457,24 @@ app.get('/chat-mode', (c) => {
   }
 });
 
-// Token guard for /dashboard — accepts ?token query OR persistent cookie
-app.use('/dashboard', async (c, next) => {
+// Token guard for the dashboard shell — accepts ?token query OR persistent cookie.
+//
+// Registered on EVERY path that serves the shell, not just the bare one. Hono's
+// `app.use(path, ...)` is an exact match, so a guard on '/dashboard' alone left
+// '/dashboard/' and '/dashboard/index.html' ungated — adding one character to
+// the URL walked straight past the gate. Measured before the fix: `/dashboard`
+// returned 302 to /login while `/dashboard/` returned 200.
+//
+// No data leaked (the built document carries no bootstrap state — its inline
+// script blocks are ≤1 KB and every datum arrives over the separately-gated
+// /api/* surface), so this was an inconsistent gate rather than an exposure.
+// Gated anyway: a guard that is bypassable by a trailing slash is not a guard,
+// and the next person to inline state into that shell would turn it into one.
+//
+// Deliberately NOT '/dashboard/*': that would also cover /dashboard/assets/*,
+// and redirecting an asset request to an HTML login page produces a confusing
+// MIME failure instead of an honest 401.
+const dashboardTokenGuard = async (c: Context, next: () => Promise<void>) => {
   const cookie = c.req.header('cookie') ?? '';
   const cookieToken = /(?:^|;\s*)dashboard-token=([^;]+)/.exec(cookie)?.[1];
   const token = c.req.query('token') || cookieToken || '';
@@ -466,7 +482,10 @@ app.use('/dashboard', async (c, next) => {
     return c.redirect('/login?next=' + encodeURIComponent('/dashboard'));
   }
   await next();
-});
+};
+for (const p of ['/dashboard', '/dashboard/', '/dashboard/index.html']) {
+  app.use(p, dashboardTokenGuard);
+}
 
 // ── Main Dashboard (v2 - React + Babel via CDN) ──────────────────────────
 const V2_ROOT = path.resolve(process.cwd(), 'src/dashboard/v2');

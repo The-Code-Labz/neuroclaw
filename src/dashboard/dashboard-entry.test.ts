@@ -104,3 +104,56 @@ test('the source index.html is the one that white-screens — fixture sanity', (
     'source index.html still ships a raw .jsx module the browser cannot resolve',
   );
 });
+
+// ── auth parity across the entry points ─────────────────────────────────────
+//
+// THE SECOND BUG, found while verifying the first. Hono's `app.use(path, ...)`
+// is an EXACT match, so a guard registered on '/dashboard' alone left
+// '/dashboard/' and '/dashboard/index.html' ungated. Measured on the running
+// server before the fix:
+//     GET /dashboard   -> 302 /login?next=%2Fdashboard
+//     GET /dashboard/  -> 200, full shell
+// Adding one character walked past the gate.
+//
+// Nothing leaked — the built document carries no bootstrap state (its inline
+// script blocks are ≤1 KB, and NC_DATA / system_prompt / avatar_url / api_key
+// are all absent; every datum arrives over the separately-gated /api/*
+// surface). So this was an inconsistent gate, not an exposure. It is guarded
+// anyway: a gate bypassable by a trailing slash is not a gate, and the first
+// person to inline state into that shell would silently turn it into one.
+
+test('every HTML entry point is behind the token guard, not just the bare path', () => {
+  for (const p of ENTRY_PATHS) {
+    assert.ok(
+      SRC.includes(`'${p}'`),
+      `'${p}' must appear in the guard's path list`,
+    );
+  }
+  // The guard must be applied by iterating the SAME list the routes use, so a
+  // fourth entry point cannot be added to one and forgotten in the other.
+  const guardLoop = /for\s*\(const\s+\w+\s+of\s*\[([^\]]*)\]\s*\)\s*\{\s*app\.use\(\s*\w+\s*,\s*dashboardTokenGuard\s*\)/.exec(SRC);
+  assert.ok(guardLoop, 'the token guard must be registered over a list of paths, not a single one');
+  for (const p of ENTRY_PATHS) {
+    assert.ok(guardLoop[1].includes(`'${p}'`),
+      `'${p}' is served but NOT token-guarded — add it to the guard list`);
+  }
+});
+
+test('the guard is registered BEFORE the routes it protects', () => {
+  const guard = codeLineOf('app.use(p, dashboardTokenGuard)');
+  const firstRoute = codeLineOf("app.get('/dashboard', serveDashboardHtml)");
+  assert.ok(guard > 0, 'token guard registration must exist');
+  assert.ok(firstRoute > 0, 'dashboard HTML route must exist');
+  // Hono runs middleware in registration order; a guard declared after the
+  // route it guards never executes.
+  assert.ok(guard < firstRoute,
+    `guard at line ${guard} must precede the HTML routes at line ${firstRoute}`);
+});
+
+test('the guard is NOT applied to /dashboard/* — assets must not redirect to HTML', () => {
+  // Redirecting a .js request to the login page yields a MIME failure the
+  // browser reports as a syntax error, which is far harder to diagnose than
+  // an honest 401. Assets are inert; the API they talk to is gated separately.
+  assert.ok(!/app\.use\(\s*'\/dashboard\/\*'\s*,\s*dashboardTokenGuard/.test(SRC),
+    'the token guard must not cover the static asset mount');
+});
