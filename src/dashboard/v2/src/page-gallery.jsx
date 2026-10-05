@@ -57,16 +57,57 @@ function makeQuery({ limit, offset, agent, session }) {
   return `/api/gallery?${q.toString()}`;
 }
 
+const LIGHTBOX_RAIL_W = 380;   // metadata rail width on wide viewports
+const LIGHTBOX_STACK_AT = 980; // below this, stack image over metadata
+
+const MetaField = ({ label, children, color }) => (
+  <div style={{ minWidth: 0 }}>
+    <div className="label-tiny" style={{ fontSize: 9 }}>{label}</div>
+    <div className="mono" style={{
+      fontSize: 11, color: color || 'var(--text-soft)', marginTop: 4, lineHeight: 1.5,
+      overflowWrap: 'anywhere',
+    }}>{children}</div>
+  </div>
+);
+
+/* Metadata lives in a side RAIL, not a footer strip.
+ *
+ * It used to be a bottom row of `minmax(180px, 1fr)` grid cells. Two problems,
+ * both load-bearing for why prompts were unreadable: the strip shared the
+ * vertical axis with the image, so a long prompt grew the strip and shrank the
+ * picture; and the prompt was confined to a ~180px cell, so it wrapped into a
+ * tall narrow ribbon — maximising the height it stole. Moving it to a
+ * fixed-width rail on the cross axis decouples the two: the prompt scrolls
+ * inside the rail and the image keeps the full column height regardless of how
+ * long the prompt is. Below LIGHTBOX_STACK_AT there is no room for a rail, so
+ * it stacks — and the image is capped rather than flexed, so the prompt still
+ * gets guaranteed room instead of being squeezed to nothing.
+ */
 const Lightbox = ({ item, onClose, onPrev, onNext, hasPrev, hasNext }) => {
+  const [stacked, setStacked] = React.useState(() => window.innerWidth < LIGHTBOX_STACK_AT);
+  const [copied, setCopied] = React.useState(false);
+
   React.useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') onClose();
       if (e.key === 'ArrowLeft' && hasPrev) onPrev();
       if (e.key === 'ArrowRight' && hasNext) onNext();
     };
+    const onResize = () => setStacked(window.innerWidth < LIGHTBOX_STACK_AT);
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('resize', onResize);
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('resize', onResize); };
   }, [onClose, onPrev, onNext, hasPrev, hasNext]);
+
+  // Reset the transient copy confirmation when navigating to another image.
+  React.useEffect(() => { setCopied(false); }, [item?.id]);
+
+  const copyPrompt = () => {
+    if (!item?.prompt) return;
+    navigator.clipboard?.writeText(item.prompt)
+      .then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); })
+      .catch(() => {});
+  };
 
   if (!item) return null;
   return (
@@ -74,57 +115,75 @@ const Lightbox = ({ item, onClose, onPrev, onNext, hasPrev, hasNext }) => {
       position: 'fixed', inset: 0, zIndex: 9999,
       background: 'rgba(0,4,12,0.94)', display: 'flex', flexDirection: 'column',
     }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--line-soft)' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 16px', borderBottom: '1px solid var(--line-soft)', flexShrink: 0 }}>
         <span className="label-tiny" style={{ color: 'var(--accent)' }}>// IMAGE · {item.id.slice(0, 8)}</span>
         <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
           <button className="nc-btn" onClick={() => downloadImage(item)} style={{ fontSize: 11 }}>⤓ download</button>
           <button className="nc-btn" onClick={onClose} style={{ fontSize: 11 }}>✕ close</button>
         </div>
       </div>
-      <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', position: 'relative', overflow: 'hidden', padding: 16 }}>
-        {item.url ? (
-          <img
-            src={rawUrl(item) || item.url}
-            alt={item.alt || item.prompt}
-            style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 3, boxShadow: '0 0 30px color-mix(in srgb, var(--accent) 15%, transparent)' }}
-          />
-        ) : (
-          <div className="mono muted" style={{ fontSize: 12 }}>// signed URL unavailable</div>
-        )}
-        {hasPrev && (
-          <button onClick={onPrev} className="nc-btn ghost" style={{ position: 'absolute', left: 16, top: '50%', transform: 'translateY(-50%)', fontSize: 18, padding: '8px 12px' }}>‹</button>
-        )}
-        {hasNext && (
-          <button onClick={onNext} className="nc-btn ghost" style={{ position: 'absolute', right: 16, top: '50%', transform: 'translateY(-50%)', fontSize: 18, padding: '8px 12px' }}>›</button>
-        )}
-      </div>
-      <div style={{ padding: '12px 16px', borderTop: '1px solid var(--line-soft)', display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' }}>
-        <div>
-          <div className="label-tiny" style={{ fontSize: 9 }}>PROMPT</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginTop: 4, lineHeight: 1.5 }}>{item.prompt}</div>
+
+      <div style={{ flex: 1, display: 'flex', flexDirection: stacked ? 'column' : 'row', minHeight: 0, overflow: 'hidden' }}>
+        {/* Image pane. minWidth/minHeight:0 are required — without them a flex
+            item refuses to shrink below its intrinsic size and `contain` can
+            never kick in, so a large image overflows instead of fitting. */}
+        <div style={{
+          flex: stacked ? '0 0 auto' : 1, minWidth: 0, minHeight: 0,
+          height: stacked ? '46vh' : 'auto',
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          position: 'relative', overflow: 'hidden', padding: 16,
+        }}>
+          {item.url ? (
+            <img
+              src={rawUrl(item) || item.url}
+              alt={item.alt || item.prompt}
+              style={{ maxWidth: '100%', maxHeight: '100%', objectFit: 'contain', borderRadius: 3, boxShadow: '0 0 30px color-mix(in srgb, var(--accent) 15%, transparent)' }}
+            />
+          ) : (
+            <div className="mono muted" style={{ fontSize: 12 }}>// signed URL unavailable</div>
+          )}
+          {hasPrev && (
+            <button onClick={onPrev} className="nc-btn ghost" style={{ position: 'absolute', left: 16, top: '50%', transform: 'translateY(-50%)', fontSize: 18, padding: '8px 12px' }}>‹</button>
+          )}
+          {hasNext && (
+            <button onClick={onNext} className="nc-btn ghost" style={{ position: 'absolute', right: 16, top: '50%', transform: 'translateY(-50%)', fontSize: 18, padding: '8px 12px' }}>›</button>
+          )}
         </div>
-        <div>
-          <div className="label-tiny" style={{ fontSize: 9 }}>AGENT</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--accent-2)', marginTop: 4 }}>@{item.agent_name || '—'}</div>
-        </div>
-        <div>
-          <div className="label-tiny" style={{ fontSize: 9 }}>SOURCE</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginTop: 4 }}>{item.source_tool}</div>
-        </div>
-        <div>
-          <div className="label-tiny" style={{ fontSize: 9 }}>MODEL</div>
-          <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginTop: 4 }}>{item.model || '—'}</div>
-        </div>
-        <div>
-          <div className="label-tiny" style={{ fontSize: 9 }}>META</div>
-          <div className="mono muted" style={{ fontSize: 11, marginTop: 4 }}>{formatBytes(item.bytes)} · {formatDate(item.created_at)}</div>
-        </div>
-        {item.session_id && (
-          <div>
-            <div className="label-tiny" style={{ fontSize: 9 }}>SESSION</div>
-            <div className="mono" style={{ fontSize: 11, color: 'var(--text-soft)', marginTop: 4 }}>{item.session_id.slice(0, 8)}</div>
+
+        <div style={{
+          width: stacked ? 'auto' : LIGHTBOX_RAIL_W,
+          flex: stacked ? 1 : `0 0 ${LIGHTBOX_RAIL_W}px`,
+          minHeight: 0, overflowY: 'auto',
+          padding: '14px 16px',
+          borderLeft: stacked ? 'none' : '1px solid var(--line-soft)',
+          borderTop: stacked ? '1px solid var(--line-soft)' : 'none',
+          display: 'flex', flexDirection: 'column', gap: 14,
+        }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <div className="label-tiny" style={{ fontSize: 9 }}>PROMPT</div>
+              {item.prompt && (
+                <button className="nc-btn ghost" onClick={copyPrompt} style={{ fontSize: 9, padding: '2px 6px' }}>
+                  {copied ? '✓ copied' : '⧉ copy'}
+                </button>
+              )}
+            </div>
+            {/* pre-wrap keeps the agent's own line breaks; anywhere-wrap stops a
+                long unbroken token (URL, seed hash) blowing out the rail. */}
+            <div className="mono" style={{
+              fontSize: 11.5, color: 'var(--text)', marginTop: 6, lineHeight: 1.6,
+              whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', userSelect: 'text',
+            }}>{item.prompt || '(no prompt)'}</div>
           </div>
-        )}
+
+          <div style={{ height: 1, background: 'var(--line-soft)', flexShrink: 0 }} />
+
+          <MetaField label="MODEL" color="var(--accent)">{item.model || '—'}</MetaField>
+          <MetaField label="AGENT" color="var(--accent-2)">@{item.agent_name || '—'}</MetaField>
+          <MetaField label="SOURCE">{item.source_tool || '—'}</MetaField>
+          <MetaField label="META">{formatBytes(item.bytes)} · {formatDate(item.created_at)}</MetaField>
+          {item.session_id && <MetaField label="SESSION">{item.session_id.slice(0, 8)}</MetaField>}
+        </div>
       </div>
     </div>
   );
