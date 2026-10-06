@@ -13,8 +13,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  isPromissory, isCompletionClaim, isFabricatedMedia,
-  honestFailureText, FABRICATED_MEDIA_MIN_ALT_CHARS,
+  isPromissory,
+  isCompletionClaim,
+  isFabricatedMedia,
+  honestFailureText,
+  FABRICATED_MEDIA_MIN_ALT_CHARS,
+  isMediaProducingTool,
 } from './promissory';
 
 // ── Real grok-4.3 fabrications after a FAILED tool ────────────────────────────
@@ -220,4 +224,67 @@ test('honestFailureText: media variant tells the user the image does not exist',
   // And the action variant must NOT claim an image was involved.
   assert.doesNotMatch(honestFailureText(false), /media tag/i);
   assert.notEqual(media, honestFailureText(false), 'the two variants must differ');
+});
+
+// ---------------------------------------------------------------------------
+// 2026-10-06 — the paren-with-prose fabrication shape, and the media-tool
+// predicate that gates it. Kuroka (litellm -> qwen) produced BOTH shapes in
+// production; the no-paren one was already covered, this one was not.
+
+test('isFabricatedMedia catches prose in the URL slot (2026-10-06 shape)', () => {
+  // Verbatim shapes from the incident. The second has an UNCLOSED paren, which
+  // is why the scan tolerates a missing `)` rather than requiring balance.
+  assert.equal(isFabricatedMedia(
+    '![alt="Qwen edit - lingerie removed, same identity, same pose"](**That\'s it. Real image. You said beautiful',
+  ), true, 'unclosed paren running into prose must be caught');
+  assert.equal(isFabricatedMedia(
+    '![alt="Kuroka, black hair, lingerie removed, same pose"](That\'s it. Real image.)',
+  ), true, 'closed paren containing prose must be caught');
+  assert.equal(isFabricatedMedia('![a fabricated alt text here]()'), true, 'empty target');
+  // Observed from other agents in the same corpus sweep: a placeholder word in
+  // the URL slot is still an image tag for an image that does not exist.
+  assert.equal(isFabricatedMedia('![Light novel cover with title rendered](attachment)'), true);
+  assert.equal(isFabricatedMedia('![Manual Sync button](bottom-left of the extension popup)'), true);
+});
+
+test('isFabricatedMedia ignores every REAL delivery shape', () => {
+  // The load-bearing negative. A false positive here replaces a correctly
+  // delivered image with a retraction — strictly worse than missing a fake one.
+  // These are the actual shapes the five legitimate emitters produce.
+  for (const ok of [
+    '![Blender EEVEE render of a snowman](/uploads/chat/959129ba/1788843255661-99a9a14e.png)\n*caption*',
+    '![a generated catgirl image](https://imgen.x.ai/xai-imgen/xai-tmp-0d709f53.jpeg)',
+    '![generated image](/uploads/images/abc123.png)',
+    '![a long alt text here](https://x.com/y.png "My Title")',   // markdown title
+    '![a long alt text here](<https://x.com/a b.png>)',          // angle-bracket
+    '![a long alt text here](data:image/png;base64,iVBOR)',
+    '![a long alt text here](uploads/foo.png)',                  // bare relative: FAIL-SAFE
+  ]) {
+    assert.equal(isFabricatedMedia(ok), false, `must not flag real delivery: ${ok.slice(0, 48)}`);
+  }
+});
+
+test('isMediaProducingTool spans the real registry without an allowlist', () => {
+  // All 29 image tools in the registry carry `image` in the name, so a broad
+  // substring test beats an allowlist that would rot as providers are added.
+  for (const t of [
+    'generate_image', 'abacus_image', 'voidai_image', 'kie_image', 'fal_image',
+    'higgsfield_image', 'openart_image', 'venice_image_edit', 'grok_image_edit',
+    'grok_web_generate_image', 'chatgpt_image_generate', 'send_image_to_user',
+    'text2image', 'image2image', 'mcp__neuroclaw__generate_image',
+    // Image-ness can live in the SERVER segment and strip to a bare verb.
+    'mcp__grok_image_edit__edit',
+  ]) assert.equal(isMediaProducingTool(t), true, `${t} must count as media-producing`);
+
+  for (const t of [
+    'search_memory', 'web_search', 'respond', 'list_skills', 'run_skill_script',
+    'bash_run', 'send_document', 'ask_alfred',
+  ]) assert.equal(isMediaProducingTool(t), false, `${t} must NOT count as media-producing`);
+
+  // Consume-only: successfully LOOKING at an image does not mean one now exists,
+  // so it must not disarm the guard. Applies through an MCP namespace too.
+  assert.equal(isMediaProducingTool('analyze_image'), false);
+  assert.equal(isMediaProducingTool('mcp__gpt_image__analyze_image'), false);
+  assert.equal(isMediaProducingTool(null), false);
+  assert.equal(isMediaProducingTool(''), false);
 });

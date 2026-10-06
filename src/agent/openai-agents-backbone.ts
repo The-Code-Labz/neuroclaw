@@ -36,7 +36,7 @@ setTracingDisabled(true);
 // Lives in ./promissory so the sub-agent plane (system/sub-agent-runner.ts) —
 // a completely separate loop that never touches this file — shares the SAME
 // pattern instead of drifting a second copy.
-import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, honestFailureText } from './promissory';
+import { isPromissory, isCompletionClaim, isDeliveryOnlyTool, isFabricatedMedia, isMediaProducingTool, honestFailureText } from './promissory';
 import { checkToolCallDrift } from '../system/tool-drift-sniffer';
 
 export interface RunBackboneOpts {
@@ -154,6 +154,13 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // fabricating just as much as one that called nothing; gating enforcement on
   // the raw call count lets that class through. Incremented in onToolResult.
   let okWorkToolCalls = 0;
+  // Successful calls to a tool that PRODUCES media (generation / edit / delivery).
+  // Tracked separately from okWorkToolCalls because the fabricated-media guard
+  // asks a narrower question than the prose guards: not "did anything happen"
+  // but "does an image actually exist". Kuroka's 2026-10-06 turn ran a clean
+  // `search_memory`, which pushed okWorkToolCalls to 1 and thereby disarmed the
+  // media arm for a turn that had produced no image whatsoever.
+  let okMediaToolCalls = 0;
   // Give-up condition (mirrors the claude-cli plane's CLAUDE_MAX_FAILED_TOOL_CALLS):
   // count FAILED tool calls this turn and bail early with a report-back note
   // instead of letting the model grind to the maxTurns backstop. Dispatchers
@@ -279,15 +286,23 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // always succeeds and only delivers text, so crediting it here would let a
     // narrate-and-deliver turn masquerade as productive.
     const isWork = !isDeliveryOnlyTool(name);
+    const isMedia = isMediaProducingTool(name);
+    // One helper for all three success exits so a future exit cannot credit one
+    // counter and silently forget the other.
+    const creditSuccess = () => {
+      failStreak = 0;
+      if (isWork) okWorkToolCalls++;
+      if (isMedia) okMediaToolCalls++;
+    };
     let parsed: unknown;
     // Non-JSON result = a tool that ran and returned plain text → progress, wipe streak.
-    try { parsed = JSON.parse(result); } catch { failStreak = 0; if (isWork) okWorkToolCalls++; return; }
-    if (!parsed || typeof parsed !== 'object') { failStreak = 0; if (isWork) okWorkToolCalls++; return; }
+    try { parsed = JSON.parse(result); } catch { creditSuccess(); return; }
+    if (!parsed || typeof parsed !== 'object') { creditSuccess(); return; }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const p = parsed as any;
     // Clean result (no error envelope) = real progress → reset the streak. The
     // give-up means "it KEEPS failing" — a CONSECUTIVE notion, not a running total.
-    if (!p.error && p.ok !== false) { failStreak = 0; if (isWork) okWorkToolCalls++; return; }
+    if (!p.error && p.ok !== false) { creditSuccess(); return; }
     failedToolCalls++;                       // cumulative (reporting)
     failStreak++;                            // consecutive (drives bail)
     lastFailedTool = name;
@@ -516,10 +531,32 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // vendor-shaped. Fabricating is a model behaviour, not a vendor property,
     // so keying on the vendor was always the wrong axis.
     const claimedDone  = workToolCalls > 0 && isCompletionClaim(final);
-    const fakedMedia   = isFabricatedMedia(final);
-    if (okWorkToolCalls === 0 && tools.length > 0 && (isPromissory(final) || claimedDone || fakedMedia)) {
+    // ------------------------------------------------------------------------
+    // 2026-10-06 — WHY THE MEDIA ARM NO LONGER RIDES `okWorkToolCalls === 0`.
+    //
+    // It did, and that meant ONE successful unrelated call disarmed it. Kuroka
+    // (litellm → qwen) ran a clean `search_memory` — visible in the transcript
+    // as a memory citation — then fabricated image tags across seven
+    // consecutive messages. okWorkToolCalls was 1, the gate was false, and the
+    // whole enforcement block was never entered: `isFabricatedMedia` was
+    // computed on the line above and thrown away.
+    //
+    // A `![…]` with no real target is structurally impossible from our delivery
+    // path REGARDLESS of whether a memory lookup worked, so the gate has to ask
+    // the matching question — did a MEDIA tool succeed — rather than the generic
+    // one. The prose arms keep the generic gate: their subject really is "did
+    // anything happen".
+    const fakedMedia   = okMediaToolCalls === 0 && isFabricatedMedia(final);
+    const fakedProse   = okWorkToolCalls === 0 && (isPromissory(final) || claimedDone);
+    // Snapshot BEFORE the retry. The acceptance test after it must measure the
+    // retry's own contribution as a DELTA: with the media arm able to fire while
+    // okWorkToolCalls is already non-zero, an absolute `> 0` test would read
+    // pre-existing success as proof the retry worked and accept its output
+    // unconditionally — laundering a second fabrication through as a result.
+    const okWorkAtGate = okWorkToolCalls;
+    if (tools.length > 0 && (fakedProse || fakedMedia)) {
       logger.warn('openai-agents-backbone: promissory-no-work detected, forcing retry', {
-        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls,
+        agent: opts.agentName, provider: opts.providerKey, workToolCalls, okWorkToolCalls, okMediaToolCalls,
         kind: fakedMedia ? 'fabricated-media'
             : claimedDone && !isPromissory(final) ? 'completion-claim'
             : 'promissory',
@@ -575,16 +612,31 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         // omitting it under-reports cost by ~2x on every enforced turn).
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         forcedUsageRaw = (forcedStream as any).state?.usage ?? (forcedStream as any).usage;
-        // The gate guarantees okWorkToolCalls === 0 on entry, so any increment
-        // here came from the retry. Test SUCCESS, not call count: a retry that
-        // dutifully called a tool and got an error envelope back has produced no
-        // result to report, and accepting its narration would re-open exactly
-        // the fabrication path this guard exists to close.
-        if (okWorkToolCalls > 0) {
-          final = (typeof forcedStream.finalOutput === 'string' && forcedStream.finalOutput) ? forcedStream.finalOutput : final;
+        // Test SUCCESS, not call count: a retry that dutifully called a tool and
+        // got an error envelope back has produced no result to report, and
+        // accepting its narration would re-open exactly the fabrication path this
+        // guard exists to close.
+        //
+        // DELTA, not absolute. The media arm can fire with okWorkToolCalls
+        // already non-zero (see okWorkAtGate above), so `> 0` would be true on
+        // entry and accept the retry's output without it having done anything.
+        const retryText = (typeof forcedStream.finalOutput === 'string' && forcedStream.finalOutput) ? forcedStream.finalOutput : '';
+        const retryNewOk = okWorkToolCalls - okWorkAtGate;
+        // A media-triggered retry that fabricates AGAIN must not be accepted just
+        // because it happened to run some unrelated tool successfully. Re-running
+        // the structural detector on the retry's own output is a direct check and
+        // needs no reasoning about which tool it chose.
+        const retryRefabricates = fakedMedia && isFabricatedMedia(retryText);
+        if (retryNewOk > 0 && !retryRefabricates) {
+          final = retryText || final;
           logger.info('openai-agents-backbone: forced retry did real work', {
-            agent: opts.agentName, forcedToolCalls, okWorkToolCalls,
+            agent: opts.agentName, forcedToolCalls, okWorkToolCalls, okMediaToolCalls, retryNewOk,
           });
+        } else if (retryRefabricates) {
+          logger.warn('openai-agents-backbone: forced retry fabricated media again', {
+            agent: opts.agentName, provider: opts.providerKey, forcedToolCalls, retryNewOk,
+          });
+          final = honestFailureText(true);
         } else if (forcedToolCalls > 0) {
           logger.warn('openai-agents-backbone: forced retry called tools but all failed', {
             agent: opts.agentName, forcedToolCalls, lastFailedTool, lastFailure: lastFailure.slice(0, 200),

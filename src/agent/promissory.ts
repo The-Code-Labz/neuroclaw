@@ -276,27 +276,105 @@ function stripCodeRegions(text: string): string {
 }
 
 /**
- * A `![…]` whose bracket is NOT followed by a parenthesised target.
- * `[^\]]*` cannot cross the closing bracket, so the lookahead is evaluated at
- * the FIRST `]` — a nested-bracket alt would fail closed (no detection), which
- * is the safe direction for a guard that rewrites user-visible output.
+ * `![alt]` plus an OPTIONAL parenthesised target, scanned rather than tested so
+ * each tag in a message can be judged on its own.
+ *
+ * `[^\]]*` cannot cross the closing bracket, so a nested-bracket alt stops the
+ * match early and fails closed (no detection) — the safe direction for a guard
+ * that rewrites user-visible output.
+ *
+ * The target group deliberately tolerates a MISSING close paren (`\)?`) and
+ * stops at end-of-line. The 2026-10-06 Kuroka transcript fabricated
+ * `![alt](That's it. Real image.` — an unclosed paren whose body ran straight
+ * into prose — so requiring a balanced paren would miss the live failure shape.
+ *
+ * Held as a source string, not a module-level RegExp: a `/g` regex carries
+ * mutable `lastIndex`, and sharing that across calls is a stateful footgun for
+ * no gain on inputs this small.
  */
-const FABRICATED_MEDIA_RE = new RegExp(
-  `!\\[([^\\]]{${FABRICATED_MEDIA_MIN_ALT_CHARS},})\\](?!\\s*\\()`,
-);
+const MEDIA_TAG_SCAN_SRC =
+  `!\\[([^\\]]{${FABRICATED_MEDIA_MIN_ALT_CHARS},})\\]\\s*(\\(([^)\\n]*)\\)?)?`;
 
 /**
- * True when `text` presents a markdown image/media tag with NO target URL —
- * a shape no legitimate delivery path in this codebase can produce.
+ * Target shapes a real delivery path can emit. Every legitimate emitter in this
+ * codebase interpolates a `publicUrl` — `mcp-backed-agent.ts` (x3) and
+ * `registry.ts:2180` — which is always absolute-rooted or `http(s)`.
+ *
+ * The trailing filename alternative is a deliberate FAIL-SAFE for a future
+ * emitter that hands back a bare relative path: an unrecognised-but-real target
+ * would otherwise be read as a fabrication, and replacing a correctly delivered
+ * image with a retraction is strictly worse than missing a fake one.
+ */
+const PLAUSIBLE_MEDIA_TARGET_RE =
+  /^(?:https?:\/\/|data:|blob:|file:|attachment:|sandbox:|\/|\.\.?\/|[\w.\-/]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|mov))/i;
+
+/**
+ * True when `text` presents a markdown media tag whose target is not something
+ * a real delivery path could have produced — i.e. a fabricated artifact.
+ *
+ * Two shapes qualify, both observed in production from Kuroka (litellm → qwen):
+ *   `![alt]`              — no target at all        (2026-10-01)
+ *   `![alt](prose…`       — prose in the URL slot   (2026-10-06)
  *
  * Unlike the two prose guards this is structural, so it catches the case where
- * the model fabricates an artifact with no accompanying claim at all. Callers
- * must still apply the "nothing actually succeeded" gate; a turn that really
- * delivered media emits `![alt](url)` and never matches regardless.
+ * the model fabricates an artifact with NO accompanying claim at all — which is
+ * the majority of the real corpus hits.
+ *
+ * Callers must still apply a "no media actually succeeded" gate. Note that gate
+ * is media-specific, NOT the generic `okWorkToolCalls === 0`: one unrelated
+ * successful call (a `search_memory` lookup, in the real incident) must not
+ * disarm a check whose subject is whether an IMAGE exists.
  */
 export function isFabricatedMedia(text: string | null | undefined): boolean {
   if (!text) return false;
-  return FABRICATED_MEDIA_RE.test(stripCodeRegions(text));
+  const scan = new RegExp(MEDIA_TAG_SCAN_SRC, 'g');
+  const scrubbed = stripCodeRegions(text);
+  for (let m = scan.exec(scrubbed); m !== null; m = scan.exec(scrubbed)) {
+    if (m[2] === undefined) return true;              // `![alt]`   — no target
+    const target = (m[3] ?? '').trim();
+    if (!target) return true;                         // `![alt]()` — empty target
+    // Markdown allows `![alt](url "title")`, so judge only the first token; and
+    // strip a leading `<` for the `(<url with spaces>)` form.
+    const first = target.split(/\s+/)[0].replace(/^</, '');
+    if (!PLAUSIBLE_MEDIA_TARGET_RE.test(first)) return true;
+  }
+  return false;
+}
+
+/**
+ * Tools that consume media without producing a deliverable artifact. Kept as an
+ * explicit exception list because the name test below is intentionally broad.
+ */
+export const MEDIA_CONSUME_ONLY_TOOLS = new Set(['analyze_image']);
+
+/**
+ * True when a successful call to `tool` means an image plausibly now EXISTS —
+ * generation, editing, or delivery.
+ *
+ * Deliberately a broad substring test rather than an enumerated allowlist. All
+ * 29 image tools in the registry carry `image` in the name (`generate_image`,
+ * `abacus_image`, `venice_image_edit`, `grok_web_generate_image`,
+ * `send_image_to_user`, …) and new providers keep arriving, so an allowlist
+ * would silently rot. Over-matching is the SAFE direction: a false positive
+ * here only disarms the media guard back to today's behaviour, whereas a false
+ * negative would retract a real image.
+ *
+ * The MCP prefix is stripped first so the exception list still applies to
+ * namespaced variants, and so a server whose NAME contains `image`
+ * (`mcp__gpt_image__…`) cannot make every one of its tools look media-producing.
+ */
+export function isMediaProducingTool(tool: string | null | undefined): boolean {
+  if (!tool) return false;
+  // Exception list is applied to the STRIPPED base so it still covers namespaced
+  // variants (`mcp__gpt_image__analyze_image`)...
+  const base = tool.replace(/^mcp__.*?__/, '');
+  if (MEDIA_CONSUME_ONLY_TOOLS.has(base)) return false;
+  // ...but the name test uses the FULL id, because for an MCP sidecar the
+  // image-ness often lives in the SERVER segment rather than the tool segment:
+  // `mcp__grok_image_edit__edit` strips to a bare `edit`. Matching the whole id
+  // keeps that in scope, and leans the right way — over-matching a server whose
+  // name says `image` only disarms the media guard to today's behaviour.
+  return /imag/i.test(tool);
 }
 
 // ---------------------------------------------------------------------------
