@@ -121,35 +121,15 @@ export function trimHistoryForHermes(
   return { history: kept, dropped: start, bytesBefore, bytesAfter, trimmed: true };
 }
 
-/**
- * MID-LOOP guard. Cap a single tool result before it enters the conversation.
- *
- * This is the fix for the observed `toolCalls:1` → 413 failure: one large result
- * (a file read, a web scrape, a verbose command) is enough to push the NEXT
- * request over the cap, killing the turn right after the tool succeeded.
- *
- * Truncation is explicit and self-describing so the model understands it got a
- * partial result and can narrow its query — silently handing back a clipped
- * blob invites it to reason over data it never received.
- */
-export function capToolResultForHermes(name: string, result: string): string {
-  const cap = config.hermes.toolResultCapBytes;
-  if (cap <= 0) return result;
-  const bytes = Buffer.byteLength(result ?? '', 'utf8');
-  if (bytes <= cap) return result;
-
-  // Slice on characters (cheap) then hard-clamp bytes, since multi-byte chars
-  // mean chars <= bytes is not guaranteed by a char-count slice alone.
-  let head = (result ?? '').slice(0, cap);
-  while (Buffer.byteLength(head, 'utf8') > cap && head.length > 0) {
-    head = head.slice(0, Math.floor(head.length * 0.95));
-  }
-
-  logger.warn('hermes-guard: truncated oversized tool result', { tool: name, bytes, cap });
-  return (
-    head +
-    `\n\n[…truncated by hermes-guard: this result was ${bytes} bytes, over the ${cap}-byte ` +
-    `per-result limit for the Grok proxy. You received the first ${Buffer.byteLength(head, 'utf8')} bytes. ` +
-    `Re-run with a narrower query (filter, grep, smaller range, or pagination) if you need the rest.]`
-  );
-}
+// MOVED: the per-tool-result cap that used to live here is now
+// agent/tool-result-cap.ts — `resolveToolResultCapBytes` + `capToolResult`.
+//
+// It was gated on `providerKey === 'hermes'` because it was written to defend
+// the proxy BODY ceiling. But a tool result that is too large for the model's
+// CONTEXT WINDOW is a separate, universal problem, and that gate meant the
+// lanes with the smallest windows (litellm / ollama / venice) had no guard at
+// all. The replacement takes min(transport, context); this file keeps only the
+// genuinely hermes-specific transport concern (trimHistoryForHermes above).
+//
+// config.hermes.toolResultCapBytes is still the transport input and is still
+// read — by tool-result-cap.ts, for providerKey 'hermes' only.

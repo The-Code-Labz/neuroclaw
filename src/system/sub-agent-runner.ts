@@ -20,6 +20,7 @@ import { getSubAgentKimiClient, getSubAgentMinimaxClient, getSubAgentHermesClien
 import { stripReasoningTags } from '../utils/reasoning-strip';
 import { resolveFamilyEnabled, resolveFamilyModel } from './subagent-providers-store';
 import { isPromissory, isCompletionClaim, isFabricatedMedia } from '../agent/promissory';
+import { resolveToolResultCapBytes, capToolResult } from '../agent/tool-result-cap';
 import type OpenAI from 'openai';
 import { isProgressOnlyOutput } from '../utils/progress-only-detector';
 import { shouldDeliverTaskUpdate, type TaskNotifyPolicy } from './task-notify-policy';
@@ -422,6 +423,11 @@ async function runOnRoute(
   const client = factory();
   const gate   = gateFor(route.family);
   const model  = resolveModel(route);
+  // Per-result ceiling for this (model, family). Resolved ONCE — both dispatch
+  // sites below append results straight into `messages`, which is re-sent in
+  // full on every subsequent turn, so one fat result is paid repeatedly.
+  // family is passed as the provider key so the hermes transport cap applies.
+  const resultCap = resolveToolResultCapBytes(model, route.family);
 
   let failStreak     = 0; // Component B — consecutive fail weight; clean result resets to 0
   let turnsCompleted = 0; // §3.2.1 — successful model responses so far (guards mid-loop reroute)
@@ -479,20 +485,28 @@ async function runOnRoute(
 
       const results = await Promise.all(
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        msg.tool_calls.map(async (tc: any) => ({
-          role:         'tool' as const,
-          tool_call_id: tc.id,
-          content:      await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx),
-        })),
+        msg.tool_calls.map(async (tc: any) => {
+          const raw = await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx);
+          return {
+            role:         'tool' as const,
+            tool_call_id: tc.id,
+            content:      capToolResult(tc.function.name, raw, resultCap),
+            raw,
+          };
+        }),
       );
-      messages.push(...results);
+      messages.push(...results.map(({ raw: _raw, ...m }) => m));
 
       // Component B — fold this turn's results into the fail-streak. A clean
       // result resets to 0 (progress); an unbroken run of errors trips the guard
       // and bails EARLY, regardless of remaining turn budget. This is what makes
       // the large frontier ceiling safe on cheap models — a flailing loop dies
       // fast, a productive one keeps its whole budget.
-      failStreak = foldStreak(failStreak, results.map(r => r.content));
+      //
+      // Folds the UNCAPPED text: foldStreak classifies by parsing the
+      // dispatcher's JSON error envelope, and truncating mid-JSON would turn a
+      // real failure into an unparseable blob scored as a clean result.
+      failStreak = foldStreak(failStreak, results.map(r => r.raw));
       logger.info('sub-agent-runner: tool turn', {
         turn, budget, failStreak,
         tools: msg.tool_calls.map((tc: any) => tc.function.name),
@@ -574,14 +588,19 @@ async function runOnRoute(
             messages.push({ role: 'assistant', content: null, tool_calls: fMsg.tool_calls });
             const results = await Promise.all(
               // eslint-disable-next-line @typescript-eslint/no-explicit-any
-              fMsg.tool_calls.map(async (tc: any) => ({
-                role:         'tool' as const,
-                tool_call_id: tc.id,
-                content:      await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx),
-              })),
+              fMsg.tool_calls.map(async (tc: any) => {
+                const raw = await dispatchOpenAiTool(tc.function.name, tc.function.arguments, toolCtx);
+                return {
+                  role:         'tool' as const,
+                  tool_call_id: tc.id,
+                  content:      capToolResult(tc.function.name, raw, resultCap),
+                  raw,
+                };
+              }),
             );
-            messages.push(...results);
-            failStreak = foldStreak(failStreak, results.map(r => r.content));
+            messages.push(...results.map(({ raw: _raw, ...m }) => m));
+            // Uncapped for the streak — see the rationale at the primary site.
+            failStreak = foldStreak(failStreak, results.map(r => r.raw));
             continue;   // consumes a budget turn — bounded, no infinite loop
           }
           // Still refused to call. Do NOT return the fabricated narration as if
