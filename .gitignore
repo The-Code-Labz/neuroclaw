@@ -187,3 +187,9 @@ pydantic-agents/grok_web_agent/diag_*.png
 # deliberately as incident evidence, but it is NOT code and must never be
 # staged. Revisit: this is ~10% of remaining root-disk headroom.
 /recovery/
+
+# TTS scratch output from voice-tuning runs lands at repo root (e.g.
+# rei_isolated.mp3). Audio is not source; zero .mp3 has ever been tracked here.
+# Root-scoped on purpose so genuine audio ASSETS in subdirs are still committable.
+/*.mp3
+/*.wav
