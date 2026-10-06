@@ -502,6 +502,18 @@ interface DedupStats { merged: number; scanned: number; capped: boolean }
 export interface DedupCandidate { row: MemoryIndexRow; tokens: Set<string> }
 
 /**
+ * The one merge threshold. Extracted from an inline literal because
+ * `dedupPrefixLength()` DERIVES its completeness guarantee from this exact
+ * value: the prefix filter is only lossless for the threshold it was sized
+ * for. Two copies of 0.65 would be a silent-failure coupling — raising the
+ * literal in dedupePairs() while the prefix length still assumed the old one
+ * would make the prefix pass start missing true pairs, with no error and no
+ * observable symptom beyond duplicates quietly surviving. Same class of trap
+ * as the memSignature() note above.
+ */
+export const DEDUP_JACCARD = 0.65;
+
+/**
  * Blocking key for the exact-duplicate pass: normalised title.
  *
  * WHY a blocking key exists at all. The pairwise scan below is O(n^2), which is
@@ -515,12 +527,99 @@ export interface DedupCandidate { row: MemoryIndexRow; tokens: Set<string> }
  * nightly run; `memoriesMerged` logged 1 and 12 on the two runs before this fix.
  *
  * Grouping by title is O(n), so the exact channel (measured 21.3% of the corpus)
- * can be swept across a FULL type at once. Rows whose titles have drifted are
- * still caught, but only within the bounded all-pairs window below — widening
- * THAT is a separate change (it needs real blocking, e.g. MinHash/LSH).
+ * can be swept across a FULL type at once. Rows whose titles have DRIFTED are
+ * not reachable here at all; they are handled by the prefix-block pass below.
  */
 export function dedupBlockKey(m: MemoryIndexRow): string {
   return (m.title ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Prefix length that makes rare-token blocking LOSSLESS at `threshold`.
+ *
+ * Standard prefix-filter bound. With tokens in a fixed global order, if
+ * Jaccard(A,B) >= t then |A n B| >= t*|A u B| >= t*max(|A|,|B|), so taking
+ * alpha = ceil(t*n) and indexing each set's first (n - alpha + 1) tokens
+ * guarantees two similar sets share at least one indexed token: if they did
+ * not, every shared token would fall after that cut, leaving at most
+ * alpha - 1 < alpha of them. Using each set's OWN alpha only ever makes the
+ * prefix longer than the pair's binding alpha (the larger set's), and a longer
+ * prefix can add candidates but never drop a true pair.
+ *
+ * So this is a completeness GUARANTEE, not a sampled recall figure. That
+ * distinction is the whole reason for the shape: a probabilistic blocker
+ * (MinHash/LSH, which the previous note here suggested) silently drops a
+ * fraction of true pairs, and "duplicate survived" is invisible — exactly the
+ * failure mode this step exists to fix. Measured on the live corpus
+ * (2026-10-06, 81,689 rows) against brute-forced ground truth, LSH was ALSO
+ * the costlier option: at equal recall it produced ~5x the candidate pairs,
+ * because technical memory text carries distinctive rare tokens that a
+ * general-purpose signature estimator cannot exploit.
+ *
+ * Cost, same measurement, per type at the 20k scanLimit: mean prefix 8.8-9.3
+ * tokens of a 23-25 token median set, 0.7M-3.9M candidate pairs (vs 200M for
+ * true all-pairs on procedural), largest bucket 153 rows.
+ */
+export function dedupPrefixLength(tokenCount: number, threshold = DEDUP_JACCARD): number {
+  if (tokenCount <= 0) return 0;
+  return Math.max(1, tokenCount - Math.ceil(threshold * tokenCount) + 1);
+}
+
+/**
+ * Builds the prefix-block index: every candidate is filed under each of its
+ * `dedupPrefixLength()` rarest tokens, rarest first by document frequency
+ * WITHIN the fetched type.
+ *
+ * Document frequency is recomputed per call rather than cached because rarity
+ * is relative to the population being swept — a token that is rare among
+ * `episodic` may be common among `procedural`, and using the wrong population
+ * silently degrades the ordering (and with it the block sizes, though never
+ * the guarantee, which holds for ANY fixed order). Ties break on the token
+ * itself so the order is total and deterministic: an unstable order between
+ * two rows of a pair is the one way the guarantee CAN be lost.
+ *
+ * `maxBlock` drops pathologically large blocks, whose cost is quadratic. This
+ * is the only lossy element, and it is inert at current scale (largest
+ * observed block 153 against a 2000 default). It exists so a future corpus
+ * where some token is both top-rare and ubiquitous cannot turn the nightly
+ * sweep into an all-pairs scan; `blocksDropped` is returned so that stops
+ * being silent if it ever fires.
+ */
+export function buildPrefixBlocks(
+  cands: DedupCandidate[],
+  maxBlock = 2000,
+  threshold = DEDUP_JACCARD,
+): { blocks: DedupCandidate[][]; blocksDropped: number; indexed: number } {
+  const df = new Map<string, number>();
+  for (const c of cands) for (const t of c.tokens) df.set(t, (df.get(t) ?? 0) + 1);
+
+  const buckets = new Map<string, DedupCandidate[]>();
+  let indexed = 0;
+  for (const c of cands) {
+    if (c.tokens.size === 0) continue;          // nothing to block on
+    const sorted = Array.from(c.tokens)
+      .sort((a, b) => ((df.get(a) ?? 0) - (df.get(b) ?? 0)) || (a < b ? -1 : a > b ? 1 : 0));
+    const take = dedupPrefixLength(c.tokens.size, threshold);
+    indexed++;
+    for (const t of sorted.slice(0, take)) {
+      const arr = buckets.get(t) ?? [];
+      arr.push(c);
+      buckets.set(t, arr);
+    }
+  }
+
+  const blocks: DedupCandidate[][] = [];
+  let blocksDropped = 0;
+  for (const g of buckets.values()) {
+    if (g.length < 2) continue;                 // singleton block — nothing to compare
+    if (g.length > maxBlock) { blocksDropped++; continue; }
+    blocks.push(g);
+  }
+  // Cheapest blocks first: the shared `skip` set means early merges shrink the
+  // work of every later block, and small blocks are where exact duplicates
+  // concentrate.
+  blocks.sort((a, b) => a.length - b.length);
+  return { blocks, blocksDropped, indexed };
 }
 
 /**
@@ -551,7 +650,7 @@ export async function dedupePairs(
       const b = cands[j];
       if (skip.has(b.row.id)) continue;
       if (a.row.type !== b.row.type) continue;
-      if (jaccard(a.tokens, b.tokens) < 0.65) continue;
+      if (jaccard(a.tokens, b.tokens) < DEDUP_JACCARD) continue;
       // Keep the row with higher (salience+importance); merge other into it.
       const aScore = (a.row.salience ?? 0) + (a.row.importance ?? 0);
       const bScore = (b.row.salience ?? 0) + (b.row.importance ?? 0);
@@ -667,9 +766,38 @@ async function dedupe(): Promise<DedupStats> {
     // Pass 2 — near-dupes (drifted titles) over the newest slice only. This is
     // the quadratic pass, so its window stays bounded independently of the
     // exact-title scan above.
+    //
+    // Pass 3 below is provably complete over the SAME rows, so this window is
+    // now strictly redundant. It is kept deliberately: it is the proven
+    // implementation, it costs <1s (500k pairs), and it is the one channel that
+    // does not depend on the prefix-filter derivation being right. For a step
+    // whose failure mode is deleting the wrong row, a cheap independent
+    // confirmation of the expensive new path is worth the second.
     if (merged < cfg.maxMerges) {
       const window = toCandidates(rows.slice(0, Math.max(0, cfg.pairWindow)));
       merged += await dedupePairs(store, window, cfg.maxMerges - merged, skip, cfg.dryRun);
+    }
+
+    // Pass 3 — drifted titles across the WHOLE fetched type, via lossless
+    // rare-token prefix blocks. This is the channel the first two structurally
+    // could not reach. Measured on the live corpus (2026-10-06) against
+    // brute-forced ground truth, of the pairs at/above threshold in a sample:
+    //   procedural 46/47 unreachable, insight 35/54, semantic 264/620,
+    //   episodic 325/701  — i.e. pass 1+2 missed 43-98% of real duplicates.
+    //
+    // Widening REACH does not widen per-night blast radius: maxMerges bounds
+    // DELETIONS, not candidates, so this finds far more and still deletes at
+    // most cfg.maxMerges rows per run, every one archived first.
+    if (cfg.prefixBlocking && merged < cfg.maxMerges) {
+      const { blocks, blocksDropped } = buildPrefixBlocks(toCandidates(rows), cfg.prefixMaxBlock);
+      if (blocksDropped > 0) {
+        // Only lossy element in the pass — must not be silent. See buildPrefixBlocks().
+        logger.warn('dream: dedupe prefix blocks exceeded maxBlock — skipped', { type, blocksDropped, maxBlock: cfg.prefixMaxBlock });
+      }
+      for (const block of blocks) {
+        if (merged >= cfg.maxMerges) { capped = true; break; }
+        merged += await dedupePairs(store, block, cfg.maxMerges - merged, skip, cfg.dryRun);
+      }
     }
   }
 

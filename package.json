@@ -37,6 +37,7 @@
     "test:discord-pacing": "tsx --test src/integrations/discord-stream-pacing.test.ts src/integrations/discord-activity-log.test.ts",
     "test:mem-decay": "tsx --test src/memory/memory-decay.test.ts",
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
+    "test:dream-prefix-blocking": "tsx --test src/memory/dream-prefix-blocking.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",
     "test:docs-accuracy": "tsx --test src/dashboard/docs-accuracy.test.ts",
     "docs:freshness": "tsx scripts/docs-freshness.ts",

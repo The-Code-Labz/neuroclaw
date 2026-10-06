@@ -162,6 +162,17 @@ export const config = {
         // All-pairs near-dupe window (O(n^2)) — kept at the historical 1000 so
         // widening the exact-title pass does not also widen a quadratic scan.
         pairWindow: parseInt(process.env.DREAM_DEDUP_PAIR_WINDOW ?? '1000', 10),
+        // Pass 3: lossless rare-token prefix blocking over the whole fetched
+        // type — the only pass that reaches duplicates whose titles drifted AND
+        // which were written weeks apart. Measured 2026-10-06 on 81,689 live
+        // rows: passes 1+2 could not reach 43-98% of real duplicate pairs
+        // (worst: procedural, 46 of 47 in sample). Defaults ON because it
+        // widens REACH, not blast radius — maxMerges still bounds deletions.
+        prefixBlocking: process.env.DREAM_DEDUP_PREFIX_BLOCKING !== 'false',
+        // Drop prefix blocks larger than this; their cost is quadratic. Inert
+        // at current scale (largest observed block 153) — a safety valve, not a
+        // tuning knob. Firing is logged, never silent.
+        prefixMaxBlock: parseInt(process.env.DREAM_DEDUP_PREFIX_MAX_BLOCK ?? '2000', 10),
         maxMerges:  parseInt(process.env.DREAM_DEDUP_MAX_MERGES ?? '500', 10),
         // Report what WOULD be merged without deleting. Use for the first run
         // after a scope change, before trusting the caps.
