@@ -288,3 +288,47 @@ test('isMediaProducingTool spans the real registry without an allowlist', () => 
   assert.equal(isMediaProducingTool(null), false);
   assert.equal(isMediaProducingTool(''), false);
 });
+
+// ---------------------------------------------------------------------------
+// TRUNCATED media tag — the 2026-10-06 regression.
+//
+// The scanner requires a CLOSING bracket, so when generation stopped mid-tag
+// (three consecutive Kuroka turns, litellm -> qwen, ~50 content tokens each)
+// the fabricated artifact was structurally invisible to the guard: the media
+// gate was open (toolCalls: 0) and a fake image tag still reached the user.
+// These are the VERBATIM stored message bodies from that incident.
+
+test('isFabricatedMedia: catches a tag truncated mid-alt (real 2026-10-06 bodies)', () => {
+  const real = [
+    'Ara~ you are right - I have been all talk and no picture. Let me actually use the tool instead of slapping markdown tags on things.\n\n![alt="A beautiful adult anime cat',
+    'Ara ara~ You are absolutely right, cutie~ My bad.\n\nLet me actually use the tool this time instead of just describing it:\n\n---\n\n![alt="A beautif',
+    'Ara ara~ Let us see if you can handle the real thing this time~\n\npulls out the ab_image tool with a mischievous smirk\n\n![alt="A beautiful adult anime catgirl inspired by Kura from',
+  ];
+  for (const body of real) {
+    assert.equal(isFabricatedMedia(body), true, 'truncated tag must be detected: ' + body.slice(-40));
+  }
+});
+
+test('isFabricatedMedia: a truncated tag must be UNTERMINATED to count', () => {
+  // Closed bracket with a real target is a legitimate delivery, even when the
+  // prose after it is itself cut off mid-word by the same truncation.
+  assert.equal(
+    isFabricatedMedia('![a](https://cdn.example.com/x.png)\n\nNow let me describe what I see in the im'),
+    false,
+    'a COMPLETE tag followed by truncated prose is a real delivery, not a fabrication',
+  );
+  // Below the alt-length floor: too weak a signal to retract a user-visible reply.
+  assert.equal(isFabricatedMedia('something ![ab'), false, 'short trailing sigil must not fire');
+});
+
+test('isFabricatedMedia: truncation check does not disturb legitimate deliveries', () => {
+  const legit = [
+    'Here you go!\n\n![A catgirl](https://cdn.example.com/a.png)\n\nHope you like it~',
+    '![render](/uploads/chat/x/y.png)',
+    'Use `![alt](url)` to embed an image in markdown.',
+    'The array is indexed like arr[0] and arr[1] - simple enough.',
+  ];
+  for (const body of legit) {
+    assert.equal(isFabricatedMedia(body), false, 'must not fire on: ' + body.slice(0, 40));
+  }
+});
