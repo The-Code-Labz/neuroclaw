@@ -2232,7 +2232,7 @@ export async function orchestrateMultiAgent(
         suppressUserMessage,
       );
       onBeforeEndRun?.();
-      endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });
+      endRun(runId, { status: 'done', is_multi_agent: false, final_output: finalText });
       return sessionId;
     }
 
@@ -2272,7 +2272,7 @@ export async function orchestrateMultiAgent(
           suppressUserMessage,
         );
         onBeforeEndRun?.();
-        endRun(runId, { status: 'done', is_multi_agent: false, step_count: 1, final_output: finalText });
+        endRun(runId, { status: 'done', is_multi_agent: false, final_output: finalText });
         return sessionId;
       }
     }

@@ -4705,7 +4705,36 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
 
   if (patch.final_output        !== undefined) { sets.push('final_output = ?');        params.push(patch.final_output); }
   if (patch.is_multi_agent      !== undefined) { sets.push('is_multi_agent = ?');      params.push(patch.is_multi_agent ? 1 : 0); }
-  if (patch.step_count          !== undefined) { sets.push('step_count = ?');          params.push(patch.step_count); }
+  if (patch.step_count          !== undefined) {
+    // Explicit value wins verbatim — e.g. alfred.ts's decomposition path passes
+    // decomp.steps.length, which counts SUB-AGENT LEGS, not tool calls. Do not
+    // let the derivation below "unify" that with a traced-step count; the two
+    // numbers mean different things and callers that pass one are asserting it
+    // on purpose.
+    sets.push('step_count = ?');
+    params.push(patch.step_count);
+  } else {
+    // Derive from run_steps when the caller omits it. Most callers (notably
+    // the entire openai-agents-backbone path) never pass step_count at all, so
+    // without this the column just reads its DEFAULT 0 forever — covered by an
+    // index on (run_id, seq) so the COUNT is cheap. A SET to the counted value,
+    // never an increment, so a second endRun() call on the same run (the
+    // dropped -> done recovery path) re-derives rather than double-counts.
+    //
+    // Meaning note: this counts rows in run_steps, i.e. "traced steps" per
+    // Traces Phase A — it excludes Composio calls and exec-agent native
+    // built-ins that never get a run_steps row. Not a complete tool-call count.
+    try {
+      const { count } = getDb()
+        .prepare('SELECT COUNT(*) AS count FROM run_steps WHERE run_id = ?')
+        .get(runId) as { count: number };
+      sets.push('step_count = ?');
+      params.push(count);
+    } catch {
+      // Step-count bookkeeping must never crash the chat path (bumpRunTokens
+      // convention) — leave the column untouched for this UPDATE if it throws.
+    }
+  }
   if (patch.total_input_tokens  !== undefined) { sets.push('total_input_tokens = ?');  params.push(patch.total_input_tokens); }
   if (patch.total_output_tokens !== undefined) { sets.push('total_output_tokens = ?'); params.push(patch.total_output_tokens); }
 
