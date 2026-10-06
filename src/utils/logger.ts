@@ -1,6 +1,8 @@
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
+import { noteBytesWritten } from './log-rotation';
+import { readLastLines } from './tail-lines';
 
 type LogLevel = 'info' | 'warn' | 'error' | 'debug';
 
@@ -157,7 +159,14 @@ function log(level: LogLevel, message: string, data?: unknown): void {
 
   ensureLogDir();
   if (logDirReady) {
-    try { fs.appendFileSync(LOG_FILE, plain + '\n'); } catch { /* non-fatal */ }
+    const line = plain + '\n';
+    try {
+      fs.appendFileSync(LOG_FILE, line);
+      // Size accounting + rotation. No-ops entirely unless the dashboard boot
+      // armed this path, which keeps short-lived processes (CLI, scripts, stdio
+      // MCP servers) from rotating and then exiting mid-compression.
+      noteBytesWritten(LOG_FILE, Buffer.byteLength(line));
+    } catch { /* non-fatal */ }
   }
 
   const parsedLine: ParsedLogLine = {
@@ -196,63 +205,10 @@ function log(level: LogLevel, message: string, data?: unknown): void {
   if (level === 'debug') tryLogToDebug(message, data);
 }
 
-/**
- * Read the last N lines from a file efficiently by reading from the end.
- * Avoids loading multi-GB log files into memory.
- */
-function readLastLines(filePath: string, n: number): string[] {
-  const result: string[] = [];
-  const chunkSize = 8192; // 8KB chunks
-  let buffer = '';
-  let pos: number;
-
-  try {
-    const stats = fs.statSync(filePath);
-    if (!stats.isFile()) return [];
-    pos = stats.size;
-  } catch {
-    return [];
-  }
-
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    while (result.length < n && pos > 0) {
-      const readSize = Math.min(chunkSize, pos);
-      pos -= readSize;
-
-      const chunk = Buffer.alloc(readSize);
-      fs.readSync(fd, chunk, 0, readSize, pos);
-      buffer = chunk.toString('utf8') + buffer;
-
-      // Extract lines from buffer
-      const lines = buffer.split('\n');
-      // The first element may be a partial line (if we started mid-line)
-      // unless we're at the very start of the file
-      const isStartOfFile = pos === 0;
-
-      // Start from the end, collect complete lines
-      for (let i = lines.length - 1; i >= 0; i--) {
-        if (result.length >= n) break;
-        const line = lines[i];
-        if (i === 0 && !isStartOfFile) {
-          // This is a partial line — keep it in buffer for next iteration
-          buffer = line;
-          break;
-        }
-        if (line) result.unshift(line);
-      }
-
-      if (!isStartOfFile && result.length < n) {
-        // Reset buffer to any partial line we kept
-        buffer = buffer || '';
-      }
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-
-  return result;
-}
+// Backward tail-reads live in utils/tail-lines.ts. This file used to carry its
+// own copy; broker/audit.ts needed the same capability for archive-aware audit
+// queries, and two implementations of a chunk-stitching reader is exactly how
+// they drift apart.
 
 export function readRecentLogLines(n: number): ParsedLogLine[] {
   // Prefer in-memory ring buffer for instant reads

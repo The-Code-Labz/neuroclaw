@@ -10,7 +10,10 @@
  */
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { logger } from '../utils/logger';
+import { listArchives, noteBytesWritten } from '../utils/log-rotation';
+import { tailLinesBackward } from '../utils/tail-lines';
 import type { BrokerAuditRow } from './types';
 
 const AUDIT_DIR = path.resolve(process.cwd(), 'logs');
@@ -35,7 +38,9 @@ export function auditLog(row: Omit<BrokerAuditRow, 'ts'>): void {
 
   try {
     ensureDir();
-    fs.appendFileSync(AUDIT_PATH, JSON.stringify(full) + '\n');
+    const line = JSON.stringify(full) + '\n';
+    fs.appendFileSync(AUDIT_PATH, line);
+    noteBytesWritten(AUDIT_PATH, Buffer.byteLength(line));
   } catch (err) {
     logger.error('broker-audit: write failed', { err: (err as Error).message, event: full.event });
   }
@@ -54,26 +59,55 @@ export function queryAudit(opts: {
 } = {}): BrokerAuditRow[] {
   const limit = Math.max(1, Math.min(opts.limit ?? 100, 2000));
 
-  let lines: string[] = [];
+  const out: BrokerAuditRow[] = [];
   try {
-    if (fs.existsSync(AUDIT_PATH)) {
-      lines = fs.readFileSync(AUDIT_PATH, 'utf8').split('\n').filter(Boolean);
+    for (const line of auditLinesNewestFirst()) {
+      if (out.length >= limit) break;
+      let row: BrokerAuditRow;
+      try { row = JSON.parse(line) as BrokerAuditRow; } catch { continue; }
+      if (opts.agent && row.agent !== opts.agent) continue;
+      if (opts.event && row.event !== opts.event) continue;
+      if (opts.since && row.ts < opts.since) continue;
+      out.push(row);
     }
   } catch (err) {
     logger.warn('broker-audit: read failed', { err: (err as Error).message });
-    return [];
-  }
-
-  const out: BrokerAuditRow[] = [];
-  for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
-    let row: BrokerAuditRow;
-    try { row = JSON.parse(lines[i]) as BrokerAuditRow; } catch { continue; }
-    if (opts.agent && row.agent !== opts.agent) continue;
-    if (opts.event && row.event !== opts.event) continue;
-    if (opts.since && row.ts < opts.since) continue;
-    out.push(row);
+    return out;
   }
   return out;
+}
+
+/**
+ * Every audit line, newest first, spanning the active file AND rotated archives.
+ *
+ * WHY IT MUST SPAN ARCHIVES: this log is governance data, and rotating it
+ * without teaching the reader about archives would silently shrink the
+ * queryable window to whatever happened since the last rotation — a clean
+ * HTTP 200 with quietly incomplete history, which is the worst possible
+ * failure mode for an audit trail.
+ *
+ * Archives are only touched once the active file has been exhausted without
+ * satisfying the caller's limit, so the common query costs one bounded
+ * backward read. Archive membership comes from log-rotation.listArchives() so
+ * the reader and the pruner cannot disagree about what an archive is.
+ */
+function* auditLinesNewestFirst(): Generator<string> {
+  yield* tailLinesBackward(AUDIT_PATH);
+
+  for (const archive of listArchives(AUDIT_PATH)) {
+    let text: string;
+    try {
+      text = archive.endsWith('.gz')
+        ? zlib.gunzipSync(fs.readFileSync(archive)).toString('utf8')
+        : fs.readFileSync(archive, 'utf8');
+    } catch {
+      continue; // a torn or unreadable archive must not fail the whole query
+    }
+    const lines = text.split('\n');
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i]) yield lines[i];
+    }
+  }
 }
 
 export function getAuditPath(): string { return AUDIT_PATH; }

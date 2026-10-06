@@ -43,6 +43,8 @@
     "docs:freshness": "tsx scripts/docs-freshness.ts",
     "test:avatar-thumbs": "tsx --test src/dashboard/avatar-thumbs.test.ts",
     "test:neurolab": "tsx --test src/dashboard/neurolab-activity.test.ts",
+    "test:log-rotation": "tsx --test src/utils/log-rotation.test.ts",
+    "test:audit-archives": "tsx --test src/broker/audit-archives.test.ts",
     "test:neurolab-feed": "tsx --test src/dashboard/neurolab-feed.test.ts",
     "test:neurolab-lanes": "tsx --test src/dashboard/neurolab-lanes.test.ts",
     "test:neurolab-steps": "tsx --test src/dashboard/neurolab-steps.test.ts",

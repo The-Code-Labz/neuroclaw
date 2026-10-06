@@ -10,6 +10,8 @@ import type { HttpBindings } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { config } from '../config';
 import { logger } from '../utils/logger';
+import { armLogRotation, APP_LOG_POLICY, AUDIT_LOG_POLICY } from '../utils/log-rotation';
+import { getAuditPath } from '../broker/audit';
 import { logAnalytics, recoverOrphanAgentTasks, recoverStuckDoingTasks } from '../db';
 import { registerApiRoutes } from './routes';
 import { tokenMatches } from './auth';
@@ -813,6 +815,12 @@ const httpServer = serve({ fetch: app.fetch, port: config.dashboard.port, hostna
   scheduleRestartRunReconcile(); // one-shot: reap runs the PREVIOUS process left mid-flight.
                                  // Deliberately only here — this used to run inside getDb(),
                                  // so any process opening the DB killed the live dashboard's runs.
+  armLogRotation(logger.logFilePath(), APP_LOG_POLICY);
+  armLogRotation(getAuditPath(),       AUDIT_LOG_POLICY);
+  // Deliberately only armed here, for the same reason as the reconcile above:
+  // every process that imports the logger would otherwise rotate, and a
+  // short-lived CLI would kick off a multi-hundred-MB gzip and then exit
+  // mid-stream. Rotation belongs to the long-lived process that owns the file.
   startLogAnalyzer();
   startTaskHealthMonitor();
   startStephanieScheduler();
