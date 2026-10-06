@@ -54,9 +54,54 @@ function resolveCliBinary(): string | undefined {
 }
 
 export interface ClaudeCliUsage {
+  /** Anthropic semantics: UNCACHED prompt tokens only (NOT the total prompt). */
   input_tokens?:  number;
   output_tokens?: number;
+  /**
+   * Prompt tokens served from Anthropic's prompt cache (discounted). This is
+   * the "hit" figure — NOT total input. Callers that log to model_spend
+   * (OpenAI-shaped: input_tokens = total prompt, cached_input_tokens = subset
+   * of it) must add this into input_tokens themselves; see the onUsage
+   * consumers in alfred.ts.
+   */
+  cached_input_tokens?: number;
+  /**
+   * Prompt tokens newly WRITTEN into Anthropic's cache this call (billed at a
+   * premium, not a discount). Part of total prompt tokens but NOT a cache hit
+   * — do not fold into cached_input_tokens.
+   */
+  cache_creation_input_tokens?: number;
   total_cost_usd?: number;
+}
+
+/**
+ * Convert a raw Anthropic ClaudeCliUsage into the model_spend convention
+ * already used by every other provider (openai-client.ts, codex-cli.ts):
+ * input_tokens = TOTAL prompt tokens, cached_input_tokens = the subset of
+ * input_tokens that was a cache HIT.
+ *
+ * Anthropic's input_tokens is disjoint (uncached-only), so the total must be
+ * reconstructed as input + cache_read + cache_creation. cache_creation is
+ * folded into the total but deliberately excluded from cached_input_tokens —
+ * it is a premium-billed cache WRITE, not a discounted hit, and conflating
+ * the two would inflate the reported cache-hit rate.
+ *
+ * Missing fields record 0, never null/NaN/throw — model_spend columns are
+ * NOT NULL and a missing cache field must not break the whole metered row.
+ */
+export function claudeCliUsageToSpend(u: ClaudeCliUsage): {
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+} {
+  const uncached = u.input_tokens ?? 0;
+  const cacheRead = u.cached_input_tokens ?? 0;
+  const cacheCreate = u.cache_creation_input_tokens ?? 0;
+  return {
+    input_tokens:        uncached + cacheRead + cacheCreate,
+    output_tokens:       u.output_tokens ?? 0,
+    cached_input_tokens: cacheRead,
+  };
 }
 
 export interface ClaudeCliOptions {
@@ -690,6 +735,12 @@ async function* runQuery(opts: ClaudeCliOptions, attempt = 0): AsyncGenerator<st
           opts.onUsage({
             input_tokens:   m.usage?.input_tokens,
             output_tokens:  m.usage?.output_tokens,
+            // Previously discarded here — the Agent SDK's m.usage carries these
+            // alongside input_tokens, but only input/output/cost were forwarded,
+            // so every claude-cli call reported 0% cache hits regardless of
+            // actual cache behavior. See ClaudeCliUsage for field semantics.
+            cached_input_tokens:         m.usage?.cache_read_input_tokens,
+            cache_creation_input_tokens: m.usage?.cache_creation_input_tokens,
             total_cost_usd: m.total_cost_usd,
           });
         }

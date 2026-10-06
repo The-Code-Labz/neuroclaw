@@ -20,6 +20,7 @@ import {
   streamClaudeCliChat,
   ClaudeCliRateLimitError,
   ClaudeCliAuthError,
+  claudeCliUsageToSpend,
 } from '../providers/claude-cli';
 import {
   streamOpencodeCliChat,
@@ -1043,6 +1044,7 @@ async function chatStreamClaudeCli(
   let textAccum = '';
   let realInputTokens:  number | null = null;
   let realOutputTokens: number | null = null;
+  let realCachedTokens: number | null = null;
 
   if (agentRecord?.provider === 'claude-interactive') {
     // Interactive tmux REPL path (normal-pool billing). This is a FULL claude
@@ -1103,7 +1105,11 @@ async function chatStreamClaudeCli(
         cwd:          config.workspace.enabled ? resolveWorkspace(sessionId ?? null, agentId ?? null) : undefined,
         maxTurns:     null,   // unlimited — null/undefined both mean no cap
         onUsage:      (u) => {
-          if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
+          if (typeof u.input_tokens  === 'number') {
+            const spend = claudeCliUsageToSpend(u);
+            realInputTokens  = spend.input_tokens;
+            realCachedTokens = spend.cached_input_tokens;
+          }
           if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
         },
       })) {
@@ -1219,6 +1225,10 @@ async function chatStreamClaudeCli(
     model_id:      model,
     input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
     output_tokens: realOutputTokens ?? estimateTokens(textAccum),
+    // realCachedTokens is only populated on the genuine claude-cli lane (realInputTokens
+    // already folds cache_read + cache_creation into the total above — see
+    // claudeCliUsageToSpend). Gateway-routed turns never set it, so this is 0 there.
+    cached_input_tokens: realCachedTokens ?? 0,
     agent_id:      agentId ?? null,
     session_id:    sessionId,
   });
@@ -2001,12 +2011,17 @@ async function chatStreamPlainAnthropic(
       onUsage: u => {
         // ClaudeCliUsage fields are optional — guard before logging or we write NULL/0.
         if (u.input_tokens != null && u.output_tokens != null) {
+          // claudeCliUsageToSpend reconstructs total prompt tokens (Anthropic's
+          // input_tokens is uncached-only) and surfaces the cache-hit subset —
+          // see claude-cli.ts. Missing cache fields resolve to 0, never NULL.
+          const spend = claudeCliUsageToSpend(u);
           logSpend({
             provider: provider ?? 'anthropic', model_id: model,
-            input_tokens: u.input_tokens, output_tokens: u.output_tokens,
+            input_tokens: spend.input_tokens, output_tokens: spend.output_tokens,
+            cached_input_tokens: spend.cached_input_tokens,
             agent_id: agentId ?? null, session_id: sessionId,
           });
-          bumpRunTokens(activeRunId, u.input_tokens, u.output_tokens);
+          bumpRunTokens(activeRunId, spend.input_tokens, spend.output_tokens);
         }
       },
     })) {
