@@ -81,18 +81,83 @@ test('sub-agent runner: enforcement is NOT gated on a single family', () => {
 test('both planes keep the SAFETY clauses that bound the guard', () => {
   // Dropping the vendor clause must not drop the clauses that make the guard
   // safe. These are what keep it off prose-only turns and bound its cost.
-  assert.match(BACKBONE_COND, /okWorkToolCalls === 0/, 'backbone must require zero successful work');
+  // The backbone's zero-success clause moved INTO the `fakedProse` predicate on
+  // 2026-10-06, when the media arm was given its own gate. Assert it where it
+  // now lives — the requirement is unchanged, only its location.
+  assert.match(
+    backbone, /const fakedProse\s*=\s*okWorkToolCalls === 0 &&/,
+    'backbone: the prose arms must still require zero successful work',
+  );
   assert.match(BACKBONE_COND, /tools\.length > 0/,      'backbone must require tools were offered');
   assert.match(SUBAGENT_COND, /forcedRetries === 0/,    'sub-agent must bound to ONE forced retry');
   assert.match(SUBAGENT_COND, /tools\.length > 0/,      'sub-agent must require tools were offered');
 });
 
 test('both planes consult all THREE fabrication detectors', () => {
-  for (const [plane, cond] of [['backbone', BACKBONE_COND], ['sub-agent', SUBAGENT_COND]] as const) {
-    assert.match(cond, /isPromissory\(/,      `${plane}: promissory arm missing`);
-    assert.match(cond, /claimedDone/,         `${plane}: completion-claim arm missing`);
-    assert.match(cond, /fakedMedia/,          `${plane}: fabricated-media arm missing`);
-  }
+  // The backbone factors its prose arms into a named `fakedProse` predicate;
+  // the sub-agent plane still inlines all three. Check each where its arms live,
+  // and pin the backbone to the full predicate so dropping EITHER prose arm
+  // fails (a bare /isPromissory\(/ would match the import line and prove nothing).
+  assert.match(
+    backbone,
+    /const fakedProse\s*=\s*okWorkToolCalls === 0 && \(isPromissory\(final\) \|\| claimedDone\)/,
+    'backbone: both prose arms must be reachable from fakedProse',
+  );
+  assert.match(BACKBONE_COND, /fakedProse/, 'backbone: prose arms not reached from the gate');
+  assert.match(BACKBONE_COND, /fakedMedia/, 'backbone: fabricated-media arm missing');
+  assert.match(SUBAGENT_COND, /isPromissory\(/, 'sub-agent: promissory arm missing');
+  assert.match(SUBAGENT_COND, /claimedDone/,    'sub-agent: completion-claim arm missing');
+  assert.match(SUBAGENT_COND, /fakedMedia/,     'sub-agent: fabricated-media arm missing');
+});
+
+test('the media arm is gated on MEDIA success, not generic work success', () => {
+  // 2026-10-06 regression guard. The media arm used to ride `okWorkToolCalls === 0`,
+  // so ONE successful unrelated call disarmed it: Kuroka (litellm → qwen) ran a
+  // clean `search_memory`, okWorkToolCalls went to 1, and she then fabricated
+  // image tags across seven consecutive Discord messages with the enforcement
+  // block never entered — `isFabricatedMedia` was computed and thrown away.
+  assert.match(
+    backbone, /const fakedMedia\s*=\s*okMediaToolCalls === 0 && isFabricatedMedia\(/,
+    'backbone: fakedMedia must be gated on okMediaToolCalls, not okWorkToolCalls',
+  );
+  assert.doesNotMatch(
+    backbone, /const fakedMedia\s*=\s*okWorkToolCalls/,
+    'backbone: fakedMedia must NOT ride the generic work-success counter',
+  );
+  // A gate on a counter nothing increments is permanently open. Assert the feed,
+  // not just the read — this repo has shipped ten correct-but-unwired features.
+  assert.match(
+    backbone, /const isMedia = isMediaProducingTool\(name\)/,
+    'backbone: tool results are never classified as media-producing',
+  );
+  assert.match(
+    backbone, /if \(isMedia\) okMediaToolCalls\+\+/,
+    'backbone: okMediaToolCalls is never incremented',
+  );
+});
+
+test('the forced-retry acceptance test is a DELTA, not an absolute', () => {
+  // Load-bearing consequence of the regate above. The media arm can now fire
+  // while okWorkToolCalls is ALREADY non-zero, so an absolute `> 0` acceptance
+  // test is true on entry and accepts the retry's output without it having done
+  // anything — laundering a second fabrication through as a real result.
+  assert.match(
+    backbone, /const okWorkAtGate = okWorkToolCalls;/,
+    'backbone: no pre-retry snapshot of the success counter',
+  );
+  assert.match(
+    backbone, /const retryNewOk = okWorkToolCalls - okWorkAtGate;/,
+    'backbone: retry acceptance must measure a delta',
+  );
+  assert.doesNotMatch(
+    backbone, /if \(okWorkToolCalls > 0\)/,
+    'backbone: the absolute acceptance test must be gone, not merely supplemented',
+  );
+  // And a retry that fabricates AGAIN must be rejected even when it did other work.
+  assert.match(
+    backbone, /const retryRefabricates = fakedMedia && isFabricatedMedia\(retryText\)/,
+    'backbone: the retry output is never re-checked for fabrication',
+  );
 });
 
 test('the completion-claim arm keeps its "a tool actually ran" clause', () => {
