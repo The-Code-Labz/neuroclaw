@@ -305,6 +305,30 @@ const MEDIA_TAG_SCAN_SRC =
  * would otherwise be read as a fabrication, and replacing a correctly delivered
  * image with a retraction is strictly worse than missing a fake one.
  */
+/**
+ * A TRUNCATED tag: the image sigil followed by at least MIN chars and NO
+ * closing bracket through end of input.
+ *
+ * MEASURED 2026-10-06 (Kuroka, litellm -> bumblebee/qwen-abliterated-longform):
+ * generation stopped mid-tag at ~50 content tokens, three turns running,
+ * leaving exactly   ![alt="A beautiful adult anime cat   with the bracket never
+ * closed. The scanner above REQUIRES a closing bracket, so a tag the model never
+ * finished was structurally invisible to it. The media gate was open
+ * (toolCalls: 0) and a fabricated artifact still reached the user three times.
+ *
+ * Anchored to end-of-input deliberately. A sigil that IS closed later in the
+ * message is the scanner's job; only an unterminated TRAILING one qualifies
+ * here. That is precisely the truncation signature, and it is not a shape any
+ * completed delivery can produce - every real emitter writes the full
+ * alt-plus-target in one piece.
+ *
+ * The negated class cannot cross a closing bracket, so this can only match when
+ * there is genuinely no closing bracket from the sigil to the end of the text.
+ */
+const TRUNCATED_MEDIA_TAG_RE = new RegExp(
+  '!\\[[^\\]]{' + FABRICATED_MEDIA_MIN_ALT_CHARS + ',}$',
+);
+
 const PLAUSIBLE_MEDIA_TARGET_RE =
   /^(?:https?:\/\/|data:|blob:|file:|attachment:|sandbox:|\/|\.\.?\/|[\w.\-/]+\.(?:png|jpe?g|gif|webp|svg|avif|bmp|mp4|webm|mov))/i;
 
@@ -338,6 +362,11 @@ export function isFabricatedMedia(text: string | null | undefined): boolean {
     const first = target.split(/\s+/)[0].replace(/^</, '');
     if (!PLAUSIBLE_MEDIA_TARGET_RE.test(first)) return true;
   }
+  // Third shape, checked LAST: it is the weakest signal of the three, so the
+  // scanner above gets first refusal on anything it can actually parse.
+  // trimEnd() because the end-anchor (no /m flag) will not match past trailing
+  // whitespace, and a truncated stream routinely ends with some.
+  if (TRUNCATED_MEDIA_TAG_RE.test(scrubbed.trimEnd())) return true;
   return false;
 }
 
