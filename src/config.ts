@@ -162,6 +162,17 @@ export const config = {
         // All-pairs near-dupe window (O(n^2)) — kept at the historical 1000 so
         // widening the exact-title pass does not also widen a quadratic scan.
         pairWindow: parseInt(process.env.DREAM_DEDUP_PAIR_WINDOW ?? '1000', 10),
+        // Pass 3: lossless rare-token prefix blocking over the whole fetched
+        // type — the only pass that reaches duplicates whose titles drifted AND
+        // which were written weeks apart. Measured 2026-10-06 on 81,689 live
+        // rows: passes 1+2 could not reach 43-98% of real duplicate pairs
+        // (worst: procedural, 46 of 47 in sample). Defaults ON because it
+        // widens REACH, not blast radius — maxMerges still bounds deletions.
+        prefixBlocking: process.env.DREAM_DEDUP_PREFIX_BLOCKING !== 'false',
+        // Drop prefix blocks larger than this; their cost is quadratic. Inert
+        // at current scale (largest observed block 153) — a safety valve, not a
+        // tuning knob. Firing is logged, never silent.
+        prefixMaxBlock: parseInt(process.env.DREAM_DEDUP_PREFIX_MAX_BLOCK ?? '2000', 10),
         maxMerges:  parseInt(process.env.DREAM_DEDUP_MAX_MERGES ?? '500', 10),
         // Report what WOULD be merged without deleting. Use for the first run
         // after a scope change, before trusting the caps.
@@ -731,11 +742,37 @@ export const config = {
       // Agents-SDK request envelope, the serialized tool schemas (large — the
       // full registry), and the assistant's own tool-call payloads.
       bodyMarginPct: parseFloat(process.env.HERMES_BODY_MARGIN_PCT ?? '0.35'),
-      // Per-tool-result ceiling. One fat result (file read, web scrape, verbose
-      // command) is enough to push the NEXT request over the cap and kill the
-      // turn right after the tool succeeded — observed live on Maria Naruse as
+      // TRANSPORT-only per-result ceiling: headroom against the proxy BODY cap
+      // above, nothing to do with any model's context window. One fat result is
+      // enough to push the NEXT request over the body cap and kill the turn
+      // right after the tool succeeded — observed live on Maria Naruse as
       // `413 ... {"toolCalls":1}`. 0 disables.
+      //
+      // The CONTEXT-window half of the same guard lives in config.toolResultCap
+      // and applies to every lane; agent/tool-result-cap.ts takes the min of
+      // the two. Do NOT lower this to protect a small model — that is what the
+      // proportional cap is for, and this value would then over-truncate Grok.
       toolResultCapBytes: parseInt(process.env.HERMES_TOOL_RESULT_CAP_BYTES ?? '120000', 10),
+    };
+  },
+  /**
+   * Universal per-tool-result ceiling, derived from the model's declared
+   * context window. See agent/tool-result-cap.ts for the full rationale.
+   */
+  get toolResultCap() {
+    return {
+      // Share of the context window one tool result may occupy. 0.25 leaves 75%
+      // for the system prompt, tool schemas, history and the model's own output
+      // even when a single result lands at maximum size. Because it is a
+      // FRACTION it is a no-op on large-window models (1M tokens ⇒ ~1 MB cap,
+      // which never fires) and only binds where the window is genuinely small.
+      // <= 0 disables the context half entirely.
+      windowPct: parseFloat(process.env.TOOL_RESULT_CAP_WINDOW_PCT ?? '0.25'),
+      // Cap applied when the model's window could NOT be resolved at all.
+      // Default 0 = no cap, which preserves today's behaviour rather than
+      // inventing a window to truncate against. Set this when running a local
+      // model that is absent from model_catalog and the static table.
+      fallbackBytes: parseInt(process.env.TOOL_RESULT_CAP_FALLBACK_BYTES ?? '0', 10),
     };
   },
   get openaiAgents() {

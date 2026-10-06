@@ -7,7 +7,7 @@ import { config } from '../config';
 import { buildOpenAiTools, dispatchOpenAiTool, sanitizeToolSchemasForGrok } from '../tools/adapters/openai';
 import { buildComposioOpenAiTools, dispatchComposioTool } from '../tools/adapters/composio';
 import type { ToolContext } from '../tools/context';
-import { capToolResultForHermes } from './hermes-guard';
+import { resolveToolResultCapBytes, capToolResult } from './tool-result-cap';
 
 /** True when this provider key is routed to the Agents-SDK backbone. */
 export function backboneEnabled(key: string): boolean {
@@ -35,8 +35,15 @@ export async function buildAgentsSdkTools(
   // dispatchers never throw, they return JSON error envelopes, so this is the
   // only place failures are visible.
   onToolResult?: (name: string, result: string) => void,
+  // Model id, for the per-result context cap. Omitted ⇒ no context cap (the
+  // transport cap, where one applies, still does). Passing it is what lets a
+  // 49k-window local model get a proportional ceiling instead of none.
+  model?: string,
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 ): Promise<any[]> {
+  // Resolved ONCE per tool-build, not per call: the (model, provider) pair is
+  // fixed for the turn, and classifyContextWindow should not run 40x per step.
+  const cap = resolveToolResultCapBytes(model, providerKey);
   const base = buildOpenAiTools(ctx);
   // Composio surfaces its lazy meta-tools (COMPOSIO_SEARCH_TOOLS,
   // COMPOSIO_MULTI_EXECUTE_TOOL, …) when the agent is opted-in; [] otherwise.
@@ -64,14 +71,14 @@ export async function buildAgentsSdkTools(
         const raw = await (t.function.name.startsWith('COMPOSIO_')
           ? dispatchComposioTool(t.function.name, argsStr, ctx)
           : dispatchOpenAiTool(t.function.name, argsStr, ctx));
-        // MID-LOOP request-size guard (hermes only). The hermes proxy hard-rejects
-        // bodies over 1 MiB, and a single fat tool result is enough to push the
-        // NEXT request over it — killing the turn right AFTER the tool succeeded.
-        // Observed live on Maria Naruse: `413 ... {"toolCalls":1}`. Cap the result
-        // with a self-describing marker so the model knows to narrow its query.
-        const result = providerKey === 'hermes'
-          ? capToolResultForHermes(t.function.name, raw)
-          : raw;
+        // MID-LOOP size guard, ALL lanes. One fat result is enough to either
+        // push the next request past a proxy's body ceiling — killing the turn
+        // right AFTER the tool succeeded, observed live on Maria Naruse as
+        // `413 ... {"toolCalls":1}` — or to eat most of a small model's context
+        // window, which loses the turn with no error at all. Previously gated
+        // on providerKey==='hermes', which left litellm/ollama/venice (the
+        // SMALLEST windows in the fleet) with no guard whatsoever.
+        const result = capToolResult(t.function.name, raw, cap);
         // Observe the UNCAPPED result: the give-up counter parses the error
         // envelope, and truncation could corrupt that JSON into a false "clean".
         try { onToolResult?.(t.function.name, raw); } catch { /* observer must never break the tool */ }
