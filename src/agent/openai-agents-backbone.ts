@@ -387,7 +387,7 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     // (same HTTP client interface). Cast through unknown to satisfy tsc.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const model = new OpenAIChatCompletionsModel(opts.client as unknown as any, opts.model);
-    let tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey, onToolResult);
+    let tools = await buildAgentsSdkTools(opts.ctx, opts.providerKey, onToolResult, opts.model);
     if (toolCap && toolCap > 0 && tools.length > toolCap) {
       // Native/meta tools are always first in buildAgentsSdkTools' output
       // ([...base, ...composio]) — truncating from the end drops the
