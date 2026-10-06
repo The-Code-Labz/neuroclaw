@@ -2,6 +2,7 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 import { noteBytesWritten } from './log-rotation';
+import { throttle, type ThrottleVerdict } from './log-throttle';
 import { readLastLines } from './tail-lines';
 
 type LogLevel = 'info' | 'warn' | 'error' | 'debug';
@@ -141,7 +142,31 @@ function tryLogToDebug(message: string, data?: unknown): void {
   }
 }
 
+/**
+ * Throttle gate: identical repeated lines collapse into a counted summary.
+ * See utils/log-throttle.ts for why the signature is level+message and excludes
+ * `data`.
+ *
+ * The summary is written through emitLine(), NOT log(), so it bypasses the
+ * throttle that produced it. Its text embeds the suppressed count, so routing
+ * it back through log() would register every summary as a brand-new signature
+ * and churn the tracking map instead of ever collapsing.
+ */
 function log(level: LogLevel, message: string, data?: unknown): void {
+  let verdict: ThrottleVerdict;
+  try {
+    verdict = throttle(level, message);
+  } catch {
+    verdict = { emit: true, summary: null }; // throttling must never drop a line
+  }
+
+  if (verdict.summary) emitLine(level, verdict.summary);
+  if (!verdict.emit) return;
+
+  emitLine(level, message, data);
+}
+
+function emitLine(level: LogLevel, message: string, data?: unknown): void {
   const t       = laTimestamp();
   const dataStr = data !== undefined ? ' ' + JSON.stringify(data) : '';
   const plain   = `[${t}] [${level.toUpperCase()}] ${message}${dataStr}`;
