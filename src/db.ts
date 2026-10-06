@@ -4647,7 +4647,54 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   // Single source of truth for the default: a caller that omits status is
   // reporting a clean finish. Derived once so the UPDATE, the error_text clear
   // and the event emit below can never disagree about what status was written.
-  const finalStatus = patch.status ?? 'done';
+  let finalStatus = patch.status ?? 'done';
+
+  // A blind success-stamp must not relabel a run that already RECORDED a failure.
+  //
+  // The companion to the error_text clear below. That clause encodes "done means
+  // the run succeeded"; this one stops a caller asserting 'done' over a run whose
+  // own loop already reported otherwise. Both are needed: without the clear, a
+  // survived drop reads as failed forever; without this, a real failure reads as
+  // delivered success.
+  //
+  // The live offender is the dashboard chat route, which calls
+  // endRun(status:'done', final_output) unconditionally after the agent call
+  // returns — it cannot see a failure, because chatStream() reports one by
+  // returning normally. That overwrote genuine failures as successes 14 times in
+  // 14 days before this guard.
+  //
+  // Scoped to a prior 'error' ONLY, deliberately:
+  //   * 'dropped' MUST still promote to 'done'. That is the legitimate recovery
+  //     (a stale-heartbeat sweep or restart reconcile wrote the row off, the run
+  //     was in fact alive and finished) and is exactly what the clear below
+  //     exists to tidy up. Blocking it would resurrect the 504-row contradiction.
+  //   * 'stopped' likewise — a user-stopped run that still completes is a
+  //     success, and /api/chat/stop's reason is not a loop-reported failure.
+  // 'error' is the only status written exclusively by endRun itself (markRunDropped
+  // writes 'dropped'; /api/chat/stop writes 'stopped'), so it is the only one that
+  // carries a first-hand verdict from the code that ran the turn.
+  //
+  // An explicit error_text opts out: a caller passing one is making a deliberate
+  // statement about this run's outcome, not blind-stamping a default.
+  let priorTerminalEmitted = false;
+  if (finalStatus === 'done' && patch.error_text === undefined) {
+    try {
+      const prior = getDb()
+        .prepare('SELECT status FROM runs WHERE id = ?')
+        .get(runId) as { status: string } | undefined;
+      if (prior?.status === 'error') {
+        finalStatus = 'error';
+        // Only endRun writes 'error', and it emits a terminal event whenever its
+        // UPDATE lands — so one already fired for this run. Suppress the second
+        // so watchers see exactly one terminal event per run. The non-status
+        // fields below (final_output, token counts, ended_at) still apply: the
+        // streamed text is a real artifact of the attempt and worth keeping.
+        priorTerminalEmitted = true;
+      }
+    } catch {
+      // Unreadable row — fall through and behave exactly as before the guard.
+    }
+  }
 
   const sets: string[] = [
     "ended_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
@@ -4688,7 +4735,10 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
     // Notify delivery subscribers once the terminal state is committed.
     // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
     // Emitted inside the try so a failed UPDATE never fires a stale event.
-    if (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped') {
+    // Skipped when the guard above downgraded this call — the earlier
+    // endRun(status:'error') already fired the one terminal event for this run.
+    if (!priorTerminalEmitted
+      && (finalStatus === 'done' || finalStatus === 'error' || finalStatus === 'stopped')) {
       try {
         runEvents.emit('run:terminal', { runId, status: finalStatus } as RunTerminalEvent);
       } catch {
@@ -4701,7 +4751,9 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
     // disconnected mid-run — without this emit, those watchers only caught up
     // via the resume endpoint's 1.5s DB poll (or showed "thinking" forever).
     try {
-      const row = getDb().prepare('SELECT session_id FROM runs WHERE id = ?').get(runId) as { session_id: string | null } | undefined;
+      const row = priorTerminalEmitted
+        ? undefined
+        : getDb().prepare('SELECT session_id FROM runs WHERE id = ?').get(runId) as { session_id: string | null } | undefined;
       if (row?.session_id) {
         if (finalStatus === 'error' || finalStatus === 'dropped') {
           agentBus.emitAgent({ type: 'error', sessionId: row.session_id, runId, message: patch.error_text ?? `run ended (${finalStatus})` });

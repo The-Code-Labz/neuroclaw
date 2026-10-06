@@ -46,7 +46,7 @@ import {
 import { config } from '../config';
 import { resolveWorkspace } from '../system/workspace';
 import {
-  saveMessage, deleteLastUserMessage, logAnalytics, createSession,
+  saveMessage, logAnalytics, createSession,
   getAgentByName, getAgentById, getAllAgents,
   getSessionById,
   startRun, endRun, bumpRunTokens,
@@ -558,14 +558,46 @@ async function chatStreamOpenAI(
           suppressUserMessage,
         });
       } else {
-        if (ownsRun) endRun(activeRunId, { status: 'error', error_text: result.error ?? 'backbone error' });
-        // H4: no assistant reply was saved. Drop the user row persisted at ~634
-        // so a restart-time rehydrate from the DB can't recreate consecutive-user
-        // state (the in-memory pop only fixes the live Map). Guard mirrors the save
-        // guard — when suppressed, no user row exists to delete. No agentId scope:
-        // the save at ~634 stores the row with agent_id=null, so the delete must
-        // be agent-agnostic to match it.
-        if (!suppressUserMessage) deleteLastUserMessage(sessionId);
+        // A failed turn must never erase what the user asked for.
+        //
+        // This branch used to delete the persisted user row and return silently,
+        // which left the session with NO record that the request was ever made:
+        // no user row, no assistant row, and not even a failed run status — the
+        // `if (ownsRun)` gate on the error write is dead code on the dominant
+        // path (the dashboard route always passes runId, so ownsRun === false),
+        // and the route's unconditional endRun(status:'done', final_output) lands
+        // immediately after this returns. The turn read as a delivered success.
+        //
+        // MEASURED on production (2026-10-05, Maria Naruse / session 57c9eb3d):
+        // two consecutive requests vanished this way. The agent then read a
+        // transcript in which they had never been made and answered the previous
+        // question instead — diagnosed from the outside as a memory fault, when
+        // the transcript had simply been edited out from under it.
+        //
+        // Record the failure AS the assistant turn instead. That holds every
+        // invariant the delete was protecting, and two it broke:
+        //   * the user's request survives, in the DB and in live history;
+        //   * history stays strictly alternating, so no provider sees consecutive
+        //     user messages — strictly stronger than the delete, which leaned on
+        //     the trailing-user pop above and therefore could not help once a
+        //     second agent's reply landed after the orphaned row in a shared
+        //     session (getSessionMessages is not agent-scoped), nor survive the
+        //     unscoped delete claiming a concurrent turn's user row;
+        //   * the NEXT turn can see that this one failed, rather than inferring
+        //     from a gap that the request was never made.
+        //
+        // Mirrors the chat-mode sibling path below, which likewise keeps the
+        // persisted user row and surfaces a visible notice rather than deleting.
+        const failReason = result.error ?? 'backbone error';
+        const notice = `⚠️ That turn failed before I could answer — ${failReason}`;
+        history.push({ role: 'assistant', content: notice });
+        saveMessage(sessionId, 'assistant', notice, agentId);
+        await onChunk(notice);
+        // Unconditional, unlike the gated write this replaces: the run row is the
+        // only durable failure signal, and gating it on ownsRun silently skipped
+        // every route-driven turn — i.e. all of them. endRun() refuses to let a
+        // later blind endRun(status:'done') relabel this as success.
+        endRun(activeRunId, { status: 'error', error_text: failReason });
       }
       // NOTE: Langfuse tracing is still not wired for the backbone path. The legacy
       // loop (which created the Langfuse trace) was retired in Phase 4.3, so trace
