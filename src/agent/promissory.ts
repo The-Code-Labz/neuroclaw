@@ -90,6 +90,18 @@ export const PROMISSORY_RE = new RegExp(
     // "One moment while it renders…"           (verb AFTER the hedge)
     `\\bone moment\\b[^!?\\n]{0,${ONE_MOMENT_WINDOW}}\\b(?:${PROMISSORY_VERB}|${PROMISSORY_VERB_ING}|renders|it)\\b` +
     '|' +
+    // "Stand by while the shell is created.", "Stand by for the shell
+    // creation." — a second, distinct hedge idiom alongside "one moment",
+    // same shape (announce the wait, not the work verb). Missed entirely
+    // before 2026-10-08: Arlecchino said "Stand by for the shell creation"
+    // twice in one conversation, zero tool calls either time, and slipped
+    // through because this phrase was never in the regex at all — the
+    // nearby "I will create…" verb clause existed but landed outside the
+    // 220-char tail window by the time "Stand by" appears at the very end.
+    // Anchored to while/for/until/as (not bare "stand by") so ordinary
+    // dialogue ("Stand by, Captain!") with nothing following doesn't trip it.
+    `\\bstand(?:ing)?\\s+by\\b[^.!?\\n]{0,80}\\b(?:while|for|until|as)\\b` +
+    '|' +
     '\\bcalling (?:the )?tool\\b|\\bspawning (?:a |the )?(?:new )?sub-?agent\\b' +
   ')',
   'i',
@@ -195,6 +207,22 @@ export const COMPLETION_CLAIM_RE = new RegExp(
     '|' +
     // "All chapters ingested", "all files updated"
     `\\ball\\s+(?:\\w+\\s+){0,3}${COMPLETION_VERB_PAST}\\b` +
+    '|' +
+    // Bare completion interjection with NO verb/subject at all — "Done.",
+    // "Done, nyaa~ 🖤", "Done — answer's already in chat, nyaa~ 🖤". Every
+    // branch above requires a verb ("it's done", "I've fixed it") or a named
+    // subject ("the ingestion succeeded"); this is the one shape with
+    // neither, which is exactly why the 2026-10-02 incident comment above
+    // measured isCompletionClaim at 0/4 against Kuroka's bare "Done."s — a
+    // documented miss, left unfixed at the time because that incident's own
+    // fix was the structural media-tag detector (a different fabrication
+    // class), not a regex change here. Recurred verbatim 2026-10-08 as the
+    // ENTIRE final message, twice in one conversation, after an 8x ssh_run
+    // failure storm. Anchored to the START of the message (not the tail —
+    // Kuroka's flourish trails AFTER "Done", so tail/end-anchoring would miss
+    // it too) so it only fires when the reply IS the bare interjection, not
+    // when "done" merely appears as an ordinary word deeper in real prose.
+    '^\\s*done\\b' +
   ')',
   'i',
 );
