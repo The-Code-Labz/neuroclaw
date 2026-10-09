@@ -1,6 +1,7 @@
 import { EventEmitter } from 'events';
 import { randomUUID } from 'crypto';
 import { getDb, getSharedCommsNotesForAgent } from '../db';
+import { redactSecretShapes } from '../utils/secret-shape-redact';
 
 export const hiveEvents = new EventEmitter();
 hiveEvents.setMaxListeners(50);
@@ -275,10 +276,11 @@ export interface ToolTraceCtx {
  * execution time and are never model-visible), but a user could paste a key into
  * a prompt-style arg — so scrub the common shapes before they hit the feed.
  */
+// Delegates to the shared pattern set (src/utils/secret-shape-redact.ts) so
+// this file and ssh-connect.ts/run-steps.ts stop maintaining two copies of
+// the same patterns (Traces Phase A1 audit, 2026-09-29).
 export function redactTracePreview(s: string): string {
-  return s
-    .replace(/\b(sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|GOCSPX-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b/g, '‹redacted›')
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._-]{16,}/gi, '$1‹redacted›');
+  return redactSecretShapes(s);
 }
 
 /**

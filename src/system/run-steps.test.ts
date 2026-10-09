@@ -174,11 +174,12 @@ test('[AC6a] secrets_* tool spans show output_preview=(withheld) unconditionally
   assert.equal(rows[0].output_preview, '(withheld)');
 });
 
-test('[AC6b — DOCUMENTED SPEC GAP, expected to fail] an opaque no-prefix secret value in tool output is scrubbed via the literal-value scrubber', async () => {
+test('[AC6b] an opaque no-prefix secret value in tool output is redacted while surrounding context survives', async () => {
   // Mirrors SHARED_SSH_UNIVERSAL_PASSWORD / a glpat- PAT: opaque, no
   // recognizable prefix. A synthetic sk-... string would pass on pattern-
-  // matching alone (exactly what the spec forbids) — this must be a value
-  // with no shape signature at all.
+  // matching alone (exactly what a vendor-prefix-only redactor would miss) —
+  // this must be a value with no shape signature at all, caught only via the
+  // key=value pattern in redactSecretShapes (src/utils/secret-shape-redact.ts).
   const realSecretValue = 'z9Qk3mLp7RtY2xWv8NcF1BhJ4Ds6UgAe';
   const runId = randomUUID();
   await mw.invokeTool({
@@ -186,19 +187,13 @@ test('[AC6b — DOCUMENTED SPEC GAP, expected to fail] an opaque no-prefix secre
     run: async () => ({ ok: true, stdout: `connecting with password=${realSecretValue}` }),
   });
   const rows = stepsForRun(runId);
-  // Two independent assertions. (a) is trivially safe under the current
-  // fail-closed interim (the secret can never leak because NOTHING leaks).
-  // (b) is what AC6 actually requires — real scrubbing preserves the
-  // surrounding non-secret context and substitutes only the secret. (b) is
-  // the one that legitimately fails today; see the doc-comment on
-  // OUTPUT_REDACTION_PENDING in run-steps.ts for why, and the report to
-  // Oracle for the options. Do NOT "fix" this by relaxing (b) — that would
-  // silently accept the spec-gap interim as the final answer.
+  // (a) the secret value itself must never be present in the stored preview.
   assert.ok(!rows[0].output_preview?.includes(realSecretValue), '(a) the secret itself must never be present');
+  // (b) real scrubbing preserves the surrounding non-secret context — this is
+  // what distinguishes actual redaction from withholding the whole output.
   assert.ok(
     rows[0].output_preview?.includes('connecting with password='),
-    '(b) EXPECTED TO FAIL on current main: real scrubbing must preserve non-secret context, not withhold the ' +
-    `whole output. Got: ${JSON.stringify(rows[0].output_preview)}`,
+    `(b) scrubbing must preserve non-secret context, not withhold the whole output. Got: ${JSON.stringify(rows[0].output_preview)}`,
   );
 });
 

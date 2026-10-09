@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import { Client, type ConnectConfig } from 'ssh2';
 import { agentStore, broker } from '../broker';
 import { RESTRICTED_SECRET_CAPABILITY } from '../broker/restrictedSecrets';
+import { redactSecretShapes } from '../utils/secret-shape-redact';
 import {
   createAgentUserMessage,
   getSshMachine, getSshMachineByName, insertSshAudit, updateSshMachine,
@@ -127,17 +128,10 @@ function classifyErr(err: unknown): SshConnectError {
 }
 
 // ── generic secret-shape scrubber (§9.2) — for output whose value we don't know
-function scrubShapes(text: string): string {
-  if (!text) return text;
-  return text
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '***PRIVATE_KEY_REDACTED***')
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '***AWS_KEY_REDACTED***')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '***JWT_REDACTED***')
-    .replace(/\bghp_[A-Za-z0-9]{30,}\b/g, '***GH_TOKEN_REDACTED***')
-    .replace(/\bGOCSPX-[A-Za-z0-9_-]{10,}\b/g, '***OAUTH_SECRET_REDACTED***')
-    .replace(/\b(?:sk|rk)-[A-Za-z0-9]{20,}\b/g, '***API_KEY_REDACTED***')
-    .replace(/((?:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*)\S+/gi, '$1***REDACTED***');
-}
+// Delegates to the shared pattern set (src/utils/secret-shape-redact.ts) so
+// this file and hive-mind.ts/run-steps.ts stop maintaining two copies of the
+// same patterns (Traces Phase A1 audit, 2026-09-29).
+const scrubShapes = redactSecretShapes;
 
 function looksBinary(sample: string): boolean {
   if (!sample) return false;
