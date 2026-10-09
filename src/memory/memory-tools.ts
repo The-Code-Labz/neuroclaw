@@ -44,12 +44,20 @@ function _buildMemoryContextBlockInner(opts: {
   if (limit <= 0 || !opts.query.trim()) return Promise.resolve('');
   // Relevance floor. cfg.preinjectMinScore was declared but had ZERO consumers
   // (grep-verified 2026-09-27) — every retrieved row was injected regardless of
-  // score. Measured the same day, this is currently a SAFETY NET rather than an
-  // active filter: real retrievals score 0.568–0.957 and an off-topic query
-  // ("dinner recipe pasta") already returns zero hits, because the D5 lexical-
-  // relevance pass upstream does the real work. It is wired anyway so the knob
-  // means what it says, and so a future scorer change cannot silently start
-  // injecting weak matches. Set MEMORY_PREINJECT_MIN_SCORE=0 to disable.
+  // score. It was wired that day and described here as a dormant SAFETY NET, on
+  // a measurement showing real retrievals at 0.568–0.957 and off-topic queries
+  // returning nothing. That description is now WRONG, and the correction is the
+  // point: a harness probe on 2026-10-08 (12 nonsense queries vs the live
+  // corpus) found gibberish scoring up to 0.557 with 32.4% of junk hits at or
+  // above the old 0.45 default, and confirmed end-to-end that this function
+  // injected unrelated memories for queries like "zqxwv kryptonite flangle".
+  // The scorer moved under the comment. This filter is LOAD-BEARING, not
+  // decorative — treat a change to it as a behaviour change.
+  //
+  // Cause: the composite is 0.6*relevance + 0.4*baseline, so a popular row's
+  // salience/importance/recency can carry an irrelevant match over the floor on
+  // its own. Default raised to 0.58; see src/config.ts for the full numbers and
+  // the structural fix. Set MEMORY_PREINJECT_MIN_SCORE=0 to disable.
   const minScore = Number.isFinite(cfg.preinjectMinScore) ? cfg.preinjectMinScore : 0;
   return retrieve({ query: opts.query, agentId: opts.agentId ?? null, limit })
     .then((result) => {

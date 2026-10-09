@@ -247,7 +247,20 @@ export const config = {
       // doesn't see custom tools) get baseline memory awareness.
       preinjectEnabled:    (process.env.MEMORY_PREINJECT_ENABLED ?? 'true').toLowerCase() !== 'false',
       preinjectMax:        parseInt(process.env.MEMORY_PREINJECT_MAX ?? '5', 10),
-      preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.45'),
+      // Composite-score floor for pre-injection. Raised 0.45 -> 0.58 on
+      // 2026-10-08 after a 12-query nonsense probe against the live corpus
+      // (Jibril, harness-measured) showed 0.45 ADMITS JUNK: gibberish queries
+      // ("zqxwv kryptonite flangle") scored up to 0.557 and 32.4% of junk hits
+      // landed >= 0.45, injecting unrelated memories into the system prompt.
+      // Mechanism: the composite is 0.6*relevance + 0.4*baseline, so the
+      // salience/importance/recency baseline of a POPULAR row can lift an
+      // irrelevant match over the floor on its own. Observed separation was
+      // junk max 0.557 vs real top-1 min 0.600, hence 0.58.
+      // This is a STOPGAP with a 0.043 margin on a small sample. The correct
+      // fix is flooring the RELEVANCE term (memory-retriever.ts:204,225) so
+      // popularity can never rescue an irrelevant row — that needs measuring
+      // before it ships. Do not lower this without re-running the junk probe.
+      preinjectMinScore:   parseFloat(process.env.MEMORY_PREINJECT_MIN_SCORE ?? '0.58'),
       // D5 — blend query relevance into the LEXICAL pass so its scores are on
       // the same scale as the vector pass before the two are merged+sorted.
       // Set false to restore the pre-D5 baseline-only lexical score.
