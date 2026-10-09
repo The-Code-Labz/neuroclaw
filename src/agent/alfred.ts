@@ -1347,6 +1347,7 @@ async function chatStreamCodexCli(
   let textAccum = '';
   let realInputTokens:  number | null = null;
   let realOutputTokens: number | null = null;
+  let realCachedTokens: number | null = null;
 
   try {
     for await (const chunk of streamCodexChat({
@@ -1360,6 +1361,7 @@ async function chatStreamCodexCli(
       onUsage: (u) => {
         if (typeof u.input_tokens  === 'number') realInputTokens  = u.input_tokens;
         if (typeof u.output_tokens === 'number') realOutputTokens = u.output_tokens;
+        if (typeof u.cached_input_tokens === 'number') realCachedTokens = u.cached_input_tokens;
       },
     })) {
       await onChunk(chunk);
@@ -1399,6 +1401,7 @@ async function chatStreamCodexCli(
     model_id:      model,
     input_tokens:  realInputTokens  ?? estimateTokens(finalSystemPrompt + userMessage),
     output_tokens: realOutputTokens ?? estimateTokens(textAccum),
+    cached_input_tokens: realCachedTokens ?? 0,
     agent_id:      agentId ?? null,
     session_id:    sessionId,
   });
