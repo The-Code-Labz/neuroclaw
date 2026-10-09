@@ -2,8 +2,7 @@ import { bgChatCompletion } from '../agent/openai-client';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { indexMemory } from '../memory/memory-service';
-import { checkMemoryWriteBudget, recordMemoryWrite } from '../memory/memory-pipeline';
-import { getMemoryStore } from '../memory/memory-store';
+import { checkMemoryWriteBudget, recordMemoryWrite, isDuplicateMemory } from '../memory/memory-pipeline';
 
 const THROTTLE_N = 5;
 const VALID_DIMENSIONS = new Set(['preference', 'domain', 'pattern', 'goal']);
@@ -99,10 +98,12 @@ export async function update(input: UserProfilerInput): Promise<void> {
         // re-derives the same stable traits every 5th turn forever — which is
         // why the corpus carries dozens of byte-identical `[domain] …` rows.
         // Exact title+type match only; semantic dedup is a separate change.
-        const dup = await (await getMemoryStore()).findDuplicateId({
-          type: 'user_model', title, agentId: input.agentId ?? null, withinHours: 7 * 24,
-        });
-        if (dup) continue;
+        //
+        // Now routed through the shared policy instead of calling the store with
+        // its own window + agent predicate. The agent predicate mattered most
+        // here: a `user_model` row describes the USER, not the agent, yet every
+        // agent that noticed the same trait stored its own copy.
+        if (await isDuplicateMemory({ type: 'user_model', title })) continue;
 
         await indexMemory({
           type:       'user_model',

@@ -9,6 +9,7 @@ import {
 } from './memory-service';
 import { initialSalience, clamp01, isKnownMemoryType } from './memory-scorer';
 import { retrieve, toAgentFacing, type AgentFacingRetrieval } from './memory-retriever';
+import { findDuplicateMemoryId } from './memory-pipeline';
 
 // ── In-memory prefetch cache for memory context blocks ───────────────────────
 // Reduces time-to-first-chunk by caching retrieval results across turns.
@@ -167,7 +168,7 @@ export interface WriteVaultNoteInput {
   vault?:      string;
 }
 
-export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ ok: boolean; memory_id?: string; vault_path?: string; error?: string }> {
+export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ ok: boolean; memory_id?: string; vault_path?: string; error?: string; deduped?: boolean }> {
   if (!input.title || !input.type || !input.summary) {
     return { ok: false, error: 'title, type, summary are required' };
   }
@@ -208,6 +209,27 @@ export async function writeVaultNoteTool(input: WriteVaultNoteInput): Promise<{ 
         input.agent_id ?? undefined,
         { requested_type: input.type, stored_type: type, source: 'direct_caller' });
     } catch { /* best-effort — never fail a write over telemetry */ }
+  }
+
+  // This writer had NO dedupe check of any kind, while being the one the system
+  // prompt tells every agent to use ("call write_vault_note with the distilled
+  // lesson"). So the automated extractor deduped and the busiest MANUAL path did
+  // not — agents re-deriving the same lesson stored it again every time, in types
+  // like `procedural` that never decay.
+  //
+  // Reporting success with the existing id is deliberate. An `ok: false` here
+  // reads as "the write was lost" and invites an immediate retry, when the memory
+  // demonstrably already exists — idempotent, not an error.
+  try {
+    const dup = await findDuplicateMemoryId({ type, title: input.title });
+    if (dup) {
+      try { logHive('memory_skipped', `agent vault note deduped: ${input.title}`, input.agent_id ?? undefined, { memory_id: dup, reason: 'duplicate', source: 'agent_tool' }); } catch { /* best-effort */ }
+      return { ok: true, memory_id: dup, deduped: true };
+    }
+  } catch (err) {
+    // Dedupe unreachable (store outage). Fall through and write: a duplicate row
+    // is strictly better than silently dropping a memory an agent asked to keep.
+    logger.debug('write_vault_note: dedupe check unavailable, writing anyway', { error: String(err) });
   }
 
   // Local index

@@ -232,9 +232,13 @@ export const supabaseStore: MemoryStore = {
 
   async findDuplicateId(opts): Promise<string | null> {
     const cutoff = new Date(Date.now() - Math.max(1, opts.withinHours) * 3600_000).toISOString();
-    let q = getSupabase().from('memory_index').select('id').eq('type', opts.type).eq('title', opts.title).gte('created_at', cutoff).limit(1);
-    q = opts.agentId == null ? q.is('agent_id', null) : q.eq('agent_id', opts.agentId);
-    const { data, error } = await q;
+    // Previously also partitioned by agent via `.is('agent_id', null)` for NULL-agent
+    // writes and `.eq()` otherwise — a hard split, not a COALESCE, so a NULL-agent
+    // write could never match an agent-owned row or vice versa. 271 live
+    // cross-partition duplicate groups traced to exactly that predicate.
+    const { data, error } = await getSupabase().from('memory_index')
+      .select('id').eq('type', opts.type).eq('title', opts.title)
+      .gte('created_at', cutoff).limit(1);
     if (error) { logger.warn('mem: findDuplicateId failed', { err: error.message }); return null; }
     return (data && data[0]?.id) ? (data[0].id as string) : null;
   },

@@ -11,6 +11,7 @@ import {
   type ExtractInput, type ExtractedMemory,
 } from './memory-extractor';
 import { initialSalience } from './memory-scorer';
+import { withTitleLock } from './title-lock';
 
 // Orchestrates: extractor → dedupe → memory index (+ graph).
 //
@@ -19,17 +20,28 @@ import { initialSalience } from './memory-scorer';
 // enqueues — the "never throws into the chat path" guarantee is held by that
 // enqueue boundary, not by swallowing faults here.
 
-// ── Dedupe (same title + type + agent within last 7 days) ────────────────────
+// ── Dedupe (same title + type within the window, any agent) ──────────────────
+// Single source of truth for the dedupe policy. Every writer routes through here
+// — the extractor path, the DLQ replay, the session archiver, the user profiler
+// and the agent-facing write_vault_note tool — so the window and the match keys
+// cannot drift between them. The agent predicate was removed; see
+// findDuplicateId in memory-store.ts for why reads being global makes that safe.
+export const DEDUPE_WINDOW_HOURS = 7 * 24;
 
-export async function isDuplicateMemory(memory: ExtractedMemory, agentId: string | null | undefined): Promise<boolean> {
-  const dup = await (await getMemoryStore()).findDuplicateId({
-    type:      memory.type,
-    title:     memory.title,
-    agentId:   agentId ?? null,
-    withinHours: 7 * 24,
+/** Id of an existing same-type+title memory inside the window, else null. */
+export async function findDuplicateMemoryId(memory: { type: string; title: string }): Promise<string | null> {
+  return (await getMemoryStore()).findDuplicateId({
+    type:  memory.type,
+    title: memory.title,
+    withinHours: DEDUPE_WINDOW_HOURS,
   });
-  return !!dup;
 }
+
+export async function isDuplicateMemory(memory: { type: string; title: string }): Promise<boolean> {
+  return !!(await findDuplicateMemoryId(memory));
+}
+
+// Dedupe+insert is serialised per title key — see title-lock.ts for why.
 
 // ── Write-rate caps ──────────────────────────────────────────────────────────
 // config.memory.perSessionMax / perHourMax were declared but had ZERO consumers
@@ -168,14 +180,19 @@ export async function ingestExchange(input: IngestExchange): Promise<IngestResul
     try { logHive('memory_skipped', `memory-pipeline: extractor skipped (${input.source})`, input.agent_id ?? undefined, { source: input.source }); } catch { /* best-effort */ }
     return { ok: false, reason: 'not_memorable' };
   }
-  if (await isDuplicateMemory(extracted, input.agent_id)) {
-    try { logHive('memory_skipped', `memory-pipeline: duplicate within 7d: ${extracted.title}`, input.agent_id ?? undefined, { reason: 'duplicate', title: extracted.title }); } catch { /* best-effort */ }
-    return { ok: false, reason: 'duplicate' };
-  }
-
   let row: MemoryIndexRow;
   try {
-    row = await persistExtractedMemory(extracted, input);
+    // Dedupe and insert share one lock so a concurrent writer with the same
+    // title cannot slip between them. null = the check found an existing row.
+    const persisted = await withTitleLock(`${extracted.type}|${extracted.title}`, async () => {
+      if (await isDuplicateMemory(extracted)) return null;
+      return persistExtractedMemory(extracted, input);
+    });
+    if (!persisted) {
+      try { logHive('memory_skipped', `memory-pipeline: duplicate within 7d: ${extracted.title}`, input.agent_id ?? undefined, { reason: 'duplicate', title: extracted.title }); } catch { /* best-effort */ }
+      return { ok: false, reason: 'duplicate' };
+    }
+    row = persisted;
   } catch (err) {
     // The store write failed — almost always the backend being unreachable
     // (Supabase down / network drop), not bad data. The expensive half (LLM
@@ -318,7 +335,7 @@ export async function retryMemoryWrite(
   firstFailedAt: string,
 ): Promise<IngestResult> {
   try {
-    if (await isDuplicateMemory(extracted, ctx.agent_id)) {
+    if (await isDuplicateMemory(extracted)) {
       logger.info('memory-pipeline: DLQ replay skipped (already present)', { title: extracted.title });
       return { ok: false, reason: 'duplicate' };
     }

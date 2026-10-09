@@ -37,7 +37,14 @@ export interface MemoryStore {
   matchByVector(queryVector: number[], limit: number): Promise<Array<MemoryIndexRow & { similarity: number }>>; // vector recall (raw cosine ≥0.30)
 
   // ── dashboard / dedup helpers (replace raw memory_index SQL elsewhere) ──────
-  findDuplicateId(opts: { type: string; title: string; agentId: string | null; withinHours: number }): Promise<string | null>;
+  // No agent predicate, deliberately. Reads are NOT agent-scoped: memory-retriever
+  // gives same-agent rows a soft AGENT_AFFINITY_BOOST and explicitly refuses a hard
+  // agent filter, so every agent can already retrieve every row. Partitioning dedup
+  // by agent therefore bought no isolation and cost real duplication — N agents each
+  // kept their own copy of one shared fact (45 live copies of `[domain] software
+  // development` across 10 agents). Matching on type+title alone is correct BECAUSE
+  // reads are global: suppressing a second copy loses nothing but the affinity boost.
+  findDuplicateId(opts: { type: string; title: string; withinHours: number }): Promise<string | null>;
   getStats(): Promise<MemoryStats>;
   countByType(): Promise<Array<{ type: string; n: number }>>;
 

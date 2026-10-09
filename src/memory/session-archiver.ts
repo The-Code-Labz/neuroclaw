@@ -216,7 +216,7 @@ async function doArchive(
     try {
       const memory = await extract(input);
       if (!memory) continue;                                  // not memorable / below threshold
-      if (await isDuplicateMemory(memory, input.agent_id)) continue; // already captured
+      if (await isDuplicateMemory(memory)) continue;          // already captured
 
       const row = await indexMemory({
         type:       memory.type,

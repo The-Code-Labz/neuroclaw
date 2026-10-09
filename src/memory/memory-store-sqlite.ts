@@ -184,15 +184,13 @@ export const sqliteStore: MemoryStore = {
   async findDuplicateId(opts): Promise<string | null> {
     const db = getDb();
     const cutoff = `-${Math.max(1, Math.round(opts.withinHours))} hours`;
-    const agentClause = opts.agentId == null ? 'agent_id IS NULL' : 'agent_id = ?';
-    const args: unknown[] = [opts.type, opts.title];
-    if (opts.agentId != null) args.push(opts.agentId);
+    // Agent predicate dropped — rationale on findDuplicateId in memory-store.ts.
     const row = db.prepare(`
       SELECT id FROM memory_index
-      WHERE type = ? AND title = ? AND ${agentClause}
+      WHERE type = ? AND title = ?
         AND created_at > datetime('now', ?)
       LIMIT 1
-    `).get(...args, cutoff) as { id: string } | undefined;
+    `).get(opts.type, opts.title, cutoff) as { id: string } | undefined;
     return row?.id ?? null;
   },
 
