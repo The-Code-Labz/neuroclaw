@@ -645,6 +645,29 @@ export function initSchema(database: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_agent_images_created ON agent_images(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_agent_images_agent   ON agent_images(agent_id);
+    CREATE INDEX IF NOT EXISTS idx_agent_images_run     ON agent_images(run_id);
+
+    -- Durable record of files delivered via send_document. Mirrors agent_images:
+    -- lets a recovery path (deliverRun / discord-placeholder-monitor) look up
+    -- "what did this run produce" after the one-shot onMeta broadcast is long
+    -- gone — files have no Supabase bucket backing, so url is just the local
+    -- /uploads/agent-files/... path send_document already writes to disk.
+    CREATE TABLE IF NOT EXISTS agent_files (
+      id           TEXT PRIMARY KEY,
+      url          TEXT NOT NULL,
+      filename     TEXT NOT NULL DEFAULT '',
+      caption      TEXT,
+      source_tool  TEXT NOT NULL DEFAULT '',
+      agent_id     TEXT,
+      agent_name   TEXT NOT NULL DEFAULT '',
+      session_id   TEXT,
+      run_id       TEXT,
+      mime         TEXT NOT NULL DEFAULT 'application/octet-stream',
+      bytes        INTEGER NOT NULL DEFAULT 0,
+      created_at   INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_files_created ON agent_files(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_agent_files_run     ON agent_files(run_id);
 
     -- Codex app-server persistent thread registry.
     -- Non-ephemeral Codex threads survive a \`codex app-server\` child-process
@@ -7229,7 +7252,7 @@ export function recordAgentImage(rec: Omit<AgentImageRecord, 'created_at' | 'mod
 }
 
 export function listAgentImages(opts?: {
-  limit?: number; offset?: number; agentId?: string; sessionId?: string;
+  limit?: number; offset?: number; agentId?: string; sessionId?: string; runId?: string;
 }): AgentImageRecord[] {
   const limit  = Math.min(Math.max(opts?.limit ?? 60, 1), 200);
   const offset = Math.max(opts?.offset ?? 0, 0);
@@ -7237,6 +7260,7 @@ export function listAgentImages(opts?: {
   const params: Record<string, unknown> = { limit, offset };
   if (opts?.agentId)   { where.push('agent_id = @agentId');     params.agentId = opts.agentId; }
   if (opts?.sessionId) { where.push('session_id = @sessionId'); params.sessionId = opts.sessionId; }
+  if (opts?.runId)     { where.push('run_id = @runId');         params.runId = opts.runId; }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   return getDb().prepare(`
     SELECT * FROM agent_images
@@ -7259,4 +7283,56 @@ export function countAgentImages(opts?: { agentId?: string; sessionId?: string }
 export function getAgentImage(id: string): AgentImageRecord | null {
   const row = getDb().prepare(`SELECT * FROM agent_images WHERE id = ?`).get(id) as AgentImageRecord | undefined;
   return row ?? null;
+}
+
+// ── Agent file archive (mirrors agent_images; see send_document) ─────────────
+
+export interface AgentFileRecord {
+  id:          string;
+  url:         string;
+  filename:    string;
+  caption:     string | null;
+  source_tool: string;
+  agent_id:    string | null;
+  agent_name:  string;
+  session_id:  string | null;
+  run_id:      string | null;
+  mime:        string;
+  bytes:       number;
+  created_at:  number;
+}
+
+export function recordAgentFile(rec: Omit<AgentFileRecord, 'created_at'> & { created_at?: number }): void {
+  getDb().prepare(`
+    INSERT INTO agent_files
+      (id, url, filename, caption, source_tool, agent_id, agent_name, session_id, run_id, mime, bytes, created_at)
+    VALUES
+      (@id, @url, @filename, @caption, @source_tool, @agent_id, @agent_name, @session_id, @run_id, @mime, @bytes, @created_at)
+  `).run({
+    ...rec,
+    caption:    rec.caption ?? null,
+    agent_id:   rec.agent_id ?? null,
+    session_id: rec.session_id ?? null,
+    run_id:     rec.run_id ?? null,
+    created_at: rec.created_at ?? Date.now(),
+  });
+}
+
+export function listAgentFiles(opts?: {
+  limit?: number; offset?: number; agentId?: string; sessionId?: string; runId?: string;
+}): AgentFileRecord[] {
+  const limit  = Math.min(Math.max(opts?.limit ?? 60, 1), 200);
+  const offset = Math.max(opts?.offset ?? 0, 0);
+  const where: string[] = [];
+  const params: Record<string, unknown> = { limit, offset };
+  if (opts?.agentId)   { where.push('agent_id = @agentId');     params.agentId = opts.agentId; }
+  if (opts?.sessionId) { where.push('session_id = @sessionId'); params.sessionId = opts.sessionId; }
+  if (opts?.runId)     { where.push('run_id = @runId');         params.runId = opts.runId; }
+  const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  return getDb().prepare(`
+    SELECT * FROM agent_files
+    ${clause}
+    ORDER BY created_at DESC
+    LIMIT @limit OFFSET @offset
+  `).all(params) as AgentFileRecord[];
 }

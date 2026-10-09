@@ -27,8 +27,49 @@
 
 import type { Message } from 'discord.js';
 import { runEvents, type RunTerminalEvent, agentBus, type AgentEvent } from './event-bus';
-import { getRun, markRunDelivered } from '../db';
+import { getRun, markRunDelivered, listAgentImages, listAgentFiles } from '../db';
+import { postMediaToChannel } from '../integrations/discord-bot';
+import { presignStoredImage } from '../image/image-archive';
 import { logger } from '../utils/logger';
+
+/**
+ * Look up whatever this run actually produced (agent_images / agent_files,
+ * both keyed by run_id) and push it to the channel. This is the gap that let
+ * media vanish on a Discord timeout/restart: the in-flight capture arrays
+ * live only inside the aborted streamChatResponse() call and die with it, but
+ * every successful send_image_to_user / send_document call already persists
+ * a durable row tagged with this run's id — we just never read it back until
+ * now. Best-effort: a failure here must never block text delivery/settle.
+ */
+async function deliverOrphanedMedia(
+  runId: string, botId: string, channelId: string,
+): Promise<void> {
+  try {
+    const images = listAgentImages({ runId, limit: 10 });
+    const files  = listAgentFiles({ runId, limit: 10 });
+    if (!images.length && !files.length) return;
+
+    const resolvedImages: Array<{ url: string; alt: string; caption?: string }> = [];
+    for (const img of images) {
+      const url = await presignStoredImage(img.id);
+      if (url) resolvedImages.push({ url, alt: img.alt, caption: img.caption ?? undefined });
+    }
+    const resolvedFiles = files.map(f => ({
+      url: f.url, filename: f.filename, mime: f.mime, size: f.bytes, caption: f.caption ?? undefined,
+    }));
+
+    const res = await postMediaToChannel(botId, channelId, resolvedImages, resolvedFiles);
+    if (!res.ok) {
+      logger.warn('placeholder-monitor: deliverOrphanedMedia post failed', { runId, channelId, error: res.error });
+    } else {
+      logger.info('placeholder-monitor: delivered orphaned media', {
+        runId, images: resolvedImages.length, files: resolvedFiles.length,
+      });
+    }
+  } catch (err) {
+    logger.warn('placeholder-monitor: deliverOrphanedMedia threw', { runId, err: String(err) });
+  }
+}
 
 /** Throttle for live-token placeholder edits while streaming. ~1.5s keeps us
  *  comfortably under Discord's 5 edits/sec per-route limit. */
@@ -299,6 +340,9 @@ export function startPlaceholderMonitor(handoff: PlaceholderMonitorHandoff): () 
 
     if (result.ok) {
       try { markRunDelivered(runId, 1); } catch { /* best-effort */ }
+      // Best-effort, awaited so a crash/settle race can't drop it, but never
+      // blocks the already-successful text delivery above.
+      await deliverOrphanedMedia(runId, botId, placeholderMsg.channelId);
       settle('edit', { status: run.status, len: finalText.length });
       return;
     }

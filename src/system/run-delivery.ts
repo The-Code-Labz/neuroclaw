@@ -10,13 +10,51 @@
 
 import {
   getRun, markRunDelivered, bumpNotifyAttempts, saveMessage,
+  listAgentImages, listAgentFiles,
 } from '../db';
 import { runEvents, type RunTerminalEvent } from './event-bus';
-import { postToChannel } from '../integrations/discord-bot';
+import { postToChannel, postMediaToChannel } from '../integrations/discord-bot';
+import { presignStoredImage } from '../image/image-archive';
 import { logger } from '../utils/logger';
 
 /** Retry cap before a Discord delivery is marked permanently failed. */
 export const MAX_NOTIFY_ATTEMPTS = parseInt(process.env.RUN_DELIVERY_MAX_ATTEMPTS ?? '5', 10);
+
+/**
+ * Backstop for media generated during a run that never actually reached
+ * Discord — e.g. the stream that would have delivered it live aborted (idle
+ * timeout, process restart) before the turn finished. send_image_to_user /
+ * send_document already persist a durable row per run_id regardless of
+ * whether a live SSE listener was attached at the time; this just reads it
+ * back. Runs with no media are a cheap no-op (two indexed lookups).
+ */
+async function deliverRunMedia(runId: string, botId: string, channelId: string): Promise<void> {
+  try {
+    const images = listAgentImages({ runId, limit: 10 });
+    const files  = listAgentFiles({ runId, limit: 10 });
+    if (!images.length && !files.length) return;
+
+    const resolvedImages: Array<{ url: string; alt: string; caption?: string }> = [];
+    for (const img of images) {
+      const url = await presignStoredImage(img.id);
+      if (url) resolvedImages.push({ url, alt: img.alt, caption: img.caption ?? undefined });
+    }
+    const resolvedFiles = files.map(f => ({
+      url: f.url, filename: f.filename, mime: f.mime, size: f.bytes, caption: f.caption ?? undefined,
+    }));
+
+    const res = await postMediaToChannel(botId, channelId, resolvedImages, resolvedFiles);
+    if (!res.ok) {
+      logger.warn('run-delivery: deliverRunMedia post failed', { runId, channelId, error: res.error });
+    } else {
+      logger.info('run-delivery: delivered run media', {
+        runId, images: resolvedImages.length, files: resolvedFiles.length,
+      });
+    }
+  } catch (err) {
+    logger.warn('run-delivery: deliverRunMedia threw', { runId, err: String(err) });
+  }
+}
 
 interface DiscordDeliveryTarget {
   botId:     string;
@@ -85,6 +123,7 @@ export async function deliverRun(runId: string): Promise<void> {
   if (result.ok) {
     markRunDelivered(runId, 1);
     logger.info('run-delivery: delivered to discord', { runId, channelId: target.channelId });
+    await deliverRunMedia(runId, target.botId, target.channelId);
   } else {
     const attempts = bumpNotifyAttempts(runId);
     logger.warn('run-delivery: discord post failed', { runId, attempts, err: result.error });

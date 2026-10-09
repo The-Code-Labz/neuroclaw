@@ -46,6 +46,7 @@ import {
   createProject, updateProject, archiveProject, deleteProjectHard,
   enqueueJob,
   addTaskDependency, clearTaskDependencies, unmetBlockerCount, getTaskDependencies,
+  recordAgentFile,
   type AgentRecord, type DiscordBotRow, type ProjectRecord, type AgentTaskPayload,
 } from '../db';
 import { listVoidAIVoices, listElevenLabsVoices, listKokoroVoices } from '../audio/voices';
@@ -6480,6 +6481,28 @@ with this tool — never claim a file was delivered without calling it.`,
           size:     stat.size,
           caption:  args.caption,
         });
+
+        // Durable record so a recovery path (deliverRun / discord-placeholder-
+        // monitor) can look this file up by run_id after the fact — the onMeta
+        // broadcast above is a one-shot live event with no listener guarantee
+        // once the turn that fired it is gone (abort, restart, timeout).
+        try {
+          recordAgentFile({
+            id:          randomUUID(),
+            url:         publicUrl,
+            filename:    safeFilename,
+            caption:     args.caption ?? null,
+            source_tool: 'send_document',
+            agent_id:    ctx.agentId ?? null,
+            agent_name:  fromName,
+            session_id:  ctx.sessionId ?? null,
+            run_id:      ctx.runId ?? null,
+            mime,
+            bytes:       stat.size,
+          });
+        } catch (archErr) {
+          logger.warn('send_document: recordAgentFile failed (best-effort)', { error: String(archErr) });
+        }
 
         logger.info('send_document: staged and delivered', {
           agentId: ctx.agentId, sessionId: ctx.sessionId,
