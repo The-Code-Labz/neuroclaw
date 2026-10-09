@@ -239,7 +239,14 @@ const NLPortrait = ({ agent, size, active, accent }) => {
 
 // ── desk ───────────────────────────────────────────────────────────────────
 
-const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
+// `showActivity=false` suppresses the activity TEXT block only — the portrait,
+// liveness dot and parallel-run badge stay. Those are agent-level facts that
+// read as agent-level ("this face is alive"), whereas the text block reads as
+// a claim about whatever frame it is rendered inside. In a per-conversation
+// cell that claim is false: one agent messaging three peers rendered the same
+// bubble three times, implying one tool call was sent to all three. The dot
+// keeps its own in-flight tooltip, so the live tool is still nameable on hover.
+const NLDesk = ({ agent, act, size, selected, onSelect, activeSec, showActivity = true, titleOverride = null }) => {
   const accent = nlAccent(agent.id);
   const active = nlWorking(act, activeSec);
   const kind = act ? nlKind(act.kind) : null;
@@ -256,11 +263,14 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
   return (
     <div
       onClick={() => onSelect(agent.id)}
-      title={act
+      // An agent-global tooltip inside a per-conversation cell is the same
+      // misattribution as the bubble, just on hover — so it is overridden
+      // rather than left as the one surviving path to the wrong claim.
+      title={titleOverride ?? (act
         ? `${agent.name} — ${stale ? 'last did' : kind.word}: ${act.label}` +
           `${act.detail ? ` — ${act.detail}` : ''}` +
           `${liveRuns > 1 ? `\n${liveRuns} runs in parallel` : ''}`
-        : `${agent.name} — idle`}
+        : `${agent.name} — idle`)}
       style={{
         display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6,
         padding: '10px 6px 8px', borderRadius: 10, cursor: 'pointer',
@@ -304,8 +314,10 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
         color: active ? 'var(--fg)' : 'var(--muted)',
       }}>{agent.name}</div>
 
-      {/* The thought. Real activity or nothing — never filler. */}
-      {act ? (
+      {/* The thought. Real activity or nothing — never filler. Omitted
+          entirely in a per-conversation cell, where the cell body carries the
+          message instead and this would contradict it. */}
+      {!showActivity ? null : act ? (
         <div style={{ maxWidth: size + 46, textAlign: 'center', opacity: stale ? 0.55 : 1 }}>
           <div className="mono" style={{
             fontSize: 9,
@@ -343,26 +355,87 @@ const NLDesk = ({ agent, act, size, selected, onSelect, activeSec }) => {
 
 // ── shared space: two agents with evidence they are actually together ──────
 
+/**
+ * One exchange. The cell's subject is the MESSAGE, so the message is what it
+ * renders — not either agent's current activity.
+ *
+ * Both desks pass showActivity={false}. The previous version rendered each
+ * agent's agent-global activity headline here, so an agent that messaged three
+ * peers produced three cells carrying an identical bubble, reading as "this
+ * one tool call went to all three". The message text is the only fact that is
+ * actually per-conversation, and it is distinct by construction.
+ */
 const NLPairCell = ({ pair, byId, activity, size, selectedId, onSelect, activeSec }) => {
   const from = byId[pair.fromId];
   const to = byId[pair.toId];
   if (!from || !to) return null;
   const accent = nlAccent(pair.fromId);
+  // A reply and a failure are DIFFERENT facts and the server now serves them in
+  // different fields. They used to share one column, so "Claude CLI returned
+  // 429 (rate limit)" rendered in the same style as something an agent said.
+  const replied = !!pair.response;
+  const failed = !!pair.error;
+  // Age is server-computed. Parsing pair.at here would read a SQLite
+  // 'YYYY-MM-DD HH:MM:SS' (UTC, no zone marker) as LOCAL time in every engine,
+  // silently shifting every conversation by the host's offset.
+  const ageSec = typeof pair.ageSec === 'number' ? pair.ageSec : null;
 
   return (
     <div style={{
-      display: 'flex', alignItems: 'center', gap: 4, padding: '8px 10px',
+      display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 10px',
       border: `1px solid ${accent}44`, borderRadius: 12,
       background: `linear-gradient(135deg, ${accent}10, transparent)`,
     }}>
-      <NLDesk agent={from} act={activity[from.id]} size={size}
-        selected={from.id === selectedId} onSelect={onSelect} activeSec={activeSec} />
-      <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, flexShrink: 0 }}>
-        <span style={{ color: accent, fontSize: 13 }}>→</span>
-        <span className="mono" style={{ fontSize: 8, color: 'var(--muted)' }}>{pair.status}</span>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+        <NLDesk agent={from} act={activity[from.id]} size={size} showActivity={false}
+          titleOverride={`${from.name} → ${to.name}\n${pair.content || '(no content)'}`}
+          selected={from.id === selectedId} onSelect={onSelect} activeSec={activeSec} />
+        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+          <span style={{ color: accent, fontSize: 13 }}>→</span>
+          <span className="mono" style={{
+            fontSize: 8, color: failed ? NL_STEP_STATUS.error.color : 'var(--muted)',
+          }}>{pair.status}</span>
+          {ageSec != null && (
+            <span style={{ fontSize: 8, color: 'var(--muted)', opacity: 0.7 }}>{nlAgo(ageSec)} ago</span>
+          )}
+        </div>
+        <NLDesk agent={to} act={activity[to.id]} size={size} showActivity={false}
+          titleOverride={replied
+            ? `${to.name} replied\n${pair.response}`
+            : failed
+              ? `${to.name} — delivery failed\n${pair.error}`
+              : `${to.name} — ${pair.status}, no reply yet`}
+          selected={to.id === selectedId} onSelect={onSelect} activeSec={activeSec} />
       </div>
-      <NLDesk agent={to} act={activity[to.id]} size={size}
-        selected={to.id === selectedId} onSelect={onSelect} activeSec={activeSec} />
+
+      {/* The exchange itself. Clamped, because the mean message is ~1.6k chars
+          and this is a floor tile, not a transcript — the detail panel and the
+          Timeline carry the full text. */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 }}>
+        <div className="mono" title={pair.content} style={{
+          fontSize: 9, color: accent, lineHeight: 1.35, minWidth: 0,
+          display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden',
+        }}>→ {pair.content || '(no content)'}</div>
+        {/* Three distinct outcomes, three distinct renderings. An unanswered
+            message says so — rendering nothing would make "awaiting a reply"
+            indistinguishable from "replied with nothing". And a FAILURE is not
+            a reply: the text is an infrastructure string the peer never wrote,
+            so it gets the error glyph and colour rather than being dressed as
+            speech. */}
+        {replied ? (
+          <div className="mono" title={pair.response} style={{
+            fontSize: 9, color: 'var(--muted)', lineHeight: 1.35, minWidth: 0,
+            display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden',
+          }}>← {pair.response}</div>
+        ) : failed ? (
+          <div className="mono" title={pair.error} style={{
+            fontSize: 9, color: NL_STEP_STATUS.error.color, lineHeight: 1.35, minWidth: 0,
+            display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden',
+          }}>{NL_STEP_STATUS.error.glyph} {pair.error}</div>
+        ) : (
+          <div style={{ fontSize: 8, color: 'var(--muted)', opacity: 0.6 }}>← no reply yet</div>
+        )}
+      </div>
     </div>
   );
 };
@@ -756,8 +829,13 @@ const NeuroLab = ({ onInspectAgent } = {}) => {
           {pairs.length > 0 && (
             <NLSection title="Conversations" count={pairs.length} min={cell * 2 + 40}
               hint="sharing space because they actually messaged each other">
+              {/* Keyed on the message row id, not the array index: the list is
+                  re-sorted by recency on every 3s poll, so an index key makes
+                  React reuse a cell for a DIFFERENT conversation — which is the
+                  same misattribution as the bug above, reintroduced by the
+                  reconciler. Falls back for payloads served before `id`. */}
               {pairs.map((p, i) => (
-                <NLPairCell key={`${p.fromId}-${p.toId}-${i}`} pair={p} byId={byId}
+                <NLPairCell key={p.id || `${p.fromId}-${p.toId}-${i}`} pair={p} byId={byId}
                   activity={activity} size={size} selectedId={selectedId}
                   onSelect={selectAgent} activeSec={activeSec} />
               ))}

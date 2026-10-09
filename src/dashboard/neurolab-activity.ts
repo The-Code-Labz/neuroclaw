@@ -68,9 +68,32 @@ import { getDb } from '../db';
 // Single source of truth for the abandoned-span wording — this module presents
 // orphans BEFORE run-steps.ts's sweeper settles them, and the two must match.
 import { ORPHANED_STEP_TEXT } from '../system/run-steps';
+// Agent-authored message text is stored raw; the same text is already scrubbed
+// on the tool_call-preview path, so reuse the shared pattern set rather than
+// grow a second one here.
+import { redactSecretShapes } from '../utils/secret-shape-redact';
 
 /** Max characters of argument detail rendered into a bubble. */
 const DETAIL_MAX = 72;
+
+/**
+ * Max characters of message text served per pair cell.
+ *
+ * Wider than DETAIL_MAX because a tool-arg preview only has to identify a
+ * call, whereas this IS the content. Chosen for READABILITY, not uniqueness —
+ * measured 2026-10-09 over all 1602 pair-eligible rows: 1596 are distinct at
+ * full length and 1591 are still distinct clipped to 160, so clipping costs 5
+ * collisions and no cap in this range is load-bearing for telling cells apart.
+ * What the cap buys is enough of the ask to be legible: mean length is 1373
+ * chars and 1581/1602 exceed 160, so this is always a preview, never the
+ * message. The full text stays one click away in the Timeline.
+ *
+ * The non-distinct rows are genuine broadcasts, not clipping artifacts: every
+ * repeated group has as many DISTINCT recipients as rows (7 rows/7 recipients,
+ * 5/5, 4/4 …), so they are one message fanned out — and identical cells are
+ * the correct rendering of an identical broadcast.
+ */
+const PAIR_MSG_MAX = 160;
 
 /** How many recent events to keep per agent for the drill-down stream. */
 const FEED_PER_AGENT = 8;
@@ -462,13 +485,53 @@ export interface NeuroLabActivity extends NeuroLabEvent {
   inFlight: NeuroLabStep | null;
 }
 
+/**
+ * One agent-to-agent exchange.
+ *
+ * `content`/`response` are the PER-CONVERSATION truth and the whole reason
+ * they are served. A pair cell used to render each agent's agent-GLOBAL
+ * activity headline, so an agent that messaged three peers produced three
+ * cells carrying the identical bubble — implying one tool call went to all
+ * three. Measured 2026-10-09: Rem sent 5 messages to 4 recipients inside one
+ * 15-minute window with 5 DISTINCT contents, and the floor rendered the same
+ * Bash command in every cell.
+ *
+ * There is deliberately NO run/lane join here, and `session_id` is the reason
+ * it would not work: it identifies the SENDER'S TURN, not the conversation.
+ * Measured 2026-10-09 — 87 of 199 sessions span more than one recipient, one
+ * spans 16, and 911 of the rows live in such a session. Rem's five messages to
+ * four peers all carry the SAME session_id, so joining on it reproduces the
+ * exact bug this interface exists to fix: one lane fanned out across every
+ * cell. The message text is the only genuinely per-conversation fact, so that
+ * is what gets served rather than a lane inferred from a shared session.
+ */
 export interface NeuroLabPair {
+  /** Message row id. Stable React key; the array index shifts on every poll. */
+  id: string;
   fromId: string;
   toId: string;
   fromName: string;
   toName: string;
   at: string;
+  /** Server-computed, so the client never parses a SQLite datetime. */
+  ageSec: number;
   status: string;
+  /** What the sender actually said — redacted, then clipped. */
+  content: string;
+  /**
+   * The peer's actual reply. Set ONLY when `status === 'responded'`.
+   *
+   * Split from `error` because the column is shared: `failed` rows put an
+   * infrastructure string in the same `response` field — measured 2026-10-09,
+   * all 86 of them, reading "Claude CLI returned 429 (rate limit)", "Claude
+   * Code process aborted by user", "Hand-off to X produced no recoverable peer
+   * output". Serving one nullable field would let the floor render a rate-limit
+   * notice in the same style as something an agent said. Status discriminates
+   * cleanly: 0 responded rows carry hand-off error text.
+   */
+  response: string | null;
+  /** Why it failed. Set ONLY when `status === 'failed'`. Never a reply. */
+  error: string | null;
 }
 
 export interface NeuroLabActivityResult {
@@ -1230,11 +1293,12 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
   // Agent-to-agent conversations drive co-location: the only honest reason to
   // put two agents in the same place. Rare by design, so a short list is the
   // whole truth, not a sample.
-  const pairs = db
+  const pairRows = db
     .prepare(
-      `SELECT from_agent_id AS fromId, to_agent_id AS toId,
+      `SELECT id, from_agent_id AS fromId, to_agent_id AS toId,
               from_name AS fromName, to_name AS toName,
-              created_at AS at, status
+              created_at AS at, status, content, response,
+              CAST((julianday('now') - julianday(created_at)) * 86400 AS INTEGER) AS ageSec
          FROM agent_messages
         WHERE created_at > datetime('now', ?)
           AND from_agent_id IS NOT NULL
@@ -1243,7 +1307,31 @@ export function getNeuroLabActivity(windowSec = 900): NeuroLabActivityResult {
         ORDER BY created_at DESC
         LIMIT 40`,
     )
-    .all(cutoff) as NeuroLabPair[];
+    .all(cutoff) as (Omit<NeuroLabPair, 'content' | 'response' | 'error' | 'ageSec'> & {
+      content: string | null; response: string | null; ageSec: number | null;
+    })[];
+
+  // Redact before clipping, never after: clipping first can sever a secret
+  // mid-token so no pattern matches the surviving half, which is a redactor
+  // that silently stops working on exactly the long inputs that need it.
+  //
+  // This text is agent-authored prose stored raw (createAgentMessage does not
+  // redact), and the SAME text is already pattern-redacted when it reaches a
+  // feed as a `message_agent` tool_call preview via redactTracePreview. Serving
+  // it unredacted here would make one path scrub and the other not.
+  const pairs: NeuroLabPair[] = pairRows.map((r) => {
+    // `response` is a shared column: a reply on 'responded', an infrastructure
+    // error on 'failed'. Routing it by status HERE rather than in the client
+    // means a renderer cannot accidentally style "429 (rate limit)" as speech.
+    const text = r.response ? clip(redactSecretShapes(r.response), PAIR_MSG_MAX) : null;
+    return {
+      ...r,
+      ageSec: Math.max(0, r.ageSec ?? 0),
+      content: clip(redactSecretShapes(r.content ?? ''), PAIR_MSG_MAX),
+      response: r.status === 'responded' ? text : null,
+      error: r.status === 'failed' ? text : null,
+    };
+  });
 
   return {
     now: new Date().toISOString(),
