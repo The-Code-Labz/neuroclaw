@@ -174,6 +174,12 @@ export const config = {
         // tuning knob. Firing is logged, never silent.
         prefixMaxBlock: parseInt(process.env.DREAM_DEDUP_PREFIX_MAX_BLOCK ?? '2000', 10),
         maxMerges:  parseInt(process.env.DREAM_DEDUP_MAX_MERGES ?? '500', 10),
+        // Floor on each eligible type's share of maxMerges. The share is
+        // proportional to row count, so without a floor the long tail rounds to
+        // zero and is starved — the same bug the fair-share split exists to fix,
+        // just at small scale. 10 is enough for a small type to converge over a
+        // handful of nights; it is not a throughput knob.
+        typeMinBudget: parseInt(process.env.DREAM_DEDUP_TYPE_MIN_BUDGET ?? '10', 10),
         // Report what WOULD be merged without deleting. Use for the first run
         // after a scope change, before trusting the caps.
         dryRun:     process.env.DREAM_DEDUP_DRY_RUN === 'true',

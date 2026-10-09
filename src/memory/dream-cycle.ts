@@ -708,17 +708,181 @@ export const toCandidates = (rows: MemoryIndexRow[]): DedupCandidate[] =>
   rows.map(m => ({ row: m, tokens: tokenize(m.title + ' ' + (m.summary ?? '')) }));
 
 /**
- * Sweeps each memory type independently: an exact-title pass across the whole
- * type, then the historical all-pairs near-dupe pass over the newest
- * `pairWindow` rows of that type.
+ * Splits `maxMerges` across the types that have anything to sweep, proportional
+ * to each type's row count, with a per-type floor.
+ *
+ * WHY THIS EXISTS — the budget used to be a single global counter consumed in
+ * descending type order, so the largest type took all of it and every smaller
+ * type was starved. Not theoretically: measured from the delete archive, nine
+ * consecutive nights (2026-10-01..09) each merged exactly 500 rows and every
+ * one of 4,500 was `procedural` (one night, 444 `insight`). `semantic` (10,074
+ * rows), `episodic` (8,809), `user_model` (2,804) and `preference` (2,078) had
+ * never had a single memory merged — the sweep reached them on paper and could
+ * not reach them in practice, because `procedural` saturates the cap on the
+ * first iteration and the loop then breaks.
+ *
+ * Proportional-by-row-count is a proxy: duplicates are not strictly
+ * proportional to size. It is deliberately a WEAK claim — the spillover lap in
+ * dedupe() is what corrects a bad split, by handing unused allocation back to
+ * the types that actually had work. The floor exists so a type with 2 rows is
+ * not allocated 0 and starved by rounding, which would reproduce the original
+ * bug at small scale.
+ *
+ * Returns allocations summing to AT MOST `maxMerges`; the caller still enforces
+ * the global cap, so an arithmetic error here cannot widen blast radius.
+ */
+export function allocateMergeBudget(
+  types:      Array<{ type: string; n: number }>,
+  maxMerges:  number,
+  minPerType: number,
+  rotate = 0,
+): Map<string, number> {
+  const out = new Map<string, number>();
+  if (maxMerges <= 0) return out;
+  // A type with <2 rows cannot produce a pair, so it must not hold allocation.
+  const eligible = types.filter(t => t.n >= 2);
+  if (eligible.length === 0) return out;
+
+  // Degenerate case: fewer units of budget than there are types. No split can
+  // give everyone a whole unit without breaking the cap, and handing the units
+  // to the biggest types would reproduce the original starvation at small
+  // scale. So serve a ROTATING subset, one unit each — over successive runs
+  // every type gets reached. `rotate` is the run index (days since epoch).
+  if (eligible.length > maxMerges) {
+    const start = ((rotate % eligible.length) + eligible.length) % eligible.length;
+    for (let i = 0; i < maxMerges; i++) out.set(eligible[(start + i) % eligible.length].type, 1);
+    return out;
+  }
+
+  // Past this point eligible.length <= maxMerges, so floor >= 1 AND
+  // floor * eligible.length <= maxMerges — i.e. the floor is always affordable.
+  // That is what makes the trim below guaranteed to resolve.
+  const floor = Math.max(1, Math.min(minPerType, Math.floor(maxMerges / eligible.length)));
+  const total = eligible.reduce((s, t) => s + t.n, 0);
+
+  let assigned = 0;
+  for (const t of eligible) {
+    const share = Math.round((maxMerges * t.n) / total);
+    const alloc = Math.min(Math.max(share, floor), maxMerges);
+    out.set(t.type, alloc);
+    assigned += alloc;
+  }
+
+  // Rounding up to the floor can overdraw. Trim from the LARGEST allocations
+  // first: they are the ones the spillover lap reaches anyway, so trimming
+  // there costs nothing, while trimming a small type would re-starve it.
+  //
+  // This always clears: total trimmable is `assigned - floor*count`, and
+  // floor*count <= maxMerges, so trimmable >= assigned - maxMerges = over.
+  // There is deliberately no further fallback — an unreachable branch would be
+  // untestable, and the caller's `Math.min(share, maxMerges - merged)` is the
+  // real guarantee that a miscalculation here cannot widen blast radius.
+  let over = assigned - maxMerges;
+  if (over > 0) {
+    for (const [type, alloc] of [...out.entries()].sort((a, b) => b[1] - a[1])) {
+      if (over <= 0) break;
+      const take = Math.min(over, alloc - floor);
+      if (take > 0) { out.set(type, alloc - take); over -= take; }
+    }
+  }
+  return out;
+}
+
+/**
+ * Sweeps ONE type: an exact-title pass across the whole fetched type, the
+ * historical all-pairs near-dupe window, then the lossless prefix-block pass.
+ *
+ * Factored out of dedupe() so the fair-share lap and the spillover lap run the
+ * SAME implementation — the same reasoning as dedupePairs() being shared by the
+ * passes. Two copies of a three-pass sweep is how the passes drift apart.
+ *
+ * `budget` is this invocation's allowance, already min'd against the remaining
+ * global cap by the caller.
+ */
+export async function dedupeType(
+  store:  Awaited<ReturnType<typeof getMemoryStore>>,
+  type:   string,
+  rows:   MemoryIndexRow[],
+  budget: number,
+  skip:   Set<string>,
+  cfg:    typeof config.dream.dedup,
+): Promise<number> {
+  if (budget <= 0 || rows.length < 2) return 0;
+  let merged = 0;
+
+  // Pass 1 — exact title blocks, across the whole fetched type.
+  const blocks = new Map<string, MemoryIndexRow[]>();
+  for (const m of rows) {
+    const k = dedupBlockKey(m);
+    if (!k) continue;                     // untitled rows have no usable block
+    const arr = blocks.get(k) ?? [];
+    arr.push(m);
+    blocks.set(k, arr);
+  }
+  for (const group of blocks.values()) {
+    if (group.length < 2) continue;       // singleton block — nothing to compare
+    if (merged >= budget) return merged;
+    merged += await dedupePairs(store, toCandidates(group), budget - merged, skip, cfg.dryRun);
+  }
+
+  // Pass 2 — near-dupes (drifted titles) over the newest slice only. This is
+  // the quadratic pass, so its window stays bounded independently of the
+  // exact-title scan above.
+  //
+  // Pass 3 below is provably complete over the SAME rows, so this window is
+  // now strictly redundant. It is kept deliberately: it is the proven
+  // implementation, it costs <1s (500k pairs), and it is the one channel that
+  // does not depend on the prefix-filter derivation being right. For a step
+  // whose failure mode is deleting the wrong row, a cheap independent
+  // confirmation of the expensive new path is worth the second.
+  if (merged < budget) {
+    const window = toCandidates(rows.slice(0, Math.max(0, cfg.pairWindow)));
+    merged += await dedupePairs(store, window, budget - merged, skip, cfg.dryRun);
+  }
+
+  // Pass 3 — drifted titles across the WHOLE fetched type, via lossless
+  // rare-token prefix blocks. This is the channel the first two structurally
+  // could not reach. Measured on the live corpus (2026-10-06) against
+  // brute-forced ground truth, of the pairs at/above threshold in a sample:
+  //   procedural 46/47 unreachable, insight 35/54, semantic 264/620,
+  //   episodic 325/701  — i.e. pass 1+2 missed 43-98% of real duplicates.
+  //
+  // Confirmed in production shape on 2026-10-09 (dry run, real functions, real
+  // corpus): on `procedural`, pass 1 merged 23 and pass 2 merged 0, while this
+  // pass merged 477. The exact-title channel has been drained by nine nights of
+  // sweeping; what remains is almost entirely drifted titles.
+  //
+  // Widening REACH does not widen per-night blast radius: the budget bounds
+  // DELETIONS, not candidates, so this finds far more and still deletes at
+  // most `budget` rows, every one archived first.
+  if (cfg.prefixBlocking && merged < budget) {
+    const { blocks: pBlocks, blocksDropped } = buildPrefixBlocks(toCandidates(rows), cfg.prefixMaxBlock);
+    if (blocksDropped > 0) {
+      // Only lossy element in the pass — must not be silent. See buildPrefixBlocks().
+      logger.warn('dream: dedupe prefix blocks exceeded maxBlock — skipped', { type, blocksDropped, maxBlock: cfg.prefixMaxBlock });
+    }
+    for (const block of pBlocks) {
+      if (merged >= budget) break;
+      merged += await dedupePairs(store, block, budget - merged, skip, cfg.dryRun);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Sweeps every memory type, in two laps.
+ *
+ * Lap 1 gives each type its fair share (see allocateMergeBudget) so no type can
+ * be starved by a larger one. Lap 2 hands whatever is left over to the types
+ * that exhausted their share — those are, by definition, the ones with more
+ * work — so a conservative split does not waste the cap.
  *
  * Fetching per TYPE (rather than newest-N across all types) is what lets the
  * scan reach back through a type's real history: the old global slice was
  * dominated by whichever type wrote most that day.
  *
- * `maxMerges` bounds DELETIONS, not work. With ~16.8k exact duplicates present
- * when this landed, an uncapped first run would delete them all in one night;
- * the cap makes it converge over several observable nights instead.
+ * `maxMerges` bounds DELETIONS, not work, and is still enforced globally here —
+ * the per-type allocations only ever narrow it.
  */
 async function dedupe(): Promise<DedupStats> {
   const cfg = config.dream.dedup;
@@ -736,8 +900,20 @@ async function dedupe(): Promise<DedupStats> {
     return { merged: 0, scanned: 0, capped: false };
   }
 
+  // Days since epoch as the rotation index: stable within a run, advances once
+  // per night, so the degenerate branch in allocateMergeBudget() serves a
+  // different subset each sweep instead of the same one forever.
+  const runIndex = Math.floor(Date.now() / 86_400_000);
+  const alloc    = allocateMergeBudget(types, cfg.maxMerges, cfg.typeMinBudget, runIndex);
+  const perType  = new Map<string, number>();
+  const exhausted: Array<{ type: string; rows: MemoryIndexRow[] }> = [];
+
+  // ── Lap 1: fair share ──
   for (const { type } of types) {
     if (merged >= cfg.maxMerges) { capped = true; break; }
+    const share = alloc.get(type) ?? 0;
+    if (share <= 0) continue;
+
     let rows: MemoryIndexRow[];
     try {
       rows = await store.listMemoryIndex({ type, limit: cfg.scanLimit });
@@ -748,60 +924,40 @@ async function dedupe(): Promise<DedupStats> {
     if (rows.length < 2) continue;
     scanned += rows.length;
 
-    // Pass 1 — exact title blocks, across the whole fetched type.
-    const blocks = new Map<string, MemoryIndexRow[]>();
-    for (const m of rows) {
-      const k = dedupBlockKey(m);
-      if (!k) continue;                     // untitled rows have no usable block
-      const arr = blocks.get(k) ?? [];
-      arr.push(m);
-      blocks.set(k, arr);
-    }
-    for (const group of blocks.values()) {
-      if (group.length < 2) continue;       // singleton block — nothing to compare
-      if (merged >= cfg.maxMerges) { capped = true; break; }
-      merged += await dedupePairs(store, toCandidates(group), cfg.maxMerges - merged, skip, cfg.dryRun);
-    }
+    const budget = Math.min(share, cfg.maxMerges - merged);
+    const got    = await dedupeType(store, type, rows, budget, skip, cfg);
+    merged += got;
+    if (got > 0) perType.set(type, got);
+    // Hit its whole share => it still has work. Keep the fetched rows so the
+    // spillover lap does not pay for a second round-trip.
+    if (got >= budget) exhausted.push({ type, rows });
+  }
 
-    // Pass 2 — near-dupes (drifted titles) over the newest slice only. This is
-    // the quadratic pass, so its window stays bounded independently of the
-    // exact-title scan above.
-    //
-    // Pass 3 below is provably complete over the SAME rows, so this window is
-    // now strictly redundant. It is kept deliberately: it is the proven
-    // implementation, it costs <1s (500k pairs), and it is the one channel that
-    // does not depend on the prefix-filter derivation being right. For a step
-    // whose failure mode is deleting the wrong row, a cheap independent
-    // confirmation of the expensive new path is worth the second.
-    if (merged < cfg.maxMerges) {
-      const window = toCandidates(rows.slice(0, Math.max(0, cfg.pairWindow)));
-      merged += await dedupePairs(store, window, cfg.maxMerges - merged, skip, cfg.dryRun);
-    }
-
-    // Pass 3 — drifted titles across the WHOLE fetched type, via lossless
-    // rare-token prefix blocks. This is the channel the first two structurally
-    // could not reach. Measured on the live corpus (2026-10-06) against
-    // brute-forced ground truth, of the pairs at/above threshold in a sample:
-    //   procedural 46/47 unreachable, insight 35/54, semantic 264/620,
-    //   episodic 325/701  — i.e. pass 1+2 missed 43-98% of real duplicates.
-    //
-    // Widening REACH does not widen per-night blast radius: maxMerges bounds
-    // DELETIONS, not candidates, so this finds far more and still deletes at
-    // most cfg.maxMerges rows per run, every one archived first.
-    if (cfg.prefixBlocking && merged < cfg.maxMerges) {
-      const { blocks, blocksDropped } = buildPrefixBlocks(toCandidates(rows), cfg.prefixMaxBlock);
-      if (blocksDropped > 0) {
-        // Only lossy element in the pass — must not be silent. See buildPrefixBlocks().
-        logger.warn('dream: dedupe prefix blocks exceeded maxBlock — skipped', { type, blocksDropped, maxBlock: cfg.prefixMaxBlock });
-      }
-      for (const block of blocks) {
-        if (merged >= cfg.maxMerges) { capped = true; break; }
-        merged += await dedupePairs(store, block, cfg.maxMerges - merged, skip, cfg.dryRun);
-      }
-    }
+  // ── Lap 2: spillover ──
+  // Only types that used their entire share are revisited, and only with budget
+  // the fair-share lap did not want. `skip` carries over, so lap 2 cannot
+  // re-merge a row lap 1 already handled.
+  for (const { type, rows } of exhausted) {
+    if (merged >= cfg.maxMerges) { capped = true; break; }
+    const got = await dedupeType(store, type, rows, cfg.maxMerges - merged, skip, cfg);
+    merged += got;
+    if (got > 0) perType.set(type, (perType.get(type) ?? 0) + got);
   }
 
   if (merged >= cfg.maxMerges) capped = true;
+
+  // Per-type counts, not just the total. The nine-night starvation above was
+  // invisible precisely because telemetry reported a single `memoriesMerged:
+  // 500` — which looks like healthy convergence and is indistinguishable from
+  // one type eating the entire budget. Reconstructing it required parsing the
+  // delete archive by hand.
+  if (merged > 0) {
+    logger.info('dream: dedupe by type', {
+      perType:   Object.fromEntries(perType),
+      allocated: Object.fromEntries(alloc),
+      merged, scanned, capped,
+    });
+  }
   if (cfg.dryRun && merged > 0) {
     logger.warn('dream: dedupe DRY RUN — no rows deleted', { wouldMerge: merged, scanned, capped });
   }

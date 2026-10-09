@@ -286,23 +286,53 @@ test('the merge threshold is a SHARED constant, not a second literal', () => {
   assert.equal(DEDUP_JACCARD, 0.65);
 });
 
-test('the prefix pass is actually WIRED into dedupe(), not merely exported', () => {
+// The slice spans the whole Step 4 region rather than dedupe()'s body alone:
+// the three passes were factored into dedupeType() so the fair-share lap and
+// the spillover lap share one implementation, which moved them ABOVE dedupe()
+// in the file. These guards fired on that refactor — correctly, the structure
+// they pin did move — so they are retargeted at the step, not relaxed.
+const STEP4 = SRC.slice(SRC.indexOf('// ── Step 4: semantic dedupe'), SRC.indexOf('// ── Step 5: prune'));
+
+test('the prefix pass is actually WIRED into the sweep, not merely exported', () => {
   // A complete blocker nobody calls is the original bug with extra steps.
-  const body = SRC.slice(SRC.indexOf('async function dedupe('), SRC.indexOf('// ── Step 5: prune'));
-  assert.ok(body.includes('buildPrefixBlocks('), 'dedupe() never builds prefix blocks');
-  assert.ok(/buildPrefixBlocks\([\s\S]{0,120}?prefixMaxBlock/.test(body), 'prefix pass ignores the configured maxBlock');
-  assert.ok(/for\s*\(const block of blocks\)[\s\S]{0,300}?dedupePairs\(/.test(body), 'prefix blocks are never fed to dedupePairs');
+  assert.ok(STEP4.includes('buildPrefixBlocks('), 'the sweep never builds prefix blocks');
+  assert.ok(/buildPrefixBlocks\([\s\S]{0,120}?prefixMaxBlock/.test(STEP4), 'prefix pass ignores the configured maxBlock');
+  assert.ok(/for\s*\(const block of pBlocks\)[\s\S]{0,300}?dedupePairs\(/.test(STEP4), 'prefix blocks are never fed to dedupePairs');
+  // ...and the per-type sweep that owns it must itself be reached from dedupe().
+  const dedupeBody = SRC.slice(SRC.indexOf('async function dedupe('), SRC.indexOf('// ── Step 5: prune'));
+  assert.ok(/await dedupeType\(/.test(dedupeBody), 'dedupe() never calls the per-type sweep');
+  // The gate must be a real condition on config AND remaining budget. A text
+  // guard cannot see reachability, so mutating the gate to `if (false)` left
+  // every assertion above green — the pass was present, correctly shaped, and
+  // dead. Pinning the gate's actual predicate is what closes that.
+  assert.match(STEP4, /if \(cfg\.prefixBlocking && merged < budget\) \{/,
+    'pass 3 is not gated on both the config flag and the remaining budget');
 });
 
 test('the prefix pass respects the maxMerges deletion cap', () => {
   // Reach widened ~10x; the cap is what keeps per-night blast radius flat.
-  const body = SRC.slice(SRC.indexOf('if (cfg.prefixBlocking'), SRC.indexOf('// ── Step 5: prune'));
-  assert.ok(body.includes('merged < cfg.maxMerges'), 'pass 3 entered without checking the cap');
-  assert.ok(/if \(merged >= cfg\.maxMerges\)[\s\S]{0,60}break/.test(body), 'per-block loop does not break on the cap');
-  assert.ok(/cfg\.maxMerges - merged/.test(body), 'pass 3 does not pass a remaining budget to dedupePairs');
+  // Pass 3 is now gated on this invocation's `budget`, which the caller min's
+  // against the remaining global cap — so the chain budget -> cfg.maxMerges is
+  // asserted in BOTH halves, not just locally.
+  const pass3 = STEP4.slice(STEP4.indexOf('if (cfg.prefixBlocking'));
+  assert.ok(pass3.includes('merged < budget'), 'pass 3 entered without checking the budget');
+  assert.ok(/if \(merged >= budget\)[\s\S]{0,60}break/.test(pass3), 'per-block loop does not break on the budget');
+  assert.ok(/budget - merged/.test(pass3), 'pass 3 does not pass a remaining budget to dedupePairs');
+  // The budget must trace back to the global cap at every dedupeType call site.
+  // The two sites clamp in DIFFERENT shapes, so both are pinned explicitly
+  // rather than with one loose "mentions maxMerges somewhere" pattern — a
+  // single permissive regex would pass an unclamped third call site.
+  //   lap 1 (fair share): clamped into a local on the preceding line.
+  //   lap 2 (spillover):  clamped inline, since there is no share to min with.
+  const sites = SRC.match(/await dedupeType\([^)]*\)/g) ?? [];
+  assert.strictEqual(sites.length, 2, `expected 2 dedupeType call sites, found ${sites.length}`);
+  assert.match(SRC, /const budget = Math\.min\(share, cfg\.maxMerges - merged\);\s*\n\s*const got\s*= await dedupeType\(store, type, rows, budget, skip, cfg\);/,
+    'lap 1 does not clamp its share against the remaining global cap');
+  assert.ok(sites.some(s => /rows, cfg\.maxMerges - merged, skip, cfg\)$/.test(s)),
+    'lap 2 does not clamp against the remaining global cap');
 });
 
 test('a dropped block is logged (the one lossy element stays visible)', () => {
-  const body = SRC.slice(SRC.indexOf('if (cfg.prefixBlocking'), SRC.indexOf('// ── Step 5: prune'));
+  const body = STEP4.slice(STEP4.indexOf('if (cfg.prefixBlocking'));
   assert.ok(/blocksDropped > 0[\s\S]{0,200}?logger\.warn/.test(body), 'blocksDropped is computed but never reported');
 });
