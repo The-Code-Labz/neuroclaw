@@ -222,8 +222,13 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
     ? config.openaiAgents.streamFirstEventMsLitellm
     : idleMs;
   // Latched false->true by the FIRST mapped event, selecting which budget armIdle
-  // uses. Never reset on the main path: once the stream has started, the queue
-  // wait is over for good.
+  // uses: pre-first-event grace while false, tight mid-stream leash once true.
+  // It tracks a PER-REQUEST phase, not a per-turn one, so it is reset to false
+  // every time the next thing to wait on is a fresh API request rather than more
+  // output from one already streaming — i.e. after the last tool_done of a batch,
+  // and on the forced-tool_choice retry. Both of those re-ingest the entire
+  // conversation first and emit nothing during that prompt-eval; billing them
+  // against the mid-stream budget killed healthy local-model turns.
   let sawAnyEvent = false;
   let idleAbortedBeforeFirstEvent = false;
   // litellm here serves SELF-HOSTED models, where a step costs electricity
@@ -459,7 +464,20 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
         clearIdle(); // tool executing — pause the model-silence clock
       } else if (mapped.kind === 'tool_done') {
         if (toolsInFlight > 0) toolsInFlight--;
-        if (toolsInFlight === 0) armIdle(); // all tools returned — resume the clock
+        if (toolsInFlight === 0) {
+          // Reset the phase latch for the SAME reason the forced-tool retry below
+          // does (see the comment at `sawAnyEvent = false` there): what follows a
+          // tool result is a BRAND NEW API request that must re-ingest the whole
+          // conversation before it can emit anything. That prompt-eval produces
+          // ZERO stream events, so measuring it against the tight mid-stream
+          // budget is a category error — on a local model a 17-20k-token
+          // re-ingest takes 100-135s and was being aborted mid prompt-processing
+          // (surfaced as a llama.cpp "cancel task"). Line 451 latches this back
+          // to true on the next mapped event, so the tight leash returns as soon
+          // as the new request actually starts streaming.
+          sawAnyEvent = false;
+          armIdle(); // all tools returned — resume the clock, with fresh-request grace
+        }
       } else if (toolsInFlight === 0) {
         armIdle(); // model output while no tool runs — push the deadline forward
       }
@@ -598,7 +616,10 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
             clearIdle();                       // tool executing — pause the silence clock
           } else if (mapped.kind === 'tool_done') {
             if (forcedToolsInFlight > 0) forcedToolsInFlight--;
-            if (forcedToolsInFlight === 0) armIdle();
+            if (forcedToolsInFlight === 0) {
+              sawAnyEvent = false;   // post-tool request re-ingests context — see main loop
+              armIdle();
+            }
           } else if (forcedToolsInFlight === 0) {
             armIdle();
           }

@@ -6123,10 +6123,10 @@ Requires ABACUS_API_KEY in .env.`,
     schema:      S.getAttachmentSchema,
     shape:       S.getAttachmentShape,
     handler: async (args, ctx) => {
-      const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
+      const { getAttachment, authorizeAttachmentAccess, attachmentMissError } = await import('../system/attachment-registry');
       const LARGE_THRESHOLD = parseInt(process.env.DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES ?? String(1 * 1024 * 1024), 10);
       const rec = getAttachment(args.id, ctx.sessionId);
-      if (!rec) return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
+      if (!rec) return { ok: false, error: attachmentMissError(args.id, ctx.sessionId) };
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;
       const isLarge = rec.size >= LARGE_THRESHOLD;
@@ -6149,7 +6149,12 @@ Requires ABACUS_API_KEY in .env.`,
   },
   {
     name:        'list_attachments',
-    description: 'List all documents the user has uploaded in the current chat session (descriptors only — no base64). Useful when the agent loses track of which attachment_ids are available.',
+    // Upfront on purpose. It is the recovery path every attachment-miss error
+    // now points at, and a tool the model cannot see is a tool it cannot take
+    // advice to call — it would retry the bad id instead, which is the loop
+    // this is meant to end. Descriptors only, so the schema is cheap.
+    core:        true,
+    description: 'List all documents the user has uploaded in the current chat session (descriptors only — no base64). Call this FIRST whenever an attachment lookup fails or you are unsure of an attachment_id — never guess or retype an id from memory.',
     schema:      S.listAttachmentsSchema,
     shape:       S.listAttachmentsShape,
     handler: async (_args, ctx) => {
@@ -6166,10 +6171,10 @@ Requires ABACUS_API_KEY in .env.`,
     schema:      S.getAttachmentParsedSchema,
     shape:       S.getAttachmentParsedShape,
     handler: async (args, ctx) => {
-      const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
+      const { getAttachment, authorizeAttachmentAccess, attachmentMissError } = await import('../system/attachment-registry');
       const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) {
-        return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
+        return { ok: false, error: attachmentMissError(args.id, ctx.sessionId) };
       }
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;
@@ -6207,11 +6212,11 @@ Requires ABACUS_API_KEY in .env.`,
       // Authz: resolve the attachment and confirm it belongs to THIS session
       // before searching — an agent must not pull chunks from another session's
       // document by guessing an attachment_id (A.S.A.G.I by-id authz review).
-      const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
+      const { getAttachment, authorizeAttachmentAccess, attachmentMissError } = await import('../system/attachment-registry');
       const { searchDocument, docRagEnabled } = await import('../system/doc-rag');
       const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) {
-        return { ok: false, error: `no attachment with id "${args.id}" — it may have expired or never existed` };
+        return { ok: false, error: attachmentMissError(args.id, ctx.sessionId) };
       }
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;

@@ -13,6 +13,7 @@ import path from 'path';
 import { config } from '../config';
 import { logger } from '../utils/logger';
 import { sessionUploadsDir, workspaceRoot } from './workspace';
+import { isWellFormedId, recoverGarbledId } from './id-recovery';
 import {
   insertSessionUpload,
   getSessionUploads,
@@ -244,20 +245,24 @@ export function getUpload(sessionId: string, id: string): UploadRecord | null {
   const row = getSessionUpload(sessionId, id);
   if (row) return rowToRecord(row);
 
-  // Same-session typo recovery: small/local models frequently mistype a long
-  // hex id when retyping it from context several tokens later (missing a
-  // segment, wrong digit, non-hex char). Before falling back cross-session or
-  // giving up, check whether the id was just garbled in-session.
+  // Same-session recovery for a GARBLED id: small/local models frequently
+  // mistype a 36-char uuid when retyping it from context several tokens later
+  // (dropped segment, wrong digit, non-hex char). Gated on the requested id
+  // being structurally malformed — see id-recovery.ts. A well-formed uuid that
+  // isn't here is a genuine miss and falls through to the cross-session path
+  // below, which applies its own ownership policy and logging; guessing here
+  // would pre-empt that with a document the caller never asked for.
   const sameSession = getSessionUploads(sessionId);
-  if (sameSession.length === 1) {
-    logger.info('self-heal: id mismatch, served sole session upload', { requestedId: id, sessionId });
-    return rowToRecord(sameSession[0]);
-  }
-  if (sameSession.length > 1) {
-    const match = closestIdMatch(id, sameSession.map(r => r.id));
+  if (sameSession.length > 0 && !isWellFormedId(id)) {
+    if (sameSession.length === 1) {
+      logger.info('self-heal: malformed id, served sole session upload', { requestedId: id, sessionId });
+      return rowToRecord(sameSession[0]);
+    }
+    const match = recoverGarbledId(id, sameSession.map(r => r.id));
     if (match) {
-      logger.info('self-heal: id mismatch, fuzzy-matched session upload', {
-        requestedId: id, matchedId: match.id, distance: match.distance, sessionId,
+      logger.info('self-heal: malformed id, recovered session upload', {
+        requestedId: id, matchedId: match.id, distance: match.distance,
+        similarity: Number(match.similarity.toFixed(2)), sessionId,
       });
       const matched = sameSession.find(r => r.id === match.id);
       if (matched) return rowToRecord(matched);
@@ -275,34 +280,6 @@ export function getUpload(sessionId: string, id: string): UploadRecord | null {
     id, requestedBy: sessionId, ownedBy: foreign.session_id, name: foreign.name,
   });
   return rowToRecord(foreign);
-}
-
-/** Smallest Levenshtein distance between `id` and any string in `candidates`.
- * Only returns a match tight enough to be a plausible typo (<=3 edits on a
- * 36-char UUID), never a genuine guess at an unrelated id. */
-function closestIdMatch(id: string, candidates: string[]): { id: string; distance: number } | null {
-  let best: { id: string; distance: number } | null = null;
-  for (const c of candidates) {
-    const d = levenshtein(id, c);
-    if (d <= 3 && (!best || d < best.distance)) best = { id: c, distance: d };
-  }
-  return best;
-}
-
-function levenshtein(a: string, b: string): number {
-  const m = a.length, n = b.length;
-  const dp: number[] = new Array(n + 1);
-  for (let j = 0; j <= n; j++) dp[j] = j;
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
-      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-      prev = temp;
-    }
-  }
-  return dp[n];
 }
 
 /** Merge derived results (transcript, vision_desc, attachment_id, parsed) into the row. */

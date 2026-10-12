@@ -28,6 +28,7 @@ import { randomUUID, createHash } from 'crypto';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { logger } from '../utils/logger';
+import { isWellFormedId, recoverGarbledId } from './id-recovery';
 import {
   upsertChatAttachment,
   getChatAttachmentById,
@@ -745,19 +746,24 @@ export function getAttachment(id: string, sessionId?: string | null): Attachment
   if (sessionId) {
     try {
       const candidates = listChatAttachmentsBySession(sessionId, Date.now() - DURABLE_RETENTION_MS);
-      if (candidates.length === 1) {
-        logger.info('self-heal: id mismatch, served sole session attachment', { requestedId: id, sessionId });
-        const rec = rowToRecord(candidates[0]);
-        cacheRecord(rec);
-        return rec;
-      }
-      if (candidates.length > 1) {
-        const match = closestAttachmentIdMatch(id, candidates.map(r => r.id));
+      // Recovery is gated on the requested id being STRUCTURALLY MALFORMED —
+      // see id-recovery.ts. A well-formed UUID that simply isn't here is a real
+      // miss (possibly another session's live id) and must not be second-guessed,
+      // including when this session holds exactly one attachment.
+      if (candidates.length > 0 && !isWellFormedId(id)) {
+        if (candidates.length === 1) {
+          logger.info('self-heal: malformed id, served sole session attachment', { requestedId: id, sessionId });
+          const rec = rowToRecord(candidates[0]);
+          cacheRecord(rec);
+          return rec;
+        }
+        const match = recoverGarbledId(id, candidates.map(r => r.id));
         if (match) {
           const row = candidates.find(r => r.id === match.id);
           if (row) {
-            logger.info('self-heal: id mismatch, fuzzy-matched session attachment', {
-              requestedId: id, matchedId: match.id, distance: match.distance, sessionId,
+            logger.info('self-heal: malformed id, recovered session attachment', {
+              requestedId: id, matchedId: match.id, distance: match.distance,
+              similarity: Number(match.similarity.toFixed(2)), sessionId,
             });
             const rec = rowToRecord(row);
             cacheRecord(rec);
@@ -770,32 +776,50 @@ export function getAttachment(id: string, sessionId?: string | null): Attachment
   return null;
 }
 
-/** Smallest Levenshtein distance between `id` and any string in `candidates`.
- * Only returns a match tight enough to be a plausible typo (<=3 edits on a
- * 36-char UUID), never a genuine guess at an unrelated id. */
-function closestAttachmentIdMatch(id: string, candidates: string[]): { id: string; distance: number } | null {
-  let best: { id: string; distance: number } | null = null;
-  for (const c of candidates) {
-    const d = levenshteinDistance(id, c);
-    if (d <= 3 && (!best || d < best.distance)) best = { id: c, distance: d };
-  }
-  return best;
-}
-
-function levenshteinDistance(a: string, b: string): number {
-  const m = a.length, n = b.length;
-  const dp: number[] = new Array(n + 1);
-  for (let j = 0; j <= n; j++) dp[j] = j;
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
-      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
-      prev = temp;
+/** Valid attachment ids + names for a session: hot cache UNIONed with the
+ *  durable rows. Deliberately NOT `listAttachments()`, which reads only the
+ *  in-memory `bySession` index and therefore returns [] after a restart — the
+ *  exact moment an agent is most likely to be holding a stale id and most needs
+ *  a truthful answer. */
+export function listSessionAttachmentIds(sessionId: string): Array<{ id: string; name: string }> {
+  const out = new Map<string, string>();
+  const set = bySession.get(sessionId);
+  if (set) {
+    for (const id of set) {
+      const rec = store.get(id);
+      if (rec) out.set(rec.id, rec.name);
     }
   }
-  return dp[n];
+  try {
+    for (const r of listChatAttachmentsBySession(sessionId, Date.now() - DURABLE_RETENTION_MS)) {
+      if (!out.has(r.id)) out.set(r.id, r.name);
+    }
+  } catch { /* hot cache alone is still a useful answer */ }
+  return [...out].map(([id, name]) => ({ id, name }));
+}
+
+/** Lookup-miss error text that CARRIES THE VALID IDS inline.
+ *
+ *  WHY: a bare `no attachment with id "<x>"` gives the model nothing to correct
+ *  against, so it does the only thing it can — retries the same call with
+ *  another guessed variation of the same malformed id, burning turns until the
+ *  tool cap trips. Small/local models are the worst affected because mistyping
+ *  a 36-char id is what put them here in the first place. Telling it what DOES
+ *  exist, in the failure itself, turns an N-turn retry loop into one corrected
+ *  call — and the "no attachments at all" case explicitly says stop, because
+ *  there is no id that could ever work. */
+export function attachmentMissError(requestedId: string, sessionId?: string | null): string {
+  const base = `no attachment with id "${requestedId}" in this session`;
+  if (!sessionId) {
+    return `${base} — and there is no session context to resolve it against. Call list_attachments to see what is available.`;
+  }
+  const valid = listSessionAttachmentIds(sessionId);
+  if (valid.length === 0) {
+    return `${base} — this session has NO attachments at all (nothing was uploaded, or it aged out of the ${Math.round(DURABLE_RETENTION_MS / 3600000)}h retention window). Do NOT retry with a different id; tell the user no document is available.`;
+  }
+  const lines = valid.map(v => `  - ${v.id}  "${v.name}"`).join('\n');
+  return `${base}. Valid attachment_id${valid.length > 1 ? 's' : ''} for this session:\n${lines}\n`
+    + 'Copy one of the ids above EXACTLY as written — do not retype it from memory, and do not retry the id that just failed.';
 }
 
 /** Document descriptors for re-feeding into a chat turn — name + mime + bytes.
@@ -817,27 +841,44 @@ export function getSessionDocuments(
   }
 }
 
-/** List descriptors (no base64) for a session. */
+/** List descriptors (no base64) for a session.
+ *
+ *  Unions the hot cache with the durable rows. This used to read `bySession`
+ *  alone and return [] whenever the in-memory index was cold — i.e. after a
+ *  restart, while the documents themselves were still perfectly retrievable
+ *  from SQLite. That silent lie is no longer acceptable now that every
+ *  attachment-miss error tells the agent to call this tool to recover: an empty
+ *  answer here would dead-end the only escape route and send it back to
+ *  guessing ids. */
 export function listAttachments(sessionId: string): AttachmentDescriptor[] {
   sweep();
-  const set = bySession.get(sessionId);
-  if (!set) return [];
-  const out: AttachmentDescriptor[] = [];
-  for (const id of set) {
+  const describe = (rec: AttachmentRecord): AttachmentDescriptor => ({
+    id:          rec.id,
+    name:        rec.name,
+    mime:        rec.mime,
+    size:        rec.size,
+    diskPath:    rec.diskPath,
+    isLarge:     rec.size >= LARGE_FILE_THRESHOLD,
+    isParsed:    !!rec.parsedContent,
+    parseError:  rec.parseError,
+    parsedTokens: rec.parsedContent ? Math.ceil(rec.parsedContent.markdown.length / 4) : undefined,
+  });
+  const out = new Map<string, AttachmentDescriptor>();
+  for (const id of bySession.get(sessionId) ?? []) {
     const rec = store.get(id);
-    if (rec) out.push({
-      id:          rec.id,
-      name:        rec.name,
-      mime:        rec.mime,
-      size:        rec.size,
-      diskPath:    rec.diskPath,
-      isLarge:     rec.size >= LARGE_FILE_THRESHOLD,
-      isParsed:    !!rec.parsedContent,
-      parseError:  rec.parseError,
-      parsedTokens: rec.parsedContent ? Math.ceil(rec.parsedContent.markdown.length / 4) : undefined,
+    if (rec) out.set(rec.id, describe(rec));
+  }
+  // Durable backfill. Hot entries win — they carry parse state the row may not.
+  try {
+    for (const row of listChatAttachmentsBySession(sessionId, Date.now() - DURABLE_RETENTION_MS)) {
+      if (!out.has(row.id)) out.set(row.id, describe(rowToRecord(row)));
+    }
+  } catch (err) {
+    logger.warn('attachment-registry: listAttachments durable backfill failed', {
+      sessionId, error: (err as Error).message,
     });
   }
-  return out;
+  return [...out.values()];
 }
 
 /** Drop all attachments for a session (e.g. when the session is deleted). */
