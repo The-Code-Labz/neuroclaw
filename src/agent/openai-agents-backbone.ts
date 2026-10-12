@@ -192,14 +192,16 @@ async function runOnce(opts: RunBackboneOpts, toolCap?: number): Promise<RunBack
   // hermes (Grok) has slower pre-tool-call decision latency than other
   // OpenAI-compat providers — give it a longer idle leash than the default so
   // genuine "thinking before an image-gen tool_call" isn't mistaken for a hang.
-  // litellm goes the OTHER way — a SHORTER leash, but ONLY for MID-STREAM silence.
-  // It fronts a single-seat local GPU. Once streaming has begun the box owns the
-  // seat and emits `reasoning_content` deltas continuously (verified on the wire),
-  // so 75s of TOTAL silence there means dead, not thinking.
-  // NOTE: the original 95s cap was a Cloudflare artifact (524 after ~100s of origin
-  // silence). Internal DNS now resolves litellm to the services box on NetBird and
-  // Traefik has no respondingTimeouts — that ceiling is GONE. See
-  // config.openaiAgents.streamIdleMsLitellm / streamFirstEventMsLitellm.
+  // litellm (self-hosted local models) ALSO gets a longer mid-stream leash now
+  // (raised 75s -> 300s, 2026-10-12): local inference, especially thinking/
+  // reasoning variants, can go genuinely silent for well over 75s between
+  // emitted chunks during a heavy compute burst — not hung, just slower than
+  // the continuous-delta assumption the old 75s value relied on. 300s matches
+  // CLAUDE_IDLE_ABORT_MS so local models get the same total-silence grace as
+  // the claude plane. The old Cloudflare-524 ceiling (95s cap) no longer
+  // applies either — litellm now resolves via NetBird/Traefik, which has no
+  // respondingTimeouts. See config.openaiAgents.streamIdleMsLitellm /
+  // streamFirstEventMsLitellm.
   const idleMs = opts.providerKey === 'hermes'
     ? config.openaiAgents.streamIdleMsHermes
     : opts.providerKey === 'litellm'

@@ -730,7 +730,7 @@ export async function parseAttachment(id: string): Promise<'ok' | 'error' | 'not
 
 /** Look up an attachment by id. Returns the full record (including base64).
  *  Falls back to the durable store on a cache miss (e.g. after a restart). */
-export function getAttachment(id: string): AttachmentRecord | null {
+export function getAttachment(id: string, sessionId?: string | null): AttachmentRecord | null {
   sweep();
   const hot = store.get(id);
   if (hot) return hot;
@@ -738,7 +738,64 @@ export function getAttachment(id: string): AttachmentRecord | null {
     const row = getChatAttachmentById(id);
     if (row) { const rec = rowToRecord(row); cacheRecord(rec); return rec; }
   } catch { /* fall through */ }
+
+  // Same-session typo recovery: small/local models frequently mistype a long
+  // hex attachment id when retyping it from context several tokens later.
+  // Mirrors the fallback in session-uploads.ts's getUpload().
+  if (sessionId) {
+    try {
+      const candidates = listChatAttachmentsBySession(sessionId, Date.now() - DURABLE_RETENTION_MS);
+      if (candidates.length === 1) {
+        logger.info('self-heal: id mismatch, served sole session attachment', { requestedId: id, sessionId });
+        const rec = rowToRecord(candidates[0]);
+        cacheRecord(rec);
+        return rec;
+      }
+      if (candidates.length > 1) {
+        const match = closestAttachmentIdMatch(id, candidates.map(r => r.id));
+        if (match) {
+          const row = candidates.find(r => r.id === match.id);
+          if (row) {
+            logger.info('self-heal: id mismatch, fuzzy-matched session attachment', {
+              requestedId: id, matchedId: match.id, distance: match.distance, sessionId,
+            });
+            const rec = rowToRecord(row);
+            cacheRecord(rec);
+            return rec;
+          }
+        }
+      }
+    } catch { /* fall through to null below */ }
+  }
   return null;
+}
+
+/** Smallest Levenshtein distance between `id` and any string in `candidates`.
+ * Only returns a match tight enough to be a plausible typo (<=3 edits on a
+ * 36-char UUID), never a genuine guess at an unrelated id. */
+function closestAttachmentIdMatch(id: string, candidates: string[]): { id: string; distance: number } | null {
+  let best: { id: string; distance: number } | null = null;
+  for (const c of candidates) {
+    const d = levenshteinDistance(id, c);
+    if (d <= 3 && (!best || d < best.distance)) best = { id: c, distance: d };
+  }
+  return best;
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length, n = b.length;
+  const dp: number[] = new Array(n + 1);
+  for (let j = 0; j <= n; j++) dp[j] = j;
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = temp;
+    }
+  }
+  return dp[n];
 }
 
 /** Document descriptors for re-feeding into a chat turn — name + mime + bytes.

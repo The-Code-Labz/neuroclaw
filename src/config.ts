@@ -899,19 +899,27 @@ export const config = {
       // without loosening the watchdog for every other provider. Falls back to
       // streamIdleMs when unset.
       streamIdleMsHermes: parseInt(process.env.OPENAI_AGENTS_STREAM_IDLE_MS_HERMES ?? '240000', 10),
-      // litellm gets a SHORTER leash than the 120s default — the opposite of
-      // hermes above, for a concrete reason: litellm here sits behind Cloudflare,
-      // which 524s the connection after ~100s of origin silence. At 120s the
-      // generic watchdog is ABOVE that ceiling, so it could never fire first on
-      // this path — Cloudflare always won and we surfaced an opaque `error code:
-      // 524` instead of our own attributable abort. 75s puts the decision back on
-      // our side. Safe because these are SELF-HOSTED models generating at ~24
-      // tok/s with reasoning content streaming as it goes: 75s of TOTAL silence
-      // from a local model is dead, not thinking. See config.litellm.timeoutMs for
-      // the pre-header half of this bound and the measurements behind both.
+      // 2026-10-12 — RAISED 75s -> 300s. The 75s value assumed a local model
+      // "owns the GPU seat and emits reasoning_content deltas continuously" once
+      // streaming starts, so any total silence past that was dead, not thinking.
+      // That held for the models measured at the time, but thinking/reasoning
+      // local variants are observed to go genuinely silent for well over 75s
+      // between emitted chunks during heavy compute bursts (no token, no
+      // reasoning_content delta, nothing on the wire) — not hung, just slow,
+      // and local inference is a different speed class than cloud providers
+      // across the board. 75s was cutting live, healthy turns. 300s matches
+      // CLAUDE_IDLE_ABORT_MS (the claude plane's own genuine-silence bound), so
+      // local models now get the same total-silence grace as that plane instead
+      // of a tighter one. The old Cloudflare-524 reasoning for the original 75s
+      // no longer applies either way — litellm.neurolearninglabs.com resolves
+      // via NetBird/Traefik now (see streamFirstEventMsLitellm below), which has
+      // no respondingTimeouts ceiling, so nothing external forces this tight.
+      // Still bounded above by absoluteMaxMs (25m), so a turn cannot run away —
+      // this only widens how long genuine silence is tolerated before that wall.
+      // See config.litellm.timeoutMs for the pre-header half of this bound.
       // Falls back to streamIdleMs when unset.
       streamIdleMsLitellm: parseInt(
-        process.env.OPENAI_AGENTS_STREAM_IDLE_MS_LITELLM ?? '75000', 10,
+        process.env.OPENAI_AGENTS_STREAM_IDLE_MS_LITELLM ?? '300000', 10,
       ),
       // PRE-FIRST-EVENT budget for litellm, held SEPARATE from the mid-stream idle
       // above. These are two different waits and one number cannot serve both:

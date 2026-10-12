@@ -374,7 +374,7 @@ async function nbAddSource(args: { notebook_id?: string; source: string; force_a
   // still enforces notebook ownership on the resulting source row.
   if (!/^https?:\/\//i.test(source)) {
     const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
-    const rec = getAttachment(source);
+    const rec = getAttachment(source, ctx.sessionId);
     if (!rec) return { ok: false, error: `no attachment "${source}" — it may have expired or never existed` };
     const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
     if (!auth.ok) return { ok: false, error: auth.error };
@@ -400,7 +400,7 @@ async function nbAddSource(args: { notebook_id?: string; source: string; force_a
       }
     } else {
       const { getAttachment } = await import('../system/attachment-registry');
-      const rec = getAttachment(source);
+      const rec = getAttachment(source, ctx.sessionId);
       if (rec && rec.size > NOTEBOOK_SYNC_INGEST_MAX_BYTES) {
         const j = enqueueNotebookIngest({ notebookId: nbId, source, sessionId: ctx.sessionId ?? null, agentId: ctx.agentId });
         if (!j.ok) return { ok: false, error: j.error ?? 'enqueue failed' };
@@ -507,7 +507,7 @@ async function libAdd(
   }
   if (args.attachment_id) {
     const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
-    const rec = getAttachment(args.attachment_id);
+    const rec = getAttachment(args.attachment_id, ctx.sessionId);
     if (!rec) return { ok: false, error: `no attachment "${args.attachment_id}" — it may have expired` };
     const authz = authorizeAttachmentAccess(rec, ctx.sessionId);
     if (!authz.ok) return authz;
@@ -6125,7 +6125,7 @@ Requires ABACUS_API_KEY in .env.`,
     handler: async (args, ctx) => {
       const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
       const LARGE_THRESHOLD = parseInt(process.env.DOCUFLOW_LARGE_FILE_THRESHOLD_BYTES ?? String(1 * 1024 * 1024), 10);
-      const rec = getAttachment(args.id);
+      const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
       const auth = authorizeAttachmentAccess(rec, ctx.sessionId);
       if (!auth.ok) return auth;
@@ -6167,7 +6167,7 @@ Requires ABACUS_API_KEY in .env.`,
     shape:       S.getAttachmentParsedShape,
     handler: async (args, ctx) => {
       const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
-      const rec = getAttachment(args.id);
+      const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) {
         return { ok: false, error: `no attachment with id "${args.id}" — it may have expired (30 min TTL) or never existed` };
       }
@@ -6209,7 +6209,7 @@ Requires ABACUS_API_KEY in .env.`,
       // document by guessing an attachment_id (A.S.A.G.I by-id authz review).
       const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
       const { searchDocument, docRagEnabled } = await import('../system/doc-rag');
-      const rec = getAttachment(args.id);
+      const rec = getAttachment(args.id, ctx.sessionId);
       if (!rec) {
         return { ok: false, error: `no attachment with id "${args.id}" — it may have expired or never existed` };
       }
