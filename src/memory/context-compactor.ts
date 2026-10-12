@@ -479,10 +479,16 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
     return null;
   }
 
-  const [workingState, relevantBlock] = await Promise.all([
-    extractWorkingState(history, keepRecent),
-    buildRelevantMemoryBlock(input.newUserText ?? '', input.agentId ?? null),
-  ]);
+  // Sequential, not Promise.all: the retrieval query is now DERIVED from the
+  // working state (see buildRetrievalQuery). summarizeRange above is already
+  // sequential and is the slow call, so the added cost is one retrieval
+  // (~700ms measured) on a post-turn background path. Worth it — the parallel
+  // version could only ever query the bare last user message.
+  const workingState  = await extractWorkingState(history, keepRecent);
+  const relevantBlock = await buildRelevantMemoryBlock(
+    buildRetrievalQuery(workingState, history, keepRecent, input.newUserText),
+    input.agentId ?? null,
+  );
 
   // Persist the summary as a session_summary memory (also goes to vault).
   let summaryRef: { memory_id?: string; vault_path?: string } = {};
@@ -565,9 +571,32 @@ const SUMMARIZE_INSTRUCTION =
   'Use short bulleted sections. Aim for 400-800 words. Do not invent — every claim must trace to the transcript above. ' +
   'Do NOT answer the last question in the transcript; summarise the whole thing.';
 
+/**
+ * Drop a previous compaction's re-injected memory list before re-summarising.
+ *
+ * The compacted block is spliced in at history index 1 (see compactAnthropic /
+ * compactOpenAi in src/agent/alfred.ts). The NEXT compaction's cold range also
+ * starts at index 1 — so without this, every retrieved memory line gets fed
+ * back through the summariser and laundered into summary prose, where no
+ * relevance floor can ever reach it again. One bad row survives for the life
+ * of the session and compounds on each pass.
+ *
+ * The summary itself is deliberately left in — chaining summaries IS how
+ * compaction works. Only the memory list is dropped, and it is re-retrieved
+ * fresh (against a fresh query, through the floor) on every pass anyway.
+ *
+ * Anchored on the literal header rather than a new sentinel because live
+ * sessions already carry blocks written with it; a new marker would mean
+ * supporting both forms forever.
+ */
+export function stripReinjectedMemories(text: string): string {  // exported for compactor-relevance.test.ts
+  const at = text.indexOf(RELEVANT_MEMORY_HEADER);
+  return at === -1 ? text : text.slice(0, at).trimEnd();
+}
+
 async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
   const transcript = turns
-    .map(t => `[${t.role}] ${t.text}`)
+    .map(t => `[${t.role}] ${stripReinjectedMemories(t.text)}`)
     .join('\n\n')
     .slice(0, 64000);  // hard cap to keep the summarizer call bounded
 
@@ -591,14 +620,122 @@ async function summarizeRange(turns: HistoryTurn[]): Promise<string> {
   }
 }
 
+/**
+ * Retrieval query for the re-injected memory block.
+ *
+ * WAS `input.newUserText` — the single new user message, alone. That is the
+ * defect the user reported as "irrelevant memories chucked into context": on
+ * this box a large share of user turns are bare acknowledgements ("go", "ok go
+ * ahead", "status check", "anything else"), and a 2-word query against an 80k
+ * row vector store returns arbitrary nearest neighbours. Measured 2026-10-12,
+ * 10 real short turns from a live transcript, limit=3:
+ *
+ *   "go"               -> [preference] Felicity Working Directory      0.846
+ *                         [insight]    Decoupling Lovable Sheets GW    0.198
+ *   "anything else"    -> [procedural] Hard-fencing systemd cgroups    0.732
+ *                         [insight]    Quarantine needs dir-level ...  0.609
+ *   "status check"     -> [procedure]  Raphtalia Notes Hub Setup       0.796
+ *   "alright its restarted" -> 3 rows, all < 0.29
+ *
+ * 14 of 30 rows scored under the 0.58 pre-injection floor. The floor below is
+ * necessary but NOT sufficient — note that the systemd/quarantine/Raphtalia
+ * rows all PASS it while being plainly unrelated, because the composite is
+ * 0.6*relevance + 0.4*baseline and a thin query lets a popular row's baseline
+ * carry it. A thin query cannot be rescued by a threshold; it has to stop
+ * being thin.
+ *
+ * So the query is composed from what the conversation is actually about:
+ *   1. the distilled Task/Last-completed/Next-action block, which is the best
+ *      one-paragraph statement of the session's current work AND is already
+ *      paid for by extractWorkingState() — no new LLM call, and
+ *   2. the warm tail (the turns we are keeping), which is the "last few
+ *      messages" half, and
+ *   3. the new user text, which is the trigger but not the whole signal.
+ *
+ * Deliberately NOT a stopword/acknowledgement classifier. Classifying "is this
+ * message substantive" is brittle and was the wrong shape of fix — composing a
+ * richer query makes a thin trigger harmless without having to detect it.
+ */
+export function buildRetrievalQuery(   // exported for compactor-relevance.test.ts
+  workingState: string,
+  history:     HistoryTurn[],
+  keep:        number,
+  newUserText: string | undefined,
+): string {
+  const parts: string[] = [];
+  // Strip the display chrome extractWorkingState wraps around the raw block —
+  // the "review it before continuing" footer is instruction text, not signal.
+  if (workingState) {
+    const inner = workingState
+      .replace(/^\[Active Task[^\]]*\]\n?/, '')
+      .replace(/\nContext: A summary of all prior work[\s\S]*$/, '')
+      .trim();
+    if (inner) parts.push(inner);
+  }
+  // Per-part cap so one long assistant turn cannot dominate the embedding.
+  for (const t of history.slice(Math.max(1, history.length - keep))) {
+    if (t.text?.trim()) parts.push(t.text.trim().slice(0, 500));
+  }
+  if (newUserText?.trim()) parts.push(newUserText.trim().slice(0, 500));
+  // workingState is pushed first for two reasons: the overall cap can never
+  // truncate it away, AND the lexical pass inside searchStore truncates the
+  // query at 512 chars for URL safety (observed: "lexical query truncated for
+  // URL safety ... cap:512"). So the two retrieval passes deliberately see
+  // different amounts of this string — lexical gets the distilled task state,
+  // vector gets the full window. That is fine: the merge is max-blend, i.e.
+  // strongest evidence of relevance wins, so a richer vector query cannot be
+  // dragged down by the shorter lexical one. Ordering is load-bearing.
+  return parts.join('\n').replace(/\s+/g, ' ').trim().slice(0, 2000);
+}
+
+/** Marker for the re-injected memory list. Also the strip anchor in summarizeRange. */
+const RELEVANT_MEMORY_HEADER = '[Relevant memories]';
+
 async function buildRelevantMemoryBlock(query: string, agentId: string | null): Promise<string> {
   const limit = Math.max(0, config.compaction.reinjectMemories);
-  if (limit === 0 || !query.trim()) return '';
+  if (limit === 0) return '';
+  // Defence in depth. With the warm tail folded in by buildRetrievalQuery a
+  // thin query is now nearly unreachable, but a floor on signal is cheap and a
+  // 2-char query is strictly worse than injecting nothing.
+  if (query.replace(/\s/g, '').length < 24) {
+    logger.debug('compactor: retrieval query too thin, skipping memory re-injection', {
+      chars: query.replace(/\s/g, '').length,
+    });
+    return '';
+  }
   try {
     const result = await retrieve({ query, agentId, limit });
     if (result.total === 0) return '';
-    const lines: string[] = ['', '', '[Relevant memories]'];
-    for (const h of result.raw.slice(0, limit)) {
+    // Same floor, same config key, as the per-turn pre-injection path in
+    // memory-tools.ts. This function previously injected result.raw unfiltered,
+    // so raising MEMORY_PREINJECT_MIN_SCORE to 0.58 on 2026-10-08 fixed exactly
+    // ONE of the two injectors — this one kept admitting everything the store
+    // returned above its raw 0.30 cosine. Read the floor from config.memory
+    // rather than config.compaction on purpose: two different thresholds for
+    // "is this memory relevant enough to show a model" is a bug generator.
+    const minScore = Number.isFinite(config.memory.preinjectMinScore)
+      ? config.memory.preinjectMinScore
+      : 0;
+    // `?? 0` is fail-CLOSED, deliberately diverging from memory-tools.ts which
+    // uses `?? 1`. There, a test pins "hits must never silently vanish" and the
+    // type makes score mandatory, so fail-open is a guarded choice. Here there
+    // is no such invariant and this block is purely additive context — dropping
+    // a scoreless row costs nothing, injecting one defeats the filter.
+    const all  = result.raw.slice(0, limit);
+    const kept = minScore > 0 ? all.filter(h => (h.score ?? 0) >= minScore) : all;
+    if (kept.length === 0) {
+      logger.debug('compactor: all retrieved memories below floor, injecting none', {
+        considered: all.length, minScore,
+      });
+      return '';
+    }
+    if (kept.length < all.length) {
+      logger.debug('compactor: dropped low-scoring memories from re-injection', {
+        kept: kept.length, dropped: all.length - kept.length, minScore,
+      });
+    }
+    const lines: string[] = ['', '', RELEVANT_MEMORY_HEADER];
+    for (const h of kept) {
       const tag = h.type ? `[${h.type}]` : '';
       const where = h.memory_id ? ` (${h.memory_id})` : '';
       lines.push(`- ${tag} ${h.title}${where} — ${h.summary.slice(0, 200)}`);
