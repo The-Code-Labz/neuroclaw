@@ -48,8 +48,18 @@ import { logger } from '../utils/logger';
 
 export const ARCHIVE_DIR = path.join(process.cwd(), 'backups', 'memory-deletions');
 
-/** Reason a row is being deleted — recorded so the log is auditable by cause. */
-export type DeleteReason = 'dedupe' | 'prune';
+/**
+ * Reason a row is being deleted — recorded so the log is auditable by cause.
+ *
+ * 'backfill' is a one-time migration collapsing rows the nightly steps
+ * structurally CANNOT reach. Measured on the compactor's session summaries:
+ * every title was unique by construction so dedupe never matched a single one,
+ * and importance 0.6 / salience 0.54 fails prune's <0.4 AND <0.2 predicate — 0
+ * of 268 rows eligible. Distinct from 'dedupe' on purpose: a nightly merge
+ * recurs, a backfill does not, and conflating them makes "is this leak still
+ * leaking?" unanswerable from the archive alone.
+ */
+export type DeleteReason = 'dedupe' | 'prune' | 'backfill';
 
 export interface ArchiveRecord {
   deleted_at: string;

@@ -29,6 +29,16 @@
  */
 import { test, mock, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+// Sandbox the SQLite path BEFORE anything can call getDb(). maybeCompactHistory
+// calls logHive() on a successful pass, and logHive has no stub seam — it writes
+// directly to getDb(). Unsandboxed, this suite appends `memory_extracted` rows
+// to the PRODUCTION hive_mind table, which is the only record of whether real
+// compaction fires. See the same guard in src/agent/compaction-model-thread.test.ts.
+process.env.DB_PATH = join(mkdtempSync(join(tmpdir(), 'nclaw-compact-rel-')), 'test.db');
 
 process.env.MEMORY_PREINJECT_MIN_SCORE  = '0.58';
 process.env.COMPACT_REINJECT_MEMORIES   = '3';

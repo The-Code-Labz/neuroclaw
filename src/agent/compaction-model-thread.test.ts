@@ -29,11 +29,26 @@
  */
 import { test, mock, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // Keep the working-state extractor out of the picture: it is a second LLM
 // call, and this test's subject is the trigger window, not the summary body.
 process.env.COMPACT_EXTRACT_WORKING_STATE = 'false';
+
+// Sandbox the SQLite path. saveSessionSummaryTool is stubbed below (see the
+// mock.module comment) so no memory row is written — but maybeCompactHistory
+// ALSO calls logHive() on success, and logHive goes straight to getDb() with no
+// stub. Unsandboxed, every run of this suite appended a real `memory_extracted`
+// row to the PRODUCTION hive_mind table, carrying this file's own fixtures
+// (memory_id "test-mem", tokens_before 300005): 16 rows on 2026-09-25, 27 more
+// on 2026-10-12. Not cosmetic — hive_mind is the only record of whether
+// production compaction actually fires, and the test rows outnumbered the real
+// ones 45 to 1, so reading it answered the wrong question entirely.
+// getDb() is lazy and config.db.path is a getter, so setting this before the
+// first getDb() call is sufficient.
+process.env.DB_PATH = join(mkdtempSync(join(tmpdir(), 'nclaw-compact-model-')), 'test.db');
 
 // ── Behavioural half: does passing `model` change the compaction outcome? ────
 //
