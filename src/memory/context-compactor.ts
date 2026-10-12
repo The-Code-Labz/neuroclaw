@@ -490,21 +490,18 @@ export async function maybeCompactHistory(input: MaybeCompactInput): Promise<Com
     input.agentId ?? null,
   );
 
-  // Persist the summary as a session_summary memory (also goes to vault).
+  // Persist the summary as a session_summary memory — ONE row per session,
+  // rewritten in place on each pass (see upsertCompactionSummary).
   let summaryRef: { memory_id?: string; vault_path?: string } = {};
   try {
-    const wrote = await saveSessionSummaryTool({
+    summaryRef = await upsertCompactionSummary({
       summary,
-      title:      `Compacted context — ${new Date().toISOString().slice(0, 19).replace('T', ' ')}`,
-      tags:       ['auto_compact', 'session_summary'],
-      importance: 0.6,
-      agent_id:   input.agentId ?? null,
-      agent_name: input.agentName ?? null,
-      session_id: input.sessionId ?? null,
+      agentId:   input.agentId ?? null,
+      agentName: input.agentName ?? null,
+      sessionId: input.sessionId ?? null,
     });
-    summaryRef = { memory_id: wrote.memory_id, vault_path: wrote.vault_path };
   } catch (err) {
-    logger.warn('compactor: saveSessionSummaryTool failed', { error: (err as Error).message });
+    logger.warn('compactor: summary persist failed', { error: (err as Error).message });
   }
 
   const tokensReclaimed = estimateRangeTokens(cold);
@@ -592,6 +589,87 @@ const SUMMARIZE_INSTRUCTION =
 export function stripReinjectedMemories(text: string): string {  // exported for compactor-relevance.test.ts
   const at = text.indexOf(RELEVANT_MEMORY_HEADER);
   return at === -1 ? text : text.slice(0, at).trimEnd();
+}
+
+/** Stable, session-scoped title. Exported so the test can assert the upsert key. */
+export function compactionSummaryTitle(sessionId: string | null): string {
+  return sessionId
+    ? `Compacted context — session ${sessionId.slice(0, 8)}`
+    : `Compacted context — ${new Date().toISOString().slice(0, 19).replace('T', ' ')}`;
+}
+
+/** An auto-compact summary row carries both tags; a manual save_session_summary does not. */
+function isAutoCompactRow(row: { tags?: unknown }): boolean {
+  const t = row.tags;
+  const arr: unknown[] = Array.isArray(t)
+    ? t
+    : typeof t === 'string' ? (() => { try { const p = JSON.parse(t); return Array.isArray(p) ? p : []; } catch { return []; } })()
+    : [];
+  return arr.includes('auto_compact');
+}
+
+/**
+ * Write ONE session_summary row per session and rewrite it in place thereafter.
+ *
+ * Every compaction used to INSERT a fresh row under a timestamped title, so a
+ * long session accumulated one row per pass — 66 for the worst live session,
+ * 127 redundant rows across 14 sessions. Every title was unique by construction,
+ * so title-based dedup could never merge a single one of them.
+ *
+ * Replacing is NOT lossy, and that is the load-bearing fact. The compacted block
+ * is spliced in at history index 1 and the next pass's cold range also starts at
+ * index 1 — so pass N's summariser input CONTAINS pass N-1's summary. Each
+ * summary already supersedes its predecessor; keeping both stored the same
+ * narrative twice, once truncated.
+ *
+ * Deliberately NOT pushed down into saveSessionSummaryTool: that chaining
+ * invariant is a property of this call site. A manual save_session_summary from
+ * an agent carries no such guarantee, so replacing one WOULD lose content — hence
+ * the auto_compact tag check before adopting an existing row.
+ *
+ * A null sessionId (no upsert key) falls back to the old insert-per-pass
+ * behaviour under a timestamped title. Those are already the minority and a
+ * session is detached — session_id nulled — only when it is deleted, which is
+ * after its last compaction.
+ */
+export async function upsertCompactionSummary(opts: {   // exported for compactor-summary-upsert.test.ts
+  summary:   string;
+  agentId:   string | null;
+  agentName: string | null;
+  sessionId: string | null;
+}): Promise<{ memory_id?: string; vault_path?: string }> {
+  const title = compactionSummaryTitle(opts.sessionId);
+
+  if (opts.sessionId) {
+    try {
+      const { getMemoryStore } = await import('./memory-store');
+      const store = await getMemoryStore();
+      const existing = (await store.listMemoryIndex({
+        type: 'session_summary', sessionId: opts.sessionId, limit: 20, order: 'asc',
+      })).find(isAutoCompactRow);
+      if (existing) {
+        // updateMemory re-enqueues the embedding job on a content change, so the
+        // vector tracks the rewritten summary instead of the first pass's text.
+        await store.updateMemory(existing.id, { title, summary: opts.summary });
+        return { memory_id: existing.id };
+      }
+    } catch (err) {
+      // Lookup unavailable (store outage). Fall through and insert: an extra row
+      // is strictly better than dropping the summary this pass produced.
+      logger.debug('compactor: summary upsert lookup failed, inserting', { error: String(err) });
+    }
+  }
+
+  const wrote = await saveSessionSummaryTool({
+    summary:    opts.summary,
+    title,
+    tags:       ['auto_compact', 'session_summary'],
+    importance: 0.6,
+    agent_id:   opts.agentId,
+    agent_name: opts.agentName,
+    session_id: opts.sessionId,
+  });
+  return { memory_id: wrote.memory_id, vault_path: wrote.vault_path };
 }
 
 async function summarizeRange(turns: HistoryTurn[]): Promise<string> {

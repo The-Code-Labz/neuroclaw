@@ -142,7 +142,20 @@ export const supabaseStore: MemoryStore = {
     }
     if (!Object.keys(upd).length) return;
     const { error } = await getSupabase().from('memory_index').update(upd).eq('id', id);
-    if (error) logger.warn('mem: updateMemory failed', { id, err: error.message });
+    if (error) { logger.warn('mem: updateMemory failed', { id, err: error.message }); return; }
+
+    // Re-embed when the CONTENT changed. indexMemory enqueues an embedding job;
+    // updateMemory never did — so any content rewrite left the vector pointing at
+    // the superseded text, and vector recall matched the row by words it no longer
+    // contains. Read back rather than trusting the patch: a title-only patch must
+    // still embed the row's existing summary (embed source is summary ?? title).
+    // Salience/importance-only updates — the dream-cycle hot path — skip this.
+    if (patch.summary === undefined && patch.title === undefined) return;
+    const row = await this.getMemoryIndexById(id);
+    const embedSource = (row?.summary ?? row?.title ?? '').trim();
+    if (embedSource) {
+      try { enqueueJob('embedding_generate', { target: 'memory', rowId: id, text: embedSource }, 4); } catch { /* non-fatal */ }
+    }
   },
 
   async deleteMemory(id): Promise<boolean> {
