@@ -35,6 +35,8 @@ export interface ReviewFailureDecision {
   suppress:    boolean;
   /** Storm count of this signature within the run so far. */
   stormCount:  number;
+  /** Threshold the storm count was evaluated against (varies by outcome). */
+  threshold?:  number;
   /** A confidence-gated stored fix to fold into the critique, if any. */
   injectFix:   string | null;
   fixKind:     'trusted' | 'prior' | 'none';
@@ -164,6 +166,10 @@ export function onToolFailed(opts: {
   error:    string;
   outcome:  ToolOutcome;
   runId?:   string;
+  /** Optional per-target scope (e.g. an ssh machine name). Folded into the
+   *  failure signature so storms are counted per target — one dead host must
+   *  not trip the breaker for healthy hosts on the same tool. */
+  scopeKey?: string;
 }): ReviewFailureDecision {
   const shadow = config.selfHeal.shadowMode;
   const noop: ReviewFailureDecision = {
@@ -176,7 +182,9 @@ export function onToolFailed(opts: {
     const ev: FailureEvent = buildFailureEvent({
       phase:       'tool',
       rawError,
-      artifactRef: opts.toolName,
+      // scopeKey rides in artifactRef → becomes the signature's moduleIdent
+      // component ("ssh_run#megatron"), keeping per-target counters separate.
+      artifactRef: opts.scopeKey ? `${opts.toolName}#${opts.scopeKey}` : opts.toolName,
       runId:       opts.runId,
     });
 
@@ -199,6 +207,7 @@ export function onToolFailed(opts: {
       signature:  ev.signature,
       suppress:   storm && config.selfHeal.stormBreakerActive,
       stormCount,
+      threshold,
       injectFix:  (config.selfHeal.fixInjectionActive && fix.kind === 'trusted') ? fix.fix : null,
       fixKind:    fix.kind,
       shadow,
