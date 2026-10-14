@@ -502,24 +502,47 @@ export async function invokeTool(params: {
     }
 
     // Settled failure: feed the tool phase into the self-heal storm-breaker.
-    if (lastOutcome !== 'success') {
+    // Exception: errorType 'command' means the tool transport itself succeeded
+    // and the REMOTE command merely exited non-zero (ssh_run & friends — e.g.
+    // grep finding no match, a failing health check). That is command output,
+    // not a connection/tool failure: stdout/stderr are intact, and counting it
+    // toward the breaker is a false positive that locks out the tool.
+    const remoteCommandFailure =
+      lastOutcome !== 'success' &&
+      lastResult !== null &&
+      typeof lastResult === 'object' &&
+      (lastResult as { errorType?: unknown }).errorType === 'command';
+
+    if (lastOutcome !== 'success' && !remoteCommandFailure) {
       const rawError =
         lastError instanceof Error
           ? lastError.message
           : lastResult && typeof lastResult === 'object'
             ? String((lastResult as { error?: string }).error ?? '')
             : String(lastError ?? '');
+      // Per-target storm scoping: tools addressed at a named target
+      // (ssh_run/ssh_upload/ssh_download carry a `machine` arg) count storms
+      // per target, so one dead host cannot trip the breaker for healthy ones.
+      const argsObj = params.args as { machine?: unknown } | null | undefined;
+      const scopeKey =
+        argsObj && typeof argsObj.machine === 'string' && argsObj.machine
+          ? argsObj.machine
+          : undefined;
       const decision = onToolFailed({
         toolName: name,
         error: rawError || `${name} settled as ${lastOutcome}`,
         outcome: lastOutcome,
         runId: ctx.runId ?? undefined,
+        scopeKey,
       });
       if (decision.suppress) {
         suppressedByBreaker = true;
         lastResult = {
           ok: false,
-          error: `Self-heal storm-breaker suppressed repeated ${lastOutcome} failures for ${name}. Try again shortly.`,
+          // No timed cooldown exists — the counter is per-run and resets on
+          // the next run. State stormCount + threshold and the real remedy
+          // (end the turn / change approach) instead of implying a wait.
+          error: `Self-heal storm-breaker: ${name}${scopeKey ? ` on '${scopeKey}'` : ''} hit ${decision.stormCount} settled ${lastOutcome} failures this run (threshold ${decision.threshold ?? '?'}). This guard has no timed cooldown — pausing does not clear it; it lifts on the next run. End the turn and start fresh, or use a different approach or target.`,
         };
         return maybeCompressToolResult(name, category, lastResult, ctx);
       }
