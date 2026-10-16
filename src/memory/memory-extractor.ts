@@ -7,6 +7,7 @@ import { logHive } from '../system/hive-mind';
 import { incrementMetric } from '../system/metrics';
 import { searchMemoryIndex } from './memory-service';
 import { repairTruncatedJson } from '../utils/json-repair';
+import { isIncompleteTurnText, demoteIncompleteTurnMemory } from './incomplete-turn';
 
 // LLM-backed memory extractor. Reads a recent (user, assistant) exchange and
 // classifies it into a structured memory candidate. Returns null when the
@@ -24,6 +25,17 @@ export interface ExtractInput {
   user_text?:  string;          // last user turn
   assistant_text: string;        // current assistant turn / event payload
   context_hint?: string;         // optional extra context (e.g. "user said: 'remember this'")
+  /**
+   * The turn this exchange came from ended in a bail/abort, not a real answer.
+   *
+   * Only set it when you know from OUTSIDE `assistant_text` — specifically when
+   * that field is a WINDOW of a longer message (session-archiver), since the
+   * bail marker is appended and lives in the last window only. Leave it
+   * undefined on the live path and extract() self-detects from the full text.
+   *
+   * See memory/incomplete-turn.ts for why this exists and what it bounds.
+   */
+  turn_incomplete?: boolean;
 }
 
 export interface ExtractedEntity {
@@ -742,16 +754,41 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
     relationships,
   };
 
+  // INCOMPLETE-TURN GUARD — see memory/incomplete-turn.ts.
+  //
+  // Bail paths complete the turn instead of throwing, so by here a 45-minute
+  // abandoned investigation looks exactly like a finished answer. Worse, the
+  // prompt above only saw `assistant_text.slice(0, 6000)` and the bail note is
+  // appended, so on a long turn the model never had the evidence either.
+  //
+  // Detection runs over the FULL text, not the prompted slice, for that reason.
+  // `turn_incomplete` wins when the caller set it: the archiver passes windows
+  // of a longer message and knows something this function cannot.
+  //
+  // This is the shared choke point for BOTH write paths (memory-pipeline's
+  // ingestExchange and session-archiver's direct indexMemory), which is exactly
+  // why the guard lives here rather than at either call site.
+  const turnIncomplete = input.turn_incomplete ?? isIncompleteTurnText(text);
+  const guarded = demoteIncompleteTurnMemory(memory, turnIncomplete);
+  if (guarded.demoted) {
+    logger.info('memory-extractor: demoted permanent memory from an incomplete turn', {
+      title: memory.title, from: memory.type, to: guarded.memory.type,
+      importance: memory.importance,
+      detected: input.turn_incomplete === undefined ? 'self' : 'caller',
+      session_id: input.session_id ?? null, agent_id: input.agent_id ?? null,
+    });
+  }
+
   try {
-    logHive('archivist_extracted', `memory-extractor: Archivist extracted "${memory.title}" (${memory.type}, importance ${memory.importance.toFixed(2)})`, input.agent_id ?? undefined, {
-        type:       memory.type,
-        importance: memory.importance,
-        confidence: memory.confidence,
-        tags:       memory.tags,
+    logHive('archivist_extracted', `memory-extractor: Archivist extracted "${guarded.memory.title}" (${guarded.memory.type}, importance ${guarded.memory.importance.toFixed(2)})`, input.agent_id ?? undefined, {
+        type:       guarded.memory.type,
+        importance: guarded.memory.importance,
+        confidence: guarded.memory.confidence,
+        tags:       guarded.memory.tags,
         session_id: input.session_id ?? null,
         agent_name: input.agent_name ?? null,
       });
   } catch { /* never let hive logging crash extraction */ }
 
-  return memory;
+  return guarded.memory;
 }

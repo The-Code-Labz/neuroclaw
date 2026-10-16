@@ -19,6 +19,7 @@ import { extract, type ExtractInput } from './memory-extractor';
 import { indexMemory, attachMemoryGraph } from './memory-service';
 import { initialSalience } from './memory-scorer';
 import { isDuplicateMemory, checkMemoryWriteBudget, recordMemoryWrite } from './memory-pipeline';
+import { isIncompleteTurnText } from './incomplete-turn';
 
 /** Matches extract()'s internal assistant_text slice — windowing wider loses content. */
 const ASSISTANT_WINDOW = 6000;
@@ -336,6 +337,13 @@ export function buildExchangeInputs(
     if (m.role === 'assistant') {
       const content = (m.content ?? '').trim();
       if (!content) continue;
+      // Incomplete-turn provenance is computed on the WHOLE message and then
+      // carried onto every window derived from it. The bail marker is appended
+      // by the provider, so it lands in the LAST window only — letting extract()
+      // self-detect per window would leave 18 of 19 windows on a 113KB turn
+      // (the largest observed) looking like a completed answer. See
+      // memory/incomplete-turn.ts.
+      const turnIncomplete = isIncompleteTurnText(content);
       for (let off = 0; off < content.length; off += ASSISTANT_WINDOW) {
         inputs.push({ messageId: m.id, input: {
           source:         'chat',
@@ -345,6 +353,7 @@ export function buildExchangeInputs(
           user_text:      lastUser,
           assistant_text: content.slice(off, off + ASSISTANT_WINDOW),
           context_hint:   `archived session: ${session.title ?? session.id}`,
+          turn_incomplete: turnIncomplete,
         } });
       }
     } else {
