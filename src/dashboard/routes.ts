@@ -37,6 +37,8 @@ import { translateClaudeError } from '../utils/claudeErrorLabel';
 import { escapeHtmlText } from '../skills/canvas/srcdoc';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import { getMemoryStore } from '../memory/memory-store';
+import { searchMemoriesReadOnly } from '../memory/memory-retriever';
+import { buildMemoryGraph, MAX_GRAPH_NODES } from '../memory/memory-graph';
 import {
   startImport, cancelImport, importEvents,
 } from '../memory/memory-importer';
@@ -4648,6 +4650,25 @@ except Exception as e:
     const offset = intQuery(c.req.query('offset'), 0);
     const type  = c.req.query('type');
     const sessionId = c.req.query('sessionId');
+    const q = (c.req.query('q') ?? '').trim();
+
+    // SERVER-SIDE SEARCH. The Memory tab used to filter client-side over only
+    // the rows already scrolled into view — with ~79k memories and a 100-row
+    // page, "search" saw <0.2% of the corpus and silently reported nothing for
+    // anything not yet paged in. Same defect class the Notes tab had.
+    //
+    // Routed through the production hybrid (vector + lexical + MMR) rather than
+    // a LIKE scan, so the dashboard shows what an AGENT would retrieve — that
+    // equivalence is what makes the view diagnostically useful. The read-only
+    // variant is required: retrieve() stamps last_accessed on every hit, which
+    // feeds salience and decay, so browsing would promote whatever a human
+    // happened to look at.
+    if (q) {
+      const hits = await searchMemoriesReadOnly(q, Math.min(limit + offset, 500));
+      const filtered = type && type !== 'all' ? hits.filter(h => h.type === type) : hits;
+      return c.json(filtered.slice(offset, offset + limit));
+    }
+
     // Route through the active memory store (sqlite|supabase). The store has no
     // offset param, so over-fetch limit+offset and slice for pagination.
     const rows = await (await getMemoryStore()).listMemoryIndex({
@@ -4656,6 +4677,30 @@ except Exception as e:
       sessionId: sessionId ?? undefined,
     });
     return c.json(rows.slice(offset, offset + limit));
+  });
+
+  // Mind-map data. Edges are the SAME "same fact" relation the nightly dedupe
+  // pass merges on and retrieval diversity suppresses on — so a dense cluster on
+  // screen is literally a redundancy cluster eating retrieval slots, not a
+  // decorative projection. See memory-graph.ts.
+  app.get('/api/memory/graph', async (c) => {
+    const limit = intQuery(c.req.query('limit'), 250, MAX_GRAPH_NODES);
+    const type  = c.req.query('type');
+    const q     = (c.req.query('q') ?? '').trim();
+
+    const rows = q
+      ? await searchMemoriesReadOnly(q, limit)
+      : await (await getMemoryStore()).listMemoryIndex({
+          limit,
+          type: type && type !== 'all' ? type : undefined,
+        });
+
+    const scoped = q && type && type !== 'all' ? rows.filter(r => r.type === type) : rows;
+    return c.json(buildMemoryGraph(scoped.map(r => ({
+      id: r.id, type: r.type, title: r.title, summary: r.summary,
+      tags: r.tags, importance: r.importance, salience: r.salience,
+      agent_id: r.agent_id, created_at: r.created_at,
+    }))));
   });
 
   app.get('/api/memory/index/stats', async (c) => {

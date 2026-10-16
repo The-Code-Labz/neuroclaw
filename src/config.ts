@@ -271,6 +271,28 @@ export const config = {
       // the same scale as the vector pass before the two are merged+sorted.
       // Set false to restore the pre-D5 baseline-only lexical score.
       lexicalRelevanceEnabled: (process.env.MEMORY_LEXICAL_RELEVANCE_ENABLED ?? 'true').toLowerCase() !== 'false',
+      // D7 — retrieval DIVERSITY (MMR). Relevance-sort-then-slice gives every
+      // restatement of one fact a near-identical score, so N restatements take N
+      // consecutive slots and N-1 other facts never reach the agent. Measured on
+      // the live corpus over 25 realistic queries: top-20 median 18/20 distinct
+      // (worst 9/20, one 7-slot cluster) — survivable; but top-5 worst case was
+      // 4 of 5 slots on ONE fact, and small-limit callers are precisely the ones
+      // whose results go straight into agent context.
+      //
+      // lambda sweep {0.5..0.9} on the same corpus: diversity SATURATES at >=0.8,
+      // so a lower lambda buys no extra distinct facts and only risks demoting
+      // the right answer (at 0.5 the true best hit left the top-20 entirely).
+      // Hence 0.9, plus rank-1 pinning in memory-diversity.ts. Set lambda to 1
+      // to disable — that path is a plain prefix slice, provably identical to
+      // the pre-D7 behaviour.
+      mmrLambda: Math.max(0, Math.min(1, parseFloat(process.env.MEMORY_MMR_LAMBDA ?? '0.9'))),
+      // MMR can only reorder what it is handed, so a pool equal to the output
+      // limit makes it a no-op — the pool MUST be larger than the limit. Latency
+      // is flat out to limit=200 (candidate pool saturates ~46), so over-fetching
+      // costs nothing. Clamped >=1 so a bad value degrades to "no over-fetch"
+      // (MMR inert) rather than to a pool smaller than the limit (truncated
+      // results — a correctness bug dressed as a config typo).
+      mmrPoolFactor: Math.max(1, parseInt(process.env.MEMORY_MMR_POOL_FACTOR ?? '3', 10)),
       // Max chars of the LEXICAL search query sent to the store. Bounds the
       // SUPABASE path specifically: PostgREST `.textSearch()` is a GET, so the
       // query rides in the URL and an unbounded one 414s ("URI too long") —

@@ -1,4 +1,5 @@
 import { touchMemoryAccess, type MemoryIndexRow } from './memory-service';
+import { mmrSelect } from './memory-diversity';
 import { getMemoryStore } from './memory-store';
 import { embedText } from './embeddings';
 import { rankScore, clamp01, lexTokens, lexicalRelevanceFor } from './memory-scorer';
@@ -173,11 +174,26 @@ async function searchStore(
   query: string,
   limit: number,
   opts?: { agentId?: string | null; sessionId?: string | null },
+  // Optional side channel: collects the FULL store row for every candidate seen.
+  // RetrievalHit deliberately carries no raw row — 20 full rows was the single
+  // largest slice of an ~11.7k-token agent memory call, and search_memory is
+  // compression-exempt. The dashboard needs those rows (importance, salience,
+  // tags, created_at) but is not token-constrained, so it opts in here instead
+  // of the hit shape being widened for everybody. retrieve() passes nothing, so
+  // the agent path is byte-identical to before.
+  rowSink?: Map<string, MemoryIndexRow>,
 ): Promise<RetrievalHit[]> {
   const store = await getMemoryStore();
   const { config } = await import('../config');
   const source: RetrievalSource = config.memory.backend === 'supabase' ? 'supabase' : 'sqlite';
   const merged = new Map<string, RetrievalHit>();
+
+  // D7 — over-fetch so MMR has something to choose BETWEEN. Both passes below
+  // fetch poolSize, not limit; the extra candidates are discarded by the
+  // selection step at the bottom and never reach the caller, so the per-hit
+  // access-timestamp write in retrieve() stays bounded by `limit` and this does
+  // not inflate the write load.
+  const poolSize = Math.max(limit, limit * config.memory.mmrPoolFactor);
 
   // QUERY_MIN_CHARS, not config.embeddings.minChars. That config value
   // (MEMORY_EMBEDDING_MIN_CHARS, default 30) is a WRITE-side guard: don't spend an
@@ -198,15 +214,16 @@ async function searchStore(
   // site was the sole omission. memory-vector-recall.test.ts pins that.
   const queryEmb = await embedText(query, QUERY_MIN_CHARS);
   if (queryEmb) {
-    const hits = await store.matchByVector(Array.from(queryEmb.vector), limit);
+    const hits = await store.matchByVector(Array.from(queryEmb.vector), poolSize);
     for (const row of hits) {
       const baseline = rankScore({ salience: row.salience, importance: row.importance, created_at: row.created_at, type: row.type });
       const blended  = clamp01((0.6 * row.similarity + 0.4 * baseline) * affinityMultiplier(row, opts));
       merged.set(row.id, rowToHit(row, source, blended));
+      rowSink?.set(row.id, row);
     }
   }
 
-  const lexical = await store.searchMemoryIndex(query, limit);
+  const lexical = await store.searchMemoryIndex(query, poolSize);
   // D5 — hoisted out of the loop: re-tokenising the query per hit is pure waste.
   // Empty set (blank / stopword-only / punctuation query) means relevance is
   // unknowable, so we fall back to the pre-D5 baseline-only score rather than
@@ -249,6 +266,7 @@ async function searchStore(
     // of relevance wins". Rewarding agreement between the passes would be a new
     // ranking POLICY, not a bug fix, and it has not been measured.
     //
+    rowSink?.set(r.id, r);
     const prior = merged.get(r.id);
     if (prior) {
       merged.set(r.id, combineProvenance(prior, scored));
@@ -257,7 +275,39 @@ async function searchStore(
     merged.set(r.id, rowToHit(r, source, scored));
   }
 
-  return Array.from(merged.values()).sort((a, b) => b.score - a.score).slice(0, limit);
+  // D7 — relevance order first (that stays the contract), then diversify the
+  // SELECTION. mmrSelect pins rank 1 and never re-sorts, so the top hit is
+  // identical to what a plain slice would have returned; only the slots behind
+  // it change, and only to drop restatements of something already emitted.
+  const ranked = Array.from(merged.values()).sort((a, b) => b.score - a.score);
+  return mmrSelect(ranked, limit, config.memory.mmrLambda);
+}
+
+/**
+ * Hybrid search WITHOUT the access-timestamp side effect.
+ *
+ * Same vector+lexical fusion and same MMR selection an agent gets — so the
+ * dashboard shows what the agent would see, which is the only way browsing is
+ * diagnostically useful. The difference is that retrieve() marks every returned
+ * hit as accessed, and `last_accessed` feeds salience and decay. A human
+ * paging through the Memory tab would otherwise silently promote whatever they
+ * happened to look at, and the UI's own search would become a ranking input.
+ * Browsing must not rewrite the thing being browsed.
+ */
+export async function searchMemoriesReadOnly(
+  query: string,
+  limit = 50,
+): Promise<Array<MemoryIndexRow & { score: number }>> {
+  const capped = Math.max(1, Math.min(limit, 500));
+  const rows = new Map<string, MemoryIndexRow>();
+  const hits = await searchStore(query, capped, undefined, rows);
+  // Preserve the ranked order the fusion + MMR produced; drop any hit whose row
+  // did not survive the sink (cannot happen today — every hit is created FROM a
+  // row — but a future pass that synthesises hits should not crash the UI).
+  return hits.flatMap(h => {
+    const row = h.memory_id ? rows.get(h.memory_id) : undefined;
+    return row ? [{ ...row, score: h.score }] : [];
+  });
 }
 
 // ── Public retrieve() ────────────────────────────────────────────────────────
