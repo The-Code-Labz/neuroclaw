@@ -14,6 +14,7 @@ import { config } from '../config';
 import { logger } from '../utils/logger';
 import { sessionUploadsDir, workspaceRoot } from './workspace';
 import { isWellFormedId, recoverGarbledId } from './id-recovery';
+import { ensureAlias, aliasForId } from './id-alias';
 import {
   insertSessionUpload,
   getSessionUploads,
@@ -46,6 +47,10 @@ export interface UploadRecord {
   /** True when the bytes were reclaimed by the sweep but the record — content
    *  hash and derived work — survived. A re-upload of the same file restores it. */
   evicted:   boolean;
+  /** Short per-session handle (`@f1`) usable anywhere this upload's id is
+   *  asked for. Absent when the handle store was unavailable — callers then
+   *  fall back to the raw UUID, i.e. today's behaviour. */
+  alias?:    string;
 }
 
 function safeFilename(name: string): string {
@@ -92,6 +97,9 @@ function rowToRecord(row: SessionUploadRow): UploadRecord {
     path:      row.rel_path ? path.join(workspaceRoot(), row.rel_path) : null,
     processed: row.processed ? JSON.parse(row.processed) : {},
     evicted:   row.bytes_evicted_at != null,
+    // Reverse lookup, not a mint: this is a read path and allocating a handle
+    // here would issue a fresh `@fN` on every list render.
+    alias:     aliasForId(row.session_id, row.id, 'upload') ?? undefined,
   };
 }
 
@@ -152,6 +160,10 @@ export async function persistUpload(input: PersistInput): Promise<UploadRecord |
         name: input.name, mime: input.mime ?? null, size, kind,
         relPath: null, contentHash: null, processed: JSON.stringify({ skipped: note }), createdAt: Date.now(),
       });
+      // Stubs get a handle too: the agent still has to reference this row to
+      // learn WHY the file is unavailable, and that reference has the same
+      // retyping problem as any other id.
+      ensureAlias({ sessionId: input.sessionId, uploadId: id, label: input.name });
       const row = getSessionUpload(input.sessionId, id);
       return row ? rowToRecord(row) : null;
     }
@@ -219,6 +231,7 @@ export async function persistUpload(input: PersistInput): Promise<UploadRecord |
       relPath: rel, contentHash: hash,
       processed: inherited ? JSON.stringify(inherited) : null, createdAt: Date.now(),
     });
+    ensureAlias({ sessionId: input.sessionId, uploadId: id, label: input.name });
     const row = getSessionUpload(input.sessionId, id);
     return row ? rowToRecord(row) : null;
   } catch (err) {
@@ -308,7 +321,13 @@ export function buildUploadsContextBlock(sessionId: string): string {
     else if (p.transcript)  tag = '  ✓ transcribed';
     else if (p.vision_desc) tag = '  ✓ described';
     else if (p.parsed)      tag = '  ✓ parsed';
-    return `  - upload_id: ${u.id}  name: "${u.name}"  kind: ${u.kind}  size: ${u.size} bytes (${kb} KB)${tag}`;
+    // Lead with the short handle; keep the UUID visible but marked not-needed
+    // so there is no reason to attempt a 36-char copy. See system/id-alias.ts.
+    const head = u.alias
+      ? `  - ${u.alias}  name: "${u.name}"`
+      : `  - upload_id: ${u.id}  name: "${u.name}"`;
+    const tail = u.alias ? `  (full id, not needed: ${u.id})` : '';
+    return `${head}  kind: ${u.kind}  size: ${u.size} bytes (${kb} KB)${tag}${tail}`;
   });
   return `
 

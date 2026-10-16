@@ -35,6 +35,7 @@ import {
   type ToolOutcome,
 } from './tool-result-class';
 import { onToolFailed } from '../system/self-heal/heal-loop';
+import { resolveAliasArgs } from './id-alias-args';
 import { checkSpendBreaker, releaseSpendBreaker, estimateCost } from '../infra/spend-breaker';
 
 export { ToolCategory } from './tool-result-class';
@@ -399,6 +400,13 @@ export async function invokeTool(params: {
   trace?: boolean;
   run: () => Promise<unknown>;
 }): Promise<unknown> {
+  // id-alias inbound resolution (spec: id-alias-layer). Runs FIRST, before the
+  // trace, so run_steps/hive record the id that was actually executed rather
+  // than the handle; the handle→id substitution is logged separately inside
+  // resolveAliasArgs, so that fact is not lost. In place by design — `args`
+  // here is the same object reference the `run` closure already captured.
+  resolveAliasArgs(params.name, params.args, params.ctx?.sessionId);
+
   if (params.trace !== false) {
     logToolCall(params.name, params.args, params.ctx);
   }

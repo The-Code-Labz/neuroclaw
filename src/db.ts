@@ -750,6 +750,51 @@ export function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_session_uploads_hash_global ON session_uploads(content_hash);
   `);
 
+  // Short per-session handles for opaque ids (spec: id-alias-layer).
+  //
+  // WHY THIS TABLE EXISTS: a model cannot reliably retype a 36-char UUID. The
+  // measured failure (16/16 trials on qwen-abliterated, at BOTH temp 0 and 0.7,
+  // short AND long context) is a 1-3 char substitution inside a hex segment —
+  // which is still a WELL-FORMED UUID, so the id-recovery.ts self-heal is gated
+  // off by design and structurally cannot catch it. Loosening that gate is the
+  // wrong fix (it would silently serve the wrong document); not asking for the
+  // UUID in the first place is the right one.
+  //
+  // One row per FILE, not per id: the same upload is routinely registered twice
+  // (session_uploads.id AND chat_attachments.id for the same bytes), and picking
+  // the wrong one of those is its own recurring failure. A single handle carries
+  // both, so the resolver can serve whichever the called tool actually wants.
+  //
+  // Durable (not in-memory) on purpose: the handle is printed into the model's
+  // context, so it has to outlive a restart or the model holds a token nothing
+  // can resolve. `seq` is an allocation counter — deliberately NOT derived from
+  // a row COUNT, which would recycle a handle after a delete and silently
+  // repoint an already-issued `@f2` at a different file.
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS id_aliases (
+      session_id    TEXT NOT NULL,
+      alias         TEXT NOT NULL,
+      seq           INTEGER NOT NULL,
+      attachment_id TEXT,
+      upload_id     TEXT,
+      label         TEXT NOT NULL,
+      created_at    INTEGER NOT NULL,
+      PRIMARY KEY (session_id, alias)
+    );
+    CREATE INDEX IF NOT EXISTS idx_id_aliases_att ON id_aliases(session_id, attachment_id);
+    CREATE INDEX IF NOT EXISTS idx_id_aliases_up  ON id_aliases(session_id, upload_id);
+
+    -- Monotonic high-water mark per session. A separate table because the
+    -- obvious MAX(seq)+1 over id_aliases RECYCLES: delete the highest row and
+    -- the next allocation reissues the handle the model may still be holding,
+    -- silently repointing it at a different file. This counter only ever goes
+    -- up, so a handle is retired for the life of the session.
+    CREATE TABLE IF NOT EXISTS id_alias_seq (
+      session_id TEXT PRIMARY KEY,
+      next_seq   INTEGER NOT NULL
+    );
+  `);
+
   // v4.1: durable synchronous agent hand-off recovery (message_agent / execute_now).
   // Write-ahead recovery record so a restart can harvest a peer turn's output from
   // its child session instead of re-running it. Terminal rows are pruned by the

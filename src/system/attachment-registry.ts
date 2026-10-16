@@ -29,6 +29,7 @@ import { promises as fs } from 'fs';
 import * as path from 'path';
 import { logger } from '../utils/logger';
 import { isWellFormedId, recoverGarbledId } from './id-recovery';
+import { ensureAlias, aliasForId } from './id-alias';
 import {
   upsertChatAttachment,
   getChatAttachmentById,
@@ -201,6 +202,10 @@ export interface AttachmentDescriptor {
   isParsed:    boolean;    // true when parsedContent is available on the record
   parseError?: string;     // set when parsing failed at upload time
   parsedTokens?: number;   // rough token estimate of the parsed markdown (when isParsed)
+  /** Short per-session handle (`@f1`) the agent uses instead of retyping the
+   *  UUID. Optional: absent when the handle store was unavailable, in which
+   *  case every caller falls back to the raw id — i.e. today's behaviour. */
+  alias?:      string;
 }
 
 const RETENTION_MS      = 30 * 60 * 1000;      // 30 minutes (in-memory hot cache)
@@ -252,6 +257,10 @@ function recordToDescriptor(rec: AttachmentRecord): AttachmentDescriptor {
     isParsed:   !!rec.parsedContent,
     parseError: rec.parseError,
     parsedTokens: rec.parsedContent ? Math.ceil(rec.parsedContent.markdown.length / 4) : undefined,
+    // Reverse lookup rather than mint: this runs on read paths (list, restore
+    // after a restart) where allocating a handle would be a write side effect
+    // on a GET. Minting happens once, at registration.
+    alias:      aliasForId(rec.sessionId, rec.id, 'attachment') ?? undefined,
   };
 }
 
@@ -497,6 +506,12 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
     logger.warn('attachment-registry: durable persist failed', { id, error: (err as Error).message });
   }
   maybePruneDurable();
+
+  // Mint the short handle once, here, at the single registration point. Doing
+  // it on read instead would allocate a new `@fN` every time a list is
+  // rendered. Failure is non-fatal: ensureAlias returns null and the caller
+  // shows the raw UUID, exactly as before this layer existed.
+  ensureAlias({ sessionId: input.sessionId, attachmentId: id, label: input.name });
 
   logger.debug('attachment-registry: registered', {
     id, sessionId: input.sessionId, name: input.name, mime, size,
@@ -918,8 +933,33 @@ export function buildAttachmentContextBlock(descriptors: AttachmentDescriptor[])
     if (d.isParsed)          tag = '  ✓ pre-parsed';
     else if (d.parseError)   tag = `  ⚠ parse failed: ${d.parseError.slice(0, 80)}`;
     else if (d.isLarge)      tag = '  ⚠ LARGE FILE — use REST API route below';
-    return `  - attachment_id: ${d.id}  name: "${d.name}"  mime: ${d.mime}  size: ${d.size} bytes (${sizeKb} KB)${tag}`;
+    // Lead with the short handle. The raw UUID stays on the line because it is
+    // still a valid argument (and forensically useful), but it is marked as
+    // not-needed so the model has no reason to attempt a 36-char copy — the
+    // operation measured at 0/16 exact reproductions on a local model.
+    const head = d.alias
+      ? `  - ${d.alias}  name: "${d.name}"`
+      : `  - attachment_id: ${d.id}  name: "${d.name}"`;
+    const tail = d.alias ? `  (full id, not needed: ${d.id})` : '';
+    return `${head}  mime: ${d.mime}  size: ${d.size} bytes (${sizeKb} KB)${tag}${tail}`;
   });
+
+  // Only claim handles exist when they actually do — a store failure degrades
+  // to the legacy raw-id block rather than instructing the model to use a
+  // handle that was never minted.
+  const aliased = descriptors.filter(d => d.alias);
+  const aliasSection = aliased.length > 0 ? `
+### Use the short handle, not the UUID
+
+Every file above has a handle like \`${aliased[0].alias}\`. Pass THAT wherever a
+tool asks for an \`id\` / \`attachment_id\` / \`upload_id\`:
+
+    get_attachment_parsed({ id: "${aliased[0].alias}" })
+
+The system substitutes the real id before the tool runs. Do NOT retype the long
+UUID — handles exist precisely because retyping it is unreliable. If a handle
+ever fails to resolve, call list_attachments and use the id it returns.
+` : '';
 
   const hasParsed   = descriptors.some(d => d.isParsed);
   const hasUnparsed = descriptors.some(d => !d.isParsed);
@@ -1017,7 +1057,7 @@ Rules:
 The user has uploaded ${descriptors.length} document${descriptors.length === 1 ? '' : 's'} to this turn. The bytes are NOT inlined in the message — they live in a per-session attachment registry. Treat these as first-class context:
 
 ${lines.join('\n')}
-
+${aliasSection}
 ## How to parse these documents
 ${parsedSection}${ragSection}${fallbackHeader}${smallSection}${largeSection}
 
