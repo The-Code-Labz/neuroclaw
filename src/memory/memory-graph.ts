@@ -30,6 +30,23 @@ import { diversityTokens, jaccard, SAME_FACT_JACCARD } from './memory-diversity'
 /** Hard ceiling on nodes returned. O(n^2) edge build + force layout readability. */
 export const MAX_GRAPH_NODES = 400;
 
+/** Hard ceiling on edges RETURNED (not on edges considered).
+ *
+ *  Edge count is quadratic in cluster size, not in node count, so it cannot be
+ *  bounded by MAX_GRAPH_NODES: one 63-node restatement cluster is already 1,953
+ *  edges on its own, and 400 mutually-similar nodes would be 79,800. Measured
+ *  on the live corpus, the query "dream cycle consolidation" returns 103 nodes
+ *  and 1,806 edges — so this is the normal case, not a pathological one.
+ *
+ *  The renderer redraws every edge each frame, and ~80k line segments per frame
+ *  does not fit a frame budget. Capping is safe for the diagnostic because
+ *  cluster identity does NOT come from the returned edge list: union-find below
+ *  runs over ALL edges before the cap, so `cluster` and `clusterSize` stay
+ *  exact, and the force layout's cohesion term holds a cluster together from
+ *  cluster membership alone. Highest-weight edges are kept, since those are the
+ *  tightest restatements and therefore the most informative. */
+export const MAX_GRAPH_EDGES = 4000;
+
 /** Edge threshold. Intentionally the SAME relation dedupe and MMR use — see the
  *  header. A lower value here would paint clusters the rest of the system does
  *  not treat as duplicates, which would be a lie about the corpus. */
@@ -71,6 +88,12 @@ export interface MemoryGraph {
     redundantNodes: number;
     largestCluster: number;
     truncated: boolean;
+    /** Edges found before the MAX_GRAPH_EDGES cap. Reported separately so the
+     *  UI can say "showing 4000 of 12000" rather than silently under-drawing —
+     *  an under-drawn graph looks like a sparser corpus than you actually have,
+     *  which is the one lie this view must not tell. */
+    edgesTotal: number;
+    edgesTruncated: boolean;
   };
 }
 
@@ -124,15 +147,27 @@ export function buildMemoryGraph(rows: readonly GraphInputRow[]): MemoryGraph {
     };
   });
 
+  // Cap AFTER clustering, never before: union-find above has already consumed
+  // every edge, so clusterSize is exact regardless of what we draw. Sort by
+  // weight descending to keep the tightest restatements.
+  const edgesTotal = edges.length;
+  const edgesTruncated = edgesTotal > MAX_GRAPH_EDGES;
+  const outEdges = edgesTruncated
+    ? [...edges].sort((a, b) => b.weight - a.weight).slice(0, MAX_GRAPH_EDGES)
+    : edges;
+
   return {
-    nodes, edges,
+    nodes,
+    edges: outEdges,
     stats: {
       nodes: nodes.length,
-      edges: edges.length,
+      edges: outEdges.length,
       clusters: clusterSizes.length,
       redundantNodes: nodes.filter(n => n.clusterSize > 1).length,
       largestCluster: clusterSizes.length ? Math.max(...clusterSizes) : 0,
       truncated,
+      edgesTotal,
+      edgesTruncated,
     },
   };
 }

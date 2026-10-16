@@ -1,7 +1,23 @@
 /* v4 Memory page — split-view layout inspired by Odysseus / Linear
  * Left: filters + memory list   Right: inspector
- */
+ *
+ * Two views, switchable in the header:
+ *   gallery  — card list, for reading individual memories
+ *   mind map — 3D force graph, for seeing the SHAPE of the corpus (redundancy
+ *              clusters especially).
+ *
+ * The map component is shared with v2 rather than duplicated — same
+ * cross-import pattern v4/entry.jsx already uses for data/live-data/connect.
+ * Duplicating a canvas renderer and a physics loop across two dashboards is how
+ * they silently drift apart. */
+import '../../v2/src/memory-mindmap.jsx';
+
 const PAGE_SIZE = 100;
+
+/** Debounce for the search box. Search is a SERVER round trip now (hybrid
+ *  vector + lexical + MMR), not a local array filter, so firing per keystroke
+ *  would issue an embedding call per character. */
+const SEARCH_DEBOUNCE_MS = 300;
 
 const IMPORT_SOURCES = [
   { id: 'chatgpt',     label: 'ChatGPT',     hint: 'conversations.json' },
@@ -191,11 +207,24 @@ const Memory = () => {
   const [memories, setMemories] = React.useState([]);
   const [filter, setFilter] = React.useState('all');
   const [search, setSearch] = React.useState('');
+  // Debounced copy of `search` — this is the value that actually hits the API.
+  // Keeping them separate is what lets the input stay responsive while the
+  // network request lags behind it.
+  const [queryTerm, setQueryTerm] = React.useState('');
+  const [view, setView] = React.useState('gallery');
   const [activeRaw, setActive] = React.useState(null);
   const [loading, setLoading] = React.useState(false);
   const [hasMore, setHasMore] = React.useState(true);
   const [offset, setOffset] = React.useState(0);
   const loaderRef = React.useRef(null);
+  // Monotonic request id. A slow earlier response must not land after a newer
+  // one and overwrite it — the classic search race.
+  const reqRef = React.useRef(0);
+
+  React.useEffect(() => {
+    const t = setTimeout(() => setQueryTerm(search.trim()), SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(t);
+  }, [search]);
 
   const totalCount = MEM_STATS?.total ?? memories.length ?? 0;
 
@@ -205,9 +234,17 @@ const Memory = () => {
     if (!reset && !hasMore) return;
 
     setLoading(true);
+    const seq = ++reqRef.current;
     try {
+      // SERVER-SIDE SEARCH. This used to be a client-side filter over only the
+      // rows already paged in — with ~79k memories and a 100-row page that is
+      // <0.2% of the corpus, and anything not yet scrolled into view silently
+      // "did not exist". `q` routes through the production hybrid retrieval
+      // path, so what you see here is what an AGENT would actually retrieve.
       const typeParam = filter !== 'all' ? `&type=${filter}` : '';
-      const resp = await window.NC_API.get(`/api/memory/index?limit=${PAGE_SIZE}&offset=${newOffset}${typeParam}`);
+      const qParam = queryTerm ? `&q=${encodeURIComponent(queryTerm)}` : '';
+      const resp = await window.NC_API.get(`/api/memory/index?limit=${PAGE_SIZE}&offset=${newOffset}${typeParam}${qParam}`);
+      if (seq !== reqRef.current) return; // a newer request already answered
       const mapped = (resp || []).map(m => ({
         id: m.id?.slice(0, 8) || '?',
         fullId: m.id,
@@ -234,11 +271,13 @@ const Memory = () => {
     } catch (err) {
       console.error('Failed to load memories:', err);
     } finally {
-      setLoading(false);
+      // Only the newest request owns the spinner. A stale response clearing it
+      // would report "done" while the current request is still in flight.
+      if (seq === reqRef.current) setLoading(false);
     }
   };
 
-  React.useEffect(() => { loadMemories(true); }, [filter]);
+  React.useEffect(() => { loadMemories(true); }, [filter, queryTerm]);
 
   React.useEffect(() => {
     if (!loaderRef.current) return;
@@ -255,7 +294,11 @@ const Memory = () => {
   }, [memories]);
 
   const types = ['all','working','episodic','semantic','procedural','preference','insight','session_summary','project','plan'];
-  const list = memories.filter(m => !search || (m.title + ' ' + m.summary).toLowerCase().includes(search.toLowerCase()));
+  // No client-side search filter: `queryTerm` is applied by the SERVER (hybrid
+  // vector + lexical + MMR). Filtering again here would re-impose the exact bug
+  // this replaced — a substring test cannot see a semantic match, so it would
+  // throw away correct hits the retriever just paid an embedding call to find.
+  const list = memories;
   const active = activeRaw || memories[0];
 
   const getTypeCount = (t) => {
@@ -276,15 +319,70 @@ const Memory = () => {
     } catch (e) { alert('Failed: ' + e.message); }
   };
 
+  // A query or a type filter being active means "nothing MATCHED", which is a
+  // completely different statement from "the corpus is empty".
+  const narrowed = Boolean(queryTerm) || filter !== 'all';
+
+  // Defined ONCE and used by both returns below. The empty-state header used to
+  // be a separate literal that omitted the search box — which, now that search
+  // can legitimately return zero rows, was a dead end: the control needed to
+  // clear the search disappeared along with the results, leaving no way out but
+  // a page reload. Sharing one definition also stops the two headers drifting.
+  //
+  // Icon names must exist in icons.jsx: its switch has a `default` returning a
+  // plain circle, so an unknown name renders a meaningless glyph with no error.
+  // 'overview' is the 4-square grid, 'hive' the node network.
+  const headerRight = (
+    <>
+      <div className="memory-view-toggle" style={{ display: 'flex', gap: 2, background: 'var(--surface-2, rgba(255,255,255,0.05))', borderRadius: 6, padding: 2 }}>
+        {[['gallery', 'overview', 'Gallery'], ['mindmap', 'hive', 'Mind Map']].map(([id, icon, label]) => (
+          <button
+            key={id}
+            className="nc-btn ghost"
+            onClick={() => setView(id)}
+            aria-pressed={view === id}
+            style={{
+              fontSize: 10, padding: '4px 9px', border: 'none',
+              background: view === id ? 'var(--accent, #4aa3ff)' : 'transparent',
+              color: view === id ? '#05070d' : 'var(--text-soft)',
+            }}
+          >
+            <Icon name={icon} size={11}/> {label}
+          </button>
+        ))}
+      </div>
+      <div className="page-header-search">
+        <Icon name="search" size={14}/>
+        <input
+          placeholder="Search all memories…"
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Escape') setSearch(''); }}
+        />
+      </div>
+      <button className="nc-btn ghost" onClick={() => loadMemories(true)}><Icon name="refresh" size={12}/> Refresh</button>
+    </>
+  );
+
   if (memories.length === 0 && !loading) {
     return (
       <div className="page">
-        <PageHeader title="Memory" subtitle="Neural archive · salience · promotion" right={<>
-          <button className="nc-btn ghost" onClick={() => loadMemories(true)}><Icon name="refresh" size={12}/> Refresh</button>
-        </>}/>
+        <PageHeader title="Memory" subtitle="Neural archive · salience · promotion" right={headerRight}/>
         <MemoryImport />
         <div className="nc-panel" style={{ padding: 40, textAlign: 'center' }}>
-          <div className="mono muted">No memories yet — they appear automatically after assistant turns</div>
+          {narrowed ? (
+            <>
+              <div className="mono muted">
+                No memories matched{queryTerm ? <> “{queryTerm}”</> : null}{filter !== 'all' ? <> in {filter}</> : null}
+              </div>
+              <div style={{ display: 'flex', gap: 6, justifyContent: 'center', marginTop: 14 }}>
+                {queryTerm && <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => setSearch('')}>Clear search</button>}
+                {filter !== 'all' && <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => setFilter('all')}>All types</button>}
+              </div>
+            </>
+          ) : (
+            <div className="mono muted">No memories yet — they appear automatically after assistant turns</div>
+          )}
         </div>
       </div>
     );
@@ -292,13 +390,17 @@ const Memory = () => {
 
   return (
     <div className="page memory-page">
-      <PageHeader title="Memory" subtitle="Neural archive · salience · promotion" right={<>
-        <div className="page-header-search">
-          <Icon name="search" size={14}/>
-          <input placeholder="Search memories…" value={search} onChange={e => setSearch(e.target.value)}/>
+      <PageHeader title="Memory" subtitle="Neural archive · salience · promotion" right={headerRight}/>
+
+      {/* Search is a server round trip now, so say so — a slow response with no
+          indication reads as "search is broken". */}
+      {queryTerm && (
+        <div className="mono muted" style={{ fontSize: 10, marginBottom: 10 }}>
+          {loading
+            ? <>searching all memories for “{queryTerm}”…</>
+            : <>hybrid search · “{queryTerm}” · {memories.length} {memories.length === 1 ? 'match' : 'matches'} · ranked as an agent would retrieve them</>}
         </div>
-        <button className="nc-btn ghost" onClick={() => loadMemories(true)}><Icon name="refresh" size={12}/> Refresh</button>
-      </>}/>
+      )}
 
       <MemoryImport />
 
@@ -321,8 +423,31 @@ const Memory = () => {
           </div>
         </aside>
 
-        {/* Center: memory list */}
+        {/* Center: memory list, or the mind map in its place. The map occupies
+            the same slot so the type rail and inspector are shared between
+            views rather than duplicated per view. */}
         <div className="memory-main">
+          {view === 'mindmap' && (
+            <MemoryMindMap
+              type={filter}
+              query={queryTerm}
+              onSelect={(n) => {
+                // Map a graph node onto the inspector's existing shape so
+                // selecting in 3D and clicking a row converge on one path.
+                // summary is '' because the graph payload deliberately carries
+                // only what the map needs to draw — the label is the title.
+                setActive({
+                  id: n.id.slice(0, 8), fullId: n.id, type: n.type, title: n.label, summary: '',
+                  tags: n.tags || [], importance: n.importance, salience: n.salience,
+                  agent: n.agent ? n.agent.slice(0, 8) : '—',
+                  state: n.salience > 0.3 ? 'active' : 'low-salience',
+                  lastSeen: new Date(n.createdAt).toLocaleDateString(),
+                  _raw: { id: n.id },
+                });
+              }}
+            />
+          )}
+          {view === 'gallery' && (
           <div className="memory-list">
             {list.map(m => (
               <div
@@ -359,6 +484,7 @@ const Memory = () => {
               {!loading && !hasMore && memories.length > 0 && <span className="mono muted">— all {memories.length} memories loaded —</span>}
             </div>
           </div>
+          )}
         </div>
 
         {/* Right: inspector */}
