@@ -1217,6 +1217,15 @@ export function runMigrations(database: Database.Database): void {
   'ALTER TABLE runs ADD COLUMN delivery_target TEXT',
   'ALTER TABLE runs ADD COLUMN delivered INTEGER NOT NULL DEFAULT 0',
   'ALTER TABLE runs ADD COLUMN notify_attempts INTEGER NOT NULL DEFAULT 0',
+  // Exactly-once claim flag for the failed-turn transcript marker. NOT a
+  // delivery flag: `delivered` tracks whether the USER was told, this tracks
+  // whether the TRANSCRIPT was told. The two are independent and must stay so
+  // — see recordFailedTurnMarker() for why conflating them caused the bug.
+  //
+  // Safe to append here: the v3.2 runs_v2 rebuild above has an explicit column
+  // list that would drop this column, but it is guarded on the CHECK clause
+  // lacking 'paused' and so can never fire again on a live database.
+  'ALTER TABLE runs ADD COLUMN failure_marked INTEGER NOT NULL DEFAULT 0',
   // Per-agent turn budgets (soft = checkpoint+pause; hard = stop).
   // workload_profile picks defaults from WORKLOAD_PRESETS when explicit
   // soft/hard are null. See src/agent/turn-budget.ts.
@@ -2199,7 +2208,14 @@ export function runMigrations(database: Database.Database): void {
           detached_at         TEXT,
           delivery_target     TEXT,
           delivered           INTEGER NOT NULL DEFAULT 0,
-          notify_attempts     INTEGER NOT NULL DEFAULT 0
+          notify_attempts     INTEGER NOT NULL DEFAULT 0,
+          -- Must be mirrored here, not only in the ALTER list above. This rebuild
+          -- runs AFTER schema init on a FRESH database (the initial CREATE lacks
+          -- 'paused', so the guard passes), and its INSERT..SELECT has an explicit
+          -- column list — so a column added only by ALTER is silently dropped on
+          -- every new install. Caught 2026-10-16: the ALTER grep-test passed while
+          -- recordFailedTurnMarker() threw 'no such column' at runtime.
+          failure_marked      INTEGER NOT NULL DEFAULT 0
         );
         INSERT INTO runs_v2
           SELECT id, session_id, parent_run_id, origin, initiating_agent_id,
@@ -2207,7 +2223,12 @@ export function runMigrations(database: Database.Database): void {
                  total_input_tokens, total_output_tokens, duration_ms, error_text,
                  started_at, ended_at,
                  current_activity, last_heartbeat_at, partial_output, turn_number, detached_at,
-                 delivery_target, delivered, notify_attempts
+                 delivery_target, delivered, notify_attempts,
+                 -- Literal, not a column read: on the fresh-install path the source
+                 -- table has no failure_marked at all. Safe on the upgrade path too,
+                 -- because this rebuild cannot fire there (the CHECK already has
+                 -- 'paused'), and the flag is a transient per-run claim regardless.
+                 0
           FROM runs;
         DROP TABLE runs;
         ALTER TABLE runs_v2 RENAME TO runs;
@@ -4666,6 +4687,84 @@ export interface EndRunPatch {
   error_text?:          string | null;
 }
 
+/**
+ * Persist a transcript marker for a turn that terminated WITHOUT producing an
+ * assistant message. Exactly-once per run, independent of delivery.
+ *
+ * WHY THIS EXISTS AT THE RUN-LIFECYCLE LAYER AND NOT IN DELIVERY
+ * --------------------------------------------------------------
+ * A failed turn leaves the user's message in `messages` with no assistant reply
+ * after it. The agent's next turn therefore cannot distinguish "I was asked this
+ * and the attempt died" from "I was never asked this" — so a follow-up like
+ * "did you finish it" / "you got cut off" resolves "it" to the most recent topic
+ * the agent ACTUALLY answered, which is a different, earlier request. The agent
+ * then confidently reports on the wrong task. Measured live 2026-10-16: agent
+ * Asagi was given an instruction at 18:01:10Z, the turn aborted, and at 18:58:55Z
+ * answered about a 2-day-old topic instead — twice in one afternoon, because the
+ * second attempt aborted the same way.
+ *
+ * run-delivery.ts already understood this and persists a notice — but ONLY on its
+ * non-Discord branch. The Discord branch posts to the channel and returns without
+ * ever writing to `messages`, and discord-placeholder-monitor.ts (the second
+ * Discord delivery path) does the same. Worse, the monitor claims the run by
+ * setting delivered=1 at start specifically to make deliverRun() bail, so for the
+ * common Discord path NEITHER writer runs. Net effect measured over 30 days:
+ * 90 failed Discord-origin runs, 0 persisted notices.
+ *
+ * That is why this does not live in either delivery path. "The user was told" and
+ * "the transcript was told" are different obligations with different audiences,
+ * and tying the second to the first means every delivery race, retry, permanent
+ * Discord error and optimistic claim silently drops the transcript record.
+ *
+ * EXACTLY-ONCE: the UPDATE is the claim. SQLite is single-writer, so the
+ * conditional write either flips 0→1 (we own it, write the marker) or matches no
+ * row (someone already did). This holds across both call sites and across
+ * endRun()'s known double-fire, with no coordination between them.
+ *
+ * DELIBERATELY NOT INCLUDED: the run's partial_output. The user already saw it on
+ * Discord. Writing streamed progress narration into the transcript as if it were
+ * an answer is the exact thing that misled the agent above — confident prose
+ * ("Found it —", "got both checks done") reads as a result. The marker's job is
+ * to record that the request was NOT fulfilled; partial_output stays on the run
+ * row for anyone debugging.
+ *
+ * Does NOT feed the memory pipeline: saveMessage() is a plain INSERT plus a
+ * session counter bump (extraction is driven by providerSyncTurn, which a failed
+ * turn never reaches). So a marker cannot be extracted as a finding.
+ */
+export function recordFailedTurnMarker(runId: string, reason?: string | null): void {
+  try {
+    const claim = getDb()
+      .prepare('UPDATE runs SET failure_marked = 1 WHERE id = ? AND failure_marked = 0')
+      .run(runId);
+    if (claim.changes === 0) return; // already marked — nothing to do
+
+    const row = getDb()
+      .prepare('SELECT session_id, initiating_agent_id FROM runs WHERE id = ?')
+      .get(runId) as { session_id: string | null; initiating_agent_id: string | null } | undefined;
+    // No session → no transcript to repair (background/agent-task runs). The
+    // claim still stands so a later call can't write a marker nowhere.
+    if (!row?.session_id) return;
+
+    // Bounded: error_text is provider-shaped and occasionally enormous.
+    const why = (reason ?? '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    const marker =
+      `⚠️ **That turn failed before I could answer.**${why ? ` (${why})` : ''}\n\n` +
+      `The request immediately above was NOT fulfilled — no answer was produced and no ` +
+      `conclusions were reached. If the next message refers back ("did you do it", "you ` +
+      `got cut off", "what happened"), it means THAT unanswered request — not any earlier topic.`;
+
+    saveMessage(row.session_id, 'assistant', marker, row.initiating_agent_id ?? undefined);
+    logger.info('recordFailedTurnMarker: wrote transcript marker', {
+      runId, sessionId: row.session_id, agentId: row.initiating_agent_id ?? null,
+    });
+  } catch (err) {
+    // Fail-safe: a missing marker degrades continuity, but throwing here would
+    // break run termination itself. Never let this abort endRun/markRunDropped.
+    logger.warn('recordFailedTurnMarker: failed', { runId, err: (err as Error).message });
+  }
+}
+
 export function endRun(runId: string, patch: EndRunPatch = {}): void {
   // Single source of truth for the default: a caller that omits status is
   // reporting a clean finish. Derived once so the UPDATE, the error_text clear
@@ -4784,6 +4883,20 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   params.push(runId);
   try {
     getDb().prepare(`UPDATE runs SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    // A failed turn produces no assistant message, which leaves the next turn
+    // unable to tell "asked and the attempt died" from "never asked" — see
+    // recordFailedTurnMarker() for the measured consequence. Written here rather
+    // than in a delivery path because every delivery path is conditional on the
+    // user's surface, and the transcript obligation is not.
+    //
+    // BEFORE the terminal emit, deliberately: run-delivery subscribes to that
+    // event and reads the session, so the transcript must already be repaired.
+    // Not gated on priorTerminalEmitted — the claim inside is the idempotency,
+    // and on a downgraded done→error call the original endRun(error) already
+    // wrote the marker, so the claim no-ops.
+    if (finalStatus === 'error') {
+      recordFailedTurnMarker(runId, patch.error_text ?? null);
+    }
     // Notify delivery subscribers once the terminal state is committed.
     // 'paused' is not terminal; 'dropped' is handled by the delivery sweeper.
     // Emitted inside the try so a failed UPDATE never fires a stale event.
@@ -4971,6 +5084,10 @@ export function markRunDropped(runId: string, reason: string): void {
     // Unstick any live watchers immediately (resume connections would
     // otherwise wait for their next DB poll to notice the drop).
     if (res.changes > 0) {
+      // Same transcript obligation as endRun(status:'error') — a dropped run
+      // (stale heartbeat, restart reconcile) also leaves the user's message with
+      // no reply after it. This is the restart-killed-turn case specifically.
+      recordFailedTurnMarker(runId, reason);
       try {
         const row = getDb().prepare('SELECT session_id FROM runs WHERE id = ?').get(runId) as { session_id: string | null } | undefined;
         if (row?.session_id) {

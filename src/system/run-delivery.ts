@@ -9,7 +9,7 @@
 // point used by both the run:terminal event subscriber and the retry sweeper.
 
 import {
-  getRun, markRunDelivered, bumpNotifyAttempts, saveMessage,
+  getRun, markRunDelivered, bumpNotifyAttempts,
   listAgentImages, listAgentFiles,
 } from '../db';
 import { runEvents, type RunTerminalEvent } from './event-bus';
@@ -75,19 +75,18 @@ export async function deliverRun(runId: string): Promise<void> {
 
   // ── Non-Discord origin (dashboard / CLI) ──────────────────────────────
   // The dashboard recovers via session-open polling. A 'done' run's assistant
-  // message is already persisted; an 'error'/'dropped' run has none, so persist
-  // an interrupted notice here so the transcript shows the failed turn once.
+  // message is already persisted.
+  //
+  // This branch used to persist its own "interrupted" notice for error/dropped
+  // runs. That write now lives in db.ts recordFailedTurnMarker(), called from
+  // endRun(status:'error') and markRunDropped() — i.e. at the run lifecycle
+  // instead of here. Do NOT reinstate it: it would double-write the marker for
+  // dashboard runs, and keeping it here was the bug for every OTHER origin.
+  // Discord runs never reach this branch at all, and the Discord path below
+  // returns without touching `messages`, so for 90 failed Discord runs over 30
+  // days exactly 0 notices were persisted. Delivery is conditional on the user's
+  // surface; the transcript obligation is not, so it cannot live in delivery.
   if (run.origin !== 'discord') {
-    if ((run.status === 'error' || run.status === 'dropped') && run.session_id) {
-      const note = run.partial_output && run.partial_output.trim()
-        ? `⚠️ This response was interrupted before it finished. Here's what I had so far:\n\n${run.partial_output}`
-        : `⚠️ This response was interrupted before it finished${run.error_text ? ` (${run.error_text})` : ''}.`;
-      try {
-        saveMessage(run.session_id, 'assistant', note, run.initiating_agent_id ?? undefined);
-      } catch (err) {
-        logger.warn('run-delivery: saveMessage failed', { runId, err: String(err) });
-      }
-    }
     markRunDelivered(runId, 1);
     return;
   }

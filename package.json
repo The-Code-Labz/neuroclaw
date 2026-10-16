@@ -30,6 +30,7 @@
     "test:broker": "tsx tests/broker/run-all.ts",
     "test:broker-bounds": "tsx tests/broker/write-bounds.ts",
     "test:core-allowlist": "tsx --test src/tools/core-tool-allowlist.test.ts",
+    "test:failed-turn-marker": "tsx --test src/system/failed-turn-marker.test.ts",
     "test:snapshot": "tsx --test src/tools/tool-schemas.snapshot.test.ts",
     "test:prompt-tools": "tsx --test src/agent/prompt-tool-names.test.ts",
     "test:gateway-ctx": "tsx --test src/providers/gateway-ctx-window.test.ts",
