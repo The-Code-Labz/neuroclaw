@@ -17,6 +17,53 @@ import { isIncompleteTurnText, demoteIncompleteTurnMemory } from './incomplete-t
 export type ExtractedMemoryType =
   | 'episodic' | 'semantic' | 'procedural' | 'preference' | 'insight';
 
+/**
+ * The exact five values this module's prompt and response schema offer. Kept
+ * as a runtime array because the union alone cannot validate an LLM's answer.
+ */
+export const EXTRACTED_MEMORY_TYPES: readonly ExtractedMemoryType[] =
+  ['episodic', 'semantic', 'procedural', 'preference', 'insight'] as const;
+
+/**
+ * Where an off-contract type lands. MUST be a 'full'-decay type: the failure
+ * being guarded is over-retention, so an unrecognised answer has to fail toward
+ * decay, never toward immortality. 'insight' matches the normalisation target
+ * already used on the manual write path (memory-tools.ts) — the nine unmapped
+ * types observed in production were all conclusion-shaped.
+ */
+export const EXTRACTED_TYPE_FALLBACK: ExtractedMemoryType = 'insight';
+
+/**
+ * Where an ABSENT type lands. Deliberately NOT the same value as
+ * EXTRACTED_TYPE_FALLBACK: the pre-existing behaviour for a missing `type` was
+ * `?? 'episodic'`, and changing it would be an unrequested behaviour change
+ * with nothing measured to justify it. Silence and a wrong answer are different
+ * failures, so they keep different defaults. Both are 'full'-decay, so neither
+ * can promote a row toward immortality — which is the property that matters.
+ */
+export const EXTRACTED_TYPE_ABSENT_FALLBACK: ExtractedMemoryType = 'episodic';
+
+/**
+ * Validate the model's `type` against this module's OWN union.
+ *
+ * NOT `isKnownMemoryType` — deliberately. That helper gates on the scorer's
+ * 14-type decay map, three of whose members are decay-EXEMPT (`procedure`,
+ * `user_model`, `agent`). Using it here would let the model mint a permanent
+ * row by naming a type the prompt never offered it, which is a wider hole than
+ * the one being closed. The prompt offers exactly five values, so anything else
+ * is off-contract by construction.
+ *
+ * Measured 2026-09-30 on 81,602 live rows: 42 rows across 9 unmapped types
+ * reached the store verbatim through the unvalidated cast this replaces.
+ */
+export function normalizeExtractedType(raw: unknown): ExtractedMemoryType {
+  if (raw === undefined || raw === null || raw === '') return EXTRACTED_TYPE_ABSENT_FALLBACK;
+  if (typeof raw === 'string' && (EXTRACTED_MEMORY_TYPES as readonly string[]).includes(raw)) {
+    return raw as ExtractedMemoryType;
+  }
+  return EXTRACTED_TYPE_FALLBACK;
+}
+
 export interface ExtractInput {
   source:      'chat' | 'task' | 'agent_result';
   agent_id?:   string | null;
@@ -132,7 +179,9 @@ Example — WRONG (both of these get thrown away):
 
 Type guide:
 - episodic     = a specific event, decision, or moment
-- semantic     = a fact / piece of knowledge
+- semantic     = an ESTABLISHED fact / piece of knowledge. A proposal,
+                 projection, recommendation or not-yet-executed plan is NOT an
+                 established fact — use "episodic" for those.
 - procedural   = a STANDING RULE that applies to FUTURE situations: a reusable
                  how-to, convention, or check to run next time. It must be
                  actionable again on its own, without the original incident.
@@ -150,6 +199,24 @@ INSTRUCTING what to do:
 - an incident write-up, even if a fix was found
 Decision test: "would a DIFFERENT agent, months from now, in a DIFFERENT situation,
 follow this as an instruction?" If no, it is NOT procedural.
+
+SECOND GATE — CONTINGENT PREMISE. Passing the test above is necessary but not
+sufficient. A rule that is only correct while some CHANGEABLE fact holds is not
+time-invariant, even though it reads as an instruction. If the summary leans on
+a specific inventory, capacity, version or which-machine-has-what claim to
+justify itself, use "semantic" instead:
+- "To use an iGPU inside a passthrough VM, dump the host VBT and load it via
+   i915.vbt_firmware"                     -> procedural (a technique; no premise)
+- "Optimus's RTX 3080 (10GB) is reserved for Resolve, so AI work belongs on
+   Bumblebee, which has equal-or-greater VRAM"
+                                          -> semantic (premised on which box
+                                             holds which GPU, and on a VRAM
+                                             comparison — both change)
+Decision test 2: "if the hardware, versions or capacities named here were
+different tomorrow, would this instruction become WRONG?" If yes, it is NOT
+procedural. Write the contingent fact down as "semantic" so it can age out; a
+rule that outlives its own premise is worse than no rule, because it keeps
+being retrieved with the authority of a procedure.
 Write procedural summaries as instructions, not as history.
 
 Set "memorable": false for:
@@ -741,7 +808,10 @@ export async function extract(input: ExtractInput): Promise<ExtractedMemory | nu
   }
 
   const memory: ExtractedMemory = {
-    type:           (parsed.type ?? 'episodic') as ExtractedMemoryType,
+    // Validated, not cast. The bare `as` this replaces let any string the model
+    // emitted reach the store verbatim — including decay-EXEMPT types the prompt
+    // never offered, which is a path to a permanent row with no writer intending it.
+    type:           normalizeExtractedType(parsed.type),
     title:          String(parsed.title).slice(0, 120),
     summary:        String(parsed.summary ?? '').slice(0, 600),
     content:        String(parsed.content ?? parsed.summary ?? '').slice(0, 4000),

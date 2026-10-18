@@ -40,6 +40,7 @@
     "test:dream-consolidation": "tsx --test src/memory/dream-consolidation.test.ts",
     "test:dream-prefix-blocking": "tsx --test src/memory/dream-prefix-blocking.test.ts",
     "test:incomplete-turn": "tsx --test src/memory/incomplete-turn.test.ts",
+    "test:contingent-premise": "tsx --test src/memory/memory-contingent-premise.test.ts",
     "test:drift": "tsx --test src/system/tool-drift-sniffer.test.ts",
     "test:docs-accuracy": "tsx --test src/dashboard/docs-accuracy.test.ts",
     "docs:freshness": "tsx scripts/docs-freshness.ts",

@@ -82,9 +82,16 @@ test('D1: the other four types are NOT reshaped', () => {
   // Scope guard. D1's mandate is explicit that it must not silently change the
   // other four definitions — a prompt edit that merely suppressed `procedural`
   // everywhere would pass the tests above and quietly break classification.
+  // NOTE (2026-10-18, contingent-premise change): `semantic` was deliberately
+  // reshaped after this guard was written — "a fact" -> "an ESTABLISHED fact",
+  // with proposals/projections routed to episodic. That is a separate, measured
+  // change (see memory-contingent-premise.test.ts), NOT the D1 cheat this guard
+  // exists to catch. The pin is UPDATED to the new text rather than relaxed, so
+  // any further edit to `semantic` still fails here. The other three are
+  // untouched and must stay that way.
   const untouched = [
     '- episodic     = a specific event, decision, or moment',
-    '- semantic     = a fact / piece of knowledge',
+    '- semantic     = an ESTABLISHED fact / piece of knowledge',
     '- preference   = something the user prefers or wants done a certain way',
     '- insight      = a meta-pattern or learned heuristic',
   ];
