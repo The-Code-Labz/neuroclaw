@@ -3,7 +3,7 @@ import { config } from '../config';
 import { type AgentRecord } from '../db';
 import { logger } from '../utils/logger';
 import { extractYesNo } from '../utils/reasoning-strip';
-import { formatAgentCapabilities } from './agent-caps-format';
+import { formatAgentCapabilities, isNegationTag } from './agent-caps-format';
 import { getLangfuse, estimateTokens } from './langfuse';
 // Was a private log-line stub here. Promoted to ./metrics so the counters below
 // are actually queryable (they gate removal of the fallbacks in this file) and so
@@ -178,6 +178,44 @@ function pruneDecomposeCache(): void {
   for (const [k, v] of decomposeCache) if (v.expiresAt <= now) decomposeCache.delete(k);
 }
 
+// ── Exclusion-tag validation guard ──────────────────────────────────────────
+// Generic (no agent-name special-casing): a `not-*` capability tag (see
+// agent-caps-format.ts's isNegationTag — same convention, kept in sync) means
+// "this agent must not be assigned work matching these keywords". Nothing
+// previously enforced that at routing time — the tag only ever affected how
+// the capabilities bracket was *displayed* to the routing LLM, never whether
+// an assignment the LLM made anyway was actually valid.
+//
+// Every keyword in a `not-<a>-<b>` tag must match the task text before it
+// counts as a violation — requiring ALL of a tag's keywords avoids flagging
+// on one common word alone. Matching uses a light stem (strip a trailing
+// -ing/-ers/-tion/-ed/-s) so e.g. "not-coding" also catches a task that says
+// "code" or "parser code" rather than only the literal word "coding" — real
+// task text describing programming work rarely uses the tag's exact noun
+// form. Generic across any tag's keywords; no agent/domain-specific lists.
+function stem(word: string): string {
+  const s = word
+    .replace(/(ational|tional|ingly|edly|ation)$/i, '')
+    .replace(/(ing|ers|tion|ment|ness|ship)$/i, '')
+    .replace(/(ed|es|s)$/i, '');
+  return s.length >= 3 ? s : word;
+}
+
+// Returns the first violated tag, or null.
+export function findExclusionViolation(agentCapabilities: string[], taskText: string): string | null {
+  const text = taskText.toLowerCase();
+  for (const rawTag of agentCapabilities) {
+    if (typeof rawTag !== 'string') continue;
+    const tag = rawTag.trim();
+    if (!isNegationTag(tag)) continue;
+    const keywords = tag.replace(/^not[-_]/i, '').split(/[-_]/).map(w => w.trim()).filter(w => w.length > 2);
+    if (keywords.length === 0) continue;
+    const allPresent = keywords.every(kw => new RegExp(`\\b${stem(kw)}\\w*\\b`, 'i').test(text));
+    if (allPresent) return tag;
+  }
+  return null;
+}
+
 export async function decomposeTask(
   message: string,
   agents: AgentRecord[],
@@ -238,7 +276,8 @@ export async function decomposeTask(
 
   // ── Stage 2 — plan generation (roster-carrying, the expensive path) ───────
   const agentList = eligible.map(a => {
-    return `- ${a.name}: ${a.description ?? 'General assistant'} [${formatAgentCapabilities(a.capabilities)}]`;
+    const nick = a.canonical_prefix ? ` (nickname: ${a.canonical_prefix})` : '';
+    return `- ${a.name}${nick}: ${a.description ?? 'General assistant'} [${formatAgentCapabilities(a.capabilities)}]`;
   }).join('\n');
 
   const systemPrompt =
@@ -351,9 +390,32 @@ export async function decomposeTask(
     }
 
     logger.info('decomposer: task decomposed', { isComplex: parsed.isComplex, steps: parsed.steps?.length, reason: parsed.reason });
+    const rawSteps: TaskStep[] = Array.isArray(parsed.steps) ? parsed.steps : [];
+
+    // Post-routing exclusion-tag guard: the LLM is only told to pick agents
+    // "that exist exactly in the list" — nothing stops it picking one whose
+    // own capabilities say it must NOT do this kind of work (e.g. Lucius,
+    // tagged not-software-engineering, assigned a coding task). Flag + fall
+    // back to the orchestrator rather than silently honoring the bad pick.
+    const alfred = agents.find(a => a.role === 'orchestrator');
+    const steps = rawSteps.map(step => {
+      const stepAgent = eligible.find(a => a.name === step.agent);
+      if (!stepAgent) return step;
+      let caps: unknown;
+      try { caps = JSON.parse(stepAgent.capabilities || '[]'); } catch { caps = []; }
+      if (!Array.isArray(caps)) return step;
+      const violation = findExclusionViolation(caps as string[], step.task);
+      if (!violation) return step;
+      logger.warn('decomposer: exclusion-tag violation — rerouting step to orchestrator', {
+        agent: stepAgent.name, tag: violation, task: step.task.slice(0, 120),
+      });
+      incrementMetric('decomposer.exclusion_violation');
+      return alfred ? { ...step, agent: alfred.name } : step;
+    });
+
     const result: DecompositionResult = {
       isComplex: !!parsed.isComplex,
-      steps:     Array.isArray(parsed.steps) ? parsed.steps : [],
+      steps,
       reason:    parsed.reason ?? '',
     };
     decomposeCache.set(cacheKey, { result, expiresAt: Date.now() + DECOMPOSE_CACHE_TTL_MS });
@@ -434,7 +496,8 @@ export async function evaluateSpawn(
   const agentList = existingAgents
     .filter(a => a.status === 'active' && !a.temporary)
     .map(a => {
-      return `- ${a.name}: ${a.description ?? 'General'} [${formatAgentCapabilities(a.capabilities)}]`;
+      const nick = a.canonical_prefix ? ` (nickname: ${a.canonical_prefix})` : '';
+      return `- ${a.name}${nick}: ${a.description ?? 'General'} [${formatAgentCapabilities(a.capabilities)}]`;
     }).join('\n');
 
   const systemPrompt =
