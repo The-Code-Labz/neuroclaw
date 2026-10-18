@@ -71,6 +71,7 @@ const ImageEditor = () => {
   const [status, setStatus] = React.useState('idle');     // idle | loading | success | error | rate-limited
   const [error, setError] = React.useState('');
   const [results, setResults] = React.useState([]);
+  const [viewerId, setViewerId] = React.useState(null);
 
   const sessionId = React.useMemo(() => editorSession(), []);
   const fileRef = React.useRef(null);
@@ -182,6 +183,7 @@ const ImageEditor = () => {
       const imgs = r.data.images.map((it, i) => ({
         ...it,
         provider, model: model || provider, prompt: prompt.trim(),
+        created_at: new Date().toISOString(),
         _id: `${Date.now()}-${i}`,
       }));
       setResults(prev => [...imgs, ...prev]);
@@ -195,6 +197,9 @@ const ImageEditor = () => {
   }, [canEdit, provider, model, prompt, sourceUrl, resolution, safety, maskUrl, secondUrl, supportsResolution, supportsSafety, supportsMask, supportsCompose, sessionId]);
 
   const useAsSource = (url) => { if (url) { setSourceUrl(url); setSourceName('edited result'); } };
+
+  const viewerIndex = viewerId != null ? results.findIndex(it => it._id === viewerId) : -1;
+  const viewerItem = viewerIndex >= 0 ? results[viewerIndex] : null;
 
   return (
     <div className="page" style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }}>
@@ -350,7 +355,12 @@ const ImageEditor = () => {
           )}
           {results.map((it, idx) => (
             <div key={it._id || idx} className="nc-panel" style={{ padding: 8, borderRadius: 4 }}>
-              <img src={it.url} alt={it.prompt} style={{ width: '100%', borderRadius: 3, display: 'block' }} />
+              <img
+                src={it.url}
+                alt={it.prompt}
+                onClick={() => setViewerId(it._id)}
+                style={{ width: '100%', borderRadius: 3, display: 'block', cursor: 'pointer' }}
+              />
               <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
                 <button className="nc-btn ghost" style={{ fontSize: 10 }} onClick={() => useAsSource(it.url)}>Use as source</button>
                 <a className="nc-btn ghost" style={{ fontSize: 10 }} href={it.url} target="_blank" rel="noreferrer" download>Download</a>
@@ -362,6 +372,21 @@ const ImageEditor = () => {
             </div>
           ))}
         </div>
+      )}
+
+      {viewerItem && (
+        <window.StudioImageViewer
+          item={viewerItem}
+          onClose={() => setViewerId(null)}
+          onPrev={() => setViewerId(results[Math.max(0, viewerIndex - 1)]._id)}
+          onNext={() => setViewerId(results[Math.min(results.length - 1, viewerIndex + 1)]._id)}
+          hasPrev={viewerIndex > 0}
+          hasNext={viewerIndex < results.length - 1}
+          actions={[
+            { key: 'src', label: '⤷ use as source', onClick: () => { useAsSource(viewerItem.url); setViewerId(null); } },
+            { key: 'dl', label: '⤓ download', onClick: () => { const a = document.createElement('a'); a.href = viewerItem.url; a.download = `edited-${Date.now()}.png`; document.body.appendChild(a); a.click(); a.remove(); } },
+          ]}
+        />
       )}
     </div>
   );

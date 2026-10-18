@@ -7,6 +7,7 @@
  * here is a creative tool; NeuroLab is an operations view of the agent fleet,
  * which is what Mission Control is for, and it belongs beside the Hive Mind
  * event log it shares a dataset with. */
+import './studio-image-viewer.jsx';
 import './page-canvas.jsx';
 import './page-terminal.jsx';
 import './page-neuroroom.jsx';

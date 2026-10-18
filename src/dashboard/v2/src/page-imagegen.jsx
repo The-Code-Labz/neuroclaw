@@ -209,7 +209,7 @@ const ImageError = () => (
   </div>
 );
 
-const ResultCard = ({ item, onDiscard, isNew, onSendToEditor, staggerIndex, ratio }) => {
+const ResultCard = ({ item, onDiscard, isNew, onSendToEditor, onOpen, staggerIndex, ratio }) => {
   const [discarding, setDiscarding] = React.useState(false);
   const [imgError, setImgError] = React.useState(false);
   const doDiscard = (e) => {
@@ -224,9 +224,10 @@ const ResultCard = ({ item, onDiscard, isNew, onSendToEditor, staggerIndex, rati
   return (
     <div
       className="st-card"
+      onClick={() => onOpen(item)}
       style={{
         padding: 8, display: 'flex', flexDirection: 'column', gap: 8,
-        position: 'relative', overflow: 'hidden',
+        position: 'relative', overflow: 'hidden', cursor: 'pointer',
         animation: animations || undefined,
       }}
     >
@@ -334,6 +335,7 @@ const ImageGen = () => {
 
   const [results, setResults] = React.useState([]);
   const [historyIds, setHistoryIds] = React.useState(new Set());
+  const [viewerId, setViewerId] = React.useState(null);
   const [quota, setQuota] = React.useState(null);
   const [now, setNow] = React.useState(Date.now());
 
@@ -526,6 +528,10 @@ const ImageGen = () => {
   const currentRun = results.filter(it => !historyIds.has(it._id));
   const history = results.filter(it => historyIds.has(it._id));
   const showGrid = currentRun.length > 0 || status === 'loading';
+
+  const viewerItems = [...currentRun, ...history];
+  const viewerIndex = viewerId != null ? viewerItems.findIndex(it => it._id === viewerId) : -1;
+  const viewerItem = viewerIndex >= 0 ? viewerItems[viewerIndex] : null;
 
   return (
     <div className="page" style={{ display: 'flex', flexDirection: 'column', minHeight: '100%' }}>
@@ -729,6 +735,7 @@ const ImageGen = () => {
               ratio={selectedRatio}
               onDiscard={() => setResults(prev => prev.filter(p => p._id !== it._id))}
               onSendToEditor={sendToEditor}
+              onOpen={(it) => setViewerId(it._id)}
               isNew={status === 'success' && idx < loadingCount}
               staggerIndex={idx}
             />
@@ -755,12 +762,28 @@ const ImageGen = () => {
                   });
                 }}
                 onSendToEditor={sendToEditor}
+                onOpen={(it) => setViewerId(it._id)}
                 isNew={false}
                 staggerIndex={-1}
               />
             ))}
           </div>
         </>
+      )}
+
+      {viewerItem && (
+        <window.StudioImageViewer
+          item={viewerItem}
+          onClose={() => setViewerId(null)}
+          onPrev={() => setViewerId(viewerItems[Math.max(0, viewerIndex - 1)]._id)}
+          onNext={() => setViewerId(viewerItems[Math.min(viewerItems.length - 1, viewerIndex + 1)]._id)}
+          hasPrev={viewerIndex > 0}
+          hasNext={viewerIndex < viewerItems.length - 1}
+          actions={[
+            { key: 'dl', label: '⤓ download', onClick: () => downloadImage(downloadUrl(viewerItem), `generated-${Date.now()}.png`) },
+            { key: 'editor', label: '✎ open in editor', onClick: () => { sendToEditor(viewerItem); setViewerId(null); } },
+          ]}
+        />
       )}
     </div>
   );
