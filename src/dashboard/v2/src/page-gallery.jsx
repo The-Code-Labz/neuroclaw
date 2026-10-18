@@ -48,12 +48,13 @@ function rawUrl(item) {
   return `/api/gallery/${item.id}/raw${tok ? `?token=${encodeURIComponent(tok)}` : ''}`;
 }
 
-function makeQuery({ limit, offset, agent, session }) {
+function makeQuery({ limit, offset, agent, session, q: search }) {
   const q = new URLSearchParams();
   q.set('limit', String(limit));
   q.set('offset', String(offset));
   if (agent) q.set('agent', agent);
   if (session) q.set('session', session);
+  if (search) q.set('q', search);
   return `/api/gallery?${q.toString()}`;
 }
 
@@ -80,8 +81,17 @@ const Gallery = () => {
   const [hasMore, setHasMore] = React.useState(true);
   const [filterAgent, setFilterAgent] = React.useState('');
   const [filterSession, setFilterSession] = React.useState('');
+  const [searchInput, setSearchInput] = React.useState('');
+  const [searchQuery, setSearchQuery] = React.useState('');
   const [lightboxIndex, setLightboxIndex] = React.useState(null);
   const loaderRef = React.useRef(null);
+
+  // Debounce free-text search (prompt/caption/model/agent) so every keystroke
+  // doesn't fire a request — settles 350ms after the user stops typing.
+  React.useEffect(() => {
+    const t = setTimeout(() => setSearchQuery(searchInput.trim()), 350);
+    return () => clearTimeout(t);
+  }, [searchInput]);
 
   // ── Upload (single image or a whole folder) ──────────────────────────────
   const [uploading, setUploading] = React.useState(false);
@@ -112,6 +122,7 @@ const Gallery = () => {
         offset: nextOffset,
         agent: filterAgent,
         session: filterSession,
+        q: searchQuery,
       }));
       const fetched = data?.items || [];
       setTotal(data?.total || 0);
@@ -128,7 +139,7 @@ const Gallery = () => {
     } finally {
       setLoading(false);
     }
-  }, [loading, offset, hasMore, filterAgent, filterSession]);
+  }, [loading, offset, hasMore, filterAgent, filterSession, searchQuery]);
 
   // Upload a FileList (from the image picker or a folder picker). Images are
   // filtered client-side, then POSTed to /api/gallery/upload in small batches
@@ -184,7 +195,7 @@ const Gallery = () => {
   React.useEffect(() => {
     load(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterAgent, filterSession]);
+  }, [filterAgent, filterSession, searchQuery]);
 
   // Infinite scroll
   React.useEffect(() => {
@@ -214,6 +225,26 @@ const Gallery = () => {
         subtitle={`// agent-generated images · ${total.toLocaleString()} archived`}
         right={
           <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <div style={{ position: 'relative', width: 180 }}>
+              <input
+                className="nc-input mono"
+                placeholder="search prompt, model, agent…"
+                value={searchInput}
+                onChange={e => setSearchInput(e.target.value)}
+                style={{ fontSize: 11, padding: '6px 24px 6px 8px', width: '100%' }}
+              />
+              {searchInput && (
+                <button
+                  onClick={() => setSearchInput('')}
+                  title="clear search"
+                  style={{
+                    position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)',
+                    background: 'none', border: 'none', color: 'var(--text-soft)', cursor: 'pointer',
+                    fontSize: 13, lineHeight: 1, padding: 2,
+                  }}
+                >×</button>
+              )}
+            </div>
             {agents.length > 0 && (
               <select
                 className="nc-input mono"
@@ -274,8 +305,17 @@ const Gallery = () => {
       {items.length === 0 && !loading && (
         <div className="st-panel" style={{ padding: 40, textAlign: 'center' }}>
           <Icon name="image" size={48} className="neonc" style={{ opacity: 0.6 }}/>
-          <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// no archived images yet</div>
-          <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>agent-generated images land here automatically — or upload your own above</div>
+          {searchQuery || filterAgent || filterSession ? (
+            <>
+              <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// no images match these filters</div>
+              <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>try a different search term or clear the filters</div>
+            </>
+          ) : (
+            <>
+              <div className="mono muted" style={{ marginTop: 14, fontSize: 12 }}>// no archived images yet</div>
+              <div className="mono muted" style={{ marginTop: 4, fontSize: 10 }}>agent-generated images land here automatically — or upload your own above</div>
+            </>
+          )}
         </div>
       )}
 

@@ -7413,8 +7413,14 @@ export function recordAgentImage(rec: Omit<AgentImageRecord, 'created_at' | 'mod
   });
 }
 
+// Escape SQLite LIKE wildcards (% _) so a search term containing them is matched
+// literally rather than as a pattern.
+function escapeLike(s: string): string {
+  return s.replace(/[\\%_]/g, c => `\\${c}`);
+}
+
 export function listAgentImages(opts?: {
-  limit?: number; offset?: number; agentId?: string; sessionId?: string; runId?: string;
+  limit?: number; offset?: number; agentId?: string; sessionId?: string; runId?: string; q?: string;
 }): AgentImageRecord[] {
   const limit  = Math.min(Math.max(opts?.limit ?? 60, 1), 200);
   const offset = Math.max(opts?.offset ?? 0, 0);
@@ -7423,6 +7429,10 @@ export function listAgentImages(opts?: {
   if (opts?.agentId)   { where.push('agent_id = @agentId');     params.agentId = opts.agentId; }
   if (opts?.sessionId) { where.push('session_id = @sessionId'); params.sessionId = opts.sessionId; }
   if (opts?.runId)     { where.push('run_id = @runId');         params.runId = opts.runId; }
+  if (opts?.q?.trim()) {
+    where.push(`(prompt LIKE @q ESCAPE '\\' OR alt LIKE @q ESCAPE '\\' OR caption LIKE @q ESCAPE '\\' OR model LIKE @q ESCAPE '\\' OR agent_name LIKE @q ESCAPE '\\')`);
+    params.q = `%${escapeLike(opts.q.trim())}%`;
+  }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   return getDb().prepare(`
     SELECT * FROM agent_images
@@ -7432,11 +7442,15 @@ export function listAgentImages(opts?: {
   `).all(params) as AgentImageRecord[];
 }
 
-export function countAgentImages(opts?: { agentId?: string; sessionId?: string }): number {
+export function countAgentImages(opts?: { agentId?: string; sessionId?: string; q?: string }): number {
   const where: string[] = [];
   const params: Record<string, unknown> = {};
   if (opts?.agentId)   { where.push('agent_id = @agentId');     params.agentId = opts.agentId; }
   if (opts?.sessionId) { where.push('session_id = @sessionId'); params.sessionId = opts.sessionId; }
+  if (opts?.q?.trim()) {
+    where.push(`(prompt LIKE @q ESCAPE '\\' OR alt LIKE @q ESCAPE '\\' OR caption LIKE @q ESCAPE '\\' OR model LIKE @q ESCAPE '\\' OR agent_name LIKE @q ESCAPE '\\')`);
+    params.q = `%${escapeLike(opts.q.trim())}%`;
+  }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const row = getDb().prepare(`SELECT COUNT(*) AS n FROM agent_images ${clause}`).get(params) as { n: number };
   return row?.n ?? 0;

@@ -1486,11 +1486,12 @@ export function registerApiRoutes(app: Hono<any>): void {
     const offset   = offsetQ ? parseInt(offsetQ, 10) : undefined;
     const agentId  = c.req.query('agent')?.trim()   || undefined;
     const sessionId = c.req.query('session')?.trim() || undefined;
+    const q        = c.req.query('q')?.trim()        || undefined;
     try {
       const data = await getGallery({
         limit:  Number.isFinite(limit  as number) ? limit  : undefined,
         offset: Number.isFinite(offset as number) ? offset : undefined,
-        agentId, sessionId,
+        agentId, sessionId, q,
       });
       return c.json({ ok: true, ...data });
     } catch (err) {

@@ -286,7 +286,7 @@ export interface GalleryItem {
 
 /** Read the gallery index and attach fresh signed URLs. */
 export async function getGallery(opts?: {
-  limit?: number; offset?: number; agentId?: string; sessionId?: string; expiresIn?: number;
+  limit?: number; offset?: number; agentId?: string; sessionId?: string; expiresIn?: number; q?: string;
 }): Promise<{ total: number; items: GalleryItem[] }> {
   const rows: AgentImageRecord[] = listAgentImages(opts);
   const total = countAgentImages(opts);
