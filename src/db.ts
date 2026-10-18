@@ -1799,28 +1799,47 @@ export function runMigrations(database: Database.Database): void {
   // ASAGI correction: malformed (non-array) JSON is SKIPPED, not blanked — mirror
   // the read path's fail-open so a corrupted-but-differently-shaped row that
   // merely contains the substring "not-" is never destroyed.
+  //
+  // [ASAGI 2026-10-18] GATED TO RUN EXACTLY ONCE, via config_items. Spec
+  // "Agent Self-Reference & Disambiguation Fix" makes `not-*` a legitimate,
+  // PERMANENT exclusion-tag convention going forward (see Lucius's row +
+  // decomposer.ts's findExclusionViolation, which depends on these tags
+  // surviving a restart). Left unconditional, this block would silently strip
+  // every future intentional not-* tag on every boot, forever — it was only
+  // ever meant to clean the one historical incident, not police the DB in
+  // perpetuity. The marker locks in "already cleaned" permanently after the
+  // first run post-fix; it does not retroactively un-clean anything.
   try {
-    const rows = database
-      .prepare(`SELECT id, name, capabilities FROM agents
-                 WHERE capabilities LIKE '%"not-%' OR capabilities LIKE '%"not_%'`)
-      .all() as Array<{ id: string; name: string; capabilities: string | null }>;
-    const upd = database.prepare('UPDATE agents SET capabilities = ? WHERE id = ?');
-    let cleaned = 0;
-    for (const row of rows) {
-      let parsed: unknown;
-      try { parsed = JSON.parse(row.capabilities || '[]'); } catch { continue; } // fail-open: skip malformed
-      if (!Array.isArray(parsed)) continue;                                      // fail-open: skip non-array
-      const before = parsed as string[];
-      const after = stripNegationTags(before);
-      if (after.length === before.length) continue;                             // no negation tags → untouched
-      const removed = before.filter(t => typeof t === 'string' && !after.includes(t.trim()));
-      upd.run(JSON.stringify(after), row.id);
-      cleaned++;
-      logger.info('migration: de-poisoned agent capabilities', {
-        agent: row.name, removed, kept: after,
-      });
+    const depoisonMarker = 'migration.agent_capability_depoison_v1';
+    const alreadyRan = database.prepare('SELECT 1 FROM config_items WHERE key = ?').get(depoisonMarker);
+    if (!alreadyRan) {
+      const rows = database
+        .prepare(`SELECT id, name, capabilities FROM agents
+                   WHERE capabilities LIKE '%"not-%' OR capabilities LIKE '%"not_%'`)
+        .all() as Array<{ id: string; name: string; capabilities: string | null }>;
+      const upd = database.prepare('UPDATE agents SET capabilities = ? WHERE id = ?');
+      let cleaned = 0;
+      for (const row of rows) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(row.capabilities || '[]'); } catch { continue; } // fail-open: skip malformed
+        if (!Array.isArray(parsed)) continue;                                      // fail-open: skip non-array
+        const before = parsed as string[];
+        const after = stripNegationTags(before);
+        if (after.length === before.length) continue;                             // no negation tags → untouched
+        const removed = before.filter(t => typeof t === 'string' && !after.includes(t.trim()));
+        upd.run(JSON.stringify(after), row.id);
+        cleaned++;
+        logger.info('migration: de-poisoned agent capabilities', {
+          agent: row.name, removed, kept: after,
+        });
+      }
+      if (cleaned > 0) logger.info('migration: agent-capability de-poison complete', { agentsCleaned: cleaned });
+      database.prepare('INSERT OR IGNORE INTO config_items (key, value, description) VALUES (?, ?, ?)').run(
+        depoisonMarker, 'done',
+        'One-time cleanup of the 2026-07-15 broken-extractor negation-tag poisoning. ' +
+        'Marked done permanently so later INTENTIONAL not-* exclusion tags are never silently stripped again.',
+      );
     }
-    if (cleaned > 0) logger.info('migration: agent-capability de-poison complete', { agentsCleaned: cleaned });
   } catch (err) {
     logger.warn('migration: agent-capability de-poison failed', { error: (err as Error).message });
   }
@@ -2988,6 +3007,9 @@ export interface AgentRecord {
   compress_lite:       number | null;
   compress_headroom:   number | null;
   compress_rtk:        number | null;
+  // Unique short-form routing nickname (e.g. 'ASAGI', 'AIBA') — disambiguates
+  // agents whose `name` collides on a casual first-word reference.
+  canonical_prefix:    string | null;
   created_at:          string;
   updated_at:          string;
 }

@@ -279,13 +279,34 @@ export function buildTeamSection(currentAgentId: string, allAgents: AgentRecord[
   const optimizeDirective = buildOptimizeDirective(me);
   // Flags folded into the cache hash so toggling terse/lean_code busts the cache.
   const hash = PROMPT_VERSION + ':' + (me?.optimize_terse ? 't' : '') + (me?.optimize_lean_code ? 'l' : '')
-    + ':' + peers.map(a => `${a.id}:${a.name}`).join(',');
+    + ':' + peers.map(a => `${a.id}:${a.name}:${a.canonical_prefix ?? ''}`).join(',');
   const cached = teamSectionCache.get(currentAgentId);
   if (cached?.hash === hash) return cached.content;
 
+  // Surface the nickname alongside the name, but only for agents whose
+  // casual first-word reference collides with another peer's — e.g. both
+  // "A.S.A.G.I" and "Asagi Aiba" reduce to "ASAGI" when spoken aloud, so
+  // without the nickname a plain "Asagi" mention is undisambiguatable even
+  // though canonical_prefix (ASAGI vs AIBA) already tells them apart. Agents
+  // with no colliding peer get the plain `@name` — not every agent needs the
+  // nickname spelled out, just the ones that are actually ambiguous.
+  const collisionKey = (name: string): string =>
+    (name.split(/\s+/)[0] ?? name).replace(/[^a-z0-9]/gi, '').toUpperCase();
+  const keyCounts = new Map<string, number>();
+  for (const a of peers) {
+    const k = collisionKey(a.name);
+    keyCounts.set(k, (keyCounts.get(k) ?? 0) + 1);
+  }
+  const label = (a: AgentRecord): string => {
+    const nick = a.canonical_prefix?.trim();
+    if (!nick) return `@${a.name}`;
+    const collides = (keyCounts.get(collisionKey(a.name)) ?? 0) > 1;
+    return collides ? `@${a.name} (nickname: ${nick})` : `@${a.name}`;
+  };
+
   const teamSection = peers.length > 0
     ? '\n\n---\nActive team members (use `message_agent` to contact them directly):\n' +
-      peers.map(a => `- @${a.name}${a.description ? ' — ' + a.description : ''}`).join('\n') +
+      peers.map(a => `- ${label(a)}${a.description ? ' — ' + a.description : ''}`).join('\n') +
       '\nDo NOT tell the user to contact agents themselves — call the tool and do it for them.'
     : '';
   const content = teamSection + RUN_SUBTASK_GUIDANCE + buildMemorySection() + TASK_MANAGEMENT_DIRECTIVE + WORKSPACE_DIRECTIVE + optimizeDirective;
