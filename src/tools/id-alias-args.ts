@@ -1,5 +1,5 @@
 /**
- * Resolve short handles (`@f1`, `@d3kq`, `@b1xw`) in tool ARGUMENTS, immediately
+ * Resolve short handles (`@f0001nw`, `@d0003qi`, `@b0001rs`) in tool ARGUMENTS, immediately
  * before dispatch.
  *
  * This is the inbound half of the id-alias layer (see system/id-alias.ts for the

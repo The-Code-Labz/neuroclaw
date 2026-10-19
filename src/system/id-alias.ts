@@ -137,7 +137,10 @@ const CK_SPACE = CK_ALPHA.length * CK_ALPHA.length; // 676
  * session to global silently changes every already-issued token.
  */
 export function handleChecksum(kindLetter: string, seq: number): string {
-  const body = `${kindLetter}${seq}`;
+  // Hashed over the ZERO-PADDED rendering, not the bare number. See SEQ_DIGITS:
+  // a variable-length body let a digit DELETION produce another seq's exact
+  // token, and the hash cannot distinguish lengths it never sees.
+  const body = `${kindLetter}${padSeq(seq)}`;
   let acc = 7;
   for (let i = 0; i < body.length; i++) {
     acc = (acc * 33 + body.charCodeAt(i) * (i + 3)) % CK_SPACE;
@@ -145,46 +148,113 @@ export function handleChecksum(kindLetter: string, seq: number): string {
   return CK_ALPHA[Math.floor(acc / CK_ALPHA.length)] + CK_ALPHA[acc % CK_ALPHA.length];
 }
 
+/**
+ * The seq field is FIXED WIDTH, and that is the only thing that makes a short
+ * handle safe against a length-changing typo.
+ *
+ * A variable-width seq cannot be defended by ANY 2-letter checksum. Measured on
+ * the previous format: `@f126al` (seq 126) and `@f12al` (seq 12) are both real,
+ * independently minted tokens that share the checksum `al` — so dropping the
+ * middle digit of one produces the OTHER one character-for-character. The exact
+ * token lookup then finds a row and returns the wrong object, silently. 171
+ * deletion pairs and 171 insertion pairs across the three kinds.
+ *
+ * That class is not fixable by picking a luckier checksum. ~114,000 length
+ * changing variants against 676 checksum values gives ~169 expected collisions
+ * for any hash; a search for a zero-collision 2-letter checksum over that class
+ * is looking for something that almost certainly does not exist.
+ *
+ * Fixing the width removes the class STRUCTURALLY instead: a deletion yields 3
+ * digits and an insertion yields 5, and the grammar accepts neither — so such a
+ * token cannot parse, let alone reach a lookup. Every surviving typo is then a
+ * same-length substitution or transposition, and those are provably safe here
+ * (the hash multiplies by 33, coprime to 676, and weights by position, so a
+ * single-digit delta can never be ≡0 mod 676 for |delta| ≤ 9). Measured over
+ * the padded format: 1,079,784 substitutions and 81,000 transpositions, zero
+ * collisions; deletion and insertion yield no legal variant at all.
+ *
+ * Found by A.S.A.G.I at the phase-2a re-review, after it had already caught the
+ * leading-zero class — which this supersedes, since under fixed width a leading
+ * zero is MANDATORY rather than forbidden, and `0108`->`0008` is an ordinary
+ * same-length substitution that the sweep above covers.
+ *
+ * Cost of the width: a handle is 8 characters instead of 5-7. Still 4.5x shorter
+ * than the UUID it replaces, and the premise of this whole layer is that short
+ * is safe to retype — which it is not, if the short form can be mistyped into
+ * another valid name.
+ */
+const SEQ_DIGITS = 4;
+/** Largest seq the fixed-width grammar can express. */
+export const SEQ_MAX = 10 ** SEQ_DIGITS - 1;
+
+function padSeq(seq: number): string {
+  return String(seq).padStart(SEQ_DIGITS, '0');
+}
+
 /** Build the canonical token for a (kind, seq). */
 export function formatHandle(kind: AliasKind, seq: number): string {
   const { letter } = KIND_SPECS[kind];
-  return `@${letter}${seq}${handleChecksum(letter, seq)}`;
+  // Above SEQ_MAX the padding is a no-op and the token would be 5 digits, which
+  // the grammar rejects — i.e. it would mint a handle that can never resolve.
+  // Refuse loudly here rather than hand back a dead token; `ensureAlias` turns
+  // this into a null and the caller falls back to the raw UUID.
+  if (!Number.isInteger(seq) || seq < 1 || seq > SEQ_MAX) {
+    throw new Error(`id-alias: seq ${seq} is outside 1..${SEQ_MAX}; the fixed-width grammar cannot express it`);
+  }
+  return `@${letter}${padSeq(seq)}${handleChecksum(letter, seq)}`;
 }
 
 /**
- * Current grammar: `@` + kind letter + digits + 2 checksum letters.
+ * Current grammar: `@` + kind letter + EXACTLY 4 digits + 2 checksum letters.
  *
- * LEADING ZEROS ARE REJECTED, and that is a safety property rather than tidiness.
- * `\d{1,4}` accepted them, and `Number('008') === 8` normalises them away — so a
- * single-digit typo that happens to produce a leading zero changed the DECODED
- * seq without changing the digit COUNT the checksum was computed over. Measured:
- * 49 pairs across the three kinds where `ck(k, 108) === ck(k, 8)`, so `@f008of`
- * (a 1→0 slip on `@f108of`) VALIDATED as seq 8.
+ * THE DIGIT COUNT IS LOAD-BEARING. `\d{4}` rather than `\d{1,4}` is what makes a
+ * digit deletion or insertion unparseable, which is the only defence that works
+ * against those classes — see SEQ_DIGITS for the measurements and why no choice
+ * of 2-letter checksum can cover them.
  *
- * Found by A.S.A.G.I at the phase-2a re-review. My "exhaustive, zero collisions"
- * sweep was structurally blind to the class: it compared whole formatted tokens,
- * and `@f8of` vs `@f008of` differ in LENGTH, so they can never be equal however
- * the checksum lands. The test excluded the class outright with the comment "not
- * a legal seq rendering" — which was false, since `\d{1,4}` made it legal.
+ * This supersedes an earlier `[1-9]\d{0,3}` form that rejected LEADING ZEROS.
+ * That was aimed at a real but narrower problem: with a variable-width field,
+ * `Number('008') === 8`, so a 1->0 slip changed the decoded seq while leaving
+ * the digit count the checksum covered unchanged — 49 colliding pairs, e.g.
+ * `ck(f,108) === ck(f,8)`, so `@f008of` validated as seq 8. Under fixed width a
+ * leading zero is MANDATORY, and `0108` -> `0008` is an ordinary same-length
+ * substitution, which the sweep proves collision-free. So the narrower rule is
+ * not merely unnecessary now, it would be wrong.
  *
- * Today the DB lookup is an exact string match on the typed token, so such a
- * token missed rather than resolving to the wrong object — I verified that
- * (`resolveAlias('@f008of')` returned null, NOT the seq-8 id, so A.S.A.G.I's
- * stated consequence did not reproduce). But that made the whole wrong-target
- * defence rest on an undocumented property of one SQL statement: anyone
- * "normalising" the lookup to `WHERE kind = ? AND seq = ?` would turn all 49
- * pairs into instant wrong-target resolutions. Closing it in the grammar removes
- * the landmine instead of relying on the lookup to keep catching it.
+ * Both classes were found by A.S.A.G.I at review, and both were invisible to my
+ * own "exhaustive, zero collisions" sweep for the SAME reason: it compared whole
+ * formatted tokens, so any variant with a different digit count differed in
+ * length and could never compare equal, however the checksum landed. A sweep
+ * that holds length fixed cannot see a length-changing typo. That is the lesson
+ * worth keeping, not the specific regex.
  *
- * `[1-9]\d{0,3}` cannot reject a token that was ever ISSUED: `formatHandle`
- * renders with `String(seq)`, which never emits a leading zero. Verified against
- * production — all 18 live rows, zero matching `@[a-z]0*`.
+ * Cannot reject a token that was ever issued: `formatHandle` pads to exactly
+ * SEQ_DIGITS and refuses outside 1..SEQ_MAX. Live Phase-1 rows are unaffected —
+ * they are all LEGACY_RE tokens, verified against production (18 rows, all
+ * `@fN`, max seq 5).
  */
-const HANDLE_RE = /^@([a-z])([1-9]\d{0,3})([a-z]{2})$/;
-/** Grandfathered Phase-1 grammar: `@f` + digits, no checksum. Ends in a DIGIT,
- *  so it cannot collide with the current grammar (which ends in two letters).
- *  Same leading-zero rejection: a legacy token has no checksum at all, so a
- *  normalising typo there would be caught by NOTHING but the exact-token lookup. */
+const HANDLE_RE = /^@([a-z])(\d{4})([a-z]{2})$/;
+/**
+ * Grandfathered Phase-1 grammar: `@f` + digits, no checksum. Ends in a DIGIT, so
+ * it cannot collide with the current grammar (which ends in two letters).
+ *
+ * KNOWN GAP, PRE-EXISTING AND MEASURED AS UNREACHABLE. A legacy token carries no
+ * checksum, so it has NO typo protection of any kind — `@f12` with the `2`
+ * dropped is `@f1`, and if both were ever issued in one session that resolves to
+ * the wrong file. This is a property of Phase 1 (34f58623) and is precisely why
+ * the checksum was added; it is not introduced here.
+ *
+ * Not reachable today and shrinking: no legacy token is ever minted again, the
+ * live set is frozen at 18 rows across 8 sessions, and the maximum live seq is
+ * 5 — so no two-digit legacy token exists to be mis-deleted into a one-digit
+ * one. Verified against production, not assumed. Accepted rather than revoked
+ * because a model may be holding `@f1` in an open session right now; revoking
+ * would break a live hold to close a gap that cannot currently be hit.
+ *
+ * Leading zeros stay rejected HERE even though the current grammar now requires
+ * them, because no legacy token was ever rendered with one and accepting the
+ * shape would only widen an unchecksummed surface.
+ */
 const LEGACY_RE = /^@([a-z])([1-9]\d{0,3})$/;
 
 export interface ParsedHandle {
@@ -223,7 +293,9 @@ export function parseHandle(value: unknown): ParsedHandle | null {
     const kind = BY_LETTER[m[1]];
     if (!kind) return null;
     const seq = Number(m[2]);
-    if (!Number.isInteger(seq) || seq < 1) return null;
+    // `\d{4}` already bounds this at SEQ_MAX; the explicit check documents the
+    // coupling so widening SEQ_DIGITS cannot silently admit an unmintable seq.
+    if (!Number.isInteger(seq) || seq < 1 || seq > SEQ_MAX) return null;
     if (handleChecksum(m[1], seq) !== m[3]) return null;   // typo -> safe miss
     return { kind, seq, legacy: false, token: v };
   }
@@ -286,7 +358,7 @@ export interface EnsureAliasInput {
  *
  * IDEMPOTENCY IS BY CONCRETE ID, NOT BY LABEL. Re-listing the same document
  * must return the existing handle rather than mint a second one for an object
- * the model already knows as `@d3kq`. Every mint point is a LIST or a CREATE,
+ * the model already knows as `@d0003qi`. Every mint point is a LIST or a CREATE,
  * so this runs on every render — without id-keyed idempotency a 10-document
  * library would mint 10 fresh handles per listing and the numbers would march
  * upward forever.

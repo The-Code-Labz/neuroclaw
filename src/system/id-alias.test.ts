@@ -56,9 +56,12 @@ before(async () => {
 
 // ─────────────────────────── grammar ───────────────────────────────────────
 
-test('current grammar is @<kind><seq><2 checksum letters>', () => {
+test('current grammar is @<kind><4 digits><2 checksum letters>', () => {
   const d = A.formatHandle('document', 3);
-  assert.match(d, /^@d\d{1,4}[a-z]{2}$/, `${d} must match the current grammar`);
+  // `\d{4}` not `\d{1,4}`: a loose quantifier here would accept the shorter
+  // renderings whose deletion lands on another live token, so this assertion is
+  // part of the length defence rather than cosmetic.
+  assert.match(d, /^@d\d{4}[a-z]{2}$/, `${d} must match the current grammar`);
   assert.ok(A.isAlias(d));
   assert.ok(A.isAlias(` ${d.toUpperCase()} `), 'trim + case-insensitive');
 });
@@ -72,9 +75,12 @@ test('grammar rejects everything that could collide with real content', () => {
     '@f12345ab',             // over 4 digits
     '',
     ATT,                     // a real UUID is never a handle
-    '@d3fv and more',        // embedded in prose
-    '@z1ab',                 // unknown kind letter
-    '@d3f',                  // one checksum letter, not two
+    '@d0003qi and more',     // embedded in prose
+    // These two carry a FULL-WIDTH seq on purpose. With a short seq they would
+    // be rejected for their LENGTH and so would test nothing about the kind
+    // letter or the checksum width they are named for.
+    '@z0001ab',              // unknown kind letter
+    '@d0003q',               // one checksum letter, not two
   ]) {
     assert.equal(A.isAlias(bad), false, `${JSON.stringify(bad)} must NOT be a handle`);
   }
@@ -116,27 +122,23 @@ test('CHECKSUM: a slipped digit NEVER validates — exhaustive over the grammar'
   // documents), so `@t847` -> `@t857` would hit a DIFFERENT REAL object and the
   // operation would succeed on the wrong target.
   //
-  // Exhaustive, not sampled: every single-digit substitution of every seq in
-  // 1..9999, for every kind letter. Zero may validate.
+  // SWEPT OVER THE PADDED RENDERING, which is the one the model actually sees.
+  // Sweeping `String(seq)` instead covers only the significant digits and never
+  // perturbs the pad — so a slip on the leading `0` of `@f0108xx` would go
+  // untested. There is NO leading-zero exclusion any more: under fixed width a
+  // leading zero is part of the token, and excluding it is exactly how the
+  // earlier version of this sweep certified the one class that broke it.
   for (const kind of ['file', 'document', 'notebook'] as const) {
     const letter = A.KIND_SPECS[kind].letter;
     let checked = 0;
-    for (let seq = 1; seq <= 9999; seq++) {
+    for (let seq = 1; seq <= A.SEQ_MAX; seq++) {
       const good = A.handleChecksum(letter, seq);
-      const digits = String(seq);
+      const digits = String(seq).padStart(4, '0');
       for (let i = 0; i < digits.length; i++) {
         for (let g = 0; g <= 9; g++) {
           const alt = digits.slice(0, i) + g + digits.slice(i + 1);
-          // Legitimately excluded ONLY because HANDLE_RE rejects a leading zero.
-          // It did not: `\d{1,4}` accepted `008` and `Number` normalised it, so
-          // this line was skipping the one class that DOES collide (49 pairs,
-          // e.g. ck(f,108) === ck(f,8)). A.S.A.G.I found it at re-review. The
-          // premise is now enforced by the grammar AND asserted by the
-          // 'leading zero' test below — so this skip is sound rather than
-          // self-serving. Do not re-widen the regex without deleting this skip.
-          if (alt[0] === '0') continue;
           const n = Number(alt);
-          if (n === seq) continue;
+          if (n === seq || n < 1) continue;   // seq 0 is not mintable
           checked++;
           assert.notEqual(A.handleChecksum(letter, n), good,
             `${letter}${seq} and ${letter}${n} share a checksum — a typo would resolve to the wrong object`);
@@ -153,16 +155,15 @@ test('CHECKSUM: a TRANSPOSITION never validates (position-weighted, not a flat s
   // unweighted hash would be blind to it.
   const letter = A.KIND_SPECS.document.letter;
   let checked = 0;
-  for (let seq = 1; seq <= 9999; seq++) {
+  for (let seq = 1; seq <= A.SEQ_MAX; seq++) {
     const good = A.handleChecksum(letter, seq);
-    const d = String(seq);
+    const d = String(seq).padStart(4, '0');   // the rendering the model sees
     for (let i = 0; i + 1 < d.length; i++) {
       const a = d.split('');
       [a[i], a[i + 1]] = [a[i + 1], a[i]];
       const alt = a.join('');
-      if (alt[0] === '0') continue;   // sound only via the grammar — see sweep above
       const n = Number(alt);
-      if (n === seq) continue;
+      if (n === seq || n < 1) continue;
       checked++;
       assert.notEqual(A.handleChecksum(letter, n), good, `${seq} <-> ${n} transposition collides`);
     }
@@ -170,43 +171,86 @@ test('CHECKSUM: a TRANSPOSITION never validates (position-weighted, not a flat s
   assert.ok(checked > 20_000, `expected an exhaustive sweep, only checked ${checked}`);
 });
 
-test('a leading zero is NOT a legal seq rendering — the class where checksums collide', () => {
-  // The two sweeps above skip any variant starting with '0'. That skip is only
-  // honest if such a string genuinely cannot parse — and originally it could:
-  // `\d{1,4}` matched `008`, `Number('008') === 8`, so a 1->0 slip changed the
-  // DECODED seq without changing the digit count the checksum covered.
+test('LENGTH: a digit deletion or insertion is UNPARSEABLE — the class no checksum can cover', () => {
+  // The worst class A.S.A.G.I found, and the reason the seq field is fixed width.
   //
-  // This test asserts the premise two ways: the grammar rejects the shape, and
-  // every ACTUAL colliding pair is unparseable. Without it the sweeps are
-  // self-serving — they exclude exactly the cases that would fail them.
-  for (const bad of ['@f008of', '@f01ab', '@d0ab', '@f0', '@f01', '@d0123ab']) {
-    assert.equal(A.isAlias(bad), false, `${bad} has a leading zero and must NOT parse`);
-    assert.equal(A.parseHandle(bad), null, `${bad} must not parse`);
-  }
-
-  // Enumerate the real collisions and assert each typo is rejected at the
-  // grammar, not merely missed later by the exact-token DB lookup.
-  let pairs = 0;
-  for (const kind of Object.keys(A.KIND_SPECS) as Array<keyof typeof A.KIND_SPECS>) {
-    const letter = A.KIND_SPECS[kind].letter;
-    for (let seq = 10; seq <= 9999; seq++) {
-      const d = String(seq);
+  // Under the old variable-width format `@f126al` (seq 126) and `@f12al` (seq 12)
+  // were BOTH real, independently minted tokens sharing the checksum `al` — so
+  // dropping one digit of the first produced the second character-for-character.
+  // That is not a near-miss the exact-token lookup catches, like the leading-zero
+  // case was: the mistyped string IS another live token, so the lookup finds a
+  // row and returns the wrong object with no error at all. 171 deletion pairs and
+  // 171 insertion pairs across the three kinds.
+  //
+  // Unfixable by a better checksum: ~114k length-changing variants against 676
+  // values is ~169 expected collisions for ANY 2-letter hash. Fixed width removes
+  // the class instead of gambling on it.
+  const letters = Object.values(A.KIND_SPECS).map(k => k.letter);
+  let del = 0, ins = 0;
+  for (const letter of letters) {
+    for (let seq = 1; seq <= A.SEQ_MAX; seq++) {
+      const token = A.formatHandle(
+        (Object.keys(A.KIND_SPECS) as Array<keyof typeof A.KIND_SPECS>)
+          .find(k => A.KIND_SPECS[k].letter === letter)!,
+        seq,
+      );
+      const d = String(seq).padStart(4, '0');
+      const ck = token.slice(-2);
       for (let i = 0; i < d.length; i++) {
-        if (d[i] === '0') continue;
-        const alt = d.slice(0, i) + '0' + d.slice(i + 1);
-        const n = Number(alt);
-        if (n === seq || n < 1) continue;
-        if (A.handleChecksum(letter, seq) !== A.handleChecksum(letter, n)) continue;
-        pairs++;
-        const typo = `@${letter}${alt}${A.handleChecksum(letter, seq)}`;
-        assert.equal(A.parseHandle(typo), null,
-          `${typo} is a 1-digit slip on seq ${seq} that shares a checksum with seq ${n} — ` +
-          `it MUST be rejected by the grammar, or the only thing between it and the wrong ` +
-          `object is the exact-token SQL lookup`);
+        del++;
+        assert.equal(A.parseHandle(`@${letter}${d.slice(0, i)}${d.slice(i + 1)}${ck}`), null,
+          `a digit deleted from ${token} must not parse — it could be another live token`);
+      }
+      if (seq % 97 === 0) {           // insertion is 10x the volume; stride it
+        for (let i = 0; i <= d.length; i++) {
+          ins++;
+          assert.equal(A.parseHandle(`@${letter}${d.slice(0, i)}7${d.slice(i)}${ck}`), null,
+            `a digit inserted into ${token} must not parse`);
+        }
       }
     }
   }
-  assert.ok(pairs >= 40, `expected to enumerate the real colliding pairs, found only ${pairs}`);
+  assert.ok(del > 100_000, `expected an exhaustive deletion sweep, only ${del}`);
+  assert.ok(ins > 1_000, `expected an insertion sweep, only ${ins}`);
+
+  // The exact pair from the review, and the shapes the old grammars allowed.
+  assert.equal(A.parseHandle('@f126al'), null, 'the 3-digit old-format token must not parse');
+  assert.equal(A.parseHandle('@f12al'),  null, 'the 2-digit old-format token must not parse');
+  for (const bad of ['@f1nd', '@d3fv', '@b1xx', '@f008of', '@d0ab', '@f012345ab', '@f0000ab']) {
+    assert.equal(A.isAlias(bad), false, `${bad} is not the fixed-width grammar and must NOT parse`);
+  }
+});
+
+test('STRUCTURAL: every handle example in MODEL-FACING copy actually parses', () => {
+  // The schema descriptions and tool descriptions are the only place a model
+  // learns the shape. A stale example there is not cosmetic — the model copies
+  // it verbatim and gets a silent not-found, which reads as "handles are broken".
+  // This caught five such examples when the seq field became fixed width
+  // (`@b1xw`, `@d3kq`), in copy that no behavioural test reads.
+  const seen: string[] = [];
+  for (const f of ['../tools/schemas.ts', '../tools/registry.ts']) {
+    for (const m of src(f).matchAll(/["'`][^"'`]*?(@[a-z]\d{1,5}[a-z]{0,3})[^"'`]*?["'`]/g)) {
+      seen.push(m[1]);
+    }
+  }
+  assert.ok(seen.length >= 5, `expected to find handle examples in model-facing copy, found ${seen.length}`);
+  for (const ex of seen) {
+    assert.ok(A.isAlias(ex),
+      `"${ex}" appears as an example in a tool/schema description but does NOT parse — ` +
+      `a model shown this will type it and get a not-found`);
+  }
+});
+
+test('SEQ CEILING: a seq the grammar cannot express is refused, not minted dead', () => {
+  // Above SEQ_MAX the pad is a no-op, so the token would carry 5 digits and be
+  // unparseable — i.e. formatHandle would hand back a handle that can never
+  // resolve. It throws instead; ensureAlias turns that into null and the caller
+  // falls back to the raw UUID, which is exactly pre-handle behaviour.
+  assert.doesNotThrow(() => A.formatHandle('document', A.SEQ_MAX));
+  for (const bad of [A.SEQ_MAX + 1, 0, -1, 1.5]) {
+    assert.throws(() => A.formatHandle('document', bad),
+      /outside 1\.\./, `seq ${bad} must be refused rather than rendered dead`);
+  }
 });
 
 test('CHECKSUM: the same seq in a different kind gets a different checksum', () => {
@@ -234,9 +278,15 @@ test('CHECKSUM STABILITY: the token format is pinned', () => {
   // Changing the hash silently invalidates EVERY handle already printed into a
   // model's context. This test makes that a visible, deliberate decision rather
   // than a quiet breaking change.
-  assert.equal(A.formatHandle('file', 1), '@f1nd');
-  assert.equal(A.formatHandle('document', 3), '@d3fv');
-  assert.equal(A.formatHandle('notebook', 1), '@b1xx');
+  // Repinned once, deliberately, when the seq field became fixed width — the
+  // previous pins (@f1nd / @d3fv / @b1xx) encoded the variable-width format that
+  // allowed a digit deletion to land on another live token. Safe to repin only
+  // because the 2a format had never been minted in production: every live row is
+  // a LEGACY `@fN` token on its own grammar, verified (18 rows, max seq 5).
+  assert.equal(A.formatHandle('file', 1), '@f0001nw');
+  assert.equal(A.formatHandle('document', 3), '@d0003qi');
+  assert.equal(A.formatHandle('notebook', 1), '@b0001rs');
+  assert.match(A.formatHandle('file', 1), /^@[a-z]\d{4}[a-z]{2}$/, 'fixed width is the format');
 });
 
 // ─────────────────────── mint / resolve round trip ─────────────────────────
