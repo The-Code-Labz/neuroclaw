@@ -693,3 +693,87 @@ test('SEQ CEILING (integration): overflow returns null, burns no number, damages
   db.prepare('DELETE FROM id_alias_seq WHERE scope = ? AND kind = ?').run(scope, 'document');
   db.prepare('DELETE FROM id_aliases WHERE scope = ? AND target_id = ?').run(scope, 'ceil-ok-0001');
 });
+
+// ─────────────────── input_image (the measured Yui failure) ────────────────
+
+test('IMAGE: input_image resolves a file handle to the UPLOAD id, not the attachment id', () => {
+  // THE LOAD-BEARING ASSERTION OF THIS ENTRY. image-input.ts resolves an id via
+  // getUpload(sessionId, raw) — the session-UPLOAD registry — behind a
+  // well-formed-UUID gate. Hand it an ATTACHMENT uuid and the lookup misses,
+  // falls past the path branch, and lands in the legacy "assume it is already
+  // base64" tail, which forwards the id to the provider verbatim. The operator
+  // then sees a provider 400 naming the IMAGE as corrupt — i.e. the exact error
+  // this entry exists to remove. So the wrong facet is not a no-op here, it is
+  // an invisible re-break, and only the id it resolves TO can catch it.
+  const s = 'ses-img-facet';
+  const upl = 'bbbbbbbb-0000-4000-8000-00000000u001'.replace('u', '0');
+  const att = 'cccccccc-0000-4000-8000-000000000001';
+  const h = A.ensureAlias({ kind: 'file', sessionId: s, uploadId: upl, attachmentId: att, label: 'cat.png' })!;
+
+  const args: Record<string, unknown> = { input_image: h, prompt: 'make it blue' };
+  const subs = G.resolveAliasArgs('venice_image_edit', args, s);
+  assert.equal(subs.length, 1, 'input_image must be a declared, resolvable param');
+  assert.equal(args.input_image, upl, 'must resolve to the UPLOAD id — the attachment id would silently re-break');
+  assert.notEqual(args.input_image, att);
+  assert.equal(args.prompt, 'make it blue', 'siblings untouched');
+});
+
+test('IMAGE: the entry is GLOBAL — every input_image tool gets it, not just venice', () => {
+  // input_image is declared once by NAME because the name carries one meaning
+  // across all 12 tools. A per-tool map would mean the next image tool added
+  // silently reverts to UUID-retyping with nothing failing.
+  const s = 'ses-img-global';
+  const upl = 'dddddddd-0000-4000-8000-000000000001';
+  const h = A.ensureAlias({ kind: 'file', sessionId: s, uploadId: upl, label: 'cat.png' })!;
+  for (const tool of ['venice_image_edit', 'abacus_image', 'voidai_image', 'voidai_gpt_image',
+                      'voidai_gemini_pro_image', 'kie_image', 'fal_image', 'fal_video']) {
+    const args: Record<string, unknown> = { input_image: h };
+    G.resolveAliasArgs(tool, args, s);
+    assert.equal(args.input_image, upl, `${tool} must resolve input_image`);
+  }
+});
+
+test('IMAGE: a base64 payload can NEVER be mistaken for a handle', () => {
+  // input_image also accepts a bare base64 blob. If a payload could match the
+  // handle grammar, resolution would corrupt real image bytes. '@' is not in the
+  // base64 alphabet, so this is structural — but it is the property the whole
+  // entry rests on, so assert it rather than assume it.
+  const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=';
+  assert.equal(B64_ALPHABET.includes('@'), false, "'@' must not be a base64 character");
+  for (const payload of [
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA==',
+    'data:image/png;base64,iVBORw0KGgo=',
+    'https://example.test/cat.png',
+  ]) {
+    assert.equal(A.isAlias(payload), false, `${payload.slice(0, 28)} must not parse as a handle`);
+    const args: Record<string, unknown> = { input_image: payload };
+    G.resolveAliasArgs('venice_image_edit', args, SES);
+    assert.equal(args.input_image, payload, 'real image input must be byte-identical');
+  }
+});
+
+test('IMAGE: a WRONG-KIND handle in input_image refuses rather than injecting a doc id', () => {
+  const s = 'ses-img-kind';
+  const docH = A.ensureAlias({ kind: 'document', targetId: 'img-kind-doc-1', label: 'spec.pdf' })!;
+  const args: Record<string, unknown> = { input_image: docH };
+  const subs = G.resolveAliasArgs('venice_image_edit', args, s);
+  assert.equal(subs.length, 0, 'a document handle is not an image source');
+  assert.equal(args.input_image, docH, 'must pass through, not resolve to a document id');
+});
+
+test('IMAGE: the uploads context block tells the model to copy the shown token, never retype', () => {
+  // MEASURED 2026-10-19 on media-llm/qwen-abliterated (Yui's model), temp 0:
+  // 36-char UUID verbatim echo 0/5, mean 951 completion tokens; 8-char handle
+  // 5/5, mean 204. The block previously said "Image tools accept an upload_id
+  // DIRECTLY — pass it straight through", which instructs the losing behaviour.
+  const src = readFileSync(path.join(__dirname, 'session-uploads.ts'), 'utf8');
+  const body = src.slice(src.indexOf('## How to use uploads'));
+  assert.match(body, /input_image/, 'the block must name the param the image tools actually take');
+  assert.match(body, /@-handle/, 'it must point at the handle');
+  assert.match(body, /[Nn]ever\s+retype|never retype/, 'and explicitly forbid reconstructing a 36-char id');
+  // The old wording is the regression: it named upload_id as the thing to pass
+  // for image tools, with no mention of the handle.
+  assert.doesNotMatch(body, /accept an upload_id DIRECTLY/,
+    'the superseded instruction must not come back');
+});

@@ -340,7 +340,10 @@ ${lines.join('\n')}
 - get_upload({ id }) → returns an on-disk path; read it with fs_read or bash_run.
 - analyze_image({ id, question? }) → describe an uploaded picture.
 - For documents marked "✓ parsed", use get_attachment_parsed for the extracted markdown.
-- Image tools accept an upload_id DIRECTLY — pass it straight through. Do NOT copy
-  the file to /tmp or anywhere else first; staging into the sidecar is automatic.
+- Image tools (venice_image_edit, abacus_image, voidai_image, kie_image, fal_image, …)
+  take the file as input_image. Pass EXACTLY the identifier printed for that file
+  above — the short @-handle when one is shown, otherwise the upload_id. Never
+  retype or reconstruct a 36-char id from memory; copy the shown token verbatim.
+  Do NOT copy the file to /tmp or anywhere else first; staging is automatic.
 - Do NOT claim a file is unavailable — open it with the tools above.`;
 }

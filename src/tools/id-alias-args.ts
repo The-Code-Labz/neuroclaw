@@ -83,6 +83,33 @@ const BY_PARAM_NAME: Record<string, ParamSpec> = {
   uploadId:      { kinds: ['file'],     facet: 'upload' },
   document_id:   { kinds: ['document'] },
   notebook_id:   { kinds: ['notebook'] },
+
+  // The image/video SOURCE param, shared by 12 tools (venice_image_edit,
+  // abacus_image, voidai_image, voidai_gpt_image, voidai_gemini_pro_image,
+  // kie_image, fal_image, fal_video, …). Declared globally rather than per-tool
+  // because the name carries ONE meaning across every one of them: "the source
+  // image", documented on each as accepting a session upload id.
+  //
+  // FACET IS 'upload', NOT 'attachment', AND THAT IS LOAD-BEARING.
+  // image-input.ts:readLocalBytes resolves an id via getUpload(sessionId, raw)
+  // — the session-UPLOAD registry. Handing it an attachment UUID would miss,
+  // fall through the path branch, and land in the legacy "assume it is already
+  // base64" tail, which forwards the raw id to the provider verbatim. The
+  // observable result is a provider 400 that names the IMAGE as corrupt, i.e.
+  // the exact failure this entry exists to remove — so the wrong facet here is
+  // not a no-op, it is an invisible re-break.
+  //
+  // WHY THIS PARAM AND NOT A GENERAL `path`/`url` SWEEP: this is the measured
+  // one. See the degenerate-loop measurement in system/id-alias.ts — a 36-char
+  // UUID is not merely mistyped on the local models, it can send them into an
+  // unbounded self-correction loop INSIDE the tool-call argument, which
+  // destroys the whole turn upstream of any tool. No server-side validation can
+  // catch that, because no tool is ever reached.
+  //
+  // NO BASE64 COLLISION: this param also accepts a bare base64 blob, but '@' is
+  // not in the base64 alphabet, so a payload can never match the handle
+  // grammar. Asserted by test rather than assumed.
+  input_image:   { kinds: ['file'],     facet: 'upload' },
 };
 
 /** Per-tool overrides for params whose name alone is too generic — `id` is a
