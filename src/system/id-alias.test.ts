@@ -777,3 +777,45 @@ test('IMAGE: the uploads context block tells the model to copy the shown token, 
   assert.doesNotMatch(body, /accept an upload_id DIRECTLY/,
     'the superseded instruction must not come back');
 });
+
+test('IMAGE: EVERY tool taking input_image resolves it — the next one added cannot slip through', () => {
+  // A.S.A.G.I found this at review: higgsfield_image was the ONE tool of the
+  // twelve taking `input_image` whose handler never called resolveImageInput.
+  // Its schema documented an https URL only, so it silently did not participate
+  // in upload-id/path/base64 resolution at all.
+  //
+  // That asymmetry was harmless-ish on its own (a raw UUID failed there before
+  // too) but became a hazard the moment `input_image` joined the handle map:
+  // the context block now tells agents to pass a handle for image tools, the
+  // handle resolves to an upload UUID, and a non-resolving tool would hand that
+  // UUID straight to its provider as if it were a URL.
+  //
+  // This is a SET assertion, not a check of that one tool: the failure mode is
+  // "a new image tool is added and nobody wires resolution", which is exactly
+  // how the original gap arrived.
+  const reg = readFileSync(path.join(__dirname, '..', 'tools', 'registry.ts'), 'utf8');
+
+  // Split the registry into per-tool blocks on the `name: '<tool>'` key.
+  const blocks: Array<{ tool: string; body: string }> = [];
+  const re = /name:\s*'([a-z0-9_]+)',/g;
+  const marks: Array<{ tool: string; at: number }> = [];
+  for (let m = re.exec(reg); m; m = re.exec(reg)) marks.push({ tool: m[1], at: m.index });
+  for (let i = 0; i < marks.length; i++) {
+    blocks.push({
+      tool: marks[i].tool,
+      body: reg.slice(marks[i].at, i + 1 < marks.length ? marks[i + 1].at : reg.length),
+    });
+  }
+  assert.ok(blocks.length > 50, `registry block split failed — got ${blocks.length} tools`);
+
+  const takesInputImage = blocks.filter(b => /\bargs\.input_image\b/.test(b.body));
+  assert.ok(takesInputImage.length >= 8,
+    `expected the input_image tool family, found ${takesInputImage.length} — parser drifted`);
+
+  const unresolved = takesInputImage
+    .filter(b => !/resolveImageInput\(/.test(b.body))
+    .map(b => b.tool);
+  assert.deepEqual(unresolved, [],
+    `these tools take input_image but never resolve it, so a handle or upload id ` +
+    `reaches their provider verbatim: ${unresolved.join(', ')}`);
+});

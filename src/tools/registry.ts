@@ -3495,8 +3495,23 @@ Requires SHARED_HIGGSFIELD_REFRESH_TOKEN in the broker (one-time OAuth sign-in).
       // param requires a media reference, not a raw URL).
       let medias: Array<{ value: string; role: string }> | undefined;
       if (inputImage) {
+        // RESOLVE FIRST. higgsfieldImportMedia() fetches a URL, and this was the
+        // ONE tool of the twelve taking `input_image` that never called
+        // resolveImageInput — its schema documented an https URL only, while
+        // every sibling also accepts an upload id, a local path, or base64.
+        //
+        // That asymmetry became a live hazard once `input_image` joined the
+        // id-handle param map (tools/id-alias-args.ts): the uploads context
+        // block now tells agents to pass the short handle for image tools, the
+        // handle resolves to an upload UUID, and this tool would have handed
+        // that UUID to Higgsfield as if it were a fetchable URL. 'public-url' is
+        // the correct format — same as kie_image/fal_image, whose queues also
+        // require a real URL — so local bytes get staged and an https URL passes
+        // through unchanged. Found by A.S.A.G.I at review.
+        const resolved = await resolveImageInput(inputImage, ctx, 'public-url');
+        if (!resolved.ok) return { ok: false, error: `Higgsfield edit: ${resolved.error}` };
         try {
-          const mediaId = await higgsfieldImportMedia(inputImage);
+          const mediaId = await higgsfieldImportMedia(resolved.value);
           medias = [{ value: mediaId, role: 'image' }];
         } catch (err) {
           return { ok: false, error: `Higgsfield edit: failed to import source image — ${(err as Error).message}` };
