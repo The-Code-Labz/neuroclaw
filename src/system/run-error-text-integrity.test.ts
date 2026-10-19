@@ -225,3 +225,73 @@ test('[structural] the backfill is scoped to done rows, not all rows', () => {
   assert.ok(/UPDATE runs SET error_text = NULL WHERE status = 'done' AND error_text IS NOT NULL/.test(code),
     'the backfill must filter on status=done — an unscoped clear would erase real failure records');
 });
+
+// ───────────────── error_text is BOUNDED at the single writer ──────────────
+
+test('BOUNDED: endRun clips a pathological error_text — measured max was 43,795 chars', () => {
+  // endRun is the only writer of runs.error_text, so bounding here is what makes
+  // the guarantee complete: the agentBus 'error' emit, the /api/chat/resume
+  // snapshot relay and the reconnect poll all read this value back. Patching
+  // those three readers instead would leave the next reader unguarded.
+  const id = seedRun('running', null);
+  const huge = `500 litellm.InternalServerError: parse error at line 1, column 23977: ${'3443445-34554-'.repeat(2000)}`;
+  assert.ok(huge.length > 20000, 'fixture must reproduce the real scale');
+
+  db.endRun(id, { status: 'error', error_text: huge });
+  const r = rowOf(id);
+  assert.equal(r.status, 'error');
+  assert.ok(r.error_text!.length < 1000, `must be bounded, got ${r.error_text!.length}`);
+  // Head-preserving: the diagnosis must survive the clip.
+  assert.match(r.error_text!, /parse error at line 1, column 23977/);
+  assert.match(r.error_text!, /truncated \d+ chars/);
+});
+
+test('BOUNDED: a normal-length error is stored byte-identical', () => {
+  // 97.7% of real values are <=200 chars (measured 1137/1164). The bound must be
+  // invisible for them, or it degrades every ordinary failure to fix a rare one.
+  const id = seedRun('running', null);
+  const normal = 'Claude CLI returned 429 rate limit';
+  db.endRun(id, { status: 'error', error_text: normal });
+  assert.equal(rowOf(id).error_text, normal, 'an ordinary error must not be rewritten at all');
+});
+
+test('BOUNDED: null and undefined survive as themselves, NOT as empty string', () => {
+  // The trap: boundErrorText(null) returns ''. Writing '' would satisfy
+  // "error_text IS NOT NULL" and so reintroduce the done+error_text
+  // contradiction this whole file exists to prevent — while looking bounded.
+  const cleared = seedRun('running', 'stale reason');
+  db.endRun(cleared, { status: 'error', error_text: null });
+  assert.equal(rowOf(cleared).error_text, null, 'explicit null must clear to NULL, not to \'\'');
+
+  const untouched = seedRun('running', 'pre-existing reason');
+  db.endRun(untouched, { status: 'error' });               // no error_text key at all
+  assert.equal(rowOf(untouched).error_text, 'pre-existing reason',
+    'omitting the key must leave the column alone');
+});
+
+test('BOUNDED: the done-means-success clear still wins over the bound', () => {
+  // Ordering guard. The clear and the bound both touch this column; if the bound
+  // ran after the clear it would resurrect a cleared value.
+  const id = seedRun('running', 'interrupted: server restarted');
+  db.endRun(id, { status: 'done', final_output: 'ok' });
+  const r = rowOf(id);
+  assert.equal(r.status, 'done');
+  assert.equal(r.error_text, null, 'a clean finish must still clear a stale reason');
+});
+
+test('STRUCTURAL: endRun bounds at the write, and its readers inherit it', () => {
+  const src = readFileSync(path.join(__dirname, '..', 'db.ts'), 'utf8');
+  const code = src.split('\n')
+    .filter(l => !l.trimStart().startsWith('//') && !l.trimStart().startsWith('*'))
+    .join('\n');
+  assert.match(code, /const boundedErrorText\s*=/, 'endRun must derive a bounded value');
+  assert.match(code, /params\.push\(boundedErrorText\)/, 'the SQL write must use it');
+  assert.match(code, /message: boundedErrorText \?\?/, 'the agentBus emit must use it too');
+  // The raw value must not reach either of those two.
+  assert.doesNotMatch(code, /params\.push\(patch\.error_text\)/, 'raw value must not be written');
+  assert.doesNotMatch(code, /message: patch\.error_text \?\?/, 'raw value must not be emitted');
+  // recordFailedTurnMarker is the deliberate exception — it applies its own
+  // tighter 200 bound and wants the true length for its truncation count.
+  assert.match(code, /recordFailedTurnMarker\(runId, patch\.error_text \?\? null\)/,
+    'the marker path keeps the raw value on purpose');
+});

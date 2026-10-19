@@ -4919,6 +4919,30 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   // and the event emit below can never disagree about what status was written.
   let finalStatus = patch.status ?? 'done';
 
+  // BOUND ONCE, HERE, BECAUSE THIS IS THE ONLY WRITER.
+  //
+  // error_text is provider-shaped and occasionally enormous. MEASURED on this
+  // database: 1137 of 1164 non-empty values are <=200 chars (97.7%), 1149 are
+  // <=600 (98.7%) — and the longest is 43,795. So a 600-char bound passes
+  // virtually every real error through UNTOUCHED and clips only the pathological
+  // tail (a degenerate tool-call argument echoed back by the provider).
+  //
+  // Doing it at the write rather than at each read is what makes it complete:
+  // every downstream consumer reads this value back, so one bound here covers
+  // the agentBus 'error' emit below, the /api/chat/resume snapshot relay, and
+  // the reconnect poll — four user-facing surfaces that were each interpolating
+  // the raw value. Patching them individually would have left the next reader
+  // unguarded by default.
+  //
+  // NULL AND undefined ARE PRESERVED EXACTLY. They are not "empty errors" —
+  // undefined means "do not touch this column" and null means "clear it", and
+  // the done-means-success invariant (plus its tests) distinguishes NULL from
+  // ''. Coercing either into a string here would write '' and break that.
+  const boundedErrorText =
+    typeof patch.error_text === 'string' && patch.error_text.length > 0
+      ? boundErrorText(patch.error_text)
+      : patch.error_text;
+
   // A blind success-stamp must not relabel a run that already RECORDED a failure.
   //
   // The companion to the error_text clear below. That clause encodes "done means
@@ -5011,7 +5035,7 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
   if (patch.error_text !== undefined) {
     // An explicit value always wins, including an explicit null.
     sets.push('error_text = ?');
-    params.push(patch.error_text);
+    params.push(boundedErrorText);
   } else if (finalStatus === 'done') {
     // A run reaching 'done' succeeded, so any error_text still on the row is a
     // stale artifact from an earlier NON-clean write that this run then survived
@@ -5043,6 +5067,10 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
     // and on a downgraded done→error call the original endRun(error) already
     // wrote the marker, so the claim no-ops.
     if (finalStatus === 'error') {
+      // RAW on purpose, unlike the two bounded consumers above: this applies its
+      // OWN tighter 200-char bound, and handing it the already-clipped string
+      // would make its "truncated N chars" count relative to the clip rather
+      // than to the real error.
       recordFailedTurnMarker(runId, patch.error_text ?? null);
     }
     // Notify delivery subscribers once the terminal state is committed.
@@ -5069,7 +5097,10 @@ export function endRun(runId: string, patch: EndRunPatch = {}): void {
         : getDb().prepare('SELECT session_id FROM runs WHERE id = ?').get(runId) as { session_id: string | null } | undefined;
       if (row?.session_id) {
         if (finalStatus === 'error' || finalStatus === 'dropped') {
-          agentBus.emitAgent({ type: 'error', sessionId: row.session_id, runId, message: patch.error_text ?? `run ended (${finalStatus})` });
+          // Bounded: this event is relayed verbatim onto the user-facing
+          // /api/chat/resume SSE stream (routes.ts), so an unbounded value here
+          // becomes an oversized frame on the dashboard's own chat path.
+          agentBus.emitAgent({ type: 'error', sessionId: row.session_id, runId, message: boundedErrorText ?? `run ended (${finalStatus})` });
         } else {
           agentBus.emitAgent({ type: 'thought_end', sessionId: row.session_id, runId, signal: finalStatus });
         }

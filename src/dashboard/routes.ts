@@ -34,6 +34,7 @@ import { getAnalyticsSummary, getSystemHealthStats, getRecentErrors, getMessageS
 import { getRecentLogs } from '../system/audit';
 import { logEvents, readRecentLogLines, readFilteredLogLines, logger, type ParsedLogLine } from '../utils/logger';
 import { translateClaudeError } from '../utils/claudeErrorLabel';
+import { boundErrorText } from '../utils/bound-error-text';
 import { escapeHtmlText } from '../skills/canvas/srcdoc';
 import { getMemories, saveMemory } from '../memory/memory-service';
 import { getMemoryStore } from '../memory/memory-store';
@@ -7814,9 +7815,19 @@ Voice output is NOT enabled for this turn — you only have a text channel back 
           // most paths; if the error path was missed, surface it here.
           try { endRun(runId, { status: 'error', error_text: msg }); } catch {}
           if (!clientGone) {
-            // SSE 'error' goes to the user-facing client — keep raw msg so the
-            // SDK's exact text reaches the dashboard, just like before.
-            try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: msg }) }); } catch { /* closed */ }
+            // SSE 'error' goes to the user-facing client, so the SDK's exact
+            // text should reach the dashboard — but BOUNDED, which preserves
+            // that intent rather than contradicting it: 98.7% of error_text
+            // values on this database are already under the 600-char cap
+            // (measured 2026-10-19: 1149/1164), so for virtually every real
+            // error this IS the exact text. What it clips is the pathological
+            // case — a provider echoing back a 24KB degenerate tool-call
+            // argument — and the untruncated string is still written in full by
+            // the logger.warn below, so nothing is lost.
+            //
+            // Bounded here rather than inherited from endRun because this frame
+            // is built from the LOCAL `msg`, not read back from the row.
+            try { await stream.writeSSE({ data: JSON.stringify({ type: 'error', message: boundErrorText(msg) }) }); } catch { /* closed */ }
           }
           logger.warn('chat: agent loop ended with error', { sessionId, runId, error: displayMsg });
         }

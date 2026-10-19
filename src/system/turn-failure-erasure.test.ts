@@ -212,10 +212,22 @@ const ALFRED = path.join(__dirname, '..', 'agent', 'alfred.ts');
  * success branch's finalizeBackboneTurn call, up to the Langfuse NOTE that
  * closes the block. Anchored on code, never on comment prose — a previous guard
  * in this repo matched its own explanatory comment and passed vacuously.
+ *
+ * ANCHOR DELIBERATELY LOOSE. It was `const failReason = result.error ?? `,
+ * which pinned the ASSIGNED EXPRESSION as well as the declaration — so when
+ * that expression was wrapped in boundErrorText() (an unrelated, purely
+ * cosmetic change to the same line) all three guards below failed with
+ * "anchor not found" rather than with anything about the behaviour they exist
+ * to protect. A locator that breaks on edits it does not care about trains
+ * whoever hits it to edit the test, which is how a real guard gets weakened.
+ *
+ * `const failReason = ` is unique in this file and names only the declaration,
+ * so it survives any change to the right-hand side. The THREE assertions below
+ * are untouched — only the locator was widened.
  */
 function backboneFailureBranch(): string {
   const src = readFileSync(ALFRED, 'utf8');
-  const start = src.indexOf('const failReason = result.error ?? ');
+  const start = src.indexOf('const failReason = ');
   assert.notEqual(start, -1, 'backbone failure branch not found — did the anchor move?');
   const end = src.indexOf('// NOTE: Langfuse tracing is still not wired', start);
   assert.notEqual(end, -1, 'end anchor not found — did the block move?');

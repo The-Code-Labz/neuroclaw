@@ -101,6 +101,31 @@ test('a message exactly at the cap is NOT marked truncated', () => {
 
 // ───────────────────────── drift guard: all three doors ────────────────────
 
+test('THE DASHBOARD CHAT STREAM is bounded too — found at review, not by me', () => {
+  // A.S.A.G.I's review finding. My "three relay sites" framing undercounted:
+  // the primary /api/chat SSE stream interpolated the raw message straight to
+  // the user-facing client, with a comment deliberately keeping it raw. Three
+  // further readers (the resume snapshot relay, the reconnect poll, and the
+  // agentBus 'error' emit that feeds them) read error_text back off the row.
+  //
+  // Those four are now covered by TWO changes, not four: bounding inside
+  // endRun() — the single writer of runs.error_text — covers every reader by
+  // construction, and only this one site needed its own call because it builds
+  // the frame from a LOCAL variable rather than reading the row back.
+  const root = path.join(__dirname, '..');
+  const routes = readFileSync(path.join(root, 'dashboard/routes.ts'), 'utf8');
+  const code = routes.split('\n')
+    .filter(l => !l.trimStart().startsWith('//') && !l.trimStart().startsWith('*'))
+    .join('\n');
+
+  assert.match(code, /type: 'error', message: boundErrorText\(msg\)/,
+    'the /api/chat SSE error frame must be bounded');
+  assert.doesNotMatch(code, /type: 'error', message: msg \}/,
+    'the raw interpolation must not come back');
+  assert.match(code, /import \{ boundErrorText \} from '\.\.\/utils\/bound-error-text'/,
+    'and must import the shared helper rather than re-deriving a bound');
+});
+
 test('ALL THREE relay sites bound the error — a subset fix is bypassable', () => {
   // alfred.ts holds two (agent-mode turn failure, chat-mode error) and db.ts
   // holds the interrupted-run marker. The chat-mode one was unbounded even
