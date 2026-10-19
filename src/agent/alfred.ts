@@ -55,6 +55,7 @@ import {
 } from '../db';
 import { createTask } from '../system/task-manager';
 import { logger } from '../utils/logger';
+import { boundErrorText } from '../utils/bound-error-text';
 import { classifyRoute } from '../system/router';
 import { resolveEquivalentApiModels, listCatalog } from '../system/model-catalog';
 import { probeToolCapability, getCachedToolCapability } from '../system/tool-capability-probe';
@@ -589,7 +590,13 @@ async function chatStreamOpenAI(
         //
         // Mirrors the chat-mode sibling path below, which likewise keeps the
         // persisted user row and surfaces a visible notice rather than deleting.
-        const failReason = result.error ?? 'backbone error';
+        // BOUNDED. result.error is provider-shaped and occasionally enormous:
+        // a degenerate tool-call argument produced a 24KB LiteLLM parse error
+        // on 2026-10-19, which chunkForDiscord() then fanned out across ~13
+        // messages for ONE failure. The untruncated error is already in the log
+        // (openai-agents-backbone.ts logs it before this branch runs), so this
+        // costs no forensics. See utils/bound-error-text.ts.
+        const failReason = boundErrorText(result.error ?? 'backbone error');
         const notice = `⚠️ That turn failed before I could answer — ${failReason}`;
         history.push({ role: 'assistant', content: notice });
         saveMessage(sessionId, 'assistant', notice, agentId);
@@ -1879,8 +1886,13 @@ async function chatStreamPlainOpenAI(
 
   if (!text || !winner || !winResult) {
     history.pop();   // drop the optimistic user turn so retries start clean
-    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: lastErr || 'chat mode: no response' });
-    await onChunk(`⚠️ Chat mode error: ${lastErr || 'no response'}`);
+    // BOUNDED, same hazard and same reason as the agent-mode relay above: this
+    // is the chat-mode sibling, and leaving it unbounded would make the fix
+    // bypassable simply by being in chat mode. Both sites plus db.ts's
+    // interrupted-run marker now share one normalization.
+    const chatErr = boundErrorText(lastErr || 'no response');
+    if (ownsRun) endRun(activeRunId, { status: 'error', error_text: chatErr });
+    await onChunk(`⚠️ Chat mode error: ${chatErr}`);
     return;
   }
 

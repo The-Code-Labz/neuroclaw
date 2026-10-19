@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import { randomUUID, createHash } from 'crypto';
 import { config } from './config';
 import { logger } from './utils/logger';
+import { boundErrorText } from './utils/bound-error-text';
 import { notificationEvents, type DashboardNotificationEvent } from './system/notification-events';
 import { runEvents, agentBus, type RunTerminalEvent } from './system/event-bus';
 import { defaultAnthropicModel } from './system/model-defaults';
@@ -4891,7 +4892,10 @@ export function recordFailedTurnMarker(runId: string, reason?: string | null): v
     if (!row?.session_id) return;
 
     // Bounded: error_text is provider-shaped and occasionally enormous.
-    const why = (reason ?? '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    // Cap stays 200 here (a short parenthetical inside a longer marker), but
+    // the normalization is now shared with the two alfred.ts relays — three
+    // independent copies of this rule is how one of them stayed unbounded.
+    const why = boundErrorText(reason, 200);
     const marker =
       `⚠️ **That turn failed before I could answer.**${why ? ` (${why})` : ''}\n\n` +
       `The request immediately above was NOT fulfilled — no answer was produced and no ` +
