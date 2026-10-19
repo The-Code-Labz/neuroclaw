@@ -127,7 +127,14 @@ test('CHECKSUM: a slipped digit NEVER validates — exhaustive over the grammar'
       for (let i = 0; i < digits.length; i++) {
         for (let g = 0; g <= 9; g++) {
           const alt = digits.slice(0, i) + g + digits.slice(i + 1);
-          if (alt[0] === '0') continue;            // not a legal seq rendering
+          // Legitimately excluded ONLY because HANDLE_RE rejects a leading zero.
+          // It did not: `\d{1,4}` accepted `008` and `Number` normalised it, so
+          // this line was skipping the one class that DOES collide (49 pairs,
+          // e.g. ck(f,108) === ck(f,8)). A.S.A.G.I found it at re-review. The
+          // premise is now enforced by the grammar AND asserted by the
+          // 'leading zero' test below — so this skip is sound rather than
+          // self-serving. Do not re-widen the regex without deleting this skip.
+          if (alt[0] === '0') continue;
           const n = Number(alt);
           if (n === seq) continue;
           checked++;
@@ -153,7 +160,7 @@ test('CHECKSUM: a TRANSPOSITION never validates (position-weighted, not a flat s
       const a = d.split('');
       [a[i], a[i + 1]] = [a[i + 1], a[i]];
       const alt = a.join('');
-      if (alt[0] === '0') continue;
+      if (alt[0] === '0') continue;   // sound only via the grammar — see sweep above
       const n = Number(alt);
       if (n === seq) continue;
       checked++;
@@ -161,6 +168,45 @@ test('CHECKSUM: a TRANSPOSITION never validates (position-weighted, not a flat s
     }
   }
   assert.ok(checked > 20_000, `expected an exhaustive sweep, only checked ${checked}`);
+});
+
+test('a leading zero is NOT a legal seq rendering — the class where checksums collide', () => {
+  // The two sweeps above skip any variant starting with '0'. That skip is only
+  // honest if such a string genuinely cannot parse — and originally it could:
+  // `\d{1,4}` matched `008`, `Number('008') === 8`, so a 1->0 slip changed the
+  // DECODED seq without changing the digit count the checksum covered.
+  //
+  // This test asserts the premise two ways: the grammar rejects the shape, and
+  // every ACTUAL colliding pair is unparseable. Without it the sweeps are
+  // self-serving — they exclude exactly the cases that would fail them.
+  for (const bad of ['@f008of', '@f01ab', '@d0ab', '@f0', '@f01', '@d0123ab']) {
+    assert.equal(A.isAlias(bad), false, `${bad} has a leading zero and must NOT parse`);
+    assert.equal(A.parseHandle(bad), null, `${bad} must not parse`);
+  }
+
+  // Enumerate the real collisions and assert each typo is rejected at the
+  // grammar, not merely missed later by the exact-token DB lookup.
+  let pairs = 0;
+  for (const kind of Object.keys(A.KIND_SPECS) as Array<keyof typeof A.KIND_SPECS>) {
+    const letter = A.KIND_SPECS[kind].letter;
+    for (let seq = 10; seq <= 9999; seq++) {
+      const d = String(seq);
+      for (let i = 0; i < d.length; i++) {
+        if (d[i] === '0') continue;
+        const alt = d.slice(0, i) + '0' + d.slice(i + 1);
+        const n = Number(alt);
+        if (n === seq || n < 1) continue;
+        if (A.handleChecksum(letter, seq) !== A.handleChecksum(letter, n)) continue;
+        pairs++;
+        const typo = `@${letter}${alt}${A.handleChecksum(letter, seq)}`;
+        assert.equal(A.parseHandle(typo), null,
+          `${typo} is a 1-digit slip on seq ${seq} that shares a checksum with seq ${n} — ` +
+          `it MUST be rejected by the grammar, or the only thing between it and the wrong ` +
+          `object is the exact-token SQL lookup`);
+      }
+    }
+  }
+  assert.ok(pairs >= 40, `expected to enumerate the real colliding pairs, found only ${pairs}`);
 });
 
 test('CHECKSUM: the same seq in a different kind gets a different checksum', () => {

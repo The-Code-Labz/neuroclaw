@@ -151,11 +151,41 @@ export function formatHandle(kind: AliasKind, seq: number): string {
   return `@${letter}${seq}${handleChecksum(letter, seq)}`;
 }
 
-/** Current grammar: `@` + kind letter + digits + 2 checksum letters. */
-const HANDLE_RE = /^@([a-z])(\d{1,4})([a-z]{2})$/;
+/**
+ * Current grammar: `@` + kind letter + digits + 2 checksum letters.
+ *
+ * LEADING ZEROS ARE REJECTED, and that is a safety property rather than tidiness.
+ * `\d{1,4}` accepted them, and `Number('008') === 8` normalises them away — so a
+ * single-digit typo that happens to produce a leading zero changed the DECODED
+ * seq without changing the digit COUNT the checksum was computed over. Measured:
+ * 49 pairs across the three kinds where `ck(k, 108) === ck(k, 8)`, so `@f008of`
+ * (a 1→0 slip on `@f108of`) VALIDATED as seq 8.
+ *
+ * Found by A.S.A.G.I at the phase-2a re-review. My "exhaustive, zero collisions"
+ * sweep was structurally blind to the class: it compared whole formatted tokens,
+ * and `@f8of` vs `@f008of` differ in LENGTH, so they can never be equal however
+ * the checksum lands. The test excluded the class outright with the comment "not
+ * a legal seq rendering" — which was false, since `\d{1,4}` made it legal.
+ *
+ * Today the DB lookup is an exact string match on the typed token, so such a
+ * token missed rather than resolving to the wrong object — I verified that
+ * (`resolveAlias('@f008of')` returned null, NOT the seq-8 id, so A.S.A.G.I's
+ * stated consequence did not reproduce). But that made the whole wrong-target
+ * defence rest on an undocumented property of one SQL statement: anyone
+ * "normalising" the lookup to `WHERE kind = ? AND seq = ?` would turn all 49
+ * pairs into instant wrong-target resolutions. Closing it in the grammar removes
+ * the landmine instead of relying on the lookup to keep catching it.
+ *
+ * `[1-9]\d{0,3}` cannot reject a token that was ever ISSUED: `formatHandle`
+ * renders with `String(seq)`, which never emits a leading zero. Verified against
+ * production — all 18 live rows, zero matching `@[a-z]0*`.
+ */
+const HANDLE_RE = /^@([a-z])([1-9]\d{0,3})([a-z]{2})$/;
 /** Grandfathered Phase-1 grammar: `@f` + digits, no checksum. Ends in a DIGIT,
- *  so it cannot collide with the current grammar (which ends in two letters). */
-const LEGACY_RE = /^@([a-z])(\d{1,4})$/;
+ *  so it cannot collide with the current grammar (which ends in two letters).
+ *  Same leading-zero rejection: a legacy token has no checksum at all, so a
+ *  normalising typo there would be caught by NOTHING but the exact-token lookup. */
+const LEGACY_RE = /^@([a-z])([1-9]\d{0,3})$/;
 
 export interface ParsedHandle {
   kind:   AliasKind;
@@ -367,6 +397,17 @@ export function resolveAlias(
   if (!scope) return null;
 
   try {
+    // THE LOOKUP KEY IS THE WHOLE TYPED TOKEN, CHECKSUM INCLUDED — do not
+    // "normalise" this to `WHERE kind = ? AND seq = ?`.
+    //
+    // That rewrite looks equivalent and is not. It would discard the checksum at
+    // exactly the point it does its work: a typo'd token that still parses would
+    // then resolve on its DECODED seq and land on a real, different object. The
+    // leading-zero class (see HANDLE_RE) was precisely that shape — 49 pairs
+    // where ck(k,108) === ck(k,8) — and the only reason none of them resolved to
+    // the wrong row was this statement comparing `@f008of` against the stored
+    // `@f8of` and missing. The grammar now rejects that class outright, so there
+    // are two independent defences; keep both.
     const row = getDb().prepare('SELECT * FROM id_aliases WHERE scope = ? AND alias = ?')
       .get(scope, parsed.token) as AliasRow | undefined;
     if (!row) return null;

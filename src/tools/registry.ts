@@ -6792,7 +6792,14 @@ export function isStaticTool(name: string): boolean {
 /** Every registered name sharing a handler with `name`, including `name`.
  *  Lets a safety gate be verified against HANDLER identity instead of a single
  *  spelling — aliases route to the same side effects, so a name-keyed gate that
- *  lists only the canonical tool is bypassable by calling an alias. */
+ *  lists only the canonical tool is bypassable by calling an alias.
+ *
+ *  Correct today because the only tools sharing a handler REFERENCE are genuine
+ *  alias families (verified: 12 notebook-family groups, zero unrelated sharing).
+ *  Do NOT reuse one named handler function across two semantically unrelated
+ *  tools — this would report them as aliases, and the drift test that consumes
+ *  it would then demand a safety gate on the unrelated tool with no recourse
+ *  but renaming. Flagged by A.S.A.G.I as the one latent risk here. */
 export function registryAliasesOf(name: string): string[] {
   const t = registry.find(r => r.name === name);
   if (!t) return [];
