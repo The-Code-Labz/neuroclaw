@@ -634,3 +634,62 @@ test('STRUCTURAL: every kind has a unique, non-digit letter', () => {
   assert.equal(new Set(letters).size, letters.length, 'duplicate kind letters would alias two kinds together');
   for (const l of letters) assert.match(l, /^[a-z]$/, 'a digit or multi-char letter breaks the grammar');
 });
+
+// ── seq ceiling at the INTEGRATION layer ───────────────────────────────────
+// The direct `formatHandle` ceiling test above proves the grammar refuses a
+// 5-digit seq. It does NOT prove what `ensureAlias` does when the COUNTER
+// reaches that point, and that is the part with a durable side effect: the
+// allocator bumps `next_seq` and THEN renders the token, both inside one
+// transaction. If the throw escaped the transaction, every failed mint would
+// still burn a number — so a library that hit the ceiling would march
+// `next_seq` upward forever and the counter row would diverge from reality
+// while every caller silently got the raw UUID.
+//
+// Asserted here because the rollback is a property of the transaction wrapper,
+// not of `formatHandle`, and nothing else in this file exercises it.
+test('SEQ CEILING (integration): overflow returns null, burns no number, damages nothing', async () => {
+  const { getDb } = await import('../db');
+  const db = getDb();
+  const scope = A.scopeFor('document', null)!;
+  const seqRow = () => (db.prepare(
+    'SELECT next_seq FROM id_alias_seq WHERE scope = ? AND kind = ?',
+  ).get(scope, 'document') as { next_seq: number } | undefined)?.next_seq;
+
+  // Park the counter ON the last expressible number.
+  db.prepare(
+    'INSERT INTO id_alias_seq (scope, kind, next_seq) VALUES (?, ?, ?) ' +
+    'ON CONFLICT(scope, kind) DO UPDATE SET next_seq = ?',
+  ).run(scope, 'document', A.SEQ_MAX, A.SEQ_MAX);
+
+  // The last good mint must still succeed and be resolvable — the ceiling is
+  // inclusive, so an off-by-one here would strand the final number.
+  const last = A.ensureAlias({ kind: 'document', targetId: 'ceil-ok-0001', label: 'last' });
+  assert.equal(last, A.formatHandle('document', A.SEQ_MAX), 'SEQ_MAX itself must be mintable');
+  assert.equal(A.resolveAlias(last!, ['document']), 'ceil-ok-0001');
+  assert.equal(seqRow(), A.SEQ_MAX + 1, 'a successful mint advances the counter exactly once');
+
+  // One past the ceiling: null, not a dead token.
+  const over = A.ensureAlias({ kind: 'document', targetId: 'ceil-over-0002', label: 'over' });
+  assert.equal(over, null, 'overflow must return null so the caller falls back to the raw UUID');
+
+  // The rollback property. Without it this reads SEQ_MAX + 2.
+  assert.equal(seqRow(), A.SEQ_MAX + 1, 'a FAILED mint must not consume a sequence number');
+
+  // No half-written row for the target that failed.
+  const orphan = db.prepare(
+    'SELECT COUNT(*) AS n FROM id_aliases WHERE scope = ? AND target_id = ?',
+  ).get(scope, 'ceil-over-0002') as { n: number };
+  assert.equal(orphan.n, 0, 'a failed mint must leave no unresolvable row behind');
+
+  // Repeated attempts must not run away, and must not corrupt the good handle.
+  for (let i = 0; i < 3; i++) {
+    assert.equal(A.ensureAlias({ kind: 'document', targetId: `ceil-again-${i}`, label: 'again' }), null);
+  }
+  assert.equal(seqRow(), A.SEQ_MAX + 1, 'repeated overflow must be idempotent on the counter');
+  assert.equal(A.resolveAlias(last!, ['document']), 'ceil-ok-0001',
+    'overflow must not damage handles minted before the ceiling');
+
+  // Leave the counter where the rest of the suite expects it.
+  db.prepare('DELETE FROM id_alias_seq WHERE scope = ? AND kind = ?').run(scope, 'document');
+  db.prepare('DELETE FROM id_aliases WHERE scope = ? AND target_id = ?').run(scope, 'ceil-ok-0001');
+});
