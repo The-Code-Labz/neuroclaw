@@ -813,8 +813,8 @@ export const notebookSourceListShape = {
 export const notebookSourceListSchema = z.object(notebookSourceListShape);
 
 export const notebookDeleteSourceShape = {
-  notebook_id:   z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
-  attachment_id: z.string().describe('The attachment_id of the source to remove from the notebook.'),
+  notebook_id:   z.string().optional().describe('Notebook id. This call requires the REAL id — short handles are deliberately refused here, because removing a source also deletes the attachment\'s indexed chunks when nothing else references it, and that cannot be undone. Get the id from notebook_list.'),
+  attachment_id: z.string().describe('The attachment_id of the source to remove. Requires the REAL id, not a short handle — see notebook_id.'),
 };
 export const notebookDeleteSourceSchema = z.object(notebookDeleteSourceShape);
 

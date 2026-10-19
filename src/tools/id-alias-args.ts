@@ -50,6 +50,7 @@
  */
 
 import { resolveAlias, isAlias, type AliasKind, type FileFacet } from '../system/id-alias';
+import { isStaticTool } from './registry';
 import { logger } from '../utils/logger';
 
 /** What a parameter will accept, and (for files) which registration it wants. */
@@ -58,7 +59,23 @@ interface ParamSpec {
   facet?: FileFacet;
 }
 
-/** Param names whose meaning is unambiguous across EVERY tool. */
+/**
+ * Param names whose meaning is unambiguous across every tool WE DEFINE.
+ *
+ * That qualifier is the whole safety argument, and the original wording ("every
+ * tool") was wrong. `invokeTool` is the choke point for FOUR tool sources, two
+ * of which carry schemas this repo never wrote: operator-registered remote MCP
+ * servers (`mcp__<server>__<tool>`, synthesized with a `z.looseObject({})`
+ * passthrough schema) and MCP-backed agent tools (`agent__*`). A Notion- or
+ * Jira-style server is free to name a field `document_id` for something with no
+ * relation to our Library, and this map would have rewritten it before the
+ * remote call — precisely the "corrupt a param not meant for this layer"
+ * failure that id-alias.ts rule 2 forbids. Found by A.S.A.G.I at review.
+ *
+ * `resolveAliasArgs` therefore gates on `isStaticTool` before consulting this
+ * map. An allowlist, not an `mcp__` prefix denylist: `agent__*` also reaches
+ * `invokeTool`, and a denylist fails OPEN on whatever prefix is added next.
+ */
 const BY_PARAM_NAME: Record<string, ParamSpec> = {
   attachment_id: { kinds: ['file'],     facet: 'attachment' },
   attachmentId:  { kinds: ['file'],     facet: 'attachment' },
@@ -99,13 +116,44 @@ const BY_TOOL: Record<string, Record<string, ParamSpec>> = {
  * Note the task/project entries are listed AHEAD of `@t`/`@p` existing. A kind
  * with no prefix cannot resolve anyway, so today they are inert — but wiring
  * them now means the gate cannot be forgotten when those kinds land.
+ *
+ * THIS GATE IS NAME-KEYED, BUT THE SIDE EFFECT IS HANDLER-KEYED — so every
+ * ALIAS of an irreversible tool must be listed too, or the gate is bypassable
+ * by spelling. The first draft listed only `notebook_delete`, which left FIVE
+ * doors open onto two handlers:
+ *   nbDelete       -> notebooklm_delete, nb_delete        (gate said "safe")
+ *   nbDeleteSource -> notebook_delete_source, notebooklm_source_delete,
+ *                     nb_delete_source
+ * A.S.A.G.I found the `nbDeleteSource` family at review; the two `nbDelete`
+ * aliases turned up while verifying that finding — i.e. the gate that WAS
+ * written could be walked around by calling `nb_delete` instead. That is the
+ * same "guarded 1 of 3 doors" shape doc-notebooks.ts:363 already records for
+ * this exact handler. `deleteNotebookSource` is not the lesser case: its own
+ * comment measures the blast radius as identical to `deleteNotebook` (the tail
+ * cascades into `deleteDocChunks()`) and notes it is exercised FAR more often.
+ *
+ * Drift is caught by a test that reads the registry, groups by handler, and
+ * asserts every sibling name of a listed tool is also listed — so adding a
+ * fourth alias fails CI rather than silently reopening a door.
  */
 const HANDLE_FORBIDDEN: Record<string, (args: Record<string, unknown>) => boolean> = {
-  notebook_delete: () => true,                       // purges embeddings; no undo
-  library_delete:  a => a.hard === true,             // soft delete is recoverable
+  // nbDelete — purges embeddings; no undo. All three spellings.
+  notebook_delete:          () => true,
+  notebooklm_delete:        () => true,
+  nb_delete:                () => true,
+  // nbDeleteSource — cascades into deleteDocChunks(); no undo. All three.
+  notebook_delete_source:   () => true,
+  notebooklm_source_delete: () => true,
+  nb_delete_source:         () => true,
+  // libDelete — soft delete is recoverable, so only the hard path is gated.
+  library_delete:  a => a.hard === true,
   manage_task:     a => a.action === 'delete' && a.hard === true,
   manage_project:  a => a.action === 'delete' && a.hard === true,
 };
+
+/** The gated tool names, exported so the drift test can assert alias coverage
+ *  against the live registry rather than by regexing this file's source. */
+export const HANDLE_FORBIDDEN_TOOLS: readonly string[] = Object.keys(HANDLE_FORBIDDEN);
 
 export interface AliasSubstitution {
   param: string;
@@ -128,6 +176,18 @@ export function resolveAliasArgs(
 ): AliasSubstitution[] {
   const out: AliasSubstitution[] = [];
   if (!args || typeof args !== 'object' || Array.isArray(args)) return out;
+
+  // FOREIGN SCHEMA: do not touch the args at all. `invokeTool` is the choke
+  // point for four tool sources, and two of them (remote MCP servers, and
+  // `agent__*` MCP-backed agents) carry schemas this repo never wrote — so the
+  // meaning of a param named `document_id` there is unknowable, and rewriting
+  // it would corrupt an argument this layer has no business reading. Gated on
+  // the tool being one WE define, not on an `mcp__` prefix: a prefix denylist
+  // fails open on the next prefix someone adds.
+  //
+  // Deliberately NOT `findTool` — that falls back to `findMcpRegistryTool`, so
+  // every remote tool would pass and the check would be vacuous.
+  if (!isStaticTool(toolName)) return out;
 
   const bag = args as Record<string, unknown>;
 

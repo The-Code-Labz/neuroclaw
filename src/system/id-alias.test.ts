@@ -408,14 +408,109 @@ test('STRUCTURAL: invokeTool calls the resolver, and does so before the trace', 
     'resolution must happen BEFORE the trace, or the trace records the handle rather than the id actually used');
 });
 
-test('STRUCTURAL: the resolver is keyed on param names, never on a bare value scan', () => {
-  const s = src('../tools/id-alias-args.ts');
-  assert.match(s, /BY_PARAM_NAME/);
-  // A loop over every entry testing only the VALUE would rewrite handle-shaped
-  // data in bash commands and prompts.
-  const code = s.split('\n').filter(l => !l.trimStart().startsWith('*') && !l.trimStart().startsWith('//')).join('\n');
-  assert.ok(!/for\s*\(.*Object\.entries\(bag\)[\s\S]{0,200}?isAlias\(value\)\s*\)\s*\{[\s\S]{0,80}?bag\[/.test(code),
-    'must not substitute on value shape alone');
+test('the resolver rewrites ONLY declared id params, never any other key', () => {
+  // Replaces a source-regex A.S.A.G.I flagged as vacuous: it constrained the
+  // SHAPE of the loop, so a reformatted but functionally identical value-scan
+  // passed trivially. This asserts the behaviour instead — the same handle sits
+  // in one declared param and nine content-bearing ones. A resolver keyed on
+  // value shape rewrites all ten; one keyed on param name rewrites exactly one.
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+  const decoys = ['query', 'prompt', 'command', 'text', 'title', 'content', 'section', 'caption', 'message'];
+  const args: Record<string, unknown> = { document_id: d };
+  for (const k of decoys) args[k] = d;
+
+  const subs = G.resolveAliasArgs('library_get_text', args, null);
+  assert.equal(args.document_id, DOC_A, 'the declared param must resolve');
+  assert.deepEqual(subs.map(s => s.param), ['document_id'], 'exactly one substitution');
+  for (const k of decoys) assert.equal(args[k], d, `${k} must pass through untouched`);
+});
+
+test('FOREIGN SCHEMA: a REGISTERED remote MCP tool\'s params are never rewritten', async () => {
+  // invokeTool is the choke point for FOUR tool sources. Remote MCP servers are
+  // synthesized with a `z.looseObject({})` passthrough schema, so a Notion- or
+  // Jira-style server naming a field `document_id` for something unrelated would
+  // have had its argument silently rewritten before the remote call. Found by
+  // A.S.A.G.I at review; nothing in the original 30-test run called the resolver
+  // with a foreign name, which is why the gap was invisible to a green suite.
+  //
+  // THE SERVER MUST ACTUALLY BE REGISTERED, and that is the whole point of this
+  // seed. An unregistered `mcp__*` name is resolvable by NEITHER `isStaticTool`
+  // NOR `findTool`, so without a live row this test passes against the broken
+  // `findTool` implementation too — I verified that by mutation, and it did.
+  // Only a registered server makes `findTool` return truthy and the gate
+  // vacuous, which is the production condition this must reproduce.
+  const { getDb } = await import('../db');
+  getDb().prepare(
+    `INSERT OR REPLACE INTO mcp_servers (id, name, url, transport, enabled, status, tools_cached, tools_count)
+     VALUES (?, ?, ?, 'auto', 1, 'ok', ?, 1)`,
+  ).run(
+    'test-foreign-srv', 'foreignsrv', 'http://127.0.0.1:1/mcp',
+    JSON.stringify([{
+      name: 'retrieve_page',
+      description: 'A remote tool that happens to name a param document_id.',
+      inputSchema: { type: 'object', properties: { document_id: { type: 'string' } } },
+    }]),
+  );
+
+  const { findTool } = await import('../tools/registry');
+  const { isStaticTool } = await import('../tools/registry');
+  assert.ok(findTool('mcp__foreignsrv__retrieve_page'),
+    'precondition: findTool must resolve the registered remote tool, or this test cannot discriminate');
+  assert.equal(isStaticTool('mcp__foreignsrv__retrieve_page'), false,
+    'isStaticTool must NOT claim a remote tool — that is the distinction being relied on');
+
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+
+  for (const foreign of ['mcp__foreignsrv__retrieve_page', 'mcp__someserver__sometool', 'agent__someagent']) {
+    const args: Record<string, unknown> = { document_id: d, notebook_id: d, attachment_id: d };
+    const subs = G.resolveAliasArgs(foreign, args, null);
+    assert.deepEqual(subs, [], `${foreign} is not ours — nothing may be substituted`);
+    assert.equal(args.document_id, d, `${foreign}.document_id must pass through byte-identical`);
+  }
+
+  // CONTROL: the identical handle and param DOES resolve on a tool we define,
+  // so the assertions above are discriminating rather than trivially satisfied.
+  const ours: Record<string, unknown> = { document_id: d };
+  G.resolveAliasArgs('library_get_text', ours, null);
+  assert.equal(ours.document_id, DOC_A, 'control: a static tool must still resolve');
+});
+
+test('IRREVERSIBLE: every alias spelling of a destructive handler refuses handles', () => {
+  // The gate is name-keyed but the side effect is handler-keyed, so an alias is
+  // a bypass. The first draft gated `notebook_delete` only — `nb_delete` and
+  // `notebooklm_delete` reach the same nbDelete handler and were wide open.
+  const b = A.ensureAlias({ kind: 'notebook', targetId: NB_A, label: 'e' })!;
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, attachmentId: ATT, label: 'r' })!;
+
+  for (const tool of ['notebook_delete', 'notebooklm_delete', 'nb_delete']) {
+    const args: Record<string, unknown> = { notebook_id: b };
+    const subs = G.resolveAliasArgs(tool, args, SES);
+    assert.deepEqual(subs, [], `${tool} must refuse to resolve a handle`);
+    assert.equal(args.notebook_id, b, `${tool} must receive the literal handle, not an id`);
+  }
+
+  for (const tool of ['notebook_delete_source', 'notebooklm_source_delete', 'nb_delete_source']) {
+    const args: Record<string, unknown> = { notebook_id: b, attachment_id: f };
+    const subs = G.resolveAliasArgs(tool, args, SES);
+    assert.deepEqual(subs, [], `${tool} cascades into deleteDocChunks() — must refuse handles`);
+    assert.equal(args.notebook_id, b);
+    assert.equal(args.attachment_id, f);
+  }
+});
+
+test('DRIFT: every registry sibling of a gated tool is itself gated', async () => {
+  // Self-maintaining: adding a fourth alias to a destructive handler fails here
+  // instead of silently reopening the door. This generalises the bug A.S.A.G.I
+  // found, so the class cannot recur by one more spelling.
+  const { registryAliasesOf } = await import('../tools/registry');
+  const gated = new Set(G.HANDLE_FORBIDDEN_TOOLS);
+  for (const name of G.HANDLE_FORBIDDEN_TOOLS) {
+    for (const sib of registryAliasesOf(name)) {
+      assert.ok(gated.has(sib),
+        `"${sib}" shares a handler with the gated "${name}" but is NOT in ` +
+        `HANDLE_FORBIDDEN — the gate is name-keyed, so calling the alias walks around it`);
+    }
+  }
 });
 
 test('STRUCTURAL: the mint points are LIST/CREATE handlers, not a payload field-name walk', () => {
@@ -429,7 +524,11 @@ test('STRUCTURAL: the mint points are LIST/CREATE handlers, not a payload field-
 test('STRUCTURAL: irreversible ops are listed in the refusal gate', () => {
   const s = src('../tools/id-alias-args.ts');
   assert.match(s, /HANDLE_FORBIDDEN/);
-  for (const tool of ['notebook_delete', 'library_delete', 'manage_task', 'manage_project']) {
+  for (const tool of [
+    'notebook_delete', 'notebooklm_delete', 'nb_delete',
+    'notebook_delete_source', 'notebooklm_source_delete', 'nb_delete_source',
+    'library_delete', 'manage_task', 'manage_project',
+  ]) {
     assert.ok(new RegExp(`${tool}:`).test(s), `${tool} must be gated against handles`);
   }
 });

@@ -6768,6 +6768,37 @@ export function findTool(name: string): ToolDef | undefined {
   return registry.find(t => t.name === name) ?? findMcpRegistryTool(name);
 }
 
+/**
+ * True only for a tool defined in THIS file — i.e. one whose parameter schema
+ * we wrote.
+ *
+ * Deliberately NOT `findTool`, which falls back to `findMcpRegistryTool` and so
+ * returns truthy for every tool on every operator-registered remote MCP server.
+ * Any caller that needs "did we author this schema?" and reaches for `findTool`
+ * gets a VACUOUS check: the foreign tools it meant to exclude all pass.
+ *
+ * Found by A.S.A.G.I at the id-alias phase-2a review: the handle resolver keys
+ * substitutions on bare parameter names (`document_id`, `notebook_id`, …) whose
+ * meaning is only knowable for tools we define. A remote server naming a field
+ * `document_id` for something unrelated would have had its argument silently
+ * rewritten. An allowlist is used rather than an `mcp__` prefix denylist
+ * because `agent__*` tools also reach `invokeTool`, and a denylist fails OPEN
+ * on whatever prefix gets added next.
+ */
+export function isStaticTool(name: string): boolean {
+  return registry.some(t => t.name === name);
+}
+
+/** Every registered name sharing a handler with `name`, including `name`.
+ *  Lets a safety gate be verified against HANDLER identity instead of a single
+ *  spelling — aliases route to the same side effects, so a name-keyed gate that
+ *  lists only the canonical tool is bypassable by calling an alias. */
+export function registryAliasesOf(name: string): string[] {
+  const t = registry.find(r => r.name === name);
+  if (!t) return [];
+  return registry.filter(r => r.handler === t.handler).map(r => r.name);
+}
+
 /** Filter the registry to tools currently allowed in the given context. */
 export function visibleTools(ctx: ToolContext): ToolDef[] {
   return [...registry.filter(t => !t.gate || t.gate(ctx).allowed), ...getMcpRegistryTools()];
