@@ -511,7 +511,7 @@ export function registerAttachment(input: RegisterInput): RegisterResult | Regis
   // it on read instead would allocate a new `@fN` every time a list is
   // rendered. Failure is non-fatal: ensureAlias returns null and the caller
   // shows the raw UUID, exactly as before this layer existed.
-  ensureAlias({ sessionId: input.sessionId, attachmentId: id, label: input.name });
+  ensureAlias({ kind: 'file', sessionId: input.sessionId, attachmentId: id, label: input.name });
 
   logger.debug('attachment-registry: registered', {
     id, sessionId: input.sessionId, name: input.name, mime, size,

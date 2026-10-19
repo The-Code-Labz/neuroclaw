@@ -750,7 +750,7 @@ export function initSchema(database: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_session_uploads_hash_global ON session_uploads(content_hash);
   `);
 
-  // Short per-session handles for opaque ids (spec: id-alias-layer).
+  // Short handles for opaque ids (spec: id-alias-layer; Phase 2 = kind-scoped).
   //
   // WHY THIS TABLE EXISTS: a model cannot reliably retype a 36-char UUID. The
   // measured failure (16/16 trials on qwen-abliterated, at BOTH temp 0 and 0.7,
@@ -770,29 +770,106 @@ export function initSchema(database: Database.Database): void {
   // can resolve. `seq` is an allocation counter — deliberately NOT derived from
   // a row COUNT, which would recycle a handle after a delete and silently
   // repoint an already-issued `@f2` at a different file.
+  //
+  // PHASE 2 generalises this beyond files. `scope` replaces `session_id` because
+  // scope is now PER-KIND, mirroring each object's real reachability: a file is
+  // genuinely session-private (authorizeAttachmentAccess fails closed), whereas
+  // library documents and notebooks have NO row ACL at all — so their handles
+  // live in a single '@global' namespace and grant no new reach. `kind` plus
+  // `target_id` carry the non-file kinds; the two file columns stay EXPLICIT
+  // rather than being folded into `target_id`, because the dual-registration
+  // problem is real for files only and hiding it behind a generic name is how
+  // the wrong facet gets served.
   database.exec(`
     CREATE TABLE IF NOT EXISTS id_aliases (
-      session_id    TEXT NOT NULL,
+      scope         TEXT NOT NULL,
       alias         TEXT NOT NULL,
+      kind          TEXT NOT NULL,
       seq           INTEGER NOT NULL,
+      target_id     TEXT,
       attachment_id TEXT,
       upload_id     TEXT,
       label         TEXT NOT NULL,
       created_at    INTEGER NOT NULL,
-      PRIMARY KEY (session_id, alias)
+      PRIMARY KEY (scope, alias)
     );
-    CREATE INDEX IF NOT EXISTS idx_id_aliases_att ON id_aliases(session_id, attachment_id);
-    CREATE INDEX IF NOT EXISTS idx_id_aliases_up  ON id_aliases(session_id, upload_id);
 
-    -- Monotonic high-water mark per session. A separate table because the
+    -- Monotonic high-water mark per (scope, kind). A separate table because the
     -- obvious MAX(seq)+1 over id_aliases RECYCLES: delete the highest row and
     -- the next allocation reissues the handle the model may still be holding,
-    -- silently repointing it at a different file. This counter only ever goes
-    -- up, so a handle is retired for the life of the session.
+    -- silently repointing it at a different object. This counter only ever goes
+    -- up, so a handle is retired for the life of the scope. Keyed per-KIND so
+    -- numbers stay short — the entire point of a handle is being cheap to copy.
     CREATE TABLE IF NOT EXISTS id_alias_seq (
-      session_id TEXT PRIMARY KEY,
-      next_seq   INTEGER NOT NULL
+      scope    TEXT NOT NULL,
+      kind     TEXT NOT NULL,
+      next_seq INTEGER NOT NULL,
+      PRIMARY KEY (scope, kind)
     );
+  `);
+
+  // Phase 1 -> Phase 2 migration. Phase 1 IS LIVE (measured: 18 rows across 8
+  // sessions, the newest minted minutes before this shipped), so this is a
+  // rebuild-and-copy, NOT a drop. Tokens are carried over VERBATIM: a model may
+  // be holding `@f1` right now, and re-minting it as `@f1xy` would invalidate a
+  // live handle. id-alias.ts grandfathers the checksum-less grammar for exactly
+  // this reason.
+  try {
+    const cols = database.prepare(`PRAGMA table_info(id_aliases)`).all() as Array<{ name: string }>;
+    if (cols.some(c => c.name === 'session_id')) {
+      const moved = database.transaction((): number => {
+        database.exec(`
+          CREATE TABLE id_aliases_v2 (
+            scope         TEXT NOT NULL,
+            alias         TEXT NOT NULL,
+            kind          TEXT NOT NULL,
+            seq           INTEGER NOT NULL,
+            target_id     TEXT,
+            attachment_id TEXT,
+            upload_id     TEXT,
+            label         TEXT NOT NULL,
+            created_at    INTEGER NOT NULL,
+            PRIMARY KEY (scope, alias)
+          );
+          INSERT INTO id_aliases_v2
+            (scope, alias, kind, seq, target_id, attachment_id, upload_id, label, created_at)
+            SELECT session_id, alias, 'file', seq, NULL, attachment_id, upload_id, label, created_at
+              FROM id_aliases;
+        `);
+        const n = (database.prepare('SELECT COUNT(*) AS n FROM id_aliases_v2').get() as { n: number }).n;
+        database.exec(`
+          DROP TABLE id_aliases;
+          ALTER TABLE id_aliases_v2 RENAME TO id_aliases;
+        `);
+        // Old seq table was keyed on session_id alone; every Phase-1 counter was
+        // a file counter, so it re-keys to (session_id, 'file') losslessly.
+        const seqCols = database.prepare(`PRAGMA table_info(id_alias_seq)`).all() as Array<{ name: string }>;
+        if (seqCols.some(c => c.name === 'session_id')) {
+          database.exec(`
+            CREATE TABLE id_alias_seq_v2 (
+              scope    TEXT NOT NULL,
+              kind     TEXT NOT NULL,
+              next_seq INTEGER NOT NULL,
+              PRIMARY KEY (scope, kind)
+            );
+            INSERT INTO id_alias_seq_v2 (scope, kind, next_seq)
+              SELECT session_id, 'file', next_seq FROM id_alias_seq;
+            DROP TABLE id_alias_seq;
+            ALTER TABLE id_alias_seq_v2 RENAME TO id_alias_seq;
+          `);
+        }
+        return n;
+      })();
+      logger.info('id-alias: migrated Phase-1 handles to kind-scoped schema', { rows: moved });
+    }
+  } catch (err) {
+    logger.error('id-alias: schema migration failed', { error: (err as Error).message });
+  }
+
+  database.exec(`
+    CREATE INDEX IF NOT EXISTS idx_id_aliases_att ON id_aliases(scope, attachment_id);
+    CREATE INDEX IF NOT EXISTS idx_id_aliases_up  ON id_aliases(scope, upload_id);
+    CREATE INDEX IF NOT EXISTS idx_id_aliases_tgt ON id_aliases(scope, kind, target_id);
   `);
 
   // v4.1: durable synchronous agent hand-off recovery (message_agent / execute_now).

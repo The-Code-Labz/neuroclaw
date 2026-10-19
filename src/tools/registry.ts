@@ -317,22 +317,28 @@ function resolveDiscordBotByNameOrId(ref: string): DiscordBotRow | null {
 // ── Notebook handlers (shared by notebook_* and notebooklm_* aliases) ───────
 async function nbCreate(args: { title: string; description?: string }, ctx: ToolContext) {
   const { createNotebook } = await import('../system/doc-notebooks');
+  const { withHandle } = await import('../system/id-alias');
   const r = await createNotebook({ sessionId: ctx.sessionId ?? null, title: args.title, description: args.description });
   if (!r.ok || !r.data) return { ok: false, error: r.error ?? 'create failed' };
-  return { ok: true, notebook: { id: r.data.id, title: r.data.title, session_id: r.data.session_id, created_at: r.data.created_at } };
+  return { ok: true, notebook: withHandle('notebook',
+    { id: r.data.id, title: r.data.title, session_id: r.data.session_id, created_at: r.data.created_at },
+    r.data.title) };
 }
 async function nbList(_args: unknown, _ctx: ToolContext) {
   const { listNotebooks } = await import('../system/doc-notebooks');
+  const { withHandle } = await import('../system/id-alias');
   const r = await listNotebooks();
   if (!r.ok) return { ok: false, error: r.error ?? 'list failed' };
-  return { ok: true, notebooks: (r.data ?? []).map(n => ({ id: n.id, title: n.title, source_count: n.source_count, updated_at: n.updated_at })) };
+  return { ok: true, notebooks: (r.data ?? []).map(n => withHandle('notebook',
+    { id: n.id, title: n.title, source_count: n.source_count, updated_at: n.updated_at }, n.title)) };
 }
 async function nbUse(args: { notebook_id: string }, ctx: ToolContext) {
   const { getNotebook, useNotebook } = await import('../system/doc-notebooks');
+  const { withHandle } = await import('../system/id-alias');
   const nb = await getNotebook(args.notebook_id);
   if (!nb) return { ok: false, error: `notebook "${args.notebook_id}" not found` };
   useNotebook(ctx.sessionId ?? null, nb.id);
-  return { ok: true, notebook: { id: nb.id, title: nb.title } };
+  return { ok: true, notebook: withHandle('notebook', { id: nb.id, title: nb.title }, nb.title) };
 }
 async function nbUpdate(args: { notebook_id: string; title?: string; description?: string }, ctx: ToolContext) {
   const { updateNotebook } = await import('../system/doc-notebooks');
@@ -354,10 +360,11 @@ async function nbDelete(args: { notebook_id: string }, ctx: ToolContext) {
 async function nbStatus(_args: unknown, ctx: ToolContext) {
   const { getActiveNotebook } = await import('../db');
   const { getNotebook } = await import('../system/doc-notebooks');
+  const { withHandle } = await import('../system/id-alias');
   const id = ctx.sessionId ? getActiveNotebook(ctx.sessionId) : null;
   if (!id) return { ok: true, active: null };
   const nb = await getNotebook(id);
-  return { ok: true, active: nb ? { id: nb.id, title: nb.title } : null };
+  return { ok: true, active: nb ? withHandle('notebook', { id: nb.id, title: nb.title }, nb.title) : null };
 }
 async function nbAddSource(args: { notebook_id?: string; source: string; force_async?: boolean }, ctx: ToolContext) {
   const {
@@ -496,6 +503,7 @@ async function libAdd(
   ctx: ToolContext,
 ) {
   const lib = await import('../system/doc-library');
+  const { withHandle } = await import('../system/id-alias');
   if (args.url) {
     const r = await lib.addLibraryDocumentFromUrl({
       url: args.url,
@@ -503,7 +511,9 @@ async function libAdd(
       tags: args.tags,
       sessionId: ctx.sessionId ?? null,
     });
-    return r.ok ? { ok: true, document: r.data } : { ok: false, error: r.error };
+    return r.ok
+      ? { ok: true, document: withHandle('document', r.data, r.data.title ?? r.data.filename) }
+      : { ok: false, error: r.error };
   }
   if (args.attachment_id) {
     const { getAttachment, authorizeAttachmentAccess } = await import('../system/attachment-registry');
@@ -520,15 +530,20 @@ async function libAdd(
       tags: args.tags,
       sessionId: ctx.sessionId ?? null,
     });
-    return r.ok ? { ok: true, document: r.data } : { ok: false, error: r.error };
+    return r.ok
+      ? { ok: true, document: withHandle('document', r.data, r.data.title ?? r.data.filename) }
+      : { ok: false, error: r.error };
   }
   return { ok: false, error: 'provide either url or attachment_id' };
 }
 
 async function libList(args: { tag?: string; query?: string; limit?: number }) {
   const { listLibraryDocuments } = await import('../system/doc-library');
+  const { withHandle } = await import('../system/id-alias');
   const r = await listLibraryDocuments(args);
-  return r.ok ? { ok: true, documents: r.data, count: r.data.length } : { ok: false, error: r.error };
+  if (!r.ok) return { ok: false, error: r.error };
+  const documents = r.data.map(d => withHandle('document', d, d.title ?? d.filename));
+  return { ok: true, documents, count: documents.length };
 }
 
 async function libGetText(args: {
@@ -546,8 +561,17 @@ async function libGetText(args: {
 
 async function libSearch(args: { query: string; document_id?: string; max_results?: number; context_chars?: number }) {
   const { searchLibraryText } = await import('../system/doc-library');
+  const { ensureAlias } = await import('../system/id-alias');
   const r = await searchLibraryText(args);
-  return r.ok ? { ok: true, matches: r.data, count: r.data.length } : { ok: false, error: r.error };
+  if (!r.ok) return { ok: false, error: r.error };
+  // A match is keyed `document_id`, not `id`, so this mints directly rather than
+  // through withHandle — the point is that the id the model SEES here is the one
+  // it will hand to library_get_text next, so it needs the handle at this hop.
+  const matches = r.data.map(m => ({
+    ...m,
+    handle: ensureAlias({ kind: 'document', targetId: m.document_id, label: m.title }),
+  }));
+  return { ok: true, matches, count: matches.length };
 }
 
 async function libDelete(args: { document_id: string; hard?: boolean }) {
@@ -6245,7 +6269,7 @@ Requires ABACUS_API_KEY in .env.`,
   // questions across ALL of them with cited answers. notebooklm_* aliases give
   // drop-in compat during the MCP cutover. All gated by DOC_NOTEBOOKS_ENABLED.
   { name: 'notebook_create', description: 'Create a named notebook (a collection of documents you can query together, like NotebookLM). Returns { ok, notebook }.', schema: S.notebookCreateSchema, shape: S.notebookCreateShape, gate: gateNotebooks, handler: nbCreate },
-  { name: 'notebook_list', description: 'List all notebooks with their source counts. Returns { ok, notebooks }.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
+  { name: 'notebook_list', description: 'List all notebooks with their source counts. Returns { ok, notebooks } — each carries a short `handle` (e.g. "@b1xw"); pass that to notebook_use / notebook_ask instead of retyping the UUID.', schema: S.notebookListSchema, shape: S.notebookListShape, gate: gateNotebooks, handler: nbList },
   { name: 'notebook_use', description: 'Set the active notebook for this conversation so later notebook tools can omit notebook_id. Returns { ok, notebook }.', schema: S.notebookUseSchema, shape: S.notebookUseShape, gate: gateNotebooks, handler: nbUse },
   { name: 'notebook_update', description: 'Update a notebook title and/or description. Returns { ok, notebook }.', schema: S.notebookUpdateSchema, shape: S.notebookUpdateShape, gate: gateNotebooks, handler: nbUpdate },
   { name: 'notebook_delete', description: 'Permanently delete a notebook and its source list. Any attachment that is no longer referenced by another notebook will also have its indexed chunks removed. Returns { ok, notebook_id }.',
@@ -6258,7 +6282,7 @@ Requires ABACUS_API_KEY in .env.`,
   // you want a synthesized answer across many documents.
   { name: 'library_add', description: 'Store a document PERMANENTLY in the Library from a URL or an uploaded attachment_id. The raw file is kept in Supabase storage and its full text is parsed via DocuFlow. Unlike notebooks, nothing is chunked or embedded, and the document never expires. Returns { ok, document }.',
     schema: S.libraryAddSchema, shape: S.libraryAddShape, gate: gateLibrary, handler: libAdd, core: true },
-  { name: 'library_list', description: 'List documents stored in the Library (permanent document storage). Returns { ok, documents, count } with id, title, filename, size, tags and char_count for each. Use the id with library_get_text.',
+  { name: 'library_list', description: 'List documents stored in the Library (permanent document storage). Returns { ok, documents, count } with handle, id, title, filename, size, tags and char_count for each. Pass the short `handle` (e.g. "@d3kq") to library_get_text / library_search rather than retyping the UUID — it is 5 characters and a slipped character fails safe.',
     schema: S.libraryListSchema, shape: S.libraryListShape, gate: gateLibrary, handler: libList, core: true },
   { name: 'library_get_text', description: 'Read VERBATIM text from a stored Library document — the literal words, not a summary. Use this when 100% accuracy matters (quoting, homework, citations). Always ranged: pass section ("Chapter 7"), page_start/page_end, or char_offset/char_limit. Text is served from the cached parse, or re-parsed from the raw file if needed — both are exact. Returns { ok, text, source, range, truncated, next_cursor, total_chars }. For a synthesized cross-document answer use notebook_ask instead.',
     schema: S.libraryGetTextSchema, shape: S.libraryGetTextShape, gate: gateLibrary, handler: libGetText, core: true },

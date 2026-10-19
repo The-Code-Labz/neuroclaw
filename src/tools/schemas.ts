@@ -781,7 +781,7 @@ export const notebookListShape = {} as const;
 export const notebookListSchema = z.object(notebookListShape);
 
 export const notebookUseShape = {
-  notebook_id: z.string().describe('The notebook id to make the active notebook for this conversation.'),
+  notebook_id: z.string().describe('The notebook to make active. Accepts the short `handle` from notebook_list (e.g. "@b1xw") as well as the raw id — prefer the handle.'),
 };
 export const notebookUseSchema = z.object(notebookUseShape);
 
@@ -793,7 +793,7 @@ export const notebookUpdateShape = {
 export const notebookUpdateSchema = z.object(notebookUpdateShape);
 
 export const notebookDeleteShape = {
-  notebook_id: z.string().describe('The notebook id to permanently delete.'),
+  notebook_id: z.string().describe('The notebook id to permanently delete. This call requires the REAL id — short handles are deliberately refused here, because the deletion cannot be undone and a mistyped handle could validate against a different notebook. Get the id from notebook_list.'),
 };
 export const notebookDeleteSchema = z.object(notebookDeleteShape);
 
@@ -808,7 +808,7 @@ export const notebookAddSourceShape = {
 export const notebookAddSourceSchema = z.object(notebookAddSourceShape);
 
 export const notebookSourceListShape = {
-  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
+  notebook_id: z.string().optional().describe('Notebook id or its short `handle` from notebook_list (e.g. "@b1xw"). If omitted, uses the active notebook.'),
 };
 export const notebookSourceListSchema = z.object(notebookSourceListShape);
 
@@ -819,7 +819,7 @@ export const notebookDeleteSourceShape = {
 export const notebookDeleteSourceSchema = z.object(notebookDeleteSourceShape);
 
 export const notebookAskShape = {
-  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
+  notebook_id: z.string().optional().describe('Notebook id or its short `handle` from notebook_list (e.g. "@b1xw"). If omitted, uses the active notebook.'),
   question:    z.string().describe('The question to answer using RAG across ALL documents in the notebook.'),
   top_k:       z.number().int().min(1).max(30).optional().describe('How many passages to retrieve (default 10).'),
   min_source_score: z.number().min(0).max(1).optional().describe('Per-source relevance floor. Sources whose best chunk scores below this are dropped from the answer context (default 0.25).'),
@@ -857,7 +857,7 @@ export const libraryListShape = {
 export const libraryListSchema = z.object(libraryListShape);
 
 export const libraryGetTextShape = {
-  document_id: z.string().describe('The library document id (from library_list).'),
+  document_id: z.string().describe('The library document id from library_list — PREFER its short `handle` (e.g. "@d3kq") over the raw UUID. Both work, but the handle is 5 characters and a slipped character fails safe instead of landing on another document.'),
   section: z.string().optional().describe('Exact markdown heading to retrieve, e.g. "Chapter 7". Returns that section only.'),
   page_start: z.number().int().min(1).optional().describe('First page to retrieve (inclusive). Only works when the document carries page markers.'),
   page_end: z.number().int().min(1).optional().describe('Last page to retrieve (inclusive).'),
@@ -876,7 +876,7 @@ export const librarySearchSchema = z.object(librarySearchShape);
 
 export const libraryDeleteShape = {
   document_id: z.string().describe('The library document id to delete.'),
-  hard: z.boolean().optional().describe('Permanently purge the row AND the stored raw file. Irreversible. Default false = soft delete (recoverable). Only use hard when the operator explicitly asks.'),
+  hard: z.boolean().optional().describe('Permanently purge the row AND the stored raw file. Irreversible. Default false = soft delete (recoverable). Only use hard when the operator explicitly asks. With hard=true the REAL document id is required — short handles are refused on irreversible calls.'),
 };
 export const libraryDeleteSchema = z.object(libraryDeleteShape);
 
@@ -900,7 +900,7 @@ export const notebookGarbageCollectSchema = z.object(notebookGarbageCollectShape
 
 // ── Notebook eval harness (spec: 2026-08-02-notebook-rag-7-8-overhaul) ───────
 export const notebookEvalCreateSetShape = {
-  notebook_id: z.string().optional().describe('Notebook id. If omitted, uses the active notebook.'),
+  notebook_id: z.string().optional().describe('Notebook id or its short `handle` from notebook_list (e.g. "@b1xw"). If omitted, uses the active notebook.'),
   name: z.string().describe('Name for this eval set (e.g. "Chapter 1 recall").'),
 };
 export const notebookEvalCreateSetSchema = z.object(notebookEvalCreateSetShape);

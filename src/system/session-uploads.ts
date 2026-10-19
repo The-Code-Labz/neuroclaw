@@ -163,7 +163,7 @@ export async function persistUpload(input: PersistInput): Promise<UploadRecord |
       // Stubs get a handle too: the agent still has to reference this row to
       // learn WHY the file is unavailable, and that reference has the same
       // retyping problem as any other id.
-      ensureAlias({ sessionId: input.sessionId, uploadId: id, label: input.name });
+      ensureAlias({ kind: 'file', sessionId: input.sessionId, uploadId: id, label: input.name });
       const row = getSessionUpload(input.sessionId, id);
       return row ? rowToRecord(row) : null;
     }
@@ -231,7 +231,7 @@ export async function persistUpload(input: PersistInput): Promise<UploadRecord |
       relPath: rel, contentHash: hash,
       processed: inherited ? JSON.stringify(inherited) : null, createdAt: Date.now(),
     });
-    ensureAlias({ sessionId: input.sessionId, uploadId: id, label: input.name });
+    ensureAlias({ kind: 'file', sessionId: input.sessionId, uploadId: id, label: input.name });
     const row = getSessionUpload(input.sessionId, id);
     return row ? rowToRecord(row) : null;
   } catch (err) {

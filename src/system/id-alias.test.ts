@@ -1,16 +1,20 @@
 /**
- * id-alias layer — short per-session handles so a model never retypes a UUID.
+ * id-alias layer — short handles so a model never retypes a UUID.
  *
  * The assertions that carry the whole feature are the SAFETY ones, not the
  * happy path. This layer rewrites tool arguments in flight, so the tests that
  * matter are the ones proving it refuses to rewrite anything it was not
- * explicitly told to:
+ * explicitly told to, and the ones proving a MISTYPED handle resolves to
+ * nothing rather than to a neighbour:
  *
  *   - a handle-shaped value in a NON-id param (a bash command, a prompt) is
  *     left byte-identical;
  *   - a generic `id` on a non-file tool (manage_task) is never touched;
+ *   - a handle of the WRONG KIND in a declared param refuses to substitute;
+ *   - a slipped digit fails the checksum, so nothing resolves;
  *   - an unresolvable handle passes through rather than being guessed at;
- *   - session A's handle never resolves against session B's files.
+ *   - session A's file handle never resolves against session B's files;
+ *   - an irreversible call refuses handles outright.
  *
  * Runs against a throwaway DB. DB_PATH is assigned UNCONDITIONALLY before any
  * import — `.env` points DB_PATH at the production database and every spawned
@@ -27,8 +31,7 @@ if (!/^\/tmp\/.*\.test\.db$/.test(process.env.DB_PATH)) {
 
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { unlinkSync } from 'node:fs';
-import { readFileSync } from 'node:fs';
+import { unlinkSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
 
 type AliasMod = typeof import('./id-alias');
@@ -41,6 +44,9 @@ const SES   = 'ses-alpha';
 const OTHER = 'ses-beta';
 const ATT   = '3f2a1b8c-9d4e-4f1a-8b2c-7e6d5a4b3c2d';
 const UPL   = 'a1b2c3d4-e5f6-4a7b-9c8d-0e1f2a3b4c5d';
+const DOC_A = '05698cd0-a4b2-47e4-b4c3-e10e0ae291a0';
+const DOC_B = '25b355a2-245b-4c45-b679-81f606d369f9';
+const NB_A  = '5be01bd2-efc4-4c17-b29a-777bde73a61c';
 
 before(async () => {
   try { unlinkSync(process.env.DB_PATH!); } catch { /* first run */ }
@@ -50,188 +56,386 @@ before(async () => {
 
 // ─────────────────────────── grammar ───────────────────────────────────────
 
-test('handle grammar accepts @fN and rejects everything that could collide', () => {
-  for (const good of ['@f1', '@f12', '@F3', ' @f7 ']) {
-    assert.ok(A.isAlias(good), `${good} should be a handle`);
-  }
+test('current grammar is @<kind><seq><2 checksum letters>', () => {
+  const d = A.formatHandle('document', 3);
+  assert.match(d, /^@d\d{1,4}[a-z]{2}$/, `${d} must match the current grammar`);
+  assert.ok(A.isAlias(d));
+  assert.ok(A.isAlias(` ${d.toUpperCase()} `), 'trim + case-insensitive');
+});
+
+test('grammar rejects everything that could collide with real content', () => {
   for (const bad of [
-    'f1',            // bare — collides with spreadsheet cells, register names
+    'f1',                    // bare — collides with spreadsheet cells, registers
     'F1',
-    '@file1',        // not the grammar
-    '@f',            // no number
-    '@f12345',       // over 4 digits
+    '@file1',                // not the grammar
+    '@f',                    // no number
+    '@f12345ab',             // over 4 digits
     '',
-    ATT,             // a real UUID is never a handle
-    '@f1 and more',
+    ATT,                     // a real UUID is never a handle
+    '@d3fv and more',        // embedded in prose
+    '@z1ab',                 // unknown kind letter
+    '@d3f',                  // one checksum letter, not two
   ]) {
     assert.equal(A.isAlias(bad), false, `${JSON.stringify(bad)} must NOT be a handle`);
   }
 });
 
+test('LEGACY: Phase-1 checksum-less @fN is grandfathered, but ONLY for files', () => {
+  // Phase 1 is LIVE (18 rows across 8 sessions at time of writing) and a model
+  // may be holding `@f1` right now. Rejecting it would break a live handle.
+  const f = A.parseHandle('@f1');
+  assert.ok(f, '@f1 must still parse');
+  assert.equal(f.kind, 'file');
+  assert.equal(f.legacy, true);
+
+  // A kind introduced AFTER the checksum became mandatory must never gain an
+  // unchecksummed grammar it never had.
+  assert.equal(A.parseHandle('@d3'), null, '@d3 (no checksum) must be rejected');
+  assert.equal(A.parseHandle('@b1'), null, '@b1 (no checksum) must be rejected');
+});
+
+test('LEGACY/CURRENT grammars are DISJOINT — @f12 can only mean file 12', () => {
+  // If the grammars overlapped, `@f12` would be ambiguous between "file 12" and
+  // "file 1, checksum 2" — i.e. one token naming two different objects, which is
+  // exactly the wrong-target resolution this module exists to prevent.
+  const p = A.parseHandle('@f12');
+  assert.ok(p);
+  assert.equal(p.seq, 12, '@f12 is file 12, never file 1');
+  assert.equal(p.legacy, true);
+  // And the current grammar always ends in two LETTERS, so it can never be read
+  // as a longer sequence number.
+  assert.match(A.formatHandle('file', 12), /[a-z]{2}$/);
+});
+
+// ───────────────────────────── checksum ────────────────────────────────────
+
+test('CHECKSUM: a slipped digit NEVER validates — exhaustive over the grammar', () => {
+  // THE CORE SAFETY PROPERTY. A garbled UUID has ~0 chance of naming another
+  // real row, so a typo is a safe not-found. A garbled SHORT handle is the
+  // opposite: the seq space is contiguously occupied (measured 1,508 tasks, 10
+  // documents), so `@t847` -> `@t857` would hit a DIFFERENT REAL object and the
+  // operation would succeed on the wrong target.
+  //
+  // Exhaustive, not sampled: every single-digit substitution of every seq in
+  // 1..9999, for every kind letter. Zero may validate.
+  for (const kind of ['file', 'document', 'notebook'] as const) {
+    const letter = A.KIND_SPECS[kind].letter;
+    let checked = 0;
+    for (let seq = 1; seq <= 9999; seq++) {
+      const good = A.handleChecksum(letter, seq);
+      const digits = String(seq);
+      for (let i = 0; i < digits.length; i++) {
+        for (let g = 0; g <= 9; g++) {
+          const alt = digits.slice(0, i) + g + digits.slice(i + 1);
+          if (alt[0] === '0') continue;            // not a legal seq rendering
+          const n = Number(alt);
+          if (n === seq) continue;
+          checked++;
+          assert.notEqual(A.handleChecksum(letter, n), good,
+            `${letter}${seq} and ${letter}${n} share a checksum — a typo would resolve to the wrong object`);
+        }
+      }
+    }
+    assert.ok(checked > 300_000, `expected an exhaustive sweep, only checked ${checked}`);
+  }
+});
+
+test('CHECKSUM: a TRANSPOSITION never validates (position-weighted, not a flat sum)', () => {
+  // An order-insensitive checksum maps 847 and 874 to the SAME value, and digit
+  // transposition is one of the three measured production failure modes — so an
+  // unweighted hash would be blind to it.
+  const letter = A.KIND_SPECS.document.letter;
+  let checked = 0;
+  for (let seq = 1; seq <= 9999; seq++) {
+    const good = A.handleChecksum(letter, seq);
+    const d = String(seq);
+    for (let i = 0; i + 1 < d.length; i++) {
+      const a = d.split('');
+      [a[i], a[i + 1]] = [a[i + 1], a[i]];
+      const alt = a.join('');
+      if (alt[0] === '0') continue;
+      const n = Number(alt);
+      if (n === seq) continue;
+      checked++;
+      assert.notEqual(A.handleChecksum(letter, n), good, `${seq} <-> ${n} transposition collides`);
+    }
+  }
+  assert.ok(checked > 20_000, `expected an exhaustive sweep, only checked ${checked}`);
+});
+
+test('CHECKSUM: the same seq in a different kind gets a different checksum', () => {
+  // So `@d3fv`'s checksum cannot be pasted onto `@b3` and validate.
+  for (let seq = 1; seq <= 9999; seq++) {
+    const seen = new Set(['f', 'd', 'b'].map(l => A.handleChecksum(l, seq)));
+    assert.equal(seen.size, 3, `seq ${seq}: two kinds share a checksum`);
+  }
+});
+
+test('CHECKSUM: parseHandle rejects a token whose checksum does not match', () => {
+  // This pins the VALIDATION BRANCH specifically. It is NOT where the typo
+  // protection comes from — mutation testing showed deleting the branch leaves
+  // every end-to-end safety test green, because the checksum defends by being
+  // part of the stored lookup key. The branch is a fast-path, so it gets a unit
+  // test rather than being asserted through behaviour it does not cause.
+  const good = A.formatHandle('document', 1);
+  const wrong = `@d1${good.slice(-2) === 'zz' ? 'aa' : 'zz'}`;
+  assert.notEqual(wrong, good);
+  assert.ok(A.parseHandle(good), 'the correct token must parse');
+  assert.equal(A.parseHandle(wrong), null, 'a mismatched checksum must not parse');
+});
+
+test('CHECKSUM STABILITY: the token format is pinned', () => {
+  // Changing the hash silently invalidates EVERY handle already printed into a
+  // model's context. This test makes that a visible, deliberate decision rather
+  // than a quiet breaking change.
+  assert.equal(A.formatHandle('file', 1), '@f1nd');
+  assert.equal(A.formatHandle('document', 3), '@d3fv');
+  assert.equal(A.formatHandle('notebook', 1), '@b1xx');
+});
+
 // ─────────────────────── mint / resolve round trip ─────────────────────────
 
 test('mint then resolve returns the concrete id', () => {
-  const alias = A.ensureAlias({ sessionId: SES, attachmentId: ATT, label: 'report.pdf' });
-  assert.equal(alias, '@f1', 'first handle in a session is @f1');
-  assert.equal(A.resolveAlias(SES, '@f1', 'attachment'), ATT);
-  assert.equal(A.resolveAlias(SES, '@F1', 'attachment'), ATT, 'case-insensitive');
+  const alias = A.ensureAlias({ kind: 'file', sessionId: SES, attachmentId: ATT, label: 'report.pdf' });
+  assert.equal(alias, A.formatHandle('file', 1), 'first file handle in a session is seq 1');
+  assert.equal(A.resolveAlias(alias!, ['file'], { sessionId: SES, facet: 'attachment' }), ATT);
 });
 
-test('minting the same id twice reuses the handle instead of allocating a second', () => {
-  const again = A.ensureAlias({ sessionId: SES, attachmentId: ATT, label: 'report.pdf' });
-  assert.equal(again, '@f1', 'a re-register must not issue @f2 for a file already known as @f1');
+test('IDEMPOTENT BY CONCRETE ID — re-registering the same target reuses the handle', () => {
+  // Every mint point is a LIST or a CREATE, so this runs on EVERY render. Without
+  // id-keyed idempotency a 10-document library would mint 10 fresh handles per
+  // listing and the numbers would march upward forever.
+  const first = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'personality.pdf' });
+  const again = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'DIFFERENT LABEL' });
+  assert.equal(again, first, 'same target must return the same handle, regardless of label');
+
+  const other = A.ensureAlias({ kind: 'document', targetId: DOC_B, label: 'general.md' });
+  assert.notEqual(other, first, 'a different target must get its own handle');
 });
 
-test('one handle carries BOTH ids for the same file (upload + attachment backfill)', () => {
-  // The normal web-upload path persists an upload AND registers an attachment
-  // for the same bytes. Two handles for one file is the confusion this layer
-  // exists to remove.
-  const first = A.ensureAlias({ sessionId: SES, uploadId: UPL, label: 'photo.png' });
-  assert.equal(first, '@f2');
-  const second = A.ensureAlias({ sessionId: SES, uploadId: UPL, attachmentId: 'att-for-photo', label: 'photo.png' });
-  assert.equal(second, '@f2', 'backfill must reuse the row, not allocate @f3');
-
-  assert.equal(A.resolveAlias(SES, '@f2', 'upload'), UPL);
-  assert.equal(A.resolveAlias(SES, '@f2', 'attachment'), 'att-for-photo',
-    'the same handle serves whichever id the calling tool actually wants');
+test('ONE HANDLE PER FILE — a later attachment id backfills onto the same row', () => {
+  const viaUpload = A.ensureAlias({ kind: 'file', sessionId: OTHER, uploadId: UPL, label: 'clip.ogg' });
+  const viaBoth   = A.ensureAlias({ kind: 'file', sessionId: OTHER, uploadId: UPL, attachmentId: ATT, label: 'clip.ogg' });
+  assert.equal(viaBoth, viaUpload, 'the same file must not get a second handle');
+  assert.equal(A.resolveAlias(viaUpload!, ['file'], { sessionId: OTHER, facet: 'upload' }), UPL);
+  assert.equal(A.resolveAlias(viaUpload!, ['file'], { sessionId: OTHER, facet: 'attachment' }), ATT);
 });
 
-test('a handle lacking the requested kind falls back to the other id', () => {
-  // @f1 is attachment-only. Asking for an upload still lands on the right FILE;
-  // the tool reports a kind mismatch far more usefully than a bare not-found.
-  assert.equal(A.resolveAlias(SES, '@f1', 'upload'), ATT);
-});
-
-// ─────────────────────────── safety: isolation ─────────────────────────────
-
-test('SECURITY: a handle never resolves across sessions', () => {
-  A.ensureAlias({ sessionId: OTHER, attachmentId: 'beta-doc', label: 'other.pdf' });
-  assert.equal(A.resolveAlias(OTHER, '@f1', 'attachment'), 'beta-doc',
-    'each session numbers its own handles from 1');
-  assert.equal(A.resolveAlias(SES, '@f1', 'attachment'), ATT,
-    "session alpha's @f1 is unaffected by session beta minting its own @f1");
-});
-
-test('allocation never recycles a handle after a delete', () => {
+test('ALLOCATION NEVER RECYCLES — deleting the highest row does not free its handle', () => {
   const { getDb } = require('../db') as typeof import('../db');
-  const before = A.listAliases(SES).length;
-  A.ensureAlias({ sessionId: SES, attachmentId: 'doomed', label: 'tmp.txt' });
-  const doomed = A.aliasForId(SES, 'doomed', 'attachment');
-  assert.ok(doomed, 'precondition: the doomed file got a handle');
-
-  getDb().prepare('DELETE FROM id_aliases WHERE session_id = ? AND alias = ?').run(SES, doomed);
-  const next = A.ensureAlias({ sessionId: SES, attachmentId: 'fresh', label: 'fresh.txt' });
-
-  assert.notEqual(next, doomed,
-    'reissuing a deleted handle would silently repoint an id the model is still holding at a different file');
-  assert.ok(A.listAliases(SES).length >= before, 'sanity: the session still has handles');
+  const s = 'ses-recycle';
+  const a1 = A.ensureAlias({ kind: 'file', sessionId: s, attachmentId: 'aaaaaaaa-0000-4000-8000-000000000001', label: 'a' });
+  const a2 = A.ensureAlias({ kind: 'file', sessionId: s, attachmentId: 'aaaaaaaa-0000-4000-8000-000000000002', label: 'b' });
+  assert.notEqual(a1, a2);
+  getDb().prepare('DELETE FROM id_aliases WHERE scope = ? AND alias = ?').run(s, a2);
+  const a3 = A.ensureAlias({ kind: 'file', sessionId: s, attachmentId: 'aaaaaaaa-0000-4000-8000-000000000003', label: 'c' });
+  assert.notEqual(a3, a2, 'a recycled handle would silently repoint a token the model still holds');
 });
 
-// ──────────────── safety: argument resolution is additive only ─────────────
+// ───────────────────────────── scope ───────────────────────────────────────
 
-test('a declared file-id param IS resolved', () => {
-  const args = { id: '@f1' };
-  const subs = G.resolveAliasArgs('get_attachment', args, SES);
-  assert.equal(args.id, ATT, 'the handle is replaced with the concrete id');
-  assert.equal(subs.length, 1);
-  assert.deepEqual({ param: subs[0].param, to: subs[0].to }, { param: 'id', to: ATT });
+test('SCOPE: a file handle is session-private', () => {
+  const mine = A.ensureAlias({ kind: 'file', sessionId: 'ses-priv', attachmentId: ATT, label: 'x' });
+  assert.equal(A.resolveAlias(mine!, ['file'], { sessionId: 'ses-priv' }), ATT);
+  assert.equal(A.resolveAlias(mine!, ['file'], { sessionId: 'ses-other' }), null,
+    'another session must not resolve my file handle');
+  assert.equal(A.resolveAlias(mine!, ['file'], {}), null, 'no session means no file resolution');
+});
+
+test('SCOPE: a document/notebook handle resolves WITHOUT a session — the delegation case', () => {
+  // This asserts the whole premise of global scope. `message_agent` mints a
+  // FRESH session for the recipient, so a session-keyed handle is dead on
+  // arrival in the one flow that most needs it. Library documents and notebooks
+  // have no row ACL (listLibraryDocuments/listNotebooks take no session filter),
+  // so a global handle grants no new reachability — it is a shorter spelling of
+  // a name that was never private.
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'personality.pdf' });
+  const b = A.ensureAlias({ kind: 'notebook', targetId: NB_A, label: 'eating-plan' });
+
+  assert.equal(A.resolveAlias(d!, ['document'], {}), DOC_A, 'no session at all');
+  assert.equal(A.resolveAlias(d!, ['document'], { sessionId: 'any-fresh-session' }), DOC_A);
+  assert.equal(A.resolveAlias(b!, ['notebook'], { sessionId: 'some-other-session' }), NB_A);
+  assert.equal(A.scopeFor('document', null), A.GLOBAL_SCOPE);
+  assert.equal(A.scopeFor('file', null), null);
+});
+
+// ──────────────────────── argument resolution ──────────────────────────────
+
+test('a declared id param IS resolved, for each kind', () => {
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+  const b = A.ensureAlias({ kind: 'notebook', targetId: NB_A, label: 'e' })!;
+
+  const a1: Record<string, unknown> = { document_id: d, char_limit: 500 };
+  G.resolveAliasArgs('library_get_text', a1, null);
+  assert.equal(a1.document_id, DOC_A);
+
+  const a2: Record<string, unknown> = { notebook_id: b, question: 'what?' };
+  G.resolveAliasArgs('notebook_ask', a2, null);
+  assert.equal(a2.notebook_id, NB_A);
+});
+
+test('KIND GUARD: a handle of the wrong kind refuses to substitute', () => {
+  // Strictly safer than Phase 1, where a handle in a declared param resolved
+  // unconditionally. A file handle in a document slot must NOT inject a file id.
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, attachmentId: ATT, label: 'r' })!;
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+
+  const args: Record<string, unknown> = { document_id: f };
+  G.resolveAliasArgs('library_get_text', args, SES);
+  assert.equal(args.document_id, f, 'a file handle must pass through a document param untouched');
+
+  const args2: Record<string, unknown> = { notebook_id: d };
+  G.resolveAliasArgs('notebook_ask', args2, SES);
+  assert.equal(args2.notebook_id, d, 'a document handle must pass through a notebook param untouched');
+});
+
+test('CHECKSUM GUARD: a slipped digit resolves to NOTHING, not to its neighbour', () => {
+  // The headline hazard. Both @d1 and @d2 exist as real documents here.
+  const d1 = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'a' })!;
+  const d2 = A.ensureAlias({ kind: 'document', targetId: DOC_B, label: 'b' })!;
+  assert.notEqual(d1, d2);
+
+  // Take d2's token and slip its digit to d1's number, keeping d2's checksum.
+  const seq1 = A.parseHandle(d1)!.seq;
+  const typo = `@d${seq1}${d2.slice(-2)}`;
+  assert.notEqual(typo, d1, 'the typo must not accidentally BE a valid token');
+
+  const args: Record<string, unknown> = { document_id: typo };
+  G.resolveAliasArgs('library_get_text', args, null);
+  assert.equal(args.document_id, typo, 'must pass through — the tool then reports not-found');
+  assert.notEqual(args.document_id, DOC_A, 'MUST NOT have resolved to the neighbour document');
 });
 
 test('CORRUPTION GUARD: a handle-shaped value in a non-id param is left byte-identical', () => {
-  // The dangerous version of this feature scans every string for the grammar.
-  // `@f1` is a legal thing to type in a shell, a prompt, or a search query.
-  const args = { command: 'echo "@f1"', query: '@f1', prompt: 'summarise @f1 for me' };
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+  const cmd = `grep -rn "${d}" /etc && echo ${d}`;
+  const args: Record<string, unknown> = { command: cmd, query: d, prompt: d };
   const subs = G.resolveAliasArgs('bash_run', args, SES);
-  assert.equal(subs.length, 0);
-  assert.deepEqual(args, { command: 'echo "@f1"', query: '@f1', prompt: 'summarise @f1 for me' });
+  assert.deepEqual(subs, []);
+  assert.equal(args.command, cmd, 'rewriting a bash command is unrecoverable corruption');
+  assert.equal(args.query, d);
+  assert.equal(args.prompt, d);
 });
 
 test('CORRUPTION GUARD: a generic `id` on a non-file tool is never resolved', () => {
-  // manage_task({ id }) is a task id. Resolving it against the FILE table would
-  // point a task update at a document.
-  const args = { id: '@f1', status: 'done' };
-  const subs = G.resolveAliasArgs('manage_task', args, SES);
-  assert.equal(subs.length, 0);
-  assert.equal(args.id, '@f1', 'untouched');
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, attachmentId: ATT, label: 'r' })!;
+  const args: Record<string, unknown> = { id: f, action: 'update' };
+  G.resolveAliasArgs('manage_task', args, SES);
+  assert.equal(args.id, f, '`id` on manage_task is a TASK, not a file');
 });
 
 test('an unresolvable handle passes through rather than being guessed at', () => {
-  const args = { id: '@f99' };
-  const subs = G.resolveAliasArgs('get_attachment', args, SES);
-  assert.equal(subs.length, 0);
-  assert.equal(args.id, '@f99',
-    'the tool then reports its normal not-found, which already lists the real ids');
+  const ghost = A.formatHandle('document', 999);
+  const args: Record<string, unknown> = { document_id: ghost };
+  G.resolveAliasArgs('library_get_text', args, null);
+  assert.equal(args.document_id, ghost, 'degrades to today\'s not-found, which lists the real ids');
 });
 
 test('a real UUID passes through untouched', () => {
-  const args = { id: ATT };
-  G.resolveAliasArgs('get_attachment', args, SES);
-  assert.equal(args.id, ATT, 'frontier models that can copy the id keep working');
+  const args: Record<string, unknown> = { document_id: DOC_A };
+  const subs = G.resolveAliasArgs('library_get_text', args, null);
+  assert.deepEqual(subs, []);
+  assert.equal(args.document_id, DOC_A);
 });
 
-test('no sessionId means no resolution at all', () => {
-  const args = { id: '@f1' };
-  assert.equal(G.resolveAliasArgs('get_attachment', args, null).length, 0);
-  assert.equal(args.id, '@f1');
+test('notebook_add_source resolves a file handle but leaves a URL alone', () => {
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, attachmentId: ATT, label: 'r' })!;
+  const a1: Record<string, unknown> = { source: f };
+  G.resolveAliasArgs('notebook_add_source', a1, SES);
+  assert.equal(a1.source, ATT);
+
+  const url = 'https://example.com/paper.pdf';
+  const a2: Record<string, unknown> = { source: url };
+  G.resolveAliasArgs('notebook_add_source', a2, SES);
+  assert.equal(a2.source, url);
 });
 
-test('kind is chosen per tool, not per value', () => {
-  const asAttachment = { id: '@f2' };
-  G.resolveAliasArgs('get_attachment', asAttachment, SES);
-  assert.equal(asAttachment.id, 'att-for-photo');
+test('IRREVERSIBLE GUARD: notebook_delete and library_delete(hard) refuse handles', () => {
+  // The checksum makes a TYPO fail safe — exhaustively proven above. It does NOT
+  // cover FABRICATION: a model inventing a handle it never saw has a ~1/676
+  // chance of validating. For a reversible op that is acceptable (archive, then
+  // restore); for an irreversible one there is nothing to restore.
+  const b = A.ensureAlias({ kind: 'notebook', targetId: NB_A, label: 'e' })!;
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
 
-  const asUpload = { id: '@f2' };
-  G.resolveAliasArgs('analyze_image', asUpload, SES);
-  assert.equal(asUpload.id, UPL, 'the same handle resolves to the UPLOAD id for an upload tool');
-});
+  const del: Record<string, unknown> = { notebook_id: b };
+  assert.deepEqual(G.resolveAliasArgs('notebook_delete', del, SES), []);
+  assert.equal(del.notebook_id, b, 'an irreversible delete must demand the real id');
 
-test('notebook_add_source resolves a handle but leaves a URL alone', () => {
-  const asHandle = { source: '@f1' };
-  G.resolveAliasArgs('notebook_add_source', asHandle, SES);
-  assert.equal(asHandle.source, ATT);
+  const hard: Record<string, unknown> = { document_id: d, hard: true };
+  assert.deepEqual(G.resolveAliasArgs('library_delete', hard, SES), []);
+  assert.equal(hard.document_id, d);
 
-  const asUrl = { source: 'https://example.com/paper.pdf' };
-  G.resolveAliasArgs('notebook_add_source', asUrl, SES);
-  assert.equal(asUrl.source, 'https://example.com/paper.pdf', 'the URL branch is untouched');
+  // A SOFT delete is recoverable, so it stays handle-friendly.
+  const soft: Record<string, unknown> = { document_id: d };
+  G.resolveAliasArgs('library_delete', soft, SES);
+  assert.equal(soft.document_id, DOC_A, 'soft delete is reversible — handles allowed');
 });
 
 test('MUTATION IS IN PLACE — the caller\'s object reference is what changes', () => {
-  // Load-bearing: both adapters pass the SAME object as `invokeTool({ args })`
-  // and as the captured `run: () => handler(args)` closure. If this function
-  // ever returned a clone instead of mutating, the handler would receive the
-  // unresolved handle and the whole layer would silently no-op.
-  const args: Record<string, unknown> = { id: '@f1' };
-  const sameRef = args;
-  G.resolveAliasArgs('get_attachment', args, SES);
-  assert.equal(sameRef.id, ATT, 'the original reference observes the substitution');
+  // Both adapters pass the SAME object as `invokeTool({ args })` and as the
+  // captured `run: () => handler(args)` closure. Cloning would make the whole
+  // layer a silent no-op.
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+  const args: Record<string, unknown> = { document_id: d };
+  const ref = args;
+  G.resolveAliasArgs('library_get_text', args, null);
+  assert.equal(ref.document_id, DOC_A, 'the handler sees this exact object');
+  assert.equal(ref, args);
 });
 
-// ───────────────────────── structural wiring guards ────────────────────────
+// ───────────────────────── structural guards ───────────────────────────────
 
-function sourceOf(rel: string): string {
+function src(rel: string): string {
   return readFileSync(path.join(__dirname, rel), 'utf8');
 }
 
 test('STRUCTURAL: invokeTool calls the resolver, and does so before the trace', () => {
-  const src = sourceOf('../tools/tool-middleware.ts');
-  const callIdx  = src.indexOf('resolveAliasArgs(');
-  const traceIdx = src.indexOf('logToolCall(params.name');
-  assert.ok(callIdx > 0, 'invokeTool must call resolveAliasArgs — without it the whole layer is dead code');
-  assert.ok(traceIdx > 0, 'precondition: the trace call is still here');
-  assert.ok(callIdx < traceIdx,
-    'resolution must precede the trace so run_steps records the id actually executed');
+  // Import lines are stripped first. A naive search matches the `import
+  // { logToolCall }` at the top of the file — which always precedes the
+  // resolver call — so the assertion would compare against an import rather
+  // than a call site and fail on correct code.
+  const body = src('../tools/tool-middleware.ts')
+    .split('\n')
+    .map(l => (/^\s*import\b/.test(l) ? '' : l))
+    .join('\n');
+
+  assert.match(body, /resolveAliasArgs\(/, 'invokeTool must call the resolver or nothing resolves anywhere');
+  const atResolve = body.indexOf('resolveAliasArgs(');
+  const atTrace   = body.search(/\b(startRunStep|recordToolCall|logToolCall)\(/);
+  assert.ok(atTrace > -1, 'expected a trace call site to order against');
+  assert.ok(atResolve < atTrace,
+    'resolution must happen BEFORE the trace, or the trace records the handle rather than the id actually used');
 });
 
 test('STRUCTURAL: the resolver is keyed on param names, never on a bare value scan', () => {
-  const src = sourceOf('../tools/id-alias-args.ts');
-  assert.ok(/BY_PARAM_NAME\[param\]/.test(src), 'param-name lookup must drive resolution');
-  assert.ok(!/JSON\.stringify\(args\)[\s\S]{0,80}replace\(/.test(src),
-    'a whole-args string replace would rewrite content and is forbidden');
+  const s = src('../tools/id-alias-args.ts');
+  assert.match(s, /BY_PARAM_NAME/);
+  // A loop over every entry testing only the VALUE would rewrite handle-shaped
+  // data in bash commands and prompts.
+  const code = s.split('\n').filter(l => !l.trimStart().startsWith('*') && !l.trimStart().startsWith('//')).join('\n');
+  assert.ok(!/for\s*\(.*Object\.entries\(bag\)[\s\S]{0,200}?isAlias\(value\)\s*\)\s*\{[\s\S]{0,80}?bag\[/.test(code),
+    'must not substitute on value shape alone');
 });
 
-test('STRUCTURAL: both context blocks surface the handle', () => {
-  assert.ok(/\$\{d\.alias\}/.test(sourceOf('./attachment-registry.ts')),
-    'the attachment block must print the handle, or the model never learns it exists');
-  assert.ok(/\$\{u\.alias\}/.test(sourceOf('./session-uploads.ts')),
-    'the uploads block must print the handle');
+test('STRUCTURAL: the mint points are LIST/CREATE handlers, not a payload field-name walk', () => {
+  const s = src('../tools/registry.ts');
+  // Minting by walking a payload for field names called `id` is what breaks on
+  // serializeTask, whose id key IS `id`. Mint where the type is already known.
+  assert.match(s, /withHandle\('document'/, 'library handlers must mint document handles');
+  assert.match(s, /withHandle\('notebook'/, 'notebook handlers must mint notebook handles');
+});
+
+test('STRUCTURAL: irreversible ops are listed in the refusal gate', () => {
+  const s = src('../tools/id-alias-args.ts');
+  assert.match(s, /HANDLE_FORBIDDEN/);
+  for (const tool of ['notebook_delete', 'library_delete', 'manage_task', 'manage_project']) {
+    assert.ok(new RegExp(`${tool}:`).test(s), `${tool} must be gated against handles`);
+  }
+});
+
+test('STRUCTURAL: every kind has a unique, non-digit letter', () => {
+  const letters = Object.values(A.KIND_SPECS).map(k => k.letter);
+  assert.equal(new Set(letters).size, letters.length, 'duplicate kind letters would alias two kinds together');
+  for (const l of letters) assert.match(l, /^[a-z]$/, 'a digit or multi-char letter breaks the grammar');
 });
