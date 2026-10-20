@@ -1731,7 +1731,7 @@ export function registerApiRoutes(app: Hono<any>): void {
     // sends no quality and silently renders on standard.
     { id: 'generate_image', label: 'xAI · Grok Imagine (direct API)', tier: 1, models: ['grok-imagine-image', 'grok-imagine-image-quality', 'grok-imagine-image-2.0'], requiresSession: false, argHint: '1 image per prompt', qualityMap: { 'grok-imagine-image': 'standard', 'grok-imagine-image-quality': 'hd', 'grok-imagine-image-2.0': 'v2' } },
     { id: 'generate_image_venice', label: 'Venice', tier: 1, modelsSource: 'venice', models: STATIC_VENICE_IMAGE_MODELS, requiresSession: false, argHint: 'supports width/height/negative prompt', supportsNegative: true },
-    { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
+    { id: 'voidai_image', label: 'VoidAI', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-nano-banana-2.1'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, argHint: '1 image per prompt' },
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro Image', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, argHint: '1 image per prompt', resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'kie_image', label: 'KIE AI', tier: 1, models: STATIC_KIE_IMAGE_MODELS, requiresSession: false, argHint: 'premium catalog · 1 image per prompt' },
@@ -2607,7 +2607,7 @@ export function registerApiRoutes(app: Hono<any>): void {
   }
 
   const STUDIO_EDIT_PROVIDERS: StudioEditProviderMeta[] = [
-    { id: 'voidai_image', label: 'VoidAI · Nano-Banana', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
+    { id: 'voidai_image', label: 'VoidAI · Nano-Banana', tier: 1, models: ['gemini-3.1-flash-image', 'gemini-3-pro-image', 'gemini-nano-banana-2.1'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gemini_pro_image', label: 'VoidAI · Gemini Pro', tier: 1, models: ['gemini-3-pro-image'], requiresSession: false, resolutions: ['STANDARD', '2K', '4K'] },
     { id: 'voidai_gpt_image', label: 'VoidAI · GPT Image', tier: 1, models: ['gpt-image-2', 'gpt-image-1.5', 'gpt-image-1'], requiresSession: false, supportsMask: true },
     // Abacus has no separate edit-model list — the same catalog models handle
