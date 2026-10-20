@@ -307,6 +307,136 @@ export function cleanupSessionUploads(sessionId: string): number {
   return deleteSessionUploadsBySession(sessionId);
 }
 
+/** The usable content a row still carries once its bytes are gone. `parsed` and
+ *  `attachment_id` are deliberately NOT included: the first is a bare boolean
+ *  and the second is a pointer, so neither is content a caller can read. */
+export interface DerivedWork {
+  transcript?:  string;
+  vision_desc?: string;
+}
+export function derivedWorkOf(u: UploadRecord): DerivedWork | null {
+  const p = u.processed as { transcript?: unknown; vision_desc?: unknown };
+  const out: DerivedWork = {};
+  if (typeof p.transcript  === 'string' && p.transcript.trim())  out.transcript  = p.transcript;
+  if (typeof p.vision_desc === 'string' && p.vision_desc.trim()) out.vision_desc = p.vision_desc;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/** Lookup-miss text that CARRIES THE VALID HANDLES INLINE.
+ *
+ *  WHY: `no upload with id <x>` gives the model nothing to correct against, so
+ *  it retries another guessed variant. getUpload's self-heal cannot cover this:
+ *  it is gated on `!isWellFormedId` on purpose, because silently redirecting a
+ *  well-formed id risks serving a DIFFERENT file — and substitution garbling
+ *  (`...-15fa-...` for `...-45fa-...`) stays well-formed, so it sails past the
+ *  gate. Production shows six such retries on one id before the agent gave up.
+ *  The attachment registry already proved the remedy: after attachmentMissError
+ *  started listing valid ids inline, the same agent's retry count on that tool
+ *  went 6 → 1. This is that fix for uploads, leading with the `@`-handle
+ *  because an 8-char handle reproduces 5/5 where a 36-char id managed 0/5. */
+export function uploadMissError(requestedId: string, sessionId?: string | null): string {
+  const base = `no upload with id ${requestedId}`;
+  if (!sessionId) return `${base} — and there is no session context to resolve it against.`;
+  const ups = listUploads(sessionId);
+  if (ups.length === 0) {
+    return `${base} — this session has NO uploads at all (nothing was sent, or it aged out). `
+         + 'Do NOT retry with a different id; tell the user no file is available.';
+  }
+  const lines = ups.map(u => {
+    const tag = u.path ? '' : u.evicted ? '  [bytes expired — cannot be opened]' : '  [not stored]';
+    return `  - ${u.alias ?? u.id}  "${u.name}"${tag}`;
+  }).join('\n');
+  return `${base}. Uploads that DO exist in this session:\n${lines}\n`
+    + 'Copy one of the identifiers above EXACTLY as written — do not retype it from memory, and do not '
+    + 'retry the id that just failed. Entries marked as expired cannot be opened at all.';
+}
+
+/** Why a null-path upload cannot be opened, phrased so the model STOPS instead
+ *  of guessing another id.
+ *
+ *  WHY THIS EXISTS: the previous text was
+ *    `upload was not stored: ${JSON.stringify(u.processed)}`
+ *  which interpolated the row's provenance blob — including a raw 36-char
+ *  `attachment_id`. Horikita (local qwen) read that UUID out of the failure and
+ *  retyped it into get_attachment_parsed, garbling it every time: measured
+ *  0/5 exact reproduction of a 36-char id on that model class, versus 5/5 for
+ *  an 8-char handle (86eab923). Production shows six consecutive corrupted
+ *  attempts at one id, two containing non-hex letters and one with markdown
+ *  emphasis inside the hex. So an error that prints a UUID is not neutral — it
+ *  is an instruction to retype, and it is the most expensive instruction we can
+ *  give a small model. This builder therefore emits NO raw ids, ever.
+ *
+ *  It also refuses to advertise the attachment route by default, because that
+ *  route is usually already dead: of 6 evicted rows carrying an attachment_id,
+ *  exactly 1 still had a live attachment row (attachments retain 24h, uploads
+ *  evict later). The old message pointed the model at a pointer that fails 5
+ *  times in 6 — so even a PERFECT copy would not have worked.
+ *
+ *  `attachmentHandle` MUST be the attachment's OWN handle, never `u.alias`.
+ *  An earlier draft of this function used `u.alias` on the strength of
+ *  id-alias.ts's "one handle carries both facets" — A.S.A.G.I caught that, and
+ *  it is false on the real upload path. `ensureAlias` merges two facets only
+ *  when one call supplies both ids, and nothing does: session-uploads:166
+ *  passes `uploadId` alone, attachment-registry:514 passes `attachmentId`
+ *  alone, and routes.ts:7360 confirms those are two independently minted
+ *  UUIDs for the same bytes. So a document upload produces TWO alias rows and
+ *  `u.alias` is the upload-facet one, whose `attachment_id` is NULL. Asked to
+ *  resolve as an attachment it hits resolveAlias's deliberate other-facet
+ *  fallback (id-alias.ts:492-494) and returns the UPLOAD's uuid — which
+ *  getAttachment then misses. Measured: resolveAlias(uploadHandle,
+ *  facet:'attachment') === uploadId, not attachmentId. The advertised recovery
+ *  would itself have failed, which is the exact class of confident-but-wrong
+ *  instruction this builder exists to remove.
+ *
+ *  Both extras are injected rather than looked up so this stays a pure
+ *  function — and so session-uploads does not acquire a dependency on the
+ *  attachment registry just to phrase an error. */
+export function uploadUnavailableError(
+  u: UploadRecord,
+  opts: {
+    liveAttachmentIds?: ReadonlySet<string>;
+    /** Handle for the ATTACHMENT-facet registration. See the note above: the
+     *  upload's own handle does not resolve to the attachment. */
+    attachmentHandle?: string | null;
+  } = {},
+): string {
+  const p    = u.processed as { skipped?: string; attachment_id?: string; parsed?: boolean };
+  const file = `upload "${u.name}"`;
+  // Same for every branch: nothing about retrying a DIFFERENT id can help, and
+  // saying so is the only thing that reliably breaks the guess loop.
+  const stop = 'Do NOT retry this call and do NOT try another id — no id can work. '
+             + 'Call list_uploads to see what is available.';
+
+  if (p.skipped) {
+    return `${file} was never stored — ${p.skipped}. ${stop} Tell the user the file is unavailable, and why.`;
+  }
+
+  if (u.evicted) {
+    const attId  = p.attachment_id;
+    const attLive = !!(attId && opts.liveAttachmentIds?.has(attId));
+    if (attLive && opts.attachmentHandle) {
+      return `${file} — the raw bytes expired in the retention sweep, but the PARSED TEXT is still available. `
+           + `Call get_attachment_parsed({ id: "${opts.attachmentHandle}" }) to read it. That handle is correct `
+           + `exactly as written above — copy it, do not retype an id from memory. Do NOT retry get_upload: the `
+           + `bytes are gone until the user re-sends the file.`;
+    }
+    if (attLive) {
+      // Parsed text is reachable but we have no handle to hand over, and
+      // printing the UUID is the failure this builder exists to prevent.
+      return `${file} — the raw bytes expired in the retention sweep, but the parsed text is still available. `
+           + `Call list_attachments and copy the id it returns EXACTLY as written; do not retype it. `
+           + `Do NOT retry get_upload — the bytes are gone until the user re-sends the file.`;
+    }
+    return `${file} — the raw bytes expired in the retention sweep and are gone${
+      p.parsed ? ', and the parsed copy has aged out too' : ''
+    }. ${stop} Ask the user to re-send the file: a re-upload restores this record along with any work already `
+      + `attached to it.`;
+  }
+
+  return `${file} has no stored file and no recorded reason. ${stop} `
+       + `Tell the user this file cannot be opened.`;
+}
+
 /** A compact per-turn system-context block listing this session's uploads and
  *  how to open each. Complements attachment-registry's document block. */
 export function buildUploadsContextBlock(sessionId: string): string {
@@ -339,11 +469,17 @@ ${lines.join('\n')}
 ## How to use uploads
 - get_upload({ id }) → returns an on-disk path; read it with fs_read or bash_run.
 - analyze_image({ id, question? }) → describe an uploaded picture.
+- A file marked "bytes expired" above CANNOT be opened — the raw bytes are gone.
+  get_upload will still hand back any transcript or description derived from it,
+  but there is no file to read and no other id that would work. Say so plainly
+  and ask the user to re-send it; do not retry, and do not go looking for the id.
 - For documents marked "✓ parsed", use get_attachment_parsed for the extracted markdown.
 - Image tools (venice_image_edit, abacus_image, voidai_image, kie_image, fal_image, …)
   take the file as input_image. Pass EXACTLY the identifier printed for that file
   above — the short @-handle when one is shown, otherwise the upload_id. Never
   retype or reconstruct a 36-char id from memory; copy the shown token verbatim.
   Do NOT copy the file to /tmp or anywhere else first; staging is automatic.
-- Do NOT claim a file is unavailable — open it with the tools above.`;
+- For any file NOT marked expired: do NOT claim it is unavailable — open it with
+  the tools above. (Unscoped, this line used to apply to expired files too, which
+  told the agent to keep hunting for bytes that no longer exist.)`;
 }

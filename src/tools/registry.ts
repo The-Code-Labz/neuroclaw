@@ -84,7 +84,10 @@ import { braveSearch } from '../system/brave-search';
 import { getDowntimeEvents } from '../system/analytics';
 import { readFilteredLogLines } from '../utils/logger';
 import * as S from './schemas';
-import { listUploads, getUpload, recordProcessing } from '../system/session-uploads';
+import {
+  listUploads, getUpload, recordProcessing,
+  derivedWorkOf, uploadMissError, uploadUnavailableError,
+} from '../system/session-uploads';
 import { docNotebooksEnabled } from '../system/doc-notebooks';
 import { docArchiveEnabled } from '../system/doc-store';
 import { listNotes, getNote, getNoteByTitle, createNote, appendNote } from '../system/notes-store';
@@ -4237,9 +4240,23 @@ Requires ABACUS_API_KEY in .env.`,
     shape:       S.listUploadsShape,
     handler: async (_args, ctx) => {
       if (!ctx.sessionId) return { ok: true, count: 0, uploads: [] };
+      // `evicted` and `alias` used to be dropped here, which made this tool the
+      // second half of a loop: get_upload fails on a null-path row, the agent
+      // calls list_uploads to recover, sees the file plainly LISTED with no
+      // indication it is dead, and reissues the identical failing call. That is
+      // the exact 4-step sequence in Horikita's trace (get_upload → list_uploads
+      // → garbled id → get_upload). A row the agent cannot open must say so
+      // here, and must offer its handle rather than only a 36-char id.
       const ups = listUploads(ctx.sessionId).map(u => ({
-        id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size,
-        path: u.path, processed: u.processed,
+        id: u.id, handle: u.alias, name: u.name, kind: u.kind, mime: u.mime, size: u.size,
+        path: u.path,
+        bytes_available: !!u.path,
+        unavailable_reason: u.path
+          ? undefined
+          : u.evicted
+            ? 'bytes expired in the retention sweep — ask the user to re-send the file to restore it'
+            : ((u.processed as { skipped?: string }).skipped ?? 'not stored'),
+        processed: u.processed,
       }));
       return { ok: true, count: ups.length, uploads: ups };
     },
@@ -4253,8 +4270,47 @@ Requires ABACUS_API_KEY in .env.`,
     handler: async (args, ctx) => {
       if (!ctx.sessionId) return { ok: false, error: 'no session context' };
       const u = getUpload(ctx.sessionId, args.id);
-      if (!u) return { ok: false, error: `no upload with id ${args.id}` };
-      if (!u.path) return { ok: false, error: `upload was not stored: ${JSON.stringify(u.processed)}` };
+      if (!u) return { ok: false, error: uploadMissError(args.id, ctx.sessionId) };
+      if (!u.path) {
+        // An evicted row keeps its derived work ("record + description kept" —
+        // see buildUploadsContextBlock), and 20 of 177 evicted rows in
+        // production carry a vision description. Erroring here THREW THAT AWAY
+        // and sent the agent hunting for the bytes instead. Hand it over: a
+        // readable answer beats a correctly-worded dead end.
+        const derived = derivedWorkOf(u);
+        if (derived) {
+          return {
+            ok: true, id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size,
+            path: null,
+            bytes_available: false,
+            note: 'The raw bytes expired in the retention sweep, so there is no file to read — '
+                + 'but the work already derived from it survived and is included below. '
+                + 'Use it directly; do not look for the file on disk. If you need the original '
+                + 'bytes, ask the user to re-send the file.',
+            ...derived,
+          };
+        }
+        // Liveness, not optimism: the attachment route is advertised only when
+        // the attachment actually still exists. See uploadUnavailableError.
+        let liveAttachmentIds: Set<string> | undefined;
+        let attachmentHandle: string | null = null;
+        try {
+          const { listSessionAttachmentIds } = await import('../system/attachment-registry');
+          liveAttachmentIds = new Set(listSessionAttachmentIds(ctx.sessionId).map(a => a.id));
+          // The ATTACHMENT's OWN handle. `u.alias` is the upload-facet handle
+          // and resolves to the upload's uuid, which getAttachment misses — so
+          // reusing it would advertise a route that fails. See the note on
+          // uploadUnavailableError.
+          const attId = (u.processed as { attachment_id?: string }).attachment_id;
+          if (attId && liveAttachmentIds.has(attId)) {
+            const { aliasForTarget } = await import('../system/id-alias');
+            attachmentHandle = aliasForTarget('file', attId, {
+              sessionId: ctx.sessionId, facet: 'attachment',
+            });
+          }
+        } catch { /* absent set === advertise nothing, which is the safe default */ }
+        return { ok: false, error: uploadUnavailableError(u, { liveAttachmentIds, attachmentHandle }) };
+      }
       return { ok: true, id: u.id, name: u.name, kind: u.kind, mime: u.mime, size: u.size, path: u.path, processed: u.processed };
     },
   },
@@ -4268,9 +4324,23 @@ Requires ABACUS_API_KEY in .env.`,
     handler: async (args, ctx) => {
       if (!ctx.sessionId) return { ok: false, error: 'no session context' };
       const u = getUpload(ctx.sessionId, args.id);
-      if (!u) return { ok: false, error: `no upload with id ${args.id}` };
+      if (!u) return { ok: false, error: uploadMissError(args.id, ctx.sessionId) };
       if (u.kind !== 'image') return { ok: false, error: `upload ${args.id} is a ${u.kind}, not an image` };
-      if (!u.path) return { ok: false, error: 'image was not stored on disk' };
+      if (!u.path) {
+        // This tool's own description promises it "caches it on the upload", and
+        // the cache survives eviction — 20 of 177 evicted rows hold one. Serve
+        // it rather than reporting the bytes missing, which is true but useless.
+        const cached = derivedWorkOf(u)?.vision_desc;
+        if (cached) {
+          return {
+            ok: true, id: u.id, name: u.name, description: cached, cached: true,
+            note: 'The image bytes expired in the retention sweep, so this is the description '
+                + 'cached when the image was first seen — it cannot answer a NEW question about '
+                + 'the image. Ask the user to re-send it if you need a fresh look.',
+          };
+        }
+        return { ok: false, error: uploadUnavailableError(u) };
+      }
       try {
         const bytes = await fspUploads.readFile(u.path);
         const mime  = u.mime || 'image/png';

@@ -95,6 +95,7 @@
     "test:turn-erasure": "tsx --test src/system/turn-failure-erasure.test.ts",
     "test:id-recovery": "tsx --test src/system/id-recovery.test.ts",
     "test:id-alias": "tsx --test src/system/id-alias.test.ts",
+    "test:upload-unavailable": "tsx --test src/system/upload-unavailable.test.ts",
     "test:bound-error": "tsx --test src/utils/bound-error-text.test.ts",
     "test:memory-graph": "tsx --test src/memory/memory-graph.test.ts",
     "test:mindmap-layout": "tsx --test src/dashboard/v2/src/memory/mindmap-layout.test.ts"
