@@ -434,6 +434,119 @@ test('a real UUID passes through untouched', () => {
   assert.equal(args.document_id, DOC_A);
 });
 
+// ────────────────── sigil-less handles (the measured near-miss) ─────────────
+//
+// Reproduces the production row verbatim: run_steps 2026-10-20 18:21:07,
+// get_upload, `{"id":"f0001nw"}` against a live `@f0001nw` in that session.
+// Every informational byte of the token was correct; only the `@` was absent,
+// and the not-found text then printed `@f0001nw` back as the thing to copy.
+
+test('SIGIL: a handle missing its leading @ resolves in a declared id param', () => {
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, uploadId: UPL, label: 'img' })!;
+  const bare = f.slice(1);
+  assert.match(bare, /^[a-z]\d{4}[a-z]{2}$/, 'fixture must be the sigil-less form');
+
+  const args: Record<string, unknown> = { id: bare };
+  const subs = G.resolveAliasArgs('get_upload', args, SES);
+  assert.equal(args.id, UPL, 'the sigil carries no information — dropping it must not lose the file');
+  assert.deepEqual(subs, [{ param: 'id', from: bare, to: UPL }],
+    'the substitution log must record what the model actually typed');
+});
+
+test('SIGIL SENSITIVITY: the strict grammar still rejects the bare token', () => {
+  // Pins WHERE the tolerance lives. If this ever passes, `parseHandle` itself
+  // was relaxed — which would make `isAlias` true for a bare 7-char token in
+  // any future value-scanning caller, the corruption shape rule 2 forbids.
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, uploadId: UPL, label: 'img' })!;
+  assert.equal(A.parseHandle(f.slice(1)), null, 'canonical grammar must keep requiring the @');
+  assert.equal(A.isAlias(f.slice(1)), false);
+  assert.ok(A.parseHandle(f), 'control: the canonical token must still parse');
+});
+
+test('SIGIL: still gated on the param — a bare token in a bash command is untouched', () => {
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, uploadId: UPL, label: 'img' })!;
+  const bare = f.slice(1);
+  const cmd = `grep -rn ${bare} /etc`;
+  const args: Record<string, unknown> = { command: cmd, query: bare };
+  const subs = G.resolveAliasArgs('bash_run', args, SES);
+  assert.deepEqual(subs, [], 'widening the GRAMMAR must not widen the eligible params');
+  assert.equal(args.command, cmd);
+  assert.equal(args.query, bare);
+});
+
+test('SIGIL: a LONGER value whose prefix is a valid handle is never rewritten', () => {
+  // THE ANCHOR IS WHAT THIS PINS, so the fixture is built from a REAL minted
+  // token rather than picked from production. Production ids like `d061c088-…`
+  // and `b07a6ca6-…` look like the threat but are not: a UUID is hex, and a
+  // checksum landing inside [a-f] is a minority of the space, so sampling real
+  // rows under-tests the anchor. (Measured — dropping the `$` leaves all three
+  // of those passing, which is how this assertion was found to be vacuous in
+  // its first form.)
+  //
+  // The general shape is the one that must hold: any value merely BEGINNING
+  // with a resolvable handle must pass through whole. Rewriting it would
+  // replace a caller's real argument with a file id — strictly worse than the
+  // not-found this change exists to remove.
+  const d = A.ensureAlias({ kind: 'document', targetId: DOC_A, label: 'p' })!;
+  const bare = d.slice(1);
+
+  const prefixed = `${bare}-c177-4753-a1ed-0b258e13bb98`;
+  const args: Record<string, unknown> = { document_id: prefixed };
+  const subs = G.resolveAliasArgs('library_get_text', args, SES);
+  assert.deepEqual(subs, [], 'a handle prefix must not make the whole value a handle');
+  assert.equal(args.document_id, prefixed);
+
+  // Control: the bare token alone DOES resolve, so the miss above is the
+  // anchor doing its job and not the fixture being unresolvable.
+  const ctl: Record<string, unknown> = { document_id: bare };
+  G.resolveAliasArgs('library_get_text', ctl, SES);
+  assert.equal(ctl.document_id, DOC_A, 'control: bare token must resolve');
+
+  // And ordinary UUIDs stay untouched.
+  for (const real of ['d061c088-c177-4753-a1ed-0b258e13bb98', DOC_A, DOC_B]) {
+    const a: Record<string, unknown> = { document_id: real };
+    assert.deepEqual(G.resolveAliasArgs('library_get_text', a, SES), [], `must not touch ${real}`);
+    assert.equal(a.document_id, real);
+  }
+});
+
+test('SIGIL: a trailing-whitespace handle resolves (trim is part of the grammar)', () => {
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, uploadId: UPL, label: 'img' })!;
+  const args: Record<string, unknown> = { id: `  ${f.slice(1).toUpperCase()}\n` };
+  G.resolveAliasArgs('get_upload', args, SES);
+  assert.equal(args.id, UPL, 'case and surrounding whitespace are not information either');
+});
+
+test('SIGIL: checksum, kind and scope guards still bite without the @', () => {
+  const f = A.ensureAlias({ kind: 'file', sessionId: SES, uploadId: UPL, label: 'img' })!;
+  const bare = f.slice(1);
+
+  // Checksum: flip the last letter so the token no longer validates.
+  const bad = bare.slice(0, -1) + (bare.endsWith('z') ? 'y' : 'z');
+  const a1: Record<string, unknown> = { id: bad };
+  G.resolveAliasArgs('get_upload', a1, SES);
+  assert.equal(a1.id, bad, 'a slipped character must miss, not land on a neighbour');
+
+  // Kind: a file token in a document slot must refuse even sigil-less.
+  const a2: Record<string, unknown> = { document_id: bare };
+  G.resolveAliasArgs('library_get_text', a2, SES);
+  assert.equal(a2.document_id, bare);
+
+  // Scope: session B must not reach session A's file.
+  const a3: Record<string, unknown> = { id: bare };
+  G.resolveAliasArgs('get_upload', a3, OTHER);
+  assert.equal(a3.id, bare, 'cross-session resolution must stay impossible');
+});
+
+test('SIGIL: the legacy checksum-less grammar still requires its @', () => {
+  // `f1` has no checksum, so gate 2 does not exist for it — resolving a
+  // 2-character token on shape alone is plausible real data.
+  const args: Record<string, unknown> = { id: 'f1' };
+  const subs = G.resolveAliasArgs('get_upload', args, SES);
+  assert.deepEqual(subs, []);
+  assert.equal(args.id, 'f1');
+});
+
 test('notebook_add_source resolves a file handle but leaves a URL alone', () => {
   const f = A.ensureAlias({ kind: 'file', sessionId: SES, attachmentId: ATT, label: 'r' })!;
   const a1: Record<string, unknown> = { source: f };

@@ -189,6 +189,79 @@ export interface AliasSubstitution {
 }
 
 /**
+ * The handle grammar WITHOUT its leading `@`, length-anchored.
+ *
+ * WHY THIS EXISTS — measured, not anticipated. The sigil is the one character
+ * of the token that carries no information: it is not part of the kind, the
+ * seq, or the checksum, so a model that drops it has typed the handle
+ * CORRECTLY and still misses. Production row (run_steps, 2026-10-20 18:21:07,
+ * get_upload): `{"id":"f0001nw"}` against a live `@f0001nw` in that very
+ * session. The not-found text then printed `@f0001nw` back as the thing to
+ * copy, i.e. the system displayed the answer to its own error and could not
+ * resolve it. One row lookup away the whole time.
+ *
+ * This is NOT the same defect class as the UUID corruption this layer was
+ * built for. Those rows mutate the payload (`ffc522f7-aee1-45fa` ->
+ * `ffc522f7-anr1-a5fa`, one even arriving with markdown bold inside the id) and
+ * MUST fail. Here every informational byte is intact and only the sigil is
+ * absent, so refusing is pure loss.
+ *
+ * ── WHY ACCEPTING IT IS SAFE HERE, AND ONLY HERE ───────────────────────────
+ * Three independent gates still run, in this order, and all three must pass:
+ *   1. ELIGIBILITY — the param is already in BY_PARAM_NAME/BY_TOOL. A bare
+ *      token in a bash command, a prompt, or a search query is never even
+ *      considered, exactly as before. This widens the GRAMMAR, never the set
+ *      of params.
+ *   2. CHECKSUM — parseHandle still validates it, so a slipped digit misses.
+ *   3. SCOPE LOOKUP — the token must name a row minted in this session.
+ * A miss still passes the literal through untouched, so the failure mode is
+ * today's not-found, never a wrong id.
+ *
+ * WHAT ACTUALLY STOPS A LONGER VALUE FROM BEING REWRITTEN — stated precisely,
+ * because the obvious answer is wrong. It is NOT the `$` below. It is that this
+ * prepends to the WHOLE trimmed value and never to a match: feed it
+ * `d0003qi-c177-4753-…` and it produces `@d0003qi-c177-4753-…`, which
+ * `parseHandle`'s own anchored HANDLE_RE then rejects. Mutation-tested —
+ * deleting the `$` here leaves every test green, whereas rewriting this to
+ * `` `@${m[0]}` `` reds the prefix assertion immediately. So the invariant to
+ * preserve is "prepend to the whole string"; the `$` is a cheap second fence
+ * that documents intent and short-circuits before the DB, not the defence.
+ *
+ * (Said plainly because the first draft of this comment claimed the anchor was
+ * load-bearing and the measurement disagreed. Real ids in these params are
+ * 36-char UUIDs and production has several that OPEN handle-shaped —
+ * `d061c088-…`, `b07a6ca6-…`, `d0a5b907-…` — but a UUID is hex, so a checksum
+ * landing inside [a-f] is a minority of the space and sampling real rows
+ * under-tests this path. The test builds its fixture from a minted token
+ * instead.)
+ *
+ * CHECKSUMMED GRAMMAR ONLY — the legacy `@f12` form is deliberately excluded.
+ * It carries no checksum, so gate 2 does not exist for it; sigil-less `f1`
+ * would then be a 2-character token resolving on shape alone, which is
+ * plausible real data. The legacy form keeps requiring its `@`.
+ *
+ * WHY NOT RELAX `parseHandle` ITSELF. The canonical token includes the sigil —
+ * it is what `formatHandle` emits, what the context block advertises, and what
+ * is stored in `id_aliases.alias`. Making `@` optional in the global predicate
+ * would make `isAlias('f0001nw')` true everywhere, including in any future
+ * caller that scans values rather than declared params — the exact corruption
+ * shape id-alias.ts rule 2 forbids. The tolerance belongs at the param-gated
+ * boundary, so it cannot leak past the eligibility check.
+ */
+const SIGIL_LESS_RE = /^[a-z]\d{4}[a-z]{2}$/;
+
+/** Prepend the missing `@` when a value is a sigil-less checksummed handle.
+ *  Anything else is returned byte-identical, including values that already
+ *  carry the sigil.
+ *
+ *  `@${v}` — the whole trimmed value, NEVER a regex match. See the note above:
+ *  that is the property that keeps a longer value from being rewritten. */
+function restoreSigil(value: string): string {
+  const v = value.trim().toLowerCase();
+  return SIGIL_LESS_RE.test(v) ? `@${v}` : value;
+}
+
+/**
  * Rewrite any resolvable handle in `args`, in place. Returns what was
  * substituted (for logging); an empty array means nothing was touched.
  *
@@ -223,8 +296,15 @@ export function resolveAliasArgs(
   // we happened to know about today.
   const forbid = HANDLE_FORBIDDEN[toolName];
   if (forbid?.(bag)) {
+    // Sigil-restored before the predicate for the same reason the resolution
+    // loop does it: the REFUSAL is unaffected either way (this branch returns
+    // without substituting), but the warning is the only signal that an agent
+    // tried a handle on an irreversible call. Matching on the strict grammar
+    // alone would let the sigil-less attempt go unlogged — a diagnostic that
+    // goes quiet on a near-miss is worse than no diagnostic, because it reads
+    // as "nobody tried".
     const attempted = Object.entries(bag)
-      .filter(([, v]) => isAlias(v))
+      .filter(([, v]) => typeof v === 'string' && isAlias(restoreSigil(v)))
       .map(([k]) => k);
     if (attempted.length) {
       logger.warn('id-alias: refused handle on an irreversible call — real id required', {
@@ -244,7 +324,11 @@ export function resolveAliasArgs(
     // resolveAlias performs grammar + checksum + kind + scope checks and returns
     // null on any failure, so an undeclared kind or a slipped digit lands here
     // as "no substitution" rather than as a wrong id.
-    const real = resolveAlias(value, spec.kinds, { sessionId, facet: spec.facet });
+    //
+    // restoreSigil only ever ADDS a missing `@` to a 7-char token in a param
+    // already declared above; everything else reaches resolveAlias unchanged.
+    // See SIGIL_LESS_RE for the measurement and the three gates that still run.
+    const real = resolveAlias(restoreSigil(value), spec.kinds, { sessionId, facet: spec.facet });
     if (!real) continue;
 
     bag[param] = real;
